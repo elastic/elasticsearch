@@ -72,9 +72,13 @@ final class EsqlDataExtractorQueryUtils {
         return appendPipe(appendPipe(projected, TIME_SORT), ROW_LIMIT);
     }
 
-    /** Appends only {@link #INJECTED_ROW_LIMIT}: the extractor buffers by bucket, so row order does not matter. */
-    static String buildWindowQuery(String query) {
-        return appendPipe(query, ROW_LIMIT);
+    /**
+     * Appends {@code KEEP} when active, then {@link #INJECTED_ROW_LIMIT}: the extractor buffers by bucket, so row order does not
+     * matter.
+     */
+    static String buildWindowQuery(String query, EsqlColumnProjection projection) {
+        String projected = projection.isActive() ? appendPipe(query, projection.keepPipe()) : query;
+        return appendPipe(projected, ROW_LIMIT);
     }
 
     /** One-row MIN/MAX/COUNT over the output of the user query; {@code ??timeField} is the emitted time column. */

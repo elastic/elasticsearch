@@ -160,6 +160,7 @@ public class DataExtractorFactoryTests extends ESTestCase {
             xContentRegistry(),
             timingStatsReporter,
             DatafeedSearchTelemetry.NOOP,
+            null,
             listener
         );
     }
@@ -184,6 +185,7 @@ public class DataExtractorFactoryTests extends ESTestCase {
             xContentRegistry(),
             timingStatsReporter,
             DatafeedSearchTelemetry.NOOP,
+            null,
             listener
         );
     }
@@ -209,6 +211,7 @@ public class DataExtractorFactoryTests extends ESTestCase {
             xContentRegistry(),
             timingStatsReporter,
             DatafeedSearchTelemetry.NOOP,
+            null,
             listener
         );
     }
@@ -234,6 +237,7 @@ public class DataExtractorFactoryTests extends ESTestCase {
             xContentRegistry(),
             timingStatsReporter,
             DatafeedSearchTelemetry.NOOP,
+            null,
             listener
         );
     }
@@ -263,6 +267,7 @@ public class DataExtractorFactoryTests extends ESTestCase {
             xContentRegistry(),
             timingStatsReporter,
             DatafeedSearchTelemetry.NOOP,
+            null,
             listener
         );
     }
@@ -293,6 +298,7 @@ public class DataExtractorFactoryTests extends ESTestCase {
             xContentRegistry(),
             timingStatsReporter,
             DatafeedSearchTelemetry.NOOP,
+            null,
             listener
         );
     }
@@ -323,6 +329,7 @@ public class DataExtractorFactoryTests extends ESTestCase {
             xContentRegistry(),
             timingStatsReporter,
             DatafeedSearchTelemetry.NOOP,
+            null,
             listener
         );
     }
@@ -369,6 +376,7 @@ public class DataExtractorFactoryTests extends ESTestCase {
             xContentRegistry(),
             timingStatsReporter,
             DatafeedSearchTelemetry.NOOP,
+            null,
             listener
         );
     }
@@ -406,6 +414,7 @@ public class DataExtractorFactoryTests extends ESTestCase {
             xContentRegistry(),
             timingStatsReporter,
             DatafeedSearchTelemetry.NOOP,
+            null,
             listener
         );
     }
@@ -446,6 +455,7 @@ public class DataExtractorFactoryTests extends ESTestCase {
             xContentRegistry(),
             timingStatsReporter,
             DatafeedSearchTelemetry.NOOP,
+            null,
             listener
         );
 
@@ -463,6 +473,7 @@ public class DataExtractorFactoryTests extends ESTestCase {
             xContentRegistry(),
             timingStatsReporter,
             DatafeedSearchTelemetry.NOOP,
+            null,
             listener
         );
 
@@ -484,6 +495,7 @@ public class DataExtractorFactoryTests extends ESTestCase {
             xContentRegistry(),
             timingStatsReporter,
             DatafeedSearchTelemetry.NOOP,
+            null,
             listener
         );
 
@@ -501,6 +513,7 @@ public class DataExtractorFactoryTests extends ESTestCase {
             xContentRegistry(),
             timingStatsReporter,
             DatafeedSearchTelemetry.NOOP,
+            null,
             listener
         );
     }
@@ -538,6 +551,7 @@ public class DataExtractorFactoryTests extends ESTestCase {
             xContentRegistry(),
             timingStatsReporter,
             DatafeedSearchTelemetry.NOOP,
+            null,
             listener
         );
     }
@@ -565,6 +579,7 @@ public class DataExtractorFactoryTests extends ESTestCase {
             xContentRegistry(),
             timingStatsReporter,
             DatafeedSearchTelemetry.NOOP,
+            null,
             listener
         );
     }
@@ -609,6 +624,7 @@ public class DataExtractorFactoryTests extends ESTestCase {
             xContentRegistry(),
             timingStatsReporter,
             DatafeedSearchTelemetry.NOOP,
+            null,
             listener
         );
     }
@@ -650,6 +666,7 @@ public class DataExtractorFactoryTests extends ESTestCase {
             xContentRegistry(),
             timingStatsReporter,
             DatafeedSearchTelemetry.NOOP,
+            null,
             listener
         );
     }
@@ -691,6 +708,7 @@ public class DataExtractorFactoryTests extends ESTestCase {
             xContentRegistry(),
             timingStatsReporter,
             DatafeedSearchTelemetry.NOOP,
+            null,
             listener
         );
     }
@@ -721,6 +739,7 @@ public class DataExtractorFactoryTests extends ESTestCase {
                 xContentRegistry(),
                 timingStatsReporter,
                 DatafeedSearchTelemetry.NOOP,
+                null,
                 listener
             )
         );
@@ -747,6 +766,7 @@ public class DataExtractorFactoryTests extends ESTestCase {
                 xContentRegistry(),
                 timingStatsReporter,
                 DatafeedSearchTelemetry.NOOP,
+                null,
                 ActionTestUtils.assertNoFailureListener(created::set)
             )
         );
@@ -862,6 +882,7 @@ public class DataExtractorFactoryTests extends ESTestCase {
             xContentRegistry(),
             timingStatsReporter,
             DatafeedSearchTelemetry.NOOP,
+            null,
             listener
         );
 

@@ -22,6 +22,7 @@ import org.elasticsearch.xpack.core.ml.utils.Intervals;
 import org.elasticsearch.xpack.ml.datafeed.DatafeedTimingStatsReporter;
 import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractor;
 import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractorFactory;
+import org.elasticsearch.xpack.ml.notifications.AnomalyDetectionAuditor;
 
 import java.util.List;
 
@@ -53,9 +54,10 @@ public record EsqlDataExtractorFactory(
         Job job,
         DatafeedTimingStatsReporter timingStatsReporter,
         @Nullable QueryBuilder extraFilters,
+        @Nullable AnomalyDetectionAuditor auditor,
         ActionListener<DataExtractorFactory> factoryHandler
     ) {
-        create(EsqlQueryRunner.DEFAULT, client, datafeed, job, timingStatsReporter, extraFilters, factoryHandler);
+        create(EsqlQueryRunner.DEFAULT, client, datafeed, job, timingStatsReporter, extraFilters, auditor, factoryHandler);
     }
 
     static void create(
@@ -65,11 +67,12 @@ public record EsqlDataExtractorFactory(
         Job job,
         DatafeedTimingStatsReporter timingStatsReporter,
         @Nullable QueryBuilder extraFilters,
+        @Nullable AnomalyDetectionAuditor auditor,
         ActionListener<DataExtractorFactory> factoryHandler
     ) {
         String timeField = job.getDataDescription().getTimeField();
         String summaryCountField = EsqlDatafeedQueryValidator.requiredSummaryCountField(job);
-        List<String> neededColumns = EsqlColumnProjection.neededColumns(timeField, job);
+        List<String> neededColumns = EsqlColumnProjection.neededColumns(job);
         queryRunner.executeAsync(
             client,
             EsqlColumnProjection.describeQuery(datafeed.getEsqlQuery(), neededColumns.size()),
@@ -90,13 +93,15 @@ public record EsqlDataExtractorFactory(
                 var describedColumns = EsqlQueryDescription.from(response.response()).columnTypes().keySet();
                 List<String> missingColumns = EsqlColumnProjection.missingColumns(neededColumns, describedColumns);
                 if (missingColumns.isEmpty() == false) {
-                    LOGGER.info(
-                        "[{}] ES|QL query output lacks column(s) {}; extracting without a KEEP projection",
-                        datafeed.getId(),
-                        missingColumns
-                    );
+                    String message = "ES|QL query output lacks column(s) "
+                        + missingColumns
+                        + " of the job; extracting without a KEEP projection";
+                    LOGGER.info("[{}] {}", datafeed.getId(), message);
+                    if (auditor != null) {
+                        auditor.warning(job.getId(), message);
+                    }
                 }
-                EsqlColumnProjection projection = EsqlColumnProjection.of(neededColumns, describedColumns);
+                EsqlColumnProjection projection = EsqlColumnProjection.of(neededColumns, describedColumns, job.getId(), auditor);
                 handler.onResponse(
                     new EsqlDataExtractorFactory(client, datafeed, job, timingStatsReporter, timeColumn, extraFilters, projection)
                 );

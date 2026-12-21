@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.ml.datafeed.extractor.esql;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.admin.cluster.node.tasks.cancel.CancelTasksRequest;
 import org.elasticsearch.action.support.PlainActionFuture;
@@ -18,6 +19,7 @@ import org.elasticsearch.client.internal.ParentTaskAssigningClient;
 import org.elasticsearch.client.internal.node.NodeClient;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.core.CheckedFunction;
+import org.elasticsearch.core.CheckedSupplier;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.query.QueryBuilder;
@@ -48,6 +50,7 @@ import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 
 import static org.elasticsearch.action.admin.cluster.node.tasks.get.TransportGetTaskAction.TASKS_ORIGIN;
@@ -194,10 +197,8 @@ public class EsqlDataExtractor implements DataExtractor {
 
         QueryBuilder requestFilter = buildRequestFilter();
 
-        String orderedQuery = EsqlDataExtractorQueryUtils.buildOrderedQuery(context.esqlQuery(), context.projection());
-
         long startMs = client.threadPool().relativeTimeInMillis();
-        try (EsqlQueryResponse response = runQueryWithSingleRetry(orderedQuery, requestFilter, extractionParams())) {
+        try (EsqlQueryResponse response = withProjectionFallback(() -> runProjectedQuery(requestFilter))) {
             long durationMs = client.threadPool().relativeTimeInMillis() - startMs;
             timingStatsReporter.reportSearchDuration(TimeValue.timeValueMillis(durationMs));
             Optional<InputStream> data = Optional.empty();
@@ -246,6 +247,50 @@ public class EsqlDataExtractor implements DataExtractor {
         }
     }
 
+    private EsqlQueryResponse runProjectedQuery(QueryBuilder requestFilter) {
+        String orderedQuery = EsqlDataExtractorQueryUtils.buildOrderedQuery(context.esqlQuery(), context.projection());
+        return runQueryWithSingleRetry(orderedQuery, requestFilter, extractionParams());
+    }
+
+    /**
+     * Like {@link #withResponse} for a query that carries the shared column projection. {@code buildQuery} is called again after a
+     * fallback, so it must read the projection state each time.
+     */
+    <T> T withProjectedResponse(
+        Function<EsqlColumnProjection, String> buildQuery,
+        QueryBuilder filter,
+        CheckedFunction<EsqlResponse, T, IOException> reader
+    ) throws IOException {
+        return withProjectionFallback(() -> withResponse(buildQuery.apply(context.projection()), filter, extractionParams(), reader));
+    }
+
+    /**
+     * Runs a query with the shared column projection. When {@code KEEP} fails because a job column left the output after the task
+     * started, the projection is dropped for the whole task and the query runs once more without it. The unprojected query then
+     * reports the problem itself if the column is really needed.
+     */
+    private <T> T withProjectionFallback(CheckedSupplier<T, IOException> run) throws IOException {
+        EsqlColumnProjection projection = context.projection();
+        try {
+            return run.get();
+        } catch (RuntimeException e) {
+            if (projection.isActive() == false || isUnknownColumn(e) == false) {
+                throw e;
+            }
+            projection.drop(ExceptionsHelper.unwrapCause(e).getMessage());
+            return run.get();
+        }
+    }
+
+    private static boolean isUnknownColumn(Throwable e) {
+        for (Throwable t = e; t != null; t = t.getCause() == t ? null : t.getCause()) {
+            if (t.getMessage() != null && t.getMessage().contains("Unknown column")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private EsqlQueryResponse runQueryWithSingleRetry(String query, QueryBuilder requestFilter, List<EsqlQueryParam> params) {
         return EsqlQueryRunner.runWithSingleRetry(syncQueryRunner, query, requestFilter, params, () -> isCancelled, context.jobId());
     }
@@ -256,7 +301,7 @@ public class EsqlDataExtractor implements DataExtractor {
         );
     }
 
-    private List<EsqlQueryParam> extractionParams() {
+    List<EsqlQueryParam> extractionParams() {
         List<EsqlQueryParam> params = new ArrayList<>(timeFieldParam());
         params.addAll(context.projection().keepParams());
         return params;

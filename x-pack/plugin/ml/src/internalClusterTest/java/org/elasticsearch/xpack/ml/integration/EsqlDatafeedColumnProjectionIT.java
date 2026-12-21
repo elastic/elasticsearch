@@ -104,6 +104,33 @@ public class EsqlDatafeedColumnProjectionIT extends BaseMlIntegTestCase {
         assertThat(extractedFields("FROM " + INDEX, "bytes", "host"), equalTo(new TreeSet<>(Set.of("@timestamp", "bytes", "message"))));
     }
 
+    public void testManyOtherColumnsSortingBeforeTheJobColumnsShouldStillExtractOnlyTheJobColumns() throws Exception {
+        // Mapping order is not the DESCRIBE order. These columns sort before the job columns, so a DESCRIBE that did not list the job
+        // columns first would cut them off at its row limit and the projection would be skipped.
+        setUpCluster(
+            "@timestamp",
+            "type=date",
+            "a_extra_1",
+            "type=keyword",
+            "a_extra_2",
+            "type=keyword",
+            "a_extra_3",
+            "type=keyword",
+            "a_extra_4",
+            "type=long",
+            "a_extra_5",
+            "type=long",
+            "bytes",
+            "type=long",
+            "host",
+            "type=keyword",
+            "z_extra",
+            "type=keyword"
+        );
+
+        assertThat(extractedFields("FROM " + INDEX, "bytes", "host"), equalTo(new TreeSet<>(Set.of("@timestamp", "bytes", "host"))));
+    }
+
     private void setUpCluster(String... mapping) throws Exception {
         this.mapping = mapping;
         internalCluster().ensureAtMostNumDataNodes(0);
@@ -137,6 +164,7 @@ public class EsqlDatafeedColumnProjectionIT extends BaseMlIntegTestCase {
             datafeed,
             job,
             new DatafeedTimingStatsReporter(new DatafeedTimingStats(job.getId()), (stats, refreshPolicy, listener) -> {}),
+            null,
             null,
             factory
         );

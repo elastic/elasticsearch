@@ -26,16 +26,16 @@ public class EsqlColumnProjectionTests extends ESTestCase {
 
     private static final String TIME = "@timestamp";
 
-    public void testNeededColumnsShouldListTheTimeFieldFirstThenTheAnalysisFieldsSorted() {
+    public void testNeededColumnsShouldListTheTimeFieldAndTheAnalysisFieldsSorted() {
         Job job = job("host.name", "bytes", "region", null);
 
-        assertThat(EsqlColumnProjection.neededColumns(TIME, job), equalTo(List.of(TIME, "bytes", "host.name", "region")));
+        assertThat(EsqlColumnProjection.neededColumns(job), equalTo(List.of(TIME, "bytes", "host.name", "region")));
     }
 
     public void testNeededColumnsShouldIncludeTheSummaryCountField() {
         Job job = job(null, null, null, "doc_count");
 
-        assertThat(EsqlColumnProjection.neededColumns(TIME, job), equalTo(List.of(TIME, "doc_count")));
+        assertThat(EsqlColumnProjection.neededColumns(job), equalTo(List.of(TIME, "doc_count")));
     }
 
     public void testNeededColumnsShouldKeepTheCategorizationFieldAndSkipTheGeneratedMlCategory() {
@@ -49,7 +49,7 @@ public class EsqlColumnProjectionTests extends ESTestCase {
         builder.setDataDescription(new DataDescription.Builder().setTimeField(TIME));
 
         // mlcategory is created by the job, so it is never a column of the query output.
-        assertThat(EsqlColumnProjection.neededColumns(TIME, builder.build(new Date())), equalTo(List.of(TIME, "message")));
+        assertThat(EsqlColumnProjection.neededColumns(builder.build(new Date())), equalTo(List.of(TIME, "message")));
     }
 
     public void testOfShouldKeepTheNeededColumnsWhenTheOutputHasMoreAndEveryNeededColumnIsThere() {

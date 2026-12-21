@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.ml.datafeed.extractor.esql;
 
+import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.ResourceNotFoundException;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionRequest;
@@ -27,6 +28,7 @@ import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.index.query.RangeQueryBuilder;
 import org.elasticsearch.node.NodeClosedException;
+import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.test.ESTestCase;
@@ -45,6 +47,7 @@ import org.elasticsearch.xpack.core.ml.datafeed.SearchInterval;
 import org.elasticsearch.xpack.ml.datafeed.DatafeedTimingStatsReporter;
 import org.elasticsearch.xpack.ml.datafeed.LinkedClusterState;
 import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractor;
+import org.elasticsearch.xpack.ml.notifications.AnomalyDetectionAuditor;
 import org.junit.After;
 import org.junit.Before;
 
@@ -66,6 +69,7 @@ import java.util.Queue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 
 import static org.elasticsearch.xpack.core.esql.action.EsqlQueryRequestBuilder.EsqlQueryParam.ParamClassification.IDENTIFIER;
@@ -228,6 +232,61 @@ public class EsqlDataExtractorTests extends ESTestCase {
                 )
             )
         );
+    }
+
+    public void testProjectedQueryFailingWithUnknownColumnShouldRunUnprojectedAndDropTheProjectionForTheTask() throws IOException {
+        AnomalyDetectionAuditor auditor = mock(AnomalyDetectionAuditor.class);
+        EsqlColumnProjection projection = new EsqlColumnProjection(List.of("timestamp", "value"), JOB_ID, auditor);
+        RecordingSyncQuery extractor = createExtractor(1000L, 2000L, DEFAULT_QUERY, "timestamp", null, null, projection);
+        extractor.enqueueFailure(new ElasticsearchStatusException("line 1:30: Unknown column [value]", RestStatus.BAD_REQUEST));
+        extractor.enqueueRow(List.of(column("timestamp", DATE), column("message", KEYWORD)), isoAtEpochMillis(1500L), "m");
+
+        EsqlResult result = extractor.next();
+
+        assertThat(result.rowCount(), equalTo(1L));
+        assertThat(extractor.capturedQueries.get(0), containsString("KEEP"));
+        assertThat(extractor.capturedQueries.get(1), equalTo(DEFAULT_QUERY + "\n| SORT ??timeField ASC\n| LIMIT 10000"));
+        assertThat(extractor.capturedParameterLists.get(1), equalTo(List.of(new EsqlQueryParam("timeField", "timestamp", IDENTIFIER))));
+        assertThat(projection.isActive(), is(false));
+        verify(auditor).warning(any(), any());
+    }
+
+    public void testWindowQueryFailingWithUnknownColumnShouldRunUnprojectedAndDropTheProjection() throws IOException {
+        EsqlColumnProjection projection = new EsqlColumnProjection(List.of("timestamp", "value"));
+        RecordingSyncQuery extractor = createExtractor(1000L, 2000L, DEFAULT_QUERY, "timestamp", null, null, projection);
+        extractor.enqueueFailure(new ElasticsearchStatusException("line 1:30: Unknown column [value]", RestStatus.BAD_REQUEST));
+        extractor.enqueueRow(List.of(column("timestamp", DATE)), isoAtEpochMillis(1500L));
+
+        String result = extractor.withProjectedResponse(
+            active -> EsqlDataExtractorQueryUtils.buildWindowQuery(DEFAULT_QUERY, active),
+            QueryBuilders.matchAllQuery(),
+            response -> "read"
+        );
+
+        assertThat(result, equalTo("read"));
+        assertThat(extractor.capturedQueries.get(0), equalTo(DEFAULT_QUERY + "\n| KEEP ??keepColumn0, ??keepColumn1\n| LIMIT 10000"));
+        assertThat(extractor.capturedQueries.get(1), equalTo(DEFAULT_QUERY + "\n| LIMIT 10000"));
+        assertThat(projection.isActive(), is(false));
+    }
+
+    public void testUnprojectedQueryFailingWithUnknownColumnShouldFailWithoutRetry() {
+        RecordingSyncQuery extractor = createExtractor(1000L, 2000L, DEFAULT_QUERY, "timestamp");
+        extractor.enqueueFailure(new ElasticsearchStatusException("line 1:30: Unknown column [value]", RestStatus.BAD_REQUEST));
+
+        expectThrows(ElasticsearchStatusException.class, extractor::next);
+
+        assertThat(extractor.capturedQueries.size(), equalTo(1));
+    }
+
+    public void testProjectedQueryFailingWithAnotherErrorShouldKeepTheProjection() {
+        EsqlColumnProjection projection = new EsqlColumnProjection(List.of("timestamp", "value"));
+        RecordingSyncQuery extractor = createExtractor(1000L, 2000L, DEFAULT_QUERY, "timestamp", null, null, projection);
+        extractor.enqueueFailure(new ElasticsearchStatusException("line 1:1: syntax error", RestStatus.BAD_REQUEST));
+
+        expectThrows(ElasticsearchStatusException.class, extractor::next);
+
+        assertThat(extractor.capturedQueries.size(), equalTo(1));
+        assertThat(projection.isActive(), is(true));
     }
 
     public void testWithResponseShouldReportSearchDurationBeforeReadingRows() throws IOException {
@@ -1039,6 +1098,14 @@ public class EsqlDataExtractorTests extends ESTestCase {
 
         <T> T withResponse(CheckedFunction<EsqlResponse, T, IOException> reader) throws IOException {
             return extractor.withResponse(DEFAULT_QUERY, null, List.of(), reader);
+        }
+
+        <T> T withProjectedResponse(
+            Function<EsqlColumnProjection, String> buildQuery,
+            QueryBuilder filter,
+            CheckedFunction<EsqlResponse, T, IOException> reader
+        ) throws IOException {
+            return extractor.withProjectedResponse(buildQuery, filter, reader);
         }
 
         List<LinkedClusterState> getLinkedClusterStates() {

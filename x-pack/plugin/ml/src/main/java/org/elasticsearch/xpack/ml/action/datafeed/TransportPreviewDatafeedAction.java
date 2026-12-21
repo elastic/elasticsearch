@@ -227,6 +227,7 @@ public class TransportPreviewDatafeedAction extends HandledTransportAction<Previ
                 // Fake DatafeedTimingStatsReporter that does not have access to results index
                 new DatafeedTimingStatsReporter(new DatafeedTimingStats(datafeedConfig.getJobId()), (ts, refreshPolicy, listener1) -> {}),
                 DatafeedSearchTelemetry.NOOP,
+                null,
                 enrichProjectRoutingFailure(responseHeaderPreservingListener, effectiveDatafeedConfig).delegateFailure(
                     (l, dataExtractorFactory) -> isDateNanos(
                         previewClient,

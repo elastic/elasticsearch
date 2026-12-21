@@ -34,7 +34,9 @@ import org.elasticsearch.xpack.core.ml.job.messages.Messages;
 import org.elasticsearch.xpack.ml.datafeed.DatafeedTimingStatsReporter;
 import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractor;
 import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractorFactory;
+import org.elasticsearch.xpack.ml.notifications.AnomalyDetectionAuditor;
 import org.junit.Before;
+import org.mockito.ArgumentCaptor;
 
 import java.time.Duration;
 import java.util.ArrayList;
@@ -44,6 +46,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
 
+import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
@@ -51,8 +54,11 @@ import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
 import static org.hamcrest.Matchers.sameInstance;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 public class EsqlDataExtractorFactoryTests extends ESTestCase {
@@ -373,7 +379,7 @@ public class EsqlDataExtractorFactoryTests extends ESTestCase {
         assertThat(factory.projection().columns(), equalTo(needed));
         assertThat(runner.queries, equalTo(List.of(EsqlColumnProjection.describeQuery(ESQL_QUERY, 3))));
         assertThat(runner.params, equalTo(EsqlColumnProjection.describeParams(needed)));
-        assertThat(((EsqlDataExtractor) factory.newExtractor(0L, 1000L)).getContext().projection(), equalTo(factory.projection()));
+        assertThat(factory.newEsqlExtractor(0L, 1000L).getContext().projection(), equalTo(factory.projection()));
     }
 
     public void testCreateShouldNotProjectWhenANeededColumnIsMissingFromTheOutput() {
@@ -423,6 +429,44 @@ public class EsqlDataExtractorFactoryTests extends ESTestCase {
                 "host.name"
             )
         );
+    }
+
+    public void testCreateShouldAuditAWarningWhenANeededColumnIsMissingFromTheOutput() {
+        StubRunner runner = new StubRunner(
+            describeResponse(
+                row(TIME_FIELD, "date", "time", TIME_FIELD, "mapped", null),
+                row("bytes", "long", "numeric", "bytes", "mapped", null),
+                row("message", "keyword", "attribute", "message", "mapped", null)
+            )
+        );
+        AnomalyDetectionAuditor auditor = mock(AnomalyDetectionAuditor.class);
+
+        createFactory(
+            runner,
+            buildDatafeed("datafeed-1", "job-1", null, null),
+            buildJobWithFields("job-1", "bytes", "host.name"),
+            null,
+            auditor
+        );
+
+        ArgumentCaptor<String> message = ArgumentCaptor.forClass(String.class);
+        verify(auditor).warning(eq("job-1"), message.capture());
+        assertThat(message.getValue(), allOf(containsString("host.name"), containsString("without a KEEP projection")));
+    }
+
+    public void testCreateShouldNotAuditWhenEveryNeededColumnIsInTheOutput() {
+        StubRunner runner = new StubRunner(
+            describeResponse(
+                row(TIME_FIELD, "date", "time", TIME_FIELD, "mapped", null),
+                row("bytes", "long", "numeric", "bytes", "mapped", null),
+                row("message", "keyword", "attribute", "message", "mapped", null)
+            )
+        );
+        AnomalyDetectionAuditor auditor = mock(AnomalyDetectionAuditor.class);
+
+        createFactory(runner, buildDatafeed("datafeed-1", "job-1", null, null), buildJobWithFields("job-1", "bytes", null), null, auditor);
+
+        verifyNoInteractions(auditor);
     }
 
     public void testCreateShouldNotLogUnprojectedFallbackWhenProjectionIsActive() {
@@ -610,6 +654,16 @@ public class EsqlDataExtractorFactoryTests extends ESTestCase {
     }
 
     private EsqlDataExtractorFactory createFactory(StubRunner runner, DatafeedConfig datafeed, Job job, QueryBuilder extraFilters) {
+        return createFactory(runner, datafeed, job, extraFilters, null);
+    }
+
+    private EsqlDataExtractorFactory createFactory(
+        StubRunner runner,
+        DatafeedConfig datafeed,
+        Job job,
+        QueryBuilder extraFilters,
+        AnomalyDetectionAuditor auditor
+    ) {
         AtomicReference<DataExtractorFactory> onResponse = new AtomicReference<>();
         AtomicReference<Exception> onFailure = new AtomicReference<>();
         EsqlDataExtractorFactory.create(
@@ -619,6 +673,7 @@ public class EsqlDataExtractorFactoryTests extends ESTestCase {
             job,
             timingStatsReporter,
             extraFilters,
+            auditor,
             ActionListener.wrap(onResponse::set, onFailure::set)
         );
         assertThat(onFailure.get(), nullValue());
@@ -644,6 +699,7 @@ public class EsqlDataExtractorFactoryTests extends ESTestCase {
             datafeed,
             job,
             timingStatsReporter,
+            null,
             null,
             ActionListener.wrap(onResponse::set, onFailure::set)
         );

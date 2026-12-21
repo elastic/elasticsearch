@@ -491,6 +491,7 @@ public class TransportStartDatafeedAction extends TransportMasterNodeAction<Star
             // Fake DatafeedTimingStatsReporter that does not have access to results index
             new DatafeedTimingStatsReporter(new DatafeedTimingStats(job.getId()), (ts, refreshPolicy, listener1) -> {}),
             DatafeedSearchTelemetry.NOOP,
+            null,
             ActionListener.wrap(
                 unused -> persistentTasksService.sendStartRequest(
                     MlTasks.datafeedTaskId(params.getDatafeedId()),

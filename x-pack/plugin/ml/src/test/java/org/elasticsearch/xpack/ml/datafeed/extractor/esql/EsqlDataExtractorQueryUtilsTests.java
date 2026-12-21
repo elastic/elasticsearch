@@ -33,7 +33,16 @@ public class EsqlDataExtractorQueryUtilsTests extends ESTestCase {
     }
 
     public void testWindowQueryAppendsLimitWithoutSort() {
-        assertThat(EsqlDataExtractorQueryUtils.buildWindowQuery("FROM x"), equalTo("FROM x\n| LIMIT 10000"));
+        assertThat(EsqlDataExtractorQueryUtils.buildWindowQuery("FROM x", EsqlColumnProjection.NONE), equalTo("FROM x\n| LIMIT 10000"));
+    }
+
+    public void testWindowQueryWithProjectionShouldKeepTheColumnsBeforeTheCapWithoutSort() {
+        EsqlColumnProjection projection = new EsqlColumnProjection(List.of("@timestamp", "bytes"));
+
+        assertThat(
+            EsqlDataExtractorQueryUtils.buildWindowQuery("FROM x", projection),
+            equalTo("FROM x\n| KEEP ??keepColumn0, ??keepColumn1\n| LIMIT 10000")
+        );
     }
 
     public void testOrderedQueryShouldAlwaysAppendTimeSortThenCap() {

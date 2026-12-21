@@ -1,0 +1,5 @@
+area: Snapshot/Restore
+issues: []
+pr: 171353
+summary: Verify Azure uploads with CRC-64
+type: enhancement

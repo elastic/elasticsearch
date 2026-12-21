@@ -19,7 +19,7 @@ import org.elasticsearch.action.admin.cluster.snapshots.clone.CloneSnapshotReque
 import org.elasticsearch.action.admin.cluster.snapshots.create.CreateSnapshotRequest;
 import org.elasticsearch.action.admin.cluster.snapshots.delete.DeleteSnapshotRequest;
 import org.elasticsearch.action.support.ContextPreservingActionListener;
-import org.elasticsearch.action.support.GroupedActionListener;
+import org.elasticsearch.action.support.RefCountingListener;
 import org.elasticsearch.action.support.RefCountingRunnable;
 import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.cluster.ClusterChangedEvent;
@@ -56,6 +56,7 @@ import org.elasticsearch.common.ReferenceDocs;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.UUIDs;
 import org.elasticsearch.common.collect.ImmutableOpenMap;
+import org.elasticsearch.common.collect.Iterators;
 import org.elasticsearch.common.component.AbstractLifecycleComponent;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
@@ -66,8 +67,11 @@ import org.elasticsearch.common.util.concurrent.AbstractRunnable;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.common.util.concurrent.ListenableFuture;
+import org.elasticsearch.common.util.concurrent.ThrottledIterator;
 import org.elasticsearch.core.Assertions;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.Releasable;
+import org.elasticsearch.core.Releasables;
 import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.core.Tuple;
@@ -108,9 +112,8 @@ import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
-import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
@@ -558,10 +561,9 @@ public final class SnapshotsService extends AbstractLifecycleComponent implement
                             .putCustom(SnapshotsInProgress.TYPE, snapshots.withAddedEntry(newEntry))
                             .build();
                         batchExecutionContext.taskContexts().getFirst().success(() -> {
-                            repositoryDataRef.close();
                             logger.info("snapshot clone [{}] started", snapshot);
                             addSnapshotFinalizationListener(snapshot, l.map(ignored -> null));
-                            createShardCloneEntries(newEntry);
+                            createShardCloneEntries(newEntry, repositoryDataRef, repositoryData);
                         });
                         return updatedState;
                     })
@@ -574,267 +576,293 @@ public final class SnapshotsService extends AbstractLifecycleComponent implement
     /// work.
     ///
     /// @param cloneEntry Newly-created clone operation in the cluster state, containing no shard-level work yet.
-    private void createShardCloneEntries(SnapshotsInProgress.Entry cloneEntry) {
+    /// @param previousRepositoryDataRef Previous claim on fresh `RepositoryData`, to be kept alive to avoid re-reading.
+    /// @param previousSafeRepositoryData The `RepositoryData` against which the clone operation was created.
+    private void createShardCloneEntries(
+        SnapshotsInProgress.Entry cloneEntry,
+        Releasable previousRepositoryDataRef,
+        RepositoryData previousSafeRepositoryData
+    ) {
         final Collection<IndexId> indices = cloneEntry.indices().values();
         final SnapshotId sourceSnapshot = cloneEntry.source();
         final Snapshot targetSnapshot = cloneEntry.snapshot();
 
-        final Executor executor = threadPool.executor(ThreadPool.Names.SNAPSHOT);
-        // Exception handler for IO exceptions with loading index and repo metadata
-        final Consumer<Exception> onFailure = e -> {
-            initializingClones.remove(targetSnapshot);
-            logger.info(() -> "Failed to start snapshot clone [" + cloneEntry + "]", e);
-            removeFailedSnapshotFromClusterState(targetSnapshot, e, null, UpdatedShardGenerations.EMPTY);
-        };
+        final AtomicReference<Repository> repositoryRef = new AtomicReference<>();
+        final AtomicReference<SnapshotEncryptedData> snapshotEncryptedDataRef = new AtomicReference<>();
+        final List<Tuple<IndexId, Integer>> shardCounts = new ArrayList<>(indices.size());
+
+        SubscribableListener
+
+            .newForked(l -> {
+                // The existence of the clone entry prevents the removal of the repository, and we're still on the master thread here.
+                // Nonetheless we can still technically encounter a missing repository if we failed over to another node that aborted the
+                // clone and then removed the repository before we got as far as running this.
+                repositoryRef.set(repositoriesService.repository(cloneEntry.projectId(), cloneEntry.repository()));
+                l.onResponse(null);
+            })
+
+            .<Void>andThen(l -> {
+                try (var listeners = new RefCountingListener(l)) {
+                    // in parallel: check `SnapshotInfo` for any shard failures, and load the shard counts from `IndexMetadata`.
+                    repositoryRef.get().getSnapshotInfo(sourceSnapshot, listeners.acquire().map(snapshotInfo -> {
+                        if (SnapshotEncryptedData.FEATURE_FLAG.isEnabled()) {
+                            if (snapshotInfo.encryptedDataType() != null) {
+                                snapshotEncryptedDataRef.set(
+                                    new SnapshotEncryptedData(
+                                        snapshotInfo.encryptedDataType(),
+                                        // Password not needed since already encrypted, only metadata needed (id and type) to know how to
+                                        // decrypt
+                                        null,
+                                        snapshotInfo.encryptedDataPasswordId()
+                                    )
+                                );
+                            }
+                        } else if (snapshotInfo.hasEncryptedData()) {
+                            throw new SnapshotException(
+                                targetSnapshot,
+                                "Can't clone snapshot ["
+                                    + sourceSnapshot
+                                    + "] because it contains encrypted data, which this cluster does not support"
+                            );
+                        }
+
+                        for (IndexId indexId : indices) {
+                            if (RestoreService.failed(snapshotInfo, indexId.getName())) {
+                                throw new SnapshotException(
+                                    targetSnapshot,
+                                    "Can't clone index ["
+                                        + indexId
+                                        + "] because its snapshot in ["
+                                        + sourceSnapshot
+                                        + "] was not successful."
+                                );
+                            }
+                        }
+
+                        return null;
+                    }));
+
+                    final var executor = threadPool.executor(ThreadPool.Names.SNAPSHOT);
+                    ThrottledIterator.run(
+                        Iterators.failFast(indices.iterator(), listeners::isFailing),
+                        (ref, indexId) -> executor.execute(
+                            ActionRunnable.run(ActionListener.releaseBefore(ref, listeners.acquire()), () -> {
+                                final var shardCount = repositoryRef.get()
+                                    // ok to use previousSafeRepositoryData here: the index metadata can only fail to load if
+                                    // sourceSnapshot was removed, which requires a master failover that fails this clone anyway
+                                    .getSnapshotIndexMetaData(previousSafeRepositoryData, sourceSnapshot, indexId)
+                                    .getNumberOfShards();
+                                synchronized (shardCounts) {
+                                    shardCounts.add(Tuple.tuple(indexId, shardCount));
+                                }
+                            })
+                        ),
+                        threadPool.info(ThreadPool.Names.SNAPSHOT).getMax(),
+                        () -> {}
+                    );
+                }
+            })
+
+            .<Void>andThen(l -> submitInitializeCloneRequest(cloneEntry, snapshotEncryptedDataRef.get(), shardCounts, l))
+
+            .addListener(
+                ActionListener.releaseBefore(
+                    Releasables.wrap(previousRepositoryDataRef, () -> initializingClones.remove(targetSnapshot)),
+                    new ActionListener<>() {
+                        @Override
+                        public void onResponse(Void unused) {
+                            logger.debug(() -> "Initialized clone [" + cloneEntry + "]");
+                        }
+
+                        @Override
+                        public void onFailure(Exception e) {
+                            logger.info(() -> "Failed to initialize snapshot clone [" + cloneEntry + "]", e);
+                            removeFailedSnapshotFromClusterState(targetSnapshot, e, null, UpdatedShardGenerations.EMPTY);
+                        }
+                    }
+                )
+            );
+    }
+
+    private void submitInitializeCloneRequest(
+        SnapshotsInProgress.Entry cloneEntry,
+        SnapshotEncryptedData snapshotEncryptedData,
+        List<Tuple<IndexId, Integer>> shardCounts,
+        ActionListener<Void> listener
+    ) {
+        final var projectId = cloneEntry.snapshot().getProjectId();
+        final var repositoryName = cloneEntry.repository();
+        final var cloneDescription = Strings.format("start snapshot clone [%s] from [%s]", cloneEntry.snapshot(), cloneEntry.source());
 
         final Repository repository;
         try {
             repository = repositoriesService.repository(cloneEntry.projectId(), cloneEntry.repository());
         } catch (Exception e) {
-            // The existence of the clone entry prevents the removal of the repository, and we're still on the master thread here.
-            // Nonetheless we can still technically encounter a missing repository if we failed over to another node that aborted the clone
-            // and then removed the repository before we got as far as running this.
-            onFailure.accept(e);
+            listener.onFailure(e);
             return;
         }
 
-        // 1. step, load SnapshotInfo to make sure that source snapshot was successful for the indices we want to clone
-        // TODO: we could skip this step for snapshots with state SUCCESS
-        final ListenableFuture<SnapshotInfo> snapshotInfoListener = new ListenableFuture<>();
-        repository.getSnapshotInfo(sourceSnapshot, snapshotInfoListener);
+        repositoryDataMasterServiceCache.acquire(
+            repository,
+            EsExecutors.DIRECT_EXECUTOR_SERVICE,
+            listener.delegateFailureAndWrap((l, repositoryDataRef) -> {
 
-        final ListenableFuture<Collection<Tuple<IndexId, Integer>>> allShardCountsListener = new ListenableFuture<>();
-        final GroupedActionListener<Tuple<IndexId, Integer>> shardCountListener = new GroupedActionListener<>(
-            indices.size(),
-            allShardCountsListener
-        );
-        snapshotInfoListener.addListener(ActionListener.wrap(snapshotInfo -> {
-            if (SnapshotEncryptedData.FEATURE_FLAG.isEnabled() == false && snapshotInfo.hasEncryptedData()) {
-                throw new SnapshotException(
-                    targetSnapshot,
-                    "Can't clone snapshot [" + sourceSnapshot + "] because it contains encrypted data, which this cluster does not support"
-                );
-            }
-            for (IndexId indexId : indices) {
-                if (RestoreService.failed(snapshotInfo, indexId.getName())) {
-                    throw new SnapshotException(
-                        targetSnapshot,
-                        "Can't clone index [" + indexId + "] because its snapshot was not successful."
-                    );
-                }
-            }
-            // 2. step, load the number of shards we have in each index to be cloned from the index metadata.
-            repository.getRepositoryData(
-                EsExecutors.DIRECT_EXECUTOR_SERVICE, // TODO contemplate threading here, do we need to fork, see #101445?
-                ActionListener.wrap(repositoryData -> {
-                    for (IndexId index : indices) {
-                        executor.execute(ActionRunnable.supply(shardCountListener, () -> {
-                            final IndexMetadata metadata = repository.getSnapshotIndexMetaData(repositoryData, sourceSnapshot, index);
-                            return Tuple.tuple(index, metadata.getNumberOfShards());
-                        }));
+                class InitializeCloneTask implements ClusterStateTaskListener {
+                    @Override
+                    public void onFailure(Exception e) {
+                        repositoryDataRef.close();
+                        l.onFailure(e);
                     }
-                }, onFailure)
-            );
-        }, onFailure));
 
-        // 3. step, we have all the shard counts, now update the cluster state to have clone jobs in the snap entry
-        allShardCountsListener.addListener(
-            ActionListener.wrap(counts -> executeConsistentStateUpdate(repository, repoData -> new ClusterStateUpdateTask() {
+                    ClusterState execute(ClusterStateTaskExecutor.TaskContext<InitializeCloneTask> taskContext, ClusterState currentState) {
+                        final var repositoryData = repositoryDataRef.getIfAvailable(
+                            SnapshotsServiceUtils.getRepositoryMetadataSafe(repositoryName, currentState.projectState(projectId).metadata())
+                        );
 
-                private SnapshotsInProgress.Entry updatedEntry;
+                        if (repositoryData == null) {
+                            taskContext.success(() -> {
+                                repositoryDataRef.close();
+                                submitInitializeCloneRequest(cloneEntry, snapshotEncryptedData, shardCounts, l);
+                            });
+                            return currentState;
+                        }
 
-                @Override
-                public ClusterState execute(ClusterState currentState) {
-                    final SnapshotsInProgress snapshotsInProgress = SnapshotsInProgress.get(currentState);
-                    final ProjectId projectId = cloneEntry.projectId();
-                    final String repoName = cloneEntry.repository();
-                    final List<SnapshotsInProgress.Entry> existingEntries = snapshotsInProgress.forRepo(projectId, repoName);
-                    final List<SnapshotsInProgress.Entry> updatedEntries = new ArrayList<>(existingEntries.size());
-                    final String localNodeId = currentState.nodes().getLocalNodeId();
-                    final ShardGenerations shardGenerations = repoData.shardGenerations();
-                    for (SnapshotsInProgress.Entry existing : existingEntries) {
-                        if (cloneEntry.snapshot().getSnapshotId().equals(existing.snapshot().getSnapshotId())) {
-                            final ImmutableOpenMap.Builder<RepositoryShardId, ShardSnapshotStatus> clonesBuilder = ImmutableOpenMap
-                                .builder();
-                            final boolean readyToExecute = SnapshotDeletionsInProgress.get(currentState)
-                                .hasExecutingDeletion(projectId, repoName) == false;
-                            final InFlightShardSnapshotStates inFlightShardStates;
-                            if (readyToExecute) {
-                                inFlightShardStates = InFlightShardSnapshotStates.forEntries(
-                                    snapshotsInProgress.forRepo(projectId, repoName)
-                                );
-                            } else {
-                                // no need to compute these, we'll mark all shards as queued anyway because we wait for the delete
-                                inFlightShardStates = null;
-                            }
-                            for (Tuple<IndexId, Integer> count : counts) {
-                                for (int shardId = 0; shardId < count.v2(); shardId++) {
-                                    final RepositoryShardId repoShardId = new RepositoryShardId(count.v1(), shardId);
-                                    final String indexName = repoShardId.indexName();
-                                    if (readyToExecute == false || inFlightShardStates.isActive(indexName, shardId)) {
-                                        clonesBuilder.put(repoShardId, ShardSnapshotStatus.UNASSIGNED_QUEUED);
-                                    } else {
-                                        clonesBuilder.put(
-                                            repoShardId,
-                                            new ShardSnapshotStatus(
-                                                localNodeId,
-                                                inFlightShardStates.generationForShard(repoShardId.index(), shardId, shardGenerations)
-                                            )
-                                        );
-                                    }
+                        final SnapshotsInProgress snapshotsInProgress = SnapshotsInProgress.get(currentState);
+                        final List<SnapshotsInProgress.Entry> existingEntries = snapshotsInProgress.forRepo(projectId, repositoryName);
+                        final List<SnapshotsInProgress.Entry> updatedEntries = new ArrayList<>(existingEntries.size());
+
+                        if (extractCloneEntry(existingEntries, updatedEntries) == false) {
+                            // The clone may be deleted before it is fully populated. Or it could be an extremely unlikely corner case
+                            // of master failing over between starting the clone and starting shard clones.
+                            throw new SnapshotException(
+                                repositoryName,
+                                cloneEntry.snapshot().getSnapshotId(),
+                                "clone removed before initialization",
+                                null
+                            );
+                        }
+
+                        // If the clone isn't marked as initializing any more then it was either removed during master failovers (hence
+                        // extractCloneEntry() returns `false`) or this local node is running a failure path and thus won't be here at all.
+                        assert initializingClones.contains(cloneEntry.snapshot());
+
+                        final var localNodeId = currentState.nodes().getLocalNodeId();
+                        final var shardGenerations = repositoryData.shardGenerations();
+                        final ImmutableOpenMap.Builder<RepositoryShardId, ShardSnapshotStatus> clonesBuilder = ImmutableOpenMap.builder();
+                        final boolean readyToExecute = SnapshotDeletionsInProgress.get(currentState)
+                            .hasExecutingDeletion(projectId, repositoryName) == false;
+                        final InFlightShardSnapshotStates inFlightShardStates;
+                        if (readyToExecute) {
+                            inFlightShardStates = InFlightShardSnapshotStates.forEntries(
+                                snapshotsInProgress.forRepo(projectId, repositoryName)
+                            );
+                        } else {
+                            // no need to compute these, we'll mark all shards as queued anyway because we wait for the delete
+                            inFlightShardStates = null;
+                        }
+                        for (final var count : shardCounts) {
+                            for (int shardId = 0; shardId < count.v2(); shardId++) {
+                                final RepositoryShardId repoShardId = new RepositoryShardId(count.v1(), shardId);
+                                final String indexName = repoShardId.indexName();
+                                if (readyToExecute == false || inFlightShardStates.isActive(indexName, shardId)) {
+                                    clonesBuilder.put(repoShardId, ShardSnapshotStatus.UNASSIGNED_QUEUED);
+                                } else {
+                                    clonesBuilder.put(
+                                        repoShardId,
+                                        new ShardSnapshotStatus(
+                                            localNodeId,
+                                            inFlightShardStates.generationForShard(repoShardId.index(), shardId, shardGenerations)
+                                        )
+                                    );
                                 }
                             }
-                            updatedEntry = cloneEntry.withClones(clonesBuilder.build());
-                        } else {
-                            updatedEntries.add(existing);
                         }
-                    }
-                    if (updatedEntry != null) {
+                        final var updatedEntry = cloneEntry.withClones(clonesBuilder.build());
+
                         // Move the now ready to execute clone operation to the back of the snapshot operations order because its
                         // shard snapshot state was based on all previous existing operations in progress
                         // TODO: If we could eventually drop the snapshot clone init phase we don't need this any longer
                         updatedEntries.add(updatedEntry);
-                        final ClusterState updatedState = SnapshotsServiceUtils.updateWithSnapshots(
-                            currentState,
-                            snapshotsInProgress.createCopyWithUpdatedEntriesForRepo(projectId, repoName, updatedEntries),
-                            null
-                        );
-                        final SnapshotInfo source = snapshotInfoListener.result();
-                        if (SnapshotEncryptedData.FEATURE_FLAG.isEnabled() == false || source.encryptedDataType() == null) {
-                            return updatedState;
-                        }
-                        // Password not needed since it's already encrypted, only metadata needed (id and type) to know how to decrypt
-                        final var encryptedData = new SnapshotEncryptedData(
-                            source.encryptedDataType(),
-                            null,
-                            source.encryptedDataPasswordId()
-                        );
-                        return ClusterState.builder(updatedState)
-                            .putCustom(
-                                SnapshotsInProgressEncryptedData.TYPE,
-                                SnapshotsInProgressEncryptedData.get(updatedState)
-                                    .withAddedEntries(Map.of(cloneEntry.snapshot(), encryptedData))
+                        final var updatedState = maybeAddSnapshotEncryptedData(
+                            SnapshotsServiceUtils.updateWithSnapshots(
+                                currentState,
+                                snapshotsInProgress.createCopyWithUpdatedEntriesForRepo(projectId, repositoryName, updatedEntries),
+                                null
                             )
-                            .build();
+                        );
+
+                        taskContext.success(() -> {
+                            repositoryDataRef.close();
+                            ActionListener.completeWith(l, () -> {
+                                // NB this can still throw, e.g. master failover removes clone and the other master also deregisters the
+                                // repository while this callback is still executing. But that's fine, this work all ultimately fails with
+                                // no visible effect.
+                                final Snapshot target = updatedEntry.snapshot();
+                                final SnapshotId sourceSnapshot = updatedEntry.source();
+                                for (final var indexClone : updatedEntry.shardSnapshotStatusByRepoShardId().entrySet()) {
+                                    final RepositoryShardId repoShardId = indexClone.getKey();
+                                    final ShardSnapshotStatus shardStatusBefore = indexClone.getValue();
+                                    if (shardStatusBefore.state() == ShardState.INIT) {
+                                        runReadyShardClone(target, sourceSnapshot, shardStatusBefore, repoShardId);
+                                    } else if (shardStatusBefore.state() == ShardState.ABORTED) {
+                                        createAndSubmitRequestToUpdateSnapshotState(
+                                            target,
+                                            null,
+                                            repoShardId,
+                                            new ShardSnapshotStatus(
+                                                shardStatusBefore.nodeId(),
+                                                ShardState.FAILED,
+                                                shardStatusBefore.generation(),
+                                                shardStatusBefore.reason()
+                                            ),
+                                            failedShardCloneUpdateListener(sourceSnapshot, target.getSnapshotId(), repoShardId)
+                                        );
+                                    }
+                                }
+                                return null;
+                            });
+                        });
+                        return updatedState;
                     }
-                    return currentState;
-                }
 
-                @Override
-                public void onFailure(Exception e) {
-                    initializingClones.remove(targetSnapshot);
-                    logger.info(() -> "Failed to start snapshot clone [" + cloneEntry + "]", e);
-                    failAllListenersOnMasterFailOver(e);
-                }
-
-                @Override
-                public void clusterStateProcessed(ClusterState oldState, ClusterState newState) {
-                    initializingClones.remove(targetSnapshot);
-                    if (updatedEntry != null) {
-                        final Snapshot target = updatedEntry.snapshot();
-                        final SnapshotId sourceSnapshot = updatedEntry.source();
-                        for (Map.Entry<RepositoryShardId, ShardSnapshotStatus> indexClone : updatedEntry.shardSnapshotStatusByRepoShardId()
-                            .entrySet()) {
-                            final RepositoryShardId repoShardId = indexClone.getKey();
-                            final ShardSnapshotStatus shardStatusBefore = indexClone.getValue();
-                            if (shardStatusBefore.state() == ShardState.INIT) {
-                                runReadyShardClone(target, sourceSnapshot, shardStatusBefore, repoShardId, repository);
-                            } else if (shardStatusBefore.state() == ShardState.ABORTED) {
-                                createAndSubmitRequestToUpdateSnapshotState(
-                                    target,
-                                    null,
-                                    repoShardId,
-                                    new ShardSnapshotStatus(
-                                        shardStatusBefore.nodeId(),
-                                        ShardState.FAILED,
-                                        shardStatusBefore.generation(),
-                                        shardStatusBefore.reason()
-                                    ),
-                                    failedShardCloneUpdateListener(sourceSnapshot, target.getSnapshotId(), repoShardId)
-                                );
+                    private boolean extractCloneEntry(
+                        List<SnapshotsInProgress.Entry> existingEntries,
+                        List<SnapshotsInProgress.Entry> updatedEntries
+                    ) {
+                        boolean found = false;
+                        for (final var existingEntry : existingEntries) {
+                            if (cloneEntry.snapshot().getSnapshotId().equals(existingEntry.snapshot().getSnapshotId())) {
+                                found = true;
+                            } else {
+                                updatedEntries.add(existingEntry);
                             }
                         }
-                    } else {
-                        // The clone maybe deleted before it is fully populated. Or it could be an extremely unlikely corner case
-                        // of master failing over between starting the clone and starting shard clones.
-                        logger.info("Did not find expected clone entry [{}] in the cluster state", cloneEntry);
+                        return found;
+                    }
+
+                    private ClusterState maybeAddSnapshotEncryptedData(ClusterState clusterState) {
+                        if (snapshotEncryptedData == null) {
+                            return clusterState;
+                        } else {
+                            return ClusterState.builder(clusterState)
+                                .putCustom(
+                                    SnapshotsInProgressEncryptedData.TYPE,
+                                    SnapshotsInProgressEncryptedData.get(clusterState)
+                                        .withAddedEntries(Map.of(cloneEntry.snapshot(), snapshotEncryptedData))
+                                )
+                                .build();
+                        }
                     }
                 }
 
-                @Override
-                public String toString() {
-                    return Strings.format("start snapshot clone [%s] from [%s]", updatedEntry.snapshot(), updatedEntry.source());
-                }
-            }, "start snapshot clone", onFailure), onFailure)
-        );
-    }
-
-    /**
-     * Execute a cluster state update with a consistent view of the current {@link RepositoryData}. The {@link ClusterState} passed to the
-     * task generated through {@code createUpdateTask} is guaranteed to point at the same state for this repository as the did the state
-     * at the time the {@code RepositoryData} was loaded.
-     * This allows for operations on the repository that need a consistent view of both the cluster state and the repository contents at
-     * one point in time like for example, checking if a snapshot is in the repository before adding the delete operation for it to the
-     * cluster state.
-     *
-     * @param repository       repository to execute update for
-     * @param createUpdateTask function to supply cluster state update task
-     * @param source           the source of the cluster state update task
-     * @param onFailure        error handler invoked on failure to get a consistent view of the current {@link RepositoryData}
-     */
-    private void executeConsistentStateUpdate(
-        Repository repository,
-        Function<RepositoryData, ClusterStateUpdateTask> createUpdateTask,
-        String source,
-        Consumer<Exception> onFailure
-    ) {
-        final RepositoryMetadata repositoryMetadataStart = repository.getMetadata();
-        repository.getRepositoryData(
-            // Listener is lightweight, only submits a cluster state update task, no need to fork
-            EsExecutors.DIRECT_EXECUTOR_SERVICE,
-            ActionListener.wrap(repositoryData -> {
-                final ClusterStateUpdateTask updateTask = createUpdateTask.apply(repositoryData);
-                submitUnbatchedTask(source, new ClusterStateUpdateTask(updateTask.priority(), updateTask.timeout()) {
-
-                    private boolean executedTask = false;
-
-                    @Override
-                    public ClusterState execute(ClusterState currentState) throws Exception {
-                        // Comparing the full metadata here on purpose instead of simply comparing the safe generation.
-                        // If the safe generation has changed, then we have to reload repository data and start over.
-                        // If the pending generation has changed we are in the midst of a write operation and might pick up the
-                        // updated repository data and state on the retry. We don't want to wait for the write to finish though
-                        // because it could fail for any number of reasons so we just retry instead of waiting on the cluster state
-                        // to change in any form.
-                        final ProjectMetadata projectMetadata = currentState.metadata().getProject(repository.getProjectId());
-                        if (repositoryMetadataStart.equals(
-                            RepositoriesMetadata.get(projectMetadata).repository(repository.getMetadata().name())
-                        )) {
-                            executedTask = true;
-                            return updateTask.execute(currentState);
-                        }
-                        return currentState;
-                    }
-
-                    @Override
-                    public void onFailure(Exception e) {
-                        if (executedTask) {
-                            updateTask.onFailure(e);
-                        } else {
-                            onFailure.accept(e);
-                        }
-                    }
-
-                    @Override
-                    public void clusterStateProcessed(ClusterState oldState, ClusterState newState) {
-                        if (executedTask) {
-                            updateTask.clusterStateProcessed(oldState, newState);
-                        } else {
-                            executeConsistentStateUpdate(repository, createUpdateTask, source, onFailure);
-                        }
-                    }
-                });
-            }, onFailure)
+                // No batching here, we create a fresh queue each time.
+                clusterService.getMasterService()
+                    .<InitializeCloneTask>createTaskQueue(cloneDescription, Priority.NORMAL, batchExecutionContext -> {
+                        final var taskContext = batchExecutionContext.taskContexts().getFirst();
+                        return taskContext.getTask().execute(taskContext, batchExecutionContext.initialState());
+                    })
+                    .submitTask(cloneDescription, new InitializeCloneTask(), null);
+            })
         );
     }
 
@@ -863,13 +891,7 @@ public final class SnapshotsService extends AbstractLifecycleComponent implement
                 // on a previous master, and nothing else will mark them as FAILED
                 for (Map.Entry<RepositoryShardId, ShardSnapshotStatus> clone : entry.shardSnapshotStatusByRepoShardId().entrySet()) {
                     if (clone.getValue().state() == ShardState.INIT) {
-                        runReadyShardClone(
-                            entry.snapshot(),
-                            entry.source(),
-                            clone.getValue(),
-                            clone.getKey(),
-                            repositoriesService.repository(entry.projectId(), entry.repository())
-                        );
+                        runReadyShardClone(entry.snapshot(), entry.source(), clone.getValue(), clone.getKey());
                     } else if (clone.getValue().state() == ShardState.ABORTED && runningShardClones.add(clone.getKey())) {
                         createAndSubmitRequestToUpdateSnapshotState(
                             entry.snapshot(),
@@ -901,9 +923,9 @@ public final class SnapshotsService extends AbstractLifecycleComponent implement
         Snapshot target,
         SnapshotId sourceSnapshot,
         ShardSnapshotStatus shardStatusBefore,
-        RepositoryShardId repoShardId,
-        Repository repository
+        RepositoryShardId repoShardId
     ) {
+        final Repository repository = repositoriesService.repository(target.getProjectId(), target.getRepository());
         final SnapshotId targetSnapshot = target.getSnapshotId();
         final String localNodeId = clusterService.localNode().getId();
         if (runningShardClones.add(repoShardId)) {

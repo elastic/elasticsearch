@@ -4317,10 +4317,13 @@ public class FileSplitProvider implements SplitProvider {
         PartitionConfig partitionConfig = PartitionConfig.fromConfig(listing.config());
         boolean reducing = isReducingPagedScan(handedContext);
         int walkConcurrency = reducing ? splitDiscoveryConcurrency() : 1;
-        Executor walkExecutor = ExternalIoExecutors.restoring(
-            discoveryFanOutExecutor(requestedExecutor),
-            restorable,
-            handedContext.isCancelled()
+        Executor walkExecutor = ExternalIoExecutors.preserving(
+            ExternalIoExecutors.restoring(discoveryFanOutExecutor(requestedExecutor), restorable, handedContext.isCancelled()),
+            command -> {
+                try (Releasable ignored = ExternalPlanningIo.activate(planningIo)) {
+                    command.run();
+                }
+            }
         );
         try {
             GlobExpander.discoverSurvivorsAsync(

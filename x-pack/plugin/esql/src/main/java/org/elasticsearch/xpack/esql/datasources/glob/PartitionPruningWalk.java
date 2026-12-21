@@ -2146,12 +2146,15 @@ final class PartitionPruningWalk {
                 );
             }
             boolean templateFrontier = templateLayout != null;
-            // Sequential LIMIT (allowSecondProbe == false) probes strictly slot 0 and never speculatively lists a later survivor.
-            int measure = (templateFrontier || allowSecondProbe == false) ? 0 : indexOfFirstShapedDir(dirs);
+            // Measure the first shaped dir so junk dirs like _temporary in slot 0 cannot understate k
+            // and trigger flattening; for sequential LIMIT (allowSecondProbe == false), only reuse the
+            // probe page when that dir is slot 0.
+            int measure = templateFrontier ? 0 : indexOfFirstShapedDir(dirs);
             rethrowIfCancelled(cancelled);
             Releasable firstRes = null;
             Releasable secondRes = null;
-            boolean handedOff = false;
+            boolean firstHandedOff = false;
+            boolean secondHandedOff = false;
             try {
                 StorageProvider.ListingPage firstPage = provider.listObjectsPage(dirs.get(measure), "", true, null);
                 if (firstPage == null) {
@@ -2185,14 +2188,15 @@ final class PartitionPruningWalk {
                     return GlobExpander.WalkSurvivors.flatten();
                 }
                 publish(WalkDiagnostics.StopReason.FINISHED);
+                boolean reuseFirstPage = allowSecondProbe || measure == 0;
                 GlobExpander.WalkSurvivors result = new GlobExpander.WalkSurvivors(
                     List.copyOf(dirs),
                     Set.copyOf(prunedColumns),
                     inferColumnTypes(seenValues, declaredTypes),
                     List.copyOf(prunedDirs),
-                    measure,
-                    firstPage,
-                    firstRes,
+                    reuseFirstPage ? measure : -1,
+                    reuseFirstPage ? firstPage : null,
+                    reuseFirstPage ? firstRes : null,
                     second,
                     secondPage,
                     secondRes,
@@ -2200,11 +2204,15 @@ final class PartitionPruningWalk {
                     templateLayout,
                     false
                 );
-                handedOff = true;
+                firstHandedOff = reuseFirstPage;
+                secondHandedOff = true;
                 return result;
             } finally {
-                if (handedOff == false) {
-                    Releasables.close(firstRes, secondRes);
+                if (firstHandedOff == false) {
+                    Releasables.close(firstRes);
+                }
+                if (secondHandedOff == false) {
+                    Releasables.close(secondRes);
                 }
             }
         }

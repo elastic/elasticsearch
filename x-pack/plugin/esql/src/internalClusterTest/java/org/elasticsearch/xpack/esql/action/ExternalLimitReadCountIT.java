@@ -2177,7 +2177,7 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
     public void testSinglePrefixRewrittenGlobExclusionGuardsStayEager() throws Exception {
         String coordinator = internalCluster().getNodeNames()[0];
 
-        // 1. Multi-axis partial rewrite (month >= 6 still needs walk) stays eager.
+        // 1. Multi-axis partial rewrite (month >= 6 still needs walk) now pages post-walk survivors.
         Path multiDir = createTempDir();
         for (String region : List.of("eu-west", "us-east")) {
             for (int month : List.of(1, 6)) {
@@ -2199,7 +2199,7 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
         try (EsqlQueryResponse r = query(coordinator, "FROM " + multiDs + " | WHERE region == \"us-east\" AND month >= 6 | LIMIT 2")) {
             assertThat(getValuesList(r).size(), equalTo(2));
         }
-        assertThat("partial multi-axis rewrite must stay eager", CountingStorageProvider.listingPages(), equalTo(0L));
+        assertThat("partial multi-axis rewrite pages post-walk survivors", CountingStorageProvider.listingPages(), equalTo(1L));
     }
 
     private RegisteredDataset registerHiveRegionCsvDataset(

@@ -4551,13 +4551,6 @@ public final class GlobExpander {
     }
 
     /**
-     * A folder prune is trusted only when the pruned listing itself detects the pruned-on column as a partition
-     * column. A stray file outside the {@code key=value} structure breaks detection and makes the column a data
-     * column whose values could live anywhere; this check turns that from silently dropped rows into a flat
-     * re-listing. Passes only on the pruned columns; non-pruned column types are verified by
-     * {@link #walkTypesConsistent}.
-     */
-    /**
      * Up-front shadow-widening check before emitting page 1 of a post-walk survivor scan. Rejects when the
      * walk's full column types (including shadow values from pruned subtrees) differ from the query's
      * established partition schema.
@@ -4573,12 +4566,6 @@ public final class GlobExpander {
         return typesConsistent(columnFullTypes, partitionInfo.partitionColumns(), false);
     }
 
-    /**
-     * Proves pruned partition columns on one pre-filter survivor page and returns mergeable per-column
-     * {@link HivePartitionDetector.TypeEvidence} for ordered-delivery validation. Returns {@code null} when a
-     * stray file breaks partition detection on this page. Declared columns are skipped because their type is
-     * fixed by configuration.
-     */
     /**
      * Per-page or accumulated walk validation evidence: raw partition type summaries plus optional Hive
      * key-presence shape ({@code null} for template layouts, whose keys are fixed by the template).
@@ -4680,8 +4667,9 @@ public final class GlobExpander {
     /**
      * Merges one ordered page's {@link WalkPageEvidence} into {@code accumulated}, fails closed if the
      * merged Hive key shape becomes inconsistent, and verifies that every column present in
-     * {@code columnFullTypes} can still converge to its walk type — or equals it strictly when
-     * {@code isOrderedEof} is {@code true}.
+     * {@code columnFullTypes} can still converge to its walk type. Narrower survivor evidence (e.g.
+     * integer survivors when a pruned directory widened the column to keyword) remains valid even at
+     * EOF; only evidence that would widen past {@code columnFullTypes} fails validation.
      */
     public static boolean mergeAndValidateWalkEvidence(
         @Nullable WalkPageEvidence pageEvidence,
@@ -4703,7 +4691,7 @@ public final class GlobExpander {
             if (fullType == null) {
                 continue;
             }
-            if (isOrderedEof ? e.getValue().inferType() != fullType : e.getValue().canConvergeTo(fullType) == false) {
+            if (e.getValue().canConvergeTo(fullType) == false) {
                 return false;
             }
         }
@@ -4743,6 +4731,13 @@ public final class GlobExpander {
         return true;
     }
 
+    /**
+     * A folder prune is trusted only when the pruned listing itself detects the pruned-on column as a partition
+     * column. A stray file outside the {@code key=value} structure breaks detection and makes the column a data
+     * column whose values could live anywhere; this check turns that from silently dropped rows into a flat
+     * re-listing. Passes only on the pruned columns; non-pruned column types are verified by
+     * {@link #walkTypesConsistent}.
+     */
     private static boolean walkPruningProven(Set<String> prunedColumns, @Nullable PartitionMetadata metadata) {
         if (prunedColumns.isEmpty()) {
             return true;
@@ -6515,10 +6510,6 @@ public final class GlobExpander {
     }
 
     /**
-     * Requested {@code _file.*} hints with LIKE automata compiled once for the listing. A pattern that
-     * cannot be compiled is undecidable and keeps every file, matching {@link PartitionValueMatcher}.
-     */
-    /**
      * Returns a predicate matching {@code _file.*} hints in {@code hints}, or {@code null} when no file-metadata
      * hint is present.
      */
@@ -6528,6 +6519,10 @@ public final class GlobExpander {
         return filter.isEmpty() ? null : filter::matches;
     }
 
+    /**
+     * Requested {@code _file.*} hints with LIKE automata compiled once for the listing. A pattern that
+     * cannot be compiled is undecidable and keeps every file, matching {@link PartitionValueMatcher}.
+     */
     private static final class FileMetadataFilter {
         static final FileMetadataFilter NONE = new FileMetadataFilter(List.of(), null);
 

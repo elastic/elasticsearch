@@ -58,6 +58,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalClientException;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalCredentialsExpiredException;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalException;
+import org.elasticsearch.xpack.esql.datasources.spi.ExternalPlanningIo;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
@@ -86,6 +87,7 @@ import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equ
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThan;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThanOrEqual;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.In;
+import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.NotEquals;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
@@ -9864,6 +9866,195 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
             assertTrue(failure.getMessage().contains("partition pruning invariant failed"));
         } finally {
             terminate(io);
+        }
+    }
+
+    public void testPostWalkWalkExecutorPreservesPlanningIo() throws Exception {
+        List<StorageEntry> files = List.of(
+            entry("s3://bucket/logs/year=0/drop.csv"),
+            entry("s3://bucket/logs/year=1/a1.csv"),
+            entry("s3://bucket/logs/year=1/a2.csv"),
+            entry("s3://bucket/logs/year=2/b1.csv"),
+            entry("s3://bucket/logs/year=2/b2.csv")
+        );
+        ListingWalkHarness harness = new ListingWalkHarness(files, 1);
+        AtomicInteger listCalls = new AtomicInteger();
+        AtomicInteger missingPlanningIo = new AtomicInteger();
+        StorageProvider observing = new CountingPagedStorageProvider(harness, new ConcurrentHashMap<>()) {
+            @Override
+            public StorageChildren listChildren(StoragePath prefix, int limit) throws IOException {
+                listCalls.incrementAndGet();
+                if (ExternalPlanningIo.current() == null) {
+                    missingPlanningIo.incrementAndGet();
+                }
+                return super.listChildren(prefix, limit);
+            }
+
+            @Override
+            public StorageProvider.ListingPage listObjectsPage(StoragePath prefix, String glob, boolean recursive, @Nullable String token)
+                throws IOException {
+                listCalls.incrementAndGet();
+                if (ExternalPlanningIo.current() == null) {
+                    missingPlanningIo.incrementAndGet();
+                }
+                return super.listObjectsPage(prefix, glob, recursive, token);
+            }
+        };
+        ExecutorService io = Executors.newFixedThreadPool(2);
+        ExternalPlanningIo planningIo = new ExternalPlanningIo();
+        try (StorageProviderRegistry registry = registry(observing)) {
+            FileSplitProvider provider = provider(registry);
+            String pattern = "s3://bucket/logs/" + "**/*.csv";
+            SourceMetadata meta = new SimpleSourceMetadata(List.of(), "csv", pattern);
+            FileList sample = GlobExpander.truncatedFileListOf(List.of(files.get(1)), pattern);
+            PartitionMetadata schema = new PartitionMetadata(Map.of("year", DataType.INTEGER), Map.of());
+            Expression yearGtZero = new GreaterThan(
+                Source.EMPTY,
+                new FieldAttribute(
+                    Source.EMPTY,
+                    "year",
+                    new EsField("year", DataType.INTEGER, Map.of(), false, EsField.TimeSeriesFieldType.NONE)
+                ),
+                new Literal(Source.EMPTY, 0, DataType.INTEGER),
+                null
+            );
+            SplitDiscoveryContext ctx = new SplitDiscoveryContext(meta, sample, FFW, schema, List.of(yearGtZero)).withPagedListing(true)
+                .withReducingScan(true);
+            PlainActionFuture<SplitDiscoveryResult> first = new PlainActionFuture<>();
+            try (Releasable ignored = ExternalPlanningIo.activate(planningIo)) {
+                provider.discoverSplitsAsync(ctx, io, first);
+            }
+            SplitDiscoveryResult cur = first.actionGet(10, TimeUnit.SECONDS);
+            Releasable fanOut = cur.resume() != null && cur.resume().fanOut() instanceof Releasable r ? r : null;
+            try {
+                while (cur != null && cur.resume() != null) {
+                    ListingResume resume = cur.resume();
+                    Releasables.close(cur.planningReservation());
+                    cur = null;
+                    PlainActionFuture<SplitDiscoveryResult> next = new PlainActionFuture<>();
+                    try (Releasable ignored = ExternalPlanningIo.activate(planningIo)) {
+                        provider.discoverSplitsAsync(ctx.withResume(resume), io, next);
+                    }
+                    cur = next.actionGet(10, TimeUnit.SECONDS);
+                }
+            } finally {
+                Releasables.close(cur != null ? cur.planningReservation() : null, fanOut);
+            }
+            assertTrue("expected walk listing calls on worker threads", listCalls.get() > 0);
+            assertEquals("ExternalPlanningIo must remain active on walk worker threads", 0, missingPlanningIo.get());
+        } finally {
+            terminate(io);
+        }
+    }
+
+    public void testPostWalkPruningNarrowedTypeSucceedsAtEof() throws Exception {
+        // Pruned directory code=0drop widens columnFullTypes to KEYWORD; survivors are integer-only (1, 2).
+        List<StorageEntry> files = List.of(
+            entry("s3://bucket/logs/code=0drop/drop.csv"),
+            entry("s3://bucket/logs/code=1/a1.csv"),
+            entry("s3://bucket/logs/code=1/a2.csv"),
+            entry("s3://bucket/logs/code=2/b.csv")
+        );
+        PartitionConfig partitionConfig = PartitionConfig.fromConfig(FFW);
+        GlobExpander.WalkPageEvidence p1 = GlobExpander.collectWalkPageEvidence(List.of(files.get(1)), partitionConfig, Set.of("code"));
+        GlobExpander.WalkPageEvidence p2 = GlobExpander.collectWalkPageEvidence(List.of(files.get(3)), partitionConfig, Set.of("code"));
+        assertNotNull(p1);
+        assertNotNull(p2);
+        GlobExpander.WalkPageEvidence acc = GlobExpander.WalkPageEvidence.empty();
+        assertTrue(GlobExpander.mergeAndValidateWalkEvidence(p1, acc, Map.of("code", DataType.KEYWORD), false));
+        assertTrue(GlobExpander.mergeAndValidateWalkEvidence(p2, acc, Map.of("code", DataType.KEYWORD), true));
+        assertEquals(DataType.INTEGER, acc.types().get("code").inferType());
+
+        // End-to-end multi-page LIMIT scan: code != "0drop" keeps only integer survivors across EOF.
+        ListingWalkHarness harness = new ListingWalkHarness(files, 1);
+        ExecutorService io = Executors.newFixedThreadPool(2);
+        try (StorageProviderRegistry registry = registry(harness)) {
+            FileSplitProvider provider = provider(registry);
+            String pattern = "s3://bucket/logs/" + "**/*.csv";
+            SourceMetadata meta = new SimpleSourceMetadata(List.of(), "csv", pattern);
+            FileList sample = GlobExpander.truncatedFileListOf(List.of(files.get(1)), pattern);
+            PartitionMetadata schema = new PartitionMetadata(Map.of("code", DataType.KEYWORD), Map.of());
+            Expression codeNeDrop = new NotEquals(
+                Source.EMPTY,
+                new FieldAttribute(
+                    Source.EMPTY,
+                    "code",
+                    new EsField("code", DataType.KEYWORD, Map.of(), false, EsField.TimeSeriesFieldType.NONE)
+                ),
+                new Literal(Source.EMPTY, new BytesRef("0drop"), DataType.KEYWORD),
+                null
+            );
+            SplitDiscoveryContext ctx = new SplitDiscoveryContext(meta, sample, FFW, schema, List.of(codeNeDrop)).withPagedListing(true);
+            List<String> paths = new ArrayList<>();
+            PlainActionFuture<SplitDiscoveryResult> first = new PlainActionFuture<>();
+            provider.discoverSplitsAsync(ctx, io, first);
+            SplitDiscoveryResult cur = first.actionGet(10, TimeUnit.SECONDS);
+            assertNotNull("multi-file integer survivor should page", cur.resume());
+            Releasable fanOut = cur.resume().fanOut() instanceof Releasable r ? r : null;
+            try {
+                while (true) {
+                    collectPaths(cur, paths);
+                    ListingResume resume = cur.resume();
+                    Releasables.close(cur.planningReservation());
+                    cur = null;
+                    if (resume == null) {
+                        break;
+                    }
+                    PlainActionFuture<SplitDiscoveryResult> next = new PlainActionFuture<>();
+                    provider.discoverSplitsAsync(ctx.withResume(resume), io, next);
+                    cur = next.actionGet(10, TimeUnit.SECONDS);
+                }
+            } finally {
+                Releasables.close(cur != null ? cur.planningReservation() : null, fanOut);
+            }
+            assertEquals(3, paths.size());
+        } finally {
+            terminate(io);
+        }
+    }
+
+    public void testPostWalkLimitSkipsJunkDirForProbeWithoutPrimingLaterSlot() throws Exception {
+        // Junk _temporary directory sorts before year=1 and has 1 file, while year=1 has 120 files.
+        // Non-reducing LIMIT (allowSecondProbe == false) must measure year=1 (avoiding flatten) without
+        // pre-priming slot 1's page.
+        List<StorageEntry> files = new ArrayList<>();
+        files.add(entry("s3://bucket/logs/_temporary/marker.csv"));
+        files.add(entry("s3://bucket/logs/year=0/drop.csv"));
+        for (int i = 0; i < 120; i++) {
+            files.add(entry("s3://bucket/logs/year=1/part-" + i + ".csv"));
+        }
+        files.add(entry("s3://bucket/logs/year=2/other.csv"));
+        ListingWalkHarness harness = new ListingWalkHarness(files, 100);
+        ExternalPlanningReservation reservation = new ExternalPlanningReservation(new NoopCircuitBreaker("junk-probe"));
+        try (ExternalPlanningReservation.Run run = reservation.openRun()) {
+            GlobExpander.WalkSurvivors discovery = GlobExpander.discoverSurvivors(
+                harness,
+                StoragePath.of("s3://bucket/logs/" + "**/*.csv").patternPrefix(),
+                "**/*.csv",
+                ExclusionConfig.fromConfig(FFW).compile(),
+                List.of(
+                    new PartitionFilterHintExtractor.PartitionFilterHint(
+                        "year",
+                        PartitionFilterHintExtractor.Operator.GREATER_THAN,
+                        List.of(0)
+                    )
+                ),
+                PartitionConfig.fromConfig(FFW),
+                null,
+                Integer.MAX_VALUE,
+                Integer.MAX_VALUE,
+                () -> false,
+                run,
+                false
+            );
+            try {
+                assertNotNull(discovery);
+                assertFalse("junk _temporary dir in slot 0 must not trigger flatten", discovery.flattenFallback());
+                assertEquals("LIMIT scan must not pre-prime a non-zero probed slot", -1, discovery.probedDirIndex());
+                assertNull("LIMIT scan must not retain a non-zero probed page", discovery.probedPage());
+            } finally {
+                Releasables.close(discovery);
+            }
         }
     }
 }

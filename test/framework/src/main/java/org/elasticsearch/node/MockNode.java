@@ -362,11 +362,11 @@ public class MockNode extends Node {
 
     @Override
     public synchronized boolean awaitClose(long timeout, TimeUnit timeUnit) throws InterruptedException {
-        try {
-            return super.awaitClose(timeout, timeUnit);
-        } finally {
+        if (super.awaitClose(timeout, timeUnit)) {
             IOUtils.closeWhileHandlingException(entitledNodePaths);
+            return true;
         }
+        return false;
     }
 
     /**

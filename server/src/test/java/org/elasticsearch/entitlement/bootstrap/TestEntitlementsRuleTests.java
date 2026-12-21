@@ -1,0 +1,174 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the "Elastic License
+ * 2.0", the "GNU Affero General Public License v3.0 only", and the "Server Side
+ * Public License, v 1"; you may not use this file except in compliance with, at
+ * your election, the "Elastic License 2.0", the "GNU Affero General Public
+ * License v3.0 only", or the "Server Side Public License, v 1".
+ */
+
+package org.elasticsearch.entitlement.bootstrap;
+
+import org.elasticsearch.action.support.ActiveShardCount;
+import org.elasticsearch.common.network.NetworkModule;
+import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.core.IOUtils;
+import org.elasticsearch.entitlement.runtime.policy.PathLookup.BaseDir;
+import org.elasticsearch.indices.IndicesService;
+import org.elasticsearch.node.MockNode;
+import org.elasticsearch.test.CloseableTestClusterWrapper;
+import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.test.InternalTestCluster;
+import org.elasticsearch.test.MockHttpTransport;
+import org.elasticsearch.test.NodeConfigurationSource;
+import org.elasticsearch.threadpool.ThreadPool;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Phaser;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
+
+import static org.elasticsearch.discovery.DiscoveryModule.DISCOVERY_TYPE_SETTING;
+import static org.elasticsearch.entitlement.runtime.policy.PathLookup.BaseDir.DATA;
+import static org.elasticsearch.entitlement.runtime.policy.PathLookup.BaseDir.SHARED_REPO;
+import static org.elasticsearch.env.Environment.PATH_DATA_SETTING;
+import static org.elasticsearch.env.Environment.PATH_HOME_SETTING;
+import static org.elasticsearch.env.Environment.PATH_REPO_SETTING;
+import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
+import static org.hamcrest.Matchers.containsString;
+
+/** Verifies the path grants used by real test nodes throughout shutdown and cleanup. */
+public class TestEntitlementsRuleTests extends ESTestCase {
+    public void testSingleNodeRetainsGrantsUntilShutdownIsConfirmed() throws Exception {
+        assumeTrue("requires test entitlements", TestEntitlementBootstrap.isEnabledForTests());
+        Path unique = createTempDir();
+        Path shared = createTempDir();
+        Settings otherOwner = Settings.builder()
+            .put(PATH_HOME_SETTING.getKey(), createTempDir())
+            .put(PATH_REPO_SETTING.getKey(), shared)
+            .build();
+        Settings settings = Settings.builder()
+            .put(PATH_HOME_SETTING.getKey(), createTempDir())
+            .putList(PATH_REPO_SETTING.getKey(), unique.toString(), shared.toString())
+            .put(NetworkModule.TRANSPORT_TYPE_KEY, getTestTransportType())
+            .put(DISCOVERY_TYPE_SETTING.getKey(), "single-node")
+            .build();
+
+        try (
+            var ignored = TEST_ENTITLEMENTS.addEntitledNodePaths(otherOwner, null);
+            var node = new MockNode(
+                settings,
+                List.of(getTestTransportPlugin(), MockHttpTransport.TestPlugin.class),
+                true,
+                TEST_ENTITLEMENTS.addEntitledNodePaths(settings, null)
+            )
+        ) {
+            node.start();
+            var started = new CountDownLatch(1);
+            // Keep the task alive even after awaitClose interrupts its executor.
+            var finish = new Phaser(2);
+            node.injector().getInstance(ThreadPool.class).generic().execute(() -> {
+                started.countDown();
+                finish.arriveAndAwaitAdvance();
+            });
+            try {
+                safeAwait(started);
+                node.close();
+                assertFalse(node.awaitClose(0, TimeUnit.MILLISECONDS));
+                assertTrue(hasGrant(SHARED_REPO, unique));
+                assertTrue(hasGrant(SHARED_REPO, shared));
+            } finally {
+                finish.arriveAndDeregister();
+                node.close();
+                assertTrue(node.awaitClose(10, TimeUnit.SECONDS));
+            }
+            assertFalse(hasGrant(SHARED_REPO, unique));
+            assertTrue(hasGrant(SHARED_REPO, shared));
+        }
+        assertFalse(hasGrant(SHARED_REPO, shared));
+    }
+
+    public void testClusterRetainsGrantsWhenRemovedNodeHasNotStopped() throws Exception {
+        assumeTrue("requires test entitlements", TestEntitlementBootstrap.isEnabledForTests());
+        Path repo = createTempDir();
+        var cluster = newCluster();
+        try (var ignored = new CloseableTestClusterWrapper(cluster)) {
+            cluster.beforeTest(random());
+            String published = cluster.startNode(nodeSettings());
+            String detached = cluster.startDataOnlyNode(nodeSettings().put(PATH_REPO_SETTING.getKey(), repo).build());
+            assertAcked(
+                cluster.client()
+                    .admin()
+                    .indices()
+                    .prepareCreate("test")
+                    .setSettings(indexSettings(1, 1))
+                    .setWaitForActiveShards(ActiveShardCount.ALL)
+            );
+            var publishedStore = cluster.getInstance(IndicesService.class, published).iterator().next().getShard(0).store();
+            var detachedStore = cluster.getInstance(IndicesService.class, detached).iterator().next().getShard(0).store();
+            publishedStore.incRef();
+            detachedStore.incRef();
+            try {
+                String leak = "Something is leaking index readers or store references";
+                assertThat(expectThrows(IllegalStateException.class, () -> cluster.stopNode(detached)).getMessage(), containsString(leak));
+                assertEquals(1, cluster.size());
+                var failure = expectThrows(IllegalStateException.class, cluster::close);
+                assertThat(failure.getMessage(), containsString(leak));
+                assertEquals("cluster close must attempt both shutdowns", 1, failure.getSuppressed().length);
+                assertThat(failure.getSuppressed()[0].getMessage(), containsString(leak));
+                assertTrue(hasGrant(SHARED_REPO, repo));
+            } finally {
+                IOUtils.close(publishedStore::decRef, detachedStore::decRef);
+            }
+            cluster.close();
+            assertFalse(hasGrant(SHARED_REPO, repo));
+        }
+    }
+
+    public void testClusterKeepsStoppedNodesDataGrantThroughWipe() throws Exception {
+        assumeTrue("requires test entitlements", TestEntitlementBootstrap.isEnabledForTests());
+        Path data = createTempDir();
+        var cluster = newCluster();
+        try (var ignored = new CloseableTestClusterWrapper(cluster)) {
+            cluster.beforeTest(random());
+            String node = cluster.startNode(nodeSettings().put(PATH_DATA_SETTING.getKey(), data));
+            Path marker = Files.createDirectory(data.resolve("marker"));
+            assertTrue(cluster.stopNode(node));
+            assertTrue(hasGrant(DATA, data));
+            cluster.wipePendingDataDirectories();
+            assertFalse(Files.exists(marker));
+            assertTrue(hasGrant(DATA, data));
+        }
+        assertFalse(hasGrant(DATA, data));
+    }
+
+    private static Settings.Builder nodeSettings() {
+        return Settings.builder().put(NetworkModule.TRANSPORT_TYPE_KEY, getTestTransportType());
+    }
+
+    private InternalTestCluster newCluster() {
+        return new InternalTestCluster(
+            randomLong(),
+            createTempDir(),
+            false,
+            true,
+            0,
+            0,
+            "entitled-paths",
+            NodeConfigurationSource.EMPTY,
+            0,
+            "test",
+            List.of(getTestTransportPlugin(), MockHttpTransport.TestPlugin.class),
+            Function.identity(),
+            TEST_ENTITLEMENTS::addEntitledNodePaths
+        );
+    }
+
+    private static boolean hasGrant(BaseDir baseDir, Path path) {
+        String absolutePath = path.toAbsolutePath().normalize().toString();
+        return TestEntitlementBootstrap.testPathLookup().getBaseDirPaths(baseDir).anyMatch(grant -> grant.toString().equals(absolutePath));
+    }
+}

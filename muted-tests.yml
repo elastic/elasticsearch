@@ -49,9 +49,6 @@ tests:
 #  - class: "org.elasticsearch.xpack.esql.**"
 #    method: "test {union_types.MultiIndexIpStringStatsInline *}"
 #    issue: "https://github.com/elastic/elasticsearch/..."
-- class: org.elasticsearch.xpack.stateless.objectstore.AzureMultiProjectObjectStoreIT
-  method: testObjectStoreSeparation
-  issue: https://github.com/elastic/elasticsearch-serverless/issues/6311
 - class: org.elasticsearch.xpack.stateless.cache.SearchCommitPrefetcherIT
   tasks:
   - :x-pack:plugin:stateless:internalClusterTest

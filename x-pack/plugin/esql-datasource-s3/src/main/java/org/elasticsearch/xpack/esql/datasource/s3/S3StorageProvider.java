@@ -101,7 +101,7 @@ import java.util.regex.Pattern;
  * <p>
  * Both clients share the same credentials, region, and endpoint configuration. The Netty
  * jars are bundled with this plugin (classloader-isolated from the server and other plugins)
- * at {@code ${versions.netty}}, matching the pattern used by the inference plugin.
+ * at the {@code netty} version from {@code gradle/libs.versions.toml}, matching the pattern used by the inference plugin.
  * <p>
  * The credential mode is selected by the {@code auth} setting (see {@link S3Configuration}):
  * {@code static_credentials}, {@code federated_identity}, {@code anonymous}, or {@code managed_identity};

@@ -2,10 +2,9 @@
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "description": [
     "Family onboarding checklist for third-party dependencies managed via gradle/libs.versions.toml:",
-    "1. Migrate the family into the catalog (one family per PR, backported to every active branch). Hardcoded duplicates are absorbed by the migration.",
-    "2. Add a package rule BETWEEN the shared catalog defaults and the release-branch disable rules (the last two rules in packageRules, which must stay last because later rules win) with enabled: true, matchFileNames [gradle/libs.versions.toml], matchPackageNames for the family and groupName set to the family name (one PR per family, update type and branch).",
-    "3. Decide versioning semantics: caps via allowedVersions (e.g. Netty < 4.2), treat selected minor bumps as patch via matchUpdateTypes/overrides, group related artifacts (e.g. Jackson incl. annotations), and disable certified artifacts (e.g. BC FIPS).",
-    "4. Add excludes for artifacts that must not move together with the family.",
+    "1. Migrate the family into the catalog (one family per PR, backported to every active branch). Hardcoded duplicates are absorbed by the migration. Use one version.ref per family: every catalog library is managed and Renovate groups libraries sharing a version.ref, so most families need no rule here.",
+    "2. Only for exceptions, add a package rule BETWEEN the shared catalog defaults and the release-branch disable rules (the last two rules in packageRules, which must stay last because later rules win) with matchFileNames [gradle/libs.versions.toml] and matchPackageNames for the family: caps via allowedVersions (e.g. Netty < 4.2), selected minor bumps treated as patch, enabled: false for certified artifacts (e.g. BC FIPS).",
+    "3. Group related artifacts that have different version.refs (e.g. Jackson incl. annotations) by setting the same groupName in a family rule; add excludes for artifacts that must not move together with the family.",
     "Ownership routing is derived automatically (see elastic/elasticsearch-team#5896). Keep PRs neutral: no security labels or CVE details (vulnerabilityAlerts and OSV stay disabled)."
   ],
   "extends": [
@@ -116,10 +115,11 @@
       ]
     },
     {
-      "description": "Shared defaults for catalog-managed dependency families. Does not enable anything; families opt in with their own enabled: true rule placed after these shared rules. Update types without their own rule need a human (no auto-merge label). minimumReleaseAge guards against pulled or compromised releases.",
+      "description": "Shared defaults for catalog-managed dependency families: every library in the catalog is managed, grouped by Renovate via their shared version.ref (one PR per family, update type and branch). Family rules placed after these shared rules only express exceptions (caps, enabled: false). Update types without their own rule need a human (no auto-merge label). minimumReleaseAge guards against pulled or compromised releases.",
       "matchFileNames": [
         "gradle/libs.versions.toml"
       ],
+      "enabled": true,
       "minimumReleaseAge": "1 day",
       "schedule": [
         "at any time"
@@ -180,6 +180,16 @@
         "Team:Core/Infra"
       ],
       "additionalBranchPrefix": "catalog-major-"
+    },
+    {
+      "description": "Netty: capped below 4.2 (4.2 is a separate upgrade to be done manually).",
+      "matchFileNames": [
+        "gradle/libs.versions.toml"
+      ],
+      "matchPackageNames": [
+        "/^io\\.netty:/"
+      ],
+      "allowedVersions": "<4.2"
     },
     {
       "description": "Catalog minor updates are disabled on release branches. Must stay the last catalog rules so family rules cannot re-enable these updates.",

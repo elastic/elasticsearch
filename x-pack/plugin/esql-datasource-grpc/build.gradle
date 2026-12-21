@@ -46,16 +46,16 @@ dependencies {
   }
 
   // Align Netty to the version used by Elasticsearch to address CVEs in older transitive versions
-  implementation "io.netty:netty-buffer:${versions.netty}"
-  implementation "io.netty:netty-codec:${versions.netty}"
-  implementation "io.netty:netty-codec-http:${versions.netty}"
-  implementation "io.netty:netty-codec-http2:${versions.netty}"
-  implementation "io.netty:netty-common:${versions.netty}"
-  implementation "io.netty:netty-handler:${versions.netty}"
-  implementation "io.netty:netty-handler-proxy:${versions.netty}"
-  implementation "io.netty:netty-resolver:${versions.netty}"
-  implementation "io.netty:netty-transport:${versions.netty}"
-  implementation "io.netty:netty-transport-native-unix-common:${versions.netty}"
+  implementation libs.netty.buffer
+  implementation libs.netty.codec
+  implementation libs.netty.codec.http
+  implementation libs.netty.codec.http2
+  implementation libs.netty.common
+  implementation libs.netty.handler
+  implementation libs.netty.handler.proxy
+  implementation libs.netty.resolver
+  implementation libs.netty.transport
+  implementation libs.netty.transport.native.unix.common
 
   // Upgrade gRPC beyond the version declared by flight-core to address CVE-2025-55163
   // Note: 1.79.0 breaks Arrow Flight 18.3.0 due to internal API removal (ReadableBuffer.readBytes)

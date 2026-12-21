@@ -260,6 +260,55 @@ public class CsvBytePathParityTests extends ESTestCase {
         );
     }
 
+    public void testUnpairedSurrogateNullValueFallsBackToCharPath() throws IOException {
+        assertFalse(CsvByteRecordReader.isEligible(optionsWithNullValue("\uD800")));
+        assertFalse(CsvByteRecordReader.isEligible(optionsWithNullValue("\uDC00")));
+        assertFalse(CsvByteRecordReader.isEligible(optionsWithNullValue("a\uD800b")));
+        assertFalse(CsvByteRecordReader.isEligible(optionsWithNullValue("\uDC00\uD800")));
+        assertFalse(CsvByteRecordReader.isEligible(optionsWithNullValue("\uD83D\uDE00\uD800")));
+        assertTrue(CsvByteRecordReader.isEligible(optionsWithNullValue("\uD83D\uDE00")));
+
+        List<DatasetField> schema = List.of(col("id", DataType.LONG), col("kw", DataType.KEYWORD));
+        String csv = "1,?\n2,ok\n";
+        List<List<Object>> rows = assertParity(
+            Map.of("null_value", "\uD800"),
+            schema,
+            null,
+            csv,
+            true,
+            true,
+            0,
+            ErrorPolicy.STRICT,
+            64 * 1024
+        );
+        assertEquals(2, rows.size());
+        assertEquals(1L, rows.get(0).get(0));
+        assertEquals(new BytesRef("?"), rows.get(0).get(1));
+        assertEquals(2L, rows.get(1).get(0));
+        assertEquals(new BytesRef("ok"), rows.get(1).get(1));
+    }
+
+    private static CsvFormatOptions optionsWithNullValue(String nullValue) {
+        return new CsvFormatOptions(
+            ',',
+            '"',
+            '\\',
+            "//",
+            nullValue,
+            StandardCharsets.UTF_8,
+            null,
+            CsvFormatOptions.DEFAULT_MAX_FIELD_SIZE,
+            CsvFormatOptions.MultiValueSyntax.NONE,
+            true,
+            CsvFormatOptions.DEFAULT_COLUMN_PREFIX,
+            true,
+            true,
+            false,
+            0,
+            false
+        );
+    }
+
     public void testMaxRecordBytesDrainAndLineTerminators() throws IOException {
         List<DatasetField> schema = List.of(col("a", DataType.KEYWORD), col("b", DataType.LONG));
         String csv = "ok,1\r" + "this_record_is_way_longer_than_the_configured_cap,2\r\n" + "after,3\n" + "eof,4";

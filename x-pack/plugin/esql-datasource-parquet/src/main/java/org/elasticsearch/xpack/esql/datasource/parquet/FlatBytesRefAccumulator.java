@@ -15,6 +15,8 @@ import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.BytesRefVector;
 import org.elasticsearch.compute.data.UninitializedArrays;
 
+import java.util.Arrays;
+
 /**
  * Collects one batch of non-null KEYWORD values as a flat {@code byte[]} plus {@code int[]} start offsets: the
  * storage {@link BlockFactory#newDirectBytesRefVector} wraps as-is. PLAIN BINARY payloads are decoded straight
@@ -68,12 +70,30 @@ final class FlatBytesRefAccumulator {
         return bytes;
     }
 
+    private long maxPayloadBytes() {
+        return maxBytes - (maxValues + 1L) * Integer.BYTES;
+    }
+
     /**
      * Whether {@code extraBytes} more payload still fits under the cap, counting the offsets array at its full
      * {@code maxValues + 1} capacity since that is what the built vector holds and charges for.
      */
     boolean fits(long extraBytes) {
-        return length + extraBytes + (maxValues + 1L) * Integer.BYTES <= maxBytes;
+        return length + extraBytes <= maxPayloadBytes();
+    }
+
+    int clampToRemainingCap(int estimate) {
+        long remainingCap = maxPayloadBytes() - length;
+        return remainingCap <= 0 ? 0 : (int) Math.min(estimate, remainingCap);
+    }
+
+    /**
+     * Grows {@link #bytes()} geometrically to hold {@code copiedBytes + minExtra} uncommitted tail
+     * bytes after {@link #length()}, copying only {@code [0, length + copiedBytes)}.
+     */
+    void growTail(int copiedBytes, int minExtra) {
+        int liveBytes = Math.addExact(length, copiedBytes);
+        ensureCapacity(liveBytes, Math.addExact(liveBytes, minExtra), true);
     }
 
     /**
@@ -88,18 +108,24 @@ final class FlatBytesRefAccumulator {
      * {@code ramBytesUsed} counts the array's capacity.
      */
     int reserve(int extraBytes) {
-        int needed = Math.addExact(length, extraBytes);
-        if (needed > bytes.length) {
-            int newSize = needed;
-            if (length > 0) {
-                long cap = Math.max(needed, maxBytes - (maxValues + 1L) * Integer.BYTES);
-                newSize = (int) Math.min(ArrayUtil.oversize(needed, Byte.BYTES), cap);
-            }
-            byte[] grown = UninitializedArrays.newByteArray(newSize);
-            System.arraycopy(bytes, 0, grown, 0, length);
-            bytes = grown;
-        }
+        ensureCapacity(length, Math.addExact(length, extraBytes), false);
         return length;
+    }
+
+    private void ensureCapacity(int liveBytes, int needed, boolean geometricWhenEmpty) {
+        if (needed <= bytes.length) {
+            return;
+        }
+        int newSize;
+        if (length > 0) {
+            long cap = Math.max(needed, Math.max(0L, maxPayloadBytes()));
+            newSize = (int) Math.min(ArrayUtil.oversize(needed, Byte.BYTES), cap);
+        } else {
+            newSize = geometricWhenEmpty ? ArrayUtil.oversize(needed, Byte.BYTES) : needed;
+        }
+        byte[] grown = UninitializedArrays.newByteArray(newSize);
+        System.arraycopy(bytes, 0, grown, 0, liveBytes);
+        bytes = grown;
     }
 
     /**
@@ -131,16 +157,23 @@ final class FlatBytesRefAccumulator {
      */
     void commitAfterConstantRun(BytesRef constant, int times, int[] exclusiveEnds, int n) {
         assert count == 0 && length == 0 : "a constant run must lead the batch";
+        assert times + n <= maxValues : times + " + " + n + " > " + maxValues;
         int chunkBytes = n == 0 ? 0 : exclusiveEnds[n - 1];
         byte[] chunk = bytes;
         int runBytes = Math.multiplyExact(times, constant.length);
         bytes = UninitializedArrays.newByteArray(Math.addExact(runBytes, chunkBytes));
-        int[] runEnds = new int[times];
-        for (int i = 0; i < times; i++) {
-            System.arraycopy(constant.bytes, constant.offset, bytes, i * constant.length, constant.length);
-            runEnds[i] = (i + 1) * constant.length;
+        if (offsets == null) {
+            offsets = UninitializedArrays.newIntArray(maxValues + 1);
+            offsets[0] = 0;
         }
-        commit(runEnds, times);
+        for (int i = 0; i < times; i++) {
+            if (constant.length > 0) {
+                System.arraycopy(constant.bytes, constant.offset, bytes, i * constant.length, constant.length);
+            }
+            offsets[i + 1] = (i + 1) * constant.length;
+        }
+        count = times;
+        length = runBytes;
         System.arraycopy(chunk, 0, bytes, runBytes, chunkBytes);
         commit(exclusiveEnds, n);
     }
@@ -168,11 +201,19 @@ final class FlatBytesRefAccumulator {
     }
 
     /**
-     * Wraps the committed values without copying. The vector keeps the arrays, so the accumulator must not be
-     * used afterwards. Charges the breaker for the arrays' full capacity.
+     * Wraps the committed values without copying when backing slack is within the flat cap and not grossly
+     * over-estimated; shrinks back to {@link #length()} if uncapped constant-run scratch pushed {@link #bytes()}
+     * past the cap or over 4x above committed bytes. The vector keeps the arrays, so the accumulator must not
+     * be used afterwards. Charges the breaker for the arrays' full capacity.
      */
     BytesRefVector build(BlockFactory blockFactory) {
         assert count > 0 : "an empty batch has no flat storage";
+        long cap = maxPayloadBytes();
+        assert length <= cap : length + " > " + cap;
+        long maxBackingBytes = Math.max(0L, cap);
+        if (bytes.length > maxBackingBytes || (bytes.length > 4096 && bytes.length > (long) length * 4L)) {
+            bytes = Arrays.copyOf(bytes, length);
+        }
         return blockFactory.newDirectBytesRefVector(bytes, offsets, count);
     }
 }

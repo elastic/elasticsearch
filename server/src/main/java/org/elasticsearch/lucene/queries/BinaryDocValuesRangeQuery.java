@@ -23,7 +23,11 @@ import org.apache.lucene.search.TwoPhaseIterator;
 import org.apache.lucene.search.Weight;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.io.stream.ByteArrayStreamInput;
+import org.elasticsearch.core.BytesChargeable;
 import org.elasticsearch.index.mapper.RangeType;
+import org.elasticsearch.index.mapper.blockloader.docvalues.tracking.TrackingBinaryDocValues;
+import org.elasticsearch.search.internal.ContextIndexSearcher;
+import org.elasticsearch.search.internal.ContextIndexSearcher.LeafCharger;
 
 import java.io.IOException;
 import java.util.Objects;
@@ -58,6 +62,7 @@ public final class BinaryDocValuesRangeQuery extends Query {
 
     @Override
     public Weight createWeight(IndexSearcher searcher, ScoreMode scoreMode, float boost) throws IOException {
+        final LeafCharger charger = ContextIndexSearcher.getLeafCharger(searcher);
         return new ConstantScoreWeight(this, boost) {
 
             @Override
@@ -66,6 +71,11 @@ public final class BinaryDocValuesRangeQuery extends Query {
                 if (values == null) {
                     return null;
                 }
+                charger.charge(
+                    context,
+                    values instanceof BytesChargeable chargeable ? chargeable : TrackingBinaryDocValues.ESTIMATE,
+                    TrackingBinaryDocValues.DECODE_BREAKER_LABEL
+                );
 
                 final TwoPhaseIterator iterator = new TwoPhaseIterator(values) {
 

@@ -517,8 +517,8 @@ public class TopNOperator implements Operator, Accountable {
         flushPendingGlobalKeys();
     }
 
-    private void flushPendingGlobalKeys() {
-        if (pendingGlobalKeys != null && pendingGlobalKeys.isEmpty() == false) {
+    void flushPendingGlobalKeys() {
+        if (globalTopK != null && pendingGlobalKeys != null && pendingGlobalKeys.isEmpty() == false) {
             if (globalTopK.mergeKeys(pendingGlobalKeys)) {
                 minCompetitiveUpdates++;
             }
@@ -558,12 +558,7 @@ public class TopNOperator implements Operator, Accountable {
 
     @Override
     public void finish() {
-        if (globalTopK != null && pendingGlobalKeys != null && pendingGlobalKeys.isEmpty() == false) {
-            if (globalTopK.mergeKeys(pendingGlobalKeys)) {
-                minCompetitiveUpdates++;
-            }
-            pendingGlobalKeys.clear();
-        }
+        flushPendingGlobalKeys();
         if (output == null) {
             long start = System.nanoTime();
             output = buildResult();
@@ -726,19 +721,48 @@ public class TopNOperator implements Operator, Accountable {
         Collections.reverse(rows);
         inputQueue.close();
         inputQueue = null;
-        return new Result(rows);
+        long boundGeneration = pruneDominatedRows(rows, 0, 0L);
+        if (rows.isEmpty()) {
+            return ReleasableIterator.empty();
+        }
+        return new Result(rows, boundGeneration);
+    }
+
+    /**
+     * Drops trailing rows at index {@code >= minKeep} whose full encoded sort key is strictly
+     * worse than the published competitive bound. {@code rows} is sorted best-first in unsigned
+     * bytewise key order, matching {@link SharedMinCompetitive} and {@link TopNRow#compareTo}, so
+     * once a row is strictly worse every subsequent row is too. Ties ({@code compareTo == 0}) are
+     * kept intact.
+     */
+    private long pruneDominatedRows(List<TopNRow> rows, int minKeep, long lastGeneration) {
+        if (minCompetitive == null || rows.size() <= minKeep) {
+            return lastGeneration;
+        }
+        long gen = minCompetitive.generation();
+        if (gen == 0L || gen == lastGeneration) {
+            return lastGeneration;
+        }
+        int drop = minCompetitive.countStrictlyWorseTrailing(rows, minKeep);
+        for (int i = 0; i < drop; i++) {
+            rows.remove(rows.size() - 1).close();
+        }
+        return gen;
     }
 
     private class Result implements ReleasableIterator<Page> {
         private final List<TopNRow> rows;
         private int r;
+        private long boundGeneration;
 
-        private Result(List<TopNRow> rows) {
+        private Result(List<TopNRow> rows, long boundGeneration) {
             this.rows = rows;
+            this.boundGeneration = boundGeneration;
         }
 
         @Override
         public boolean hasNext() {
+            boundGeneration = pruneDominatedRows(rows, r, boundGeneration);
             return r < rows.size();
         }
 

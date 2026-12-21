@@ -124,7 +124,8 @@ final class EscfDoubleColumn extends AbstractFixed64Column {
 
         /**
          * The stored spelling of the current value, or {@code null} when its canonical rendering is its spelling. As with
-         * {@link #binaryValue(BytesRef)}, the returned ref must not be modified and may be {@code scratch} itself.
+         * {@link #binaryValue(BytesRef)}, the returned ref may be {@code scratch} itself, and the bytes it points to must not be
+         * modified but stay valid as long as the column does.
          */
         @Nullable
         BytesRef lexicalFormBytes(BytesRef scratch) {

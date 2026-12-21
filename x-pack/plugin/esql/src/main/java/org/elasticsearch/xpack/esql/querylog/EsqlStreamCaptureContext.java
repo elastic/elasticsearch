@@ -1,0 +1,62 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the Elastic License
+ * 2.0; you may not use this file except in compliance with the Elastic License
+ * 2.0.
+ */
+
+package org.elasticsearch.xpack.esql.querylog;
+
+import org.elasticsearch.compute.operator.PageStreamPublisher;
+import org.elasticsearch.tasks.Task;
+import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo;
+import org.elasticsearch.xpack.esql.action.EsqlQueryRequest;
+import org.elasticsearch.xpack.esql.session.Result;
+
+import java.util.Optional;
+
+/**
+ * {@link EsqlCaptureContext} for streaming queries ({@code POST /_query/stream}), which never build an
+ * {@link org.elasticsearch.xpack.esql.action.EsqlQueryResponse}. Response-derived fields are sourced
+ * instead from the {@link EsqlExecutionInfo} (mutated in place during execution), the final
+ * {@link Result}, and the {@link PageStreamPublisher} row counter.
+ */
+class EsqlStreamCaptureContext extends EsqlCaptureContext {
+
+    private final EsqlExecutionInfo executionInfo;
+    private final PageStreamPublisher publisher;
+    private final Result result;
+
+    EsqlStreamCaptureContext(
+        Task task,
+        EsqlQueryRequest request,
+        long tookInNanos,
+        EsqlExecutionInfo executionInfo,
+        PageStreamPublisher publisher,
+        Result result
+    ) {
+        super(task, request, tookInNanos);
+        this.executionInfo = executionInfo;
+        this.publisher = publisher;
+        this.result = result;
+    }
+
+    /**
+     * Returns rows accepted into the publisher buffer. On a cancelled stream this can exceed rows
+     * the client actually consumed, since buffered-but-undelivered rows are still counted.
+     */
+    @Override
+    public int getResultCount() {
+        return Math.clamp(publisher.rowsPublished(), 0, Integer.MAX_VALUE);
+    }
+
+    @Override
+    Optional<EsqlExecutionInfo> executionInfo() {
+        return Optional.of(executionInfo);
+    }
+
+    @Override
+    Optional<RollupCounters> getRollupCounters() {
+        return Optional.of(RollupCounters.of(result.completionInfo()));
+    }
+}

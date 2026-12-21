@@ -8,10 +8,13 @@
  */
 package org.elasticsearch.index.mapper;
 
+import org.elasticsearch.action.ActionFuture;
 import org.elasticsearch.action.DocWriteRequest;
 import org.elasticsearch.action.DocWriteResponse;
 import org.elasticsearch.action.admin.cluster.health.ClusterHealthRequest;
 import org.elasticsearch.action.admin.indices.mapping.get.GetMappingsResponse;
+import org.elasticsearch.action.admin.indices.mapping.put.PutMappingRequest;
+import org.elasticsearch.action.admin.indices.mapping.put.TransportAutoPutMappingAction;
 import org.elasticsearch.action.bulk.BulkItemResponse;
 import org.elasticsearch.action.bulk.BulkRequest;
 import org.elasticsearch.action.bulk.BulkResponse;
@@ -19,10 +22,12 @@ import org.elasticsearch.action.delete.DeleteRequest;
 import org.elasticsearch.action.fieldcaps.FieldCapabilities;
 import org.elasticsearch.action.fieldcaps.FieldCapabilitiesResponse;
 import org.elasticsearch.action.index.IndexRequest;
+import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.action.support.WriteRequest;
 import org.elasticsearch.action.update.UpdateRequest;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.ClusterStateUpdateTask;
+import org.elasticsearch.cluster.action.index.MappingUpdatedAction;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.MappingMetadata;
 import org.elasticsearch.cluster.service.ClusterService;
@@ -44,6 +49,8 @@ import org.elasticsearch.script.field.WriteField;
 import org.elasticsearch.search.SearchHit;
 import org.elasticsearch.test.ESIntegTestCase;
 import org.elasticsearch.test.InternalSettingsPlugin;
+import org.elasticsearch.test.transport.MockTransportService;
+import org.elasticsearch.transport.TransportChannel;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentFactory;
 import org.elasticsearch.xcontent.XContentType;
@@ -60,6 +67,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
@@ -70,6 +78,7 @@ import static org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper.BBQ_
 import static org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper.MIN_DIMS_FOR_DYNAMIC_FLOAT_MAPPING;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertHitCount;
+import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertNoFailures;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertResponse;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertSearchHits;
 import static org.hamcrest.Matchers.aMapWithSize;
@@ -86,7 +95,7 @@ public class DynamicMappingIT extends ESIntegTestCase {
 
     @Override
     protected Collection<Class<? extends Plugin>> nodePlugins() {
-        return Collections.singleton(InternalSettingsPlugin.class);
+        return List.of(InternalSettingsPlugin.class, MockTransportService.TestPlugin.class);
     }
 
     public void testConflictingDynamicMappings() {
@@ -138,18 +147,20 @@ public class DynamicMappingIT extends ESIntegTestCase {
         assertThat(msg.containsKey("fields"), is(false));
     }
 
-    public void testSimpleDynamicMappingsSuccessful() {
+    public void testSimpleDynamicMappingsSuccessful() throws Exception {
         createIndex("index");
         client().prepareIndex("index").setId("1").setSource("a.x", 1).get();
         client().prepareIndex("index").setId("2").setSource("a.y", 2).get();
 
-        Map<String, Object> mappings = indicesAdmin().prepareGetMappings(TEST_REQUEST_TIMEOUT, "index")
-            .get()
-            .mappings()
-            .get("index")
-            .sourceAsMap();
-        assertTrue(new WriteField("properties.a", () -> mappings).exists());
-        assertTrue(new WriteField("properties.a.properties.x", () -> mappings).exists());
+        assertBusy(() -> {
+            Map<String, Object> mappings = indicesAdmin().prepareGetMappings(TEST_REQUEST_TIMEOUT, "index")
+                .get()
+                .mappings()
+                .get("index")
+                .sourceAsMap();
+            assertTrue(new WriteField("properties.a", () -> mappings).exists());
+            assertTrue(new WriteField("properties.a.properties.x", () -> mappings).exists());
+        });
     }
 
     public void testConflictingDynamicMappingsBulk() {
@@ -186,23 +197,24 @@ public class DynamicMappingIT extends ESIntegTestCase {
 
     public void testConcurrentDynamicUpdates() throws Throwable {
         int numberOfFieldsToCreate = 32;
-        Map<String, Object> properties = indexConcurrently(numberOfFieldsToCreate, Settings.builder());
-        assertThat(properties, aMapWithSize(numberOfFieldsToCreate));
-        for (int i = 0; i < numberOfFieldsToCreate; i++) {
-            assertThat(properties, hasKey("field" + i));
-        }
+        indexConcurrently(numberOfFieldsToCreate, Settings.builder(), properties -> {
+            assertThat(properties, aMapWithSize(numberOfFieldsToCreate));
+            for (int i = 0; i < numberOfFieldsToCreate; i++) {
+                assertThat(properties, hasKey("field" + i));
+            }
+        });
     }
 
     public void testConcurrentDynamicIgnoreBeyondLimitUpdates() throws Throwable {
         int numberOfFieldsToCreate = 32;
-        Map<String, Object> properties = indexConcurrently(
+        indexConcurrently(
             numberOfFieldsToCreate,
             Settings.builder()
                 .put(INDEX_MAPPING_TOTAL_FIELDS_LIMIT_SETTING.getKey(), numberOfFieldsToCreate)
-                .put(INDEX_MAPPING_IGNORE_DYNAMIC_BEYOND_LIMIT_SETTING.getKey(), true)
+                .put(INDEX_MAPPING_IGNORE_DYNAMIC_BEYOND_LIMIT_SETTING.getKey(), true),
+            // every field is a multi-field (text + keyword)
+            properties -> assertThat(properties, aMapWithSize(16))
         );
-        // every field is a multi-field (text + keyword)
-        assertThat(properties, aMapWithSize(16));
         assertResponse(
             prepareSearch("index").setQuery(new MatchAllQueryBuilder()).setSize(numberOfFieldsToCreate).addFetchField("*"),
             response -> {
@@ -212,7 +224,8 @@ public class DynamicMappingIT extends ESIntegTestCase {
         );
     }
 
-    private Map<String, Object> indexConcurrently(int numberOfFieldsToCreate, Settings.Builder settings) throws Throwable {
+    private void indexConcurrently(int numberOfFieldsToCreate, Settings.Builder settings, Consumer<Map<String, Object>> assertProperties)
+        throws Throwable {
         indicesAdmin().prepareCreate("index").setSettings(settings).get();
         ensureGreen("index");
         final AtomicReference<Throwable> error = new AtomicReference<>();
@@ -234,13 +247,15 @@ public class DynamicMappingIT extends ESIntegTestCase {
         for (int i = 0; i < numberOfFieldsToCreate; ++i) {
             assertTrue(client().prepareGet("index", Integer.toString(i)).get().isExists());
         }
-        GetMappingsResponse mappings = indicesAdmin().prepareGetMappings(TEST_REQUEST_TIMEOUT, "index").get();
-        MappingMetadata indexMappings = mappings.getMappings().get("index");
-        assertNotNull(indexMappings);
-        Map<String, Object> typeMappingsMap = indexMappings.getSourceAsMap();
-        @SuppressWarnings("unchecked")
-        Map<String, Object> properties = (Map<String, Object>) typeMappingsMap.get("properties");
-        return properties;
+        assertBusy(() -> {
+            GetMappingsResponse mappings = indicesAdmin().prepareGetMappings(TEST_REQUEST_TIMEOUT, "index").get();
+            MappingMetadata indexMappings = mappings.getMappings().get("index");
+            assertNotNull(indexMappings);
+            Map<String, Object> typeMappingsMap = indexMappings.getSourceAsMap();
+            @SuppressWarnings("unchecked")
+            Map<String, Object> properties = (Map<String, Object>) typeMappingsMap.get("properties");
+            assertProperties.accept(properties);
+        });
     }
 
     public void testConcurrentDynamicMappingsWithConflictingType() throws Throwable {
@@ -265,15 +280,17 @@ public class DynamicMappingIT extends ESIntegTestCase {
         for (int i = 0; i < numberOfDocsToCreate; ++i) {
             assertTrue(client().prepareGet("index", Integer.toString(i)).get().isExists());
         }
-        Map<String, Object> index = indicesAdmin().prepareGetMappings(TEST_REQUEST_TIMEOUT, "index")
-            .get()
-            .getMappings()
-            .get("index")
-            .getSourceAsMap();
-        for (int i = 0, j = 1; i < numberOfDocsToCreate; i++, j++) {
-            assertThat(new WriteField("properties.field" + i + ".type", () -> index).get(null), is(oneOf("long", "float")));
-            assertThat(new WriteField("properties.field" + j + ".type", () -> index).get(null), is(oneOf("long", "float")));
-        }
+        assertBusy(() -> {
+            Map<String, Object> index = indicesAdmin().prepareGetMappings(TEST_REQUEST_TIMEOUT, "index")
+                .get()
+                .getMappings()
+                .get("index")
+                .getSourceAsMap();
+            for (int i = 0, j = 1; i < numberOfDocsToCreate; i++, j++) {
+                assertThat(new WriteField("properties.field" + i + ".type", () -> index).get(null), is(oneOf("long", "float")));
+                assertThat(new WriteField("properties.field" + j + ".type", () -> index).get(null), is(oneOf("long", "float")));
+            }
+        });
     }
 
     public void testPreflightCheckAvoidsMaster() throws InterruptedException, IOException {
@@ -606,17 +623,21 @@ public class DynamicMappingIT extends ESIntegTestCase {
         }
         BulkResponse bulkResponse = client().bulk(bulkRequest).actionGet();
         assertFalse(bulkResponse.buildFailureMessage(), bulkResponse.hasFailures());
-        assertThat(clusterService.state().metadata().getProject().index("test").getMappingVersion(), equalTo(2 + previousVersion));
-        Map<String, Object> mappings = indicesAdmin().prepareGetMappings(TEST_REQUEST_TIMEOUT, "test")
-            .get()
-            .mappings()
-            .get("test")
-            .sourceAsMap();
-        @SuppressWarnings("unchecked")
-        Map<String, Object> properties = (Map<String, Object>) mappings.get("properties");
-        for (int i = 0; i < numDocs; i++) {
-            assertThat(properties, hasKey("field_" + i));
-        }
+        assertBusy(
+            () -> assertThat(clusterService.state().metadata().getProject().index("test").getMappingVersion(), equalTo(2 + previousVersion))
+        );
+        assertBusy(() -> {
+            Map<String, Object> mappings = indicesAdmin().prepareGetMappings(TEST_REQUEST_TIMEOUT, "test")
+                .get()
+                .mappings()
+                .get("test")
+                .sourceAsMap();
+            @SuppressWarnings("unchecked")
+            Map<String, Object> properties = (Map<String, Object>) mappings.get("properties");
+            for (int i = 0; i < numDocs; i++) {
+                assertThat(properties, hasKey("field_" + i));
+            }
+        });
         assertHitCount(prepareSearch("test"), numDocs);
     }
 
@@ -640,9 +661,9 @@ public class DynamicMappingIT extends ESIntegTestCase {
             }
             BulkResponse bulkResponse = client().bulk(bulkRequest).actionGet();
             assertFalse(bulkResponse.buildFailureMessage(), bulkResponse.hasFailures());
-            assertThat(
-                clusterService.state().metadata().getProject().index("test").getMappingVersion(),
-                equalTo(previousVersion + (enabled ? 2 : numDocs))
+            final long expectedVersion = previousVersion + (enabled ? 2 : numDocs);
+            assertBusy(
+                () -> assertThat(clusterService.state().metadata().getProject().index("test").getMappingVersion(), equalTo(expectedVersion))
             );
             round++;
         }
@@ -689,10 +710,12 @@ public class DynamicMappingIT extends ESIntegTestCase {
                 assertThat(operation, combinedResponses[i].getResponse().getResult(), equalTo(separate.get(i).getResponse().getResult()));
             }
         }
-        Map<String, MappingMetadata> mappings = indicesAdmin().prepareGetMappings(TEST_REQUEST_TIMEOUT, "combined", "separate")
-            .get()
-            .mappings();
-        assertThat(mappings.get("combined").sourceAsMap(), equalTo(mappings.get("separate").sourceAsMap()));
+        assertBusy(() -> {
+            Map<String, MappingMetadata> mappings = indicesAdmin().prepareGetMappings(TEST_REQUEST_TIMEOUT, "combined", "separate")
+                .get()
+                .mappings();
+            assertThat(mappings.get("combined").sourceAsMap(), equalTo(mappings.get("separate").sourceAsMap()));
+        });
         refresh("combined", "separate");
         assertResponse(
             prepareSearch("separate"),
@@ -739,18 +762,20 @@ public class DynamicMappingIT extends ESIntegTestCase {
         if (error.get() != null) {
             throw new AssertionError(error.get());
         }
-        Map<String, Object> mappings = indicesAdmin().prepareGetMappings(TEST_REQUEST_TIMEOUT, "index")
-            .get()
-            .mappings()
-            .get("index")
-            .sourceAsMap();
-        @SuppressWarnings("unchecked")
-        Map<String, Object> properties = (Map<String, Object>) mappings.get("properties");
-        if (limited) {
-            assertThat(properties.size(), lessThanOrEqualTo(limit));
-        } else {
-            assertThat(properties, aMapWithSize(numDocs + numRequests * numDocs));
-        }
+        assertBusy(() -> {
+            Map<String, Object> mappings = indicesAdmin().prepareGetMappings(TEST_REQUEST_TIMEOUT, "index")
+                .get()
+                .mappings()
+                .get("index")
+                .sourceAsMap();
+            @SuppressWarnings("unchecked")
+            Map<String, Object> properties = (Map<String, Object>) mappings.get("properties");
+            if (limited) {
+                assertThat(properties.size(), lessThanOrEqualTo(limit));
+            } else {
+                assertThat(properties, aMapWithSize(numDocs + numRequests * numDocs));
+            }
+        });
         refresh("index");
         assertHitCount(prepareSearch("index"), numRequests * numDocs);
     }
@@ -835,65 +860,66 @@ public class DynamicMappingIT extends ESIntegTestCase {
         refresh("test");
         assertHitCount(prepareSearch("test"), numRequests * numDocs);
 
-        Map<String, Object> mappings = indicesAdmin().prepareGetMappings(TEST_REQUEST_TIMEOUT, "test")
-            .get()
-            .mappings()
-            .get("test")
-            .sourceAsMap();
-        @SuppressWarnings("unchecked")
-        Map<String, Object> properties = (Map<String, Object>) mappings.get("properties");
-        @SuppressWarnings("unchecked")
-        Map<String, Map<String, Object>> attributes = (Map<String, Map<String, Object>>) ((Map<String, Object>) properties.get(
-            "attributes"
-        )).get("properties");
-        for (Map.Entry<String, Map<String, Object>> attribute : attributes.entrySet()) {
-            String expectedType = switch (attribute.getKey().substring(0, attribute.getKey().indexOf('_'))) {
-                case "keyword" -> "keyword";
-                case "ip" -> "ip";
-                case "long" -> "long";
-                default -> throw new AssertionError(attribute.getKey());
-            };
-            assertThat(attribute.getKey(), attribute.getValue().get("type"), equalTo(expectedType));
-        }
-        @SuppressWarnings("unchecked")
-        Map<String, Map<String, Object>> metrics = (Map<String, Map<String, Object>>) ((Map<String, Object>) properties.get("metrics")).get(
-            "properties"
-        );
-        for (Map.Entry<String, Map<String, Object>> metric : metrics.entrySet()) {
-            assertThat(metric.getKey(), metric.getValue().get("type"), equalTo("double"));
-            assertThat(
-                metric.getKey(),
-                metric.getValue().get("time_series_metric"),
-                equalTo(metric.getKey().endsWith("_total") ? "counter" : "gauge")
-            );
-        }
-        // every attribute and metric of every document is mapped
-        assertResponse(prepareSearch("test").setSize(numRequests * numDocs), response -> {
-            for (SearchHit hit : response.getHits()) {
-                Map<String, Object> source = hit.getSourceAsMap();
-                @SuppressWarnings("unchecked")
-                Map<String, Object> attributeSource = (Map<String, Object>) source.get("attributes");
-                for (String attribute : attributeSource.keySet()) {
-                    assertThat(attributes, hasKey(attribute));
+        assertBusy(() -> {
+            Map<String, Object> mappings = indicesAdmin().prepareGetMappings(TEST_REQUEST_TIMEOUT, "test")
+                .get()
+                .mappings()
+                .get("test")
+                .sourceAsMap();
+            @SuppressWarnings("unchecked")
+            Map<String, Object> properties = (Map<String, Object>) mappings.get("properties");
+            @SuppressWarnings("unchecked")
+            Map<String, Map<String, Object>> attributes = (Map<String, Map<String, Object>>) ((Map<String, Object>) properties.get(
+                "attributes"
+            )).get("properties");
+            for (Map.Entry<String, Map<String, Object>> attribute : attributes.entrySet()) {
+                String expectedType = switch (attribute.getKey().substring(0, attribute.getKey().indexOf('_'))) {
+                    case "keyword" -> "keyword";
+                    case "ip" -> "ip";
+                    case "long" -> "long";
+                    default -> throw new AssertionError(attribute.getKey());
+                };
+                assertThat(attribute.getKey(), attribute.getValue().get("type"), equalTo(expectedType));
+            }
+            @SuppressWarnings("unchecked")
+            Map<String, Map<String, Object>> metrics = (Map<String, Map<String, Object>>) ((Map<String, Object>) properties.get("metrics"))
+                .get("properties");
+            for (Map.Entry<String, Map<String, Object>> metric : metrics.entrySet()) {
+                assertThat(metric.getKey(), metric.getValue().get("type"), equalTo("double"));
+                assertThat(
+                    metric.getKey(),
+                    metric.getValue().get("time_series_metric"),
+                    equalTo(metric.getKey().endsWith("_total") ? "counter" : "gauge")
+                );
+            }
+            // every attribute and metric of every document is mapped
+            assertResponse(prepareSearch("test").setSize(numRequests * numDocs), response -> {
+                for (SearchHit hit : response.getHits()) {
+                    Map<String, Object> source = hit.getSourceAsMap();
+                    @SuppressWarnings("unchecked")
+                    Map<String, Object> attributeSource = (Map<String, Object>) source.get("attributes");
+                    for (String attribute : attributeSource.keySet()) {
+                        assertThat(attributes, hasKey(attribute));
+                    }
+                    @SuppressWarnings("unchecked")
+                    Map<String, Object> metricSource = (Map<String, Object>) source.get("metrics");
+                    for (String metric : metricSource.keySet()) {
+                        assertThat(metrics, hasKey(metric));
+                    }
                 }
-                @SuppressWarnings("unchecked")
-                Map<String, Object> metricSource = (Map<String, Object>) source.get("metrics");
-                for (String metric : metricSource.keySet()) {
-                    assertThat(metrics, hasKey(metric));
+            });
+            FieldCapabilitiesResponse fieldCaps = client().prepareFieldCaps("test").setFields("attributes.*", "metrics.*").get();
+            for (String attribute : attributes.keySet()) {
+                for (FieldCapabilities caps : fieldCaps.getField("attributes." + attribute).values()) {
+                    assertTrue(attribute, caps.isDimension());
+                }
+            }
+            for (String metric : metrics.keySet()) {
+                for (FieldCapabilities caps : fieldCaps.getField("metrics." + metric).values()) {
+                    assertThat(metric, caps.getMetricType(), notNullValue());
                 }
             }
         });
-        FieldCapabilitiesResponse fieldCaps = client().prepareFieldCaps("test").setFields("attributes.*", "metrics.*").get();
-        for (String attribute : attributes.keySet()) {
-            for (FieldCapabilities caps : fieldCaps.getField("attributes." + attribute).values()) {
-                assertTrue(attribute, caps.isDimension());
-            }
-        }
-        for (String metric : metrics.keySet()) {
-            for (FieldCapabilities caps : fieldCaps.getField("metrics." + metric).values()) {
-                assertThat(metric, caps.getMetricType(), notNullValue());
-            }
-        }
     }
 
     public void testBulkRequestWithDynamicTemplates() throws Exception {
@@ -1331,5 +1357,76 @@ public class DynamicMappingIT extends ESIntegTestCase {
             assertTrue(new WriteField("properties.vector", () -> updatedMappings).exists());
             assertTrue(new WriteField("properties.vector.index_options.type", () -> updatedMappings).get("").toString().equals("bbq_hnsw"));
         });
+    }
+
+    /// (regression test) In the past we had rejected combined mapping updates retrying from the management thread pool, but the
+    /// management thread pool is used to handle the responses from the update mappings, so this led to deadlocks.
+    public void testRejectedCombinedMappingUpdateDoesNotBlockManagementThread() throws Exception {
+        String dataNode = internalCluster().startDataOnlyNode(
+            Settings.builder()
+                .put("thread_pool.management.core", 1)
+                .put("thread_pool.management.max", 1)
+                .put(MappingUpdatedAction.INDICES_MAX_IN_FLIGHT_UPDATES_SETTING.getKey(), 1)
+                .build()
+        );
+        Settings indexSettings = indexSettings(1, 0).put(IndexMetadata.INDEX_ROUTING_REQUIRE_GROUP_SETTING.getKey() + "_name", dataNode)
+            .build();
+        createIndex(
+            "combined",
+            Settings.builder().put(indexSettings).put(MapperService.INDEX_MAPPING_COMBINE_DYNAMIC_UPDATES_SETTING.getKey(), true).build()
+        );
+        createIndex("other", indexSettings);
+        ensureGreen("combined", "other");
+
+        MappingUpdatedAction mappingUpdatedAction = internalCluster().getInstance(MappingUpdatedAction.class, dataNode);
+        AtomicInteger combinedIndexUpdates = new AtomicInteger();
+        PlainActionFuture<TransportChannel> combinedUpdate = new PlainActionFuture<>();
+        MockTransportService masterTransportService = MockTransportService.getInstance(internalCluster().getMasterName());
+        masterTransportService.<PutMappingRequest>addRequestHandlingBehavior(
+            TransportAutoPutMappingAction.TYPE.name(),
+            (handler, request, channel, task) -> {
+                if (request.getConcreteIndex().getName().equals("combined") && combinedIndexUpdates.incrementAndGet() == 2) {
+                    // The master holds the second mapping update of the combined index (i.e., the combined update of `field_1`
+                    // and `field_2`). Note that the first update of a bulk, `field_0` is sent on its own
+                    // (see `shouldLookAheadForMappingUpdates`).
+                    // Hold the second update so the combined bulk keeps the only permit while the other bulk waits for it.
+                    // When we reject it, the permit goes to the other bulk,
+                    // and the combined bulk's retry of `field_1` has to wait for a permit.
+                    combinedUpdate.onResponse(channel);
+                } else {
+                    handler.messageReceived(request, channel, task);
+                }
+            }
+        );
+
+        try {
+            // the combined bulk sends the update of its first operation, then the combined update, which holds the only permit
+            ActionFuture<BulkResponse> combinedBulk = client().prepareBulk()
+                .add(prepareIndex("combined").setSource(Map.of("field_0", 0)))
+                .add(prepareIndex("combined").setSource(Map.of("field_1", 1)))
+                .add(prepareIndex("combined").setSource(Map.of("field_2", 2)))
+                .execute();
+            TransportChannel combinedUpdateChannel = safeGet(combinedUpdate);
+
+            // a write thread of the other bulk waits for the permit because there's only one permit
+            ActionFuture<BulkResponse> otherBulk = client().prepareBulk()
+                .add(prepareIndex("other").setSource(Map.of("other", 1)))
+                .execute();
+            assertBusy(() -> assertThat(mappingUpdatedAction.blockedThreads(), equalTo(1)));
+
+            // the master rejects the combined update and the management thread releases the permit, which goes to the other bulk
+            combinedUpdateChannel.sendResponse(new IllegalArgumentException("combined update rejected"));
+
+            // The management thread must be free to handle the response to the other bulk's update, and the combined bulk sends the
+            // updates of its remaining operations on their own. Otherwise, we would have a deadlock.
+            assertNoFailures(safeGet(otherBulk));
+            assertNoFailures(safeGet(combinedBulk));
+
+            // 4 = (1 for `field_0`) + (1 for the combined updated of `field_1` and `field_2` that the master rejected)
+            // + (1 for the `field_1` retry after the rejected update) + (1 for `field_2` alone)
+            assertThat(combinedIndexUpdates.get(), equalTo(4));
+        } finally {
+            masterTransportService.clearAllRules();
+        }
     }
 }

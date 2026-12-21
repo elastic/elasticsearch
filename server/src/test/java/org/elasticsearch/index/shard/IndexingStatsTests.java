@@ -26,6 +26,7 @@ public class IndexingStatsTests extends ESTestCase {
             3,
             4,
             5,
+            0,
             6,
             7,
             8,
@@ -49,6 +50,7 @@ public class IndexingStatsTests extends ESTestCase {
             3,
             4,
             5,
+            0,
             6,
             7,
             8,
@@ -67,6 +69,7 @@ public class IndexingStatsTests extends ESTestCase {
             3,
             4,
             5,
+            0,
             6,
             7,
             8,
@@ -83,9 +86,16 @@ public class IndexingStatsTests extends ESTestCase {
         assertThat(statsAgg.getIndexCount(), equalTo(1001L + 2001L));
     }
 
+    public void testStatsAdd_indexFailedDueToImmenseTerm() {
+        IndexingStats.Stats stats1 = new IndexingStats.Stats(1, 2, 3, 4, 5, 0, 7, 6, 7, 8, 9, false, 10, 11, 11, 12, 0.1357, 0.2468);
+        IndexingStats.Stats stats2 = new IndexingStats.Stats(1, 2, 3, 4, 5, 0, 11, 6, 7, 8, 9, false, 10, 11, 11, 12, 0.1357, 0.2468);
+        assertThat(stats1.getIndexFailedDueToImmenseTermCount(), equalTo(7L));
+        assertThat(sumOfStats(stats1, stats2).getIndexFailedDueToImmenseTermCount(), equalTo(18L));
+    }
+
     public void testStatsAdd_throttled() {
-        IndexingStats.Stats statsFalse = new IndexingStats.Stats(1, 2, 3, 4, 5, 6, 7, 8, 9, false, 10, 11, 11, 12, 0.1357, 0.2468);
-        IndexingStats.Stats statsTrue = new IndexingStats.Stats(1, 2, 3, 4, 5, 6, 7, 8, 9, true, 10, 11, 11, 12, 0.1357, 0.2468);
+        IndexingStats.Stats statsFalse = new IndexingStats.Stats(1, 2, 3, 4, 5, 0, 6, 7, 8, 9, false, 10, 11, 11, 12, 0.1357, 0.2468);
+        IndexingStats.Stats statsTrue = new IndexingStats.Stats(1, 2, 3, 4, 5, 0, 6, 7, 8, 9, true, 10, 11, 11, 12, 0.1357, 0.2468);
         assertThat(sumOfStats(statsFalse, statsFalse).isThrottled(), is(false));
         assertThat(sumOfStats(statsFalse, statsTrue).isThrottled(), is(true));
         assertThat(sumOfStats(statsTrue, statsFalse).isThrottled(), is(true));
@@ -99,6 +109,7 @@ public class IndexingStatsTests extends ESTestCase {
             3,
             4,
             5,
+            0,
             6,
             7,
             8,
@@ -117,6 +128,7 @@ public class IndexingStatsTests extends ESTestCase {
             3,
             4,
             5,
+            0,
             6,
             7,
             8,

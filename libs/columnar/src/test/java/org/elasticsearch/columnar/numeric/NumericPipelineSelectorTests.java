@@ -24,6 +24,7 @@ import org.elasticsearch.columnar.ColumNARDocValuesFormat;
 import org.elasticsearch.columnar.ColumnarFieldType;
 import org.elasticsearch.columnar.FormatVersion;
 import org.elasticsearch.columnar.substrate.BlockBytesCodec;
+import org.elasticsearch.columnar.substrate.BlockWindows;
 import org.elasticsearch.columnar.substrate.ColumnIterator;
 import org.elasticsearch.columnar.substrate.ColumnTestFiles;
 import org.elasticsearch.columnar.substrate.ColumnarCodecUtil;
@@ -181,6 +182,7 @@ public class NumericPipelineSelectorTests extends ESTestCase {
                     pipeline,
                     BlockBytesCodec.forId(BlockBytesCodec.IDENTITY_ID),
                     SkipIndexCodec.forId(SkipIndexCodec.MULTI_LEVEL_ID),
+                    BlockWindows.of(1 << randomIntBetween(4, 16)),
                     out.outputs(),
                     skip
                 );
@@ -188,7 +190,7 @@ public class NumericPipelineSelectorTests extends ESTestCase {
             }
             try (IndexOutput meta = dir.createOutput("num.cnm", IOContext.DEFAULT)) {
                 ColumnarCodecUtil.writeHeader(meta, "ColumNARMeta", FormatVersion.CURRENT, segmentId, "");
-                written.writeTo(meta);
+                written.writeTo(meta, FormatVersion.CURRENT);
                 ColumnarCodecUtil.writeFooter(meta);
             }
             final NumericColumnMetadata read = readNumericMeta(dir, "num.cnm", segmentId, values.length);

@@ -12,7 +12,9 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.plan.logical.FillNull;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.rule.Rule;
+import org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.StringJoiner;
 
@@ -27,14 +29,14 @@ import static org.elasticsearch.common.logging.HeaderWarning.addWarning;
  * it with a pattern and sweeping it up with {@code *} all leave it unchanged and warn. The column keeps whatever it had,
  * null or not.
  * <p>
- * Always a <em>single</em> summary warning listing the columns, whatever the target form, so the response headers stay
- * bounded and the shape is predictable. It lists at most {@link #MAX_FIELDS_IN_WARNING} names and then reports how many
- * of how many are shown.
+ * A bounded summary rather than one warning per column: it lists at most {@link #MAX_FIELDS_IN_WARNING} names and then
+ * reports how many of how many are shown. {@code DEFAULT} can emit two such summaries, because a column no default fills
+ * but an explicit value could, and a column no value can fill, need different advice; every other form emits one.
  * <p>
  * The one silent form is an explicit {@code NULL} value, which means "do not fill": nothing is unexpectedly left
  * unchanged, so there is nothing to report.
  * <p>
- * This runs before {@link SubstituteSurrogatePlans} in {@code LogicalPlanOptimizer.substitutions()} because that
+ * This runs before {@link SubstituteFillNull} in {@code LogicalPlanOptimizer.substitutions()} because that
  * substitution rewrites the {@link FillNull} node away.
  */
 public final class WarnUnfillableFillNull extends Rule<LogicalPlan, LogicalPlan> {
@@ -73,33 +75,65 @@ public final class WarnUnfillableFillNull extends Rule<LogicalPlan, LogicalPlan>
         if (unfillable.isEmpty()) {
             return;
         }
-        int shown = Math.min(unfillable.size(), MAX_FIELDS_IN_WARNING);
-        StringJoiner names = new StringJoiner(", ");
-        for (int i = 0; i < shown; i++) {
-            names.add(unfillable.get(i).name());
-        }
-        String suffix = unfillable.size() > MAX_FIELDS_IN_WARNING
-            ? "; only the first " + MAX_FIELDS_IN_WARNING + " of " + unfillable.size() + " fields are shown"
-            : "";
         if (fillNull.fillValue() == null) {
-            // DEFAULT: the type simply has no default, so the actionable advice is to pass a value.
-            addWarning(
-                "Line {}:{}: [FILLNULL] the following fields have no default fill value for their type and were left "
-                    + "unchanged: [{}]; provide an explicit value{}",
-                line,
-                column,
-                names.toString(),
-                suffix
-            );
+            // DEFAULT. A type with no default splits in two: datetime, date_nanos, ip and version take an explicit value even
+            // though they have no default, so the advice to pass one fits them. The rest - unsupported and null-typed columns,
+            // spatial types, ranges, histograms, counters and aggregate_metric_double - no value can fill, so that advice would
+            // mislead. Reported in two warnings so each column is paired with advice that applies to it.
+            List<Attribute> acceptsValue = new ArrayList<>();
+            List<Attribute> fillableByNoValue = new ArrayList<>();
+            for (Attribute attr : unfillable) {
+                if (EsqlDataTypeConverter.isStringImplicitlyCastableTo(attr.dataType())) {
+                    acceptsValue.add(attr);
+                } else {
+                    fillableByNoValue.add(attr);
+                }
+            }
+            if (acceptsValue.isEmpty() == false) {
+                addWarning(
+                    "Line {}:{}: [FILLNULL] the following fields have no default fill value for their type and were left "
+                        + "unchanged: [{}]; provide an explicit value{}",
+                    line,
+                    column,
+                    names(acceptsValue),
+                    suffix(acceptsValue)
+                );
+            }
+            if (fillableByNoValue.isEmpty() == false) {
+                addWarning(
+                    "Line {}:{}: [FILLNULL] the following fields cannot be filled with any value and were left unchanged: [{}]{}",
+                    line,
+                    column,
+                    names(fillableByNoValue),
+                    suffix(fillableByNoValue)
+                );
+            }
         } else {
             addWarning(
                 "Line {}:{}: [FILLNULL] the fill value could not be applied to the following fields, which were left "
                     + "unchanged: [{}]{}",
                 line,
                 column,
-                names.toString(),
-                suffix
+                names(unfillable),
+                suffix(unfillable)
             );
         }
+    }
+
+    /** The first {@link #MAX_FIELDS_IN_WARNING} column names, comma-separated. */
+    private static String names(List<Attribute> fields) {
+        int shown = Math.min(fields.size(), MAX_FIELDS_IN_WARNING);
+        StringJoiner names = new StringJoiner(", ");
+        for (int i = 0; i < shown; i++) {
+            names.add(fields.get(i).name());
+        }
+        return names.toString();
+    }
+
+    /** The "only the first N of M fields are shown" note when the list was truncated, otherwise empty. */
+    private static String suffix(List<Attribute> fields) {
+        return fields.size() > MAX_FIELDS_IN_WARNING
+            ? "; only the first " + MAX_FIELDS_IN_WARNING + " of " + fields.size() + " fields are shown"
+            : "";
     }
 }

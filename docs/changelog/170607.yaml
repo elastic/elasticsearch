@@ -1,0 +1,6 @@
+area: Vector Search
+issues:
+ - 168602
+pr: 170607
+summary: More lenient and accurate vector patching with exclude vectors
+type: bug

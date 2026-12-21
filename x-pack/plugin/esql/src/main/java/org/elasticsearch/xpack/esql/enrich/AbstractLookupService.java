@@ -75,6 +75,7 @@ import org.elasticsearch.search.SearchService;
 import org.elasticsearch.search.internal.AliasFilter;
 import org.elasticsearch.search.internal.SearchContext;
 import org.elasticsearch.search.internal.ShardSearchRequest;
+import org.elasticsearch.search.scheduling.QueryLoad;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskId;
@@ -249,12 +250,14 @@ public abstract class AbstractLookupService<R extends AbstractLookupService.Requ
     /**
      * Build the response.
      *
+     * @param cpuNanos thread CPU time the lookup driver used
      * @param warnings warnings accumulated into the lookup {@link DriverContext}
      */
     protected abstract LookupResponse createLookupResponse(
         List<Page> resultPages,
         BlockFactory blockFactory,
         long bytesRead,
+        long cpuNanos,
         Collection<String> warnings
     );
 
@@ -266,9 +269,10 @@ public abstract class AbstractLookupService<R extends AbstractLookupService.Requ
         ActionListener<LookupResponse> listener,
         List<Page> pages,
         long bytesRead,
+        long cpuNanos,
         Collection<String> warnings
     ) {
-        ActionListener.respondAndRelease(listener, createLookupResponse(pages, blockFactory, bytesRead, warnings));
+        ActionListener.respondAndRelease(listener, createLookupResponse(pages, blockFactory, bytesRead, cpuNanos, warnings));
     }
 
     /**
@@ -450,7 +454,7 @@ public abstract class AbstractLookupService<R extends AbstractLookupService.Requ
                 List<Page> nullResponse = mergePages
                     ? List.of(createNullResponse(request.inputPage.getPositionCount(), request.extractFields))
                     : List.of();
-                respondWithPages(listener, nullResponse, 0L, List.of());
+                respondWithPages(listener, nullResponse, 0L, 0L, List.of());
                 return;
             }
         }
@@ -587,12 +591,18 @@ public abstract class AbstractLookupService<R extends AbstractLookupService.Requ
             Driver.start(threadContext, executor, driver, Driver.DEFAULT_MAX_ITERATIONS, new ActionListener<Void>() {
                 @Override
                 public void onResponse(Void unused) {
-                    DriverCompletionInfo completionInfo = DriverCompletionInfo.excludingProfiles(List.of(driver), 0L, false);
+                    DriverCompletionInfo completionInfo = DriverCompletionInfo.excludingProfiles(
+                        List.of(driver),
+                        0L,
+                        new QueryLoad(),
+                        0L,
+                        false
+                    );
                     List<Page> out = collectedPages;
                     if (mergePages && out.isEmpty()) {
                         out = List.of(createNullResponse(request.inputPage.getPositionCount(), request.extractFields));
                     }
-                    respondWithPages(listener, out, completionInfo.bytesRead(), completionInfo.warnings());
+                    respondWithPages(listener, out, completionInfo.bytesRead(), completionInfo.cpuNanos(), completionInfo.warnings());
                 }
 
                 @Override
@@ -672,7 +682,7 @@ public abstract class AbstractLookupService<R extends AbstractLookupService.Requ
      * Returns a {@link LongSupplier} for the current thread's store directory bytes read counter.
      */
     protected static LongSupplier directoryBytesReadSupplier(IndicesService indicesService) {
-        return indicesService::currentStoreBytesRead;
+        return indicesService.storeBytesReadSupplier();
     }
 
     public CircuitBreaker getBreaker() {
@@ -785,7 +795,12 @@ public abstract class AbstractLookupService<R extends AbstractLookupService.Requ
         }
     }
 
-    abstract static class TransportRequest extends AbstractTransportRequest implements IndicesRequest {
+    /**
+     * Executes against {@link #shardId}, whose index can differ from {@link #indexPattern} (e.g. when the lookup index is an alias).
+     * Implementing {@link IndicesRequest.RemoteClusterShardRequest} lets security verify for cross-cluster requests that the targeted
+     * shard belongs to an index authorized through {@link #indices()}, rather than only authorizing the stated pattern.
+     */
+    abstract static class TransportRequest extends AbstractTransportRequest implements IndicesRequest.RemoteClusterShardRequest {
         final String sessionId;
         final ShardId shardId;
         final String indexPattern;
@@ -821,6 +836,11 @@ public abstract class AbstractLookupService<R extends AbstractLookupService.Requ
         @Override
         public final String[] indices() {
             return new String[] { indexPattern };
+        }
+
+        @Override
+        public final Collection<ShardId> shards() {
+            return List.of(shardId);
         }
 
         @Override
@@ -894,6 +914,12 @@ public abstract class AbstractLookupService<R extends AbstractLookupService.Requ
         protected abstract List<Page> takePages();
 
         public abstract long bytesRead();
+
+        /**
+         * Thread CPU time the lookup driver used, wherever it ran: never wall time. 0 when the lookup node is too old
+         * to report it.
+         */
+        public abstract long cpuNanos();
 
         /**
          * Warnings accumulated by the lookup {@link DriverContext} to be replayed
@@ -972,6 +998,8 @@ public abstract class AbstractLookupService<R extends AbstractLookupService.Requ
         Releasable release
     ) {
         public static LookupShardContext fromSearchContext(SearchContext searchContext) {
+            // A lookup index is a single index that unmapped_fields never reads unmapped fields from, so it resolves only the fields
+            // it maps
             EsqlSearchExecutionContext esqlCtx = new EsqlSearchExecutionContext(
                 searchContext.getSearchExecutionContext(),
                 QueryWarnings.NOOP

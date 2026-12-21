@@ -13,10 +13,10 @@ import org.elasticsearch.cluster.metadata.Dataset;
 import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.indices.TestIndexNameExpressionResolver;
-import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
+import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
@@ -54,7 +54,6 @@ import org.elasticsearch.xpack.esql.plan.logical.join.Join;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 import org.elasticsearch.xpack.esql.session.Configuration;
 import org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter;
-import org.junit.Before;
 
 import java.time.ZoneOffset;
 import java.util.List;
@@ -65,6 +64,7 @@ import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_PARSER;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.referenceAttribute;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.rewriteDatasetsUnsecured;
+import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.instanceOf;
 
 //@TestLogging(value = "org.elasticsearch.xpack.esql:TRACE", reason = "debug")
@@ -72,23 +72,6 @@ public class PushDownFilterAndLimitIntoUnionAllTests extends AbstractLogicalPlan
 
     public PushDownFilterAndLimitIntoUnionAllTests(VersionMode versionMode) {
         super(versionMode);
-    }
-
-    @Before
-    public void checkSubqueryInFromCommandSupport() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
-        assumeTrue(
-            "Requires subquery in FROM command support",
-            EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND_WITHOUT_IMPLICIT_LIMIT.isEnabled()
-        );
-    }
-
-    private static void checkSubqueryWithTSCommand() {
-        assumeTrue("Requires subquery with TS source support", EsqlCapabilities.Cap.SUBQUERY_WITH_TS.isEnabled());
-    }
-
-    private static void checkExternalDatasetSupport() {
-        assumeTrue("Requires external dataset in FROM command support", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
     }
 
     /*
@@ -445,8 +428,9 @@ public class PushDownFilterAndLimitIntoUnionAllTests extends AbstractLogicalPlan
 
     /*
      * With the subquery wrappers stripped, each branch fuses to a single Filter/Eval stack over its source: the pushed
-     * conversions, null-fills and the z > 0 conjunct merge with the per-branch ISNOTNULL filters instead of stacking
-     * around a Subquery node. The first (bare FROM test) branch is pruned: it cannot satisfy x IS NOT NULL.
+     * conversions, the null-fills the optimizer aligns the branches with and the z > 0 conjunct merge with the per-branch
+     * ISNOTNULL filters instead of stacking around a Subquery node. The first (bare FROM test) branch is pruned: it cannot
+     * satisfy x IS NOT NULL.
      *
      * Project[[_meta_field{r}#102, ..., salary{r}#112, z{r}#115, language_name{r}#116,
      *               $$x$converted_to$long{r$}#125 AS x#38, $$y$converted_to$long{r$}#126 AS y#41]]
@@ -455,24 +439,24 @@ public class PushDownFilterAndLimitIntoUnionAllTests extends AbstractLogicalPlan
      *     |_Project[[_meta_field{f}#62, ..., x{r}#5, $$x$converted_to$long{r$}#119, y{r}#128, $$y$converted_to$long{r$}#120, z{r}#11,
      *     |          language_name{r}#86]]
      *     | \_Filter[ISNOTNULL($$y$converted_to$long{r$}#120) AND z{r}#11 > 0[INTEGER]]
-     *     |   \_Eval[[1[INTEGER] AS x#5, emp_no{f}#56 + 1[INTEGER] AS z#11, null[KEYWORD] AS language_name#86,
-     *     |           1[LONG] AS $$x$converted_to$long#119, TOLONG(emp_no{f}#56) AS $$y$converted_to$long#120, null[KEYWORD] AS y#128]]
+     *     |   \_Eval[[1[INTEGER] AS x#5, emp_no{f}#56 + 1[INTEGER] AS z#11, 1[LONG] AS $$x$converted_to$long#119,
+     *     |           TOLONG(emp_no{f}#56) AS $$y$converted_to$long#120, null[KEYWORD] AS y#128, null[KEYWORD] AS language_name#86]]
      *     |     \_Filter[salary{f}#61 < 100000[INTEGER]]
      *     |       \_EsRelation[test][_meta_field{f}#62, emp_no{f}#56, first_name{f}#57, ..]
      *     |_Project[[_meta_field{r}#87, ..., x{r}#22, $$x$converted_to$long{r$}#121, y{r}#129, $$y$converted_to$long{r$}#122, z{r}#17,
      *     |          language_name{r}#98]]
      *     | \_Filter[ISNOTNULL($$y$converted_to$long{r$}#122)]
-     *     |   \_Eval[[1[INTEGER] AS x#22, null[...] AS <null-fills>..., 1[LONG] AS $$x$converted_to$long#121,
-     *     |           TOLONG(y{r}#20) AS $$y$converted_to$long#122, null[KEYWORD] AS y#129]]
+     *     |   \_Eval[[1[INTEGER] AS x#22, TOLONG(y{r}#20) AS $$y$converted_to$long#122, 1[LONG] AS $$x$converted_to$long#121,
+     *     |           null[KEYWORD] AS y#129, null[...] AS <null-fills>..., null[KEYWORD] AS language_name#98]]
      *     |     \_Filter[z{r}#17 > 0[INTEGER]]
      *     |       \_Aggregate[[language_code{f}#67],[COUNT(*[KEYWORD],true[BOOLEAN]) AS y#20, language_code{f}#67 AS z#17]]
      *     |         \_EsRelation[languages][language_code{f}#67, language_name{f}#68]
      *     \_Project[[_meta_field{f}#75, $$emp_no$temp_name$131{r}#133 AS emp_no#99, ..., emp_no{f}#69 AS x#29,
      *                $$x$converted_to$long{r$}#123, y{r}#130, $$y$converted_to$long{r$}#124, languages{f}#72 AS z#35, language_name{f}#81]]
      *       \_Filter[ISNOTNULL($$x$converted_to$long{r$}#123) AND ISNOTNULL($$y$converted_to$long{r$}#124)]
-     *         \_Eval[[null[INTEGER] AS $$emp_no$temp_name$131#133, null[INTEGER] AS $$languages$temp_name$135#136,
-     *                 null[INTEGER] AS $$salary$temp_name$132#134, TOLONG(emp_no{f}#69) AS $$x$converted_to$long#123,
-     *                 TOLONG(salary{f}#74) AS $$y$converted_to$long#124, null[KEYWORD] AS y#130]]
+     *         \_Eval[[TOLONG(emp_no{f}#69) AS $$x$converted_to$long#123, TOLONG(salary{f}#74) AS $$y$converted_to$long#124,
+     *                 null[KEYWORD] AS y#130, null[INTEGER] AS $$emp_no$temp_name$131#133, null[INTEGER] AS $$languages$temp_name$135#136,
+     *                 null[INTEGER] AS $$salary$temp_name$132#134]]
      *           \_Join[LEFT,[languages{f}#72],[language_code{f}#80],null,ANY]
      *             |_Filter[languages{f}#72 > 0[INTEGER]]
      *             | \_EsRelation[test][_meta_field{f}#75, emp_no{f}#69, first_name{f}#70, ..]
@@ -517,16 +501,14 @@ public class PushDownFilterAndLimitIntoUnionAllTests extends AbstractLogicalPlan
         assertEquals(0, right.value());
         Eval eval = as(filter.child(), Eval.class);
         List<Alias> aliases = eval.fields();
-        assertEquals(6, aliases.size());
-        Alias aliasX = aliases.get(0);
-        assertEquals("x", aliasX.name());
+        // The branch's own columns, the conversions pushed into it and the null fill of a sibling's column, in no particular order.
+        assertThat(
+            Expressions.names(aliases),
+            containsInAnyOrder("x", "z", "language_name", "$$x$converted_to$long", "$$y$converted_to$long", "y")
+        );
+        Alias aliasX = aliases.stream().filter(a -> a.name().equals("x")).findFirst().orElseThrow();
         Literal xLiteral = as(aliasX.child(), Literal.class);
         assertEquals(1, xLiteral.value());
-        assertEquals("z", aliases.get(1).name());
-        assertEquals("language_name", aliases.get(2).name());
-        assertEquals("$$x$converted_to$long", aliases.get(3).name());
-        assertEquals("$$y$converted_to$long", aliases.get(4).name());
-        assertEquals("y", aliases.get(5).name());
         Filter childFilter = as(eval.child(), Filter.class);
         LessThan lessThan = as(childFilter.condition(), LessThan.class);
         FieldAttribute salaryField = as(lessThan.left(), FieldAttribute.class);
@@ -1048,8 +1030,8 @@ public class PushDownFilterAndLimitIntoUnionAllTests extends AbstractLogicalPlan
      * a limit is appended to the subquery to make sure the implicitK is preserved.
      *
      * EsqlProject[[color{r}#27, rgb_vector{r}#32, language_name{r}#35]]
-     * \_TopN[[Order[_score{r}#33,DESC,FIRST], Order[color{r}#27,ASC,LAST]],10[INTEGER],false]
-     *   \_UnionAll[[color{r}#27, hex_code{r}#28, id{r}#29, primary{r}#30, rgb_byte_vector{r}#31, rgb_vector{r}#32, _score{r}#33,
+     * \_TopN[[Order[_score{m}#33,DESC,FIRST], Order[color{r}#27,ASC,LAST]],10[INTEGER],false]
+     *   \_UnionAll[[color{r}#27, hex_code{r}#28, id{r}#29, primary{r}#30, rgb_byte_vector{r}#31, rgb_vector{r}#32, _score{m}#33,
      *                      language_code{r}#34, language_name{r}#35]]
      *     |_EsqlProject[[color{f}#11, hex_code{f}#12, id{f}#10, primary{f}#13, rgb_byte_vector{f}#15, rgb_vector{f}#14, _score{m}#3,
      *                             language_code{r}#18, language_name{r}#19]]
@@ -1159,7 +1141,6 @@ public class PushDownFilterAndLimitIntoUnionAllTests extends AbstractLogicalPlan
      *                        IntVectorBlock[vector=ConstantIntVector[positions=1, value=50000]]]}]
      */
     public void testPushDownSimpleFilterPastUnionAllWithRowSubquery() {
-        assumeTrue("Requires subquery with row as source command support", EsqlCapabilities.Cap.SUBQUERY_WITH_ROW.isEnabled());
         var plan = planSubquery("""
             FROM test, (ROW emp_no = 100, salary = 50000)
             | WHERE emp_no > 10
@@ -1199,7 +1180,6 @@ public class PushDownFilterAndLimitIntoUnionAllTests extends AbstractLogicalPlan
      *       \_EsRelation[test][_meta_field{f}#14, emp_no{f}#8, first_name{f}#9, ge..]
      */
     public void testPushDownSimpleFilterPrunesRowBranch() {
-        assumeTrue("Requires subquery with row as source command support", EsqlCapabilities.Cap.SUBQUERY_WITH_ROW.isEnabled());
         var plan = planSubquery("""
             FROM test, (ROW emp_no = 1, salary = 100)
             | WHERE emp_no > 10
@@ -1229,7 +1209,6 @@ public class PushDownFilterAndLimitIntoUnionAllTests extends AbstractLogicalPlan
      *                      IntVectorBlock[vector=ConstantIntVector[positions=1, value=80000]]]}]
      */
     public void testPushDownFilterPastUnionAllWithRowOnlySubqueries() {
-        assumeTrue("Requires subquery with row as source command support", EsqlCapabilities.Cap.SUBQUERY_WITH_ROW.isEnabled());
         var plan = planSubquery("""
             FROM (ROW emp_no = 100, salary = 50000)
                , (ROW emp_no = 200, salary = 80000)
@@ -1260,7 +1239,6 @@ public class PushDownFilterAndLimitIntoUnionAllTests extends AbstractLogicalPlan
      *       \_EsRelation[test][_meta_field{f}#12, emp_no{f}#6, first_name{f}#7, ge..]
      */
     public void testPushDownFilterPrunesRowBranchWithoutTheField() {
-        assumeTrue("Requires subquery with row as source command support", EsqlCapabilities.Cap.SUBQUERY_WITH_ROW.isEnabled());
         var plan = planSubquery("""
             FROM test, (ROW emp_no = 1)
             | WHERE first_name == "Bob"
@@ -1286,7 +1264,6 @@ public class PushDownFilterAndLimitIntoUnionAllTests extends AbstractLogicalPlan
      *       \_EsRelation[test][_meta_field{f}#14, emp_no{f}#8, first_name{f}#9, ge..]
      */
     public void testPushDownFullTextMatchOperatorPastUnionAllWithRowSubquery() {
-        assumeTrue("Requires subquery with row as source command support", EsqlCapabilities.Cap.SUBQUERY_WITH_ROW.isEnabled());
         var plan = planSubquery("""
             FROM test, (ROW emp_no = 1, salary = 50000)
             | WHERE first_name:"Bob"
@@ -1323,7 +1300,6 @@ public class PushDownFilterAndLimitIntoUnionAllTests extends AbstractLogicalPlan
      *       \_EsRelation[test][_meta_field{f}#27, emp_no{f}#21, first_name{f}#22, ..]
      */
     public void testPushDownConjunctiveFullTextFunctionsPastUnionAllWithRowSubquery() {
-        assumeTrue("Requires subquery with row as source command support", EsqlCapabilities.Cap.SUBQUERY_WITH_ROW.isEnabled());
         var plan = planSubquery("""
             FROM test, (FROM test | WHERE languages > 0), (ROW emp_no = 1, salary = 50000)
             | WHERE first_name:"first" AND match(last_name, "last") AND qstr("gender:female") AND kql("first_name:bob")
@@ -1363,7 +1339,6 @@ public class PushDownFilterAndLimitIntoUnionAllTests extends AbstractLogicalPlan
      *       \_EsRelation[test][_meta_field{f}#13, emp_no{f}#7, first_name{f}#8, ge..]
      */
     public void testPushDownDisjunctiveFullTextFunctionPastUnionAllWithRowSubquery() {
-        assumeTrue("Requires subquery with row as source command support", EsqlCapabilities.Cap.SUBQUERY_WITH_ROW.isEnabled());
         var plan = planSubquery("""
             FROM test, (ROW emp_no = 1)
             | WHERE first_name:"first" OR match_phrase(last_name, "last")
@@ -1396,7 +1371,6 @@ public class PushDownFilterAndLimitIntoUnionAllTests extends AbstractLogicalPlan
      *       \_EsRelation[test][_meta_field{f}#15, emp_no{f}#9, first_name{f}#10, g..]
      */
     public void testPushDownMixedFullTextAndComparisonPastUnionAllWithRowSubquery() {
-        assumeTrue("Requires subquery with row as source command support", EsqlCapabilities.Cap.SUBQUERY_WITH_ROW.isEnabled());
         var plan = planSubquery("""
             FROM test, (ROW emp_no = 100, salary = 50000)
             | WHERE first_name:"Bob" AND emp_no > 10
@@ -1467,7 +1441,6 @@ public class PushDownFilterAndLimitIntoUnionAllTests extends AbstractLogicalPlan
      *         \_EsRelation[k8s][@timestamp{f}#88, client.ip{f}#92, cluster{f}#89, e..]
      */
     public void testPushDownSimpleFilterPastUnionAllWithTsSubquery() {
-        checkSubqueryWithTSCommand();
         var plan = planSubquery("""
             FROM sample_data, (TS k8s | WHERE @timestamp > "2025-10-07")
             | WHERE @timestamp > "2024-01-01"
@@ -1528,7 +1501,6 @@ public class PushDownFilterAndLimitIntoUnionAllTests extends AbstractLogicalPlan
      *         \_EsRelation[k8s][@timestamp{f}#326, client.ip{f}#330, cluster{f}#327, ..]
      */
     public void testPushDownConjunctiveFilterPastUnionAllWithTsSubquery() {
-        checkSubqueryWithTSCommand();
         var plan = planSubquery("""
             FROM sample_data, (TS k8s | WHERE @timestamp > "2025-10-07")
             | WHERE @timestamp > "2024-01-01" AND @timestamp < "2025-12-31"
@@ -1600,7 +1572,6 @@ public class PushDownFilterAndLimitIntoUnionAllTests extends AbstractLogicalPlan
      *         \_EsRelation[k8s][@timestamp{f}#406, client.ip{f}#410, cluster{f}#407, ..]
      */
     public void testPushDownDisjunctiveFilterPastUnionAllWithTsSubquery() {
-        checkSubqueryWithTSCommand();
         var plan = planSubquery("""
             FROM sample_data, (TS k8s | WHERE @timestamp > "2025-10-07")
             | WHERE @timestamp > "2024-01-01" OR @timestamp < "2020-01-01"
@@ -1669,7 +1640,6 @@ public class PushDownFilterAndLimitIntoUnionAllTests extends AbstractLogicalPlan
      *         \_EsRelation[sample_data][@timestamp{f}#5, client_ip{f}#6, event_duration{f}#..]
      */
     public void testPushDownFullTextFunctionPastUnionAllWithTsSubqueryPrunesTsBranch() {
-        checkSubqueryWithTSCommand();
         var plan = planSubquery("""
             FROM sample_data, (TS k8s | WHERE @timestamp > "2025-10-07")
             | WHERE message:"connect"
@@ -1708,7 +1678,6 @@ public class PushDownFilterAndLimitIntoUnionAllTests extends AbstractLogicalPlan
      *         \_EsRelation[sample_data][@timestamp{f}#163, client_ip{f}#164, event_duration..]
      */
     public void testPushDownConjunctiveFullTextFunctionPastUnionAllWithTsSubquery() {
-        checkSubqueryWithTSCommand();
         var plan = planSubquery("""
             FROM sample_data, (TS k8s | WHERE @timestamp > "2025-10-07")
             | WHERE message:"connect" AND qstr("message:disconnect")
@@ -1759,7 +1728,6 @@ public class PushDownFilterAndLimitIntoUnionAllTests extends AbstractLogicalPlan
      *         \_EsRelation[k8s][@timestamp{f}#246, client.ip{f}#250, cluster{f}#247, ..]
      */
     public void testPushDownMixedFilterAndFullTextFunctionPastUnionAllWithTsSubquery() {
-        checkSubqueryWithTSCommand();
         var plan = planSubquery("""
             FROM sample_data, (TS k8s | WHERE @timestamp > "2025-10-07")
             | WHERE @timestamp > "2024-01-01" AND qstr("message:disconnect")
@@ -1831,8 +1799,6 @@ public class PushDownFilterAndLimitIntoUnionAllTests extends AbstractLogicalPlan
      *       \_LocalRelation[[@timestamp{r}#...], Page[...]]
      */
     public void testPushDownSimpleFilterPastUnionAllWithMixedTsRowAndFromSubqueries() {
-        checkSubqueryWithTSCommand();
-        assumeTrue("Requires subquery with row as source command support", EsqlCapabilities.Cap.SUBQUERY_WITH_ROW.isEnabled());
         var plan = planSubquery("""
             FROM sample_data,
                  (TS k8s | WHERE @timestamp > "2025-10-07"),
@@ -1912,7 +1878,6 @@ public class PushDownFilterAndLimitIntoUnionAllTests extends AbstractLogicalPlan
      *           \_ExternalRelation[s3://bucket/external_employees.parquet]
      */
     public void testPushDownFilterIntoExternalDatasetSubquery() {
-        checkExternalDatasetSupport();
         var plan = planExternalDatasetSubquery("""
             FROM test, (FROM external_employees | WHERE salary > 50000)
             | WHERE emp_no > 10000
@@ -1969,7 +1934,6 @@ public class PushDownFilterAndLimitIntoUnionAllTests extends AbstractLogicalPlan
      *             \_ExternalRelation[s3://bucket/external_employees.parquet]
      */
     public void testPushDownFilterAndLimitIntoExternalDatasetSubqueryWithSort() {
-        checkExternalDatasetSupport();
         var plan = planExternalDatasetSubquery("""
             FROM test, (FROM external_employees | WHERE salary > 50000 | SORT emp_no)
             | WHERE emp_no > 10000
@@ -2026,7 +1990,6 @@ public class PushDownFilterAndLimitIntoUnionAllTests extends AbstractLogicalPlan
      *         \_ExternalRelation[s3://bucket/external_employees.parquet][parquet][emp_no{r}#4, first_name{r}#5, salary{r}#6]
      */
     public void testFullTextFunctionOnExternalDatasetField() {
-        checkExternalDatasetSupport();
         // MATCH supports runtime search and can operate on external (non-index) fields
         var plan = planExternalDatasetSubquery("""
             FROM test, (FROM external_employees | WHERE salary > 50000)
@@ -2088,9 +2051,12 @@ public class PushDownFilterAndLimitIntoUnionAllTests extends AbstractLogicalPlan
             referenceAttribute("first_name", DataType.KEYWORD),
             referenceAttribute("salary", DataType.INTEGER)
         );
-        LogicalPlan analyzed = subqueryAnalyzer().externalSourceResolution(EXTERNAL_DATASET_RESOURCE, externalSchema, FileList.UNRESOLVED)
-            .buildAnalyzer()
-            .analyze(rewritten);
+        LogicalPlan analyzed = subqueryAnalyzer().externalSourceResolution(
+            projectMetadata,
+            EXTERNAL_DATASET_RESOURCE,
+            externalSchema,
+            FileList.UNRESOLVED
+        ).buildAnalyzer().analyze(rewritten);
         return optimize(analyzed);
     }
 }

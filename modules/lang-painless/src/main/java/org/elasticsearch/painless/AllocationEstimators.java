@@ -11,11 +11,18 @@ package org.elasticsearch.painless;
 
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.index.fielddata.ScriptDocValues;
+import org.elasticsearch.index.mapper.vectors.DenseVectorScriptDocValues;
 import org.elasticsearch.index.mapper.vectors.RankVectorsScriptDocValues;
 import org.elasticsearch.script.ScriptTermStats;
+import org.elasticsearch.script.field.BaseKeywordDocValuesField;
+import org.elasticsearch.script.field.BinaryDocValuesField;
 import org.elasticsearch.script.field.HalfFloatDocValuesField;
 import org.elasticsearch.script.field.IPAddress;
 import org.elasticsearch.script.field.IpDocValuesField;
+import org.elasticsearch.script.field.SourceMapField;
+import org.elasticsearch.script.field.WriteField;
+import org.elasticsearch.script.field.vectors.BinaryDenseVector;
+import org.elasticsearch.script.field.vectors.DenseVector;
 import org.elasticsearch.script.field.vectors.RankVectors;
 
 import java.math.BigDecimal;
@@ -40,9 +47,18 @@ import java.util.Stack;
 import java.util.StringJoiner;
 import java.util.Vector;
 import java.util.function.BiFunction;
+import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.LongUnaryOperator;
+import java.util.function.ObjIntConsumer;
 import java.util.function.Predicate;
+import java.util.function.ToDoubleFunction;
+import java.util.function.UnaryOperator;
 import java.util.regex.Pattern;
+import java.util.stream.BaseStream;
+import java.util.stream.DoubleStream;
+import java.util.stream.IntStream;
+import java.util.stream.LongStream;
 
 /**
  * Built-in {@code @allocates} estimators: {@code public static long} methods matching the annotated target's full Java
@@ -107,9 +123,172 @@ public final class AllocationEstimators {
         return AllocSizes.arrayBytes(receiver.length(), 2);
     }
 
-    /** Cost of {@code Iterable.iterator()}. See {@link AllocSizes#ITERATOR_BYTES}. */
+    /**
+     * Cost of {@code Iterable.iterator()}: the iterator ({@link AllocSizes#ITERATOR_BYTES}) plus, for doc values that decode a
+     * value on every {@code next()}, every decode up front. See {@link #decodeBytes}.
+     */
     public static long iteratorBytes(Iterable<?> receiver) {
+        return AllocSizes.addSat(AllocSizes.ITERATOR_BYTES, decodeBytes(receiver));
+    }
+
+    /** Cost of {@code Collection.stream()}: the spliterator, sized as an iterator, plus every decode up front for doc values. */
+    public static long streamBytes(Collection<?> receiver) {
+        return AllocSizes.addSat(AllocSizes.ITERATOR_BYTES, decodeBytes(receiver));
+    }
+
+    /**
+     * Cost of {@code SourceMapField.iterator()}: one iterator over the field's values. {@code WriteField} inherits the method,
+     * so its allowlist entries resolve here too.
+     */
+    public static long iteratorBytes(SourceMapField receiver) {
         return AllocSizes.ITERATOR_BYTES;
+    }
+
+    /** A {@code NestedDocument}: header plus references to its field and its map. */
+    static final long NESTED_DOCUMENT_BYTES = AllocSizes.pad8(AllocSizes.OBJECT_HEADER + 2L * AllocSizes.REFERENCE_SIZE);
+
+    /** The four-slot list {@code WriteField} wraps a single nested document in. */
+    static final long NESTED_DOCUMENT_LIST_BYTES = ARRAY_LIST_SHELL_BYTES + AllocSizes.arrayBytes(4, AllocSizes.REFERENCE_SIZE);
+
+    /** A parent map made for a missing path segment: the map, its eight-slot table, and the entry that holds it. */
+    static final long PATH_SEGMENT_MAP_BYTES = hashMapShellBytes() + AllocSizes.arrayBytes(8, AllocSizes.REFERENCE_SIZE) + 80;
+
+    /**
+     * Cost of the parent maps a {@code WriteField} makes when it first writes to a missing field. The path is read as
+     * segments twice, once to look and once to build, and each dot can add one map. Which parents already exist is not
+     * readable from here, so every dot is charged. A field that exists costs nothing, even when it is empty.
+     */
+    static long missingPathBytes(SourceMapField receiver) {
+        // No field means the real call fails by itself. A field that exists already has its parents.
+        if (receiver == null || receiver.exists()) {
+            return 0;
+        }
+        String path = receiver.getName();
+        if (path == null) {
+            return 0;
+        }
+        long dots = 0;
+        for (int i = 0; i < path.length(); ++i) {
+            if (path.charAt(i) == '.') {
+                ++dots;
+            }
+        }
+        if (dots == 0) {
+            return 0;
+        }
+        long segments = dots + 1;
+        long names = AllocSizes.addSat(AllocSizes.mulSat(segments, AllocSizes.STRING_CONCAT_RESULT_OVERHEAD), 2L * path.length());
+        long bytes = AllocSizes.addSat(AllocSizes.mulSat(2, names), AllocSizes.arrayBytes(segments, AllocSizes.REFERENCE_SIZE));
+        return AllocSizes.addSat(bytes, AllocSizes.mulSat(dots, PATH_SEGMENT_MAP_BYTES));
+    }
+
+    /**
+     * Cost of {@code WriteField.doc(index)}. An index past the end adds one empty map for every missing slot up to it, so
+     * the count comes from the index and how many documents the field holds. An index in range only makes the returned
+     * wrapper. A missing field also pays for its path.
+     */
+    public static long writeFieldDocBytes(WriteField receiver, int index) {
+        // No field means the real call fails by itself.
+        if (receiver == null) {
+            return 0;
+        }
+        boolean missing = receiver.exists() == false;
+        Object value = missing ? null : receiver.get(null);
+        long added = Math.max(0L, index + 1L - receiver.size());
+        long bytes = AllocSizes.addSat(NESTED_DOCUMENT_BYTES, AllocSizes.mulSat(added, hashMapShellBytes() + LIST_ADD_BYTES));
+        bytes = AllocSizes.addSat(bytes, missingPathBytes(receiver));
+        // A single map is wrapped in a list first. A missing field gets a list unless it takes the one document as is.
+        boolean makesList = value instanceof Map || (missing && index > 0);
+        return makesList ? AllocSizes.addSat(bytes, NESTED_DOCUMENT_LIST_BYTES) : bytes;
+    }
+
+    /** Cost of {@code WriteField.doc()}: one new document at the end, so the same as {@code doc(size)}. */
+    public static long writeFieldDocBytes(WriteField receiver) {
+        return receiver == null ? 0 : writeFieldDocBytes(receiver, receiver.size());
+    }
+
+    /** Cost of {@code BaseStream.iterator()}: the adapter over the stream's spliterator. */
+    public static long iteratorBytes(BaseStream<?, ?> receiver) {
+        return AllocSizes.ITERATOR_BYTES;
+    }
+
+    /** Cost of {@code IntStream.iterator()}: the adapter over the stream's spliterator. */
+    public static long iteratorBytes(IntStream receiver) {
+        return AllocSizes.ITERATOR_BYTES;
+    }
+
+    /** Cost of {@code LongStream.iterator()}: the adapter over the stream's spliterator. */
+    public static long iteratorBytes(LongStream receiver) {
+        return AllocSizes.ITERATOR_BYTES;
+    }
+
+    /** Cost of {@code DoubleStream.iterator()}: the adapter over the stream's spliterator. */
+    public static long iteratorBytes(DoubleStream receiver) {
+        return AllocSizes.ITERATOR_BYTES;
+    }
+
+    /** A map view object from {@code entrySet()}, {@code keySet()} or {@code values()}: one object holding the map. */
+    private static final long MAP_VIEW_BYTES = AllocSizes.pad8(AllocSizes.OBJECT_HEADER + AllocSizes.REFERENCE_SIZE);
+
+    /** Cost of a {@code Map} view. Most maps cache the view after the first call, but that cannot be known before it. */
+    public static long mapViewBytes(Map<?, ?> receiver) {
+        return MAP_VIEW_BYTES;
+    }
+
+    /** A sub-map or sub-set view of a sorted collection: the collection, two bounds, four flags and three cached views. */
+    private static final long SUB_VIEW_BYTES = AllocSizes.pad8(AllocSizes.OBJECT_HEADER + 6L * AllocSizes.REFERENCE_SIZE + 4L);
+
+    /**
+     * Cost of {@code descendingMap()}, {@code descendingKeySet()} or {@code navigableKeySet()}: a descending view plus a key set
+     * over it.
+     */
+    public static long mapViewBytes(NavigableMap<?, ?> receiver) {
+        return SUB_VIEW_BYTES + MAP_VIEW_BYTES;
+    }
+
+    /** Cost of {@code NavigableMap.headMap} or {@code tailMap} with a bound and a flag. */
+    public static long subMapBytes(NavigableMap<?, ?> receiver, Object key, boolean inclusive) {
+        return SUB_VIEW_BYTES;
+    }
+
+    /** Cost of {@code NavigableMap.subMap} with two bounds and two flags. */
+    public static long subMapBytes(NavigableMap<?, ?> receiver, Object from, boolean fromInclusive, Object to, boolean toInclusive) {
+        return SUB_VIEW_BYTES;
+    }
+
+    /** Cost of {@code SortedMap.headMap} or {@code tailMap}. */
+    public static long subMapBytes(SortedMap<?, ?> receiver, Object key) {
+        return SUB_VIEW_BYTES;
+    }
+
+    /** Cost of {@code SortedMap.subMap}. */
+    public static long subMapBytes(SortedMap<?, ?> receiver, Object from, Object to) {
+        return SUB_VIEW_BYTES;
+    }
+
+    /** Cost of {@code NavigableSet.descendingSet()}. */
+    public static long setViewBytes(NavigableSet<?> receiver) {
+        return SUB_VIEW_BYTES;
+    }
+
+    /** Cost of {@code NavigableSet.headSet} or {@code tailSet} with a bound and a flag. */
+    public static long subSetBytes(NavigableSet<?> receiver, Object element, boolean inclusive) {
+        return SUB_VIEW_BYTES;
+    }
+
+    /** Cost of {@code NavigableSet.subSet} with two bounds and two flags. */
+    public static long subSetBytes(NavigableSet<?> receiver, Object from, boolean fromInclusive, Object to, boolean toInclusive) {
+        return SUB_VIEW_BYTES;
+    }
+
+    /** Cost of {@code SortedSet.headSet} or {@code tailSet}. */
+    public static long subSetBytes(SortedSet<?> receiver, Object element) {
+        return SUB_VIEW_BYTES;
+    }
+
+    /** Cost of {@code SortedSet.subSet}. */
+    public static long subSetBytes(SortedSet<?> receiver, Object from, Object to) {
+        return SUB_VIEW_BYTES;
     }
 
     /**
@@ -259,27 +438,28 @@ public final class AllocationEstimators {
 
     /** {@code Iterable.asCollection()}: a collection is returned as is, anything else is copied. */
     public static long asCollectionBytes(Iterable<?> receiver) {
-        return receiver instanceof Collection ? 0 : listBuiltByAddBytes(UNKNOWN_ELEMENT_COUNT);
+        return receiver instanceof Collection ? 0 : AllocSizes.addSat(decodeBytes(receiver), listBuiltByAddBytes(UNKNOWN_ELEMENT_COUNT));
     }
 
     /** {@code Iterable.asList()}: a list is returned as is, anything else is copied. */
     public static long asListBytes(Iterable<?> receiver) {
-        return receiver instanceof List ? 0 : listBuiltByAddBytes(iterableCount(receiver));
+        return receiver instanceof List ? 0 : AllocSizes.addSat(decodeBytes(receiver), listBuiltByAddBytes(iterableCount(receiver)));
     }
 
     /** {@code Iterable.findResults(function)}: a list with room for every element. */
     public static long findResultsBytes(PainlessScript script, Iterable<?> receiver, Function<?, ?> function) {
-        return listBuiltByAddBytes(iterableCount(receiver));
+        return AllocSizes.addSat(decodeBytes(receiver), listBuiltByAddBytes(iterableCount(receiver)));
     }
 
     /** {@code Iterable.groupBy(function)}: a map plus, at worst, a group per element. */
     public static long groupByBytes(PainlessScript script, Iterable<?> receiver, Function<?, ?> function) {
-        return AllocSizes.addSat(hashMapShellBytes(), AllocSizes.mulSat(iterableCount(receiver), GROUP_BY_ELEMENT_BYTES));
+        long groups = AllocSizes.addSat(hashMapShellBytes(), AllocSizes.mulSat(iterableCount(receiver), GROUP_BY_ELEMENT_BYTES));
+        return AllocSizes.addSat(decodeBytes(receiver), groups);
     }
 
     /** {@code Iterable.join(separator)}: same as {@code String.join}. */
     public static long iterableJoinBytes(Iterable<?> receiver, String separator) {
-        return joinBytes(separator == null ? "" : separator, receiver);
+        return AllocSizes.addSat(decodeBytes(receiver), joinBytes(separator == null ? "" : separator, receiver));
     }
 
     /** {@code Character.getName(codePoint)}. */
@@ -410,7 +590,7 @@ public final class AllocationEstimators {
      * the {@code @script_aware} signature.
      */
     public static long collectBytes(PainlessScript script, Collection<?> receiver, Function<?, ?> function) {
-        return listBuiltByAddBytes(receiver == null ? 0 : receiver.size());
+        return AllocSizes.addSat(decodeBytes(receiver), listBuiltByAddBytes(receiver == null ? 0 : receiver.size()));
     }
 
     /** The {@code Map.collect(BiFunction)} augmentation: a new {@code ArrayList} with one slot per map entry. */
@@ -425,7 +605,7 @@ public final class AllocationEstimators {
     public static long splitBytes(PainlessScript script, Collection<?> receiver, Predicate<?> predicate) {
         long size = receiver == null ? 0 : receiver.size();
         long outer = AllocSizes.addSat(ARRAY_LIST_SHELL_BYTES, AllocSizes.arrayBytes(2, AllocSizes.REFERENCE_SIZE));
-        return AllocSizes.addSat(outer, AllocSizes.mulSat(listBuiltByAddBytes(size), 2));
+        return AllocSizes.addSat(decodeBytes(receiver), AllocSizes.addSat(outer, AllocSizes.mulSat(listBuiltByAddBytes(size), 2)));
     }
 
     /** An {@code ArrayList} built by adding {@code count} elements: the object plus a backing array of at least the default capacity. */
@@ -739,6 +919,43 @@ public final class AllocationEstimators {
         return AllocSizes.addSat(termCopyBytes(byteLength), BYTE_BUFFER_SHELL_BYTES);
     }
 
+    /** A keyword decode sized before it runs: the copy of {@code byteLength} bytes plus a String of at most that many chars. */
+    public static long termDecodeBytes(long byteLength) {
+        return AllocSizes.addSat(termCopyBytes(byteLength), newStringBytes(byteLength));
+    }
+
+    /**
+     * What iterating or streaming {@code receiver} decodes, charged up front from the stored byte lengths since the loop that
+     * follows never sees the script. Keyword, binary and ip doc values and fields decode a new value on every {@code next()};
+     * anything else returns 0. A loop that stops early is still charged the whole document.
+     */
+    static long decodeBytes(Object receiver) {
+        if (receiver instanceof IpDocValuesField ip) {
+            return AllocSizes.mulSat(ip.size(), IP_DECODE_BYTES);
+        } else if (receiver instanceof ScriptDocValues.Strings strings) {
+            ScriptDocValues.Supplier<String> supplier = strings.getSupplier();
+            if (supplier instanceof IpDocValuesField) {
+                return AllocSizes.mulSat(strings.size(), AllocSizes.addSat(IP_DECODE_BYTES, newStringBytes(IP_STRING_CHARS)));
+            }
+            return decodeBytes(supplier, AllocationEstimators::termDecodeBytes);
+        } else if (receiver instanceof ScriptDocValues.BytesRefs refs) {
+            return decodeBytes(refs.getSupplier(), AllocationEstimators::termCopyBytes);
+        } else if (receiver instanceof BaseKeywordDocValuesField keyword) {
+            return decodeBytes(keyword, AllocationEstimators::termDecodeBytes);
+        } else if (receiver instanceof BinaryDocValuesField binary) {
+            return decodeBytes(binary, AllocationEstimators::byteBufferBytes);
+        }
+        return 0;
+    }
+
+    private static long decodeBytes(ScriptDocValues.Supplier<?> supplier, LongUnaryOperator perValue) {
+        long bytes = 0;
+        for (int i = 0; i < supplier.size(); i++) {
+            bytes = AllocSizes.addSat(bytes, perValue.applyAsLong(supplier.byteLength(i)));
+        }
+        return bytes;
+    }
+
     /** An {@code ArrayList} of {@code size} elements. */
     private static long listBytes(long size) {
         return AllocSizes.addSat(ARRAY_LIST_SHELL_BYTES, AllocSizes.arrayBytes(size, AllocSizes.REFERENCE_SIZE));
@@ -783,6 +1000,100 @@ public final class AllocationEstimators {
     public static long halfFloatDoublesBytes(HalfFloatDocValuesField receiver) {
         long size = receiver == null ? 0 : receiver.size();
         return AllocSizes.addSat(listBytes(size), AllocSizes.mulSat(size, AllocSizes.boxSize(Double.class)));
+    }
+
+    // ---- Helpers that walk their receiver. Over doc values every element is a decode, so they charge the document up front
+    // ---- like iterator() does (see decodeBytes). Over anything else they charge nothing.
+
+    /** {@code Iterable.forEach(consumer)}. */
+    public static long forEachBytes(PainlessScript script, Iterable<?> receiver, Consumer<?> consumer) {
+        return decodeBytes(receiver);
+    }
+
+    /** {@code Iterable.any(predicate)}. */
+    public static long anyBytes(PainlessScript script, Iterable<?> receiver, Predicate<?> predicate) {
+        return decodeBytes(receiver);
+    }
+
+    /** {@code Iterable.count(predicate)}. */
+    public static long countBytes(PainlessScript script, Iterable<?> receiver, Predicate<?> predicate) {
+        return decodeBytes(receiver);
+    }
+
+    /** {@code Iterable.each(consumer)}. */
+    public static long eachBytes(PainlessScript script, Iterable<?> receiver, Consumer<?> consumer) {
+        return decodeBytes(receiver);
+    }
+
+    /** {@code Iterable.eachWithIndex(consumer)}. */
+    public static long eachWithIndexBytes(PainlessScript script, Iterable<?> receiver, ObjIntConsumer<?> consumer) {
+        return decodeBytes(receiver);
+    }
+
+    /** {@code Iterable.every(predicate)}. */
+    public static long everyBytes(PainlessScript script, Iterable<?> receiver, Predicate<?> predicate) {
+        return decodeBytes(receiver);
+    }
+
+    /** {@code Iterable.sum()}. */
+    public static long sumBytes(Iterable<?> receiver) {
+        return decodeBytes(receiver);
+    }
+
+    /** {@code Iterable.sum(function)}. */
+    public static long sumBytes(PainlessScript script, Iterable<?> receiver, ToDoubleFunction<?> function) {
+        return decodeBytes(receiver);
+    }
+
+    /** {@code Collection.removeIf(predicate)}. */
+    public static long removeIfBytes(PainlessScript script, Collection<?> receiver, Predicate<?> predicate) {
+        return decodeBytes(receiver);
+    }
+
+    /** {@code Collection.collect(collection, function)}: the results go into the caller's collection. */
+    public static long collectBytes(PainlessScript script, Collection<?> receiver, Collection<?> collection, Function<?, ?> function) {
+        return decodeBytes(receiver);
+    }
+
+    /** {@code Collection.find(predicate)}. */
+    public static long findBytes(PainlessScript script, Collection<?> receiver, Predicate<?> predicate) {
+        return decodeBytes(receiver);
+    }
+
+    /** {@code Collection.findAll(predicate)}: the decodes plus a list with room for every element. */
+    public static long findAllBytes(PainlessScript script, Collection<?> receiver, Predicate<?> predicate) {
+        return AllocSizes.addSat(decodeBytes(receiver), listBuiltByAddBytes(receiver == null ? 0 : receiver.size()));
+    }
+
+    /** {@code Collection.findResult(function)}. */
+    public static long findResultBytes(PainlessScript script, Collection<?> receiver, Function<?, ?> function) {
+        return decodeBytes(receiver);
+    }
+
+    /** {@code Collection.findResult(defaultResult, function)}. */
+    public static long findResultBytes(PainlessScript script, Collection<?> receiver, Object defaultResult, Function<?, ?> function) {
+        return decodeBytes(receiver);
+    }
+
+    /** {@code List.replaceAll(operator)}. Doc values refuse the store, but every element is decoded first. */
+    public static long replaceAllBytes(PainlessScript script, List<?> receiver, UnaryOperator<?> operator) {
+        return decodeBytes(receiver);
+    }
+
+    /** {@code DenseVector.getVector()}: a copy of the vector as {@code float[]}. The stored float form hands out its own array. */
+    public static long denseVectorCopyBytes(DenseVector receiver) {
+        if (receiver == null || receiver.isEmpty() || receiver instanceof BinaryDenseVector) {
+            return 0;
+        }
+        return AllocSizes.arrayBytes(receiver.getDims(), Float.BYTES);
+    }
+
+    /** {@code DenseVectorScriptDocValues.getVectorValue()}: the same copy, of the vector the supplier holds. */
+    public static long denseVectorCopyBytes(DenseVectorScriptDocValues receiver) {
+        if (receiver != null && receiver.getSupplier() instanceof DenseVectorScriptDocValues.DenseVectorSupplier supplier) {
+            return denseVectorCopyBytes(supplier.getInternal());
+        }
+        return 0;
     }
 
     /** {@code RankVectorsScriptDocValues.getVectorValues()}: two iterators and one {@code float[]} of the field's dimensions. */

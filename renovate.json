@@ -1,5 +1,13 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": [
+    "Family onboarding checklist for third-party dependencies managed via gradle/libs.versions.toml:",
+    "1. Migrate the family into the catalog (one family per PR, backported to every active branch). Hardcoded duplicates are absorbed by the migration.",
+    "2. Add a package rule BETWEEN the shared catalog defaults and the release-branch disable rules (the last two rules in packageRules, which must stay last because later rules win) with enabled: true, matchFileNames [gradle/libs.versions.toml], matchPackageNames for the family and groupName set to the family name (one PR per family, update type and branch).",
+    "3. Decide versioning semantics: caps via allowedVersions (e.g. Netty < 4.2), treat selected minor bumps as patch via matchUpdateTypes/overrides, group related artifacts (e.g. Jackson incl. annotations), and disable certified artifacts (e.g. BC FIPS).",
+    "4. Add excludes for artifacts that must not move together with the family.",
+    "Ownership routing is derived automatically (see elastic/elasticsearch-team#5896). Keep PRs neutral: no security labels or CVE details (vulnerabilityAlerts and OSV stay disabled)."
+  ],
   "extends": [
     "github>elastic/renovate-config:base",
     "github>elastic/renovate-config:ci-agent-images"
@@ -7,6 +15,10 @@
   "schedule": [
     "after 1pm on tuesday"
   ],
+  "dependencyDashboard": true,
+  "prConcurrentLimit": 10,
+  "branchConcurrentLimit": 10,
+  "prHourlyLimit": 2,
   "labels": [
     ">non-issue",
     ":Delivery/Packaging",
@@ -55,7 +67,7 @@
       ]
     },
     {
-      "description": "Gradle wrapper: one rolling PR per release train (e.g. 9.5.x patch lane and 9.6.x minor/RC lane). Only the root gradle/wrapper/gradle-wrapper.properties is managed via managerFilePatterns; build-tools-internal and plugins/examples wrappers are kept in sync manually via ./gradlew wrapper. respectLatest: false lets the same PR keep rolling forward through Gradle RCs/milestones until GA.",
+      "description": "Gradle wrapper: one rolling PR per release train (e.g. 9.5.x patch lane and 9.6.x minor/RC lane). Only the root gradle/wrapper/gradle-wrapper.properties is managed via managerFilePatterns; build-tools-internal and plugins/examples wrappers are kept in sync manually via ./gradlew wrapper. respectLatest: false lets the same PR keep rolling forward through Gradle RCs/milestones until GA. commitMessageTopic uses the current version so titles read 'Update Gradle wrapper <current> to v<new>'.",
       "matchManagers": [
         "gradle-wrapper"
       ],
@@ -69,7 +81,7 @@
       "automerge": false,
       "rebaseWhen": "behind-base-branch",
       "branchTopic": "gradle-wrapper-{{{newMajor}}}.{{{newMinor}}}.{{{newPatch}}}",
-      "commitMessageTopic": "Gradle wrapper {{{newMajor}}}.{{{newMinor}}}.{{{newPatch}}}",
+      "commitMessageTopic": "Gradle wrapper {{{currentVersion}}}",
       "schedule": [
         "at any time"
       ],
@@ -78,13 +90,132 @@
         ">non-issue",
         "auto-backport"
       ]
+    },
+    {
+      "description": "pnpm version pinned via packageManager in .buildkite/package.json (Buildkite pipeline scripts, also pre-warmed in the elasticsearch-* CI agent images). Checked on main only and backported to all active branches. minimumReleaseAge matches .buildkite/pnpm-workspace.yaml (7200 minutes).",
+      "matchManagers": [
+        "npm"
+      ],
+      "matchFileNames": [
+        ".buildkite/package.json"
+      ],
+      "matchDepTypes": [
+        "packageManager"
+      ],
+      "matchPackageNames": [
+        "pnpm"
+      ],
+      "matchBaseBranches": [
+        "main"
+      ],
+      "enabled": true,
+      "minimumReleaseAge": "5 days",
+      "addLabels": [
+        "branches:all-active",
+        "auto-merge-without-approval"
+      ]
+    },
+    {
+      "description": "Shared defaults for catalog-managed dependency families. Does not enable anything; families opt in with their own enabled: true rule placed after these shared rules. Update types without their own rule need a human (no auto-merge label). minimumReleaseAge guards against pulled or compromised releases.",
+      "matchFileNames": [
+        "gradle/libs.versions.toml"
+      ],
+      "minimumReleaseAge": "1 day",
+      "schedule": [
+        "at any time"
+      ],
+      "automerge": false,
+      "labels": [
+        ">non-issue",
+        ":Delivery/Build",
+        "Team:Core/Infra"
+      ],
+      "separateMinorPatch": true
+    },
+    {
+      "description": "Catalog patch updates: one PR per branch, merged without approval by elasticsearchmachine (label-driven, so Renovate automerge stays off). Own branch prefix keeps patch updates out of grouped PRs of other update types, so labels never mix.",
+      "matchFileNames": [
+        "gradle/libs.versions.toml"
+      ],
+      "matchUpdateTypes": [
+        "patch"
+      ],
+      "additionalBranchPrefix": "catalog-patch-",
+      "labels": [
+        ">non-issue",
+        ":Delivery/Build",
+        "Team:Core/Infra",
+        "auto-merge-without-approval"
+      ]
+    },
+    {
+      "description": "Catalog minor updates: raised on main with auto-backport to all active branches once the code owner approves (remove the branches:all-active label to skip a backport); release branches only receive patch updates. Own branch prefix keeps minor updates out of grouped PRs of other update types, so labels never mix.",
+      "matchFileNames": [
+        "gradle/libs.versions.toml"
+      ],
+      "matchUpdateTypes": [
+        "minor"
+      ],
+      "labels": [
+        ">non-issue",
+        ":Delivery/Build",
+        "Team:Core/Infra",
+        "branches:all-active",
+        "auto-backport"
+      ],
+      "additionalBranchPrefix": "catalog-minor-"
+    },
+    {
+      "description": "Catalog major updates: main only, require approval via the Dependency Dashboard, no auto-backport or auto-merge. Own branch prefix keeps major updates out of grouped PRs of other update types, so labels never mix.",
+      "matchFileNames": [
+        "gradle/libs.versions.toml"
+      ],
+      "matchUpdateTypes": [
+        "major"
+      ],
+      "dependencyDashboardApproval": true,
+      "labels": [
+        ">non-issue",
+        ":Delivery/Build",
+        "Team:Core/Infra"
+      ],
+      "additionalBranchPrefix": "catalog-major-"
+    },
+    {
+      "description": "Catalog minor updates are disabled on release branches. Must stay the last catalog rules so family rules cannot re-enable these updates.",
+      "matchFileNames": [
+        "gradle/libs.versions.toml"
+      ],
+      "matchUpdateTypes": [
+        "minor"
+      ],
+      "matchBaseBranches": [
+        "/^\\d+\\.\\d+$/"
+      ],
+      "enabled": false
+    },
+    {
+      "description": "Catalog major updates are disabled on release branches. Must stay the last catalog rules so family rules cannot re-enable these updates.",
+      "matchFileNames": [
+        "gradle/libs.versions.toml"
+      ],
+      "matchUpdateTypes": [
+        "major"
+      ],
+      "matchBaseBranches": [
+        "/^\\d+\\.\\d+$/"
+      ],
+      "enabled": false
     }
   ],
   "baseBranchPatterns": [
     "main",
+    "9.6",
     "9.5",
-    "9.4",
-    "9.3",
     "8.19"
-  ]
+  ],
+  "vulnerabilityAlerts": {
+    "enabled": false
+  },
+  "osvVulnerabilityAlerts": false
 }

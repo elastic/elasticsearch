@@ -15,6 +15,7 @@ import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
@@ -40,7 +41,15 @@ public class ExternalRelationTelemetryTests extends ESTestCase {
     private static ExternalRelation relation(String location, String format) {
         Attribute year = new ReferenceAttribute(Source.EMPTY, "year", DataType.INTEGER);
         List<Attribute> output = List.of(year);
-        SimpleSourceMetadata metadata = new SimpleSourceMetadata(output, format, location, null, null, Map.of(), Map.of());
+        SimpleSourceMetadata metadata = new SimpleSourceMetadata(
+            ExternalSchema.fieldsOf(output),
+            format,
+            location,
+            null,
+            null,
+            Map.of(),
+            Map.of()
+        );
         return new ExternalRelation(Source.EMPTY, location, metadata, output, FileList.UNRESOLVED, Map.of());
     }
 

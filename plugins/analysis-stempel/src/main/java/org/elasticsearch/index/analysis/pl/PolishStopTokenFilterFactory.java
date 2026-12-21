@@ -34,11 +34,18 @@ public class PolishStopTokenFilterFactory extends AbstractTokenFilterFactory {
 
     private final boolean removeTrailing;
 
+    private final Object sharingKey;
+
     public PolishStopTokenFilterFactory(IndexSettings indexSettings, Environment env, String name, Settings settings) {
         super(name);
         this.ignoreCase = settings.getAsBoolean("ignore_case", false);
         this.removeTrailing = settings.getAsBoolean("remove_trailing", true);
         this.stopWords = Analysis.parseWords(env, settings, "stopwords", PolishAnalyzer.getDefaultStopSet(), NAMED_STOP_WORDS, ignoreCase);
+        this.sharingKey = new Key(
+            Analysis.stableStopWords(stopWords, PolishAnalyzer.getDefaultStopSet(), ignoreCase),
+            ignoreCase,
+            removeTrailing
+        );
     }
 
     @Override
@@ -58,4 +65,10 @@ public class PolishStopTokenFilterFactory extends AbstractTokenFilterFactory {
         return ignoreCase;
     }
 
+    @Override
+    public Object sharingKey() {
+        return sharingKey;
+    }
+
+    private record Key(Object stopWords, boolean ignoreCase, boolean removeTrailing) {}
 }

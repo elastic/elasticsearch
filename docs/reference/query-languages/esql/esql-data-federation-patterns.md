@@ -2,8 +2,8 @@
 navigation_title: "Resource patterns"
 description: "Reference for ES|QL Data Federation resource pattern syntax, including wildcards, character classes, alternation, numeric ranges, and file exclusions."
 applies_to:
-  stack: experimental 9.6+
-  serverless: unavailable
+  stack: preview 9.6+
+  serverless: preview
 products:
   - id: elasticsearch
 ---
@@ -11,9 +11,6 @@ products:
 # Resource pattern syntax for {{esql}} Data Federation
 
 A dataset's `resource` uses a glob pattern to select objects in external storage. This syntax reference explains how resource patterns are split and matched, which pattern constructs are available, and which patterns are rejected. The [`file_exclusions` setting](#exclude-non-data-objects) uses the same syntax.
-
-:::{include} _snippets/data-federation/experimental-warning.md
-:::
 
 ## How resource patterns are resolved
 
@@ -49,7 +46,18 @@ Resource patterns follow these matching rules:
 - **Matching is case-sensitive.** `*.csv` does not match `data.CSV`.
 - **Metacharacters are only special in the path.** A `*` or `{` in the scheme or bucket name is literal text,
   not a pattern.
-- **A resource with no metacharacters names exactly one object**, which is read directly without any listing.
+- **A resource with no metacharacters names exactly one object**, which is read directly without any listing, unless it
+  ends in `/`. A resource that ends in `/` and has no metacharacters names a folder. It means every file beneath
+  the folder, recursively, as if you had written the resource followed by `**`. For example,
+  `s3://b/logs/` is `s3://b/logs/**` plus a filter on the object names, described next. A folder resource needs the dataset
+  `format` setting.
+  Only objects whose names imply that format are read, matched without regard to case. Compressed variants (`.ndjson.gz`, `.jsonl.zst` and so on) are read for
+  formats that support whole-file compression, such as NDJSON and CSV, but not for Parquet or ORC. Other objects, such as a checksum file next to the data, are
+  skipped. The default `file_exclusions` still apply. A folder with no matching file fails with the no-files error.
+  A trailing `/` means a folder only when the dataset declares a `format` that {{esql}} reads as files. Without one,
+  the resource is used as written. A comma list cannot mix a folder with other resources, such as an object or a
+  pattern, because the format filter applies to the whole list: list each folder in its own dataset or use patterns
+  throughout. The `http` and `https` schemes cannot list, so a trailing `/` is part of the URL, not a folder.
 - **A comma separates resources.** `s3://b/a.csv, s3://b/b.csv` is a list of two resources, each resolved
   independently. A comma inside a brace group belongs to the pattern, so `s3://b/x.{csv,tsv}` is a single
   resource. Whitespace around each listed resource is trimmed, and empty entries are ignored.
@@ -67,6 +75,37 @@ many objects.
 
 The [`esql.external.max_glob_expansion` cluster setting](esql-data-federation-cluster-settings.md#glob-and-file-discovery-limits)
 limits the number of direct checks. If a pattern exceeds the limit, the prefix is listed instead.
+
+## Write the resource for a partitioned dataset
+
+When objects sit in Hive `key=value` folders, write each partition level as `key=*`:
+
+`s3://logs/vpc/year=*/month=*/day=*/hour=*/*.parquet`
+
+{{es}} walks those folders and lists only the ones that match the query's filters, unless the walk
+hits [`esql.external.max_directory_listings`](esql-data-federation-cluster-settings.md#esql-external-max-directory-listings)
+and falls back to the prefix. Integer and boolean partition values are matched by type, so
+`WHERE month == 6` keeps both `month=6` and `month=06`.
+
+`**` also walks, but it is wider: it can match extra directory levels and can stop at an unfiltered
+level, so filtering only `month` can still list every year. Prefer `key=*` when the layout is a
+fixed Hive tree.
+
+A resource of bare `*` segments such as `s3://logs/vpc/*/*/*/*/*.parquet` is not a walk. {{es}}
+lists every object under the prefix. {applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview`
+An integer or boolean `==` or `IN` filter still drops non-matching files before
+[`esql.external.max_discovered_files`](esql-data-federation-cluster-settings.md#esql-external-max-discovered-files),
+so the query can succeed when the matching files fit the cap. Listing cost stays the whole prefix.
+Write `key=*` when you care about how many objects the query lists.
+
+For date folders that are not Hive `key=value`, set [`partition_detection`](esql-data-federation-dataset-settings.md#partition-detection)
+to `template`, use a [`partition_path`](#define-partition-paths) template, and a `*` per placeholder.
+Leaving detection at `auto` can infer columns from `partition_path` without walking those folders.
+A fixed-depth template such as `AWSLogs/*/vpcflowlogs/*/*/*/*/*.log.gz` with
+`partition_path: {account}/vpcflowlogs/{region}/{year}/{month}/{day}` walks matching folders. A
+numeric account folder stays `*` in the glob and still walks. For AWS log recipes, refer to
+[](esql-data-federation-aws-logs.md). For which filters shrink the listing, refer to
+[Filters that narrow the listing](esql-data-federation-querying.md#filters-that-narrow-the-listing).
 
 ## Pattern constructs
 
@@ -218,7 +257,7 @@ In addition to the pattern syntax, a storage provider can restrict which resourc
 $$$s3-resource-requirements$$$
 ### Amazon S3 resource restrictions
 ```{applies_to}
-stack: experimental 9.6+
+stack: preview 9.6+
 ```
 
 {{es}} rejects an Amazon S3 resource when the AWS SDK routes its bucket identifier somewhere other than the regional object endpoint. Setting `endpoint` on the data source does not override this behavior for S3 on Outposts aliases.
@@ -250,10 +289,15 @@ PUT /_query/dataset/access_logs
   "data_source": "prod_s3_logs",
   "resource": "s3://logs-bucket/access/*/*.parquet",
   "settings": {
+    "partition_detection": "template",
     "partition_path": "{year}"
   }
 }
 ```
+
+Set `"partition_detection": "template"` explicitly. Leaving `partition_detection` at its default of
+`auto` can still infer partition columns from `partition_path` without walking those folders to narrow
+the listing.
 
 Here the placeholder belongs in `partition_path`, and the corresponding `resource` segment is a plain `*`.
 Writing `"resource": "s3://logs-bucket/access/{year}/*.parquet"` instead would read only a directory named
@@ -261,9 +305,110 @@ Writing `"resource": "s3://logs-bucket/access/{year}/*.parquet"` instead would r
 `{second}` in `partition_path` is a path placeholder for a folder level. It isn't the `epoch_second` unit of
 [`partition_spec`](esql-data-federation-partition-spec.md).
 
+#### Composite path segments
+
+```{applies_to}
+stack: preview 9.7+
+serverless: preview
+```
+
+When [`partition_detection`](esql-data-federation-dataset-settings.md#partition-detection)
+is set to `template`, a single path segment in `partition_path` can combine literal text and one or more
+placeholders, such as `dt={year}-{month}-{day}`, `dt={year}-{month}-{day}-{hour}`, `{year}-{month}-{day}/{hour}`,
+`{year}{month}{day}`, or `y={year}/m={month}/d={day}/h={hour}/m={minute}`:
+
+- Registration rejects composite segments unless `partition_detection` is `template` (`auto` is rejected).
+- A single segment accepts at most 8 placeholders, and column names must be unique across the whole template.
+  Literal parts cannot contain glob metacharacters (`*`, `?`, `[`, `]`, `{`, `}`).
+- Adjacent placeholders with no literal separator between them (for example `{year}{month}{day}`) are allowed
+  only for fixed-width temporal names: `year` (4 digits) and `month`, `day`, `hour`, `minute` (2 digits).
+  Separated temporal placeholders accept variable-width digits (for example `dt=2026-9-5`).
+- Non-temporal separated placeholders match lazily from left to right up to the next literal separator (for
+  example, `{a}-{b}` binds `a="us"` and `b="east-1"` on `us-east-1`). Segments are matched raw before
+  percent-decoding, so an encoded separator such as `%2D` does not split a placeholder.
+- When all listed files share the same directory depth, a folder whose name does not match a composite segment
+  (for example `dt=bad`) reads `null` for that segment's partition columns and emits one warning per query,
+  keeping partition columns for matching folders. Files at mixed directory depths fall back to no detected
+  partition columns rather than mixing levels.
+- Datasets stored before composite segments were supported:
+  - With `auto`, a composite template keeps Hive detection. Switching to `template` replaces Hive columns such
+    as `dt` with the template's columns.
+  - With `template`, a segment such as `dt={year}-{month}-{day}` used to be a literal folder name. It now parses
+    into partition columns.
+
+For Hive `key=value` folders, write `key=*` in the resource rather than a bare `*`. Refer to
+[Write the resource for a partitioned dataset](#write-the-resource-for-a-partitioned-dataset).
+
+#### Common partition path templates
+
+Each layout below sets `"partition_detection": "template"` and uses one `*` segment per placeholder in
+`resource`. {applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` Declare column types with
+[`partition_types`](esql-data-federation-dataset-settings.md#partition-types) (for example, `keyword` for
+identifiers whose leading zeros must be preserved); on Stack 9.6, omit `partition_types` from the examples
+below so types are inferred. Add an optional
+[`partition_spec`](esql-data-federation-partition-spec.md) when you want filters on a file timestamp column
+to skip folders.
+
+| Layout | Example folder | `resource` | `partition_path` | Recommended `partition_types` {applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` |
+|---|---|---|---|---|
+| **Slash date** | `2026/08/29/` | `s3://logs/*/*/*/*.parquet` | `{year}/{month}/{day}` | `year:integer, month:integer, day:integer` |
+| **Slash date and hour** | `2026/08/29/14/` | `s3://logs/*/*/*/*/*.parquet` | `{year}/{month}/{day}/{hour}` | `year:integer, month:integer, day:integer, hour:integer` |
+| **Prefixed positional** | `012345678901/service/us-east-1/2026/08/29/` | `s3://logs/*/service/*/*/*/*/*.parquet` | `{account}/service/{region}/{year}/{month}/{day}` | `account:keyword, region:keyword, year:integer, month:integer, day:integer` |
+| **Multi-attribute positional** | `prod/us-east-1/2026/08/29/` | `s3://logs/*/*/*/*/*/*.parquet` | `{env}/{region}/{year}/{month}/{day}` | `env:keyword, region:keyword, year:integer, month:integer, day:integer` |
+
+**Slash date with `partition_types` and optional `partition_spec`:**
+
+```console
+PUT /_query/dataset/daily_logs
+{
+  "data_source": "prod_s3_logs",
+  "resource": "s3://logs/*/*/*/*.parquet",
+  "settings": {
+    "partition_detection": "template",
+    "partition_path": "{year}/{month}/{day}",
+    "partition_types": "year:integer, month:integer, day:integer",
+    "partition_spec": "year=year(@timestamp), month=month(@timestamp), day=day(@timestamp)"
+  }
+}
+```
+
+**Slash date and hour:**
+
+```console
+PUT /_query/dataset/hourly_logs
+{
+  "data_source": "prod_s3_logs",
+  "resource": "s3://logs/*/*/*/*/*.parquet",
+  "settings": {
+    "partition_detection": "template",
+    "partition_path": "{year}/{month}/{day}/{hour}",
+    "partition_types": "year:integer, month:integer, day:integer, hour:integer"
+  }
+}
+```
+
+**Prefixed positional layout with a literal directory segment (`service`) and `account:keyword`:**
+
+```console
+PUT /_query/dataset/service_logs
+{
+  "data_source": "prod_s3_logs",
+  "resource": "s3://logs/*/service/*/*/*/*/*.parquet",
+  "settings": {
+    "partition_detection": "template",
+    "partition_path": "{account}/service/{region}/{year}/{month}/{day}",
+    "partition_types": "account:keyword, region:keyword, year:integer, month:integer, day:integer"
+  }
+}
+```
+
+Declaring `account:keyword` preserves leading zeros (for example, `012345678901`) instead of inferring the
+segment as a number. Keep literal segments such as `service` identical in both `resource` and
+`partition_path`.
+
 ### Exclude non-data objects
 ```{applies_to}
-stack: experimental 9.6+
+stack: preview 9.6+
 ```
 
 #### Exclusion behavior

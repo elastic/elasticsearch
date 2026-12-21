@@ -10,6 +10,7 @@ This README covers how the ES|QL docs are structured, what's hand-written vs. au
 - [Add a new function](#add-a-new-function)
 - [Add version metadata](#add-version-metadata)
 - [Publish your docs](#publish-your-docs)
+- If you add a cluster setting, see [Settings](#settings)
 
 **Promoting an existing command or function to GA:**
 - [Promote a feature to GA](#promote-a-feature-to-ga)
@@ -18,6 +19,7 @@ This README covers how the ES|QL docs are structured, what's hand-written vs. au
 **Reference:**
 - [Regenerate content](#regenerate-content)
 - [Understand how generated content works](#understand-how-generated-content-works)
+- [Docs checks](#docs-checks)
 - [PromQL docs](#generate-promql-definitions)
 
 **Learn about the docs system**
@@ -32,12 +34,12 @@ To add a new processing command called `<my_command>`:
 1. Create the layout snippet `_snippets/commands/layout/<my_command>.md`
    - Write the command's content here
    - See existing files in that directory for examples
-   - Add version metadata: see [Add version metadata](#add-version-metadata)
+   - Don't add a page-level `{applies_to}` block here: it goes in the page's front matter in step 3
 2. Add the command to [`_snippets/lists/processing-commands.md`](https://github.com/elastic/elasticsearch/blob/main/docs/reference/query-languages/esql/_snippets/lists/processing-commands.md) or [`_snippets/lists/source-commands.md`](https://github.com/elastic/elasticsearch/blob/main/docs/reference/query-languages/esql/_snippets/lists/source-commands.md)
    - Link to the new standalone page path
    - Add [version tags](#update-list-files)
 3. Create the standalone wrapper page `commands/<my-command>.md`
-   - Add frontmatter with `navigation_title`
+   - Add frontmatter with `applies_to` as the first key, naming both `serverless` and `stack`, then `navigation_title`. Search and the docs MCP server only read `applies_to` from front matter.
    - Add an H1 heading with an anchor
    - Add an `:::{include}` of the layout snippet
    - See [`commands/change-point.md`](https://github.com/elastic/elasticsearch/blob/main/docs/reference/query-languages/esql/commands/change-point.md) as a template
@@ -147,6 +149,7 @@ To add a new function called `<my_func>` to the `<group>` group (e.g. `string-fu
    - Add an H1 heading with an anchor
    - Add an `:::{include}` of the layout snippet
    - See [`functions-operators/aggregation-functions/avg.md`](https://github.com/elastic/elasticsearch/blob/main/docs/reference/query-languages/esql/functions-operators/aggregation-functions/avg.md) as a template
+   - Rerun the test from step 3. It adds the generated `applies_to` to the top of the page's front matter. Don't edit it by hand.
 6. Add the page to [`docs/reference/query-languages/toc.yml`](https://github.com/elastic/elasticsearch/blob/main/docs/reference/query-languages/toc.yml)
    - As a child of the group page entry
    - See [Publish your docs](#publish-your-docs) if the page isn't ready to go live yet
@@ -178,7 +181,7 @@ This metadata accepts a lifecycle and an optional version. The version supports 
 Use the `@FunctionAppliesTo` annotation within the `@FunctionInfo` annotation on function and operator classes to specify the lifecycle and version for functions and operators.
 
 > [!NOTE]
-> For functions, this annotation generates the page-level `{applies_to}` badge in the layout snippet. Operator reference pages are hand-written (see [Promote a feature to GA](#promote-a-feature-to-ga)), so an operator's page badge is not generated from this annotation and must be set by hand.
+> For functions, this annotation generates the `applies_to` at the top of the function page's front matter. Operator reference pages are hand-written (see [Promote a feature to GA](#promote-a-feature-to-ga)), so an operator's page badge is not generated from this annotation and must be set by hand.
 
 For example, to indicate that a function is in technical preview and applies to version 9.0.0, you would use:
 
@@ -207,7 +210,7 @@ When a feature evolves from preview in `9.0` to GA in `9.2`, add a new entry alo
 )
 ```
 
-The `=9.0` marks that the feature was in preview only in `9.0`. You can only state this at GA time, once you know it went GA in the next release. The generator passes these version strings straight through, so the layout snippet renders `stack: preview =9.0, ga 9.2+` to match the list entry.
+The `=9.0` marks that the feature was in preview only in `9.0`. You can only state this at GA time, once you know it went GA in the next release. The generator passes these version strings straight through, so the page front matter gets `stack: preview =9.0, ga 9.2+` to match the list entry.
 
 You can also use `applies_to` for `Param`, `MapParam`, and `MapParamEntry`. In this case `applies_to` is a plain text field that accepts the same format used in [inline](https://elastic.github.io/docs-builder/syntax/applies/#inline-examples-by-product) `applies_to` metadata.
 For example, to mark a specific parameter as preview:
@@ -307,13 +310,15 @@ For example, the second item in this list is in technical preview as of version 
 List entries in [`_snippets/lists/`](https://github.com/elastic/elasticsearch/tree/main/docs/reference/query-languages/esql/_snippets/lists) are always maintained by hand — they are never auto-generated. Each entry can carry inline `{applies_to}` tags.
 
 > [!IMPORTANT]
-> `stack` tags are cumulative — never remove a `stack: preview` tag when adding a `stack: ga` tag. The `serverless: preview` tag is different: drop it when the feature becomes GA.
+> `stack` tags are cumulative — never remove a `stack: preview` tag when adding a `stack: ga` tag. The `serverless: preview` tag is different: replace it with `serverless: ga` when the feature becomes GA.
 
-A few formatting rules:
-- Use `9.x` format, not `9.x.0` — strip the patch version
-- Omit `serverless: ga` — GA is the default on serverless
-- Drop `serverless: preview` only when the feature is GA, then add `stack: ga X.Y`
-- No tag needed for anything that was GA before 9.0
+Tag list entries as described in the [`applies_to` tagging skill](https://github.com/elastic/elastic-docs-skills/blob/main/skills/authoring/docs-applies-to-tagging/SKILL.md), which is the source of truth.
+
+Every entry names both `serverless` and `stack`, with `serverless` first, and the values match the page the entry links to. For example, write `` {applies_to}`serverless: ga` {applies_to}`stack: ga 9.4` ``. An entry that has been GA everywhere since 9.0 still gets `` {applies_to}`serverless: ga` {applies_to}`stack: ga` ``, so readers don't have to know that an untagged entry inherits from the page. If the entry isn't available on Serverless, use `serverless: unavailable`.
+
+Use `9.x` format, not `9.x.0`.
+
+`ListAppliesToDocsTests` checks these rules and fails when a list entry doesn't match the page it links to. Run it with `./gradlew :docs:test`. See [Docs checks](#docs-checks).
 
 #### Promote a feature to GA
 
@@ -331,21 +336,21 @@ A few formatting rules:
    )
    ```
    Use `=9.0` on the preview entry to mark that the feature was in preview only in `9.0`, and `9.2+` on the GA entry. You can only state this at GA time, once you know the next release makes it GA.
-2. Run the function's tests to regenerate its docs snippets, using the Gradle path for the module that owns the function:
+2. Run the function's tests to regenerate its docs snippets and the `applies_to` in its page front matter, using the Gradle path for the module that owns the function:
    ```
    ./gradlew :<module-path>:test -Dtests.class='MyFuncTests'
    ```
-3. Update the list entry to use the same operators in a single `{applies_to}` tag, and drop `serverless: preview`:
+3. Update the list entry to use the same operators in a single `{applies_to}` tag, and replace `serverless: preview` with `serverless: ga`:
    ```diff
-   - * [`MY_FUNC`](path/to/my-func.md) {applies_to}`stack: preview 9.0` {applies_to}`serverless: preview`
-   + * [`MY_FUNC`](path/to/my-func.md) {applies_to}`stack: preview =9.0, ga 9.2+`
+   - * [`MY_FUNC`](path/to/my-func.md) {applies_to}`serverless: preview` {applies_to}`stack: preview 9.0`
+   + * [`MY_FUNC`](path/to/my-func.md) {applies_to}`serverless: ga` {applies_to}`stack: preview =9.0, ga 9.2+`
    ```
 
 **Operators:**
 
 Operator reference pages in [`_snippets/operators/layout/`](https://github.com/elastic/elasticsearch/tree/main/docs/reference/query-languages/esql/_snippets/operators/layout) are hand-written and pull in generated snippets (types, examples) with `:::{include}`. The `@FunctionAppliesTo` annotation does not generate the operator page badge, so set the lifecycle by hand.
 
-1. Add or update the `{applies_to}` block directly after the heading in `_snippets/operators/layout/<operator>.md`. Unlike list entries, the page-level badge states `serverless: ga` explicitly:
+1. Add or update the `{applies_to}` block directly after the heading in `_snippets/operators/layout/<operator>.md`. Like list entries, the badge names both `stack` and `serverless`:
 
    ````markdown
    ### My operator `<op>` [esql-my_operator]
@@ -359,15 +364,18 @@ Operator reference pages in [`_snippets/operators/layout/`](https://github.com/e
 
 **Commands:**
 
-1. Update the `applies_to` front matter in `_snippets/commands/layout/<my_command>.md`:
+1. Update the `applies_to` front matter in the command's page, `commands/<my-command>.md`:
    ```diff
-   - stack: preview 9.1.0
-   + stack: preview 9.1.0, ga 9.3.0
+     applies_to:
+   -   serverless: preview
+   -   stack: preview 9.1
+   +   serverless: ga
+   +   stack: preview 9.1, ga 9.3
    ```
 2. Update the list entry in [`_snippets/lists/processing-commands.md`](https://github.com/elastic/elasticsearch/blob/main/docs/reference/query-languages/esql/_snippets/lists/processing-commands.md) (or [`source-commands.md`](https://github.com/elastic/elasticsearch/blob/main/docs/reference/query-languages/esql/_snippets/lists/source-commands.md)):
    ```diff
-   - * [`MY_COMMAND`](/reference/.../my-command.md) {applies_to}`stack: preview 9.1` {applies_to}`serverless: preview`
-   + * [`MY_COMMAND`](/reference/.../my-command.md) {applies_to}`stack: preview 9.1` {applies_to}`stack: ga 9.3`
+   - * [`MY_COMMAND`](/reference/.../my-command.md) {applies_to}`serverless: preview` {applies_to}`stack: preview 9.1`
+   + * [`MY_COMMAND`](/reference/.../my-command.md) {applies_to}`serverless: ga` {applies_to}`stack: preview 9.1` {applies_to}`stack: ga 9.3`
    ```
 
 ## Publish your docs
@@ -428,7 +436,9 @@ To regenerate everything for all functions and operators in a module:
 
 ### Settings
 
-Query settings (see [SET](directives/set.md)) are documented in [`_snippets/generated/x-pack-esql/commands/settings/`](https://github.com/elastic/elasticsearch/tree/main/docs/reference/query-languages/esql/_snippets/generated/x-pack-esql/commands/settings). To regenerate, run `QuerySettingsTests` in the `x-pack/plugin/esql` module. Markdown docs and the table of contents only include non-snapshot settings; Kibana definitions are generated for all settings, with snapshot-only ones carrying `"snapshotOnly": true`.
+**Query settings** (see [SET](directives/set.md)) are documented in [`_snippets/generated/x-pack-esql/commands/settings/`](https://github.com/elastic/elasticsearch/tree/main/docs/reference/query-languages/esql/_snippets/generated/x-pack-esql/commands/settings). To regenerate, run `QuerySettingsTests` in the `x-pack/plugin/esql` module. The "Can also be set in" list of each setting (request body, cluster setting, view definition) is generated from the setting declarations. The versions that introduced those places are not part of the declarations, so they are constants in `DocsV3Support.SettingsDocsSupport`, next to the one setting that joined the request body late. The general description of the places in [`_snippets/commands/layout/set.md`](https://github.com/elastic/elasticsearch/blob/main/docs/reference/query-languages/esql/_snippets/commands/layout/set.md) deliberately states no versions, so that they are kept in one place. Markdown docs and the table of contents only include non-snapshot settings; Kibana definitions are generated for all settings, with snapshot-only ones carrying `"snapshotOnly": true`.
+
+**Cluster settings** are documented in [`docs/reference/elasticsearch/configuration-reference/esql-settings.yml`](https://github.com/elastic/elasticsearch/blob/main/docs/reference/elasticsearch/configuration-reference/esql-settings.yml), which [`esql-settings.md`](https://github.com/elastic/elasticsearch/blob/main/docs/reference/elasticsearch/configuration-reference/esql-settings.md) includes. That page is the configuration-reference definition: what the setting does, that it is dynamic, its default, and its allowed range. Feature pages (command layouts, limitations) should not restate those facts; they can describe task-level behavior and link the setting. Mark `serverless: unavailable` unless users can actually change the setting on serverless. For more information about this YML file, see the [automated settings](https://github.com/elastic/docs-builder/blob/main/docs/syntax/automated_settings.md) schema.
 
 ### Time series implicit conversions
 
@@ -437,6 +447,37 @@ Inside `TS ... | STATS ...`, a bare field is implicitly wrapped in `last_over_ti
 ```
 ./gradlew :x-pack:plugin:esql:test --tests org.elasticsearch.xpack.esql.expression.function.aggregate.TimeSeriesAggregateKibanaDefinitionTests
 ```
+
+### Implicit union casts
+
+When a field is mapped as `aggregate_metric_double` in some indices and as a numeric in the others (the shape raw-versus-downsampled indices produce), field discovery reports the column as `unsupported` with both original types, but most aggregations and binary comparisons implicitly convert the field and run anyway; for example `AVG(metric)` reads the field as `double`. The published aggregations are found by running the analyzer over every aggregation, so a new one is published as soon as the analyzer converts it; `earliest`, `first`, `last`, `latest`, `top` and `weighted_avg` convert only after `TS`, where the field is implicitly wrapped in `last_over_time`, so they are not published. The conversions are published for Kibana in [`kibana/generated/x-pack-esql/definition/implicit_union_casts.json`](https://github.com/elastic/elasticsearch/blob/main/docs/reference/query-languages/esql/kibana/generated/x-pack-esql/definition/implicit_union_casts.json) as entries `{ function, inputType, unionType }`: an entry applies when its function is called on a field whose original types are `inputType` (`aggregate_metric_double`) and one or more numeric types (`byte`, `short`, `integer`, `long`, `unsigned_long`, `half_float`, `float`, `double`, `scaled_float`), and nothing else; the field is then read as `unionType`. To regenerate, run:
+
+```
+./gradlew :x-pack:plugin:esql:test --tests org.elasticsearch.xpack.esql.analysis.ImplicitUnionCastKibanaDefinitionTests
+```
+
+### Profile response schema
+
+The generated draft-7 schema for the ES|QL profile response is published for Kibana in
+[`kibana/generated/x-pack-esql/definition/profile/esql_profile.schema.json`](https://github.com/elastic/elasticsearch/blob/main/docs/reference/query-languages/esql/kibana/generated/x-pack-esql/definition/profile/esql_profile.schema.json).
+To regenerate it after you change a `PROFILE_SCHEMA` definition or add an operator status (see `EsqlProfileSchemaRegistry`), run:
+
+```
+./gradlew :x-pack:plugin:esql:profile-schema:updateProfileSchema
+```
+
+### Arrow response schemas
+
+The [Arrow reference](esql-arrow.md) is generated by `ArrowDocsSupport` when `ArrowResponseTests` completes,
+using the same write/assert callbacks as the function docs. It reads the existing runtime formatters and shared field construction.
+After changing an Arrow formatter or adding an output type, run:
+
+```sh
+./gradlew :x-pack:plugin:esql:test --tests 'org.elasticsearch.xpack.esql.formatter.arrow.ArrowResponseTests'
+```
+
+This updates `_snippets/generated/x-pack-esql/syntax/arrow-types.md` through the existing snippet generation pipeline.
+CI compares the generated Markdown with the committed snippet.
 
 ### Reserved keywords
 
@@ -448,6 +489,16 @@ The reserved-keyword list is generated from identifier-shaped literals in `EsqlB
 
 The snippet is written to [`_snippets/generated/x-pack-esql/syntax/reserved-keywords.md`](https://github.com/elastic/elasticsearch/blob/main/docs/reference/query-languages/esql/_snippets/generated/x-pack-esql/syntax/reserved-keywords.md) and included from [Identifiers](esql-syntax.md#esql-identifiers).
 
+### DEDUP unsupported types
+
+The types `DEDUP` rejects are generated from `DataType.isGroupable()` by `DedupUnsupportedTypesDocsTests`. Types that cannot appear as a `DEDUP` column (widened numerics, `unsupported`, `object`, `_doc`, partial aggregates, time-series metadata) are left out. To regenerate:
+
+```
+./gradlew :x-pack:plugin:esql:test --tests org.elasticsearch.xpack.esql.DedupUnsupportedTypesDocsTests
+```
+
+The snippet is written to [`_snippets/generated/x-pack-esql/syntax/dedup-unsupported-types.md`](https://github.com/elastic/elasticsearch/blob/main/docs/reference/query-languages/esql/_snippets/generated/x-pack-esql/syntax/dedup-unsupported-types.md) and included from the [`DEDUP`](commands/dedup.md) limitations.
+
 ## Understand how generated content works
 
 There are four overlapping mechanisms for generating the content:
@@ -455,6 +506,8 @@ There are four overlapping mechanisms for generating the content:
   This class makes use of the `DocsV3Support` class to generate the content.
   It uses the `@FunctionInfo` and `@Param` annotations on function and operator classes to know what content should be generated.
   All tests that extend this class will automatically generate the content for the functions they test.
+  They also write the `applies_to` at the top of each function page's front matter, below a `#` comment that marks it as generated.
+  The rest of the page is hand-written, and the tests leave it alone.
 * Some operators do not have a clear class or test class, and so the content is generated by custom
   tests that do not extend the `AbstractOperatorTestCase` class. See, for example, operators such as `Cast ::`,
   which uses `CastOperatorTests` to call directly into the `DocsV3Support` class to generate the content.
@@ -474,15 +527,29 @@ To help differentiate between the static and generated content, the generated co
 % This is generated by ESQL's AbstractFunctionTestCase. Do no edit it. See ../README.md for how to regenerate it.
 ```
 
+## Docs checks
+
+These checks fail the build when the ES|QL docs drift from the code or break their own rules.
+Docs-only PRs run only the `docs-check` pipeline, so the checks in the `:x-pack:plugin:esql` test task don't run on them.
+Those checks run on PRs that change code, and on `main` after merge.
+
+| Check | What it catches | How to run it |
+| --- | --- | --- |
+| `ListAppliesToDocsTests` | A list entry in `_snippets/lists/` that has no tag or doesn't match the page it links to. It also catches a broken link or anchor and an include that doesn't resolve. See [Update list files](#update-list-files). Runs in `docs-check`. | `./gradlew :docs:test` |
+| Generated content in assert mode | Committed generated snippets that are out of date with the code. In CI the ES\|QL tests run with `generateDocs=assert` instead of writing the files. See [Regenerate content](#regenerate-content). | Regenerate locally, then commit the files |
+| `check-esql-generated-headers.sh` | A Markdown file without the "This is generated by ESQL" header in a directory the tests regenerate. The tests delete such files on the next run. Runs as a GitHub Actions workflow on PRs that touch `_snippets/`. | `.ci/scripts/check-esql-generated-headers.sh` |
+| `FileDataSourceValidatorDocCoverageTests` | A dataset setting the code accepts that has no entry and no `%` comment in `esql-data-federation-dataset-settings.md`. | `./gradlew :x-pack:plugin:esql:test --tests "*FileDataSourceValidatorDocCoverageTests"` |
+| `AbstractDataSourceSettingsDocCoverageTests` subclasses | A data source setting the provider accepts that has no entry in its section of `esql-data-federation-data-source-settings.md`. `S3DataSourceSettingsDocCoverageTests` is the first subclass. | Run the provider module's test task |
+
 ## Generate PromQL definitions
 
 PromQL reference documentation is auto-generated and stored in:
 ```
-docs/reference/query-languages/promql/_snippets/generated/x-pack-esql/functions/    # function markdown snippets: per-function pages, per-category lists, and the "Not yet supported" list
-docs/reference/query-languages/promql/_snippets/generated/x-pack-esql/operators/    # operator markdown snippets: per-operator pages, per-category lists, and the "Not yet supported" list
+docs/reference/query-languages/promql/_snippets/generated/x-pack-esql/functions/    # function markdown snippets: per-function pages, per-category lists, and the "Not supported yet" list
+docs/reference/query-languages/promql/_snippets/generated/x-pack-esql/operators/    # operator markdown snippets: per-operator pages, per-category lists, and the "Not supported yet" list
 docs/reference/query-languages/promql/kibana/generated/x-pack-esql/                 # Kibana definition JSON files for functions and operators
 ```
-For functions, the descriptions, examples, and "Differences from Prometheus" notes come from each function's `PromqlFunctionDefinition` (see `PromqlBuiltinFunctionDefinitions` and the `PROMQL_DEFINITION` fields on the individual function classes). For operators, the same metadata (plus the documentation category and per-operator stack availability) comes from `OPERATOR_DEFS` in `PromqlDocsSupport`, because operators have no runtime registry. Edit those sources rather than the generated files.
+For functions, the descriptions, examples, and "Differences from Prometheus" notes (`stdDivergence`) come from each function's `PromqlFunctionDefinition` (see `PromqlBuiltinFunctionDefinitions` and the `PROMQL_DEFINITION` fields on the individual function classes). For operators, the same metadata (plus the documentation category and per-operator stack availability) comes from `OPERATOR_DEFS` in `PromqlDocsSupport`, because operators have no runtime registry. Edit those sources rather than the generated files.
 
 The hand-written hub pages (`promql/functions.md`, `promql/operators.md`) and the per-category wrapper pages (`promql/functions/<category>.md`, `promql/operators/<category>.md`) include the generated snippets; update them by hand when adding a category.
 

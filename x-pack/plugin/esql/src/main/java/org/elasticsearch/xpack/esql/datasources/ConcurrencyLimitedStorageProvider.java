@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.datasources;
 
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageChildren;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
@@ -16,11 +17,12 @@ import java.io.IOException;
 import java.time.Instant;
 
 /**
- * Decorates a {@link StorageProvider} with concurrency limiting. {@link #listObjects}, {@link #listChildren} and
- * {@link #exists} acquire a permit from a shared {@link ConcurrencyLimiter} before executing and release it when the
- * call completes; byte transfers acquire theirs inside the {@link StorageObject} that {@link #newObject} wraps.
- * Permits are per-API-call, not held across retries or backoff sleeps, except for a listing's, which is held until
- * its iterator is closed.
+ * Decorates a {@link StorageProvider} with concurrency limiting. {@link #listObjects}, {@link #listObjectsPage},
+ * {@link #listChildren} and {@link #exists} acquire a permit from a shared {@link ConcurrencyLimiter} before executing
+ * and release it when the call completes; byte transfers acquire theirs inside the {@link StorageObject} that
+ * {@link #newObject} wraps. Permits are per-API-call, not held across retries or backoff sleeps, except for a
+ * {@link #listObjects} iterator's, which is held until that iterator is closed. {@link #listObjectsPage} is one LIST,
+ * so its permit brackets the call itself, like {@link #listChildren}.
  * <p>
  * {@code objectMetadata} is deliberately not permit-governed: it is left to the base's forward, matching
  * {@code ConcurrencyLimitedStorageObject#length}, which the resolve path called before this and which forwards
@@ -77,6 +79,20 @@ class ConcurrencyLimitedStorageProvider extends DelegatingStorageProvider {
         } catch (Exception e) {
             limiter.release();
             throw e;
+        }
+    }
+
+    /**
+     * One remote call, fully materialized by the delegate: the permit brackets the call itself,
+     * unlike {@link #listObjects} whose permit is held until the iterator closes.
+     */
+    @Override
+    public ListingPage listObjectsPage(StoragePath dir, String namePrefix, boolean recursive, @Nullable String token) throws IOException {
+        limiter.acquireChecked();
+        try {
+            return delegate.listObjectsPage(dir, namePrefix, recursive, token);
+        } finally {
+            limiter.release();
         }
     }
 

@@ -13,6 +13,8 @@ setup:
               number_of_shards: 1
               number_of_replicas: 1
               slice.enabled: true
+              # ASH also needs the experimental features, which are only on by default in snapshot builds
+              dense_vector.experimental_features: true
           mappings:
             properties:
               vector:
@@ -161,34 +163,16 @@ setup:
   - contains: { hits.hits: { _id: "3" } }
   - contains: { hits.hits: { _id: "4" } }
 ---
-"ASH KNN search with _all":
+"ASH KNN search without slice is rejected on slice-enabled index":
+  - requires:
+      capabilities:
+        - method: POST
+          path: /_search
+          capabilities: [ slice_required_to_search ]
+      test_runner_features: [ capabilities ]
+      reason: "a search of a slice-enabled index must name its slices"
   - do:
-      search:
-        index: ash_disk_slice
-        _slice: _all
-        body:
-          knn:
-            field: vector
-            query_vector: [0.1, 0.3, -0.2, 0.6, 0.0, 0.2, 0.2, -0.3,
-                           0.2, 0.5, -0.4, 0.3, 0.0, 0.1, -0.3, 0.3,
-                           0.3, -0.1, 0.5, 0.3, -0.4, 0.3, -0.2, -0.1,
-                           -0.2, 0.5, 0.0, 0.5, -0.3, 0.1, 0.1, -0.3,
-                           -0.3, 0.3, -0.3, 0.4, -0.3, 0.1, -0.1, 0.5,
-                           -0.2, 0.2, 0.4, 0.1, 0.2, -0.4, 0.3, 0.2,
-                           0.0, 0.3, 0.0, 0.0, 0.0, 0.0, -0.5, 0.5,
-                           -0.7, 1.3, 0.2, -0.2, -0.1, -0.3, -0.1, -0.2]
-            k: 4
-            num_candidates: 10
-
-  - match: { hits.total.value: 4 }
-  - length: { hits.hits: 4 }
-  - contains: { hits.hits: { _id: "1" } }
-  - contains: { hits.hits: { _id: "2" } }
-  - contains: { hits.hits: { _id: "3" } }
-  - contains: { hits.hits: { _id: "4" } }
----
-"ASH KNN search without slice defaults to _all on slice-enabled index":
-  - do:
+      catch: /\[_slice\] is required when \[index.slice.enabled\] is true/
       search:
         index: ash_disk_slice
         body:
@@ -204,6 +188,3 @@ setup:
                            -0.7, 1.3, 0.2, -0.2, -0.1, -0.3, -0.1, -0.2]
             k: 4
             num_candidates: 10
-
-  - match: { hits.total.value: 4 }
-  - length: { hits.hits: 4 }

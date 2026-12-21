@@ -12,10 +12,13 @@
 // low nibbles in [packed_len..2*packed_len)). The "packed" vector has packed_len
 // bytes, each holding two 4-bit values.
 //
-// Uses VNNI vpdpbusd to accumulate directly into 32-bit lanes. Both operands are
-// in 0..15 so the unsigned/signed asymmetry of vpdpbusd is irrelevant. Max
-// per-lane contribution is 15*15*4 = 900, never overflows int32, so no chunked
-// 16-bit accumulator is required.
+// Uses VNNI vpdpbusd to accumulate directly into 32-bit lanes, with the nibbles
+// (0..15) as its unsigned operand and the unpacked vector as its signed one, so the
+// same kernels score both the 4-bit queries of vec_doti4 and the int8 queries of
+// vec_dotd4q8_packed. Max per-lane contribution is 15*127*4 = 7620, never overflows
+// int32, so no chunked 16-bit accumulator is required. The unmasked D4Q8 export
+// scores four documents per batch rather than vec_doti4's two: measured faster in
+// and out of cache.
 
 #include <stddef.h>
 #include <stdint.h>
@@ -64,7 +67,7 @@ static inline int32_t doti4_inner_avx512(const int8_t* query, const int8_t* doc,
     return _mm512_reduce_add_epi32(_mm512_add_epi32(acc_high, acc_low));
 }
 
-EXPORT int32_t vec_doti4_2(const int8_t* query, const int8_t* doc, int32_t packed_len) {
+EXPORT int32_t vec_doti4_2(const int8_t* doc, const int8_t* query, int32_t packed_len) {
     return doti4_inner_avx512(query, doc, packed_len);
 }
 
@@ -75,7 +78,8 @@ EXPORT int32_t vec_doti4_2(const int8_t* query, const int8_t* doc, int32_t packe
 template <
     typename TData,
     const int8_t*(*mapper)(const TData*, const int32_t, const int32_t*, const int32_t),
-    int batches = 2
+    int batches = 2,
+    int32_t(*out_mapper)(const int32_t*, const int32_t) = compact_output
 >
 static inline void doti4_bulk_impl_avx512(
     const TData* docs,
@@ -151,7 +155,7 @@ static inline void doti4_bulk_impl_avx512(
         }
 
         apply_indexed<batches>([&](auto I) {
-            results[c + I] = (f32_t)_mm512_reduce_add_epi32(_mm512_add_epi32(acc_high[I], acc_low[I]));
+            results[out_mapper(offsets, c + I)] = (f32_t)_mm512_reduce_add_epi32(_mm512_add_epi32(acc_high[I], acc_low[I]));
         });
 
         if (has_next) {
@@ -161,7 +165,7 @@ static inline void doti4_bulk_impl_avx512(
 
     for (; c < count; c++) {
         const int8_t* doc = mapper(docs, c, offsets, pitch);
-        results[c] = (f32_t)doti4_inner_avx512(query, doc, packed_len);
+        results[out_mapper(offsets, c)] = (f32_t)doti4_inner_avx512(query, doc, packed_len);
     }
 }
 
@@ -169,16 +173,36 @@ EXPORT void vec_doti4_bulk_2(const int8_t* docs, const int8_t* query, int32_t pa
     doti4_bulk_impl_avx512<int8_t, sequential_mapper, 2>(docs, query, packed_len, packed_len, NULL, count, results);
 }
 
-EXPORT void vec_doti4_bulk_offsets_2(
+EXPORT void vec_doti4_bulk_masked_2(
     const int8_t* docs,
     const int8_t* query,
     int32_t packed_len,
     int32_t pitch,
-    const int32_t* offsets,
+    const int32_t mask,
     int32_t count,
     f32_t* results
 ) {
-    doti4_bulk_impl_avx512<int8_t, offsets_mapper, 4>(docs, query, packed_len, pitch, offsets, count, results);
+    const int32_t block_mask = clamp_mask(mask, count);
+    doti4_bulk_impl_avx512<int8_t, masked_mapper, 4, masked_output>(
+        docs, query, packed_len, pitch, &block_mask, __builtin_popcount((uint32_t)block_mask), results);
+}
+
+EXPORT void vec_dotd4q8_packed_bulk_2(const int8_t* docs, const int8_t* query, int32_t packed_len, int32_t count, f32_t* results) {
+    doti4_bulk_impl_avx512<int8_t, sequential_mapper, 4>(docs, query, packed_len, packed_len, NULL, count, results);
+}
+
+EXPORT void vec_dotd4q8_packed_bulk_masked_2(
+    const int8_t* docs,
+    const int8_t* query,
+    int32_t packed_len,
+    int32_t pitch,
+    const int32_t mask,
+    int32_t count,
+    f32_t* results
+) {
+    const int32_t block_mask = clamp_mask(mask, count);
+    doti4_bulk_impl_avx512<int8_t, masked_mapper, 4, masked_output>(
+        docs, query, packed_len, pitch, &block_mask, __builtin_popcount((uint32_t)block_mask), results);
 }
 
 EXPORT void vec_doti4_bulk_sparse_2(

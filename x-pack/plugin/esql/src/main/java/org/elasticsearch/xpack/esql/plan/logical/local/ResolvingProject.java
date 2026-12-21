@@ -127,6 +127,15 @@ public class ResolvingProject extends Project {
         return command.unmappedFieldsPattern();
     }
 
+    public Kind kind() {
+        return command.kind();
+    }
+
+    /** The projections as the command was written: unresolved, and in the order of the command. */
+    public List<? extends NamedExpression> writtenProjections() {
+        return command.projections();
+    }
+
     /** Whether KEEP/DROP/RENAME would keep a field named {@code name} that is materialized only after this node was resolved. */
     public boolean admitsLateUnmappedField(String name) {
         return switch (command.kind()) {

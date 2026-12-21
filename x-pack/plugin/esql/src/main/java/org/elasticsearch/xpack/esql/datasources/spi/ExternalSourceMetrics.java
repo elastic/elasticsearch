@@ -15,6 +15,7 @@ import org.elasticsearch.telemetry.metric.LongHistogram;
 import org.elasticsearch.telemetry.metric.MeterRegistry;
 import org.elasticsearch.telemetry.metric.MetricAttributes;
 import org.elasticsearch.xpack.esql.datasources.spi.DataSourceTelemetryVocabulary.Type;
+import org.elasticsearch.xpack.esql.telemetry.RestOrigin;
 
 import java.util.Arrays;
 import java.util.HashMap;
@@ -116,8 +117,8 @@ public final class ExternalSourceMetrics {
     /** Number of files discovered by external-source listing per resolved path (a query may resolve several). */
     public static final String DISCOVERY_FILES_SCANNED = "es.esql.datasources.discovery.files_scanned.histogram";
 
-    /** Estimated bytes across the files discovered by external-source listing per resolved path (a query may resolve several). */
-    public static final String DISCOVERY_BYTES_SCANNED = "es.esql.datasources.discovery.bytes_scanned.histogram";
+    /** Total size of the files found by external-source listing per resolved path (a query may resolve several): not bytes read. */
+    public static final String DISCOVERY_BYTES_LISTED = "es.esql.datasources.discovery.bytes_listed.histogram";
 
     /**
      * External-source discovery attempts that failed to resolve, dimensioned by {@link #TYPE_ATTRIBUTE},
@@ -151,7 +152,7 @@ public final class ExternalSourceMetrics {
     public static final String BREAKER_TRIPPED_TOTAL = "es.esql.datasources.breaker.tripped.total";
 
     /**
-     * One data-source or dataset CRUD change (create / update / delete / rejected), dimensioned by
+     * One data-source or dataset CRUD change (create / update / delete / rejected / open / close), dimensioned by
      * kind, op, type, and (on rejected) reason.
      */
     public static final String CONFIG_CHANGES_TOTAL = "es.esql.datasources.config.changes.total";
@@ -173,7 +174,7 @@ public final class ExternalSourceMetrics {
     /** CRUD object kind: {@code datasource} or {@code dataset}. */
     public static final String KIND_ATTRIBUTE = "es_datasource_kind";
 
-    /** CRUD operation: {@code created}, {@code updated}, {@code deleted}, {@code rejected}. */
+    /** CRUD operation: {@code created}, {@code updated}, {@code deleted}, {@code rejected}, {@code opened}, {@code closed}. */
     public static final String OP_ATTRIBUTE = "es_datasource_op";
 
     /** Rejection reason, present only when {@link #OP_ATTRIBUTE} is {@code rejected}. */
@@ -250,7 +251,12 @@ public final class ExternalSourceMetrics {
      */
     public static final String CPU_COMPONENT_ATTRIBUTE = "es_datasource_cpu_component";
 
-    /** Real per-thread CPU time spent by drivers executing the query (via {@code ThreadMXBean}). */
+    /**
+     * Real per-thread CPU time (via {@code ThreadMXBean}) spent by drivers executing the query, plus the CPU time
+     * operators meter on other threads for their driver, such as parallel aggregation workers and the connector producer
+     * threads of {@code AsyncConnectorSourceOperatorFactory}. File-based format-reader producer threads are reported
+     * under {@link #CPU_COMPONENT_READ}.
+     */
     public static final String CPU_COMPONENT_EXECUTION = "execution";
 
     /** Real per-thread CPU time spent by format-reader producer threads (via {@code ThreadMXBean}). */
@@ -268,6 +274,15 @@ public final class ExternalSourceMetrics {
      * billing signal; exact alignment may drift as the billing formula evolves.
      */
     public static final String QUERY_CPU_TOTAL = "es.esql.datasources.query.cpu.total";
+
+    /**
+     * CPU consumed by external-source queries that failed or were cancelled, broken down by
+     * {@link #CPU_COMPONENT_ATTRIBUTE} and by {@link #OUTCOME_ATTRIBUTE} ({@code failure} or {@code cancelled}). Unit:
+     * nanoseconds. These queries are not billed, so their CPU is not part of {@link #QUERY_CPU_TOTAL}, which keeps matching the
+     * billed signal; it is a metric of its own so that what they cost can be told from it. It holds what is known to have been
+     * done before the query ended, which can be less than what was done.
+     */
+    public static final String QUERY_UNSUCCESSFUL_CPU_TOTAL = "es.esql.datasources.query.cpu.unsuccessful.total";
 
     /**
      * No-op holder backed by {@link MeterRegistry#NOOP}, used where no node registry is available
@@ -326,6 +341,30 @@ public final class ExternalSourceMetrics {
         Map.of(CPU_COMPONENT_ATTRIBUTE, CPU_COMPONENT_SPLIT_DISCOVERY)
     );
 
+    /**
+     * Pre-built, immutable {@link #OUTCOME_ATTRIBUTE} and {@link #CPU_COMPONENT_ATTRIBUTE} attribute maps of
+     * {@link #QUERY_UNSUCCESSFUL_CPU_TOTAL}, by outcome and then by component.
+     */
+    private static final Map<String, Map<String, Map<String, Object>>> UNSUCCESSFUL_CPU_ATTRIBUTES = Map.of(
+        OUTCOME_FAILURE,
+        unsuccessfulCpuAttributes(OUTCOME_FAILURE),
+        OUTCOME_CANCELLED,
+        unsuccessfulCpuAttributes(OUTCOME_CANCELLED)
+    );
+
+    private static Map<String, Map<String, Object>> unsuccessfulCpuAttributes(String outcome) {
+        Map<String, Map<String, Object>> byComponent = new HashMap<>();
+        for (String component : List.of(
+            CPU_COMPONENT_EXECUTION,
+            CPU_COMPONENT_READ,
+            CPU_COMPONENT_PLANNING,
+            CPU_COMPONENT_SPLIT_DISCOVERY
+        )) {
+            byComponent.put(component, Map.of(OUTCOME_ATTRIBUTE, outcome, CPU_COMPONENT_ATTRIBUTE, component));
+        }
+        return Map.copyOf(byComponent);
+    }
+
     private final LongCounter requestsTotal;
     private final LongHistogram requestDuration;
     private final LongCounter bytesReadTotal;
@@ -342,7 +381,7 @@ public final class ExternalSourceMetrics {
     private final LongHistogram queryTimeToFirstRow;
     private final LongHistogram discoveryDuration;
     private final LongHistogram discoveryFilesScanned;
-    private final LongHistogram discoveryBytesScanned;
+    private final LongHistogram discoveryBytesListed;
     private final LongCounter discoveryFailuresTotal;
     private final LongCounter parseRowsTotal;
     private final LongHistogram parseDuration;
@@ -352,6 +391,7 @@ public final class ExternalSourceMetrics {
     private final LongCounter breakerTrippedTotal;
     private final LongCounter configChangesTotal;
     private final LongCounter queryCpuTotal;
+    private final LongCounter queryUnsuccessfulCpuTotal;
 
     public ExternalSourceMetrics(MeterRegistry meterRegistry) {
         this(meterRegistry, null);
@@ -445,9 +485,9 @@ public final class ExternalSourceMetrics {
             "Files discovered by ES|QL external-data-source listing for one query",
             "unit"
         );
-        this.discoveryBytesScanned = meterRegistry.registerLongHistogram(
-            DISCOVERY_BYTES_SCANNED,
-            "Estimated bytes across the files discovered by ES|QL external-data-source listing for one query",
+        this.discoveryBytesListed = meterRegistry.registerLongHistogram(
+            DISCOVERY_BYTES_LISTED,
+            "Total size of the files listed (not bytes read) by ES|QL external-data-source listing for one query",
             "bytes"
         );
         this.discoveryFailuresTotal = meterRegistry.registerLongCounter(
@@ -487,13 +527,22 @@ public final class ExternalSourceMetrics {
         );
         this.configChangesTotal = meterRegistry.registerLongCounter(
             CONFIG_CHANGES_TOTAL,
-            "ES|QL data-source or dataset configuration changes (create, update, delete, rejected)",
+            "ES|QL data-source or dataset configuration changes (create, update, delete, rejected, open, close)",
             "unit"
         );
         this.queryCpuTotal = meterRegistry.registerLongCounter(
             QUERY_CPU_TOTAL,
             "CPU consumed by successful ES|QL queries that scanned an external data source, "
                 + "broken down by component (execution, read, planning, split_discovery).",
+            "ns"
+        );
+        this.queryUnsuccessfulCpuTotal = meterRegistry.registerLongCounter(
+            QUERY_UNSUCCESSFUL_CPU_TOTAL,
+            "CPU consumed by ES|QL queries that scanned an external data source and then failed or were cancelled, "
+                + "broken down by outcome (failure, cancelled) and component (execution, read, planning, split_discovery). "
+                + "Not billed, and not part of "
+                + QUERY_CPU_TOTAL
+                + ".",
             "ns"
         );
     }
@@ -717,7 +766,7 @@ public final class ExternalSourceMetrics {
     public void recordDiscovery(
         long durationMillis,
         long filesScanned,
-        long bytesScanned,
+        long bytesListed,
         String scheme,
         FormatReader.SchemaResolution schemaResolution,
         boolean truncated
@@ -726,9 +775,9 @@ public final class ExternalSourceMetrics {
             Map<String, Object> attributes = typeSchemaResolutionAttrs(scheme, schemaResolution, truncated);
             discoveryDuration.record(Math.max(0L, durationMillis), attributes);
             discoveryFilesScanned.record(Math.max(0L, filesScanned), attributes);
-            discoveryBytesScanned.record(Math.max(0L, bytesScanned), attributes);
+            discoveryBytesListed.record(Math.max(0L, bytesListed), attributes);
             if (usageAccumulator != null) {
-                usageAccumulator.recordDiscovery(durationMillis, filesScanned, bytesScanned);
+                usageAccumulator.recordDiscovery(durationMillis, filesScanned, bytesListed);
             }
         } catch (Exception e) {
             logger.trace("telemetry: recordDiscovery failed", e);
@@ -870,25 +919,47 @@ public final class ExternalSourceMetrics {
      * Clamps negative values to zero. Skips zero-valued components to avoid noise.
      * <p>
      * The components match those of the Serverless billing formula; exact alignment with the billing
-     * signal may drift as the formula evolves. {@code execution} is the driver run-loop time
-     * ({@code System.nanoTime} while the driver is scheduled). {@code read}, {@code splitDiscovery} and
-     * {@code planning} are real per-thread CPU time (via {@code ThreadCpuTimer}); {@code planning} comes from
-     * {@code EsqlQueryProfile#planningCpuNanos}, which only covers the work metered by {@code PlanningCpuTracker}.
+     * signal may drift as the formula evolves. All components are real per-thread CPU time (via
+     * {@code ThreadCpuTimer}); see {@link #CPU_COMPONENT_EXECUTION} for what {@code execution} covers. {@code planning}
+     * comes from {@code EsqlQueryProfile#planningCpuNanos}, which only covers the work metered by {@code PlanningCpuTracker}.
      * <p>
      * Best-effort (self-guarded).
      */
     public void recordQueryCpu(long execution, long read, long planning, long splitDiscovery) {
+        recordQueryCpu(OUTCOME_SUCCESS, execution, read, planning, splitDiscovery);
+    }
+
+    /**
+     * Records the CPU consumed by one external-source query that ended with {@code outcome}, broken down by component. The
+     * CPU of a query that succeeded goes to {@link #QUERY_CPU_TOTAL}, which is what is billed; the CPU of one that failed or was
+     * cancelled goes to {@link #QUERY_UNSUCCESSFUL_CPU_TOTAL}, which is not, so the first keeps matching the billing signal.
+     * Otherwise as {@link #recordQueryCpu(long, long, long, long)}.
+     *
+     * @param outcome one of {@link #OUTCOME_SUCCESS}, {@link #OUTCOME_FAILURE} and {@link #OUTCOME_CANCELLED}
+     */
+    public void recordQueryCpu(String outcome, long execution, long read, long planning, long splitDiscovery) {
         try {
             long e = Math.max(0L, execution);
             long r = Math.max(0L, read);
             long p = Math.max(0L, planning);
             long sd = Math.max(0L, splitDiscovery);
-            if (e > 0) queryCpuTotal.incrementBy(e, CPU_COMPONENT_ATTRIBUTES.get(CPU_COMPONENT_EXECUTION));
-            if (r > 0) queryCpuTotal.incrementBy(r, CPU_COMPONENT_ATTRIBUTES.get(CPU_COMPONENT_READ));
-            if (p > 0) queryCpuTotal.incrementBy(p, CPU_COMPONENT_ATTRIBUTES.get(CPU_COMPONENT_PLANNING));
-            if (sd > 0) queryCpuTotal.incrementBy(sd, CPU_COMPONENT_ATTRIBUTES.get(CPU_COMPONENT_SPLIT_DISCOVERY));
+            if (OUTCOME_SUCCESS.equals(outcome)) {
+                if (e > 0) queryCpuTotal.incrementBy(e, CPU_COMPONENT_ATTRIBUTES.get(CPU_COMPONENT_EXECUTION));
+                if (r > 0) queryCpuTotal.incrementBy(r, CPU_COMPONENT_ATTRIBUTES.get(CPU_COMPONENT_READ));
+                if (p > 0) queryCpuTotal.incrementBy(p, CPU_COMPONENT_ATTRIBUTES.get(CPU_COMPONENT_PLANNING));
+                if (sd > 0) queryCpuTotal.incrementBy(sd, CPU_COMPONENT_ATTRIBUTES.get(CPU_COMPONENT_SPLIT_DISCOVERY));
+            } else {
+                Map<String, Map<String, Object>> attributes = UNSUCCESSFUL_CPU_ATTRIBUTES.get(outcome);
+                if (attributes == null) {
+                    throw new IllegalArgumentException("not an outcome of a query that did not succeed [" + outcome + "]");
+                }
+                if (e > 0) queryUnsuccessfulCpuTotal.incrementBy(e, attributes.get(CPU_COMPONENT_EXECUTION));
+                if (r > 0) queryUnsuccessfulCpuTotal.incrementBy(r, attributes.get(CPU_COMPONENT_READ));
+                if (p > 0) queryUnsuccessfulCpuTotal.incrementBy(p, attributes.get(CPU_COMPONENT_PLANNING));
+                if (sd > 0) queryUnsuccessfulCpuTotal.incrementBy(sd, attributes.get(CPU_COMPONENT_SPLIT_DISCOVERY));
+            }
             if (usageAccumulator != null) {
-                usageAccumulator.recordQueryCpu(e, r, p, sd);
+                usageAccumulator.recordQueryCpu(DataSourceUsageAccumulator.outcomeIndex(outcome), e, r, p, sd);
             }
         } catch (Exception ex) {
             logger.trace("telemetry: recordQueryCpu failed", ex);
@@ -1028,12 +1099,11 @@ public final class ExternalSourceMetrics {
      * {@link #CLIENT_OTHER}. The header value itself is never returned.
      */
     public static String clientFromOrigin(@Nullable String origin) {
-        if (origin == null || origin.isBlank()) {
-            return CLIENT_NONE;
-        }
-        String normalized = origin.strip().toLowerCase(Locale.ROOT);
-        boolean kibana = normalized.equals(CLIENT_KIBANA) || normalized.startsWith(CLIENT_KIBANA + "-");
-        return kibana ? CLIENT_KIBANA : CLIENT_OTHER;
+        return switch (RestOrigin.fromHeader(origin)) {
+            case KIBANA -> CLIENT_KIBANA;
+            case NO_ORIGIN -> CLIENT_NONE;
+            case FLEET, LOGSTASH, OBSERVABILITY, CONNECTORS, ELASTIC_SYNTHETICS, CLOUD, UNKNOWN_ORIGIN -> CLIENT_OTHER;
+        };
     }
 
     /**

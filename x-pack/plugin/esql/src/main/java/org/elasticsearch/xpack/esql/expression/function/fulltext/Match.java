@@ -11,11 +11,13 @@ import org.apache.lucene.analysis.Analyzer;
 import org.apache.lucene.analysis.TokenStream;
 import org.apache.lucene.analysis.tokenattributes.TermToBytesRefAttribute;
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.lucene.BytesRefs;
 import org.elasticsearch.common.unit.Fuzziness;
+import org.elasticsearch.common.xcontent.LoggingDeprecationHandler;
 import org.elasticsearch.compute.ann.Evaluator;
 import org.elasticsearch.compute.ann.Fixed;
 import org.elasticsearch.compute.ann.Position;
@@ -29,7 +31,10 @@ import org.elasticsearch.compute.expression.ExpressionEvaluator;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.analysis.AnalysisRegistry;
 import org.elasticsearch.index.mapper.TokenStreamMatching;
+import org.elasticsearch.index.query.Operator;
 import org.elasticsearch.index.query.QueryBuilder;
+import org.elasticsearch.index.query.ZeroTermsQueryOption;
+import org.elasticsearch.index.query.support.QueryParsers;
 import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.common.Failure;
 import org.elasticsearch.xpack.esql.common.Failures;
@@ -69,11 +74,13 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 
 import static java.util.Map.entry;
 import static org.elasticsearch.compute.ann.Fixed.Scope.THREAD_LOCAL;
 import static org.elasticsearch.index.query.AbstractQueryBuilder.BOOST_FIELD;
+import static org.elasticsearch.index.query.AbstractQueryBuilder.DEFAULT_BOOST;
 import static org.elasticsearch.index.query.MatchQueryBuilder.ANALYZER_FIELD;
 import static org.elasticsearch.index.query.MatchQueryBuilder.FUZZY_REWRITE_FIELD;
 import static org.elasticsearch.index.query.MatchQueryBuilder.FUZZY_TRANSPOSITIONS_FIELD;
@@ -193,23 +200,8 @@ public class Match extends SingleFieldFullTextFunction implements OptionalArgume
             computed columns produced by `EVAL`, `STATS`, or other commands.
             When the target is not an indexed field, the search evaluates by scanning
             values row by row, which may be slower on large datasets.
-
-            {applies_to}`stack: ga 9.6+` {applies_to}`serverless: ga`
-            When searching `text` expressions, <<esql-function-named-params,function named parameters>>
-            (match query options) are supported. As on an indexed field, the `analyzer` option applies to
-            the query string only: how the expression's values are analyzed is declared where the column is
-            created, through `TO_TEXT`'s `analyzer` option, and the query analyzer defaults to that values
-            analyzer (`standard` when none is declared). Analyzer names must name a registered analyzer
-            (prebuilt or plugin-contributed); per-index custom analyzers cannot be used because the
-            expression is not backed by an index. On non-text expressions only the `lenient` option is supported.
-
-            {applies_to}`stack: ga 9.6+` {applies_to}`serverless: ga`
-            When using `METADATA _score`, `MATCH` on an expression contributes to the relevance score:
-            a row scores the `boost` option (1.0 by default) for each query term occurrence it matches
-            (duplicate query terms each contribute separately).
-            Unlike indexed fields, expressions are not scored with BM25, as there are no index statistics
-            for an expression. In earlier versions, `MATCH` on an expression does not contribute to the
-            score.
+            Analyzers, options, and scoring work differently than on an indexed field.
+            To learn more, refer to [runtime search](/reference/query-languages/esql/esql-runtime-search.md).
 
             :::{tip}
             Learn more about using [ES|QL for search use cases](docs-content://solutions/search/esql-for-search.md).
@@ -573,8 +565,9 @@ public class Match extends SingleFieldFullTextFunction implements OptionalArgume
         if (query() instanceof Literal) {
             // Validate that the options produce a valid MatchQueryBuilder at plan-verification time rather than at execution time.
             try {
-                new MatchQuery(source(), RuntimeSearch.CONTENT_FIELD, queryAsObject(), opts).toQueryBuilder();
-            } catch (IllegalArgumentException e) {
+                validateRuntimeOptions(opts);
+            } catch (IllegalArgumentException | ElasticsearchException e) {
+                // A bad zero_terms_query throws ElasticsearchException, the other options IllegalArgumentException
                 failures.add(
                     Failure.fail(
                         function,
@@ -617,6 +610,135 @@ public class Match extends SingleFieldFullTextFunction implements OptionalArgume
         queryAsRuntimeSearchValue(field.dataType(), query().dataType(), Foldables.queryAsObject(query(), sourceText()));
     }
 
+    /**
+     * Throws on an invalid option value of a runtime match. Builds the query, which checks most values, and also
+     * parses {@code fuzzy_rewrite}: the builder only stores it, and the token-stream path never builds the Lucene query.
+     */
+    private void validateRuntimeOptions(Map<String, Object> opts) {
+        new MatchQuery(source(), RuntimeSearch.CONTENT_FIELD, queryAsObject(), opts).toQueryBuilder();
+        Object fuzzyRewrite = opts.get(FUZZY_REWRITE_FIELD.getPreferredName());
+        if (fuzzyRewrite != null) {
+            QueryParsers.parseRewriteMethod(BytesRefs.toString(fuzzyRewrite), null, LoggingDeprecationHandler.INSTANCE);
+        }
+    }
+
+    /**
+     * Whether a runtime {@code match} on a {@code text} expression uses the token-stream path
+     * ({@link TokenStreamMatching.AnyTerm}) instead of the Lucene-query path, which builds a {@code MemoryIndex} per row.
+     * <p>
+     * True without options, or when every option is redundant (see {@link #isRedundantOption}) and the query terms
+     * do not overlap (see {@link #queryTermsDoNotOverlap}).
+     * For instance {@code {"operator": "OR"}} costs the same as no options. Any other operator option keeps the Lucene-query path.
+     * <p>
+     * Throws on an invalid option value before routing, so both paths reject the same queries.
+     */
+    private boolean matchesWithTokenStream(ToEvaluator toEvaluator) {
+        if (options() == null) {
+            return true;
+        }
+        Map<String, Object> opts = matchQueryOptions();
+        // Fails on an invalid option value, as the Lucene-query path does, so the rules below only see valid values.
+        validateRuntimeOptions(opts);
+        boolean fuzzy = opts.containsKey(Fuzziness.FIELD.getPreferredName());
+        String valuesAnalyzerName = valuesAnalyzerName();
+        for (Map.Entry<String, Object> option : opts.entrySet()) {
+            if (isRedundantOption(option.getKey(), option.getValue(), fuzzy, valuesAnalyzerName) == false) {
+                return false;
+            }
+        }
+        return queryTermsDoNotOverlap(toEvaluator);
+    }
+
+    /** Evaluates whether one option's value is redundant for the token-stream path. */
+    @FunctionalInterface
+    private interface RedundancyRule {
+        /**
+         * @param value the option's value, as {@link Options#populateMap} converted it
+         * @param fuzzy whether the {@code fuzziness} option is set. Relevant only for fuzziness-based options.
+         * @param valuesAnalyzerName the values analyzer declared for the field, or {@code null} for the standard analyzer
+         */
+        boolean test(Object value, boolean fuzzy, @Nullable String valuesAnalyzerName);
+    }
+
+    /** Fuzzy-only options change nothing unless {@code fuzziness} is set. */
+    private static final RedundancyRule INERT_WITHOUT_FUZZINESS = (value, fuzzy, valuesAnalyzerName) -> fuzzy == false;
+
+    /**
+     * This option only matters when the query analyzes into a token graph. Any value can be considered redundant, but only
+     * together with {@link #queryTermsDoNotOverlap}.
+     */
+    private static final RedundancyRule INERT_WITHOUT_OVERLAPPING_TERMS = (value, fuzzy, valuesAnalyzerName) -> true;
+
+    /**
+     * One rule per option the token-stream path can ignore. That path matches any query term (OR), scores each matched
+     * term 1.0, matches nothing for a query without terms and analyzes both sides with the values analyzer. An option
+     * is redundant when its value asks for exactly that. An option with no rule, or a value that is not redundant,
+     * keeps the Lucene-query path. The values are hard-coded here, not read from
+     * {@code MatchQueryBuilder}; a unit test checks they equal its defaults.
+     * <p>
+     * {@code fuzziness} and {@code minimum_should_match} have no rule: they change what is matched.
+     * <p>
+     * The {@code analyzer} is compared by name, not by behavior: an {@code Analyzer} has no {@code equals}, the
+     * registry ({@code AnalysisRegistry#getAnalyzer(String)}) returns no stable instances and does not expose
+     * {@code sharingKey}, and analyzers defined in index settings are not available to runtime search. A differently
+     * named analyzer that behaves like the values analyzer keeps the Lucene-query path: a missed optimization, never
+     * a wrong result.
+     */
+    private static final Map<String, RedundancyRule> REDUNDANCY_RULES = Map.ofEntries(
+        entry(
+            OPERATOR_FIELD.getPreferredName(),
+            (value, fuzzy, analyzer) -> Operator.OR.name().equalsIgnoreCase(BytesRefs.toString(value))
+        ),
+        entry(
+            ZERO_TERMS_QUERY_FIELD.getPreferredName(),
+            (value, fuzzy, analyzer) -> ZeroTermsQueryOption.NONE.name().equalsIgnoreCase(BytesRefs.toString(value))
+        ),
+        entry(BOOST_FIELD.getPreferredName(), (value, fuzzy, analyzer) -> value instanceof Float boost && boost == DEFAULT_BOOST),
+        entry(LENIENT_FIELD.getPreferredName(), (value, fuzzy, analyzer) -> Boolean.TRUE.equals(value)),
+        entry(
+            ANALYZER_FIELD.getPreferredName(),
+            (value, fuzzy, analyzer) -> Objects.equals(BytesRefs.toString(value), analyzer == null ? "standard" : analyzer)
+        ),
+        entry(GENERATE_SYNONYMS_PHRASE_QUERY.getPreferredName(), INERT_WITHOUT_OVERLAPPING_TERMS),
+        entry(PREFIX_LENGTH_FIELD.getPreferredName(), INERT_WITHOUT_FUZZINESS),
+        entry(MAX_EXPANSIONS_FIELD.getPreferredName(), INERT_WITHOUT_FUZZINESS),
+        entry(FUZZY_TRANSPOSITIONS_FIELD.getPreferredName(), INERT_WITHOUT_FUZZINESS),
+        entry(FUZZY_REWRITE_FIELD.getPreferredName(), INERT_WITHOUT_FUZZINESS)
+    );
+
+    /**
+     * Whether setting {@code option} to {@code value} is redundant for the token-stream path, see
+     * {@link #REDUNDANCY_RULES}. An option without a rule is never redundant. The value is already validated
+     * (see {@link #matchesWithTokenStream}), so a rule never sees an invalid value.
+     *
+     * @param fuzzy whether the {@code fuzziness} option is set; the fuzzy-only options do nothing without it
+     * @param valuesAnalyzerName the values analyzer declared for the field, or {@code null} for the standard analyzer
+     */
+    static boolean isRedundantOption(String option, Object value, boolean fuzzy, @Nullable String valuesAnalyzerName) {
+        RedundancyRule rule = REDUNDANCY_RULES.get(option);
+        return rule != null && rule.test(value, fuzzy, valuesAnalyzerName);
+    }
+
+    /**
+     * Whether no two query tokens share or span a position. A multi-word synonym overlaps tokens: the Lucene-query
+     * path turns it into a phrase or synonym query, the token-stream path treats each token as a term. So options only
+     * keep the token-stream path when this holds. A dropped stop word leaves a gap, which is fine: with {@code OR} the
+     * Lucene-query path also matches any one term.
+     */
+    private boolean queryTermsDoNotOverlap(ToEvaluator toEvaluator) {
+        try {
+            // The analyzer the token-stream path matches with. Never closed: a registry analyzer is shared, and a new
+            // standard analyzer is left to the GC.
+            return TokenStreamMatching.termsDoNotOverlap(
+                resolveValuesAnalyzer(toEvaluator),
+                RuntimeSearch.CONTENT_FIELD,
+                queryAsObject().toString()
+            );
+        } catch (IOException e) {
+            throw new UncheckedIOException("Failed to tokenize query string", e);
+        }
+    }
+
     @Override
     public ExpressionEvaluator.Factory toEvaluator(ToEvaluator toEvaluator) {
         if (false == isRuntimeSearch()) {
@@ -625,11 +747,11 @@ public class Match extends SingleFieldFullTextFunction implements OptionalArgume
         }
 
         // Text fields keep analyzer-based matching; every other type compares the query value against the field block directly.
-        if (field.dataType() == TEXT && options() == null) {
+        if (field.dataType() == TEXT && matchesWithTokenStream(toEvaluator)) {
             return runtimeTextEvaluator(toEvaluator, terms -> new TokenStreamMatching.AnyTerm(Set.copyOf(terms)));
         }
-        // When options are used, we build a Lucene query
-        if (field.dataType() == TEXT && options() != null) {
+        // When options change what is matched, we build a Lucene query
+        if (field.dataType() == TEXT) {
             Map<String, Object> opts = matchQueryOptions();
             return textEvaluatorForQueryWithOptions(
                 new MatchQuery(source(), RuntimeSearch.CONTENT_FIELD, queryAsObject(), opts),
@@ -679,11 +801,11 @@ public class Match extends SingleFieldFullTextFunction implements OptionalArgume
             return super.toScorer(toScorer);
         }
 
-        if (field.dataType() == TEXT && options() == null) {
+        if (field.dataType() == TEXT && matchesWithTokenStream(toScorer.toEvaluator())) {
             return runtimeTextScorer(toScorer);
         }
-        // With options, score through the same Lucene query the boolean evaluator runs.
-        if (field.dataType() == TEXT && options() != null) {
+        // With options that change what is matched, score through the same Lucene query the boolean evaluator runs.
+        if (field.dataType() == TEXT) {
             Map<String, Object> opts = matchQueryOptions();
             return textScoreEvaluatorForQueryWithOptions(
                 new MatchQuery(source(), RuntimeSearch.CONTENT_FIELD, queryAsObject(), opts),
@@ -698,7 +820,8 @@ public class Match extends SingleFieldFullTextFunction implements OptionalArgume
     /**
      * The scoring counterpart of {@link #runtimeTextEvaluator}: analyzes each row with the same analyzer the
      * boolean evaluator uses — the declared values analyzer, standard by default; this is only used when scoring a
-     * runtime match query _without_ options, so there is no query-side override — and sums the weights of the
+     * runtime match query without options or with only redundant ones (see {@link #matchesWithTokenStream}), so there
+     * is no query-side override — and sums the weights of the
      * distinct query terms it contains, where a query term repeated N times weighs N — i.e. the same thing
      * {@link RuntimeSearch#textScoreEvaluatorForQuery} would yield for the same query.
      */

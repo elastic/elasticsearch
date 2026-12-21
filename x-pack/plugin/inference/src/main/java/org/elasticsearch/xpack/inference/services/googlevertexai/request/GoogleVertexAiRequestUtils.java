@@ -10,7 +10,7 @@ package org.elasticsearch.xpack.inference.services.googlevertexai.request;
 import com.google.auth.oauth2.GoogleCredentials;
 import com.google.auth.oauth2.ServiceAccountCredentials;
 
-import org.apache.http.client.methods.HttpPost;
+import org.apache.hc.client5.http.async.methods.SimpleHttpRequest;
 import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.common.settings.SecureString;
 import org.elasticsearch.rest.RestStatus;
@@ -26,11 +26,13 @@ import static org.elasticsearch.xpack.inference.external.request.RequestUtils.cr
 public final class GoogleVertexAiRequestUtils {
     private static final List<String> AUTH_SCOPE = Collections.singletonList("https://www.googleapis.com/auth/cloud-platform");
 
-    public static void decorateWithBearerToken(HttpPost httpPost, GoogleVertexAiSecretSettings secretSettings) {
+    public static void decorateWithBearerToken(SimpleHttpRequest httpPost, GoogleVertexAiSecretSettings secretSettings) {
         try {
             GoogleCredentials credentials = ServiceAccountCredentials.fromStream(
                 new ByteArrayInputStream(secretSettings.serviceAccountJson().toString().getBytes(StandardCharsets.UTF_8))
             ).createScoped(AUTH_SCOPE);
+            // TODO: this token refresh performs HTTP via the Google auth library's own transport and bypasses the
+            // xpack.inference.http.proxy.* settings; in egress-restricted environments it will fail or skip the proxy
             credentials.refreshIfExpired();
             httpPost.setHeader(createAuthBearerHeader(new SecureString(credentials.getAccessToken().getTokenValue().toCharArray())));
         } catch (Exception e) {

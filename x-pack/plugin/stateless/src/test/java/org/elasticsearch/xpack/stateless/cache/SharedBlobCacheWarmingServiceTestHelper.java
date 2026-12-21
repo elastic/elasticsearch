@@ -9,18 +9,23 @@ package org.elasticsearch.xpack.stateless.cache;
 
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.blobcache.common.ByteRange;
+import org.elasticsearch.cluster.node.DiscoveryNodeRole;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.telemetry.TelemetryProvider;
 import org.elasticsearch.threadpool.ThreadPool;
+import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService.AbstractWarmer.WarmSearchBlobByteRangeTask;
 import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService.WarmTarget;
-import org.elasticsearch.xpack.stateless.commits.BlobFile;
+import org.elasticsearch.xpack.stateless.commits.BccBlob;
 import org.elasticsearch.xpack.stateless.commits.StatelessCompoundCommit;
 import org.elasticsearch.xpack.stateless.lucene.BlobStoreCacheDirectory;
 
 import java.util.Map;
+
+import static org.elasticsearch.test.NodeRoles.onlyRole;
+import static org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService.NO_RECOVERY_WAIT_TO_CANCEL;
 
 /**
  * Test helper for {@link SharedBlobCacheWarmingService}.
@@ -46,14 +51,21 @@ public final class SharedBlobCacheWarmingServiceTestHelper {
             threadPool,
             telemetryProvider,
             clusterSettings,
-            new SearchRecoveryTimeoutCalculationService(cacheService, threadPool, clusterSettings, ByteSizeValue.ZERO)
+            new SearchRecoveryTimeoutCalculationService(
+                cacheService,
+                threadPool,
+                clusterSettings,
+                onlyRole(DiscoveryNodeRole.SEARCH_ROLE),
+                ByteSizeValue.ZERO,
+                TelemetryProvider.NOOP
+            )
         ) {
             @Override
             protected void scheduleWarmingTask(AbstractWarmingTask task) {
-                if (task instanceof AbstractWarmer.WarmBlobByteRangeTask warmTask) {
+                if (task instanceof WarmSearchBlobByteRangeTask warmTask) {
                     warmTasksForBCCs.put(
-                        warmTask.blobFile.blobName(),
-                        new WarmTaskInfo(warmTask.blobFile.blobName(), warmTask.byteRangeToWarm)
+                        warmTask.bccBlob.blobName(),
+                        new WarmTaskInfo(warmTask.bccBlob.blobName(), warmTask.byteRangeToWarm)
                     );
                 }
                 super.scheduleWarmingTask(task);
@@ -62,19 +74,25 @@ public final class SharedBlobCacheWarmingServiceTestHelper {
     }
 
     /**
-     * Calls the protected {@link SharedBlobCacheWarmingService#warmCache} with a listener.
+     * Calls the protected {@link SharedBlobCacheWarmingService#warmSearchCacheOffline} with a listener.
      */
-    public static void warmCache(
+    public static void warmSearchCacheOffline(
         SharedBlobCacheWarmingService warmingService,
-        WarmingRatioProvider warmingRatioProvider,
-        SharedBlobCacheWarmingService.Type type,
         IndexShard indexShard,
         StatelessCompoundCommit commit,
         BlobStoreCacheDirectory directory,
-        @Nullable Map<BlobFile, WarmTarget> endTargetsToWarm,
-        boolean preWarmForIdLookup,
+        WarmingRatioProvider warmingRatioProvider,
+        @Nullable Map<BccBlob, WarmTarget> endTargetsToWarm,
         ActionListener<Void> listener
     ) {
-        warmingService.warmCache(type, indexShard, commit, directory, warmingRatioProvider, endTargetsToWarm, preWarmForIdLookup, listener);
+        warmingService.warmSearchCacheOffline(
+            indexShard,
+            commit,
+            directory,
+            warmingRatioProvider,
+            endTargetsToWarm,
+            NO_RECOVERY_WAIT_TO_CANCEL,
+            listener
+        );
     }
 }

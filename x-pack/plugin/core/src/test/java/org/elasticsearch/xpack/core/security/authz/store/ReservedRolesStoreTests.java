@@ -204,12 +204,14 @@ import org.elasticsearch.xpack.core.security.authz.permission.RemoteIndicesPermi
 import org.elasticsearch.xpack.core.security.authz.permission.Role;
 import org.elasticsearch.xpack.core.security.authz.privilege.ApplicationPrivilegeDescriptor;
 import org.elasticsearch.xpack.core.security.authz.privilege.ApplicationPrivilegeTests;
+import org.elasticsearch.xpack.core.security.support.StringMatcher;
 import org.elasticsearch.xpack.core.security.test.TestRestrictedIndices;
 import org.elasticsearch.xpack.core.security.user.RemoteMonitoringUser;
 import org.elasticsearch.xpack.core.security.user.SystemUser;
 import org.elasticsearch.xpack.core.security.user.UsernamesField;
 import org.elasticsearch.xpack.core.textstructure.action.FindStructureAction;
 import org.elasticsearch.xpack.core.transform.action.DeleteTransformAction;
+import org.elasticsearch.xpack.core.transform.action.GetCheckpointAction;
 import org.elasticsearch.xpack.core.transform.action.GetTransformAction;
 import org.elasticsearch.xpack.core.transform.action.GetTransformStatsAction;
 import org.elasticsearch.xpack.core.transform.action.PreviewTransformAction;
@@ -289,6 +291,8 @@ public class ReservedRolesStoreTests extends ESTestCase {
                 Map.entry(".kibana-elastic-ai-assistant-anonymization-fields-sample", Set.of()),
                 Map.entry(".preview.alerts-security.alerts-sample", Set.of()),
                 Map.entry("ai-index-idx-security-investigations", Set.of("auto_configure", "index", "read", "view_index_metadata")),
+                Map.entry("ai-index-idx-security-attack-fingerprints", Set.of()),
+                Map.entry(".ai-index-idx-security-triage-decisions", Set.of("auto_configure", "index", "read")),
                 Map.entry("apm-sample-transactionsample", Set.of()),
                 Map.entry("auditbeat-sample", Set.of()),
                 Map.entry("endgame-sample", Set.of()),
@@ -300,6 +304,7 @@ public class ReservedRolesStoreTests extends ESTestCase {
                 Map.entry("logs-endpoint.events.registry-sample", Set.of()),
                 Map.entry("logs-endpoint.events.sample", Set.of()),
                 Map.entry("logs-sample", Set.of()),
+                Map.entry("metrics-endpoint.metadata_current_sample", Set.of()),
                 Map.entry("packetbeat-sample", Set.of()),
                 Map.entry("traces-apmsample", Set.of()),
                 Map.entry("winlogbeat-sample", Set.of()),
@@ -316,15 +321,17 @@ public class ReservedRolesStoreTests extends ESTestCase {
                     Set.of("index", "maintenance", "read", "view_index_metadata")
                 ),
                 Map.entry(".ai-index-idx-elastic-index", Set.of("view_index_metadata")),
-                Map.entry(".alerts-security.alerts-sample", Set.of("read", "view_index_metadata")),
+                Map.entry(".alerts-security.alerts-sample", Set.of("index", "maintenance", "read", "view_index_metadata")),
                 Map.entry(".alerts-security.attack.discovery.alerts-sample", Set.of("index", "maintenance", "read", "view_index_metadata")),
                 Map.entry(".internal.adhoc.alerts-security.attack.discovery.alerts-sample", Set.of("index", "maintenance")),
-                Map.entry(".internal.alerts-security.alerts-sample", Set.of()),
+                Map.entry(".internal.alerts-security.alerts-sample", Set.of("index", "maintenance")),
                 Map.entry(".internal.alerts-security.attack.discovery.alerts-sample", Set.of("index", "maintenance")),
                 Map.entry(".internal.preview.alerts-security.alerts-sample", Set.of()),
                 Map.entry(".kibana-elastic-ai-assistant-anonymization-fields-sample", Set.of("read")),
                 Map.entry(".preview.alerts-security.alerts-sample", Set.of()),
                 Map.entry("ai-index-idx-security-investigations", Set.of("auto_configure", "index", "read", "view_index_metadata")),
+                Map.entry("ai-index-idx-security-attack-fingerprints", Set.of("auto_configure", "index", "read", "view_index_metadata")),
+                Map.entry(".ai-index-idx-security-triage-decisions", Set.of()),
                 Map.entry("apm-sample-transactionsample", Set.of("read")),
                 Map.entry("auditbeat-sample", Set.of("read")),
                 Map.entry("endgame-sample", Set.of("read")),
@@ -336,6 +343,7 @@ public class ReservedRolesStoreTests extends ESTestCase {
                 Map.entry("logs-endpoint.events.registry-sample", Set.of("read")),
                 Map.entry("logs-endpoint.events.sample", Set.of("read")),
                 Map.entry("logs-sample", Set.of("read")),
+                Map.entry("metrics-endpoint.metadata_current_sample", Set.of()),
                 Map.entry("packetbeat-sample", Set.of("read")),
                 Map.entry("traces-apmsample", Set.of("read")),
                 Map.entry("winlogbeat-sample", Set.of("read")),
@@ -347,17 +355,22 @@ public class ReservedRolesStoreTests extends ESTestCase {
         Map.entry(
             "alertzero_endpoint_analysis",
             Map.ofEntries(
-                Map.entry(".adhoc.alerts-security.attack.discovery.alerts-sample", Set.of("read")),
+                Map.entry(
+                    ".adhoc.alerts-security.attack.discovery.alerts-sample",
+                    Set.of("index", "maintenance", "read", "view_index_metadata")
+                ),
                 Map.entry(".ai-index-idx-elastic-index", Set.of("view_index_metadata")),
-                Map.entry(".alerts-security.alerts-sample", Set.of("read")),
-                Map.entry(".alerts-security.attack.discovery.alerts-sample", Set.of("read")),
-                Map.entry(".internal.adhoc.alerts-security.attack.discovery.alerts-sample", Set.of()),
-                Map.entry(".internal.alerts-security.alerts-sample", Set.of()),
-                Map.entry(".internal.alerts-security.attack.discovery.alerts-sample", Set.of()),
+                Map.entry(".alerts-security.alerts-sample", Set.of("index", "maintenance", "read", "view_index_metadata")),
+                Map.entry(".alerts-security.attack.discovery.alerts-sample", Set.of("index", "maintenance", "read", "view_index_metadata")),
+                Map.entry(".internal.adhoc.alerts-security.attack.discovery.alerts-sample", Set.of("index", "maintenance")),
+                Map.entry(".internal.alerts-security.alerts-sample", Set.of("index", "maintenance")),
+                Map.entry(".internal.alerts-security.attack.discovery.alerts-sample", Set.of("index", "maintenance")),
                 Map.entry(".internal.preview.alerts-security.alerts-sample", Set.of()),
                 Map.entry(".kibana-elastic-ai-assistant-anonymization-fields-sample", Set.of()),
                 Map.entry(".preview.alerts-security.alerts-sample", Set.of()),
                 Map.entry("ai-index-idx-security-investigations", Set.of("auto_configure", "index", "read", "view_index_metadata")),
+                Map.entry("ai-index-idx-security-attack-fingerprints", Set.of()),
+                Map.entry(".ai-index-idx-security-triage-decisions", Set.of()),
                 Map.entry("apm-sample-transactionsample", Set.of()),
                 Map.entry("auditbeat-sample", Set.of()),
                 Map.entry("endgame-sample", Set.of()),
@@ -369,6 +382,7 @@ public class ReservedRolesStoreTests extends ESTestCase {
                 Map.entry("logs-endpoint.events.registry-sample", Set.of("read", "view_index_metadata")),
                 Map.entry("logs-endpoint.events.sample", Set.of()),
                 Map.entry("logs-sample", Set.of()),
+                Map.entry("metrics-endpoint.metadata_current_sample", Set.of()),
                 Map.entry("packetbeat-sample", Set.of()),
                 Map.entry("traces-apmsample", Set.of()),
                 Map.entry("winlogbeat-sample", Set.of()),
@@ -391,6 +405,8 @@ public class ReservedRolesStoreTests extends ESTestCase {
                 Map.entry(".kibana-elastic-ai-assistant-anonymization-fields-sample", Set.of()),
                 Map.entry(".preview.alerts-security.alerts-sample", Set.of()),
                 Map.entry("ai-index-idx-security-investigations", Set.of("auto_configure", "index", "read", "view_index_metadata")),
+                Map.entry("ai-index-idx-security-attack-fingerprints", Set.of()),
+                Map.entry(".ai-index-idx-security-triage-decisions", Set.of()),
                 Map.entry("apm-sample-transactionsample", Set.of("read")),
                 Map.entry("auditbeat-sample", Set.of("read")),
                 Map.entry("endgame-sample", Set.of("read")),
@@ -402,6 +418,7 @@ public class ReservedRolesStoreTests extends ESTestCase {
                 Map.entry("logs-endpoint.events.registry-sample", Set.of("read")),
                 Map.entry("logs-endpoint.events.sample", Set.of("read")),
                 Map.entry("logs-sample", Set.of("read")),
+                Map.entry("metrics-endpoint.metadata_current_sample", Set.of("read")),
                 Map.entry("packetbeat-sample", Set.of("read")),
                 Map.entry("traces-apmsample", Set.of("read")),
                 Map.entry("winlogbeat-sample", Set.of("read")),
@@ -424,6 +441,8 @@ public class ReservedRolesStoreTests extends ESTestCase {
                 Map.entry(".kibana-elastic-ai-assistant-anonymization-fields-sample", Set.of()),
                 Map.entry(".preview.alerts-security.alerts-sample", Set.of("read")),
                 Map.entry("ai-index-idx-security-investigations", Set.of("auto_configure", "index", "read", "view_index_metadata")),
+                Map.entry("ai-index-idx-security-attack-fingerprints", Set.of()),
+                Map.entry(".ai-index-idx-security-triage-decisions", Set.of()),
                 Map.entry("apm-sample-transactionsample", Set.of("read", "view_index_metadata")),
                 Map.entry("auditbeat-sample", Set.of("read", "view_index_metadata")),
                 Map.entry("endgame-sample", Set.of("read", "view_index_metadata")),
@@ -435,6 +454,7 @@ public class ReservedRolesStoreTests extends ESTestCase {
                 Map.entry("logs-endpoint.events.registry-sample", Set.of("read", "view_index_metadata")),
                 Map.entry("logs-endpoint.events.sample", Set.of("read", "view_index_metadata")),
                 Map.entry("logs-sample", Set.of("read", "view_index_metadata")),
+                Map.entry("metrics-endpoint.metadata_current_sample", Set.of()),
                 Map.entry("packetbeat-sample", Set.of("read", "view_index_metadata")),
                 Map.entry("traces-apmsample", Set.of("read", "view_index_metadata")),
                 Map.entry("winlogbeat-sample", Set.of("read", "view_index_metadata")),
@@ -457,6 +477,8 @@ public class ReservedRolesStoreTests extends ESTestCase {
                 Map.entry(".kibana-elastic-ai-assistant-anonymization-fields-sample", Set.of()),
                 Map.entry(".preview.alerts-security.alerts-sample", Set.of("read")),
                 Map.entry("ai-index-idx-security-investigations", Set.of("auto_configure", "index", "read", "view_index_metadata")),
+                Map.entry("ai-index-idx-security-attack-fingerprints", Set.of()),
+                Map.entry(".ai-index-idx-security-triage-decisions", Set.of()),
                 Map.entry("apm-sample-transactionsample", Set.of("read", "view_index_metadata")),
                 Map.entry("auditbeat-sample", Set.of("read", "view_index_metadata")),
                 Map.entry("endgame-sample", Set.of("read", "view_index_metadata")),
@@ -468,6 +490,7 @@ public class ReservedRolesStoreTests extends ESTestCase {
                 Map.entry("logs-endpoint.events.registry-sample", Set.of("read", "view_index_metadata")),
                 Map.entry("logs-endpoint.events.sample", Set.of("read", "view_index_metadata")),
                 Map.entry("logs-sample", Set.of("read", "view_index_metadata")),
+                Map.entry("metrics-endpoint.metadata_current_sample", Set.of()),
                 Map.entry("packetbeat-sample", Set.of("read", "view_index_metadata")),
                 Map.entry("traces-apmsample", Set.of("read", "view_index_metadata")),
                 Map.entry("winlogbeat-sample", Set.of("read", "view_index_metadata")),
@@ -484,6 +507,8 @@ public class ReservedRolesStoreTests extends ESTestCase {
             Set.of(
                 "feature_actions.read",
                 "feature_agentBuilder.read",
+                "feature_agenticInvestigations.investigations_all",
+                "feature_agenticInvestigations.minimal_all",
                 "feature_alertzero.all",
                 "feature_contextEngine.all",
                 "feature_proposals.all",
@@ -504,6 +529,8 @@ public class ReservedRolesStoreTests extends ESTestCase {
             Set.of(
                 "feature_actions.read",
                 "feature_agentBuilder.read",
+                "feature_agenticInvestigations.investigations_all",
+                "feature_agenticInvestigations.minimal_all",
                 "feature_alertzero.all",
                 "feature_contextEngine.all",
                 "feature_proposals.all",
@@ -522,9 +549,12 @@ public class ReservedRolesStoreTests extends ESTestCase {
             Set.of(
                 "feature_actions.read",
                 "feature_agentBuilder.read",
+                "feature_agenticInvestigations.investigations_all",
+                "feature_agenticInvestigations.minimal_all",
                 "feature_alertzero.all",
                 "feature_contextEngine.all",
                 "feature_proposals.all",
+                "feature_securitySolutionAlertsV1.all",
                 "feature_siemV5.actions_log_management_read",
                 "feature_siemV5.host_isolation_all",
                 "feature_siemV5.minimal_read",
@@ -536,6 +566,8 @@ public class ReservedRolesStoreTests extends ESTestCase {
             Set.of(
                 "feature_actions.read",
                 "feature_agentBuilder.read",
+                "feature_agenticInvestigations.investigations_all",
+                "feature_agenticInvestigations.minimal_all",
                 "feature_alertzero.all",
                 "feature_contextEngine.all",
                 "feature_proposals.all",
@@ -550,6 +582,8 @@ public class ReservedRolesStoreTests extends ESTestCase {
             Set.of(
                 "feature_actions.read",
                 "feature_agentBuilder.read",
+                "feature_agenticInvestigations.investigations_all",
+                "feature_agenticInvestigations.minimal_all",
                 "feature_alertzero.all",
                 "feature_contextEngine.all",
                 "feature_proposals.all",
@@ -563,6 +597,8 @@ public class ReservedRolesStoreTests extends ESTestCase {
             Set.of(
                 "feature_actions.read",
                 "feature_agentBuilder.read",
+                "feature_agenticInvestigations.investigations_all",
+                "feature_agenticInvestigations.minimal_all",
                 "feature_alertzero.all",
                 "feature_contextEngine.all",
                 "feature_fleet.read",
@@ -576,6 +612,12 @@ public class ReservedRolesStoreTests extends ESTestCase {
     private static final Set<String> ALERTZERO_ALL_FEATURE_PRIVILEGES = Set.of(
         "feature_actions.read",
         "feature_agentBuilder.read",
+        "feature_agenticInvestigations.all",
+        "feature_agenticInvestigations.escalations_all",
+        "feature_agenticInvestigations.escalations_read",
+        "feature_agenticInvestigations.investigations_all",
+        "feature_agenticInvestigations.minimal_all",
+        "feature_agenticInvestigations.read",
         "feature_alertzero.all",
         "feature_alertzero.read",
         "feature_contextEngine.all",
@@ -803,6 +845,16 @@ public class ReservedRolesStoreTests extends ESTestCase {
         assertThat(kibanaRole.cluster().check("cluster:admin/xpack/enrich/delete", request, authentication), is(true));
         assertThat(kibanaRole.cluster().check("cluster:admin/xpack/enrich/stats", request, authentication), is(true));
 
+        // On-prem usage store: the totals are a cluster action, the write an index action on the store's index, and only that action
+        assertTrue(kibanaRole.cluster().check("cluster:admin/xpack/metering/usage/totals", request, authentication));
+        assertFalse(kibanaRole.cluster().check("indices:data/write/metering/usage", request, authentication));
+        IndexAbstraction usageIndex = mockIndexAbstraction(".metering-usage");
+        assertTrue(kibanaRole.indices().allowedIndicesMatcher("indices:data/write/metering/usage").test(usageIndex));
+        assertFalse(kibanaRole.indices().allowedIndicesMatcher(TransportIndexAction.NAME).test(usageIndex));
+        assertFalse(kibanaRole.indices().allowedIndicesMatcher(TransportSearchAction.TYPE.name()).test(usageIndex));
+        assertFalse(kibanaRole.indices().allowedIndicesMatcher(TransportDeleteIndexAction.TYPE.name()).test(usageIndex));
+        assertFalse(kibanaRole.indices().allowedIndicesMatcher("indices:data/write/metering/usage").test(mockIndexAbstraction("other")));
+
         // Project Routing
         assertTrue(kibanaRole.cluster().check("cluster:admin/project_routing/delete", request, authentication));
         assertTrue(kibanaRole.cluster().check("cluster:monitor/project_routing/get", request, authentication));
@@ -1013,6 +1065,7 @@ public class ReservedRolesStoreTests extends ESTestCase {
             ".slo-observability." + randomAlphaOfLength(randomIntBetween(0, 13))
         ).forEach(index -> assertAllIndicesAccessAllowed(kibanaRole, index));
 
+        assertReadWriteAndManage(kibanaRole, ".context-engine-" + randomAlphaOfLength(randomIntBetween(0, 13)));
         assertReadWriteAndManage(kibanaRole, ".contextengine-" + randomAlphaOfLength(randomIntBetween(0, 13)));
 
         // Alerting V2 views prefix: Kibana system user has create_view only
@@ -1623,6 +1676,49 @@ public class ReservedRolesStoreTests extends ESTestCase {
 
         // Significant events: kibana_system manages index plumbing and document access.
         Arrays.asList(".significant_events-" + randomAlphaOfLength(randomIntBetween(0, 13))).forEach((index) -> {
+            final IndexAbstraction indexAbstraction = mockIndexAbstraction(index);
+
+            // Plumbing: auto-configuration, index creation, rollover, mappings (manual + auto), settings,
+            // and data stream lifecycle PUT.
+            assertThat(kibanaRole.indices().allowedIndicesMatcher(AutoCreateAction.NAME).test(indexAbstraction), is(true));
+            assertThat(kibanaRole.indices().allowedIndicesMatcher(TransportCreateIndexAction.TYPE.name()).test(indexAbstraction), is(true));
+            assertThat(kibanaRole.indices().allowedIndicesMatcher(RolloverAction.NAME).test(indexAbstraction), is(true));
+            assertThat(kibanaRole.indices().allowedIndicesMatcher(TransportPutMappingAction.TYPE.name()).test(indexAbstraction), is(true));
+            assertThat(
+                kibanaRole.indices().allowedIndicesMatcher(TransportAutoPutMappingAction.TYPE.name()).test(indexAbstraction),
+                is(true)
+            );
+            assertThat(
+                kibanaRole.indices().allowedIndicesMatcher(TransportUpdateSettingsAction.TYPE.name()).test(indexAbstraction),
+                is(true)
+            );
+            assertThat(
+                kibanaRole.indices().allowedIndicesMatcher("indices:admin/data_stream/lifecycle/put").test(indexAbstraction),
+                is(true)
+            );
+
+            // Metadata reads come from the global view_index_metadata + monitor grant on "*".
+            assertViewIndexMetadata(kibanaRole, index);
+
+            assertThat(kibanaRole.indices().allowedIndicesMatcher(TransportSearchAction.TYPE.name()).test(indexAbstraction), is(true));
+            assertThat(kibanaRole.indices().allowedIndicesMatcher(TransportMultiSearchAction.TYPE.name()).test(indexAbstraction), is(true));
+            assertThat(kibanaRole.indices().allowedIndicesMatcher(TransportGetAction.TYPE.name()).test(indexAbstraction), is(true));
+            assertThat(kibanaRole.indices().allowedIndicesMatcher(READ_CROSS_CLUSTER_NAME).test(indexAbstraction), is(true));
+            assertThat(kibanaRole.indices().allowedIndicesMatcher(TransportIndexAction.NAME).test(indexAbstraction), is(true));
+            assertThat(kibanaRole.indices().allowedIndicesMatcher(TransportBulkAction.NAME).test(indexAbstraction), is(true));
+            assertThat(kibanaRole.indices().allowedIndicesMatcher(TransportDeleteAction.NAME).test(indexAbstraction), is(true));
+            assertThat(kibanaRole.indices().allowedIndicesMatcher(TransportUpdateAction.NAME).test(indexAbstraction), is(true));
+
+            // No destructive index lifecycle management.
+            assertThat(
+                kibanaRole.indices().allowedIndicesMatcher(TransportDeleteIndexAction.TYPE.name()).test(indexAbstraction),
+                is(false)
+            );
+        });
+
+        // Nightshift detection engine: kibana_system manages the engine's own state index and signals data
+        // stream, with the same grant as significant events.
+        Arrays.asList(".nightshift-detection_engine-" + randomAlphaOfLength(randomIntBetween(0, 13))).forEach((index) -> {
             final IndexAbstraction indexAbstraction = mockIndexAbstraction(index);
 
             // Plumbing: auto-configuration, index creation, rollover, mappings (manual + auto), settings,
@@ -4442,6 +4538,8 @@ public class ReservedRolesStoreTests extends ESTestCase {
         assertOnlyReadAllowed(role, ".entities.v2.updates.security_" + randomIntBetween(0, 5));
         assertOnlyReadAllowed(role, ".entities.v2.metadata." + randomAlphaOfLengthBetween(1, 8));
         assertOnlyReadAllowed(role, ".entities.v2.metadata.security_" + randomIntBetween(0, 5));
+        assertOnlyReadAllowed(role, ".entities.v2.system.events." + randomAlphaOfLengthBetween(1, 8));
+        assertOnlyReadAllowed(role, ".entities.v2.system.extraction_runs." + randomAlphaOfLengthBetween(1, 8));
         assertOnlyReadAllowed(role, ".asset-criticality.asset-criticality-" + randomIntBetween(0, 5));
         assertOnlyReadAllowed(role, ".entity_analytics.monitoring" + randomIntBetween(0, 5));
         assertOnlyReadAllowed(role, ".entity_analytics.entity-leads" + randomIntBetween(0, 5));
@@ -4542,6 +4640,8 @@ public class ReservedRolesStoreTests extends ESTestCase {
         assertOnlyReadAllowed(role, ".entities.v2.updates.security_" + randomIntBetween(0, 5));
         assertOnlyReadAllowed(role, ".entities.v2.metadata." + randomAlphaOfLengthBetween(1, 8));
         assertOnlyReadAllowed(role, ".entities.v2.metadata.security_" + randomIntBetween(0, 5));
+        assertOnlyReadAllowed(role, ".entities.v2.system.events." + randomAlphaOfLengthBetween(1, 8));
+        assertOnlyReadAllowed(role, ".entities.v2.system.extraction_runs." + randomAlphaOfLengthBetween(1, 8));
         assertOnlyReadAllowed(role, ".entity_analytics.monitoring" + randomIntBetween(0, 5));
         assertOnlyReadAllowed(role, ".entity_analytics.entity-leads" + randomIntBetween(0, 5));
         assertOnlyReadAllowed(role, ".entity_analytics.watchlists." + randomIntBetween(0, 5));
@@ -4639,7 +4739,108 @@ public class ReservedRolesStoreTests extends ESTestCase {
             }
         }
 
-        assertThat(rolesWithRemoteIndicesPrivileges, containsInAnyOrder("kibana_system", "monitoring_user"));
+        assertThat(
+            rolesWithRemoteIndicesPrivileges,
+            containsInAnyOrder(
+                "kibana_system",
+                "monitoring_user",
+                "alertzero_threat_hunt",
+                "alertzero_rule_tuning",
+                "alertzero_rule_coverage",
+                "alertzero_attack_discovery"
+            )
+        );
+    }
+
+    public void testAlertZeroThreatHuntRoleRemoteIndices() {
+        final Role role = alertZeroRole("alertzero_threat_hunt");
+        final List<String> samples = List.of(
+            "apm-sample-transactionsample",
+            "auditbeat-sample",
+            "endgame-sample",
+            "filebeat-sample",
+            "logs-sample",
+            "packetbeat-sample",
+            "traces-apmsample",
+            "winlogbeat-sample",
+            "metrics-endpoint.metadata_current_sample"
+        );
+        for (String index : samples) {
+            assertRemoteAllowed(role, index, TransportSearchAction.TYPE.name(), true);
+            assertRemoteAllowed(role, index, ResolveIndexAction.NAME, true);
+            assertRemoteAllowed(role, index, TransportIndexAction.NAME, false);
+            assertRemoteAllowed(role, index, TransportDeleteIndexAction.TYPE.name(), false);
+        }
+        assertRemoteAllowed(role, "unrelated-sample", TransportSearchAction.TYPE.name(), false);
+    }
+
+    public void testAlertZeroRuleWorkerRolesRemoteIndices() {
+        final List<String> samples = List.of(
+            "apm-sample-transactionsample",
+            "auditbeat-sample",
+            "endgame-sample",
+            "filebeat-sample",
+            "logs-sample",
+            "packetbeat-sample",
+            "traces-apmsample",
+            "winlogbeat-sample"
+        );
+        for (String roleName : List.of("alertzero_rule_tuning", "alertzero_rule_coverage")) {
+            final Role role = alertZeroRole(roleName);
+            for (String index : samples) {
+                assertRemoteAllowed(role, index, TransportSearchAction.TYPE.name(), true);
+                assertRemoteAllowed(role, index, ResolveIndexAction.NAME, true);
+                assertRemoteAllowed(role, index, GetIndexAction.NAME, true);
+                assertRemoteAllowed(role, index, TransportIndexAction.NAME, false);
+                assertRemoteAllowed(role, index, TransportDeleteIndexAction.TYPE.name(), false);
+            }
+            // alerts are always written to the local cluster
+            assertRemoteAllowed(role, ".alerts-security.alerts-default", TransportSearchAction.TYPE.name(), false);
+            assertRemoteAllowed(role, ".preview.alerts-security.alerts-default", TransportSearchAction.TYPE.name(), false);
+        }
+    }
+
+    public void testAlertZeroAttackDiscoveryRoleRemoteIndices() {
+        final Role role = alertZeroRole("alertzero_attack_discovery");
+        assertRemoteAllowed(role, "logs-endpoint.events.process-sample", TransportSearchAction.TYPE.name(), true);
+        assertRemoteAllowed(role, "logs-endpoint.events.sample", TransportSearchAction.TYPE.name(), true);
+        assertRemoteAllowed(role, "logs-endpoint.events.process-sample", ResolveIndexAction.NAME, true);
+        assertRemoteAllowed(role, "logs-endpoint.events.process-sample", TransportIndexAction.NAME, false);
+        assertRemoteAllowed(role, "logs-endpoint.events.process-sample", TransportDeleteIndexAction.TYPE.name(), false);
+        // The data view's other streams, and the entity store, stay local.
+        assertRemoteAllowed(role, "logs-sample", TransportSearchAction.TYPE.name(), false);
+        assertRemoteAllowed(role, "entities-latest-sample", TransportSearchAction.TYPE.name(), false);
+        assertRemoteAllowed(role, ".alerts-security.alerts-default", TransportSearchAction.TYPE.name(), false);
+        // Attack Discovery alerts are written on this cluster.
+        assertRemoteAllowed(role, ".alerts-security.attack.discovery.alerts-default", TransportSearchAction.TYPE.name(), false);
+    }
+
+    public void testAlertZeroWorkerRolesWithoutRemoteIndices() {
+        for (String roleName : List.of("alertzero_alert_triage", "alertzero_endpoint_analysis")) {
+            final RoleDescriptor roleDescriptor = ReservedRolesStore.roleDescriptor(roleName);
+            assertNotNull(roleDescriptor);
+            assertThat(roleName, roleDescriptor.hasRemoteIndicesPrivileges(), is(false));
+        }
+    }
+
+    private static Role alertZeroRole(String roleName) {
+        final RoleDescriptor roleDescriptor = ReservedRolesStore.roleDescriptor(roleName);
+        assertNotNull(roleDescriptor);
+        assertThat(roleDescriptor.hasRemoteIndicesPrivileges(), is(true));
+        final Role role = Role.buildFromRoleDescriptor(roleDescriptor, new FieldPermissionsCache(Settings.EMPTY), RESTRICTED_INDICES);
+        final List<RemoteIndicesPermission.RemoteIndicesGroup> groups = role.remoteIndices().remoteIndicesGroups();
+        assertThat(roleName, groups.stream().allMatch(g -> g.checkRemoteClusterAlias(randomAlphaOfLengthBetween(3, 10))), is(true));
+        return role;
+    }
+
+    private static void assertRemoteAllowed(Role role, String index, String action, boolean expected) {
+        final boolean allowed = role.remoteIndices()
+            .forCluster(randomAlphaOfLengthBetween(3, 10))
+            .remoteIndicesGroups()
+            .stream()
+            .flatMap(g -> g.indicesPermissionGroups().stream())
+            .anyMatch(g -> StringMatcher.of(g.indices()).test(index) && g.privilege().predicate().test(action));
+        assertThat(action + " on remote " + index, allowed, is(expected));
     }
 
     /**
@@ -4692,6 +4893,23 @@ public class ReservedRolesStoreTests extends ESTestCase {
                     hasItem("read_cross_cluster")
                 );
             });
+
+        // Of the Defend remote entries, only metrics-endpoint.metadata_current_* carries view_index_metadata, which the
+        // endpoint.metadata_united transform needs to checkpoint its cross-cluster source on the remote.
+        // The search assertions keep the checkpoint assertions from passing on names no pattern covers.
+        final Role role = Role.buildFromRoleDescriptor(roleDescriptor, new FieldPermissionsCache(Settings.EMPTY), RESTRICTED_INDICES);
+        assertRemoteAllowed(role, "metrics-endpoint.metadata_current_default", TransportSearchAction.TYPE.name(), true);
+        assertRemoteAllowed(role, "metrics-endpoint.metadata_current_default", GetCheckpointAction.NAME, true);
+        for (String index : List.of(
+            ".logs-endpoint.action.responses-default",
+            ".fleet-actions-results",
+            ".metrics-endpoint.metadata_united_default",
+            "metrics-endpoint.policy-default",
+            "logs-endpoint.events.process-default"
+        )) {
+            assertRemoteAllowed(role, index, TransportSearchAction.TYPE.name(), true);
+            assertRemoteAllowed(role, index, GetCheckpointAction.NAME, false);
+        }
     }
 
     public void testAlertZeroWorkerRoles() {

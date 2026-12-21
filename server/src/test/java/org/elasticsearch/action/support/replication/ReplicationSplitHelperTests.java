@@ -17,12 +17,14 @@ import org.elasticsearch.cluster.action.shard.ShardStateAction;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.IndexReshardingMetadata;
 import org.elasticsearch.cluster.metadata.IndexReshardingState;
+import org.elasticsearch.cluster.metadata.Metadata;
 import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.node.DiscoveryNodes;
 import org.elasticsearch.cluster.routing.AllocationId;
 import org.elasticsearch.cluster.routing.IndexShardRoutingTable;
+import org.elasticsearch.cluster.routing.RecoveryPriority;
 import org.elasticsearch.cluster.routing.RecoverySource;
 import org.elasticsearch.cluster.routing.RoutingTable;
 import org.elasticsearch.cluster.routing.ShardRouting;
@@ -36,6 +38,7 @@ import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.core.Tuple;
 import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.index.shard.ShardId;
+import org.elasticsearch.index.shard.ShardNotFoundException;
 import org.elasticsearch.indices.IndicesService;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.index.IndexVersionUtils;
@@ -43,6 +46,8 @@ import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.TransportService;
 
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -251,6 +256,9 @@ public class ReplicationSplitHelperTests extends ESTestCase {
         ProjectMetadata project = mock(ProjectMetadata.class);
         when(project.id()).thenReturn(projectId);
         when(project.index(targetShardId.getIndex())).thenReturn(indexMetadata);
+        Metadata metadata = mock(Metadata.class);
+        when(clusterState.metadata()).thenReturn(metadata);
+        when(metadata.getProject(projectId)).thenReturn(project);
         RoutingTable routingTable = mock(RoutingTable.class);
         when(clusterState.routingTable(projectId)).thenReturn(routingTable);
         IndexShardRoutingTable shardRoutingTable = mock(IndexShardRoutingTable.class);
@@ -264,7 +272,7 @@ public class ReplicationSplitHelperTests extends ESTestCase {
             recoverySource,
             new UnassignedInfo(UnassignedInfo.Reason.INDEX_CREATED, null),
             ShardRouting.Role.DEFAULT,
-            ShardRouting.RecoveryPriority.UNASSIGNED_NEW_PRIMARY
+            RecoveryPriority.UNASSIGNED_NEW_PRIMARY
         ).initialize("node-1", allocationId.getId(), 0).moveToStarted(0);
         when(shardRoutingTable.primaryShard()).thenReturn(targetShardRouting);
 
@@ -376,6 +384,9 @@ public class ReplicationSplitHelperTests extends ESTestCase {
         ProjectMetadata project = mock(ProjectMetadata.class);
         when(project.id()).thenReturn(projectId);
         when(project.index(targetShardId.getIndex())).thenReturn(indexMetadata);
+        Metadata metadata = mock(Metadata.class);
+        when(clusterState.metadata()).thenReturn(metadata);
+        when(metadata.getProject(projectId)).thenReturn(project);
         RoutingTable routingTable = mock(RoutingTable.class);
         when(clusterState.routingTable(projectId)).thenReturn(routingTable);
         IndexShardRoutingTable shardRoutingTable = mock(IndexShardRoutingTable.class);
@@ -389,7 +400,7 @@ public class ReplicationSplitHelperTests extends ESTestCase {
             recoverySource,
             new UnassignedInfo(UnassignedInfo.Reason.INDEX_CREATED, null),
             ShardRouting.Role.DEFAULT,
-            ShardRouting.RecoveryPriority.UNASSIGNED_NEW_PRIMARY
+            RecoveryPriority.UNASSIGNED_NEW_PRIMARY
         ).initialize("node-1", allocationId.getId(), 0).moveToStarted(0);
         when(shardRoutingTable.primaryShard()).thenReturn(targetShardRouting);
 
@@ -508,6 +519,9 @@ public class ReplicationSplitHelperTests extends ESTestCase {
         ProjectMetadata project = mock(ProjectMetadata.class);
         when(project.id()).thenReturn(projectId);
         when(project.index(targetShardId.getIndex())).thenReturn(indexMetadata);
+        Metadata metadata = mock(Metadata.class);
+        when(clusterState.metadata()).thenReturn(metadata);
+        when(metadata.getProject(projectId)).thenReturn(project);
         RoutingTable routingTable = mock(RoutingTable.class);
         when(clusterState.routingTable(projectId)).thenReturn(routingTable);
         IndexShardRoutingTable shardRoutingTable = mock(IndexShardRoutingTable.class);
@@ -521,7 +535,7 @@ public class ReplicationSplitHelperTests extends ESTestCase {
             recoverySource,
             new UnassignedInfo(UnassignedInfo.Reason.INDEX_CREATED, null),
             ShardRouting.Role.DEFAULT,
-            ShardRouting.RecoveryPriority.UNASSIGNED_NEW_PRIMARY
+            RecoveryPriority.UNASSIGNED_NEW_PRIMARY
         ).initialize("node-1", allocationId.getId(), 0).moveToStarted(0);
         when(shardRoutingTable.primaryShard()).thenReturn(targetShardRouting);
 
@@ -562,7 +576,7 @@ public class ReplicationSplitHelperTests extends ESTestCase {
             RecoverySource.EmptyStoreRecoverySource.INSTANCE,
             new UnassignedInfo(UnassignedInfo.Reason.NODE_LEFT, null),
             ShardRouting.Role.DEFAULT,
-            ShardRouting.RecoveryPriority.UNASSIGNED_NEW_PRIMARY
+            RecoveryPriority.UNASSIGNED_NEW_PRIMARY
         );
 
         // Build an assigned/started shard routing (simulates shard re-allocated after disruption resolves)
@@ -572,7 +586,7 @@ public class ReplicationSplitHelperTests extends ESTestCase {
             RecoverySource.EmptyStoreRecoverySource.INSTANCE,
             new UnassignedInfo(UnassignedInfo.Reason.NODE_LEFT, null),
             ShardRouting.Role.DEFAULT,
-            ShardRouting.RecoveryPriority.UNASSIGNED_NEW_PRIMARY
+            RecoveryPriority.UNASSIGNED_NEW_PRIMARY
         ).initialize("node-1", AllocationId.newInitializing().getId(), 0).moveToStarted(0);
 
         // First tryAction call observes the unassigned shard; subsequent calls see it assigned
@@ -595,6 +609,9 @@ public class ReplicationSplitHelperTests extends ESTestCase {
         ProjectMetadata project = mock(ProjectMetadata.class);
         when(project.id()).thenReturn(projectId);
         when(project.index(targetShardId.getIndex())).thenReturn(indexMetadata);
+        Metadata metadata = mock(Metadata.class);
+        when(clusterState.metadata()).thenReturn(metadata);
+        when(metadata.getProject(projectId)).thenReturn(project);
         RoutingTable routingTable = mock(RoutingTable.class);
         when(clusterState.routingTable(projectId)).thenReturn(routingTable);
         IndexShardRoutingTable shardRoutingTable = mock(IndexShardRoutingTable.class);
@@ -644,6 +661,123 @@ public class ReplicationSplitHelperTests extends ESTestCase {
 
         senderListener.get().onResponse(new TestResponse());
 
+        assertTrue("Completion listener should be done", completionListener.isDone());
+        assertNotNull("Response should not be null", completionListener.get());
+    }
+
+    /**
+     * The primary term sent to the target must be re-read from the cluster state on every attempt. A term captured once when the
+     * action started goes stale as soon as the target primary fails over, and the target then rejects every attempt with a retriable
+     * {@link ShardNotFoundException}, so the retry loop would spin until the replication timeout instead of converging.
+     */
+    public void testDelegateToTargetReReadsPrimaryTermOnRetry() throws Exception {
+        final String indexName = randomAlphaOfLength(10).toLowerCase(Locale.ROOT);
+        final ShardId sourceShardId = new ShardId(indexName, "test-uuid", 0);
+        final ShardId targetShardId = new ShardId(indexName, "test-uuid", 1);
+
+        var settings = indexSettings(IndexVersionUtils.randomCompatibleVersion(), 1, 0).build();
+        IndexMetadata base = IndexMetadata.builder(IndexMetadata.builder(indexName).settings(settings).build()).reshardAddShards(2).build();
+
+        // The same index before and after the target primary fails over and its term is bumped.
+        final long termBeforeFailover = randomLongBetween(1, 100);
+        final long termAfterFailover = termBeforeFailover + 1;
+        IndexMetadata indexMetadataBefore = IndexMetadata.builder(base).primaryTerm(targetShardId.id(), termBeforeFailover).build();
+        IndexMetadata indexMetadataAfter = IndexMetadata.builder(base).primaryTerm(targetShardId.id(), termAfterFailover).build();
+
+        ShardRouting startedShardRouting = ShardRouting.newUnassigned(
+            targetShardId,
+            true,
+            RecoverySource.EmptyStoreRecoverySource.INSTANCE,
+            new UnassignedInfo(UnassignedInfo.Reason.NODE_LEFT, null),
+            ShardRouting.Role.DEFAULT,
+            RecoveryPriority.UNASSIGNED_NEW_PRIMARY
+        ).initialize("node-1", AllocationId.newInitializing().getId(), 0).moveToStarted(0);
+
+        List<TransportReplicationAction.ConcreteShardRequest<TestReplicationRequest>> sentRequests = new ArrayList<>();
+        AtomicReference<ActionListener<TestResponse>> senderListener = new AtomicReference<>();
+
+        var clusterService = mockClusterService();
+        ClusterState clusterState = mock(ClusterState.class);
+        when(clusterService.state()).thenReturn(clusterState);
+        ThreadPool threadPool = clusterService.threadPool();
+        doAnswer(invocation -> {
+            Runnable runnable = invocation.getArgument(0);
+            runnable.run();
+            return null;
+        }).when(threadPool).schedule(any(), any(), any());
+
+        ProjectId projectId = mock(ProjectId.class);
+
+        // The snapshot captured when the action started. It is frozen, so it never sees the failover.
+        ProjectMetadata project = mock(ProjectMetadata.class);
+        when(project.id()).thenReturn(projectId);
+        when(project.index(targetShardId.getIndex())).thenReturn(indexMetadataBefore);
+
+        // The project as the cluster state holds it now: the first tryAction observes the pre-failover term,
+        // the retry must observe the bumped one.
+        AtomicBoolean firstCall = new AtomicBoolean(true);
+        ProjectMetadata currentProject = mock(ProjectMetadata.class);
+        when(currentProject.index(targetShardId.getIndex())).thenAnswer(
+            inv -> firstCall.getAndSet(false) ? indexMetadataBefore : indexMetadataAfter
+        );
+        Metadata metadata = mock(Metadata.class);
+        when(clusterState.metadata()).thenReturn(metadata);
+        when(metadata.getProject(projectId)).thenReturn(currentProject);
+
+        RoutingTable routingTable = mock(RoutingTable.class);
+        when(clusterState.routingTable(projectId)).thenReturn(routingTable);
+        IndexShardRoutingTable shardRoutingTable = mock(IndexShardRoutingTable.class);
+        when(routingTable.shardRoutingTable(targetShardId)).thenReturn(shardRoutingTable);
+        when(shardRoutingTable.primaryShard()).thenReturn(startedShardRouting);
+
+        DiscoveryNodes discoveryNodes = mock(DiscoveryNodes.class);
+        when(clusterState.nodes()).thenReturn(discoveryNodes);
+        when(discoveryNodes.get("node-1")).thenReturn(mock(DiscoveryNode.class));
+
+        PlainActionFuture<TestResponse> completionListener = new PlainActionFuture<>();
+        @SuppressWarnings("unchecked")
+        ReplicationSplitHelper<TestReplicationRequest, TestReplicationRequest, TestResponse>.SplitCoordinator coordinator =
+            new ReplicationSplitHelper<TestReplicationRequest, TestReplicationRequest, TestResponse>(
+                logger,
+                clusterService,
+                TimeValue.timeValueHours(1),
+                TimeValue.timeValueHours(1),
+                (node, concreteRequest, listener) -> {
+                    sentRequests.add(concreteRequest);
+                    senderListener.set(listener);
+                }
+            ).newSplitRequest(new TestTransportReplicationAction(clusterService) {
+                @Override
+                protected Map<ShardId, TestReplicationRequest> splitRequestOnPrimary(
+                    TestReplicationRequest request,
+                    ProjectMetadata project
+                ) {
+                    // All documents routed to the target shard so coordinate() calls delegateToTarget
+                    return Map.of(targetShardId, request);
+                }
+            },
+                null,
+                project,
+                mock(TransportReplicationAction.PrimaryShardReference.class),
+                new TestReplicationRequest(sourceShardId),
+                (shardRef, request, listener) -> {
+                    throw new AssertionError("executePrimaryRequest must not be called when all documents route to target");
+                },
+                completionListener
+            );
+
+        coordinator.coordinate();
+
+        assertThat("Target should have been sent exactly one request", sentRequests.size(), equalTo(1));
+        assertThat(sentRequests.get(0).getPrimaryTerm(), equalTo(termBeforeFailover));
+
+        // The target primary failed over, so it rejects the stale term with a retriable failure.
+        senderListener.get().onFailure(new ShardNotFoundException(targetShardId));
+
+        assertThat("The failure should have been retried", sentRequests.size(), equalTo(2));
+        assertThat("The retry must carry the current primary term", sentRequests.get(1).getPrimaryTerm(), equalTo(termAfterFailover));
+
+        senderListener.get().onResponse(new TestResponse());
         assertTrue("Completion listener should be done", completionListener.isDone());
         assertNotNull("Response should not be null", completionListener.get());
     }

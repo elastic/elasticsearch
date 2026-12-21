@@ -22,6 +22,7 @@ import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.tasks.TaskCancelledException;
+import org.elasticsearch.xpack.esql.datasources.StorageRetryCancellation;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractMeteredStorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectBufferFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectReadBuffer;
@@ -33,6 +34,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.ExternalUnavailableException
 import org.elasticsearch.xpack.esql.datasources.spi.StorageIdentity;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 
+import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.ByteBuffer;
@@ -173,7 +175,9 @@ public final class GcsStorageObject extends AbstractMeteredStorageObject {
             if (toEnd == false) {
                 reader.limit(position + length);
             }
-            return metered(new GcsTransientTypingInputStream(Channels.newInputStream(reader), path));
+            // The client turns a 416 into -1 on the first read (BaseStorageReadChannel), after newStream
+            // has returned. RangeStartStream is where that shows up.
+            return metered(new GcsTransientTypingInputStream(new RangeStartStream(Channels.newInputStream(reader), position, toEnd), path));
         } catch (StorageException e) {
             throw throwReadFailure("Range request failed for", e);
         } finally {
@@ -293,7 +297,7 @@ public final class GcsStorageObject extends AbstractMeteredStorageObject {
 
         try {
             executor.execute(() -> {
-                if (handle.failIfCancelled()) {
+                if (handle.started.compareAndSet(false, true) == false || handle.failIfCancelled()) {
                     return;
                 }
                 int payloadBytes = 0;
@@ -301,15 +305,11 @@ public final class GcsStorageObject extends AbstractMeteredStorageObject {
                     ReadChannel reader = openReader();
                     handle.register(reader);
                     try {
-                        if (handle.failIfCancelled()) {
-                            return;
-                        }
+                        handle.ensureNotCancelled();
                         reader.seek(position);
                         reader.limit(position + length);
                         while (buffer.hasRemaining()) {
-                            if (handle.failIfCancelled()) {
-                                return;
-                            }
+                            handle.ensureNotCancelled();
                             int n = readFromChannel(reader, buffer);
                             if (n < 0) {
                                 break;
@@ -369,12 +369,14 @@ public final class GcsStorageObject extends AbstractMeteredStorageObject {
     }
 
     /**
-     * Cancellation handle for one executor-blocking {@code ReadChannel} read. {@link #cancel}
-     * claims the listener immediately, then closes the channel (which joins the in-flight GET
-     * on the production lock). The worker closes the buffer after leaving {@code read()}.
+     * Cancellation handle for one executor-blocking {@code ReadChannel} read. Queued reads release
+     * their buffers on the cancelling thread. A speculative read already running leaves completion
+     * to the worker so the next anchor cannot start until the channel and buffer are released.
      */
     private final class AsyncReadHandle {
-        private volatile boolean cancelled;
+        private final AtomicBoolean cancelled = new AtomicBoolean();
+        private final AtomicBoolean started = new AtomicBoolean();
+        private final boolean speculative = StorageRetryCancellation.isSpeculativeRead();
         private final AtomicBoolean listenerDone = new AtomicBoolean();
         private final AtomicBoolean bufferClosed = new AtomicBoolean();
         private final AtomicReference<ReadChannel> channel = new AtomicReference<>();
@@ -390,7 +392,7 @@ public final class GcsStorageObject extends AbstractMeteredStorageObject {
 
         void register(ReadChannel reader) {
             channel.set(reader);
-            if (cancelled) {
+            if (cancelled.get()) {
                 IOUtils.closeWhileHandlingException(reader);
             }
         }
@@ -410,7 +412,7 @@ public final class GcsStorageObject extends AbstractMeteredStorageObject {
         }
 
         boolean failIfCancelled() {
-            if (cancelled == false) {
+            if (cancelled.get() == false) {
                 return false;
             }
             closeBuffer();
@@ -426,16 +428,27 @@ public final class GcsStorageObject extends AbstractMeteredStorageObject {
         }
 
         void cancel() {
-            cancelled = true;
-            try {
+            if (cancelled.compareAndSet(false, true) == false) {
+                return;
+            }
+            if (started.compareAndSet(false, true)) {
+                closeBuffer();
                 notifyCancelled();
-            } finally {
-                IOUtils.closeWhileHandlingException(channel.get());
+            } else {
+                try {
+                    if (speculative == false) {
+                        notifyCancelled();
+                    }
+                } finally {
+                    IOUtils.closeWhileHandlingException(channel.get());
+                }
             }
         }
 
-        boolean isCancelled() {
-            return cancelled;
+        void ensureNotCancelled() {
+            if (cancelled.get()) {
+                throw new TaskCancelledException("read cancelled");
+            }
         }
     }
 
@@ -561,7 +574,9 @@ public final class GcsStorageObject extends AbstractMeteredStorageObject {
      * returns {@code null}).
      */
     private void pinGenerationIfNeeded() {
-        if (cachedGeneration.get() != null) {
+        // A seeded generation can arrive without a size. Still read the blob so knownLength() is set
+        // before this open returns; a short body is then the tail of the object, not a premature end.
+        if (cachedGeneration.get() != null && cachedLength != null) {
             return;
         }
         try {
@@ -708,5 +723,55 @@ public final class GcsStorageObject extends AbstractMeteredStorageObject {
     @Override
     public String toString() {
         return "GcsStorageObject[" + path.objectName() + "]";
+    }
+
+    /**
+     * A GCS range read reports "range not satisfiable" as a clean end of stream on the first read, not as a
+     * status on {@code newStream}. An empty start at byte 0 is an empty object: pin the length before
+     * returning so a retry layer, which still has no size, does not call the empty body a premature end.
+     * An empty start of a closed range that begins later is the same refusal S3 and Azure surface as a 416,
+     * and it must not be retried.
+     */
+    private final class RangeStartStream extends FilterInputStream {
+        private final long position;
+        private final boolean toEnd;
+        private boolean delivered;
+
+        RangeStartStream(InputStream in, long position, boolean toEnd) {
+            super(in);
+            this.position = position;
+            this.toEnd = toEnd;
+        }
+
+        @Override
+        public int read() throws IOException {
+            int n = in.read();
+            if (n >= 0) {
+                delivered = true;
+                return n;
+            }
+            return empty();
+        }
+
+        @Override
+        public int read(byte[] b, int off, int len) throws IOException {
+            int n = in.read(b, off, len);
+            if (n > 0) {
+                delivered = true;
+                return n;
+            }
+            return n < 0 ? empty() : n;
+        }
+
+        private int empty() {
+            if (delivered || position == 0L || toEnd) {
+                if (delivered == false && position == 0L && cachedLength == null) {
+                    cachedLength = 0L;
+                    cachedExists = true;
+                }
+                return -1;
+            }
+            throw new ExternalClientException(Condition.MALFORMED_DATA, path, "HTTP 416", "");
+        }
     }
 }

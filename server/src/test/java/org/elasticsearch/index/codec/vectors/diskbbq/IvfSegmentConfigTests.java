@@ -9,6 +9,7 @@
 
 package org.elasticsearch.index.codec.vectors.diskbbq;
 
+import org.elasticsearch.index.codec.vectors.ash.AshCodeLayout;
 import org.elasticsearch.test.ESTestCase;
 
 import java.util.Optional;
@@ -75,6 +76,12 @@ public class IvfSegmentConfigTests extends ESTestCase {
         assertThat(IvfSegmentConfig.shardMergeBudget(10, 5f), equalTo(50));
     }
 
+    /** With a non-integer k * oversample, half the leaf budget must still cover the merge budget. */
+    public void testLeafCollectorBudgetIsDoubleShardMergeBudget() {
+        assertThat(IvfSegmentConfig.shardMergeBudget(10, 1.02f), equalTo(11));
+        assertThat(IvfSegmentConfig.leafCollectorBudget(10, 1.02f), equalTo(22));
+    }
+
     /**
      * The IVF budget functions take the user's {@code k} and expand it themselves. These numbers are the
      * default {@code bbq_disk} shape (k=10, 1-bit quantization -> oversample 3) and exist so that handing
@@ -88,6 +95,82 @@ public class IvfSegmentConfigTests extends ESTestCase {
         // Passing k*oversample instead of k is the regression this guards against.
         assertEquals(180, IvfSegmentConfig.leafCollectorBudget(30, 3f));
         assertEquals(90, IvfSegmentConfig.shardMergeBudget(30, 3f));
+    }
+
+    public void testAshForDimsDerivesBitsAndProjectedDims() {
+        // dims -> {bits, projected dims}
+        int[][] cases = {
+            { 1, 1, 1 },
+            { 64, 1, 64 },
+            { 100, 1, 100 },
+            { 384, 1, 384 },
+            { 511, 1, 511 },
+            { 512, 2, 256 },
+            { 768, 2, 384 },
+            { 1000, 2, 512 },
+            { 1024, 2, 512 },
+            { 1536, 2, 768 },
+            { 2047, 2, 1024 },
+            { 2048, 2, 1024 },
+            { 2049, 4, 512 },
+            { 3072, 4, 768 },
+            { 4096, 4, 1024 },
+            { 8192, 4, 1024 } };
+        for (int[] c : cases) {
+            int dims = c[0];
+            IvfSegmentConfig.AshConfig config = IvfSegmentConfig.AshConfig.forDims(dims, null);
+            assertEquals("bits for dims [" + dims + "]", c[1], config.bitsPerDim());
+            assertEquals("projected dims for dims [" + dims + "]", c[2], config.projectedDims(dims));
+        }
+    }
+
+    public void testAshDimsTiersSpendOneBitPerDimension() {
+        for (var tier : IvfSegmentConfig.AshConfig.DIMS_TIERS.entrySet()) {
+            assertEquals(
+                "tier up to [" + tier.getKey() + "]",
+                1f,
+                tier.getValue().bitsPerDim() * tier.getValue().projectedDimsFraction(),
+                0f
+            );
+        }
+        // every dimension falls into a tier
+        assertEquals(Integer.MAX_VALUE, (int) IvfSegmentConfig.AshConfig.DIMS_TIERS.lastKey());
+    }
+
+    public void testAshForDimsRespectsConfiguredBits() {
+        for (int dims : new int[] { 384, 1024, 3072 }) {
+            int bits = randomFrom(AshCodeLayout.supportedBits());
+            IvfSegmentConfig.AshConfig configured = IvfSegmentConfig.AshConfig.forDims(dims, bits);
+            assertEquals(bits, configured.bitsPerDim());
+            // the projection depends on the dimension only, so changing the bits never changes its shape
+            IvfSegmentConfig.AshConfig derived = IvfSegmentConfig.AshConfig.forDims(dims, null);
+            assertEquals(derived.projectedDims(dims), configured.projectedDims(dims));
+        }
+        expectThrows(IllegalArgumentException.class, () -> IvfSegmentConfig.AshConfig.forDims(1024, randomFrom(3, 7, 8)));
+    }
+
+    public void testAshProjectedDimsAreAligned() {
+        int dims = randomIntBetween(1, 4096);
+        int projectedDims = IvfSegmentConfig.AshConfig.forDims(dims, null).projectedDims(dims);
+        assertTrue(projectedDims > 0);
+        assertTrue(projectedDims <= dims);
+        assertTrue(projectedDims <= IvfSegmentConfig.AshConfig.DEFAULT_MAX_PROJECTED_DIMS);
+        if (IvfSegmentConfig.AshConfig.DIMS_TIERS.ceilingEntry(dims).getValue().projectedDimsFraction() < 1.0f) {
+            assertEquals(0, projectedDims % IvfSegmentConfig.AshConfig.PROJECTED_DIMS_ALIGNMENT);
+        } else {
+            // small vectors are not reduced at all
+            assertEquals(dims, projectedDims);
+        }
+    }
+
+    public void testAshConfigResolvers() {
+        IvfSegmentConfig.AshConfig fixed = IvfSegmentConfig.AshConfig.defaults();
+        AshConfigResolver fixedResolver = AshConfigResolver.fixed(fixed);
+        assertSame(fixed, fixedResolver.resolve(randomIntBetween(1, 4096)));
+
+        AshConfigResolver derived = AshConfigResolver.dimsDerived(null);
+        assertEquals(IvfSegmentConfig.AshConfig.forDims(3072, null), derived.resolve(3072));
+        expectThrows(IllegalArgumentException.class, () -> AshConfigResolver.dimsDerived(randomFrom(3, 5, 8)));
     }
 
     /** An oversample below 1 (or absent) must never shrink the budget below the plain k shape. */

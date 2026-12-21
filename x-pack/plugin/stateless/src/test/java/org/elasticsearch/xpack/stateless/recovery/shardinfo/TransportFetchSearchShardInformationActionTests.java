@@ -7,8 +7,10 @@
 
 package org.elasticsearch.xpack.stateless.recovery.shardinfo;
 
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.ActionFilters;
+import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.cluster.ClusterName;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.metadata.DataStream;
@@ -25,12 +27,15 @@ import org.elasticsearch.cluster.project.DefaultProjectResolver;
 import org.elasticsearch.cluster.routing.GlobalRoutingTable;
 import org.elasticsearch.cluster.routing.IndexRoutingTable;
 import org.elasticsearch.cluster.routing.IndexShardRoutingTable;
+import org.elasticsearch.cluster.routing.RecoveryPriority;
 import org.elasticsearch.cluster.routing.RecoverySource;
 import org.elasticsearch.cluster.routing.RoutingTable;
 import org.elasticsearch.cluster.routing.ShardRouting;
 import org.elasticsearch.cluster.routing.UnassignedInfo;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.collect.ImmutableOpenMap;
+import org.elasticsearch.common.io.stream.BytesStreamOutput;
+import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.IndexVersion;
@@ -40,11 +45,16 @@ import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.indices.IndicesService;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.threadpool.ThreadPool;
+import org.elasticsearch.transport.Transport;
+import org.elasticsearch.transport.TransportRequestOptions;
+import org.elasticsearch.transport.TransportResponseHandler;
 import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.xpack.stateless.engine.SearchEngine;
 import org.mockito.ArgumentCaptor;
 
+import java.io.IOException;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Map;
@@ -55,10 +65,12 @@ import java.util.stream.Collectors;
 
 import static org.elasticsearch.test.hamcrest.OptionalMatchers.isEmpty;
 import static org.elasticsearch.xpack.stateless.recovery.shardinfo.TransportFetchSearchShardInformationAction.NO_OTHER_SHARDS_FOUND_RESPONSE;
+import static org.elasticsearch.xpack.stateless.recovery.shardinfo.TransportFetchSearchShardInformationAction.SEARCH_SHARD_INFORMATION_ABSOLUTE_TIME;
 import static org.elasticsearch.xpack.stateless.recovery.shardinfo.TransportFetchSearchShardInformationAction.SHARD_HAS_MOVED_RESPONSE;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.not;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.reset;
 import static org.mockito.Mockito.verify;
@@ -70,7 +82,7 @@ public class TransportFetchSearchShardInformationActionTests extends ESTestCase 
     private final Index index = new Index("my_index", "uuid");
     private final ShardId shardId = new ShardId(index, 0);
     private final UnassignedInfo unassignedInfo = new UnassignedInfo(UnassignedInfo.Reason.INDEX_CREATED, "");
-    private final ShardRouting.RecoveryPriority recoveryPriority = ShardRouting.RecoveryPriority.UNASSIGNED_NEW_PRIMARY;
+    private final RecoveryPriority recoveryPriority = RecoveryPriority.UNASSIGNED_NEW_PRIMARY;
     private final ShardRouting newUnassignedPrimaryIndexOnly = ShardRouting.newUnassigned(
         shardId,
         true,
@@ -221,7 +233,7 @@ public class TransportFetchSearchShardInformationActionTests extends ESTestCase 
     public void testShardRoutingReturnsRelocatingShard() {
         ShardRouting primaryShard = newUnassignedPrimaryIndexOnly.initialize("index_node", null, randomNonNegativeLong()).moveToStarted(1);
         ShardRouting searchShard = createSearchOnlyShard(shardId, "search_node_1").moveToStarted(1)
-            .relocate("search_node_1000", 1, ShardRouting.RecoveryPriority.RELOCATION_CAN_REMAIN_NO);
+            .relocate("search_node_1000", 1, RecoveryPriority.RELOCATION_CAN_REMAIN_NO);
 
         IndexRoutingTable.Builder builder = IndexRoutingTable.builder(index)
             .addIndexShard(new IndexShardRoutingTable.Builder(shardId).addShard(primaryShard))
@@ -290,7 +302,7 @@ public class TransportFetchSearchShardInformationActionTests extends ESTestCase 
 
         ShardRouting primaryShard = createPrimaryShard(shardId);
         ShardRouting searchShard = createSearchOnlyShard(shardId, "search_node_1").moveToStarted(1)
-            .relocate("search_node_1000", 1, ShardRouting.RecoveryPriority.RELOCATION_CAN_REMAIN_NO);
+            .relocate("search_node_1000", 1, RecoveryPriority.RELOCATION_CAN_REMAIN_NO);
 
         IndexRoutingTable.Builder builder = IndexRoutingTable.builder(backingIndex)
             .addIndexShard(new IndexShardRoutingTable.Builder(shardId).addShard(primaryShard))
@@ -392,6 +404,77 @@ public class TransportFetchSearchShardInformationActionTests extends ESTestCase 
         );
 
         verifyNoInteractions(transportService);
+    }
+
+    public void testTimestampFromOlderNodeIsReadAsNow() throws IOException {
+        final TransportVersion olderVersion = TransportVersionUtils.randomVersionNotSupporting(SEARCH_SHARD_INFORMATION_ABSOLUTE_TIME);
+        final long now = randomLongBetween(1, Long.MAX_VALUE);
+
+        final var response = fetchFromOtherNode(olderVersion, randomLongBetween(1, Long.MAX_VALUE), now);
+
+        assertThat(response.getLastSearcherAcquiredTime(), equalTo(now));
+    }
+
+    public void testNonPositiveValuesFromOlderNodeAreNotChanged() throws IOException {
+        final TransportVersion olderVersion = TransportVersionUtils.randomVersionNotSupporting(SEARCH_SHARD_INFORMATION_ABSOLUTE_TIME);
+        final long now = randomLongBetween(1, Long.MAX_VALUE);
+
+        assertThat(fetchFromOtherNode(olderVersion, 0L, now).getLastSearcherAcquiredTime(), equalTo(0L));
+        assertThat(fetchFromOtherNode(olderVersion, -1L, now), equalTo(NO_OTHER_SHARDS_FOUND_RESPONSE));
+        assertThat(fetchFromOtherNode(olderVersion, -2L, now), equalTo(SHARD_HAS_MOVED_RESPONSE));
+    }
+
+    public void testTimestampFromNodeOnSameVersionIsNotChanged() throws IOException {
+        final TransportVersion version = TransportVersionUtils.randomVersionSupporting(SEARCH_SHARD_INFORMATION_ABSOLUTE_TIME);
+        final long lastSearcherAcquiredTime = randomLongBetween(1, Long.MAX_VALUE - 1);
+
+        final var response = fetchFromOtherNode(version, lastSearcherAcquiredTime, lastSearcherAcquiredTime + 1);
+
+        assertThat(response.getLastSearcherAcquiredTime(), equalTo(lastSearcherAcquiredTime));
+    }
+
+    private TransportFetchSearchShardInformationAction.Response fetchFromOtherNode(
+        TransportVersion otherNodeVersion,
+        long valueWrittenByOtherNode,
+        long now
+    ) throws IOException {
+        reset(transportService);
+        ShardRouting primaryShard = createPrimaryShard(shardId);
+        IndexRoutingTable.Builder builder = IndexRoutingTable.builder(index)
+            .addIndexShard(new IndexShardRoutingTable.Builder(shardId).addShard(primaryShard))
+            .addShard(createSearchOnlyShard(shardId, "search_node_1").moveToStarted(1));
+        when(clusterService.state()).thenReturn(createClusterStateFromRoutingTableBuilder(builder));
+        when(threadPool.absoluteTimeInMillis()).thenReturn(now);
+        // sendChildRequest(DiscoveryNode, ...) is final and cannot be mocked, but it delegates to the overload for a connection, which can
+        // be captured. The connection is a mock as nothing is sent over it.
+        final Transport.Connection connection = mock(Transport.Connection.class);
+        when(transportService.getConnection(any(DiscoveryNode.class))).thenReturn(connection);
+
+        final var future = new PlainActionFuture<TransportFetchSearchShardInformationAction.Response>();
+        action.doExecute(createTask(), new TransportFetchSearchShardInformationAction.Request(null, shardId), future);
+
+        @SuppressWarnings("unchecked")
+        ArgumentCaptor<TransportResponseHandler<TransportFetchSearchShardInformationAction.Response>> handlerCaptor = ArgumentCaptor
+            .forClass(TransportResponseHandler.class);
+        verify(transportService).sendChildRequest(
+            eq(connection),
+            eq(TransportFetchSearchShardInformationAction.TYPE.name() + "[s]"),
+            any(TransportFetchSearchShardInformationAction.Request.class),
+            any(Task.class),
+            any(TransportRequestOptions.class),
+            handlerCaptor.capture()
+        );
+
+        try (BytesStreamOutput out = new BytesStreamOutput()) {
+            out.setTransportVersion(otherNodeVersion);
+            // Response#writeTo cannot be used, as it never writes the positive values that older nodes write
+            out.writeZLong(valueWrittenByOtherNode);
+            try (StreamInput in = out.bytes().streamInput()) {
+                in.setTransportVersion(otherNodeVersion);
+                handlerCaptor.getValue().handleResponse(handlerCaptor.getValue().read(in));
+            }
+        }
+        return safeGet(future);
     }
 
     private Task createTask() {

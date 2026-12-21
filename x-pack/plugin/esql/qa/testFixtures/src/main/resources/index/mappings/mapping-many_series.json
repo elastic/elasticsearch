@@ -1,0 +1,23 @@
+{
+  "properties": {
+    "@timestamp": {
+      "type": "date"
+    },
+    "host": {
+      "type": "keyword",
+      "time_series_dimension": true
+    },
+    "group": {
+      "type": "keyword",
+      "time_series_dimension": true
+    },
+    "value": {
+      "type": "double",
+      "time_series_metric": "gauge"
+    },
+    "requests": {
+      "type": "long",
+      "time_series_metric": "counter"
+    }
+  }
+}

@@ -7,7 +7,7 @@
 
 package org.elasticsearch.xpack.inference.services.elastic.action;
 
-import org.apache.http.HttpHeaders;
+import org.apache.hc.core5.http.HttpHeaders;
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.action.support.PlainActionFuture;
@@ -33,7 +33,6 @@ import org.elasticsearch.test.http.MockRequest;
 import org.elasticsearch.test.http.MockResponse;
 import org.elasticsearch.test.http.MockWebServer;
 import org.elasticsearch.threadpool.ThreadPool;
-import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xpack.core.inference.regionpolicy.RegionPolicy;
 import org.elasticsearch.xpack.core.inference.results.CompletionResults;
 import org.elasticsearch.xpack.core.inference.results.DenseEmbeddingFloatResults;
@@ -315,7 +314,7 @@ public class ElasticInferenceServiceActionCreatorTests extends ESTestCase {
         assertThat(requests, hasSize(1));
         var request = requests.get(0);
         assertNull(request.getUri().getQuery());
-        assertThat(request.getHeader(HttpHeaders.CONTENT_TYPE), equalTo(XContentType.JSON.mediaType()));
+        assertThat(request.getHeader(HttpHeaders.CONTENT_TYPE), equalTo("application/json; charset=UTF-8"));
 
         return request;
     }
@@ -361,7 +360,7 @@ public class ElasticInferenceServiceActionCreatorTests extends ESTestCase {
 
             assertThat(webServer.requests(), hasSize(1));
             assertNull(webServer.requests().get(0).getUri().getQuery());
-            assertThat(webServer.requests().get(0).getHeader(HttpHeaders.CONTENT_TYPE), equalTo(XContentType.JSON.mediaType()));
+            assertThat(webServer.requests().get(0).getHeader(HttpHeaders.CONTENT_TYPE), equalTo("application/json; charset=UTF-8"));
 
             var requestMap = entityAsMap(webServer.requests().get(0).getBody());
             assertThat(requestMap.size(), is(2));
@@ -661,6 +660,49 @@ public class ElasticInferenceServiceActionCreatorTests extends ESTestCase {
         }
     }
 
+    /**
+     * Document extraction requests can't be truncated, so retrying a 413 would resend the identical oversized request.
+     * Retries are enabled (default settings) and a successful response is queued after the 413, so a retry would
+     * show up as a second HTTP request and a successful result.
+     */
+    public void testExecute_DoesNotRetryContentTooLarge_ForDocumentExtractionAction() throws IOException {
+        var senderFactory = HttpRequestSenderTests.createSenderFactory(threadPool, clientManager);
+
+        try (var sender = createSender(senderFactory)) {
+            webServer.enqueue(new MockResponse().setResponseCode(413).setBody("""
+                {
+                    "message": "request entity too large"
+                }
+                """));
+            webServer.enqueue(new MockResponse().setResponseCode(200).setBody("""
+                {
+                    "results": [
+                        {
+                            "content": "# Annual Report 2025",
+                            "format": "markdown",
+                            "metadata": {}
+                        }
+                    ]
+                }
+                """));
+
+            var documents = List.of(
+                new InferenceString(DataType.PDF, DataFormat.BASE64, "data:application/pdf;base64," + randomAlphanumericOfLength(16))
+            );
+            var model = ElasticInferenceServiceDocumentExtractionModelTests.createModel(getUrl(webServer), "my-model-id");
+            var action = createAction(sender, model);
+
+            PlainActionFuture<InferenceServiceResults> listener = new PlainActionFuture<>();
+            action.execute(new DocumentExtractionInputs(documents), null, listener);
+
+            var thrownException = expectThrows(ElasticsearchStatusException.class, () -> listener.actionGet(TIMEOUT));
+            assertThat(thrownException.status(), is(RestStatus.REQUEST_ENTITY_TOO_LARGE));
+            assertThat(thrownException.getMessage(), containsString("Received a content too large status code"));
+
+            assertThat(webServer.requests(), hasSize(1));
+        }
+    }
+
     @SuppressWarnings("unchecked")
     public void testExecute_ReturnsSuccessfulResponse_ForRerankAction_WithAuthHeader() throws IOException {
         var senderFactory = HttpRequestSenderTests.createSenderFactory(threadPool, clientManager);
@@ -912,7 +954,7 @@ public class ElasticInferenceServiceActionCreatorTests extends ESTestCase {
 
             assertThat(webServer.requests(), hasSize(1));
             assertNull(webServer.requests().get(0).getUri().getQuery());
-            assertThat(webServer.requests().get(0).getHeader(HttpHeaders.CONTENT_TYPE), equalTo(XContentType.JSON.mediaType()));
+            assertThat(webServer.requests().get(0).getHeader(HttpHeaders.CONTENT_TYPE), equalTo("application/json; charset=UTF-8"));
 
             var requestMap = entityAsMap(webServer.requests().get(0).getBody());
             assertThat(requestMap.size(), is(2));
@@ -1003,7 +1045,7 @@ public class ElasticInferenceServiceActionCreatorTests extends ESTestCase {
             assertThat(webServer.requests(), hasSize(2));
             {
                 assertNull(webServer.requests().get(0).getUri().getQuery());
-                assertThat(webServer.requests().get(0).getHeader(HttpHeaders.CONTENT_TYPE), equalTo(XContentType.JSON.mediaType()));
+                assertThat(webServer.requests().get(0).getHeader(HttpHeaders.CONTENT_TYPE), equalTo("application/json; charset=UTF-8"));
 
                 var initialRequestAsMap = entityAsMap(webServer.requests().get(0).getBody());
                 var initialInputs = initialRequestAsMap.get("input");
@@ -1011,7 +1053,7 @@ public class ElasticInferenceServiceActionCreatorTests extends ESTestCase {
             }
             {
                 assertNull(webServer.requests().get(1).getUri().getQuery());
-                assertThat(webServer.requests().get(1).getHeader(HttpHeaders.CONTENT_TYPE), equalTo(XContentType.JSON.mediaType()));
+                assertThat(webServer.requests().get(1).getHeader(HttpHeaders.CONTENT_TYPE), equalTo("application/json; charset=UTF-8"));
 
                 var truncatedRequest = entityAsMap(webServer.requests().get(1).getBody());
                 var truncatedInputs = truncatedRequest.get("input");
@@ -1059,7 +1101,7 @@ public class ElasticInferenceServiceActionCreatorTests extends ESTestCase {
 
             assertThat(webServer.requests(), hasSize(1));
             assertNull(webServer.requests().get(0).getUri().getQuery());
-            assertThat(webServer.requests().get(0).getHeader(HttpHeaders.CONTENT_TYPE), equalTo(XContentType.JSON.mediaType()));
+            assertThat(webServer.requests().get(0).getHeader(HttpHeaders.CONTENT_TYPE), equalTo("application/json; charset=UTF-8"));
 
             var initialRequestAsMap = entityAsMap(webServer.requests().get(0).getBody());
             var initialInputs = initialRequestAsMap.get("input");

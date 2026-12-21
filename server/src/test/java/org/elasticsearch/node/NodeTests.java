@@ -11,9 +11,11 @@ package org.elasticsearch.node;
 import org.apache.logging.log4j.Level;
 import org.apache.lucene.tests.util.LuceneTestCase;
 import org.apache.lucene.util.SetOnce;
+import org.elasticsearch.action.search.OnlinePrewarmingService;
 import org.elasticsearch.bootstrap.BootstrapCheck;
 import org.elasticsearch.bootstrap.BootstrapContext;
 import org.elasticsearch.cluster.ClusterName;
+import org.elasticsearch.cluster.routing.SplitShardCountSummary;
 import org.elasticsearch.cluster.routing.allocation.DiskThresholdSettings;
 import org.elasticsearch.common.ReferenceDocs;
 import org.elasticsearch.common.breaker.CircuitBreaker;
@@ -41,9 +43,7 @@ import org.elasticsearch.plugins.ClusterCoordinationPlugin;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.plugins.PluginsServiceTests;
 import org.elasticsearch.plugins.RecoveryPlannerPlugin;
-import org.elasticsearch.plugins.RepositoryPlugin;
 import org.elasticsearch.rest.RestRequest;
-import org.elasticsearch.snapshots.RestoreLifecycleListener;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.InternalTestCluster;
@@ -324,7 +324,7 @@ public class NodeTests extends ESTestCase {
         assertAcked(node.client().admin().indices().prepareCreate("test").setSettings(indexSettings(1, 0)));
         IndexService indexService = indicesService.iterator().next();
         IndexShard shard = indexService.getShard(0);
-        Searcher searcher = shard.acquireSearcher("test");
+        Searcher searcher = shard.acquireExternalSearcher("test", SplitShardCountSummary.IRRELEVANT);
         node.close();
 
         IllegalStateException e = expectThrows(IllegalStateException.class, () -> node.awaitClose(10L, TimeUnit.SECONDS));
@@ -377,23 +377,6 @@ public class NodeTests extends ESTestCase {
         IllegalStateException exception = expectThrows(IllegalStateException.class, () -> new MockNode(baseSettings().build(), plugins));
         assertThat(exception.getMessage(), containsString("Duplicate key org.elasticsearch.node.NodeTests$MockRecoveryPlannerPlugin"));
     }
-
-    public void testNodeFailsToStartWhenMultiplePluginsProvideRestoreLifecycleListeners() {
-        List<Class<? extends Plugin>> plugins = basePlugins();
-        plugins.add(TestRestoreLifecycleListenerPlugin1.class);
-        plugins.add(TestRestoreLifecycleListenerPlugin2.class);
-        IllegalStateException exception = expectThrows(IllegalStateException.class, () -> new MockNode(baseSettings().build(), plugins));
-        assertThat(exception.getMessage(), containsString("A single " + RestoreLifecycleListener.class.getName() + " was expected"));
-    }
-
-    public static class TestRestoreLifecycleListenerPlugin1 extends Plugin implements RepositoryPlugin {
-        @Override
-        public RestoreLifecycleListener getRestoreLifecycleListener() {
-            return new RestoreLifecycleListener() {};
-        }
-    }
-
-    public static class TestRestoreLifecycleListenerPlugin2 extends TestRestoreLifecycleListenerPlugin1 {}
 
     public void testHeadersToCopyInTaskManagerAreTheSameAsDeclaredInTask() throws IOException {
         Settings.Builder settings = baseSettings();
@@ -759,5 +742,41 @@ public class NodeTests extends ESTestCase {
             }
         }
 
+    }
+
+    public static class OnlinePrewarmingCapturingPlugin extends Plugin {
+        final SetOnce<OnlinePrewarmingService> capturedService = new SetOnce<>();
+        final SetOnce<AssertionError> preInitError = new SetOnce<>();
+
+        @Override
+        public Collection<?> createComponents(PluginServices services) {
+            OnlinePrewarmingService service = Objects.requireNonNull(services.onlinePrewarmingService());
+            capturedService.set(service);
+            try {
+                service.prewarmResource("esql_dataset", "pre-init", () -> {});
+            } catch (AssertionError e) {
+                preInitError.set(e);
+            }
+            return List.of();
+        }
+    }
+
+    public void testPluginServicesExposesOnlinePrewarmingService() throws IOException {
+        try (Node node = new MockNode(baseSettings().build(), List.of(OnlinePrewarmingCapturingPlugin.class, getTestTransportPlugin()))) {
+            OnlinePrewarmingCapturingPlugin plugin = node.getPluginsService()
+                .filterPlugins(OnlinePrewarmingCapturingPlugin.class)
+                .findFirst()
+                .orElseThrow();
+            assertThat(plugin.preInitError.get(), is(not(nullValue())));
+            assertThat(plugin.preInitError.get().getMessage(), containsString("OnlinePrewarmingService is not initialized yet"));
+
+            OnlinePrewarmingService service = plugin.capturedService.get();
+            assertThat(service, is(not(nullValue())));
+            AtomicBoolean triggered = new AtomicBoolean(false);
+            service.prewarmResource("esql_dataset", "ds-1", () -> triggered.set(true));
+            assertThat(triggered.get(), is(true));
+            service.prewarm(null);
+            assertThat(node.injector().getInstance(OnlinePrewarmingService.class), is(not(nullValue())));
+        }
     }
 }

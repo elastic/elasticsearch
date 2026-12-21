@@ -13,6 +13,7 @@ import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.BitArray;
 import org.elasticsearch.common.util.LongHashTable;
+import org.elasticsearch.compute.aggregation.GroupRuns;
 import org.elasticsearch.compute.aggregation.GroupingAggregatorFunction;
 import org.elasticsearch.compute.aggregation.SeenGroupIds;
 import org.elasticsearch.compute.data.BlockFactory;
@@ -56,6 +57,46 @@ final class LongBlockHash extends PartitionedBlockHash {
      */
     private boolean seenNull;
 
+    /**
+     * Scratch for the runs of the page being added, reused for every page.
+     */
+    private GroupRuns runs;
+
+    /**
+     * How many pages took the runs path, so a profile can confirm that it paid off.
+     */
+    private long runPages;
+
+    /**
+     * How many pages looked for runs and gave up because their keys repeat too little, so a profile shows that the page
+     * was hashed row by row.
+     */
+    private long rowByRowPages;
+
+    /**
+     * How many rows the search for runs looked at, over all pages, so that a test can check that a page which cannot take
+     * the runs path stops being scanned early.
+     */
+    private long scannedRows;
+
+    /**
+     * The smallest average run length at which a page takes the runs path. Finding the runs costs a comparison per row and
+     * saves one hash probe per row that repeats the previous key, and the aggregators that cannot combine a run still pay
+     * to expand it, so it only pays when keys repeat several times in a row. Measured with {@code COUNT}, {@code AVG},
+     * {@code MIN}, {@code MAX} and filtered aggregations: at 2 the aggregators that expand runs lose up to 40% on keys whose
+     * runs average 2 to 3 rows, at 4 and above every measured shape stays within noise of the row by row path.
+     */
+    private static final int MIN_AVERAGE_RUN_LENGTH = 4;
+
+    /**
+     * How many rows are scanned before the average run length is first checked. A sparse start of a page must not decide
+     * for the whole page, but a page of unique keys should stop being scanned after a few hundred rows, about 3% of a
+     * default page. A page whose runs only start after the probe is hashed row by row too, which loses the speedup for
+     * that page and nothing else. The sweep that chose {@link #MIN_AVERAGE_RUN_LENGTH} found no difference between probes
+     * of 16, 64 and 256 rows.
+     */
+    private static final int PROBE_ROWS = 256;
+
     private static final int PREFETCH_BATCH = 128;
     private final PrefetchBarrier prefetchBarrier = new PrefetchBarrier();
     private final int[] batchHashes = new int[PREFETCH_BATCH];
@@ -85,6 +126,10 @@ final class LongBlockHash extends PartitionedBlockHash {
             }
             return;
         }
+        if (vector.getPositionCount() > 0) {
+            addRuns(vector, addInput);
+            return;
+        }
         try (IntVector groupIds = add(vector)) {
             addInput.add(0, groupIds);
         }
@@ -98,7 +143,7 @@ final class LongBlockHash extends PartitionedBlockHash {
             return addWithPrefetch(vector, swiss);
         }
         int positions = vector.getPositionCount();
-        try (var builder = blockFactory.newIntVectorFixedBuilder(positions)) {
+        try (var builder = blockFactory.newIntVectorFixedBuilder(positions, true)) {
             for (int i = 0; i < positions; i++) {
                 long v = vector.getLong(i);
                 builder.appendInt(Math.toIntExact(hashOrdToGroupNullReserved(hash.add(v))));
@@ -107,10 +152,80 @@ final class LongBlockHash extends PartitionedBlockHash {
         }
     }
 
+    /**
+     * Path of {@link #add(Page, GroupingAggregatorFunction.AddInput)} for a vector page. Keys often arrive in runs of equal
+     * adjacent values: the primary {@code index.sort.field} of the shard, a time series, or just a dominant value. This
+     * finds the runs with a plain comparison per row, hashes one value per run and hands the runs to the aggregators once,
+     * so that none of them has to look for the same boundaries again. The result is the same as for the row by row path,
+     * only the cost differs.
+     * <p>
+     *     The search stops, and the page is hashed row by row, as soon as the completed runs average fewer than
+     *     {@link #MIN_AVERAGE_RUN_LENGTH} rows after at least {@link #PROBE_ROWS} rows, or as soon as the page cannot reach
+     *     that average any more even if every remaining row extended the open run. So a page of unique keys costs a few
+     *     hundred comparisons, and a short page with no repeated keys costs a fraction of a scan, not a whole one. The choice
+     *     is made for every page on its own.
+     * </p>
+     */
+    private void addRuns(LongVector vector, GroupingAggregatorFunction.AddInput addInput) {
+        if (runs == null) {
+            runs = new GroupRuns(blockFactory);
+        }
+        runs.reset();
+        int positions = vector.getPositionCount();
+        long prev = vector.getLong(0);
+        for (int i = 1; i < positions; i++) {
+            long v = vector.getLong(i);
+            if (v != prev) {
+                runs.appendRunEnd(i);
+                final int completedRuns = runs.runCount();
+                // The run that starts at i is open, so even if every remaining row extends it the page ends with at least one
+                // more run than the completed ones. If that already misses the minimum average the page cannot take the runs path.
+                final boolean cannotReachTheAverage = (long) (completedRuns + 1) * MIN_AVERAGE_RUN_LENGTH > positions;
+                final boolean sparseSoFar = i >= PROBE_ROWS && (long) completedRuns * MIN_AVERAGE_RUN_LENGTH > i;
+                if (cannotReachTheAverage || sparseSoFar) {
+                    scannedRows += i + 1;
+                    addRowByRow(vector, addInput);
+                    return;
+                }
+                prev = v;
+            }
+        }
+        runs.appendRunEnd(positions);
+        scannedRows += positions;
+        int runCount = runs.runCount();
+        if ((long) runCount * MIN_AVERAGE_RUN_LENGTH > positions) {
+            addRowByRow(vector, addInput);
+            return;
+        }
+        runPages++;
+        for (int run = 0; run < runCount; run++) {
+            runs.setGroupId(run, Math.toIntExact(hashOrdToGroupNullReserved(hash.add(vector.getLong(runs.start(run))))));
+        }
+        try {
+            addInput.addRuns(0, runs);
+        } finally {
+            runs.release();
+        }
+    }
+
+    /**
+     * How many rows the search for runs looked at, over all pages. Only for tests.
+     */
+    long scannedRows() {
+        return scannedRows;
+    }
+
+    private void addRowByRow(LongVector vector, GroupingAggregatorFunction.AddInput addInput) {
+        rowByRowPages++;
+        try (IntVector groupIds = add(vector)) {
+            addInput.add(0, groupIds);
+        }
+    }
+
     private IntVector addWithPrefetch(LongVector vector, LongSwissHash swiss) {
         int positions = vector.getPositionCount();
         int dummy = 0;
-        try (var builder = blockFactory.newIntVectorFixedBuilder(positions)) {
+        try (var builder = blockFactory.newIntVectorFixedBuilder(positions, true)) {
             for (int offset = 0; offset < positions; offset += PREFETCH_BATCH) {
                 int batchSize = Math.min(PREFETCH_BATCH, positions - offset);
                 for (int i = 0; i < batchSize; i++) {
@@ -321,6 +436,9 @@ final class LongBlockHash extends PartitionedBlockHash {
         b.append("LongBlockHash{channel=").append(channel);
         b.append(", entries=").append(hash.size());
         b.append(", seenNull=").append(seenNull);
+        if (runPages + rowByRowPages > 0) {
+            b.append(", runPages=").append(runPages).append(", rowByRowPages=").append(rowByRowPages);
+        }
         return b.append('}').toString();
     }
 }

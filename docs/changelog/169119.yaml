@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 169119
+summary: Prefetch LIST and skip dominated splits
+type: enhancement

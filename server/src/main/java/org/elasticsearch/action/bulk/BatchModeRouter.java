@@ -17,6 +17,7 @@ import org.elasticsearch.action.DocWriteRequest;
 import org.elasticsearch.action.index.IndexRequest;
 import org.elasticsearch.cluster.metadata.DataStream;
 import org.elasticsearch.cluster.metadata.IndexAbstraction;
+import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.cluster.routing.IndexRouting;
 import org.elasticsearch.common.recycler.Recycler;
@@ -29,6 +30,7 @@ import org.elasticsearch.escf.EscfColumn;
 import org.elasticsearch.escf.EscfColumnKind;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.IndexMode;
+import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.sourcebatch.SourceBatch;
 import org.elasticsearch.sourcebatch.SourceSchema;
@@ -43,10 +45,12 @@ import java.util.Map;
 import java.util.function.BiConsumer;
 
 /**
- * Per-bulk router: decides each item's destination shard and builds the per-shard {@link SourceBatch}.
- * Provided-batch mode maps pre-built {@link EscfBatch} rows to shards and scatters; x-content mode
+ * Router of the items of a bulk that are in one batch: decides each item's destination shard and builds the
+ * per-shard {@link SourceBatch}es. A bulk has one for each pre-built batch it carries, and {@link BatchRouterSet}
+ * holds them. Provided-batch mode maps pre-built {@link EscfBatch} rows to shards and scatters; x-content mode
  * delegates encoding and routing to {@link BulkBatchEncoders} (TODO: temporary — goes away once all
- * producers build ESCF at the index-abstraction level).
+ * producers build ESCF at the index-abstraction level). In x-content mode only indices with
+ * {@code index.batch_indexing} enabled are encoded; items of other indices keep their inline source.
  */
 final class BatchModeRouter implements Releasable {
 
@@ -56,10 +60,16 @@ final class BatchModeRouter implements Releasable {
      */
     private record IndexTarget(Index index, IndexRouting routing, int shardCount, int partitionBase) {}
 
+    /** The name of the index abstraction targeted by the items whose rows are in this router's batch; null in x-content mode. */
     @Nullable
-    private final String indexAbstractionName;
+    final String indexAbstractionName;
     @Nullable
     private final EscfBatch source;
+    /**
+     * Global partition id for each row. Initialized to {@code -1} (unclaimed / discard).
+     * {@link #buildGrouping} overwrites entries for successfully routed rows with their real partition
+     * ids; any remaining {@code -1} entries identify rows without an item, which go to the discard partition.
+     */
     @Nullable
     private final int[] partitionIds;
     @Nullable
@@ -90,11 +100,14 @@ final class BatchModeRouter implements Releasable {
     // x-content mode state (null in provided-batch mode)
     @Nullable
     private final BulkBatchEncoders encoders;
+    /** Per-bulk cache of the {@code index.batch_indexing} decision per concrete index (x-content mode only). */
+    private final Map<Index, Boolean> batchEnabledByIndex = new HashMap<>();
 
-    private BatchModeRouter(String indexAbstractionName, EscfBatch source, Recycler<BytesRef> recycler) {
+    BatchModeRouter(String indexAbstractionName, EscfBatch source, Recycler<BytesRef> recycler) {
         this.indexAbstractionName = indexAbstractionName;
         this.source = source;
         this.partitionIds = new int[source.docCount()];
+        Arrays.fill(this.partitionIds, -1);
         this.items = new BulkItemRequest[source.docCount()];
         this.recycler = recycler;
         this.encoders = null;
@@ -109,74 +122,57 @@ final class BatchModeRouter implements Releasable {
         this.encoders = encoders;
     }
 
-    /** Returns the router for this bulk, or {@code null} when batch indexing does not apply. */
+    /**
+     * Returns the x-content mode router for this bulk, or {@code null} when batch indexing does not apply.
+     * Bulks carrying pre-built batches are handled by {@link BatchRouterSet#create}.
+     */
     @Nullable
-    static BatchModeRouter create(BulkRequest bulkRequest, boolean batchIndexingSupported, Recycler<BytesRef> recycler) {
-        Map<String, SourceBatch> provided = bulkRequest.getPreBuiltBatches();
-        boolean hasProvidedBatch = provided != null && provided.isEmpty() == false;
+    static BatchModeRouter createForXContent(BulkRequest bulkRequest, boolean batchIndexingSupported, Recycler<BytesRef> recycler) {
+        return createForXContent(bulkRequest, batchIndexingSupported, false, recycler);
+    }
 
-        if (hasProvidedBatch) {
-            if (batchIndexingSupported == false) {
-                throw new IllegalStateException(
-                    "pre-built source batch submitted but batch indexing is not supported"
-                        + " (setting disabled, feature flag off, or mixed-version cluster)"
-                );
-            }
-            if (provided.size() > 1) {
-                throw new IllegalArgumentException(
-                    "pre-built source batch bulk carries "
-                        + provided.size()
-                        + " batches, but at most one is supported in step 1; multi-batch support will be added in a follow-up"
-                );
-            }
-        } else if (batchIndexingSupported == false || bulkRequest.isSimulated() || bulkRequest.requests().isEmpty()) {
+    /**
+     * As {@link #createForXContent(BulkRequest, boolean, Recycler)}, where {@code floatArrayColumns} is passed to the
+     * {@link BulkBatchEncoders}.
+     */
+    @Nullable
+    static BatchModeRouter createForXContent(
+        BulkRequest bulkRequest,
+        boolean batchIndexingSupported,
+        boolean floatArrayColumns,
+        Recycler<BytesRef> recycler
+    ) {
+        if (batchIndexingSupported == false || bulkRequest.isSimulated() || bulkRequest.requests().isEmpty()) {
             return null;
         }
-
-        // Single scan: both paths require all items to be IndexRequests; the provided-batch path
-        // additionally requires every item to carry a source-row reference; the x-content path
-        // requires each item to carry inline source with a known content type.
         for (DocWriteRequest<?> request : bulkRequest.requests()) {
-            if (request instanceof IndexRequest indexRequest) {
-                if (hasProvidedBatch) {
-                    if (indexRequest.indexSource().hasSourceRow() == false) {
-                        throw new IllegalArgumentException(
-                            "item targeting index ["
-                                + request.index()
-                                + "] must carry a source-row reference when a pre-built batch is attached"
-                        );
-                    }
-                } else if (BulkBatchEncoders.isItemBatchEligible(indexRequest) == false) {
-                    return null;
-                }
-            } else {
-                if (hasProvidedBatch) {
-                    throw new IllegalArgumentException(
-                        "["
-                            + request.opType()
-                            + "] operation on index ["
-                            + request.index()
-                            + "] cannot be mixed with pre-built source batches; every item of such a bulk must be an index"
-                            + " request carrying a source-row reference"
-                    );
-                }
+            if ((request instanceof IndexRequest indexRequest && BulkBatchEncoders.isItemBatchEligible(indexRequest)) == false) {
                 return null;
             }
         }
+        return new BatchModeRouter(new BulkBatchEncoders(recycler, floatArrayColumns), recycler);
+    }
 
-        if (hasProvidedBatch) {
-            Map.Entry<String, SourceBatch> only = provided.entrySet().iterator().next();
-            String name = only.getKey();
-            SourceBatch batch = only.getValue();
-            if (batch instanceof EscfBatch escfBatch) {
-                return new BatchModeRouter(name, escfBatch, recycler);
-            }
-            throw new IllegalArgumentException(
-                "pre-built batch for index [" + name + "] must be an EscfBatch but was [" + batch.getClass().getName() + "]"
-            );
+    /** The batch this router routes the rows of; {@code null} in x-content mode. */
+    @Nullable
+    EscfBatch source() {
+        return source;
+    }
+
+    /**
+     * Whether {@link #preResolveTimestamps} has anything to do for this router: its batch is for a TSDB data stream,
+     * the only kind of target that selects the backing index of each document by its timestamp.
+     */
+    boolean resolvesTimestamps(ProjectMetadata project) {
+        if (encoders != null || source == null) {
+            return false;
         }
-
-        return new BatchModeRouter(new BulkBatchEncoders(recycler), recycler);
+        IndexAbstraction ia = project.getIndicesLookup().get(indexAbstractionName);
+        if (ia == null) {
+            return false;
+        }
+        DataStream dataStream = DataStream.resolveDataStream(ia, project);
+        return dataStream != null && IndexMode.isTsdb(dataStream.getIndexMode());
     }
 
     /**
@@ -191,22 +187,13 @@ final class BatchModeRouter implements Releasable {
      * <p>All-or-none: if every request already has a timestamp set (producer supplied it out-of-band),
      * returns immediately. A mixed batch (some set, some not) throws.
      *
-     * @param requests the bulk request's items, in the same order as the bulk; each row-bearing
-     *                 {@link IndexRequest}'s row index is used to map it to the batch column
+     * @param requests the items whose rows this router's batch holds; each row-bearing {@link IndexRequest}'s
+     *                 row index is used to map it to the batch column
      * @throws IllegalArgumentException if {@code @timestamp} is missing, an unsupported kind,
      *                                  or a row has no value for it
      */
     void preResolveTimestamps(ProjectMetadata project, List<DocWriteRequest<?>> requests) {
-        if (encoders != null || source == null) {
-            return;
-        }
-        // Only TSDB data streams need per-document backing-index selection.
-        IndexAbstraction ia = project.getIndicesLookup().get(indexAbstractionName);
-        if (ia == null) {
-            return;
-        }
-        DataStream dataStream = DataStream.resolveDataStream(ia, project);
-        if (dataStream == null || IndexMode.isTsdb(dataStream.getIndexMode()) == false) {
+        if (resolvesTimestamps(project) == false) {
             return;
         }
 
@@ -378,7 +365,6 @@ final class BatchModeRouter implements Releasable {
     void route(
         BulkItemRequest bulkItem,
         DocWriteRequest<?> request,
-        IndexAbstraction abstraction,
         Index concreteIndex,
         IndexRouting routing,
         ProjectMetadata project,
@@ -386,7 +372,10 @@ final class BatchModeRouter implements Releasable {
     ) {
         if (encoders != null) {
             request.preRoutingProcess(routing);
-            int shardId = encoders.tryEncodeAndRoute((IndexRequest) request, concreteIndex, routing);
+            int shardId = BulkBatchEncoders.NOT_BATCHABLE;
+            if (isBatchEnabledFor(concreteIndex, project)) {
+                shardId = encoders.tryEncodeAndRoute((IndexRequest) request, concreteIndex, routing, project);
+            }
             if (shardId == BulkBatchEncoders.NOT_BATCHABLE) {
                 shardId = request.route(routing);
             }
@@ -394,31 +383,29 @@ final class BatchModeRouter implements Releasable {
             requestsByShard.computeIfAbsent(new ShardId(concreteIndex, shardId), k -> new ArrayList<>()).add(bulkItem);
         } else {
             IndexRequest batchItem = (IndexRequest) request;
-            int targetIdx = prepareRouting(batchItem, abstraction, concreteIndex, routing, project);
+            int targetIdx = prepareRouting(batchItem, concreteIndex, routing, project);
             recordDeferredItem(bulkItem, batchItem.indexSource().rowIndex(), targetIdx);
         }
+    }
+
+    /**
+     * Whether {@code index.batch_indexing} is on for the index. Items of a disabled index keep their inline
+     * source without abandoning batching for the other indices of the bulk. The setting is {@code Final}, so
+     * the decision is cached for the lifetime of this router.
+     */
+    private boolean isBatchEnabledFor(Index concreteIndex, ProjectMetadata project) {
+        return batchEnabledByIndex.computeIfAbsent(concreteIndex, idx -> {
+            // An index missing from the project is not batchable; leave it on the inline-source path instead of failing the bulk.
+            IndexMetadata indexMetadata = project.index(idx);
+            return indexMetadata != null && IndexSettings.isBatchIndexingEnabled(indexMetadata.getSettings());
+        });
     }
 
     /**
      * Validates the request, resolves (or registers) the concrete-index target, and returns the target
      * index into {@link #targets}.
      */
-    private int prepareRouting(
-        IndexRequest request,
-        IndexAbstraction abstraction,
-        Index concreteIndex,
-        IndexRouting routing,
-        ProjectMetadata project
-    ) {
-        if (indexAbstractionName.equals(abstraction.getName()) == false) {
-            throw new IllegalArgumentException(
-                "item targeting index ["
-                    + request.index()
-                    + "] carries a source-row reference but no pre-built batch was supplied under that name;"
-                    + " batches must be keyed by the name set on the requests whose rows they hold"
-            );
-        }
-
+    private int prepareRouting(IndexRequest request, Index concreteIndex, IndexRouting routing, ProjectMetadata project) {
         // Linear scan over targets (typically 1–2 entries at a TSDB rollover boundary; no Map needed).
         for (int i = 0; i < targetCount; i++) {
             Index t = targets[i].index();
@@ -496,6 +483,10 @@ final class BatchModeRouter implements Releasable {
      * items were already routed in {@link #route}, so this is a no-op that returns the map as-is.
      * Must be called exactly once per bulk; {@link #shardBatches()} scatters the source data to
      * match the grouping produced here.
+     *
+     * <p>Rows with no corresponding item, because the item was dropped before it was routed (a closed
+     * index, a validation failure), are left with {@code partitionIds == -1}; the scatter step remaps
+     * them to a discard partition that is released and never mapped to a shard.
      */
     Map<ShardId, List<BulkItemRequest>> buildGrouping(
         Map<ShardId, List<BulkItemRequest>> requestsByShard,
@@ -508,19 +499,6 @@ final class BatchModeRouter implements Releasable {
         }
         if (routedCount == 0) {
             return requestsByShard;
-        }
-        // Count mismatch is a caller precondition violation (wrong batch attached), not a per-item
-        // routing failure, so we throw rather than routing through onItemFailure.
-        if (routedCount != source.docCount()) {
-            throw new IllegalStateException(
-                "pre-built batch ["
-                    + indexAbstractionName
-                    + "] had "
-                    + source.docCount()
-                    + " rows but only "
-                    + routedCount
-                    + " were routed; dropped rows in pre-built batches are not yet supported and will be added in a follow-up"
-            );
         }
         try {
             if (targetCount == 1) {
@@ -542,18 +520,38 @@ final class BatchModeRouter implements Releasable {
     }
 
     /**
-     * Fast path for a single concrete index — identical semantics to the original single-index logic.
+     * Fast path for a single concrete index. Collects claimed rows (skipping any orphans), routes
+     * them, and fills partitionIds for claimed rows only; orphan rows retain their {@code -1}.
      */
     private void routeSingleTarget(Map<ShardId, List<BulkItemRequest>> requestsByShard) {
         IndexTarget target = targets[0];
-        IndexRequest[] requests = buildRequestArray();
+        int n = source.docCount();
+
+        // When no item was dropped, every row is claimed and the claimed row i is row i, so no row mapping is needed: passing null
+        // keeps the dense routing path, which avoids building the mapping here and its inverse in the tsid calculation.
+        // Otherwise collect the claimed rows: those of items that were dropped before route() have no item.
+        boolean dense = routedCount == n;
+        int[] claimedRows = dense ? null : new int[routedCount];
+        IndexRequest[] requests = new IndexRequest[routedCount];
+        int k = 0;
+        for (int row = 0; row < n; row++) {
+            if (items[row] != null) {
+                if (dense == false) {
+                    claimedRows[k] = row;
+                }
+                requests[k] = (IndexRequest) items[row].request();
+                k++;
+            }
+        }
+
         target.routing().preProcess(requests);
-        int[] shards = target.routing().indexShard(requests, source, null);
+        int[] shards = target.routing().indexShard(requests, source, claimedRows);
         target.routing().postProcess(requests);
-        for (int i = 0; i < requests.length; i++) {
+        for (int i = 0; i < k; i++) {
+            int row = dense ? i : claimedRows[i];
             int shardId = shards[i];
-            partitionIds[i] = shardId; // partitionBase is 0 for target 0
-            requestsByShard.computeIfAbsent(new ShardId(target.index(), shardId), k -> new ArrayList<>()).add(items[i]);
+            partitionIds[row] = shardId; // partitionBase is 0 for target 0
+            requestsByShard.computeIfAbsent(new ShardId(target.index(), shardId), ignored -> new ArrayList<>()).add(items[row]);
         }
     }
 
@@ -563,13 +561,16 @@ final class BatchModeRouter implements Releasable {
      * {@link #partitionIds} and {@code requestsByShard} atomically.
      *
      * <p>All target routing completes before {@code requestsByShard} is modified, so a failure on any
-     * target leaves {@code requestsByShard} untouched.
+     * target leaves {@code requestsByShard} untouched. Orphan rows (null items) are skipped.
      */
     private void routeMultipleTargets(Map<ShardId, List<BulkItemRequest>> requestsByShard) {
+        int n = source.docCount();
         // Count rows per target to size the per-target arrays.
         int[] targetRowCounts = new int[targetCount];
-        for (int row = 0; row < routedCount; row++) {
-            targetRowCounts[rowTargets[row]]++;
+        for (int row = 0; row < n; row++) {
+            if (items[row] != null) {
+                targetRowCounts[rowTargets[row]]++;
+            }
         }
 
         // Build per-target row-index arrays (in ascending order) and IndexRequest arrays.
@@ -580,11 +581,13 @@ final class BatchModeRouter implements Releasable {
             requestsByTarget[t] = new IndexRequest[targetRowCounts[t]];
         }
         int[] fill = new int[targetCount];
-        for (int row = 0; row < routedCount; row++) {
-            int t = rowTargets[row];
-            int slot = fill[t]++;
-            rowsByTarget[t][slot] = row;
-            requestsByTarget[t][slot] = (IndexRequest) items[row].request();
+        for (int row = 0; row < n; row++) {
+            if (items[row] != null) {
+                int t = rowTargets[row];
+                int slot = fill[t]++;
+                rowsByTarget[t][slot] = row;
+                requestsByTarget[t][slot] = (IndexRequest) items[row].request();
+            }
         }
 
         // Route each target. Collect shard ids before touching requestsByShard so a failure on a
@@ -616,14 +619,6 @@ final class BatchModeRouter implements Releasable {
         }
     }
 
-    private IndexRequest[] buildRequestArray() {
-        IndexRequest[] requests = new IndexRequest[routedCount];
-        for (int i = 0; i < routedCount; i++) {
-            requests[i] = (IndexRequest) items[i].request();
-        }
-        return requests;
-    }
-
     /**
      * Returns the per-shard batches. The caller owns every returned batch. Building them hands the
      * underlying buffers to the returned batches, so this may be called at most once per bulk. The failure-store redirect pass must not
@@ -652,18 +647,43 @@ final class BatchModeRouter implements Releasable {
     }
 
     private Map<ShardId, SourceBatch> scatter() {
+        int n = source.docCount();
+        boolean hasOrphans = routedCount != n;
+        int discardPartition = totalPartitions; // only meaningful when hasOrphans
+        int totalPartitionsForScatter = hasOrphans ? totalPartitions + 1 : totalPartitions;
+
+        // Remap unclaimed rows (partitionIds == -1) to the discard partition.
+        if (hasOrphans) {
+            for (int row = 0; row < n; row++) {
+                if (partitionIds[row] < 0) {
+                    partitionIds[row] = discardPartition;
+                }
+            }
+        }
+
         EscfBatch[] parts;
         try (EscfBatchScatterer scatterer = new EscfBatchScatterer(recycler)) {
-            parts = scatterer.scatter(source, partitionIds, totalPartitions);
+            parts = scatterer.scatter(source, partitionIds, totalPartitionsForScatter);
         }
         boolean success = false;
         try {
+            // Immediately release the discard partition — it is the only copy of orphan rows and must
+            // not be mapped to any shard.
+            if (hasOrphans && parts[discardPartition] != null) {
+                parts[discardPartition].close();
+                parts[discardPartition] = null;
+            }
+
             Map<ShardId, SourceBatch> result = new HashMap<>();
             int[] nextRow = new int[totalPartitions];
-            for (int row = 0; row < routedCount; row++) {
+            for (int row = 0; row < n; row++) {
                 int globalPartition = partitionIds[row];
                 EscfBatch part = parts[globalPartition];
-                assert part != null : "null partition " + globalPartition + " for row " + row;
+                if (part == null) {
+                    // Only the discard partition, released above, has no batch: it holds the rows without an item.
+                    assert globalPartition == discardPartition : "null partition " + globalPartition + " for row " + row;
+                    continue;
+                }
 
                 // Recover the ShardId from the global partition: find which target owns this partition.
                 IndexTarget target = targetForPartition(globalPartition);
@@ -735,11 +755,6 @@ final class BatchModeRouter implements Releasable {
             return;
         }
         closed = true;
-        if (encoders != null) {
-            encoders.close();
-        }
-        if (source != null) {
-            source.close();
-        }
+        Releasables.close(encoders, source);
     }
 }

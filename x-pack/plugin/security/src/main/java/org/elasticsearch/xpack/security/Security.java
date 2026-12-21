@@ -240,6 +240,7 @@ import org.elasticsearch.xpack.core.security.authz.permission.IndicesPermission;
 import org.elasticsearch.xpack.core.security.authz.permission.Role;
 import org.elasticsearch.xpack.core.security.authz.permission.SimpleRole;
 import org.elasticsearch.xpack.core.security.authz.privilege.ImplicitPrivilegesProvider;
+import org.elasticsearch.xpack.core.security.authz.privilege.IndexPrivilege;
 import org.elasticsearch.xpack.core.security.authz.store.ReservedRolesStore;
 import org.elasticsearch.xpack.core.security.authz.store.RoleRetrievalResult;
 import org.elasticsearch.xpack.core.security.support.Automatons;
@@ -360,6 +361,7 @@ import org.elasticsearch.xpack.security.authz.accesscontrol.OptOutQueryCache;
 import org.elasticsearch.xpack.security.authz.interceptor.BulkShardRequestInterceptor;
 import org.elasticsearch.xpack.security.authz.interceptor.DatasetDatasourceRequestInterceptor;
 import org.elasticsearch.xpack.security.authz.interceptor.DlsFlsLicenseRequestInterceptor;
+import org.elasticsearch.xpack.security.authz.interceptor.DownsampleRequestInterceptor;
 import org.elasticsearch.xpack.security.authz.interceptor.IndicesAliasesRequestInterceptor;
 import org.elasticsearch.xpack.security.authz.interceptor.RequestInterceptor;
 import org.elasticsearch.xpack.security.authz.interceptor.ResizeRequestInterceptor;
@@ -376,6 +378,7 @@ import org.elasticsearch.xpack.security.authz.store.NativePrivilegeStore;
 import org.elasticsearch.xpack.security.authz.store.NativeRolesStore;
 import org.elasticsearch.xpack.security.authz.store.RoleProviders;
 import org.elasticsearch.xpack.security.ingest.SetSecurityUserProcessor;
+import org.elasticsearch.xpack.security.metric.IndexPrivilegesCacheMetrics;
 import org.elasticsearch.xpack.security.operator.DefaultOperatorOnlyRegistry;
 import org.elasticsearch.xpack.security.operator.FileOperatorUsersStore;
 import org.elasticsearch.xpack.security.operator.OperatorOnlyRegistry;
@@ -693,6 +696,7 @@ public class Security extends Plugin
         if (enabled) {
             runStartupChecks(settings);
             Automatons.updateConfiguration(settings);
+            IndexPrivilege.updateConfiguration(settings);
         } else {
             ensureNoRemoteClusterCredentialsOnDisabledSecurity(settings);
             this.bootstrapChecks.set(Collections.emptyList());
@@ -1122,6 +1126,7 @@ public class Security extends Plugin
             featureService
         );
         components.add(apiKeyService);
+        components.add(new IndexPrivilegesCacheMetrics(telemetryProvider.getMeterRegistry()));
 
         final RoleProviders roleProviders = new RoleProviders(
             reservedRolesStore,
@@ -1226,8 +1231,13 @@ public class Security extends Plugin
         dlsFlsEnabled.set(XPackSettings.DLS_FLS_ENABLED.get(settings));
         Set<RequestInterceptor> requestInterceptors = Sets.newHashSet(
             new ResizeRequestInterceptor(threadPool, auditTrailService, dlsFlsEnabled.get()),
+            new DownsampleRequestInterceptor(
+                threadPool.getThreadContext(),
+                auditTrailService,
+                () -> projectResolver.getProjectMetadata(clusterService.state())
+            ),
             new IndicesAliasesRequestInterceptor(threadPool.getThreadContext(), auditTrailService, dlsFlsEnabled.get()),
-            new DatasetDatasourceRequestInterceptor()
+            new DatasetDatasourceRequestInterceptor(threadPool.getThreadContext(), auditTrailService)
         );
 
         if (dlsFlsEnabled.get()) {
@@ -1768,6 +1778,7 @@ public class Security extends Plugin
         AuthenticationService.addSettings(settingsList);
         AuthorizationService.addSettings(settingsList);
         Automatons.addSettings(settingsList);
+        settingsList.add(IndexPrivilege.CACHE_SIZE_SETTING);
         settingsList.addAll(CompositeRolesStore.getSettings());
         settingsList.addAll(DocumentSubsetBitsetCache.getSettings());
         settingsList.add(FieldPermissionsCache.CACHE_SIZE_SETTING);
@@ -1810,9 +1821,7 @@ public class Security extends Plugin
         headers.add(new RestHeaderDefinition(UsernamePasswordToken.BASIC_AUTH_HEADER, false));
         headers.add(new RestHeaderDefinition(SecondaryAuthenticator.SECONDARY_AUTH_HEADER_NAME, false));
         headers.add(new RestHeaderDefinition(SecondaryAuthenticator.SECONDARY_X_CLIENT_AUTH_HEADER_NAME, false));
-        if (XPackSettings.AUDIT_ENABLED.get(settings)) {
-            headers.add(new RestHeaderDefinition(AuditTrail.X_FORWARDED_FOR_HEADER, true));
-        }
+        headers.add(new RestHeaderDefinition(AuditTrail.X_FORWARDED_FOR_HEADER, true));
         if (AuthenticationServiceField.RUN_AS_ENABLED.get(settings)) {
             headers.add(new RestHeaderDefinition(AuthenticationServiceField.RUN_AS_USER_HEADER, false));
         }
@@ -2355,6 +2364,7 @@ public class Security extends Plugin
                 populateClientCertificate = (channel, threadContext) -> {};
             }
             final AuthenticationService authenticationService = this.authcService.get();
+            final SecondaryAuthenticator secondaryAuthenticator = this.secondayAuthc.get();
             final ThreadContext threadContext = this.threadContext.get();
             return getHttpServerTransportWithHeadersValidator(
                 settings,
@@ -2376,7 +2386,13 @@ public class Security extends Plugin
                     RemoteHostHeader.process(channel, threadContext);
                     // step 2: Run authentication on the now properly prepared thread-context.
                     // This inspects and modifies the thread context.
-                    authenticationService.authenticate(httpPreRequest, listener.delegateFailureAndWrap((l, ignored) -> l.onResponse(null)));
+                    authenticationService.authenticate(
+                        httpPreRequest,
+                        listener.delegateFailureAndWrap(
+                            // step 3: Authenticate the secondary credentials, if any.
+                            (l, ignored) -> secondaryAuthenticator.authenticateAndAttachResultToContext(httpPreRequest, l)
+                        )
+                    );
                 },
                 (httpRequest, channel, listener) -> {
                     // allow unauthenticated OPTIONS request through

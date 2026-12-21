@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 171178
+summary: Add SWAR fast paths for CSV byte reader
+type: enhancement

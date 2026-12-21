@@ -88,6 +88,48 @@ M
 ;
 
 
+// The sort order is neither the order of the keys nor the order of the documents, so this only passes if DEDUP keeps the SORT order.
+dedupKeepsSortOrder
+skip_flattened_rewrite: junk_injection_breaks_result_shape
+required_capability: dedup_command
+
+FROM employees
+| WHERE emp_no <= 10009
+| KEEP gender, languages
+| SORT languages DESC, gender DESC
+| DEDUP
+;
+
+gender:keyword | languages:integer
+M              | 5
+F              | 5
+M              | 4
+F              | 4
+F              | 3
+M              | 2
+M              | 1
+F              | 1
+;
+
+
+// Each row keeps the position of its first occurrence in the sort order, here that of the highest salary for each gender.
+dedupKeepsSortOrderOfDroppedColumn
+skip_flattened_rewrite: junk_injection_breaks_result_shape
+required_capability: dedup_command
+
+FROM employees
+| SORT salary DESC
+| KEEP gender
+| DEDUP
+;
+
+gender:keyword
+M
+F
+null
+;
+
+
 dedupRemovesDuplicateRows
 required_capability: dedup_command
 
@@ -115,6 +157,24 @@ FROM employees
 job_positions:keyword
 [Accountant, Senior Python Developer]
 [Internship, Senior Python Developer]
+;
+
+
+dedupMultivalueIsOrderAndRepeatSensitive
+required_capability: dedup_command
+
+ROW i = [1, 2, 3, 4]
+| MV_EXPAND i
+| EVAL mv = CASE(i == 1, ["a", "b"], i == 2, ["b", "a"], i == 3, ["a", "a", "b"], ["a", "b"])
+| KEEP mv
+| DEDUP
+;
+ignoreOrder:true
+
+mv:keyword
+[a, b]
+[b, a]
+[a, a, b]
 ;
 
 
@@ -233,21 +293,6 @@ employees               | 10001
 employees               | 10002
 employees_incompatible  | 10001
 employees_incompatible  | 10002
-;
-
-
-dedupOverUnionTypesFullSchemaCount
-required_capability: dedup_command
-
-FROM employees, employees_incompatible METADATA _index
-| EVAL emp_no_long = emp_no::long
-| WHERE emp_no_long IN (10001, 10002)
-| DEDUP
-| STATS c = COUNT(emp_no_long)
-;
-
-c:long
-4
 ;
 
 
@@ -388,39 +433,7 @@ date_range_str:keyword                              | min_bound:date
 ;
 
 
-dedupOverUnsupportedUnionTypeColumn
-required_capability: dedup_command
-
-// emp_no is a union type (integer / long), so it is unsupported and shows as null: all rows are identical.
-FROM employees, employees_incompatible
-| KEEP emp_no
-| DEDUP
-;
-
-emp_no:unsupported
-null
-;
-
-
-dedupOverUnsupportedUnionTypeColumnThenCast
-required_capability: dedup_command
-required_capability: dedup_ignores_synthetic_union_conversions
-
-// DEDUP has already collapsed the rows when the cast runs, so the cast, which is a synthetic attribute at DEDUP time, cannot bring
-// the rows back.
-FROM employees, employees_incompatible
-| KEEP emp_no
-| DEDUP
-| EVAL e = emp_no::long
-| STATS c = COUNT(*)
-;
-
-c:long
-1
-;
-
-
-dedupOverUnsupportedUnionTypeColumnConvertedFirst
+dedupOverUnionTypeColumnConvertedFirst
 required_capability: dedup_command
 
 // Converting the union type column before DEDUP gives DEDUP a real column to compare.
@@ -434,4 +447,143 @@ FROM employees, employees_incompatible
 
 c:long
 100
+;
+
+
+dedupOverUnionTypeColumnConvertedInPlace
+required_capability: dedup_command
+
+// emp_no is integer in one index and long in the other, and both indices hold the same 100 employees.
+FROM employees, employees_incompatible
+| KEEP emp_no
+| EVAL emp_no = emp_no::long
+| DEDUP
+| STATS c = COUNT(*)
+;
+
+c:long
+100
+;
+
+
+dedupOverUnionTypeColumnFromSubqueriesConvertedInPlace
+required_capability: dedup_command
+required_capability: subquery_in_from_command
+
+FROM (FROM employees | KEEP emp_no), (FROM employees_incompatible | KEEP emp_no)
+| EVAL emp_no = emp_no::long
+| DEDUP
+| STATS c = COUNT(*)
+;
+
+c:long
+100
+;
+
+
+dedupIgnoresUnsupportedColumn
+required_capability: dedup_command
+
+// ip_range is not supported, so client_cidr is always null and DEDUP leaves it out instead of failing.
+FROM client_cidr
+| KEEP client_cidr
+| DEDUP
+| STATS c = COUNT(*)
+;
+
+c:long
+1
+;
+
+
+dedupIgnoresUnsupportedColumnOfEmptyInput
+required_capability: dedup_command
+
+FROM client_cidr
+| WHERE env == "none"
+| KEEP client_cidr
+| DEDUP
+| STATS c = COUNT(*)
+;
+
+c:long
+0
+;
+
+
+
+dedupKeepsRowsThatDifferInAVisibleColumnNextToAnUnsupportedOne
+required_capability: dedup_command
+
+FROM client_cidr
+| KEEP env, client_cidr
+| DEDUP
+| STATS c = COUNT(*)
+;
+
+c:long
+3
+;
+
+
+dedupIgnoresUnsupportedColumnMissingFromAnotherSubquery
+required_capability: dedup_command
+required_capability: subquery_in_from_command
+
+FROM (FROM client_cidr | KEEP env, client_cidr), (FROM client_cidr | KEEP env)
+| DEDUP
+| STATS c = COUNT(*)
+;
+
+c:long
+3
+;
+
+
+dedupComparesTheForkColumnAndIgnoresUnsupportedColumn
+required_capability: dedup_command
+required_capability: fork_v9
+
+FROM client_cidr
+| WHERE env == "QA"
+| KEEP env, client_cidr
+| FORK (WHERE true) (WHERE true)
+| DEDUP
+| STATS c = COUNT(*)
+;
+
+c:long
+2
+;
+
+
+dedupKeepsRowsThatDifferInAVisibleColumnNextToANullifiedField
+required_capability: dedup_command
+required_capability: optional_fields_nullify_tech_preview
+
+SET unmapped_fields="nullify"\;
+FROM client_cidr
+| KEEP env, no_such_field
+| DEDUP
+| STATS c = COUNT(*)
+;
+
+c:long
+3
+;
+
+
+dedupOnlyNullifiedUnmappedFieldKeepsOneRow
+required_capability: dedup_command
+required_capability: optional_fields_nullify_tech_preview
+
+SET unmapped_fields="nullify"\;
+FROM client_cidr
+| KEEP no_such_field
+| DEDUP
+| STATS c = COUNT(*)
+;
+
+c:long
+1
 ;

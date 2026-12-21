@@ -34,6 +34,8 @@ public class JapaneseStopTokenFilterFactory extends AbstractTokenFilterFactory {
 
     private final boolean removeTrailing;
 
+    private final Object sharingKey;
+
     public JapaneseStopTokenFilterFactory(IndexSettings indexSettings, Environment env, String name, Settings settings) {
         super(name);
         this.ignoreCase = settings.getAsBoolean("ignore_case", false);
@@ -45,6 +47,11 @@ public class JapaneseStopTokenFilterFactory extends AbstractTokenFilterFactory {
             JapaneseAnalyzer.getDefaultStopSet(),
             NAMED_STOP_WORDS,
             ignoreCase
+        );
+        this.sharingKey = new Key(
+            Analysis.stableStopWords(stopWords, JapaneseAnalyzer.getDefaultStopSet(), ignoreCase),
+            ignoreCase,
+            removeTrailing
         );
     }
 
@@ -65,4 +72,10 @@ public class JapaneseStopTokenFilterFactory extends AbstractTokenFilterFactory {
         return ignoreCase;
     }
 
+    @Override
+    public Object sharingKey() {
+        return sharingKey;
+    }
+
+    private record Key(Object stopWords, boolean ignoreCase, boolean removeTrailing) {}
 }

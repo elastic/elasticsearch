@@ -92,7 +92,7 @@ public class GoogleCloudStorageBlobStoreContainerTests extends ESTestCase {
 
         final GoogleCloudStorageService storageService = mock(GoogleCloudStorageService.class);
         when(storageService.client(eq(ProjectId.DEFAULT), any(String.class), any(String.class), any(GcsRepositoryStatsCollector.class)))
-            .thenReturn(meteredStorage);
+            .thenReturn(new StorageReference(meteredStorage, () -> {}));
 
         GoogleCloudStorageClientSettings mockClientSettings = mock(GoogleCloudStorageClientSettings.class);
         when(mockClientSettings.getTenaciousRetriesEnabled()).thenReturn(randomBoolean());
@@ -244,7 +244,7 @@ public class GoogleCloudStorageBlobStoreContainerTests extends ESTestCase {
         long multipartUploadChunkSize
     ) throws IOException {
         final GoogleCloudStorageService storageService = mock(GoogleCloudStorageService.class);
-        when(storageService.client(any(), any(), any(), any())).thenReturn(meteredStorage);
+        when(storageService.client(any(), any(), any(), any())).thenReturn(new StorageReference(meteredStorage, () -> {}));
         final GoogleCloudStorageClientSettings clientSettings = mock(GoogleCloudStorageClientSettings.class);
         when(clientSettings.getTenaciousRetriesEnabled()).thenReturn(false);
         when(storageService.clientSettings(any(), any())).thenReturn(clientSettings);

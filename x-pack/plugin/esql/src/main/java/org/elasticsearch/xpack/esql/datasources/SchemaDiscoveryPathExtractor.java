@@ -7,13 +7,17 @@
 
 package org.elasticsearch.xpack.esql.datasources;
 
-import org.elasticsearch.common.lucene.BytesRefs;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.tree.Node;
-import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
-import org.elasticsearch.xpack.esql.plan.logical.InlineStats;
+import org.elasticsearch.xpack.esql.expression.predicate.logical.And;
+import org.elasticsearch.xpack.esql.expression.predicate.logical.Not;
+import org.elasticsearch.xpack.esql.expression.predicate.logical.Or;
+import org.elasticsearch.xpack.esql.plan.logical.Describe;
+import org.elasticsearch.xpack.esql.plan.logical.Filter;
+import org.elasticsearch.xpack.esql.plan.logical.Into;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
+import org.elasticsearch.xpack.esql.plan.logical.LimitBy;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedExternalRelation;
 
@@ -21,60 +25,59 @@ import java.util.HashSet;
 import java.util.Set;
 
 /**
- * Finds the external relations a query asks for a schema and no rows, the {@code FROM ds | LIMIT 0} shape.
- * <p>{@code SkipQueryOnLimitZero} already empties such a plan, but it is a logical-optimizer rule and external
- * resolution runs earlier, in {@code EsqlSession#preAnalyzeExternalSources}, so the listing is paid before the
- * plan is emptied. The parsed plan is available there, which is what makes the shape knowable in time.
+ * Finds the external relations a query asks for a schema and no rows, such as {@code FROM ds | LIMIT 0},
+ * {@code FROM ds | LIMIT 0 BY k}, {@code FROM ds | DESCRIBE}, and constant-false or guaranteed-null filters.
+ * <p>{@code SkipQueryOnLimitZero} and {@code PruneFilters} already empty such plans, but they are logical-optimizer
+ * rules and external resolution runs earlier, in {@code EsqlSession#preAnalyzeExternalSources}, so the listing is
+ * paid before the plan is emptied. The parsed plan is available there, which is what makes the shape knowable in time.
  * <p>This says only that no rows will be read; how much of the glob a schema needs is the dataset's business,
  * and the resolver decides it.
- * <p>Unlike {@link ExternalStatsRequirementExtractor}, which unions, this subtracts: one resolution feeds every
- * branch, so a path read for its rows in <em>any</em> branch must resolve as a reading query.
- * <p>{@code LIMIT 0 BY k} is a {@code LimitBy} and an unfolded zero is not a {@link Literal}; both are missed,
- * and both only leave work switched on.
+ * <p>Unlike {@link ExternalStatsRequirementExtractor}, which unions, this subtracts: a spec read for its rows in
+ * <em>any</em> branch must resolve as a reading query. Keyed by {@link ExternalSourceSpec}, as resolution is.
+ * <p>An unfolded zero or a foldable non-literal filter condition is missed; both only leave work switched on.
  */
 public final class SchemaDiscoveryPathExtractor {
 
     private SchemaDiscoveryPathExtractor() {}
 
     /**
-     * Returns the literal {@code tablePath} of every {@link UnresolvedExternalRelation} whose occurrences all
-     * sit below a {@link Limit} of literal zero. Path keys are derived as {@code PreAnalyzer} and
-     * {@code EsqlSession#extractExternalConfigs} derive them, so they line up with the resolver's paths.
+     * Every {@link UnresolvedExternalRelation} whose occurrences all sit below a {@link Describe}, a {@link Limit}
+     * or {@link LimitBy} of literal zero, or a constant-false / guaranteed-null {@link Filter}, as the spec it denotes.
      *
      * @param unresolvedPlan the root of the unresolved logical plan
-     * @return the set of literal path strings whose resolution needs no rows read
+     * @return the specs whose resolution needs no rows read
      */
-    public static Set<String> pathsReadingNoRows(LogicalPlan unresolvedPlan) {
-        Set<String> underZeroLimit = new HashSet<>();
-        Set<String> read = new HashSet<>();
-        collect(unresolvedPlan, false, underZeroLimit, read);
-        underZeroLimit.removeAll(read);
-        return underZeroLimit;
+    public static Set<ExternalSourceSpec> specsReadingNoRows(LogicalPlan unresolvedPlan) {
+        Set<ExternalSourceSpec> noRows = new HashSet<>();
+        Set<ExternalSourceSpec> read = new HashSet<>();
+        collect(unresolvedPlan, false, noRows, read);
+        noRows.removeAll(read);
+        return noRows;
     }
 
-    private static void collect(Node<?> node, boolean zeroLimitAbove, Set<String> underZeroLimit, Set<String> read) {
-        if (node instanceof Limit limit && isLiteralZero(limit.limit())) {
-            zeroLimitAbove = true;
+    private static void collect(Node<?> node, boolean noRowsAbove, Set<ExternalSourceSpec> noRows, Set<ExternalSourceSpec> read) {
+        if (node instanceof Describe
+            || (node instanceof Limit limit && isLiteralZero(limit.limit()))
+            || (node instanceof LimitBy limitBy && isLiteralZero(limitBy.limitPerGroup()))
+            || (node instanceof Filter filter && isConstantFalseOrNull(filter.condition()))) {
+            noRowsAbove = true;
         }
 
-        // An aggregate below the zero limit still consumes every row to produce the one the limit
-        // discards, so the relation under it is read. `STATS COUNT(*) | LIMIT 0` is the shape:
-        // the limit throws away the count, not the scan. INLINESTATS wraps its aggregate as a
-        // child, so it consumes rows the same way.
-        if (node instanceof Aggregate || node instanceof InlineStats) {
-            zeroLimitAbove = false;
+        // Preserve Into defensively: PropagateEmptyRelation keeps Into to emit its [0, 0] stats row.
+        if (node instanceof Into) {
+            noRowsAbove = false;
         }
 
         if (node instanceof UnresolvedExternalRelation relation) {
-            String path = extractPath(relation);
-            if (path != null) {
-                (zeroLimitAbove ? underZeroLimit : read).add(path);
+            ExternalSourceSpec spec = ExternalSourceSpec.ofOrNull(relation);
+            if (spec != null) {
+                (noRowsAbove ? noRows : read).add(spec);
             }
             return; // leaf: no children below a relation
         }
 
         for (Node<?> child : node.children()) {
-            collect(child, zeroLimitAbove, underZeroLimit, read);
+            collect(child, noRowsAbove, noRows, read);
         }
     }
 
@@ -84,21 +87,30 @@ public final class SchemaDiscoveryPathExtractor {
      * differences must only turn paths away — a path marked schema discovery whose plan then survives to execution
      * would read its rows from a bounded listing.
      */
-    private static boolean isLiteralZero(Expression limit) {
+    static boolean isLiteralZero(Expression limit) {
         return limit instanceof Literal literal && Integer.valueOf(0).equals(literal.value());
     }
 
     /**
-     * Path-key derivation kept in lockstep with {@code PreAnalyzer#externalSourcePaths} and
-     * {@code EsqlSession#extractExternalConfigs}. Returns {@code null} for a non-literal
-     * {@code tablePath} so detection never throws; that path is then absent from the set and
-     * resolves as a reading query.
+     * Matches pure literal boolean and null expressions that {@code PruneFilters} collapses to an empty plan,
+     * without calling {@code dataType()} (which throws on unresolved attributes and functions before analysis)
+     * and without folding arbitrary expressions during pre-analysis.
      */
-    private static String extractPath(UnresolvedExternalRelation relation) {
-        Expression tablePath = relation.tablePath();
-        if (tablePath instanceof Literal literal && literal.value() != null) {
-            return BytesRefs.toString(literal.value());
+    static boolean isConstantFalseOrNull(Expression expr) {
+        if (expr instanceof Literal literal) {
+            Object value = literal.value();
+            return Boolean.FALSE.equals(value) || value == null;
         }
-        return null;
+        if (expr instanceof Not not) {
+            return not.field() instanceof Literal literal && Boolean.TRUE.equals(literal.value());
+        }
+        if (expr instanceof And and) {
+            return isConstantFalseOrNull(and.left()) || isConstantFalseOrNull(and.right());
+        }
+        if (expr instanceof Or or) {
+            return isConstantFalseOrNull(or.left()) && isConstantFalseOrNull(or.right());
+        }
+        return false;
     }
+
 }

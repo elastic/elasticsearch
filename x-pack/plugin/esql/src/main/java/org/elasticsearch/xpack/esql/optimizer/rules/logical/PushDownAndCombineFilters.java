@@ -21,6 +21,7 @@ import org.elasticsearch.xpack.esql.core.util.CollectionUtils;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.FullTextFunction;
 import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
 import org.elasticsearch.xpack.esql.optimizer.LogicalOptimizerContext;
+import org.elasticsearch.xpack.esql.plan.logical.AbstractNestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.CompoundOutputEval;
 import org.elasticsearch.xpack.esql.plan.logical.Enrich;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
@@ -33,10 +34,13 @@ import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.RegexExtract;
 import org.elasticsearch.xpack.esql.plan.logical.UnaryPlan;
 import org.elasticsearch.xpack.esql.plan.logical.inference.InferencePlan;
+import org.elasticsearch.xpack.esql.plan.logical.join.IndependentSubqueryJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.InlineJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.Join;
 import org.elasticsearch.xpack.esql.plan.logical.join.JoinTypes;
+import org.elasticsearch.xpack.esql.plan.logical.join.SubqueryJoin;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
+import org.elasticsearch.xpack.esql.rule.ParameterizedRule;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -60,6 +64,72 @@ public final class PushDownAndCombineFilters extends OptimizerRules.Parameterize
         super(OptimizerRules.TransformDirection.DOWN);
     }
 
+    /**
+     * Narrow post-substitution pass: skips untouched already-optimized subtrees (those with
+     * {@code optimized() == true} other than the root) and pushes filters only past the operators
+     * exposed by sub-plan substitution ({@code Filter}, {@code Eval}, {@code Project}, {@code OrderBy},
+     * {@code Join}).
+     */
+    public static ParameterizedRule<LogicalPlan, LogicalPlan, LogicalOptimizerContext> postSubstitution() {
+        return new ParameterizedRule<>() {
+            @Override
+            public String name() {
+                return "PostSubstitutionFilterPushdown";
+            }
+
+            @Override
+            public LogicalPlan apply(LogicalPlan plan, LogicalOptimizerContext ctx) {
+                return plan.transformDownSkipBranch((node, skipBranch) -> {
+                    // SubPlans.rewritePieces marks only the root node optimized; untouched subtrees keep
+                    // optimized() == true from the initial pass, while newly substituted/rebuilt nodes do not.
+                    if (node != plan && node.optimized()) {
+                        skipBranch.set(true);
+                        return node;
+                    }
+                    return node instanceof Filter filter ? rulePostSubstitution(filter, ctx) : node;
+                });
+            }
+        };
+    }
+
+    private static LogicalPlan rulePostSubstitution(Filter filter, LogicalOptimizerContext ctx) {
+        LogicalPlan child = filter.child();
+        if (child instanceof Filter f) {
+            return f.with(Predicates.combineAnd(List.of(f.condition(), filter.condition())));
+        } else if (child instanceof Eval eval) {
+            return pushDownPastEval(filter, eval);
+        } else if (child instanceof Project) {
+            return PushDownUtils.pushDownPastProject(filter);
+        } else if (child instanceof OrderBy orderBy) {
+            return orderBy.replaceChild(filter.with(orderBy.child(), filter.condition()));
+        } else if (child instanceof Join join) {
+            return pushDownPastJoin(filter, join, ctx.foldCtx());
+        }
+        return filter;
+    }
+
+    private static LogicalPlan pushDownPastEval(Filter filter, Eval eval) {
+        // Don't push if Filter (still) contains references to Eval's fields.
+        // Account for simple aliases in the Eval, though - these shouldn't stop us.
+        AttributeMap.Builder<Expression> aliasesBuilder = AttributeMap.builder();
+        for (Alias alias : eval.fields()) {
+            aliasesBuilder.put(alias.toAttribute(), alias.child());
+        }
+        AttributeMap<Expression> evalAliases = aliasesBuilder.build();
+
+        Function<Expression, Expression> resolveRenames = expr -> expr.transformDown(ReferenceAttribute.class, r -> {
+            Expression resolved = evalAliases.resolve(r, null);
+            // Avoid resolving to an intermediate attribute that only lives inside the Eval - only replace if the attribute existed
+            // before the Eval.
+            if (resolved instanceof Attribute && eval.inputSet().contains(resolved)) {
+                return resolved;
+            }
+            return r;
+        });
+
+        return maybePushDownPastUnary(filter, eval, evalAliases::containsKey, resolveRenames);
+    }
+
     @Override
     protected LogicalPlan rule(Filter filter, LogicalOptimizerContext ctx) {
         LogicalPlan plan = filter;
@@ -74,25 +144,7 @@ public final class PushDownAndCombineFilters extends OptimizerRules.Parameterize
             // combine nodes into a single Filter with updated ANDed condition
             plan = f.with(Predicates.combineAnd(List.of(f.condition(), condition)));
         } else if (child instanceof Eval eval) {
-            // Don't push if Filter (still) contains references to Eval's fields.
-            // Account for simple aliases in the Eval, though - these shouldn't stop us.
-            AttributeMap.Builder<Expression> aliasesBuilder = AttributeMap.builder();
-            for (Alias alias : eval.fields()) {
-                aliasesBuilder.put(alias.toAttribute(), alias.child());
-            }
-            AttributeMap<Expression> evalAliases = aliasesBuilder.build();
-
-            Function<Expression, Expression> resolveRenames = expr -> expr.transformDown(ReferenceAttribute.class, r -> {
-                Expression resolved = evalAliases.resolve(r, null);
-                // Avoid resolving to an intermediate attribute that only lives inside the Eval - only replace if the attribute existed
-                // before the Eval.
-                if (resolved instanceof Attribute && eval.inputSet().contains(resolved)) {
-                    return resolved;
-                }
-                return r;
-            });
-
-            plan = maybePushDownPastUnary(filter, eval, evalAliases::containsKey, resolveRenames);
+            plan = pushDownPastEval(filter, eval);
         } else if (child instanceof RegexExtract re) {
             // Push down filters that do not rely on attributes created by RegexExtract
             var attributes = AttributeSet.of(Expressions.asAttributes(re.extractedFields()));
@@ -122,6 +174,9 @@ public final class PushDownAndCombineFilters extends OptimizerRules.Parameterize
         } else if (child instanceof MvExpand mvExpand) {
             Attribute attribute = mvExpand.expanded();
             return maybePushDownPastUnary(filter, mvExpand, attribute::semanticEquals, NO_OP);
+        } else if (child instanceof AbstractNestedExpand expand) {
+            AttributeSet expanded = AttributeSet.of(expand.expanded());
+            return maybePushDownPastUnary(filter, expand, expanded::contains, NO_OP);
         }
         // cannot push past a Limit, this could change the tailing result set returned
         return plan;
@@ -178,9 +233,9 @@ public final class PushDownAndCombineFilters extends OptimizerRules.Parameterize
 
     private static LogicalPlan pushDownPastJoin(Filter filter, Join join, FoldContext foldCtx) {
         LogicalPlan plan = filter;
-        // pushdown only through LEFT joins
+        // pushdown only through LEFT joins and INNER joins on a subquery
         // TODO: generalize this for other join types
-        if (join.config().type() == JoinTypes.LEFT) {
+        if (join.config().type() == JoinTypes.LEFT || (join instanceof SubqueryJoin && join.config().type() == JoinTypes.INNER)) {
             LogicalPlan left = join.left();
             LogicalPlan right = join.right();
             var conjunctions = Predicates.splitAnd(filter.condition());
@@ -192,7 +247,7 @@ public final class PushDownAndCombineFilters extends OptimizerRules.Parameterize
             // its result. Note that relaxing this once the right side has been resolved into a LocalRelation, and thus no longer
             // depends on the left, would be dead code today: the logical optimizer runs exactly once, before any sub-plan is
             // executed, and the plan rebuilt after a sub-plan result is substituted in is marked optimized without being
-            // re-optimized (see the TODO in InlineJoin#newMainPlan).
+            // re-optimized (see the TODO in InlineJoin#withSubPlanResult).
             // For the rest of the joins we use the standard scoping:
             // - filters scoped to the left
             // - filters scoped to the right
@@ -218,9 +273,15 @@ public final class PushDownAndCombineFilters extends OptimizerRules.Parameterize
             // Join(left, Filter(LocalRelation)) which the mapper does not know how to lower to a
             // HashJoinExec, and a LocalRelation has fixed in-memory data so the pushdown's I/O
             // motivation does not apply. The duplicate filter above the join already enforces the
-            // predicate. The only producer today is AbstractSubqueryJoin.inlineAsHashJoin's sentinel filter
+            // predicate. The only producer today is AbstractInSubqueryJoin.inlineAsHashJoin's sentinel filter
             // (which is a no-op against the constant-TRUE sentinel column anyway).
-            if (scoped.rightFilters.isEmpty() == false && join instanceof InlineJoin == false && right instanceof LocalRelation == false) {
+            // Nor do we push into the subquery of an IndependentSubqueryJoin: the subquery's own rules move the pushed filter below
+            // its projections, so the right side would never be recognized as already filtered, and the filter would be pushed again
+            // on every pass.
+            if (scoped.rightFilters.isEmpty() == false
+                && join instanceof InlineJoin == false
+                && join instanceof IndependentSubqueryJoin == false
+                && right instanceof LocalRelation == false) {
                 List<Expression> rightPushableFilters = buildRightPushableFilters(scoped.rightFilters, foldCtx);
                 if (rightPushableFilters.isEmpty() == false) {
                     if (join.right() instanceof Filter existingRightFilter) {
@@ -292,7 +353,7 @@ public final class PushDownAndCombineFilters extends OptimizerRules.Parameterize
      * In this context pushable means that we can push the filter down to the right side of a LEFT join
      * We do not check if the filter is pushable to Lucene or not here
      */
-    private static boolean isRightPushableFilter(Expression filter, FoldContext foldCtx) {
+    static boolean isRightPushableFilter(Expression filter, FoldContext foldCtx) {
         // traverse the filter tree
         // replace any reference to an attribute with a null literal
         Expression nullifiedFilter = filter.transformUp(Attribute.class, r -> new Literal(r.source(), null, r.dataType()));

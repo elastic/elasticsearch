@@ -13,6 +13,7 @@ import org.apache.logging.log4j.Logger;
 import org.apache.lucene.util.FixedBitSet;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.SubscribableListener;
+import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.common.util.Maps;
 import org.elasticsearch.common.util.concurrent.AbstractRunnable;
 import org.elasticsearch.common.util.concurrent.CountDown;
@@ -98,8 +99,14 @@ final class CanMatchPreFilterSearchPhase {
      * from iterators and counted in {@link CanMatchResult#skippedByClusterAlias()}.
      */
     private final boolean includeSkippedShardsInIterators;
-    private final LongAdder canMatchResultBytesRead = new LongAdder();
-    private final LongAdder canMatchRequestBytesWritten = new LongAdder();
+    /**
+     * The cluster state the shard iterators were built from, used to recognise shards that are missing because they are being restored
+     * from a snapshot; {@code null} when the caller has none, in which case missing shards are reported as they always were.
+     */
+    @Nullable
+    private final ClusterState clusterState;
+    private final LongAdder canMatchResultBytesRead;
+    private final LongAdder canMatchRequestBytesWritten;
 
     private CanMatchPreFilterSearchPhase(
         Logger logger,
@@ -115,8 +122,14 @@ final class CanMatchPreFilterSearchPhase {
         boolean requireAtLeastOneMatch,
         CoordinatorRewriteContextProvider coordinatorRewriteContextProvider,
         boolean includeSkippedShardsInIterators,
+        @Nullable ClusterState clusterState,
+        LongAdder canMatchResultBytesRead,
+        LongAdder canMatchRequestBytesWritten,
         ActionListener<CanMatchResult> listener
     ) {
+        this.clusterState = clusterState;
+        this.canMatchResultBytesRead = canMatchResultBytesRead;
+        this.canMatchRequestBytesWritten = canMatchRequestBytesWritten;
         this.logger = logger;
         this.searchTransportService = searchTransportService;
         this.nodeIdToConnection = nodeIdToConnection;
@@ -163,7 +176,8 @@ final class CanMatchPreFilterSearchPhase {
         CoordinatorRewriteContextProvider coordinatorRewriteContextProvider,
         SearchResponseMetrics searchResponseMetrics,
         Map<String, Object> searchRequestAttributes,
-        boolean includeSkippedShardsInIterators
+        boolean includeSkippedShardsInIterators,
+        @Nullable ClusterState clusterState
     ) {
         if (shardsIts.isEmpty()) {
             // Must be mutable: callers fold per-cluster skip counts into this map via Map#merge.
@@ -171,21 +185,25 @@ final class CanMatchPreFilterSearchPhase {
         }
         final SubscribableListener<CanMatchResult> listener = new SubscribableListener<>();
         long phaseStartTimeInNanos = System.nanoTime();
+        final LongAdder canMatchResultBytesRead = new LongAdder();
+        final LongAdder canMatchRequestBytesWritten = new LongAdder();
 
-        listener.addListener(new ActionListener<>() {
-            @Override
-            public void onResponse(CanMatchResult canMatchResult) {
-                searchResponseMetrics.recordSearchPhaseDuration(
-                    PHASE_NAME,
-                    System.nanoTime() - phaseStartTimeInNanos,
-                    searchRequestAttributes
-                );
+        // Callers start the next search phase from the returned listener, after which the search can respond at any time. So the
+        // metrics are recorded before the returned listener is completed. Recording them from another listener subscribed to it is
+        // not enough: a caller that subscribes while it is being completed is notified right away, possibly before that listener.
+        // Failed phases record neither duration nor bytes.
+        final ActionListener<CanMatchResult> phaseListener = listener.delegateFailure((l, canMatchResult) -> {
+            searchResponseMetrics.recordSearchPhaseDuration(PHASE_NAME, System.nanoTime() - phaseStartTimeInNanos, searchRequestAttributes);
+            long resultBytes = canMatchResultBytesRead.sumThenReset();
+            long requestBytes = canMatchRequestBytesWritten.sumThenReset();
+            if (resultBytes > 0) {
+                assert requestBytes > 0 : "successful responses from remote nodes must have corresponding request bytes set";
+                searchResponseMetrics.recordSearchPhaseShardResultBytes(PHASE_NAME, resultBytes, searchRequestAttributes);
             }
-
-            @Override
-            public void onFailure(Exception e) {
-                // do not record duration of failed phases
+            if (requestBytes > 0) {
+                searchResponseMetrics.recordSearchPhaseShardRequestBytes(PHASE_NAME, requestBytes, searchRequestAttributes);
             }
+            l.onResponse(canMatchResult);
         });
 
         // Note that the search is failed when this task is rejected by the executor
@@ -195,7 +213,7 @@ final class CanMatchPreFilterSearchPhase {
                 if (logger.isDebugEnabled()) {
                     logger.debug(() -> format("Failed to execute [%s] while running [can_match] phase", request), e);
                 }
-                listener.onFailure(new SearchPhaseExecutionException(PHASE_NAME, "start", e, ShardSearchFailure.EMPTY_ARRAY));
+                listener.onFailure(new SearchPhaseExecutionException(PHASE_NAME, "start", e, List.of()));
             }
 
             @Override
@@ -215,27 +233,11 @@ final class CanMatchPreFilterSearchPhase {
                     requireAtLeastOneMatch,
                     coordinatorRewriteContextProvider,
                     includeSkippedShardsInIterators,
-                    listener
+                    clusterState,
+                    canMatchResultBytesRead,
+                    canMatchRequestBytesWritten,
+                    phaseListener
                 );
-                listener.addListener(new ActionListener<>() {
-                    @Override
-                    public void onResponse(CanMatchResult canMatchResult) {
-                        long resultBytes = phase.canMatchResultBytesRead.sumThenReset();
-                        long requestBytes = phase.canMatchRequestBytesWritten.sumThenReset();
-                        if (resultBytes > 0) {
-                            assert requestBytes > 0 : "successful responses from remote nodes must have corresponding request bytes set";
-                            searchResponseMetrics.recordSearchPhaseShardResultBytes(PHASE_NAME, resultBytes, searchRequestAttributes);
-                        }
-                        if (requestBytes > 0) {
-                            searchResponseMetrics.recordSearchPhaseShardRequestBytes(PHASE_NAME, requestBytes, searchRequestAttributes);
-                        }
-                    }
-
-                    @Override
-                    public void onFailure(Exception e) {
-                        // do not record bytes of failed phases
-                    }
-                });
                 phase.runCoordinatorRewritePhase();
             }
         });
@@ -316,7 +318,7 @@ final class CanMatchPreFilterSearchPhase {
 
     private void checkNoMissingShards(List<SearchShardIterator> shards) {
         assert assertSearchCoordinationThread();
-        SearchPhase.doCheckNoMissingShards(PHASE_NAME, request, shards);
+        SearchPhase.doCheckNoMissingShards(PHASE_NAME, request, shards, clusterState);
     }
 
     private Map<SendingTarget, List<SearchShardIterator>> groupByNode(List<SearchShardIterator> shards) {
@@ -455,7 +457,7 @@ final class CanMatchPreFilterSearchPhase {
             if (logger.isDebugEnabled()) {
                 logger.debug(() -> format("Failed to execute [%s] while running [can_match] phase", request), e);
             }
-            listener.onFailure(new SearchPhaseExecutionException(PHASE_NAME, "round", e, ShardSearchFailure.EMPTY_ARRAY));
+            listener.onFailure(new SearchPhaseExecutionException(PHASE_NAME, "round", e, List.of()));
         }
     }
 

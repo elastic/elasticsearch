@@ -11,17 +11,20 @@ package org.elasticsearch.index.query;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ResolvedIndices;
+import org.elasticsearch.action.search.SearchPhaseFailure;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.client.internal.ParentTaskAssigningClient;
 import org.elasticsearch.cluster.metadata.DataStream;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.routing.allocation.DataTier;
 import org.elasticsearch.common.Strings;
+import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.collect.Iterators;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.regex.Regex;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.CountDown;
+import org.elasticsearch.common.xcontent.ParsedContentReservation;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Predicates;
 import org.elasticsearch.index.Index;
@@ -43,6 +46,7 @@ import org.elasticsearch.script.ScriptCompiler;
 import org.elasticsearch.search.aggregations.support.ValuesSourceRegistry;
 import org.elasticsearch.search.builder.PointInTimeBuilder;
 import org.elasticsearch.tasks.TaskId;
+import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.RemoteClusterAware;
 import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xcontent.XContentParserConfiguration;
@@ -55,11 +59,14 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.BiConsumer;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 import static org.elasticsearch.search.SearchService.DEFAULT_ALLOW_PARTIAL_SEARCH_RESULTS;
@@ -85,7 +92,11 @@ public class QueryRewriteContext {
     protected final Client client;
     protected final LongSupplier nowInMillis;
     private final List<BiConsumer<Client, ActionListener<?>>> asyncActions = new ArrayList<>();
+    // Added to from the responses of searches that run during the rewrite, which complete on arbitrary threads.
+    private final List<SearchPhaseFailure> phaseFailures = new CopyOnWriteArrayList<>();
     protected final Map<QueryRewriteAsyncAction<?, ?>, List<Consumer<?>>> uniqueAsyncActions = new HashMap<>();
+    // Read and created from rewrites and from async actions, which complete on arbitrary threads.
+    private final Map<Class<?>, Object> sharedState = new ConcurrentHashMap<>();
     protected boolean allowUnmappedFields;
     protected boolean mapUnmappedFieldAsString;
     protected Predicate<String> allowedFields;
@@ -103,6 +114,7 @@ public class QueryRewriteContext {
     private final boolean allowPartialSearchResults;
     @Nullable
     private TaskId parentTaskId;
+    private Runnable cancellationCheck = () -> {};
 
     public QueryRewriteContext(
         final XContentParserConfiguration parserConfiguration,
@@ -345,6 +357,32 @@ public class QueryRewriteContext {
     }
 
     /**
+     * Returns a parser for content the rewrite parses that the request's own parsers never read, such as the query inside a {@code wrapper}
+     * query. It is checked against the breaker of the REST request this rewrite runs for, and charged only until it closes, see
+     * {@link ParsedContentReservation#trackWhileParsing(XContentParser)}. Away from the REST request, such as on a data node, it is checked
+     * against {@link #parsedContentBreaker()} instead, if there is one.
+     */
+    public XContentParser trackParsedContent(XContentParser parser) {
+        final ThreadPool threadPool = client == null ? null : client.threadPool();
+        final ParsedContentReservation reservation = threadPool == null
+            ? null
+            : threadPool.getThreadContext().getTransient(ParsedContentReservation.TRANSIENT_NAME);
+        if (reservation != null) {
+            return reservation.trackWhileParsing(parser);
+        }
+        final CircuitBreaker breaker = parsedContentBreaker();
+        return breaker == null ? parser : ParsedContentReservation.trackWhileParsing(breaker, parser);
+    }
+
+    /**
+     * The breaker that content this rewrite parses away from a REST request is checked against, or {@code null} for none.
+     */
+    @Nullable
+    protected CircuitBreaker parsedContentBreaker() {
+        return null;
+    }
+
+    /**
      * Returns the time in milliseconds that is shared across all resources involved. Even across shards and nodes.
      *
      * Used in date field query rewriting
@@ -383,6 +421,14 @@ public class QueryRewriteContext {
 
     public InnerHitsRewriteContext convertToInnerHitsRewriteContext() {
         return null;
+    }
+
+    /**
+     * Whether the rewritten query is turned into a Lucene query on the spot and never stored on the request, so it can contain
+     * {@link TransientQueryBuilder}s.
+     */
+    public boolean allowsTransientQueries() {
+        return false;
     }
 
     /**
@@ -505,6 +551,30 @@ public class QueryRewriteContext {
      */
     public void setParentTask(TaskId parentTaskId) {
         this.parentTaskId = parentTaskId;
+    }
+
+    /**
+     * Sets the check that work done as part of this rewrite, for example combining the results of a compound retriever, calls
+     * periodically so that it stops early once the owning task is cancelled. The check throws if the task was cancelled.
+     */
+    public void setCancellationCheck(Runnable cancellationCheck) {
+        this.cancellationCheck = Objects.requireNonNull(cancellationCheck);
+    }
+
+    public Runnable getCancellationCheck() {
+        return cancellationCheck;
+    }
+
+    /**
+     * Records failures of search phases that ran as part of this rewrite, for example a reranker that failed in a search run by a
+     * compound retriever. They did not fail the search, and are added to the final search response by the coordinating node.
+     */
+    public void addPhaseFailures(List<SearchPhaseFailure> failures) {
+        phaseFailures.addAll(failures);
+    }
+
+    public List<SearchPhaseFailure> phaseFailures() {
+        return phaseFailures;
     }
 
     /**
@@ -680,7 +750,7 @@ public class QueryRewriteContext {
     }
 
     private boolean isSliceFieldAliasEnabled() {
-        return SliceIndexing.SLICE_FEATURE_FLAG.isEnabled() && indexSettings != null && indexSettings.isSliceEnabled();
+        return indexSettings != null && indexSettings.isSliceEnabled();
     }
 
     /**
@@ -854,5 +924,17 @@ public class QueryRewriteContext {
         Consumer<T> consumer
     ) {
         uniqueAsyncActions.computeIfAbsent(action, k -> new ArrayList<>()).add(consumer);
+    }
+
+    /**
+     * Returns the state of the given type that every rewrite round using this context shares, creating it with {@code factory} the
+     * first time it is asked for.
+     * <p>
+     * Async actions are registered and run one rewrite round at a time, and parts of a request, such as a retriever and the
+     * aggregations, are rewritten in different rounds. A rewriteable that must limit what all its instances in a request do together,
+     * such as the memory the results of their async actions retain, keeps that limit here, where every round sees it.
+     */
+    public <T> T getOrCreateSharedState(Class<T> type, Supplier<T> factory) {
+        return type.cast(sharedState.computeIfAbsent(type, k -> factory.get()));
     }
 }

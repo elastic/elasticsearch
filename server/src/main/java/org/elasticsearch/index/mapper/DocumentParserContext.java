@@ -17,7 +17,6 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Tuple;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersions;
-import org.elasticsearch.index.SliceIndexing;
 import org.elasticsearch.index.analysis.IndexAnalyzers;
 import org.elasticsearch.index.mapper.MapperService.MergeReason;
 import org.elasticsearch.index.mapper.vectors.VectorsFormatProvider;
@@ -37,6 +36,8 @@ import java.util.Set;
 import java.util.SortedSet;
 import java.util.TreeSet;
 import java.util.function.BiConsumer;
+import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.function.Supplier;
 
 import static org.elasticsearch.index.mapper.IdFieldMapper.standardIdField;
@@ -168,24 +169,6 @@ public abstract class DocumentParserContext {
     }
 
     /**
-     * Tracks the number of dynamically added mappers.
-     * All {@link DocumentParserContext}s that are created via {@link DocumentParserContext#createChildContext(ObjectMapper)}
-     * share the same mutable instance so that we can track the total size of dynamic mappers
-     * that are added on any level of the object graph.
-     */
-    private static final class DynamicMapperSize {
-        private int dynamicMapperSize = 0;
-
-        public void add(int mapperSize) {
-            dynamicMapperSize += mapperSize;
-        }
-
-        public int get() {
-            return dynamicMapperSize;
-        }
-    }
-
-    /**
      * Tracks the cumulative number of object elements encountered inside arrays while parsing the
      * current document. The same mutable instance is shared across every {@link DocumentParserContext}
      * spawned from the root context (child, nested, copy-to, switched parser, etc.) so the count
@@ -213,6 +196,7 @@ public abstract class DocumentParserContext {
 
     private final MappingLookup mappingLookup;
     private final MappingParserContext mappingParserContext;
+    private final ParseFieldLimits parseFieldLimits;
     private final SourceToParse sourceToParse;
 
     private final Set<String> ignoredFields;
@@ -222,12 +206,7 @@ public abstract class DocumentParserContext {
     private final Map<String, BytesRef> pendingMultiValueViolations;
     private Scope currentScope;
 
-    private final Map<String, List<Mapper.Builder>> dynamicMappers;
-    private final DynamicMapperSize dynamicMappersSize;
-    private final NewFieldsBudget dynamicFieldBudget;
-    private final Map<String, ObjectMapper.Builder> dynamicObjectMappers;
-    private final Map<String, Mapper> builtDynamicMappers;
-    private final Map<String, List<RuntimeField>> dynamicRuntimeFields;
+    private final DynamicMappingUpdateBuilder dynamicUpdates;
     private final RoutingFields routingFields;
     private final ObjectMapper parent;
     private final ObjectMapper.Dynamic dynamic;
@@ -262,10 +241,7 @@ public abstract class DocumentParserContext {
         Set<String> ignoreFields,
         List<IgnoredSourceFieldMapper.NameValue> ignoredFieldValues,
         Scope currentScope,
-        Map<String, List<Mapper.Builder>> dynamicMappers,
-        Map<String, ObjectMapper.Builder> dynamicObjectMappers,
-        Map<String, Mapper> builtDynamicMappers,
-        Map<String, List<RuntimeField>> dynamicRuntimeFields,
+        DynamicMappingUpdateBuilder dynamicUpdates,
         String id,
         Field version,
         SeqNoFieldMapper.SequenceIDFields seqID,
@@ -275,13 +251,13 @@ public abstract class DocumentParserContext {
         Set<String> fieldsAppliedFromTemplates,
         Set<String> mappingCopyToFields,
         Set<String> copyToFields,
-        DynamicMapperSize dynamicMapperSize,
         ObjectArrayElementCounter objectArrayElementCounter,
         boolean recordedSource,
         Set<String> singleValuedFields,
         Map<String, BytesRef> pendingMultiValueViolations,
-        NewFieldsBudget dynamicFieldBudget
+        ParseFieldLimits parseFieldLimits
     ) {
+        this.parseFieldLimits = parseFieldLimits;
         this.mappingLookup = mappingLookup;
         this.mappingParserContext = mappingParserContext;
         this.sourceToParse = sourceToParse;
@@ -291,10 +267,7 @@ public abstract class DocumentParserContext {
         this.singleValuedFields = singleValuedFields;
         this.pendingMultiValueViolations = pendingMultiValueViolations;
         this.currentScope = currentScope;
-        this.dynamicMappers = dynamicMappers;
-        this.dynamicObjectMappers = dynamicObjectMappers;
-        this.builtDynamicMappers = builtDynamicMappers;
-        this.dynamicRuntimeFields = dynamicRuntimeFields;
+        this.dynamicUpdates = dynamicUpdates;
         this.id = id;
         this.version = version;
         this.seqID = seqID;
@@ -305,8 +278,6 @@ public abstract class DocumentParserContext {
         this.mappingCopyToFields = mappingCopyToFields;
         assert this.mappingCopyToFields == Set.copyOf(this.mappingCopyToFields); // ensure that we've been passed an ImmutableSet(12|N)
         this.copyToFields = copyToFields;
-        this.dynamicMappersSize = dynamicMapperSize;
-        this.dynamicFieldBudget = dynamicFieldBudget;
         this.objectArrayElementCounter = objectArrayElementCounter;
         this.recordedSource = recordedSource;
         this.fieldNamesFieldMapper = mappingLookup.getMapping().fieldNamesFieldMapper();
@@ -320,10 +291,7 @@ public abstract class DocumentParserContext {
             in.ignoredFields,
             in.ignoredFieldValues,
             in.currentScope,
-            in.dynamicMappers,
-            in.dynamicObjectMappers,
-            in.builtDynamicMappers,
-            in.dynamicRuntimeFields,
+            in.dynamicUpdates,
             in.id,
             in.version,
             in.seqID,
@@ -333,21 +301,12 @@ public abstract class DocumentParserContext {
             in.fieldsAppliedFromTemplates,
             in.mappingCopyToFields,
             in.copyToFields,
-            in.dynamicMappersSize,
             in.objectArrayElementCounter,
             in.recordedSource,
             in.singleValuedFields,
             in.pendingMultiValueViolations,
-            in.dynamicFieldBudget
+            in.parseFieldLimits
         );
-    }
-
-    private static NewFieldsBudget createDynamicFieldBudget(MappingLookup mappingLookup, IndexSettings indexSettings) {
-        long totalFieldsLimit = indexSettings.getMappingTotalFieldsLimit();
-        long remaining = mappingLookup.remainingFieldsUntilLimit(totalFieldsLimit);
-        return indexSettings.isIgnoreDynamicFieldsBeyondLimit()
-            ? NewFieldsBudget.dropping(remaining)
-            : NewFieldsBudget.throwing(remaining, totalFieldsLimit);
     }
 
     protected DocumentParserContext(
@@ -355,7 +314,8 @@ public abstract class DocumentParserContext {
         MappingParserContext mappingParserContext,
         SourceToParse source,
         ObjectMapper parent,
-        ObjectMapper.Dynamic dynamic
+        ObjectMapper.Dynamic dynamic,
+        Function<Map<String, Object>, MappingBuilder> mappingBuilder
     ) {
         this(
             mappingLookup,
@@ -364,10 +324,7 @@ public abstract class DocumentParserContext {
             new HashSet<>(),
             new ArrayList<>(),
             Scope.SINGLETON,
-            new HashMap<>(),
-            new HashMap<>(),
-            new HashMap<>(),
-            new HashMap<>(),
+            new DynamicMappingUpdateBuilder(mappingBuilder),
             null,
             null,
             SeqNoFieldMapper.SequenceIDFields.emptySeqID(mappingParserContext.getIndexSettings().seqNoIndexOptions()),
@@ -377,12 +334,11 @@ public abstract class DocumentParserContext {
             new HashSet<>(),
             mappingLookup.fieldTypesLookup().getCopyToDestinationFields(),
             new HashSet<>(),
-            new DynamicMapperSize(),
             new ObjectArrayElementCounter(),
             false,
             new HashSet<>(),
             new HashMap<>(),
-            createDynamicFieldBudget(mappingLookup, mappingParserContext.getIndexSettings())
+            ParseFieldLimits.forDocument(mappingLookup, mappingParserContext.getIndexSettings())
         );
     }
 
@@ -415,7 +371,7 @@ public abstract class DocumentParserContext {
     }
 
     public final MappingParserContext dynamicTemplateParserContext(DateFormatter dateFormatter) {
-        return mappingParserContext.createDynamicTemplateContext(dateFormatter);
+        return mappingParserContext.createDynamicTemplateContext(dateFormatter, parseFieldLimits);
     }
 
     public final SourceToParse sourceToParse() {
@@ -542,7 +498,7 @@ public abstract class DocumentParserContext {
     }
 
     public final boolean fieldBudgetExhausted() {
-        return dynamicFieldBudget.hasCapacityFor(1) == false;
+        return parseFieldLimits.hasCapacityForTotalFields(1) == false;
     }
 
     /**
@@ -827,93 +783,42 @@ public abstract class DocumentParserContext {
      * This can happen when dynamic is set to {@link ObjectMapper.Dynamic#TRUE} or {@link ObjectMapper.Dynamic#RUNTIME}.
      */
     public boolean addDynamicMapper(Mapper.Builder builder, String fullPath) {
-        // eagerly check object depth limit here to avoid stack overflow errors
-        if (builder instanceof ObjectMapper.Builder) {
-            mappingParserContext.checkObjectDepthLimit(fullPath);
-        }
-
-        // eagerly check field name limit here to avoid OOM errors
-        // only check fields that are not already mapped or tracked in order to avoid hitting field limit too early via double-counting
-        // note that existing fields can also receive dynamic mapping updates (e.g. constant_keyword to fix the value)
-        if (mappingLookup.getMapper(fullPath) == null
-            && mappingLookup.objectMappers().containsKey(fullPath) == false
-            && dynamicMappers.containsKey(fullPath) == false) {
-            int mapperSize = builder.getTotalFieldsCount();
-            if (dynamicFieldBudget.decrementIfPossible(mapperSize) == false) {
-                try {
-                    FallbackPostMapper.capture(this, fullPath, FallbackPostMapper.Reason.FIELD_LIMIT_EXCEEDED);
-                } catch (IOException e) {
-                    throw new IllegalArgumentException("failed to parse field [" + fullPath + " ]", e);
-                }
-                addIgnoredField(fullPath);
-                return false;
-            }
-            dynamicMappersSize.add(mapperSize);
-
-            if (indexSettings().isIgnoreDynamicFieldNamesBeyondLimit()
-                && builder.leafName().length() > indexSettings().getMappingFieldNameLengthLimit()) {
-                try {
-                    FallbackPostMapper.capture(this, fullPath, FallbackPostMapper.Reason.FIELD_NAME_TOO_LONG);
-                } catch (IOException e) {
-                    throw new IllegalArgumentException("failed to parse field [" + fullPath + "]", e);
-                }
-                addIgnoredField(fullPath);
-                return false;
-            }
-        }
-        if (builder instanceof ObjectMapper.Builder objectBuilder) {
-            dynamicObjectMappers.put(fullPath, objectBuilder);
-            // dynamic object mapper builders may have been obtained from applying a dynamic template, in which case their definition
-            // may contain sub-fields as well as sub-objects that need to be added to the mappings
-            for (Mapper.Builder childBuilder : objectBuilder.mappersBuilders) {
-                String childFullPath = fullPath.isEmpty() ? childBuilder.leafName() : fullPath + "." + childBuilder.leafName();
-                // we could potentially skip the step of adding these to the dynamic mappers, because their parent is already added to
-                // that list, and what is important is that all of the intermediate objects are added to the dynamic object mappers so that
-                // they can be looked up once sub-fields need to be added to them. For simplicity, we treat these like any other object
-                addDynamicMapper(childBuilder, childFullPath);
-            }
-        }
-
-        // TODO we may want to stop adding object mappers to the dynamic mappers list: most times they will be mapped when parsing their
-        // sub-fields (see ObjectMapper.Builder#addDynamic), which causes extra work as the two variants of the same object field
-        // will be merged together when creating the final dynamic update. The only cases where object fields need extra treatment are
-        // dynamically mapped objects when the incoming document defines no sub-fields in them:
-        // 1) by default, they would be empty containers in the mappings, is it then important to map them?
-        // 2) they can be the result of applying a dynamic template which may define sub-fields or set dynamic, enabled or subobjects.
-        dynamicMappers.computeIfAbsent(fullPath, k -> new ArrayList<>()).add(builder);
-        return true;
+        return dynamicUpdates.addMapper(builder, fullPath, this);
     }
 
-    /*
+    /**
+     * Updates the mapping of a field that already exists, and registers the change as a dynamic update
+     * <p>
+     * If the field is a multi-field, then the dynamic update also contains the parent.
+     *
+     * @param fullPath the full dotted path of the existing field
+     * @param update   lambda to make changes to the mapper's Builder
+     * @return the updated Builder
+     * @throws IllegalArgumentException if there is no field mapped at {@code fullPath}
+     */
+    public Mapper.Builder updateMapping(String fullPath, Consumer<Mapper.Builder> update) {
+        return dynamicUpdates.updateMapping(fullPath, update, this);
+    }
+
+    /**
      * Returns an approximation of the number of dynamically mapped fields and runtime fields that will be added to the mapping.
-     * This is to validate early and to fail fast during document parsing.
-     * There will be another authoritative (but more expensive) validation step when making the actual update mapping request.
-     * During the mapping update, the actual number fields is determined by counting the total number of fields of the merged mapping.
-     * Therefore, both over-counting and under-counting here is not critical.
-     * However, in order for users to get to the field limit, we should try to be as close as possible to the actual field count.
-     * If we under-count fields here, we may only know that we exceed the field limit during the mapping update.
-     * This can happen when merging the mappers for the same field results in a mapper with a larger size than the individual mappers.
-     * This leads to document rejection instead of ignoring fields above the limit
-     * if ignore_dynamic_beyond_limit is configured for the index.
-     * If we over-count the fields (for example by counting all mappers with the same name),
-     * we may reject fields earlier than necessary and before actually hitting the field limit.
      */
     int getNewFieldsSize() {
-        return dynamicMappersSize.get() + dynamicRuntimeFields.size();
+        return dynamicUpdates.newFieldsSize();
     }
 
     /**
      * @return true if either {@link #getDynamicMappers} or {@link #getDynamicRuntimeFields()} will return a non-empty result
      */
     public final boolean hasDynamicMappersOrRuntimeFields() {
-        return hasDynamicMappers() || dynamicRuntimeFields.isEmpty() == false;
+        return dynamicUpdates.hasMappersOrRuntimeFields();
     }
 
     /**
      * @return true if either {@link #getDynamicMappers} will return a non-empty mapper list
      */
     public final boolean hasDynamicMappers() {
-        return dynamicMappers.isEmpty() == false;
+        return dynamicUpdates.hasMappers();
     }
 
     /**
@@ -923,7 +828,7 @@ public abstract class DocumentParserContext {
      * to become part of the resulting dynamic mapping update.
      */
     public final List<Mapper.Builder> getDynamicMappers() {
-        return dynamicMappers.values().stream().flatMap(List::stream).toList();
+        return dynamicUpdates.allMappers();
     }
 
     /**
@@ -933,25 +838,18 @@ public abstract class DocumentParserContext {
      * @return List of Mapper.Builders or null
      */
     public final List<Mapper.Builder> getDynamicMappers(String fieldName) {
-        return dynamicMappers.get(fieldName);
+        return dynamicUpdates.mappers(fieldName);
     }
 
     /**
      * Iterates over all dynamic mapper builders, providing the full field path alongside each builder.
      */
     public final void forEachDynamicMapper(BiConsumer<String, Mapper.Builder> consumer) {
-        for (var entry : dynamicMappers.entrySet()) {
-            for (var builder : entry.getValue()) {
-                consumer.accept(entry.getKey(), builder);
-            }
-        }
+        dynamicUpdates.forEachMapper(consumer);
     }
 
     public void updateDynamicMappers(String name, List<Mapper.Builder> builders) {
-        dynamicMappers.remove(name);
-        for (Mapper.Builder builder : builders) {
-            addDynamicMapper(builder, name);
-        }
+        dynamicUpdates.replaceMappers(name, builders, this);
     }
 
     /**
@@ -962,7 +860,7 @@ public abstract class DocumentParserContext {
      * its dotted name.
      */
     final ObjectMapper.Builder getDynamicObjectBuilder(String name) {
-        return dynamicObjectMappers.get(name);
+        return dynamicUpdates.objectBuilder(name);
     }
 
     /**
@@ -1007,17 +905,7 @@ public abstract class DocumentParserContext {
      * @return the mapper, or null if the field limit was exceeded
      */
     final Mapper getDynamicMapper(Mapper.Builder builder, @Nullable Mapper preBuiltMapper, MapperBuilderContext builderContext) {
-        String fullPath = builderContext.buildFullName(builder.leafName());
-        Mapper existing = builtDynamicMappers.get(fullPath);
-        if (existing != null) {
-            return existing;
-        }
-        if (addDynamicMapper(builder, fullPath) == false) {
-            return null;
-        }
-        Mapper mapper = preBuiltMapper != null ? preBuiltMapper : builder.build(builderContext);
-        builtDynamicMappers.put(fullPath, mapper);
-        return mapper;
+        return dynamicUpdates.getMapper(builder, preBuiltMapper, builderContext, this);
     }
 
     /**
@@ -1027,14 +915,7 @@ public abstract class DocumentParserContext {
      * as runtime or indexed, but never both.
      */
     final boolean addDynamicRuntimeField(RuntimeField runtimeField) {
-        if (dynamicRuntimeFields.containsKey(runtimeField.name()) == false) {
-            if (dynamicFieldBudget.decrementIfPossible(1) == false) {
-                addIgnoredField(runtimeField.name());
-                return false;
-            }
-        }
-        dynamicRuntimeFields.computeIfAbsent(runtimeField.name(), k -> new ArrayList<>(1)).add(runtimeField);
-        return true;
+        return dynamicUpdates.addRuntimeField(runtimeField, this);
     }
 
     /**
@@ -1043,7 +924,7 @@ public abstract class DocumentParserContext {
      * or when dynamic templates specify a <code>runtime</code> section.
      */
     public final List<RuntimeField> getDynamicRuntimeFields() {
-        return dynamicRuntimeFields.values().stream().flatMap(List::stream).toList();
+        return dynamicUpdates.allRuntimeFields();
     }
 
     /**
@@ -1057,6 +938,19 @@ public abstract class DocumentParserContext {
      * {@link org.apache.lucene.index.IndexWriter#addDocuments}: children before their parent.
      */
     public abstract List<LuceneDocument> luceneDocumentsInShardIndexOrder();
+
+    /**
+     * Makes the dynamic mapping update that parsing the document requires, once parsing is finished.
+     *
+     * @return the update, or {@code null} if the document needs none
+     */
+    final DynamicMappingUpdate buildDynamicUpdate() {
+        return dynamicUpdates.build(this);
+    }
+
+    final ParseFieldLimits parseFieldLimits() {
+        return parseFieldLimits;
+    }
 
     /**
      * @return a RootObjectMapper.Builder to be used to construct a dynamic mapping update
@@ -1086,7 +980,7 @@ public abstract class DocumentParserContext {
             return this;
         }
         final LuceneDocument doc = new LuceneDocument(nestedMapper.fullPath(), doc());
-        if (indexSettings().isSliceEnabled() && SliceIndexing.SLICE_FEATURE_FLAG.isEnabled()) {
+        if (indexSettings().isSliceEnabled()) {
             final String routing = routing();
             if (routing != null) {
                 RoutingFieldMapper routingFieldMapper = (RoutingFieldMapper) getMetadataMapper(RoutingFieldMapper.NAME);

@@ -36,8 +36,8 @@ import java.util.Objects;
  * This is a surrogate logical plan that encapsulates a PromQL function invocation
  * and delegates to the PromqlFunctionRegistry for validation and ESQL function construction.
  */
-public abstract sealed class PromqlFunctionCall extends UnaryPlan implements PromqlPlan permits AcrossSeriesAggregate,
-    AcrossSeriesReduction, HistogramFunctionCall, MetadataManipulationFunction, ScalarConversionFunction, SortFunction,
+public abstract sealed class PromqlFunctionCall extends UnaryPlan implements PromqlPlan permits AbsentFunction, AcrossSeriesAggregate,
+    AcrossSeriesReduction, HistogramFunctionCall, MetadataManipulationFunction, ScalarConversionFunction, SortByLabelFunction, SortFunction,
     WithinSeriesAggregate, ValueTransformationFunction, VectorConversionFunction {
     // implements TelemetryAware {
 
@@ -139,6 +139,11 @@ public abstract sealed class PromqlFunctionCall extends UnaryPlan implements Pro
 
     public abstract FunctionType functionType();
 
+    /** Whether the result drops the metric name, as Prometheus does for most functions over each series. */
+    protected boolean dropsMetricName() {
+        return false;
+    }
+
     /**
      * {@inheritDoc}
      * <p>
@@ -160,7 +165,9 @@ public abstract sealed class PromqlFunctionCall extends UnaryPlan implements Pro
      * {@link #translate} so a new family cannot inherit this lowering by accident.
      */
     protected final IntermediateResult translateValueFunction(TranslationContext context) {
-        IntermediateResult child = context.translate(child());
+        IntermediateResult child = dropsMetricName()
+            ? context.withoutMetricName(context.withoutMetricName().translate(child()))
+            : context.translate(child());
         if (child.kind().constant) {
             return child;
         }
@@ -168,7 +175,7 @@ public abstract sealed class PromqlFunctionCall extends UnaryPlan implements Pro
         if (child() instanceof RangeSelector rangeSelector) {
             window = context.cmd().resolveRangeWindow(rangeSelector.range());
         }
-        var promqlCtx = new PromqlContext(context.time(), window, child.step(), context.configuration());
-        return context.eval(child, buildEsqlFunction(child.value(), promqlCtx));
+        var promqlCtx = new PromqlContext(context.time(), window, child.step(), context.configuration(), context.cmd().timestamp());
+        return context.eval(child, TranslationContext.emptyRangeAsNull(buildEsqlFunction(child.value(), promqlCtx), context.time()));
     }
 }

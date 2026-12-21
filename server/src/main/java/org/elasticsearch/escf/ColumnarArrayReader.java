@@ -14,31 +14,40 @@ import org.elasticsearch.sourcebatch.KeyValueReader;
 import org.elasticsearch.xcontent.Text;
 
 /**
- * An {@link ArrayReader} over an {@link EscfArrayColumn} row: a forward cursor across the
- * child sub-column's elements in {@code [start, end)}. Element values are read directly from the
- * primitive child column. Columnar arrays hold only homogeneous primitives, so {@link #nestedArray()}
- * and {@link #nestedKeyValue()} are unreachable and throw.
+ * An {@link ArrayReader} over an {@link EscfArrayColumn} row: a forward walk over the row's run of elements in the child
+ * sub-column, through a cursor over the child of its own that starts on the run's first element. The child is a dense column of a
+ * single primitive kind, so the element cursor answers every read as it would for a row of the child. Columnar arrays hold only
+ * homogeneous primitives, so {@link #nestedArray()} and {@link #nestedKeyValue()} are unreachable and throw.
  */
 final class ColumnarArrayReader implements ArrayReader {
 
-    private final EscfColumn child;
-    private final int end;
-    private int pos;
+    private final EscfColumnCursor elements;
+    private int remaining;
+    private boolean started;
 
-    ColumnarArrayReader(EscfColumn child, int start, int end) {
-        this.child = child;
-        this.end = end;
-        this.pos = start - 1;
+    /** A reader over the {@code count} elements from {@code elements}'s current row on, which it moves forward and so owns. */
+    ColumnarArrayReader(EscfColumnCursor elements, int count) {
+        this.elements = elements;
+        this.remaining = count;
     }
 
     @Override
     public boolean next() {
-        return ++pos < end;
+        if (remaining == 0) {
+            return false;
+        }
+        remaining--;
+        if (started) {
+            elements.next();
+        } else {
+            started = true;
+        }
+        return true;
     }
 
     @Override
     public byte type() {
-        return child.typeByteForPresent(pos);
+        return elements.typeByte();
     }
 
     @Override
@@ -49,37 +58,42 @@ final class ColumnarArrayReader implements ArrayReader {
 
     @Override
     public boolean booleanValue() {
-        return child.getBooleanValue(pos);
+        return elements.booleanValue();
     }
 
     @Override
     public int intValue() {
-        return child.getIntValue(pos);
+        return elements.intValue();
     }
 
     @Override
     public float floatValue() {
-        return child.getFloatValue(pos);
+        return elements.floatValue();
     }
 
     @Override
     public long longValue() {
-        return child.getLongValue(pos);
+        return elements.longValue();
     }
 
     @Override
     public double doubleValue() {
-        return child.getDoubleValue(pos);
+        return elements.doubleValue();
     }
 
     @Override
     public String stringValue() {
-        return child.getStringValue(pos).string();
+        return elements.stringValue().string();
     }
 
     @Override
     public Text textValue() {
-        return child.getStringValue(pos);
+        return elements.stringValue();
+    }
+
+    @Override
+    public int valueLength() {
+        return elements.valueLength();
     }
 
     @Override

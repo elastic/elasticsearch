@@ -194,7 +194,12 @@ public class VersionStringFieldMapperColumnarCompatibilityTests extends Abstract
         assertColumnarMatchesXContent(
             mapping(b -> b.startObject(FIELD).field("type", "version").endObject()),
             columnarSettings(),
-            batch("long digit groups", 1L, doc("d1", 1L, "{\"f\":\"1.0.999999999\"}"))
+            batch(
+                "long digit groups",
+                1L,
+                doc("d1", 1L, "{\"f\":\"1.0.999999999\"}"),
+                doc("d2", 2L, "{\"f\":\"2147483648.0.0-2147483648\"}")
+            )
         );
     }
 

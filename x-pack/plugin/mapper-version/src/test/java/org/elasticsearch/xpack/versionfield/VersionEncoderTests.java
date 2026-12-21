@@ -72,6 +72,12 @@ public class VersionEncoderTests extends ESTestCase {
         assertEquals(beyondInt, decodeVersion(encoded.bytesRef).utf8ToString());
         assertTrue(encodeVersion("2147483647.0.0").compareTo(encoded.bytesRef) < 0);
         assertTrue(encoded.bytesRef.compareTo(encodeVersion("2147483649.0.0")) < 0);
+
+        for (String version : new String[] { "1.2147483648.0", "1.0.2147483648", "1.0.0-2147483648", "1.0.0-alpha.2147483648" }) {
+            assertTrue("should be valid: " + version, VersionEncoder.encodeVersion(version).isLegal);
+            assertEquals(version, decodeVersion(encodeVersion(version)).utf8ToString());
+        }
+        assertTrue(encodeVersion("1.0.0-2147483647").compareTo(encodeVersion("1.0.0-2147483648")) < 0);
     }
 
     public void testMaxDigitGroupLength() {

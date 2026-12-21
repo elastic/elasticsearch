@@ -30,8 +30,8 @@ import static org.elasticsearch.xpack.esql.EsqlTestUtils.getFieldAttribute;
 
 /**
  * FILLNULL never fails over a column it cannot fill; it leaves the column alone and warns. These pin the exact warnings,
- * which is the only thing the user sees, and that the shape does not depend on how the columns were selected: one capped
- * summary, always.
+ * which is the only thing the user sees, and that the shape does not depend on how the columns were selected: a capped
+ * summary, with {@code DEFAULT} splitting the columns a value could still fill from the ones no value can.
  */
 public class WarnUnfillableFillNullTests extends ESTestCase {
 
@@ -150,19 +150,34 @@ public class WarnUnfillableFillNullTests extends ESTestCase {
         ensureNoWarnings();
     }
 
-    /** An unsupported column joins the one summary of the other columns left unchanged, whatever the value. */
-    public void testUnsupportedColumnIsInTheSameSummaryAsOtherUnfillableColumns() {
+    /** With an explicit value, every column left unchanged joins the one summary, whatever the reason. */
+    public void testExplicitValueKeepsEveryUnfillableColumnInOneSummary() {
         List<Attribute> output = List.of(getFieldAttribute("d", DataType.DATETIME), mayHoldValues("u"));
-
         applyRule(fillNull(integer(0), output, List.of(), true));
         assertWarnings(
             "Line -1:-1: [FILLNULL] the fill value could not be applied to the following fields, which were left unchanged: [d, u]"
         );
+    }
 
+    /**
+     * {@code DEFAULT} pairs each column with advice that fits it: {@code datetime}, {@code date_nanos}, {@code ip} and {@code version}
+     * have no default but accept an explicit value, so they are told to provide one; an unsupported column no value can fill is
+     * reported on its own without that advice. Both are still one summary each, never one warning per column.
+     */
+    public void testDefaultSplitsColumnsAValueCanFillFromThoseItCannot() {
+        List<Attribute> output = List.of(getFieldAttribute("d", DataType.DATETIME), mayHoldValues("u"));
         applyRule(fillNull(null, output, List.of(), true));
         assertWarnings(
-            "Line -1:-1: [FILLNULL] the following fields have no default fill value for their type and were left unchanged: [d, u]; "
-                + "provide an explicit value"
+            "Line -1:-1: [FILLNULL] the following fields have no default fill value for their type and were left unchanged: [d]; "
+                + "provide an explicit value",
+            "Line -1:-1: [FILLNULL] the following fields cannot be filled with any value and were left unchanged: [u]"
         );
+    }
+
+    /** When no column left unchanged could be filled by any value, {@code DEFAULT} emits only the no-value summary. */
+    public void testDefaultOnlyNeverFillableColumns() {
+        List<Attribute> output = List.of(getFieldAttribute("gp", DataType.GEO_POINT), getFieldAttribute("ct", DataType.COUNTER_LONG));
+        applyRule(fillNull(null, output, List.of(), true));
+        assertWarnings("Line -1:-1: [FILLNULL] the following fields cannot be filled with any value and were left unchanged: [gp, ct]");
     }
 }

@@ -1483,6 +1483,12 @@ public class EsqlCapabilities {
         EXEMPLARS_SETTING_RELEASE,
 
         /**
+         * An exemplars query returns the document of an exemplar in the {@code exemplar_source} column, and no longer in
+         * {@code _source}.
+         */
+        EXEMPLARS_EXEMPLAR_SOURCE_COLUMN,
+
+        /**
          * Are the {@code documents_found} and {@code values_loaded} fields available
          * in the response and profile?
          */
@@ -4707,6 +4713,14 @@ public class EsqlCapabilities {
          * See <a href="https://github.com/elastic/elasticsearch/issues/167575">#167575</a>.
          */
         FILLNULL_REPORTS_UNSUPPORTED_COLUMNS(FILLNULL.isEnabled()),
+
+        /**
+         * {@code FILLNULL DEFAULT} only advises "provide an explicit value" for a column a value could still fill ({@code datetime},
+         * {@code date_nanos}, {@code ip}, {@code version}). A column no value can fill - an unsupported or {@code null}-typed column,
+         * a spatial type, a range, a histogram, a counter or {@code aggregate_metric_double} - is reported in a separate warning
+         * without that advice. See <a href="https://github.com/elastic/elasticsearch/issues/170261">#170261</a>.
+         */
+        FILLNULL_DEFAULT_ADVICE_ONLY_WHEN_FILLABLE(FILLNULL.isEnabled()),
 
         /**
          * {@link org.elasticsearch.xpack.esql.session.IndexResolver} applies {@code -nested} on the

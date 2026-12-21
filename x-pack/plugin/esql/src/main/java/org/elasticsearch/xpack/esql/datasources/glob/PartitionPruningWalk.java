@@ -981,9 +981,18 @@ final class PartitionPruningWalk {
             if (role.isPlaceholder() == false) {
                 return;
             }
-            String key = role.name();
             for (StoragePath sub : peekChildren.directories()) {
-                seenValues.computeIfAbsent(key, k -> new ArrayList<>()).add(role.decodedFolder(sub.objectName()));
+                String folderName = sub.objectName();
+                if (role.matchesGlobPrefix(folderName) == false) {
+                    continue;
+                }
+                List<Map.Entry<String, String>> extracted = role.extractValues(folderName);
+                if (extracted == null) {
+                    continue;
+                }
+                for (Map.Entry<String, String> entry : extracted) {
+                    seenValues.computeIfAbsent(entry.getKey(), k -> new ArrayList<>()).add(entry.getValue());
+                }
             }
             return;
         }
@@ -2452,7 +2461,7 @@ final class PartitionPruningWalk {
         private String frontierKey() {
             if (templateLayout != null && walkLevel < templateLayout.depth()) {
                 WalkLayout.Level role = templateLayout.level(walkLevel);
-                return role.isPlaceholder() ? role.name() : role.literal();
+                return role.isPlaceholder() ? String.join(",", role.names()) : role.literal();
             }
             if (dirs.isEmpty() == false) {
                 String key = PartitionValueMatcher.folderKey(dirs.get(0).objectName());
@@ -2630,7 +2639,7 @@ final class PartitionPruningWalk {
                     return false;
                 }
                 WalkLayout.Level role = templateLayout.level(walkLevel);
-                return role.isPlaceholder() && declaredTypes.containsKey(role.name());
+                return role.isPlaceholder() && declaredTypes.keySet().containsAll(role.names());
             }
             if (walkLevel >= pinnedGlobLevelKeys.length || level.levelKeys.isEmpty()) {
                 return false;
@@ -2787,7 +2796,11 @@ final class PartitionPruningWalk {
                     return WalkDiagnostics.StopReason.LIST_CHILDREN_UNSUPPORTED;
                 }
                 for (StoragePath sub : children.directories()) {
-                    if (role.isLiteral() == false || role.literal().equals(sub.objectName())) {
+                    if (role.isLiteral()) {
+                        if (role.literal().equals(sub.objectName())) {
+                            next.add(sub);
+                        }
+                    } else if (role.matchesGlobPrefix(sub.objectName())) {
                         next.add(sub);
                     }
                 }
@@ -3010,10 +3023,11 @@ final class PartitionPruningWalk {
         * returns {@link ClassifiedLevel#withdrawn} so the walk withdraws rather than binding the next folder.
         */
         private ClassifiedLevel classifyListed(StorageChildren[] listed) {
+            record ShapedBinding(int dirIdx, String value) {}
             int listedDirs = dirs.size();
             List<StoragePath> shapedDirs = new ArrayList<>();
-            List<String> shapedKeys = new ArrayList<>();
-            List<String> shapedValues = new ArrayList<>();
+            Map<String, List<ShapedBinding>> byKey = new LinkedHashMap<>();
+            List<List<String>> dirKeys = new ArrayList<>();
             List<StoragePath> next = new ArrayList<>();
             List<StorageEntry> levelFiles = new ArrayList<>();
             boolean withdraw = false;
@@ -3033,9 +3047,23 @@ final class PartitionPruningWalk {
                             return ClassifiedLevel.withdrawn(listedDirs, levelFiles);
                         }
                         if (role.isPlaceholder()) {
+                            if (role.matchesGlobPrefix(name) == false) {
+                                continue;
+                            }
+                            List<Map.Entry<String, String>> extracted = role.extractValues(name);
+                            if (extracted == null) {
+                                // Composite mismatch (e.g. dt=bad or _temporary under *): keep in next so
+                                // files inside still reach detection and null-bind safely.
+                                next.add(sub);
+                                continue;
+                            }
+                            int dirIdx = shapedDirs.size();
                             shapedDirs.add(sub);
-                            shapedKeys.add(role.name());
-                            shapedValues.add(role.decodedFolder(name));
+                            for (Map.Entry<String, String> entry : extracted) {
+                                byKey.computeIfAbsent(entry.getKey(), k -> new ArrayList<>())
+                                    .add(new ShapedBinding(dirIdx, entry.getValue()));
+                            }
+                            dirKeys.add(role.names());
                         } else if (role.isLiteral()) {
                             if (role.literal().equals(name)) {
                                 next.add(sub);
@@ -3066,9 +3094,11 @@ final class PartitionPruningWalk {
                         if (key == null) {
                             next.add(sub);
                         } else {
+                            int dirIdx = shapedDirs.size();
                             shapedDirs.add(sub);
-                            shapedKeys.add(key);
-                            shapedValues.add(PartitionValueMatcher.folderValue(name));
+                            byKey.computeIfAbsent(key, k -> new ArrayList<>())
+                                .add(new ShapedBinding(dirIdx, PartitionValueMatcher.folderValue(name)));
+                            dirKeys.add(List.of(key));
                         }
                     }
                 }
@@ -3080,15 +3110,12 @@ final class PartitionPruningWalk {
             }
             boolean hintedLevel = false;
             boolean newKeyLevel = false;
-            Map<String, List<Integer>> byKey = new LinkedHashMap<>();
-            for (int i = 0; i < shapedKeys.size(); i++) {
-                byKey.computeIfAbsent(shapedKeys.get(i), k -> new ArrayList<>()).add(i);
-            }
-            for (Map.Entry<String, List<Integer>> group : byKey.entrySet()) {
+            for (Map.Entry<String, List<ShapedBinding>> group : byKey.entrySet()) {
                 String key = group.getKey();
-                List<String> values = new ArrayList<>(group.getValue().size());
-                for (int i : group.getValue()) {
-                    values.add(shapedValues.get(i));
+                List<ShapedBinding> bindingsForKey = group.getValue();
+                List<String> values = new ArrayList<>(bindingsForKey.size());
+                for (ShapedBinding binding : bindingsForKey) {
+                    values.add(binding.value());
                 }
                 seenValues.computeIfAbsent(key, k -> new ArrayList<>()).addAll(values);
                 if (seenKeys.add(key) == false) {
@@ -3108,7 +3135,7 @@ final class PartitionPruningWalk {
                 boolean anyMiss = false;
                 for (int j = 0; j < matches.length; j++) {
                     if (matches[j] == false) {
-                        keep[group.getValue().get(j)] = false;
+                        keep[bindingsForKey.get(j).dirIdx()] = false;
                         prunedColumns.add(key);
                         anyMiss = true;
                     }
@@ -3128,15 +3155,17 @@ final class PartitionPruningWalk {
                         : PartitionValueMatcher.pathBindings(shapedDirs.get(i).path());
                     if (folderRange.mayContain(bindings) == false) {
                         keep[i] = false;
-                        prunedColumns.add(shapedKeys.get(i));
-                        unprunedHintedKeys.remove(shapedKeys.get(i));
+                        for (String key : dirKeys.get(i)) {
+                            prunedColumns.add(key);
+                            unprunedHintedKeys.remove(key);
+                        }
                     }
                 }
             }
             Set<String> survivorKeys = new HashSet<>();
             for (int i = 0; i < keep.length; i++) {
                 if (keep[i]) {
-                    survivorKeys.add(shapedKeys.get(i));
+                    survivorKeys.addAll(dirKeys.get(i));
                 }
             }
             return new ClassifiedLevel(

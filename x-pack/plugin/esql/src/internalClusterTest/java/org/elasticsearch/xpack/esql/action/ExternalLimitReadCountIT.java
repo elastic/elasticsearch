@@ -942,11 +942,11 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
     }
 
     /**
-     * Multi-node adaptive {@code external_paged_reducers} over Parquet: {@code STATS} uses the
-     * coordinator {@code ExternalSplitBroker} to page listings while {@code TopN} ({@code SORT | LIMIT})
-     * stays eager, both matching eager query results.
+     * Multi-node adaptive {@code external_paged_reducers} over Parquet: both {@code STATS} and
+     * {@code TopN} ({@code SORT | LIMIT}) use the coordinator {@code ExternalSplitBroker} to page
+     * cold listings, reuse warm EOF-promoted listings with 0 LISTs, and match eager query results.
      */
-    public void testMultiNodeAdaptiveParquetStatsPagesAndTopNStaysEager() throws Exception {
+    public void testMultiNodeAdaptiveParquetStatsAndTopNPageListings() throws Exception {
         assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
         internalCluster().ensureAtLeastNumDataNodes(2);
         String pagedStatsDataset = registerParquetValDataset("adaptive_multinode_pq_stats", 4, 2, 1, f -> f % 2 == 0);
@@ -984,7 +984,15 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
         try (EsqlQueryResponse r = query(coordinator, "FROM " + adaptiveTopNDataset + " | SORT id, val | LIMIT 2", adaptive)) {
             adaptiveTopNRows = getValuesList(r);
         }
-        assertThat("multi-node adaptive Parquet TopN must stay eager", CountingStorageProvider.listingPages(), equalTo(0L));
+        assertThat("multi-node adaptive Parquet TopN must page listings", CountingStorageProvider.listingPages(), equalTo(2L));
+
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(2);
+        try (EsqlQueryResponse r = query(coordinator, "FROM " + adaptiveTopNDataset + " | SORT id, val | LIMIT 2", adaptive)) {
+            assertThat(getValuesList(r), equalTo(adaptiveTopNRows));
+        }
+        assertThat("warm repeat multi-node adaptive Parquet TopN must pay 0 LISTs", CountingStorageProvider.listingPasses(), equalTo(0L));
+        assertThat(CountingStorageProvider.listingPages(), equalTo(0L));
 
         CountingStorageProvider.reset();
         CountingStorageProvider.listPageSize(2);

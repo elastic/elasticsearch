@@ -13,9 +13,12 @@ import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Single source of truth for the declared-schema logical&rarr;physical column rename ({@code path}).
@@ -41,6 +44,18 @@ public final class PhysicalNames {
             return logicalName;
         }
         return renames.getOrDefault(logicalName, logicalName);
+    }
+
+    /** Physicalize a set of logical column names, preserving iteration order. Returns the input if no renames. */
+    public static Set<String> translateColumnNames(Set<String> logicalNames, Map<String, String> renames) {
+        if (renames == null || renames.isEmpty() || logicalNames == null || logicalNames.isEmpty()) {
+            return logicalNames;
+        }
+        LinkedHashSet<String> out = new LinkedHashSet<>(logicalNames.size());
+        for (String name : logicalNames) {
+            out.add(translate(name, renames));
+        }
+        return Collections.unmodifiableSet(out);
     }
 
     /** Physicalize a list of projected column names (order and cardinality preserved). Returns the input if no renames. */

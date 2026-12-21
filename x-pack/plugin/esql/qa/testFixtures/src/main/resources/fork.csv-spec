@@ -1609,8 +1609,6 @@ book_no:keyword | _score:double | _fork:keyword
 
 // The grouping has the name of the column that it reads, and another type, in both branches.
 forkBranchesWithInlineStatsGroupingOfAnotherTypeThanTheColumnItReads
-required_capability: fork_v9
-required_capability: inline_stats
 required_capability: inline_stats_fix_grouping_named_like_a_column_it_reads
 
 FROM employees

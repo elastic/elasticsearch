@@ -2516,8 +2516,6 @@ c:long | _fork:keyword
 
 // The grouping has the name of the column that it reads, and another type.
 subqueryInFromWithInlineStatsGroupingOfAnotherTypeThanTheColumnItReads
-required_capability: subquery_in_from_command
-required_capability: inline_stats
 required_capability: inline_stats_fix_grouping_named_like_a_column_it_reads
 
 FROM employees, (FROM employees

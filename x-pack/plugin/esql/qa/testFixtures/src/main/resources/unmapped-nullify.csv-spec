@@ -2244,7 +2244,6 @@ message:keyword | language_code:null | language_name:keyword
 // An INLINE STATS grouping alias named like the unmapped field that its definition reads. The field in the definition is an input
 // field, which is nullified, and the aggregate of that name is over the grouping.
 nullifyInlineStatsGroupingAliasOfTheUnmappedFieldItReads
-required_capability: optional_fields_nullify_tech_preview
 required_capability: optional_fields_fix_inline_stats_grouping_alias_of_unmapped_field
 
 SET unmapped_fields="nullify"\;
@@ -2262,9 +2261,7 @@ Connected to 10.1.0.1! | 7      | null      | null
 
 // The grouping has another type than the nullified field of the same name that it reads.
 nullifyInlineStatsGroupingAliasOfAnotherTypeThanTheUnmappedFieldItReads
-required_capability: optional_fields_nullify_tech_preview
 required_capability: optional_fields_fix_inline_stats_grouping_alias_of_unmapped_field
-required_capability: inline_stats_fix_grouping_named_like_a_column_it_reads
 
 SET unmapped_fields="nullify"\;
 FROM partial_mapping_sample_data

@@ -6359,7 +6359,6 @@ ca:long | cz:long | mm:integer
 
 // The grouping has the name of the column that it reads, and another type.
 groupingOfAnotherTypeThanTheColumnOfTheSameNameItReads
-required_capability: inline_stats
 required_capability: inline_stats_fix_grouping_named_like_a_column_it_reads
 
 FROM employees
@@ -6395,7 +6394,6 @@ emp_no:integer | first_name:keyword | c:long | m:keyword
 
 // One grouping changes the type of the column of its name, and another grouping reads that column.
 groupingReadsTheColumnThatAnotherGroupingOfItsNameChangesTheTypeOf
-required_capability: inline_stats
 required_capability: inline_stats_fix_grouping_named_like_a_column_it_reads
 
 FROM employees
@@ -6413,7 +6411,6 @@ emp_no:integer | salary:keyword | s2:integer | c:long
 
 // Nothing after the INLINE STATS refers to the grouping that has another type than the column of its name.
 groupingOfAnotherTypeThanTheColumnOfTheSameNameItReadsAtTheEnd
-required_capability: inline_stats
 required_capability: inline_stats_fix_grouping_named_like_a_column_it_reads
 
 FROM employees

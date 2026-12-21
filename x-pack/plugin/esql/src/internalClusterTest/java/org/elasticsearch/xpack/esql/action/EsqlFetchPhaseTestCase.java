@@ -765,6 +765,39 @@ public abstract class EsqlFetchPhaseTestCase extends AbstractEsqlIntegTestCase {
         assertFetchedOnly(run, "content");
     }
 
+    /**
+     * A {@code FIRST} under another name than its field. The fetch loads {@code payload} for the column {@code name}, and an
+     * {@code EVAL} after the cut adds a column named {@code payload}, which must not hide it.
+     */
+    public void testAStatsByDocumentFetchesAFirstUnderAnotherName() {
+        assumeQuerySnapshot();
+        Run run = runBoth(
+            "FROM "
+                + indexName
+                + " METADATA _id, _index"
+                + " | FORK (WHERE unique_sort % 2 == 0 | SORT unique_sort DESC | LIMIT 3)"
+                + " (WHERE unique_sort % 3 == 0 | SORT unique_sort DESC | LIMIT 3)"
+                + " | STATS name = FIRST(payload, null), unique_sort = MAX(unique_sort) BY _id, _index"
+                + " | SORT unique_sort DESC"
+                + " | LIMIT 4"
+                + " | EVAL payload = TO_UPPER(name)"
+                + " | KEEP unique_sort, name, payload"
+        );
+        assertThat(
+            run.rows(),
+            equalTo(
+                List.of(
+                    List.of(63L, "payload-63", "PAYLOAD-63"),
+                    List.of(62L, "payload-62", "PAYLOAD-62"),
+                    List.of(60L, "payload-60", "PAYLOAD-60"),
+                    List.of(58L, "payload-58", "PAYLOAD-58")
+                )
+            )
+        );
+        assertFetched(run, 4);
+        assertFetchedOnly(run, "payload");
+    }
+
     public void testFetchesTheSyntheticSource() {
         String index = indexName + "_synthetic";
         assertAcked(

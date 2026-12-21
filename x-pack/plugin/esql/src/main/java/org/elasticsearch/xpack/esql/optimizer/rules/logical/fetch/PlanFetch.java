@@ -47,7 +47,6 @@ import org.elasticsearch.xpack.esql.plan.logical.PipelineBreaker;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.TopN;
 import org.elasticsearch.xpack.esql.plan.logical.UnaryPlan;
-import org.elasticsearch.xpack.esql.plan.logical.fuse.FuseScoreEval;
 import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
 import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.elasticsearch.xpack.esql.plugin.EsqlFlags.FetchPhaseMode;
@@ -217,8 +216,8 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
      * @param relation     the relation that authorizes the fetch: the one whose output holds {@code doc}, or the one of
      *                     the first branch of a {@code FORK}, since every branch reads the same indices
      * @param eager        the columns of the cut that keep crossing the exchange as values
-     * @param fetched      the columns the fetch loads, each under the id of the column of the cut it replaces, unless
-     *                     {@code relabeled} replaces it
+     * @param fetched      the columns the fetch loads, each under the id and the name of the column of the cut it replaces,
+     *                     see {@link #standingFor}
      * @param relabeled    columns computed from the fetched ones right after the fetch, under the ids of the columns of
      *                     the cut they replace. Each takes the name of a fetched column, and hides it.
      * @param fromAFork    whether the rows of the cut come from the branches of a {@code FORK}
@@ -307,10 +306,12 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
             beforeTheCut.add(unary);
             leaf = unary.child();
         }
+        // an aggregation whose groups are documents keeps the first _doc of each group, see carryDocs
+        Aggregate byDocument = aggregationByDocument(beforeTheCut);
         if (leaf instanceof Fork fork) {
             // one _doc reaches the cut from the merge, see carryDocs
             assert docs.size() == 1 : "several [_doc] reach the cut: " + docs;
-            return mergeShape(plan, cut, beforeTheCut, fork, input, docs.getFirst(), minimumVersion, configuration);
+            return mergeShape(plan, cut, beforeTheCut, byDocument, fork, input, docs.getFirst(), minimumVersion, configuration);
         }
         for (UnaryPlan command : beforeTheCut) {
             if (isSupportedBeforeCut(command) == false) {
@@ -366,7 +367,7 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
      * <p>
      * The commands between the merge and the cut run on the coordinator, so they must keep the tie of each row to its
      * document, see {@link #carriesDocOnTheCoordinator}. One aggregation whose groups are documents may run there too,
-     * see {@link #groupsByDocument}, with {@link FuseScoreEval} below it. Each branch must look like a plan the fetch
+     * see {@link #aggregationByDocument}. Each branch must look like a plan the fetch
      * phase supports on its own: a projection on top, then commands a detached {@code _doc} passes through, then a cut
      * and, below it, the commands and the relation of {@link #shape}. One fetch loads the documents of every branch, so
      * every branch must read the same indices.
@@ -386,6 +387,7 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
      * both, and the aggregation by document drops the aggregates that read them.
      *
      * @param beforeTheCut  the commands between the cut and the merge, from the cut down
+     * @param byDocument    the aggregation by document among them, or {@code null}, see {@link #aggregationByDocument}
      * @param input         the input of the cut, carrying {@code doc} through the merge, see {@link #carryDocs}
      * @param doc           the {@code _doc} column that reaches the cut
      * @param configuration the configuration of the query, which the functions the rule adds take
@@ -394,6 +396,7 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
         LogicalPlan plan,
         UnaryPlan cut,
         List<UnaryPlan> beforeTheCut,
+        @Nullable Aggregate byDocument,
         Fork fork,
         LogicalPlan input,
         Attribute doc,
@@ -406,16 +409,8 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
         if (minimumVersion.supports(SNAPSHOT_MINIMUM) == false) {
             return new Declined("a node of the cluster can't fetch from the query's snapshot");
         }
-        Aggregate byDocument = null;
         for (UnaryPlan command : beforeTheCut) {
-            if (byDocument == null && command instanceof Aggregate aggregate && groupsByDocument(aggregate)) {
-                byDocument = aggregate;
-                continue;
-            }
-            // FuseScoreEval scores each row again and keeps it, so _doc passes through it. It belongs to FUSE, which
-            // DocPreserving leaves out, so it counts only below the aggregation by document
-            boolean scoresTheDocuments = byDocument != null && command instanceof FuseScoreEval;
-            if (scoresTheDocuments == false && carriesDocOnTheCoordinator(command) == false) {
+            if (command != byDocument && carriesDocOnTheCoordinator(command) == false) {
                 return new Declined("[" + command.nodeName() + "] runs between the cut and the [FORK]");
             }
         }
@@ -472,21 +467,26 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
             if (replaced == null || requiredAfterTheCut.contains(replaced) == false) {
                 dropped.add(position);
                 droppedColumns.add(merged);
-            } else if (replaced.dataType() == column.dataType()) {
-                dropped.add(position);
-                droppedColumns.add(merged);
-                fetched.add(column.withId(replaced.id()));
-            } else if (column.dataType() == DataType.TEXT && replaced.dataType() == DataType.KEYWORD) {
-                // FIRST returns keyword for a text field. TO_STRING passes the values of the fetched text column on as they are.
-                Attribute text = column.withId(new NameId());
-                dropped.add(position);
-                droppedColumns.add(merged);
-                fetched.add(text);
-                ToString keyword = new ToString(replaced.source(), text, configuration);
-                relabeled.add(new Alias(replaced.source(), replaced.name(), keyword, replaced.id()));
-            } else {
+                continue;
+            }
+            // FIRST returns keyword for a text field. TO_STRING passes the values of the fetched text column on as they are.
+            boolean relabel = column.dataType() == DataType.TEXT && replaced.dataType() == DataType.KEYWORD;
+            if (relabel == false && replaced.dataType() != column.dataType()) {
                 assert false : "[" + replaced + "] stands for [" + column + "] with another type";
                 eager.add(merged);
+                continue;
+            }
+            Attribute standing = standingFor(column, replaced, relabel ? new NameId() : replaced.id());
+            if (standing == null) {
+                eager.add(merged);
+                continue;
+            }
+            dropped.add(position);
+            droppedColumns.add(merged);
+            fetched.add(standing);
+            if (relabel) {
+                ToString keyword = new ToString(replaced.source(), standing, configuration);
+                relabeled.add(new Alias(replaced.source(), replaced.name(), keyword, replaced.id()));
             }
         }
         if (fetched.isEmpty()) {
@@ -496,6 +496,38 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
         LogicalPlan narrowed = input.transformUp(Fork.class, carried -> withoutColumns(carried, dropped))
             .transformUp(Aggregate.class, aggregate -> withoutTheAggregatesOf(aggregate, notMerged));
         return new Candidate(cut, cut.replaceChild(narrowed), doc, relation, eager, fetched, relabeled, true);
+    }
+
+    /**
+     * {@code column}, the field a fetch loads, under the name of the aggregate {@code replaced} that it stands for and the
+     * given id, or {@code null} if it can't carry another name.
+     * <p>
+     * A plan merges the columns a command adds with the ones of its input by name. A fetched column that kept the name
+     * of its field would vanish behind a command after the fetch that adds a column of that name, like
+     * {@code EVAL first_name = ...} after {@code STATS name = FIRST(first_name, null)}. Under the name of its aggregate
+     * it can only clash with the columns of the aggregation itself, whose names are unique.
+     * <p>
+     * A field attribute carries another name as a synthetic one, which keeps loading its own field, see
+     * {@link FieldAttribute#fieldName}. A metadata column is known by its name, so it keeps it.
+     */
+    @Nullable
+    private static Attribute standingFor(Attribute column, Attribute replaced, NameId id) {
+        if (column.name().equals(replaced.name())) {
+            return column.withId(id);
+        }
+        if (column instanceof FieldAttribute field && field.getClass() == FieldAttribute.class) {
+            return new FieldAttribute(
+                field.source(),
+                field.parentName(),
+                field.qualifier(),
+                replaced.name(),
+                field.field(),
+                field.nullable(),
+                id,
+                true
+            );
+        }
+        return null;
     }
 
     /**
@@ -764,13 +796,31 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
     }
 
     /**
+     * The first aggregation among {@code commands} whose groups are documents, see {@link #groupsByDocument}, or
+     * {@code null}. It passes the first {@code _doc} of each group on, see {@link #carryDocs}, so the merge of a
+     * {@code FORK} may run below it, see {@link #mergeShape}. Over a plain relation it still runs before the cut, which
+     * {@link #isSupportedBeforeCut} declines.
+     */
+    @Nullable
+    private static Aggregate aggregationByDocument(List<UnaryPlan> commands) {
+        for (UnaryPlan command : commands) {
+            if (command instanceof Aggregate aggregate && groupsByDocument(aggregate)) {
+                return aggregate;
+            }
+        }
+        return null;
+    }
+
+    /**
      * Whether every group of {@code aggregate} is one document: it groups by the {@code _id} and the {@code _index} of
      * the documents its rows come from, and by nothing else. A key that can hold several values, like
      * {@code FUSE KEY BY _id, _index, tags}, gives a row several groups, which {@link FirstDocId} can't take. Only a
      * plain {@link Aggregate} counts, not a subclass like the one of {@code TS}.
      * <p>
-     * Custom routing can put one {@code _id} on two shards of an index. Their group then holds two documents, and
-     * {@link FirstDocId} keeps one of them, as the {@code FIRST} of each column keeps a value of either.
+     * Like {@code FUSE}, which documents that its key columns must be unique, this assumes that {@code _id} and
+     * {@code _index} name one document. Custom routing can put one {@code _id} on two shards of an index. Their group
+     * then holds two documents. The eager plan takes each column from whichever document has a value, so the row can mix
+     * the two. {@link FirstDocId} keeps one document, and the fetch loads every column from it.
      */
     private static boolean groupsByDocument(Aggregate aggregate) {
         if (aggregate.getClass() != Aggregate.class) {

@@ -893,8 +893,8 @@ public class PlanFetchTests extends ESTestCase {
     }
 
     /**
-     * The fetch loads a column under the id of the {@code FIRST} it replaces, whatever the name of that {@code FIRST}. The
-     * query returns the names it returns without the fetch.
+     * The fetch loads a column under the id and the name of the {@code FIRST} it replaces, whatever the name of its field.
+     * The query returns the names it returns without the fetch.
      */
     public void testAFirstUnderAnotherNameIsFetched() {
         assumeQuerySnapshot();
@@ -904,8 +904,44 @@ public class PlanFetchTests extends ESTestCase {
             + " | SORT salary DESC | LIMIT 10 | KEEP name, salary";
         PhysicalPlan plan = plan(query);
         FetchExec fetch = single(plan, FetchExec.class);
-        assertThat(names(fetch.fetchedAttributes()), equalTo(List.of("first_name")));
+        assertThat(names(fetch.fetchedAttributes()), equalTo(List.of("name")));
+        // the synthetic column still loads its own field
+        assertThat(as(fetch.fetchedAttributes().getFirst(), FieldAttribute.class).fieldName().string(), equalTo("first_name"));
         assertThat(namesAndTypes(plan.output()), equalTo(List.of("name:KEYWORD", "salary:INTEGER")));
+        assertThat(namesAndTypes(plan.output()), equalTo(namesAndTypes(plan(query, DISABLED).output())));
+    }
+
+    /**
+     * The relabel of a fetched {@code text} column names its alias after the {@code FIRST} it replaces. A column the fetch
+     * loads for another {@code FIRST} is known by the name of that {@code FIRST}, not by the name of its field, so the
+     * alias must not hide it.
+     */
+    public void testARelabeledTextColumnDoesNotHideAFetchedColumnOfTheSameFieldName() {
+        assumeQuerySnapshot();
+        String query = "FROM books METADATA _id, _index"
+            + " | FORK (WHERE year > 1900 | SORT year DESC | LIMIT 50) (WHERE year < 2000 | SORT year DESC | LIMIT 50)"
+            + " | STATS book_no = FIRST(title, null), number = FIRST(book_no, null) BY _id, _index"
+            + " | SORT _id | LIMIT 10 | KEEP book_no, number";
+        PhysicalPlan plan = plan(books(), query);
+        FetchExec fetch = single(plan, FetchExec.class);
+        assertThat(namesAndTypes(fetch.fetchedAttributes()), containsInAnyOrder("book_no:TEXT", "number:KEYWORD"));
+        assertThat(namesAndTypes(plan.output()), equalTo(List.of("book_no:KEYWORD", "number:KEYWORD")));
+        assertThat(
+            namesAndTypes(plan.output()),
+            equalTo(namesAndTypes(plan(books(), query, DISABLED, configuration(Settings.EMPTY)).output()))
+        );
+    }
+
+    /** A command after the cut that adds a column named like the field of a fetched {@code FIRST} must not hide that {@code FIRST}. */
+    public void testAnEvalAfterTheCutDoesNotHideAFetchedColumnWithTheNameOfItsField() {
+        assumeQuerySnapshot();
+        String query = "FROM employees METADATA _id, _index"
+            + FORK_BRANCHES
+            + " | STATS name = FIRST(first_name, null), salary = MAX(salary) BY _id, _index"
+            + " | SORT salary DESC | LIMIT 10 | EVAL first_name = TO_UPPER(name) | KEEP name, first_name, salary";
+        PhysicalPlan plan = plan(query);
+        single(plan, FetchExec.class);
+        assertThat(namesAndTypes(plan.output()), equalTo(List.of("name:KEYWORD", "first_name:KEYWORD", "salary:INTEGER")));
         assertThat(namesAndTypes(plan.output()), equalTo(namesAndTypes(plan(query, DISABLED).output())));
     }
 

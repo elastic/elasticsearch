@@ -86,25 +86,32 @@ public class StoreUsageAction extends ActionType<ActionResponse.Empty> {
 
     /**
      * Usage record for persistence.
+     * <p>
+     * Contract for producers (REST validation holds Kibana to the same): a resend keeps its id, usage timestamp and sub-type,
+     * and sub-types are low cardinality. Load-bearing with compaction (9.8): the sub-type is a compaction key, and a resend
+     * under a changed sub-type or timestamp whose original was already compacted is counted twice.
      *
      * @param type usage type
+     * @param subType optional sub-type breaking down usage within its type, absent on most records; must be low cardinality
      * @param id deduplication id; prefixed with type by the REST api; otherwise obligation of the producer
      * @param usageTimestamp usage timestamp
      * @param quantity metered quantity
      */
-    public record UsageRecord(String type, String id, Instant usageTimestamp, long quantity) {
+    public record UsageRecord(String type, @Nullable String subType, String id, Instant usageTimestamp, long quantity) {
 
         /** The longest id. Ids are ASCII: one byte per char. */
         public static final int MAX_ID_LENGTH = IndexRequest.MAX_DOCUMENT_ID_LENGTH_IN_BYTES;
 
-        /** The longest type: a keyword term over Lucene's limit fails the document. Types are ASCII: one byte per char. */
+        /** The longest type and sub-type: a keyword term over Lucene's limit fails the document. Both are ASCII: one byte per char. */
         public static final int MAX_TYPE_LENGTH = IndexWriter.MAX_TERM_LENGTH;
 
         /** What makes a record unindexable. */
         public enum Violation {
             EMPTY_ID("id must not be empty"),
             ID_TOO_LONG("id must not exceed " + MAX_ID_LENGTH + " characters"),
-            TYPE_TOO_LONG("type must not exceed " + MAX_TYPE_LENGTH + " characters");
+            TYPE_TOO_LONG("type must not exceed " + MAX_TYPE_LENGTH + " characters"),
+            EMPTY_SUB_TYPE("sub_type must not be empty if present"),
+            SUB_TYPE_TOO_LONG("sub_type must not exceed " + MAX_TYPE_LENGTH + " characters");
 
             private final String description;
 
@@ -126,12 +133,21 @@ public class StoreUsageAction extends ActionType<ActionResponse.Empty> {
         @Nullable
         public Violation violation() {
             assert isAscii(type, true) : "type must be printable ASCII";
+            assert subType == null || isAscii(subType, true) : "sub_type must be printable ASCII";
             assert isAscii(id, false) : "id must be ASCII";
             if (id.isEmpty()) {
                 return Violation.EMPTY_ID;
             }
             if (type.length() > MAX_TYPE_LENGTH) {
                 return Violation.TYPE_TOO_LONG;
+            }
+            if (subType != null) {
+                if (subType.isEmpty()) {
+                    return Violation.EMPTY_SUB_TYPE;
+                }
+                if (subType.length() > MAX_TYPE_LENGTH) {
+                    return Violation.SUB_TYPE_TOO_LONG;
+                }
             }
             if (id.length() > MAX_ID_LENGTH) {
                 return Violation.ID_TOO_LONG;

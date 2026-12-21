@@ -20,6 +20,7 @@ Though, only the commonly used subset of the v1 schema is supported, unknown fie
 | `usage_timestamp` | **required** |
 | `creation_timestamp` | **required**, but discarded |
 | `usage.[type, quantity]` | **required** |
+| `usage.sub_type` | optional, **stored**: breaks down usage within its type, must be low cardinality |
 | `usage.[metadata.*]` | optional, discarded |
 | `source.[id, instance_group_id]` | **required**, but discarded |
 | `source.[account, provider, region, metadata.*]` | optional, discarded |
@@ -46,9 +47,12 @@ The batch is all or nothing: a single invalid record fails the whole batch with 
 - at most 1000 records per request
 - unknown fields are rejected
 - `id` and `usage.type`: non-empty, printable ASCII only, combined at most 511 chars
+- `usage.sub_type`: if present, non-empty and printable ASCII only
 - `usage.quantity`: an integer ≥ 0
 - `usage_timestamp` and `creation_timestamp`: RFC 3339, examples `2027-01-04T10:15:00Z` or `2027-01-04T10:15:00.123+01:00`
 - `usage_timestamp`: no more than 7 days before or 1 day after the node's current time
+
+Not validated, but a contract: a resend keeps its `id`, `usage_timestamp` and `usage.sub_type`, and sub-types are low cardinality.
 
 ### Response
 
@@ -99,16 +103,18 @@ This is a temporary workaround until a common metering system is available in 9.
 ```java
 Client meteringClient = new OriginSettingClient(client, StoreUsageAction.METERING_ORIGIN);
 List<StoreUsageAction.UsageRecord> records = List.of(
-    new StoreUsageAction.UsageRecord("esql_df", "esql_df" + ":" + nodeId + ":" + timestamp, timestamp, cpuMillis)
+    new StoreUsageAction.UsageRecord("esql_df", null, "esql_df" + ":" + nodeId + ":" + timestamp, timestamp, cpuMillis)
 );
 meteringClient.execute(StoreUsageAction.INSTANCE, new StoreUsageAction.Request(records), listener);
 ```
 
 - **Use `METERING_ORIGIN`:** without it, the call may get authorized as the current user if the thread context gets polluted
 - **Namespace your ids:** not automatically prefixed with the type, unlike REST ids; must be unique and stable across reties
+- **Keep resends identical:** a resend keeps its id, `usage_timestamp` and `sub_type`; sub-types must be low cardinality
 - **Internal callers are trusted:** no batch size, timestamp or quantity checks, invalid records get dropped with a warning in case of:
   - an empty `id`, or an `id` over 512 chars
   - a `type` exceeding the keyword term length
+  - a `sub_type` that is empty or exceeds the keyword term length (omit it as `null` instead)
 
 ### Error handling
 

@@ -92,6 +92,6 @@ public class StoreUsageOriginIT extends SecurityIntegTestCase {
     }
 
     private static StoreUsageAction.Request request() {
-        return new StoreUsageAction.Request(List.of(new StoreUsageAction.UsageRecord("workflows", randomUUID(), Instant.now(), 1)));
+        return new StoreUsageAction.Request(List.of(new StoreUsageAction.UsageRecord("workflows", null, randomUUID(), Instant.now(), 1)));
     }
 }

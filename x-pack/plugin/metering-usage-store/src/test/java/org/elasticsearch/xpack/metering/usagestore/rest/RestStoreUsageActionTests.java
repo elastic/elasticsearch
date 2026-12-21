@@ -48,16 +48,21 @@ public class RestStoreUsageActionTests extends RestActionTestCase {
         });
         FakeRestChannel channel = handle("""
             [{"id": "id-1", "usage_timestamp": "2027-03-10T11:00:00Z", "creation_timestamp": "2027-03-10T11:00:01Z",
-              "usage": {"type": "workflows", "quantity": 3}, "source": {"id": "kibana-1", "instance_group_id": "cluster-1"}}]""");
+              "usage": {"type": "workflows", "quantity": 3}, "source": {"id": "kibana-1", "instance_group_id": "cluster-1"}},
+             {"id": "id-2", "usage_timestamp": "2027-03-10T11:00:00Z", "creation_timestamp": "2027-03-10T11:00:01Z",
+              "usage": {"type": "workflows", "sub_type": "managed", "quantity": 2},
+              "source": {"id": "kibana-1", "instance_group_id": "cluster-1"}}]""");
         assertThat(channel.capturedResponse().status(), equalTo(RestStatus.CREATED));
         assertThat(channel.capturedResponse().content().length(), equalTo(0));
-        StoreUsageAction.UsageRecord expected = new StoreUsageAction.UsageRecord(
-            "workflows",
-            "workflows\u001Fid-1",
-            Instant.parse("2027-03-10T11:00:00Z"),
-            3
+        Instant usageTimestamp = Instant.parse("2027-03-10T11:00:00Z");
+        // the sub-type is passed through unchanged, a record without one stays without one (null, not "")
+        assertThat(
+            written.get().records(),
+            contains(
+                new StoreUsageAction.UsageRecord("workflows", null, "workflows\u001Fid-1", usageTimestamp, 3),
+                new StoreUsageAction.UsageRecord("workflows", "managed", "workflows\u001Fid-2", usageTimestamp, 2)
+            )
         );
-        assertThat(written.get().records(), contains(expected));
     }
 
     /** The client is not called: by default the verifying client fails any call. */
@@ -94,7 +99,7 @@ public class RestStoreUsageActionTests extends RestActionTestCase {
     public void testAValidRecordIsReturnedWithItsIdNamespaced() {
         assertThat(
             validate(record("workflows", "id-1")),
-            equalTo(new StoreUsageAction.UsageRecord("workflows", "workflows\u001Fid-1", NOW, 3))
+            equalTo(new StoreUsageAction.UsageRecord("workflows", null, "workflows\u001Fid-1", NOW, 3))
         );
     }
 
@@ -104,7 +109,10 @@ public class RestStoreUsageActionTests extends RestActionTestCase {
             chars[i] = (char) between(0x20, 0x7E);
         }
         String value = new String(chars);
-        assertThat(validate(record(value, value)), equalTo(new StoreUsageAction.UsageRecord(value, value + "\u001F" + value, NOW, 3)));
+        assertThat(
+            validate(record(value, value, value)),
+            equalTo(new StoreUsageAction.UsageRecord(value, value, value + "\u001F" + value, NOW, 3))
+        );
     }
 
     public void testIdIsPrefixedWithTheType() {
@@ -137,19 +145,37 @@ public class RestStoreUsageActionTests extends RestActionTestCase {
         assertInvalid(record("a".repeat(32767), "id-1"), "usage record [0]: [usage.type] type must not exceed 32766 characters");
     }
 
+    public void testSubTypeLongerThanATermIsRejected() {
+        assertThat(validate(record("workflows", "s".repeat(32766), "id-1")), notNullValue());
+        assertInvalid(
+            record("workflows", "s".repeat(32767), "id-1"),
+            "usage record [0]: [usage.sub_type] sub_type must not exceed 32766 characters"
+        );
+    }
+
+    /** The parser never passes an empty sub-type, but the validator covers it all the same. */
+    public void testEmptySubTypeIsRejected() {
+        assertInvalid(record("workflows", "", "id-1"), "usage record [0]: [usage.sub_type] sub_type must not be empty if present");
+    }
+
     public void testOnlyPrintableAsciiIsAccepted() {
         String invalidId = "usage record [0]: [id] id must be printable ASCII";
         String invalidType = "usage record [0]: [usage.type] type must be printable ASCII";
-        assertThat(validate(record("workflows:sub", " !~id-1:/")), notNullValue());
+        String invalidSubType = "usage record [0]: [usage.sub_type] sub_type must be printable ASCII";
+        assertThat(validate(record("workflows:sub", " !~sub:/", " !~id-1:/")), notNullValue());
         assertInvalid(record("workflows", "id-€"), invalidId);
         assertInvalid(record("workflows-€", "id-1"), invalidType);
+        assertInvalid(record("workflows", "managed-€", "id-1"), invalidSubType);
         // control characters and unpaired surrogates, as JSON escapes can produce them
         assertInvalid(record("workflows", "id-\ud83d"), invalidId);
         assertInvalid(record("workflows", "id-\u0000"), invalidId);
         assertInvalid(record("workflows\ude00", "id-1"), invalidType);
+        assertInvalid(record("workflows", "managed\ude00", "id-1"), invalidSubType);
+        assertInvalid(record("workflows", "managed\u0000", "id-1"), invalidSubType);
         // the separator of type and id in the document id
         assertInvalid(record("workflows", "id-\u001F"), invalidId);
         assertInvalid(record("workflows\u001Fsub", "id-1"), invalidType);
+        assertInvalid(record("workflows", "managed\u001F", "id-1"), invalidSubType);
     }
 
     public void testUsageTimestampMustBeNearTheCurrentTime() {
@@ -157,10 +183,10 @@ public class RestStoreUsageActionTests extends RestActionTestCase {
         Instant earliest = NOW.minus(Duration.ofDays(7));
         Instant latest = NOW.plus(Duration.ofDays(1));
         for (Instant accepted : List.of(earliest, latest)) {
-            assertThat(validate(new StoreUsageAction.UsageRecord("workflows", "id-1", accepted, 3)), notNullValue());
+            assertThat(validate(new StoreUsageAction.UsageRecord("workflows", null, "id-1", accepted, 3)), notNullValue());
         }
         for (Instant rejected : List.of(earliest.minusNanos(1), latest.plusNanos(1), Instant.EPOCH)) {
-            assertInvalid(new StoreUsageAction.UsageRecord("workflows", "id-1", rejected, 3), message);
+            assertInvalid(new StoreUsageAction.UsageRecord("workflows", null, "id-1", rejected, 3), message);
         }
     }
 
@@ -177,7 +203,11 @@ public class RestStoreUsageActionTests extends RestActionTestCase {
     }
 
     private static StoreUsageAction.UsageRecord record(String type, String id) {
-        return new StoreUsageAction.UsageRecord(type, id, NOW, 3);
+        return record(type, null, id);
+    }
+
+    private static StoreUsageAction.UsageRecord record(String type, String subType, String id) {
+        return new StoreUsageAction.UsageRecord(type, subType, id, NOW, 3);
     }
 
     private static StoreUsageAction.UsageRecord validate(StoreUsageAction.UsageRecord record) {
@@ -186,6 +216,7 @@ public class RestStoreUsageActionTests extends RestActionTestCase {
             record.id(),
             record.usageTimestamp(),
             record.type(),
+            record.subType(),
             record.quantity()
         );
     }

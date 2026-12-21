@@ -4755,6 +4755,16 @@ public class EsqlCapabilities {
         STATS_SHADOWED_GROUPING_RESOLVES_TO_THE_LAST_WITH_UNMAPPED_FIELDS,
 
         /**
+         * Under {@code unmapped_fields="load"}, {@code "load_all"} and {@code "nullify"}, a {@code STATS} grouping alias whose definition
+         * reads an unmapped field of the same name, as in {@code BY tag = TO_UPPER(tag)}, loads or nullifies that field instead of
+         * failing with "Unknown column". So does a bare grouping with the name of an aliased grouping, as in
+         * {@code BY tag = TO_UPPER(x), tag}, and a reference outside the {@code STATS}, as in a subquery or a {@code FORK} branch, that has
+         * the name of an alias that a {@code STATS} defines.
+         * See <a href="https://github.com/elastic/elasticsearch/issues/165752">#165752</a>.
+         */
+        OPTIONAL_FIELDS_FIX_STATS_GROUPING_ALIAS_OF_UNMAPPED_FIELD,
+
+        /**
          * The type conflict error reports the right number of indices for each type when {@code unmapped_fields="load"} is set and the
          * field is missing from some indices, as it does without that setting.
          * <p>
@@ -4792,6 +4802,36 @@ public class EsqlCapabilities {
          * {@code index: false}, a normalizer) matches as a term query does, instead of matching nothing.
          */
         LOOKUP_JOIN_KEYWORD_KEY_WITHOUT_EXACT_TERMS,
+
+        /**
+         * Merge branch null-fills preserve counter types so {@code FORK} branches lacking a counter column align with the merge output.
+         */
+        FORK_COUNTER_NULL_FILL,
+
+        /**
+         * A filter on {@code METADATA _score} ({@code ==}, {@code !=} or {@code IN}) was pushed to Lucene as a query on a
+         * nonexistent {@code _score} field, so the pushed query never reflected the actual scores. A sort on a metadata
+         * field other than {@code _score}, next to a pushable {@code EVAL} alias such as {@code ST_DISTANCE}, was pushed as a
+         * score sort, which could drop rows when combined with a {@code LIMIT}.
+         * See <a href="https://github.com/elastic/elasticsearch/issues/160616">#160616</a>.
+         */
+        FIX_SCORE_FILTER_PUSHDOWN,
+
+        /**
+         * {@code FROM} over an index whose mapping has no fields no longer fails on the data node with
+         * "optimized incorrectly due to missing references [{@code <no-fields>}]".
+         * See https://github.com/elastic/elasticsearch/issues/111545.
+         */
+        NO_FIELDS_ON_DATA_NODE,
+
+        /**
+         * Loading a field that a pushed down {@code ROUND_TO} (or the {@code DATE_TRUNC} / {@code BUCKET} date histograms rewritten
+         * to it) also buckets no longer assumes the source query filtered out the documents without a value. The pushdown runs one
+         * query per rounding point plus one for the documents without a value, and older nodes only looked at the first of them.
+         * On an index whose doc values read nulls column-at-a-time (such as {@code columnar}) that failed the query, or the whole
+         * node when assertions are enabled.
+         */
+        FIX_NULLS_FILTERED_WITH_QUERY_AND_TAGS_PUSHDOWN,
 
         /**
          * A scored {@code AND} or {@code OR} adds nothing for a side that has no score for a row, such as a runtime

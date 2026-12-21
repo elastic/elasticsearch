@@ -121,12 +121,6 @@ else
   source .buildkite/scripts/setup_node.sh
 fi
 
-GRADLE_BUILD_CACHE_USERNAME=$(vault_with_retry read -field=username secret/ci/elastic-elasticsearch/migrated/gradle-build-cache)
-export GRADLE_BUILD_CACHE_USERNAME
-
-GRADLE_BUILD_CACHE_PASSWORD=$(vault_with_retry read -field=password secret/ci/elastic-elasticsearch/migrated/gradle-build-cache)
-export GRADLE_BUILD_CACHE_PASSWORD
-
 DEVELOCITY_API_ACCESS_KEY=$(vault_with_retry read -field=accesskey secret/ci/elastic-elasticsearch/migrated/gradle-build-cache)
 export DEVELOCITY_API_ACCESS_KEY
 
@@ -218,7 +212,6 @@ if [[ "${USE_PERF_CREDENTIALS:-}" == "true" ]]; then
   export PERF_METRICS_USERNAME
   export PERF_METRICS_PASSWORD
 fi
-
 
 # Authenticate to the Docker Hub public read-only registry
 if which docker > /dev/null 2>&1; then

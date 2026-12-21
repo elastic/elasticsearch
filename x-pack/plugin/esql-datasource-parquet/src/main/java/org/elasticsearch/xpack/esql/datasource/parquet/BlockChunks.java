@@ -10,7 +10,7 @@ package org.elasticsearch.xpack.esql.datasource.parquet;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.ElementType;
-import org.elasticsearch.core.Releasables;
+import org.elasticsearch.core.Releasable;
 
 import java.util.List;
 
@@ -30,9 +30,13 @@ import java.util.List;
  * every mixed ordering (null-leading, null-trailing, interleaved) round-trips correctly.
  *
  * <p>Ownership contract: on success every input chunk is closed and the caller owns the returned
- * block. On a throw the helper closes nothing — the caller's existing catch/finally is responsible
- * for releasing the chunks (see {@link PageColumnReader#readBatchSparse} and
- * {@link ParquetColumnExtractor}).
+ * block. If replacement allocation fails, this helper closes nothing — the caller's existing
+ * catch/finally is responsible for releasing the chunks (see
+ * {@link PageColumnReader#readBatchSparse} and {@link ParquetColumnExtractor}). Once the
+ * replacement is allocated and release of inputs begins, {@link #concat} closes every input chunk
+ * (and the replacement if any input close fails) before rethrowing; callers whose own cleanup
+ * handler still holds the input collection must use {@link #concatKeepInputs} and clear their
+ * collection before releasing inputs.
  */
 final class BlockChunks {
 
@@ -50,9 +54,22 @@ final class BlockChunks {
      * assert fires if two genuinely different (non-{@code NULL}) element types reach the same concat,
      * which would indicate an upstream decode bug rather than a benign null run.
      *
-     * <p>Closes every input chunk on success only; on a throw the caller must release them.
+     * <p>Closes every input chunk on success; if allocation fails, leaves all inputs open for the
+     * caller. If closing any input fails after allocation, closes all remaining inputs and the
+     * replacement before rethrowing.
      */
     static Block concat(List<Block> chunks, BlockFactory blockFactory) {
+        Releasable[] inputs = chunks.toArray(Releasable[]::new);
+        Block result = concatKeepInputs(chunks, blockFactory);
+        ParquetReadFailures.closeConsumedOrReleaseReplacement(result, inputs);
+        return result;
+    }
+
+    /**
+     * Allocates and populates the concatenated block without closing {@code chunks}. On throw
+     * nothing has been returned and every input chunk remains open for the caller to release.
+     */
+    static Block concatKeepInputs(List<Block> chunks, BlockFactory blockFactory) {
         assert chunks.isEmpty() == false : "concat requires at least one chunk";
 
         int total = 0;
@@ -67,29 +84,14 @@ final class BlockChunks {
         }
 
         if (type == ElementType.NULL) {
-            // Allocate before closing so a breaker trip inside newConstantNullBlock leaves the chunks
-            // untouched for the caller to release, honouring the "closes nothing on throw" contract
-            // (mirrors the typed path, which closes only after build()).
-            Block result = blockFactory.newConstantNullBlock(total);
-            closeChunks(chunks);
-            return result;
+            return blockFactory.newConstantNullBlock(total);
         }
 
         try (Block.Builder builder = type.newBlockBuilder(total, blockFactory)) {
             for (Block chunk : chunks) {
                 builder.copyFrom(chunk, 0, chunk.getPositionCount());
             }
-            Block result = builder.build();
-            // Close only after build() succeeds so the throw path leaves every chunk for the caller
-            // to release (closing incrementally would leave the list half-closed on a mid-loop throw).
-            closeChunks(chunks);
-            return result;
-        }
-    }
-
-    private static void closeChunks(List<Block> chunks) {
-        for (Block chunk : chunks) {
-            Releasables.closeExpectNoException(chunk);
+            return builder.build();
         }
     }
 }

@@ -392,7 +392,7 @@ public class SubPlansExecutorTests extends ESTestCase {
         assertTrue("root local exchange must be registered", exchangeService.sourceKeys().contains("test-session"));
 
         PlainActionFuture<Boolean> stopped = new PlainActionFuture<>();
-        exchangeService.finishSessionEarly(started.sessionId, stopped);
+        exchangeService.finishSessionEarly(started.sessionId, () -> {}, stopped);
         assertTrue("STOP must find and finish the root exchange", stopped.get(10, TimeUnit.SECONDS));
 
         started.future.get(10, TimeUnit.SECONDS);
@@ -417,13 +417,53 @@ public class SubPlansExecutorTests extends ESTestCase {
 
         started.execInfo.markAsStopped();
         PlainActionFuture<Boolean> stopped = new PlainActionFuture<>();
-        exchangeService.finishSessionEarly(started.sessionId, stopped);
+        exchangeService.finishSessionEarly(started.sessionId, () -> {}, stopped);
         assertTrue(stopped.get(10, TimeUnit.SECONDS));
 
         started.future.get(10, TimeUnit.SECONDS);
         assertEquals("queued leaves must not call executePlan after STOP", 1, leafDispatches.get());
         assertFalse("STOP is a graceful finish, not a failure", cancelled.get());
         assertBusy(() -> assertTrue("all exchanges must be deregistered after STOP", exchangeFullyEmpty()));
+    }
+
+    /**
+     * STOP marks the query stopped, then the running leaf completes on its own, so the queued leaves are skipped and the root exchange
+     * takes no more input before {@code finishSessionEarly} looks at it. The skipped leaves' rows are missing: the response is partial.
+     */
+    public void testStopThatSkipsQueuedLeavesMarksPartial() throws Exception {
+        List<ActionListener<DriverCompletionInfo>> roots = new ArrayList<>();
+        doAnswer(inv -> {
+            ComputeContext context = inv.getArgument(1);
+            context.exchangeSourceSupplier().get();
+            roots.add(inv.getArgument(6));
+            return null;
+        }).when(computeService).runCompute(any(), any(), any(), any(), any(), any(), any());
+        AtomicInteger dispatched = new AtomicInteger();
+        List<Runnable> leaves = new ArrayList<>();
+        doAnswer(inv -> {
+            dispatched.incrementAndGet();
+            ActionListener<Result> l = inv.getArgument(8);
+            Configuration cfg = inv.getArgument(4);
+            leaves.add(() -> l.onResponse(new Result(List.of(), List.of(), null, cfg, DriverCompletionInfo.EMPTY, null, null)));
+            return null;
+        }).when(computeService)
+            .executePlan(any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any());
+        StartedQuery started = startQuery(
+            oneMergeNLeaves(3),
+            new QueryPragmas(Settings.builder().put("branch_parallel_degree", 1).build())
+        );
+        assertEquals(1, dispatched.get());
+        // the order of TransportEsqlAsyncStopAction, with the running branch completing on its own in between
+        started.execInfo.markAsStopped();
+        leaves.get(0).run();
+        assertFalse(started.execInfo.runStopHooks());
+        PlainActionFuture<Boolean> stopped = new PlainActionFuture<>();
+        exchangeService.finishSessionEarly(started.sessionId, started.execInfo::markPartial, stopped);
+        stopped.get(10, TimeUnit.SECONDS);
+        roots.get(0).onResponse(DriverCompletionInfo.EMPTY);
+        started.future.get(10, TimeUnit.SECONDS);
+        assertEquals("two branches never ran", 1, dispatched.get());
+        assertTrue("STOP skipped two branches, so the response must be partial", started.execInfo.isPartial());
     }
 
     /**
@@ -446,6 +486,7 @@ public class SubPlansExecutorTests extends ESTestCase {
 
         started.future.get(10, TimeUnit.SECONDS);
         assertFalse("STOP is a graceful stop, not a failure", cancelled.get());
+        assertTrue("skipped branches make the response partial", execInfo.isPartial());
         verify(computeService, times(0)).runCompute(any(), any(), any(), any(), any(), any(), any());
         verify(computeService, times(0)).executePlan(
             any(),
@@ -598,6 +639,41 @@ public class SubPlansExecutorTests extends ESTestCase {
         assertFalse("LIMIT skip is a graceful finish, not a failure", cancelled.get());
         assertFalse("must skip via parent.exchange.isFinished(), not isStopped", started.execInfo.isStopped());
         assertTrue("root exchange must be deregistered after LIMIT skip", exchangeFullyEmpty());
+    }
+
+    /**
+     * The skip is owed to the finished parent exchange (a satisfied {@code LIMIT}), not to STOP, which only races it: the response is
+     * complete, not partial.
+     */
+    public void testStopAfterTheParentFinishedDoesNotMarkPartial() throws Exception {
+        AtomicReference<ExchangeSource> rootSource = new AtomicReference<>();
+        AtomicReference<ActionListener<DriverCompletionInfo>> root = new AtomicReference<>();
+        doAnswer(inv -> {
+            ComputeContext context = inv.getArgument(1);
+            rootSource.set(context.exchangeSourceSupplier().get());
+            root.set(inv.getArgument(6));
+            return null;
+        }).when(computeService).runCompute(any(), any(), any(), any(), any(), any(), any());
+        List<Runnable> leaves = new ArrayList<>();
+        doAnswer(inv -> {
+            ActionListener<Result> l = inv.getArgument(8);
+            Configuration cfg = inv.getArgument(4);
+            leaves.add(() -> l.onResponse(new Result(List.of(), List.of(), null, cfg, DriverCompletionInfo.EMPTY, null, null)));
+            return null;
+        }).when(computeService)
+            .executePlan(any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any());
+        StartedQuery started = startQuery(
+            oneMergeNLeaves(3),
+            new QueryPragmas(Settings.builder().put("branch_parallel_degree", 1).build())
+        );
+        assertEquals(1, leaves.size());
+        rootSource.get().finish();
+        started.execInfo.markAsStopped();
+        leaves.get(0).run();
+        assertEquals("queued leaves are skipped", 1, leaves.size());
+        root.get().onResponse(DriverCompletionInfo.EMPTY);
+        started.future.get(10, TimeUnit.SECONDS);
+        assertFalse("the parent finished first, so nothing STOP owed is missing", started.execInfo.isPartial());
     }
 
     /**

@@ -293,6 +293,14 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
         new ReferenceAttribute(Source.EMPTY, null, NO_FIELDS_NAME, NULL, Nullability.TRUE, null, true)
     );
 
+    /**
+     * Whether {@code attr} is the {@link #NO_FIELDS} placeholder. Matched by name, not identity: deserialization, as on the data
+     * node, makes a new instance with a new name id.
+     */
+    public static boolean isNoFieldsPlaceholder(Attribute attr) {
+        return attr instanceof ReferenceAttribute && attr.synthetic() && NO_FIELDS_NAME.equals(attr.name());
+    }
+
     @Override
     protected List<Batch<LogicalPlan>> batches() {
         return List.of(
@@ -5367,7 +5375,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
      * {@code date_nanos} here when a subquery UnionAll sibling was widened; FORK-only queries are not implicitly cast</li>
      * </ol>
      */
-    private static class ResolveUnionTypesInUnionAll extends ParameterizedRule<LogicalPlan, LogicalPlan, AnalyzerContext> {
+    static class ResolveUnionTypesInUnionAll extends ParameterizedRule<LogicalPlan, LogicalPlan, AnalyzerContext> {
 
         @Override
         public LogicalPlan apply(LogicalPlan plan, AnalyzerContext context) {
@@ -5833,9 +5841,6 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             List<Attribute> updatedUnionAllOutput,
             Configuration configuration
         ) {
-            // build a map of UnionAll output to a list of LogicalPlan that reference this output
-            Map<Attribute, List<LogicalPlan>> outputToPlans = outputToPlans(unionAll, plan);
-
             // Each branch's columns, by position in the UnionAll output, matched by name.
             List<List<Attribute>> outputs = typesFrom.children()
                 .stream()
@@ -5843,6 +5848,8 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 .toList();
             // only do implicit casting for date and date_nanos types for now, to be consistent with queries without subqueries
             List<DataType> commonTypes = commonTypes(outputs);
+            // build a map of UnionAll output to a list of LogicalPlan that reference this output
+            Map<Attribute, List<LogicalPlan>> outputToPlans = outputToPlans(unionAll, plan, commonTypes);
 
             // Collect UnsupportedAttributes by column index so that rebuildUnionAllOutput
             // can use them for the UnionAll output, preserving original_types metadata.
@@ -5893,18 +5900,28 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
         /**
          * Build a map of UnionAll output to a list of LogicalPlan that reference this output
          */
-        private static Map<Attribute, List<LogicalPlan>> outputToPlans(UnionAll unionAll, LogicalPlan plan) {
+        static Map<Attribute, List<LogicalPlan>> outputToPlans(UnionAll unionAll, LogicalPlan plan, List<DataType> commonTypes) {
+            if (commonTypes.stream().noneMatch(type -> type == null)) {
+                return Map.of();
+            }
+            Map<NameId, List<Attribute>> unionOutputById = new HashMap<>();
+            for (Attribute output : unionAll.output()) {
+                unionOutputById.computeIfAbsent(output.id(), k -> new ArrayList<>(1)).add(output);
+            }
             Map<Attribute, List<LogicalPlan>> outputToPlans = new HashMap<>();
-            plan.forEachDown(p -> p.forEachExpression(Attribute.class, attr -> {
+            plan.forEachDown(p -> {
                 if (p instanceof UnionAll == false && p instanceof Project == false) {
-                    // get the attribute from the UnionAll output by name and id
-                    unionAll.output()
-                        .stream()
-                        .filter(a -> a.name().equals(attr.name()) && a.id() == attr.id())
-                        .findFirst()
-                        .ifPresent(unionAllAttr -> outputToPlans.computeIfAbsent(attr, k -> new ArrayList<>()).add(p));
+                    p.forEachExpression(Attribute.class, attr -> {
+                        // get the attribute from the UnionAll output by name and id
+                        for (Attribute unionAllAttr : unionOutputById.getOrDefault(attr.id(), List.of())) {
+                            if (unionAllAttr.name().equals(attr.name()) && unionAllAttr.id() == attr.id()) {
+                                outputToPlans.computeIfAbsent(attr, k -> new ArrayList<>()).add(p);
+                                break;
+                            }
+                        }
+                    });
                 }
-            }));
+            });
             return outputToPlans;
         }
 

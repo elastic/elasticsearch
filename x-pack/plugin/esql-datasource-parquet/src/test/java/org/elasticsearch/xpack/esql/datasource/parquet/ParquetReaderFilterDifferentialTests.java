@@ -386,7 +386,7 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
         // status = 200 for every row in our dataset). This was the trivially-passes shortcut
         // bug — the reader would skip late-mat for every row group on the strength of
         // status = 200's stats and silently leak rows that don't match LIKE. The fix relies
-        // on hasYesConjunctOutsideFilterPredicate to suppress the shortcut here.
+        // on TranslatedFilter#allConjunctsExact() to suppress the shortcut here.
         runDifferential(and(like(URL, "*google*"), eq(STATUS, 200L, DataType.LONG)));
     }
 
@@ -486,7 +486,7 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
      * Regression: {@code NOT(AND(LIKE, X))} where {@code LIKE} is YES-eligible but does not
      * translate to a {@link FilterPredicate} and {@code X} does. Without the
      * {@code isExactlyTranslatable} guard in
-     * {@link ParquetPushedExpressions#translateExpression}, the {@code AND} arm silently
+     * {@link ParquetPushedExpressions#toTranslatedFilter}, the {@code AND} arm silently
      * dropped the LIKE and produced just {@code translate(X)}; the outer {@code NOT} then
      * negated that, yielding a predicate {@code NOT(X)} that is STRICTER than the true
      * {@code NOT(AND(LIKE, X)) = NOT(LIKE) OR NOT(X)} (because the latter accepts every
@@ -1259,7 +1259,7 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
      * in one of our optimization layers shows up here as a disagreement.
      *
      * <p><b>Why "conservatively translated".</b> Our production
-     * {@code ParquetPushedExpressions#translateExpression} silently drops untranslatable
+     * {@code ParquetPushedExpressions} silently drops untranslatable
      * sub-expressions inside nested {@code AND}/{@code OR}/{@code NOT}, which can produce a
      * predicate that is <em>stricter</em> than the original ESQL filter (e.g.
      * {@code NOT(AND(LIKE, id<N))} translates to {@code NOT(id<N)} = {@code id>=N}, which

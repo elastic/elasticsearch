@@ -18,6 +18,7 @@ import org.elasticsearch.core.Strings;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.test.AbstractBWCSerializationTestCase;
 import org.elasticsearch.xcontent.XContentFactory;
+import org.elasticsearch.xcontent.XContentParseException;
 import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xcontent.json.JsonXContent;
@@ -230,6 +231,31 @@ public class InferenceStringTests extends AbstractBWCSerializationTestCase<Infer
             assertThat(request.dataType(), is(type));
             assertThat(request.dataFormat(), is(expectedFormat));
             assertThat(request.value(), is(value));
+        }
+    }
+
+    public void testParseObject_withObject() throws IOException {
+        var requestJson = Strings.format("""
+            {"type": "image", "format": "base64", "value": "%s"}""", TEST_DATA_URI);
+        try (var parser = createParser(JsonXContent.jsonXContent, requestJson)) {
+            parser.nextToken();
+            assertThat(InferenceString.parseObject(parser), is(new InferenceString(DataType.IMAGE, DataFormat.BASE64, TEST_DATA_URI)));
+        }
+    }
+
+    /**
+     * Unlike {@link InferenceString#PARSER}, which moves on to the next token when it is not on the start of an object, the token the
+     * parser is on must be rejected.
+     */
+    public void testParseObject_withNonObjectToken_throwsWithoutSkippingIt() throws IOException {
+        var requestJson = """
+            ["some text", {"type": "text", "value": "some other text"}]""";
+        try (var parser = createParser(JsonXContent.jsonXContent, requestJson)) {
+            parser.nextToken();
+            assertThat(parser.nextToken(), is(XContentParser.Token.VALUE_STRING));
+            var exception = expectThrows(XContentParseException.class, () -> InferenceString.parseObject(parser));
+            assertThat(exception.getMessage(), containsString("Expected an object with [type] and [value] but found [VALUE_STRING]"));
+            assertThat(parser.currentToken(), is(XContentParser.Token.VALUE_STRING));
         }
     }
 

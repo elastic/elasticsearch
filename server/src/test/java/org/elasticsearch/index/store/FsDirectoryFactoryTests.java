@@ -70,6 +70,7 @@ import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiPredicate;
 import java.util.zip.CRC32;
 
@@ -166,6 +167,55 @@ public class FsDirectoryFactoryTests extends ESTestCase {
         for (IOContext context : tempIndexOpens) {
             assertTrue(context.hints().contains(ReadOnceHint.INSTANCE));
         }
+    }
+
+    /**
+     * Only the temporary stored fields index may be confined. Other temp files embed base-36 segment names and counters that can spell
+     * {@code fdx}, and some of them are cloned on other threads, e.g. the raw vectors temp file read by concurrent k-means workers during
+     * a DiskBBQ merge. A confined input fails such a clone with {@code IllegalStateException: confined}.
+     */
+    public void testOnlyTempStoredFieldsIndexIsConfined() throws Exception {
+        Settings settings = Settings.builder()
+            .put(IndexModule.INDEX_STORE_TYPE_SETTING.getKey(), IndexModule.Type.HYBRIDFS.name().toLowerCase(Locale.ROOT))
+            .build();
+        try (Directory directory = newDirectory(settings)) {
+            // segment name spelling fdx, and a counter spelling fdx
+            for (String name : List.of("_fdx_ivfvec__0.tmp", "_0_ivfvec__1fdx.tmp")) {
+                writeTempFile(directory, name);
+                try (IndexInput input = directory.openInput(name, IOContext.DEFAULT)) {
+                    assertNull(name, cloneOnOtherThread(input));
+                }
+            }
+
+            // the temp stored fields index is still confined
+            String storedFieldsIndex = "_0.fdx__0.tmp";
+            writeTempFile(directory, storedFieldsIndex);
+            try (IndexInput input = directory.openInput(storedFieldsIndex, IOContext.DEFAULT)) {
+                Exception e = cloneOnOtherThread(input);
+                assertThat(e, Matchers.instanceOf(IllegalStateException.class));
+                assertEquals("confined", e.getMessage());
+            }
+        }
+    }
+
+    private static void writeTempFile(Directory directory, String name) throws IOException {
+        try (IndexOutput output = directory.createOutput(name, IOContext.DEFAULT)) {
+            output.writeLong(42L);
+        }
+    }
+
+    private static Exception cloneOnOtherThread(IndexInput input) throws InterruptedException {
+        AtomicReference<Exception> failure = new AtomicReference<>();
+        Thread thread = new Thread(() -> {
+            try {
+                input.clone().close();
+            } catch (Exception e) {
+                failure.set(e);
+            }
+        });
+        thread.start();
+        thread.join();
+        return failure.get();
     }
 
     private Directory newDirectory(Settings settings) throws IOException {

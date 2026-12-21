@@ -520,7 +520,9 @@ public class TransportKnnEvalAction extends HandledTransportAction<KnnEvalReques
                 }
                 SearchRequest request = KnnEvalSearches.buildSearch(state.spec, query, knnSettings, state.searchSize, pointInTimeId);
                 client.search(request, ActionListener.releaseAfter(ActionListener.wrap(response -> consumer.accept(query, response), e -> {
-                    if (failsTheEvaluation(e)) {
+                    if (checkCancelled(task, listener)) {
+                        stopped = true;
+                    } else if (failsTheEvaluation(e)) {
                         stop(
                             new ElasticsearchException(
                                 "["

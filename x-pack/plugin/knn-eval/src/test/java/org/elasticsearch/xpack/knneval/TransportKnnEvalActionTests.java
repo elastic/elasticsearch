@@ -346,6 +346,28 @@ public class TransportKnnEvalActionTests extends ESTestCase {
         assertEquals("array", request.source().fetchFields().getFirst().format);
     }
 
+    public void testFilterAppliesToSamplingCountingAndBothSearchTypes() {
+        var sample = new KnnEvalSample(10, 42);
+        var approximate = new KnnEvalSettings(null, 50, null, false);
+        var exact = new KnnEvalSettings(null, null, null, true);
+        QueryBuilder filter = QueryBuilders.termQuery("tenant", "acme");
+        var spec = new KnnEvalSpec("emb", K, new KnnEvalQuerySource.DocsSource(sample), null, List.of(approximate), true, filter);
+        var pit = new BytesArray("test-pit");
+        var documents = QueryBuilders.boolQuery().must(QueryBuilders.existsQuery("emb")).filter(filter);
+        var sampling = KnnEvalSearches.buildSampleRequest(spec, sample, pit).source().query();
+        assertEquals(documents, ((FunctionScoreQueryBuilder) sampling).query());
+        assertEquals(documents, KnnEvalSearches.buildVectorCountRequest(spec, pit).source().query());
+
+        var query = new KnnEvalQuery("q0", VectorData.fromFloats(new float[] { 1 }));
+        var baseline = KnnEvalSearches.buildSearch(spec.withBaseline(exact), query, exact, K + 1, pit).source();
+        var scoring = new ExactKnnQueryBuilder(query.getQueryVector(), "emb", null, 1.0f);
+        assertEquals(QueryBuilders.boolQuery().must(scoring).filter(filter), baseline.query());
+
+        var candidate = KnnEvalSearches.buildSearch(spec.withBaseline(approximate), query, approximate, K + 1, pit).source();
+        assertEquals(List.of(filter), candidate.knnSearch().getFirst().getFilterQueries());
+        assertNull(candidate.query());
+    }
+
     /** A sampled query spends one hit and one candidate on its own document, so both grow by one. */
     public void testSampledQuerySearchesOneExtraCandidate() {
         KnnEvalSettings settings = new KnnEvalSettings(5.0f, 50, null, false);

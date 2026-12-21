@@ -502,6 +502,7 @@ public class TransportKnnEvalAction extends HandledTransportAction<KnnEvalReques
                             "sampling query vectors from field ["
                                 + spec.getField()
                                 + "] returned no documents; check that the indices contain documents with that dense_vector field"
+                                + (spec.getFilter() == null ? "" : " matching the [filter] query")
                         );
                     }
                     evaluate(task, spec, sampledQueries, true, fieldType, indexInfo, pointInTimeId, delegate);

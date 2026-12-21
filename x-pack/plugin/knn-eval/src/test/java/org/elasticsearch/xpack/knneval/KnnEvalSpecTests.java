@@ -7,11 +7,18 @@
 
 package org.elasticsearch.xpack.knneval;
 
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
+import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.index.query.QueryBuilder;
+import org.elasticsearch.index.query.QueryBuilders;
+import org.elasticsearch.search.SearchModule;
 import org.elasticsearch.search.vectors.VectorData;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.test.TransportVersionUtils;
+import org.elasticsearch.xcontent.NamedXContentRegistry;
 import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentFactory;
@@ -30,7 +37,13 @@ import static org.hamcrest.Matchers.instanceOf;
 
 public class KnnEvalSpecTests extends ESTestCase {
 
-    static final NamedWriteableRegistry NAMED_WRITEABLE_REGISTRY = new NamedWriteableRegistry(List.of());
+    private static final SearchModule SEARCH_MODULE = new SearchModule(Settings.EMPTY, List.of());
+    static final NamedWriteableRegistry NAMED_WRITEABLE_REGISTRY = new NamedWriteableRegistry(SEARCH_MODULE.getNamedWriteables());
+
+    @Override
+    protected NamedXContentRegistry xContentRegistry() {
+        return new NamedXContentRegistry(SEARCH_MODULE.getNamedXContents());
+    }
 
     static KnnEvalSettings createTestSettings() {
         return new KnnEvalSettings(
@@ -84,7 +97,8 @@ public class KnnEvalSpecTests extends ESTestCase {
         KnnEvalSettings baseline = randomBoolean() ? new KnnEvalSettings(null, null, null, true) : createTestSettings();
         // exact requires the opt-in; non-exact may carry it
         boolean allowExactBaseline = baseline.isExact() || randomBoolean();
-        return new KnnEvalSpec(randomAlphaOfLengthBetween(1, 10), k, querySource, baseline, candidates, allowExactBaseline);
+        QueryBuilder filter = randomBoolean() ? null : QueryBuilders.termQuery("tenant", "acme");
+        return new KnnEvalSpec(randomAlphaOfLengthBetween(1, 10), k, querySource, baseline, candidates, allowExactBaseline, filter);
     }
 
     public void testXContentRoundtrip() throws IOException {
@@ -121,8 +135,9 @@ public class KnnEvalSpecTests extends ESTestCase {
         KnnEvalSettings baseline = original.getBaseline();
         List<KnnEvalSettings> candidates = new ArrayList<>(original.getKnnSettings());
         boolean allowExactBaseline = original.isAllowExactBaseline();
+        QueryBuilder filter = original.getFilter();
 
-        switch (randomIntBetween(0, 4)) {
+        switch (randomIntBetween(0, 5)) {
             case 0 -> field = field + "_mutated";
             case 1 -> k = k + 1;
             case 2 -> {
@@ -151,9 +166,25 @@ public class KnnEvalSpecTests extends ESTestCase {
                     allowExactBaseline = allowExactBaseline == false;
                 }
             }
+            case 5 -> filter = filter == null ? QueryBuilders.matchAllQuery() : null;
             default -> throw new AssertionError("unreachable");
         }
-        return new KnnEvalSpec(field, k, querySource, baseline, candidates, allowExactBaseline);
+        return new KnnEvalSpec(field, k, querySource, baseline, candidates, allowExactBaseline, filter);
+    }
+
+    public void testFilterWithOlderTransportVersion() throws IOException {
+        TransportVersion previous = TransportVersionUtils.getPreviousVersion(KnnEvalSpec.KNN_EVAL_FILTER);
+        var source = new KnnEvalQuerySource.DocsSource(new KnnEvalSample(5, null));
+        var settings = List.of(new KnnEvalSettings(null, 10, null, false));
+        var unfiltered = new KnnEvalSpec("emb", 2, source, null, settings);
+        assertEquals(unfiltered, copyWriteable(unfiltered, NAMED_WRITEABLE_REGISTRY, KnnEvalSpec::new, previous));
+
+        var filtered = new KnnEvalSpec("emb", 2, source, null, settings, false, QueryBuilders.termQuery("tenant", "acme"));
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> copyWriteable(filtered, NAMED_WRITEABLE_REGISTRY, KnnEvalSpec::new, previous)
+        );
+        assertThat(e.getMessage(), containsString("does not support [filter]"));
     }
 
     public void testExactBaselineRequiresOptIn() {

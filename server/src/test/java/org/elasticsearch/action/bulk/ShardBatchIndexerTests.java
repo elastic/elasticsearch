@@ -43,6 +43,7 @@ import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.index.translog.Translog;
 import org.elasticsearch.plugins.internal.DocumentParsingProvider;
 import org.elasticsearch.sourcebatch.SourceBatch;
+import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.BytesRefRecycler;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentType;
@@ -407,7 +408,8 @@ public class ShardBatchIndexerTests extends IndexShardTestCase {
                     new TransportShardBulkActionTests.NoopMappingUpdatePerformer(),
                     (listener, mappingVersion) -> {},
                     ActionTestUtils.assertNoFailureListener(v -> {}),
-                    DocumentParsingProvider.EMPTY_INSTANCE
+                    DocumentParsingProvider.EMPTY_INSTANCE,
+                    threadPool.executor(ThreadPool.Names.WRITE)
                 );
             }
 

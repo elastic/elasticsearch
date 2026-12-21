@@ -182,7 +182,8 @@ public class TransportShardBulkActionTests extends IndexShardTestCase {
             new NoopMappingUpdatePerformer(),
             (listener, mappingVersion) -> {},
             ASSERTING_DONE_LISTENER,
-            documentParsingProvider
+            documentParsingProvider,
+            threadPool.executor(Names.WRITE)
         );
         assertFalse(context.hasMoreOperationsToExecute());
 
@@ -214,7 +215,8 @@ public class TransportShardBulkActionTests extends IndexShardTestCase {
             new ThrowingMappingUpdatePerformer(new RuntimeException("fail")),
             (listener, mappingVersion) -> {},
             ASSERTING_DONE_LISTENER,
-            DocumentParsingProvider.EMPTY_INSTANCE
+            DocumentParsingProvider.EMPTY_INSTANCE,
+            threadPool.executor(Names.WRITE)
         );
         assertFalse(context.hasMoreOperationsToExecute());
 
@@ -344,7 +346,12 @@ public class TransportShardBulkActionTests extends IndexShardTestCase {
             assertNotNull(update);
             updateCalled.incrementAndGet();
             listener.onResponse(null);
-        }, (listener, mappingVersion) -> listener.onResponse(null), ASSERTING_DONE_LISTENER, DocumentParsingProvider.EMPTY_INSTANCE);
+        },
+            (listener, mappingVersion) -> listener.onResponse(null),
+            ASSERTING_DONE_LISTENER,
+            DocumentParsingProvider.EMPTY_INSTANCE,
+            threadPool.executor(Names.WRITE)
+        );
         assertTrue(context.isInitial());
         assertTrue(context.hasMoreOperationsToExecute());
         assertThat(context.getUpdateRetryCounter(), equalTo(0));
@@ -365,7 +372,8 @@ public class TransportShardBulkActionTests extends IndexShardTestCase {
             (update, shardId, listener) -> fail("should not have had to update the mappings"),
             (listener, mappingVersion) -> {},
             ASSERTING_DONE_LISTENER,
-            DocumentParsingProvider.EMPTY_INSTANCE
+            DocumentParsingProvider.EMPTY_INSTANCE,
+            threadPool.executor(Names.WRITE)
         );
 
         // Verify that the shard "executed" the operation only once (1 for previous invocations plus
@@ -414,7 +422,8 @@ public class TransportShardBulkActionTests extends IndexShardTestCase {
                     assertEquals(err, e);
                 }
             }, latch),
-            DocumentParsingProvider.EMPTY_INSTANCE
+            DocumentParsingProvider.EMPTY_INSTANCE,
+            threadPool.executor(Names.WRITE)
         );
         latch.await();
         assertFalse(context.hasMoreOperationsToExecute());
@@ -459,7 +468,8 @@ public class TransportShardBulkActionTests extends IndexShardTestCase {
             new NoopMappingUpdatePerformer(),
             (listener, mappingVersion) -> {},
             ASSERTING_DONE_LISTENER,
-            DocumentParsingProvider.EMPTY_INSTANCE
+            DocumentParsingProvider.EMPTY_INSTANCE,
+            threadPool.executor(Names.WRITE)
         );
         assertFalse(context.hasMoreOperationsToExecute());
 
@@ -507,7 +517,8 @@ public class TransportShardBulkActionTests extends IndexShardTestCase {
             new NoopMappingUpdatePerformer(),
             (listener, mappingVersion) -> {},
             ASSERTING_DONE_LISTENER,
-            DocumentParsingProvider.EMPTY_INSTANCE
+            DocumentParsingProvider.EMPTY_INSTANCE,
+            threadPool.executor(Names.WRITE)
         );
         assertFalse(context.hasMoreOperationsToExecute());
 
@@ -573,7 +584,8 @@ public class TransportShardBulkActionTests extends IndexShardTestCase {
             new NoopMappingUpdatePerformer(),
             (listener, mappingVersion) -> {},
             ASSERTING_DONE_LISTENER,
-            DocumentParsingProvider.EMPTY_INSTANCE
+            DocumentParsingProvider.EMPTY_INSTANCE,
+            threadPool.executor(Names.WRITE)
         );
 
         assertFalse(context.hasMoreOperationsToExecute());
@@ -630,7 +642,8 @@ public class TransportShardBulkActionTests extends IndexShardTestCase {
             new NoopMappingUpdatePerformer(),
             (listener, mappingVersion) -> {},
             ASSERTING_DONE_LISTENER,
-            DocumentParsingProvider.EMPTY_INSTANCE
+            DocumentParsingProvider.EMPTY_INSTANCE,
+            threadPool.executor(Names.WRITE)
         );
         assertFalse(context.hasMoreOperationsToExecute());
 
@@ -711,7 +724,8 @@ public class TransportShardBulkActionTests extends IndexShardTestCase {
                         new NoopMappingUpdatePerformer(),
                         (listener, mappingVersion) -> listener.onResponse(null),
                         ASSERTING_DONE_LISTENER,
-                        documentParsingProvider
+                        documentParsingProvider,
+                        threadPool.executor(Names.WRITE)
                     );
 
                     // For the retries, the expansion change should be reverted
@@ -798,7 +812,8 @@ public class TransportShardBulkActionTests extends IndexShardTestCase {
                     new NoopMappingUpdatePerformer(),
                     (listener, mappingVersion) -> {},
                     ASSERTING_DONE_LISTENER,
-                    documentParsingProvider
+                    documentParsingProvider,
+                    threadPool.executor(Names.WRITE)
                 );
                 assertFalse(context.hasMoreOperationsToExecute());
 
@@ -889,7 +904,8 @@ public class TransportShardBulkActionTests extends IndexShardTestCase {
                     new NoopMappingUpdatePerformer(),
                     (listener, mappingVersion) -> {},
                     ASSERTING_DONE_LISTENER,
-                    documentParsingProvider
+                    documentParsingProvider,
+                    threadPool.executor(Names.WRITE)
                 );
                 assertFalse(context.hasMoreOperationsToExecute());
 
@@ -974,7 +990,8 @@ public class TransportShardBulkActionTests extends IndexShardTestCase {
                     new NoopMappingUpdatePerformer(),
                     (listener, mappingVersion) -> {},
                     ASSERTING_DONE_LISTENER,
-                    documentParsingProvider
+                    documentParsingProvider,
+                    threadPool.executor(Names.WRITE)
                 );
 
                 assertFalse(context.hasMoreOperationsToExecute());
@@ -1051,7 +1068,8 @@ public class TransportShardBulkActionTests extends IndexShardTestCase {
                     new NoopMappingUpdatePerformer(),
                     (listener, mappingVersion) -> {},
                     ASSERTING_DONE_LISTENER,
-                    documentParsingProvider
+                    documentParsingProvider,
+                    threadPool.executor(Names.WRITE)
                 );
 
                 assertFalse(context.hasMoreOperationsToExecute());
@@ -1107,7 +1125,8 @@ public class TransportShardBulkActionTests extends IndexShardTestCase {
             new NoopMappingUpdatePerformer(),
             (listener, mappingVersion) -> listener.onResponse(null),
             ASSERTING_DONE_LISTENER,
-            DocumentParsingProvider.EMPTY_INSTANCE
+            DocumentParsingProvider.EMPTY_INSTANCE,
+            threadPool.executor(Names.WRITE)
         );
         assertFalse(context.hasMoreOperationsToExecute());
 
@@ -1147,7 +1166,8 @@ public class TransportShardBulkActionTests extends IndexShardTestCase {
             new NoopMappingUpdatePerformer(),
             (listener, mappingVersion) -> {},
             ASSERTING_DONE_LISTENER,
-            DocumentParsingProvider.EMPTY_INSTANCE
+            DocumentParsingProvider.EMPTY_INSTANCE,
+            threadPool.executor(Names.WRITE)
         );
         assertFalse(context.hasMoreOperationsToExecute());
 
@@ -1187,7 +1207,8 @@ public class TransportShardBulkActionTests extends IndexShardTestCase {
                     new NoopMappingUpdatePerformer(),
                     (listener, mappingVersion) -> {},
                     ASSERTING_DONE_LISTENER,
-                    DocumentParsingProvider.EMPTY_INSTANCE
+                    DocumentParsingProvider.EMPTY_INSTANCE,
+                    threadPool.executor(Names.WRITE)
                 );
             }
 
@@ -1287,7 +1308,8 @@ public class TransportShardBulkActionTests extends IndexShardTestCase {
                     new NoopMappingUpdatePerformer(),
                     (listener, mappingVersion) -> {},
                     ASSERTING_DONE_LISTENER,
-                    DocumentParsingProvider.EMPTY_INSTANCE
+                    DocumentParsingProvider.EMPTY_INSTANCE,
+                    threadPool.executor(Names.WRITE)
                 );
             }
             // Assert that documents were indexed
@@ -2078,7 +2100,8 @@ public class TransportShardBulkActionTests extends IndexShardTestCase {
             new NoopMappingUpdatePerformer(),
             (listener, mappingVersion) -> {},
             ASSERTING_DONE_LISTENER,
-            DocumentParsingProvider.EMPTY_INSTANCE
+            DocumentParsingProvider.EMPTY_INSTANCE,
+            threadPool.executor(Names.WRITE)
         );
         assertFalse(context.hasMoreOperationsToExecute());
 

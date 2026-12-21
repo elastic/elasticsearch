@@ -12,10 +12,14 @@ import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionFuture;
 import org.elasticsearch.action.admin.cluster.node.tasks.cancel.CancelTasksRequest;
 import org.elasticsearch.action.admin.cluster.node.tasks.cancel.TransportCancelTasksAction;
+import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.Releasables;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.indices.breaker.CircuitBreakerService;
+import org.elasticsearch.indices.breaker.HierarchyCircuitBreakerService;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.TaskCancelledException;
@@ -23,6 +27,7 @@ import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.test.ESIntegTestCase;
 import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.xpack.esql.datasource.csv.CsvDataSourcePlugin;
+import org.elasticsearch.xpack.esql.datasource.ndjson.NdJsonDataSourcePlugin;
 import org.elasticsearch.xpack.esql.datasource.parquet.ParquetDataSourcePlugin;
 import org.elasticsearch.xpack.esql.datasources.Phase2Reservation;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
@@ -41,6 +46,8 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.IntPredicate;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.getValuesList;
@@ -68,8 +75,19 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
     private static final int PAGE_SIZE = 2;
 
     @Override
+    protected Settings nodeSettings(int nodeOrdinal, Settings otherSettings) {
+        return Settings.builder()
+            .put(super.nodeSettings(nodeOrdinal, otherSettings))
+            .put(
+                HierarchyCircuitBreakerService.REQUEST_CIRCUIT_BREAKER_TYPE_SETTING.getKey(),
+                HierarchyCircuitBreakerService.REQUEST_CIRCUIT_BREAKER_TYPE_SETTING.getDefault(Settings.EMPTY)
+            )
+            .build();
+    }
+
+    @Override
     protected Collection<Class<? extends Plugin>> formatPlugins() {
-        return List.of(CsvDataSourcePlugin.class, ParquetDataSourcePlugin.class);
+        return List.of(CsvDataSourcePlugin.class, NdJsonDataSourcePlugin.class, ParquetDataSourcePlugin.class);
     }
 
     @After
@@ -471,9 +489,11 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
         int folders = 10;
         int filesPerFolder = 4;
         Path csvRoot = createTempDir();
+        List<Path> csvChildFolders = new ArrayList<>(folders);
         for (int folder = 0; folder < folders; folder++) {
             Path sub = csvRoot.resolve(String.format(Locale.ROOT, "f%02d", folder));
             Files.createDirectories(sub);
+            csvChildFolders.add(sub);
             for (int f = 0; f < filesPerFolder; f++) {
                 Files.writeString(
                     sub.resolve(String.format(Locale.ROOT, "part-%02d.csv", f)),
@@ -500,6 +520,7 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
             CountingStorageProvider.listingPages(),
             greaterThan(0L)
         );
+        assertChildFolderPaging(csvChildFolders, "wildcard-folder CSV ungrouped STATS");
         awaitRequestBreakerZero(coordinator);
 
         // Parquet wildcard-folder ungrouped STATS pages Phase 2 and folds footer stats without data-page reads.
@@ -716,6 +737,488 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
             profile.externalPlanningRequests(),
             equalTo(profile.externalResolutionRequests())
         );
+        awaitRequestBreakerZero(coordinator);
+    }
+
+    /**
+     * Regression pins for wildcard-folder reducing scans that page via {@code SlotListingCoordinator}:
+     * grouped {@code STATS}, {@code SORT | LIMIT} (TopN), NDJSON extension-inferred ungrouped
+     * {@code STATS}, multi-level {@code *&#x2F;*&#x2F;*.csv}, and Hive {@code p=*&#x2F;} grouped {@code STATS}.
+     * Also pins bounded {@code REQUEST} breaker usage while a resumed folder LIST is parked and
+     * verifies warm repeats re-page ({@code listingPages() > 0}) because fan-out does not EOF-promote.
+     */
+    public void testWildcardFolderReducingScansPageAndBoundQueryHeld() throws Exception {
+        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
+        String coordinator = internalCluster().getNodeNames()[0];
+
+        // 1. Wildcard-folder CSV grouped STATS + late gated-LIST queryHeld bound + warm-repeat re-page pin.
+        // 40 folders * 10 files (5 pages/folder -> 160 resumed LIST calls at PAGE_SIZE=2) = 400 files.
+        // Park at resumed call #120 so >= 240 files were already consumed before sampling REQUEST breaker memory.
+        int folders = 40;
+        int filesPerFolder = 10;
+        int totalFiles = folders * filesPerFolder;
+        int resumeHoldAfter = 120;
+        Path csvRoot = createTempDir();
+        List<Path> csvChildFolders = new ArrayList<>(folders);
+        for (int folder = 0; folder < folders; folder++) {
+            Path sub = csvRoot.resolve(String.format(Locale.ROOT, "f%02d", folder));
+            Files.createDirectories(sub);
+            csvChildFolders.add(sub);
+            for (int f = 0; f < filesPerFolder; f++) {
+                int id = folder * filesPerFolder + f;
+                Files.writeString(
+                    sub.resolve(String.format(Locale.ROOT, "part-%02d.csv", f)),
+                    "id,grp\n" + id + ",g" + (folder % 3) + "\n",
+                    StandardCharsets.UTF_8
+                );
+            }
+        }
+        String csvGlob = CountingStorageProvider.location(csvRoot) + "/*/*.csv";
+        String groupedDataset = registerDataset(
+            "wildcard_csv_grouped_stats",
+            csvGlob,
+            Map.of("format", "csv", "schema_resolution", "first_file_wins", "partition_sample_size", 1)
+        );
+        String groupedQuery = "FROM " + groupedDataset + " | STATS c = COUNT(*) BY grp | SORT grp";
+        awaitRequestBreakerZero(coordinator);
+
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(PAGE_SIZE);
+        CountingStorageProvider.holdOnResumeAfter(resumeHoldAfter);
+        EsqlQueryRequest gatedRequest = syncEsqlQueryRequest(groupedQuery);
+        gatedRequest.pragmas(pagedReducers(1)).acceptedPragmaRisks(true);
+        CleanupQueryFuture gatedFuture = new CleanupQueryFuture();
+        client(coordinator).execute(EsqlQueryAction.INSTANCE, gatedRequest, gatedFuture);
+        List<List<Object>> groupedPagedRows = null;
+        long queryHeld;
+        try {
+            try {
+                boolean resumeArrived = CountingStorageProvider.resumeArrived().await(30, TimeUnit.SECONDS);
+                assertTrue("expected resumed folder LIST #" + resumeHoldAfter + " to hit holdOnResumeAfter gate", resumeArrived);
+                queryHeld = requestBreakerUsed(coordinator);
+            } finally {
+                if (CountingStorageProvider.resumeRelease() != null) {
+                    CountingStorageProvider.resumeRelease().countDown();
+                }
+            }
+            try (EsqlQueryResponse response = gatedFuture.awaitResponse(60, TimeUnit.SECONDS)) {
+                groupedPagedRows = getValuesList(response);
+            }
+            long consumedFloorBytes = (long) resumeHoldAfter * PAGE_SIZE * FileList.LISTING_BYTES_PER_ENTRY;
+            long fullListingBytes = (long) totalFiles * FileList.LISTING_BYTES_PER_ENTRY;
+            assertThat("expected non-noop REQUEST breaker reservation while query is running", queryHeld, greaterThan(0L));
+            assertThat(
+                "parked wildcard-folder grouped STATS must release consumed pages (" + queryHeld + " >= " + consumedFloorBytes + ")",
+                queryHeld,
+                lessThan(consumedFloorBytes)
+            );
+            assertThat(
+                "parked wildcard-folder grouped STATS must hold less than full listing (" + queryHeld + " >= " + fullListingBytes + ")",
+                queryHeld,
+                lessThan(fullListingBytes)
+            );
+        } catch (Throwable t) {
+            if (CountingStorageProvider.resumeRelease() != null) {
+                CountingStorageProvider.resumeRelease().countDown();
+            }
+            if (groupedPagedRows == null) {
+                try (EsqlQueryResponse ignored = gatedFuture.awaitResponse(60, TimeUnit.SECONDS)) {
+                    // Drain and close response so no pages/breaker bytes leak when an earlier check fails.
+                } catch (Exception ignored) {
+                    // Any late completion racing timeout/cancel is closed by CleanupQueryFuture.onResponse.
+                }
+            }
+            throw t;
+        } finally {
+            gatedFuture.abandonAndCancel();
+        }
+        assertThat("cold grouped STATS must page Phase 2", CountingStorageProvider.listingPages(), greaterThan(0L));
+        assertChildFolderPaging(csvChildFolders, "cold wildcard-folder grouped STATS");
+        awaitRequestBreakerZero(coordinator);
+
+        // Warm repeat: fan-out does not EOF-promote into listingStore, so warm repeats still re-page.
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(PAGE_SIZE);
+        try (EsqlQueryResponse response = query(coordinator, groupedQuery, pagedReducers())) {
+            assertThat(getValuesList(response), equalTo(groupedPagedRows));
+        }
+        assertThat(
+            "warm wildcard-folder repeat must re-page without fan-out EOF promotion",
+            CountingStorageProvider.listingPages(),
+            greaterThan(0L)
+        );
+        assertChildFolderPaging(csvChildFolders, "warm wildcard-folder grouped STATS");
+        awaitRequestBreakerZero(coordinator);
+
+        try (EsqlQueryResponse response = query(coordinator, groupedQuery, eagerPragmas())) {
+            assertThat(getValuesList(response), equalTo(groupedPagedRows));
+        }
+        awaitRequestBreakerZero(coordinator);
+
+        // 2. Wildcard-folder CSV SORT | LIMIT 10 (TopN) on its own uncached location.
+        Path topNRoot = createTempDir();
+        int topNFolders = 10;
+        int shapeFilesPerFolder = 6;
+        List<Path> topNChildFolders = new ArrayList<>(topNFolders);
+        for (int folder = 0; folder < topNFolders; folder++) {
+            Path sub = topNRoot.resolve(String.format(Locale.ROOT, "t%02d", folder));
+            Files.createDirectories(sub);
+            topNChildFolders.add(sub);
+            for (int f = 0; f < shapeFilesPerFolder; f++) {
+                int id = folder * shapeFilesPerFolder + f;
+                Files.writeString(
+                    sub.resolve(String.format(Locale.ROOT, "part-%02d.csv", f)),
+                    "id,grp\n" + id + ",g" + (folder % 3) + "\n",
+                    StandardCharsets.UTF_8
+                );
+            }
+        }
+        String topNDataset = registerDataset(
+            "wildcard_csv_topn",
+            CountingStorageProvider.location(topNRoot) + "/*/*.csv",
+            Map.of("format", "csv", "schema_resolution", "first_file_wins", "partition_sample_size", 1)
+        );
+        String topNQuery = "FROM " + topNDataset + " | SORT id | LIMIT 10";
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(PAGE_SIZE);
+        List<List<Object>> topNPagedRows;
+        try (EsqlQueryResponse response = query(coordinator, topNQuery, pagedReducers())) {
+            topNPagedRows = getValuesList(response);
+        }
+        assertThat("wildcard-folder SORT | LIMIT must page Phase 2", CountingStorageProvider.listingPages(), greaterThan(0L));
+        assertChildFolderPaging(topNChildFolders, "wildcard-folder SORT | LIMIT");
+        try (EsqlQueryResponse response = query(coordinator, topNQuery, eagerPragmas())) {
+            assertThat(getValuesList(response), equalTo(topNPagedRows));
+        }
+        awaitRequestBreakerZero(coordinator);
+
+        // 3. Wildcard-folder NDJSON ungrouped STATS with .ndjson extension inference.
+        int ndjsonFolders = 8;
+        int ndjsonFilesPerFolder = 6;
+        Path ndjsonRoot = createTempDir();
+        List<Path> ndjsonChildFolders = new ArrayList<>(ndjsonFolders);
+        for (int folder = 0; folder < ndjsonFolders; folder++) {
+            Path sub = ndjsonRoot.resolve(String.format(Locale.ROOT, "n%02d", folder));
+            Files.createDirectories(sub);
+            ndjsonChildFolders.add(sub);
+            for (int f = 0; f < ndjsonFilesPerFolder; f++) {
+                Files.writeString(
+                    sub.resolve(String.format(Locale.ROOT, "part-%02d.ndjson", f)),
+                    "{\"id\":" + (folder * ndjsonFilesPerFolder + f) + ",\"v\":\"x\"}\n",
+                    StandardCharsets.UTF_8
+                );
+            }
+        }
+        String ndjsonGlob = CountingStorageProvider.location(ndjsonRoot) + "/*/*.ndjson";
+        String ndjsonDataset = registerDataset(
+            "wildcard_ndjson_stats",
+            ndjsonGlob,
+            Map.of("schema_resolution", "first_file_wins", "partition_sample_size", 1)
+        );
+        String ndjsonQuery = "FROM " + ndjsonDataset + " | STATS c = COUNT(*)";
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(PAGE_SIZE);
+        List<List<Object>> ndjsonPagedRows;
+        try (EsqlQueryResponse response = query(coordinator, ndjsonQuery, pagedReducers())) {
+            ndjsonPagedRows = getValuesList(response);
+        }
+        assertThat(ndjsonPagedRows, equalTo(List.of(List.of((long) ndjsonFolders * ndjsonFilesPerFolder))));
+        assertThat("wildcard-folder NDJSON ungrouped STATS must page Phase 2", CountingStorageProvider.listingPages(), greaterThan(0L));
+        assertChildFolderPaging(ndjsonChildFolders, "wildcard-folder NDJSON ungrouped STATS");
+        try (EsqlQueryResponse response = query(coordinator, ndjsonQuery, eagerPragmas())) {
+            assertThat(getValuesList(response), equalTo(ndjsonPagedRows));
+        }
+        awaitRequestBreakerZero(coordinator);
+
+        // 4. Multi-level */*/*.csv grouped STATS (fans out at first wildcard level a0/, a1/, a2/).
+        Path multiRoot = createTempDir();
+        List<Path> multiChildFolders = new ArrayList<>(3);
+        for (int l1 = 0; l1 < 3; l1++) {
+            Path level1 = multiRoot.resolve("a" + l1);
+            multiChildFolders.add(level1);
+            for (int l2 = 0; l2 < 3; l2++) {
+                Path sub = level1.resolve("b" + l2);
+                Files.createDirectories(sub);
+                for (int f = 0; f < shapeFilesPerFolder; f++) {
+                    Files.writeString(
+                        sub.resolve(String.format(Locale.ROOT, "part-%02d.csv", f)),
+                        "id,grp\n" + f + ",g" + l1 + "\n",
+                        StandardCharsets.UTF_8
+                    );
+                }
+            }
+        }
+        String multiGlob = CountingStorageProvider.location(multiRoot) + "/*/*/*.csv";
+        String multiDataset = registerDataset(
+            "wildcard_multilevel_grouped",
+            multiGlob,
+            Map.of("format", "csv", "schema_resolution", "first_file_wins", "partition_sample_size", 1)
+        );
+        String multiQuery = "FROM " + multiDataset + " | STATS c = COUNT(*) BY grp | SORT grp";
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(PAGE_SIZE);
+        List<List<Object>> multiPagedRows;
+        try (EsqlQueryResponse response = query(coordinator, multiQuery, pagedReducers())) {
+            multiPagedRows = getValuesList(response);
+        }
+        assertThat("multi-level */*/*.csv grouped STATS must page Phase 2", CountingStorageProvider.listingPages(), greaterThan(0L));
+        assertChildFolderPaging(multiChildFolders, "multi-level */*/*.csv grouped STATS");
+        try (EsqlQueryResponse response = query(coordinator, multiQuery, eagerPragmas())) {
+            assertThat(getValuesList(response), equalTo(multiPagedRows));
+        }
+        awaitRequestBreakerZero(coordinator);
+
+        // 5. Hive p=*/ grouped STATS (pages, unlike Hive ungrouped STATS).
+        Path hiveRoot = createTempDir();
+        List<Path> hiveChildFolders = new ArrayList<>(4);
+        for (String p : List.of("a", "b", "c", "d")) {
+            Path sub = hiveRoot.resolve("p=" + p);
+            Files.createDirectories(sub);
+            hiveChildFolders.add(sub);
+            for (int f = 0; f < shapeFilesPerFolder; f++) {
+                Files.writeString(
+                    sub.resolve(String.format(Locale.ROOT, "part-%02d.csv", f)),
+                    "id,v\n" + f + ",x\n",
+                    StandardCharsets.UTF_8
+                );
+            }
+        }
+        String hiveGlob = CountingStorageProvider.location(hiveRoot) + "/*/*.csv";
+        String hiveDataset = registerDataset(
+            "wildcard_hive_grouped",
+            hiveGlob,
+            Map.of("format", "csv", "schema_resolution", "first_file_wins", "partition_sample_size", 1, "partition_detection", "hive")
+        );
+        String hiveQuery = "FROM " + hiveDataset + " | STATS c = COUNT(*) BY p | SORT p";
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(PAGE_SIZE);
+        List<List<Object>> hivePagedRows;
+        try (EsqlQueryResponse response = query(coordinator, hiveQuery, pagedReducers())) {
+            hivePagedRows = getValuesList(response);
+        }
+        assertThat("Hive p=*/ grouped STATS must page Phase 2", CountingStorageProvider.listingPages(), greaterThan(0L));
+        assertChildFolderPaging(hiveChildFolders, "Hive p=*/ grouped STATS");
+        try (EsqlQueryResponse response = query(coordinator, hiveQuery, eagerPragmas())) {
+            assertThat(getValuesList(response), equalTo(hivePagedRows));
+        }
+        awaitRequestBreakerZero(coordinator);
+    }
+
+    private static void assertChildFolderPaging(List<Path> childFolders, String context) {
+        for (Path child : childFolders) {
+            String childPrefix = CountingStorageProvider.location(child);
+            assertThat(
+                context + ": expected paged LISTs under child folder [" + childPrefix + "] (single-prefix fallback must fail)",
+                CountingStorageProvider.listingPagesForPrefix(childPrefix),
+                greaterThan(0L)
+            );
+        }
+    }
+
+    private static final class CleanupQueryFuture extends PlainActionFuture<EsqlQueryResponse> {
+        private final AtomicBoolean abandoned = new AtomicBoolean();
+        private final AtomicReference<EsqlQueryResponse> unclosed = new AtomicReference<>();
+
+        @Override
+        public void onResponse(@Nullable EsqlQueryResponse response) {
+            if (response != null) {
+                response.mustIncRef();
+                unclosed.set(response);
+            }
+            boolean stored = set(response);
+            if (stored == false || abandoned.get() || isCancelled()) {
+                Releasables.closeExpectNoException(unclosed.getAndSet(null));
+            }
+        }
+
+        @Nullable
+        EsqlQueryResponse awaitResponse(long timeout, TimeUnit unit) {
+            EsqlQueryResponse response = actionGet(timeout, unit);
+            EsqlQueryResponse owned = unclosed.getAndSet(null);
+            return owned != null ? owned : response;
+        }
+
+        void abandonAndCancel() {
+            abandoned.set(true);
+            cancel(true);
+            Releasables.closeExpectNoException(unclosed.getAndSet(null));
+        }
+    }
+
+    /**
+     * Regression pins for wildcard-folder reducing shapes that stay eager on {@code main}
+     * ({@code listingPages() == 0}, bounded by {@code MAX_DISCOVERED_FILES}): brace and comma
+     * multi-prefix globs, {@code union_by_name}, custom {@code file_order}, {@code TEMPLATE}
+     * ungrouped {@code STATS}, and pragma OFF (including Parquet wildcard-folder {@code SORT}, which
+     * pages when {@code external_paged_reducers = true}).
+     */
+    public void testWildcardFolderEagerShapesStayUnpaged() throws Exception {
+        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
+        String coordinator = internalCluster().getNodeNames()[0];
+
+        int folders = 4;
+        int filesPerFolder = 6;
+        Path csvRoot = createTempDir();
+        for (int folder = 0; folder < folders; folder++) {
+            Path sub = csvRoot.resolve(String.format(Locale.ROOT, "f%02d", folder));
+            Files.createDirectories(sub);
+            for (int f = 0; f < filesPerFolder; f++) {
+                int id = folder * filesPerFolder + f;
+                Files.writeString(
+                    sub.resolve(String.format(Locale.ROOT, "part-%02d.csv", f)),
+                    "id,grp\n" + id + ",g" + (folder % 2) + "\n",
+                    StandardCharsets.UTF_8
+                );
+            }
+        }
+        String baseLoc = CountingStorageProvider.location(csvRoot);
+
+        // 1. Brace multi-prefix wildcard folder.
+        assertWildcardEagerShape(
+            coordinator,
+            "eager_brace",
+            baseLoc + "/{f00,f01}/*.csv",
+            Map.of("format", "csv", "schema_resolution", "first_file_wins", "partition_sample_size", 1),
+            " | STATS c = COUNT(*) BY grp | SORT grp",
+            pagedReducers(),
+            "brace multi-prefix glob must stay eager"
+        );
+
+        // 2. Comma-separated multi-prefix list.
+        assertWildcardEagerShape(
+            coordinator,
+            "eager_comma",
+            baseLoc + "/f00/*.csv," + baseLoc + "/f01/*.csv",
+            Map.of("format", "csv", "schema_resolution", "first_file_wins", "partition_sample_size", 1),
+            " | STATS c = COUNT(*) BY grp | SORT grp",
+            pagedReducers(),
+            "comma-separated list must stay eager"
+        );
+
+        // 3. union_by_name schema resolution.
+        assertWildcardEagerShape(
+            coordinator,
+            "eager_union_by_name",
+            baseLoc + "/*/*.csv",
+            Map.of("format", "csv", "schema_resolution", "union_by_name", "partition_sample_size", 1),
+            " | STATS c = COUNT(*) BY grp | SORT grp",
+            pagedReducers(),
+            "union_by_name must stay eager"
+        );
+
+        // 4. Custom file_order (file_sort_by=name, file_order=desc).
+        assertWildcardEagerShape(
+            coordinator,
+            "eager_file_order",
+            baseLoc + "/*/*.csv",
+            Map.of(
+                "format",
+                "csv",
+                "schema_resolution",
+                "first_file_wins",
+                "partition_sample_size",
+                1,
+                "file_sort_by",
+                "name",
+                "file_order",
+                "desc"
+            ),
+            " | SORT id | LIMIT 10",
+            pagedReducers(),
+            "custom file_order must stay eager"
+        );
+
+        // 5. TEMPLATE partitioning on ungrouped STATS.
+        assertWildcardEagerShape(
+            coordinator,
+            "eager_template_stats",
+            baseLoc + "/*/*.csv",
+            Map.of(
+                "format",
+                "csv",
+                "schema_resolution",
+                "first_file_wins",
+                "partition_sample_size",
+                1,
+                "partition_detection",
+                "template",
+                "partition_path",
+                "{p}"
+            ),
+            " | STATS c = COUNT(*)",
+            pagedReducers(),
+            "TEMPLATE ungrouped STATS must stay eager"
+        );
+
+        // 6. Parquet wildcard-folder SORT pages when external_paged_reducers=true (#170851) and stays eager when OFF.
+        Path pqRoot = createTempDir();
+        for (int folder = 0; folder < folders; folder++) {
+            Path sub = pqRoot.resolve(String.format(Locale.ROOT, "f%02d", folder));
+            Files.createDirectories(sub);
+            for (int f = 0; f < 4; f++) {
+                writeParquet(sub.resolve(String.format(Locale.ROOT, "part-%02d.parquet", f)), 2, 1024);
+            }
+        }
+        String pqDataset = registerDataset(
+            "paged_parquet_sort",
+            CountingStorageProvider.location(pqRoot) + "/*/*.parquet",
+            Map.of("format", "parquet", "schema_resolution", "first_file_wins", "partition_sample_size", 1)
+        );
+        String pqQuery = "FROM " + pqDataset + " | SORT id | LIMIT 5";
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(PAGE_SIZE);
+        List<List<Object>> pqPagedRows;
+        try (EsqlQueryResponse response = query(coordinator, pqQuery, pagedReducers())) {
+            pqPagedRows = getValuesList(response);
+        }
+        assertThat("Parquet wildcard-folder SORT with pragma=true must page", CountingStorageProvider.listingPages(), greaterThan(0L));
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(PAGE_SIZE);
+        try (EsqlQueryResponse response = query(coordinator, pqQuery, eagerPragmas())) {
+            assertThat(getValuesList(response), equalTo(pqPagedRows));
+        }
+        assertThat("Parquet wildcard-folder SORT with pragma=false must stay eager", CountingStorageProvider.listingPages(), equalTo(0L));
+        awaitRequestBreakerZero(coordinator);
+
+        // 7. Pragma OFF (external_paged_reducers=false).
+        QueryPragmas pragmaOff = new QueryPragmas(
+            Settings.builder()
+                .put(QueryPragmas.EXTERNAL_PAGED_REDUCERS.getKey(), false)
+                .put(QueryPragmas.EXTERNAL_DISTRIBUTION.getKey(), "coordinator_only")
+                .build()
+        );
+        assertWildcardEagerShape(
+            coordinator,
+            "eager_pragma_off",
+            baseLoc + "/*/*.csv",
+            Map.of("format", "csv", "schema_resolution", "first_file_wins", "partition_sample_size", 1),
+            " | STATS c = COUNT(*) BY grp | SORT grp",
+            pragmaOff,
+            "external_paged_reducers=false must stay eager"
+        );
+    }
+
+    private void assertWildcardEagerShape(
+        String coordinator,
+        String name,
+        String location,
+        Map<String, Object> settings,
+        String querySuffix,
+        QueryPragmas pragmas,
+        String reason
+    ) throws Exception {
+        String dataset = registerDataset(name, location, settings);
+        String q = "FROM " + dataset + querySuffix;
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(PAGE_SIZE);
+        List<List<Object>> actualRows;
+        try (EsqlQueryResponse response = query(coordinator, q, pragmas)) {
+            actualRows = getValuesList(response);
+        }
+        assertThat(reason, CountingStorageProvider.listingPages(), equalTo(0L));
+        try (EsqlQueryResponse response = query(coordinator, q, eagerPragmas())) {
+            assertThat(getValuesList(response), equalTo(actualRows));
+        }
         awaitRequestBreakerZero(coordinator);
     }
 

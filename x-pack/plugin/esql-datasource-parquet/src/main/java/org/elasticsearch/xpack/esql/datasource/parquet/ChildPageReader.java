@@ -15,7 +15,6 @@ import org.apache.parquet.column.page.DataPageV1;
 import org.apache.parquet.column.page.DataPageV2;
 import org.apache.parquet.column.page.DictionaryPage;
 import org.apache.parquet.column.page.PageReader;
-import org.apache.parquet.io.ParquetDecodingException;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
@@ -108,23 +107,14 @@ final class ChildPageReader implements PageReader, Releasable {
 
     /**
      * A failure to read this leaf, with the column and the file in its message, of a kind that {@link ParquetReadFailures#wrap}
-     * gives back as it is. Its levels, its pages and the values decoded from them all fail through this.
+     * gives back as it is. Its levels, its pages and the values decoded from them all fail through this. A failure that is no
+     * read failure, such as a breaker's, comes back as it was.
      */
     RuntimeException failure(Exception failure) {
-        String context = "Failed to read Parquet column [" + name + "] in file [" + fileLocation + "]";
         Throwable e = ParquetReadFailures.unwrapJoin(failure);
-        return switch (e) {
-            case ParquetReadFailures.Placed placed when e instanceof RuntimeException complete -> complete;
-            case IllegalArgumentException damaged -> new ListExpansionException(
-                context + ": " + ParquetReadFailures.detailOf(damaged),
-                damaged
-            );
-            case ParquetDecodingException undecodable -> new ListDecodingException(
-                context + ": " + ParquetReadFailures.detailOf(undecodable),
-                undecodable
-            );
-            default -> ParquetReadFailures.wrap(e, context);
-        };
+        return e instanceof ParquetReadFailures.Placed placed
+            ? placed.failure()
+            : ParquetReadFailures.placed(e, "Failed to read Parquet column [" + name + "] in file [" + fileLocation + "]");
     }
 
     @Override

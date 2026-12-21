@@ -590,3 +590,8 @@ tests:
   - :modules:reindex-management:internalClusterTest
   method: testListReindexShowsOriginalIdentityAfterRelocation
   issue: https://github.com/elastic/elasticsearch/issues/171199
+- class: org.elasticsearch.xpack.esql.CsvFillNullIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: test {csv-spec:exemplars.exemplarsWithTimeseries}
+  issue: https://github.com/elastic/elasticsearch/issues/171245

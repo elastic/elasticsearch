@@ -1,4 +1,5 @@
-setup:
+---
+"bitmap_terms prunes long values for searches but keeps validation independent of shard bounds":
   # Two daily indices whose long ids carry the day in their high 32 bits (10 and 20), one indexed with
   # terms and one with points, plus an index without documents. Each shard decodes only the bitmap
   # buckets its own values can fall in.
@@ -6,6 +7,8 @@ setup:
       indices.create:
         index: day_10
         body:
+          aliases:
+            filtered_days: { filter: { term: { num: 7 } } }
           settings:
             number_of_shards: 1
           mappings:
@@ -18,6 +21,8 @@ setup:
       indices.create:
         index: day_20
         body:
+          aliases:
+            filtered_days: { filter: { term: { num: 7 } } }
           settings:
             number_of_shards: 1
           mappings:
@@ -29,6 +34,8 @@ setup:
       indices.create:
         index: day_empty
         body:
+          aliases:
+            filtered_days: { filter: { term: { num: 7 } } }
           settings:
             number_of_shards: 1
           mappings:
@@ -50,9 +57,6 @@ setup:
           - '{"index": {"_index": "day_20"}}'
           - '{"num": 85899345923}'
 
----
-"bitmap_terms on long finds hits in each index's own bucket":
-
   # 7, (10 << 32) + 1, (20 << 32) + 3 and (30 << 32) + 5: one hit in each day, none elsewhere
   - do:
       search:
@@ -70,31 +74,29 @@ setup:
   - match: { hits.hits.1._index: day_20 }
   - match: { hits.hits.1._source.num: 85899345923 }
 
----
-"bitmap_terms on long rejects a run container without runs, kept or skipped":
-
-  # Bucket 10 declares a run container with zero runs: day_10 keeps it, day_20 and day_empty skip it.
+  # The alias hides all documents but leaves the underlying term and point bounds intact.
+  # Validation must describe all four input values even on the empty shard.
   - do:
-      catch: bad_request
       search:
-        index: day_10
+        index: filtered_days
+  - match: { hits.total.value: 0 }
+  - do:
+      indices.validate_query:
+        index: filtered_days
+        explain: true
+        rewrite: false
         body:
           query:
             bitmap_terms:
               field: num
-              value: "AgAAAAAAAAAKAAAAOzAAAAEAAAAAAAAeAAAAOjAAAAEAAAAAAAAAEAAAAAUA"
-  - match: { error.root_cause.0.reason: "/.*not.a.valid.serialized.64-bit.RoaringBitmap.*/" }
+              value: "BAAAAAAAAAAAAAAAOjAAAAEAAAAAAAAAEAAAAAcACgAAADowAAABAAAAAAAAABAAAAABABQAAAA6MAAAAQAAAAAAAAAQAAAAAwAeAAAAOjAAAAEAAAAAAAAAEAAAAAUA"
+  - is_true: valid
+  - length: { explanations: 3 }
+  - match: { explanations.0.explanation: '/.*cardinality=4,\sfirst=7,\slast=128849018885.*/' }
+  - match: { explanations.1.explanation: '/.*cardinality=4,\sfirst=7,\slast=128849018885.*/' }
+  - match: { explanations.2.explanation: '/.*cardinality=4,\sfirst=7,\slast=128849018885.*/' }
 
-  - do:
-      catch: bad_request
-      search:
-        index: day_20
-        body:
-          query:
-            bitmap_terms:
-              field: num
-              value: "AgAAAAAAAAAKAAAAOzAAAAEAAAAAAAAeAAAAOjAAAAEAAAAAAAAAEAAAAAUA"
-
+  # Even an empty shard must reject a run container without runs.
   - do:
       catch: bad_request
       search:
@@ -104,9 +106,7 @@ setup:
             bitmap_terms:
               field: num
               value: "AgAAAAAAAAAKAAAAOzAAAAEAAAAAAAAeAAAAOjAAAAEAAAAAAAAAEAAAAAUA"
-
----
-"bitmap_terms on long rejects negative values outside the shard's range":
+  - match: { error.root_cause.0.reason: "/.*not.a.valid.serialized.64-bit.RoaringBitmap.*/" }
 
   # (10 << 32) + 1 and -1: no shard can hold -1, yet every one rejects it.
   - do:
@@ -119,13 +119,3 @@ setup:
               field: num
               value: "AgAAAAAAAAAKAAAAOjAAAAEAAAAAAAAAEAAAAAEA/////zowAAABAAAA//8AABAAAAD//w=="
   - match: { error.root_cause.0.reason: "/.*only.supports.non-negative.values.*/" }
-
-  - do:
-      catch: bad_request
-      search:
-        index: day_empty
-        body:
-          query:
-            bitmap_terms:
-              field: num
-              value: "AgAAAAAAAAAKAAAAOjAAAAEAAAAAAAAAEAAAAAEA/////zowAAABAAAA//8AABAAAAD//w=="

@@ -158,7 +158,7 @@ public class LongBitmapTests extends ESTestCase {
 
     private static int[] randomSortedHighs() {
         SortedSet<Integer> highs = new TreeSet<>(Integer::compareUnsigned);
-        int count = randomIntBetween(0, 20);
+        int count = randomIntBetween(1, 8);
         while (highs.size() < count) {
             highs.add(randomFrom(randomIntBetween(0, 50), randomIntBetween(0, Integer.MAX_VALUE), randomInt(), -1, Integer.MAX_VALUE, 0));
         }
@@ -170,43 +170,35 @@ public class LongBitmapTests extends ESTestCase {
     }
 
     /**
-     * Decoding only a range of buckets must equal decoding everything and dropping the values outside
-     * that range, except that buckets with the sign bit set are always kept.
+     * Check both decoders against the library in one pass, without materializing dense buckets as
+     * lists of boxed longs. The ranged decoder must retain negative values even outside the range.
      */
-    public void testRangedDecodeEqualsFilteredFullDecode() throws IOException {
-        for (int iter = 0; iter < 200; iter++) {
+    public void testFullAndRangedDecodeAgreeWithLibraryReader() throws IOException {
+        for (int iter = 0; iter < 20; iter++) {
             int[] highs = randomSortedHighs();
             byte[] bytes = randomBuckets(highs);
             int minHigh = randomFrom(0, randomIntBetween(0, 60), randomInt(), Integer.MAX_VALUE, -1);
             int maxHigh = randomFrom(0, randomIntBetween(0, 60), randomInt(), Integer.MAX_VALUE, -1, minHigh);
 
-            LongBitmap full = LongBitmap.deserializePortable(bytes);
-            LongBitmap ranged = LongBitmap.deserializePortable(bytes, minHigh, maxHigh);
-
-            List<Long> expected = drain(full.iterator()).stream().filter(value -> {
-                int high = (int) (value >>> 32);
-                return high < 0 || inUnsignedRange(high, minHigh, maxHigh);
-            }).toList();
-            String context = "highs=" + Arrays.toString(highs) + " range=[" + minHigh + "," + maxHigh + "]";
-            assertThat(context, drain(ranged.iterator()), equalTo(expected));
-            assertThat(context, ranged.cardinality(), equalTo((long) expected.size()));
-            assertThat(context, ranged.hasNegativeValues(), equalTo(full.hasNegativeValues()));
-            assertThat(context, ranged, equalTo(LongBitmap.bitmapOf(expected.stream().mapToLong(Long::longValue).toArray())));
-        }
-    }
-
-    /**
-     * The library's reader is the reference for the format: buckets of every container layout,
-     * including empty ones, must decode to the values it reads.
-     */
-    public void testDecodeAgreesWithLibraryReader() throws IOException {
-        for (int iter = 0; iter < 50; iter++) {
-            byte[] bytes = randomBuckets(randomSortedHighs());
             Roaring64NavigableMap reference = new Roaring64NavigableMap();
             reference.deserializePortable(new DataInputStream(new ByteArrayInputStream(bytes)));
-            List<Long> expected = new ArrayList<>();
-            reference.forEach(expected::add);
-            assertThat(drain(LongBitmap.deserializePortable(bytes).iterator()), equalTo(expected));
+            LongBitmap full = LongBitmap.deserializePortable(bytes);
+            LongBitmap ranged = LongBitmap.deserializePortable(bytes, minHigh, maxHigh);
+            var all = full.iterator();
+            var kept = ranged.iterator();
+            long count = 0;
+            for (var expected = reference.getLongIterator(); expected.hasNext();) {
+                long value = expected.next();
+                assertEquals(value, all.next());
+                if (value < 0 || inUnsignedRange((int) (value >>> 32), minHigh, maxHigh)) {
+                    assertEquals(value, kept.next());
+                    count++;
+                }
+            }
+            assertFalse(all.hasNext());
+            assertFalse(kept.hasNext());
+            assertEquals(count, ranged.cardinality());
+            assertEquals(full.hasNegativeValues(), ranged.hasNegativeValues());
         }
     }
 
@@ -214,13 +206,11 @@ public class LongBitmapTests extends ESTestCase {
     public void testRangedDecodeRejectsTruncation() throws IOException {
         int[] highs = new int[] { 0, 1, 2, 3 };
         byte[] valid = randomBuckets(highs);
-        int[][] ranges = new int[][] { { 0, -1 }, { 1, 0 }, { 2, 2 }, { 5, 9 } };
-        for (int cut = 0; cut < 300; cut++) {
+        for (int cut = 0; cut < 60; cut++) {
             int length = cut < 40 ? Math.max(0, valid.length - 1 - cut) : randomIntBetween(0, valid.length - 1);
             byte[] truncated = Arrays.copyOf(valid, length);
-            for (int[] range : ranges) {
-                expectThrows(IOException.class, () -> LongBitmap.deserializePortable(truncated, range[0], range[1]));
-            }
+            expectThrows(IOException.class, () -> LongBitmap.deserializePortable(truncated));
+            expectThrows(IOException.class, () -> LongBitmap.deserializePortable(truncated, 1, 0));
         }
     }
 

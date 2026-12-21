@@ -487,7 +487,16 @@ public final class EscfEncoder implements SourceBatchEncoder {
                             double val = parser.doubleValue();
                             float fval = (float) val;
                             byte type = ((double) fval == val) ? SourceValueType.FLOAT : SourceValueType.DOUBLE;
-                            int colIdx = row.doubleField(fieldName, val, SourceBatchEncodeHelper.lexicalForm(text, val, doubleBuffer));
+                            int colIdx = row.doubleField(
+                                fieldName,
+                                val,
+                                SourceBatchEncodeHelper.lexicalForm(
+                                    text,
+                                    val,
+                                    SourceBatchEncodeHelper.parsesDoubles(parser, numType),
+                                    doubleBuffer
+                                )
+                            );
                             if (rawTextMode) {
                                 sink.onTextPrimitive(colIdx, backend.columnPath(colIdx), type, parser.optimizedText().bytes());
                             } else if (firePathSink) {

@@ -49,6 +49,8 @@ import org.elasticsearch.compute.operator.topn.TopNEncoder;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
+import org.elasticsearch.xpack.esql.datasources.SplitStats;
 import org.elasticsearch.xpack.esql.datasources.cache.FooterByteCache;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
@@ -56,6 +58,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.DynamicThreshold;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
+import org.elasticsearch.xpack.esql.datasources.spi.RangeAwareFormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageIdentity;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
@@ -546,9 +549,9 @@ public class OptimizedParquetDynamicThresholdTests extends ESTestCase {
         assertEquals("non-ASCII ASC threshold must fail open for malformed bounds and interiors", 30L, ascRanges.selectedRowCount());
 
         // DESC non-ASCII threshold "\uE100" (EE 84 80):
-        // - page 0: raw malformed [0x80]..[0x80] (repairs to U+FFFD = EF BF BD > EE)
-        // - page 1: valid "\uCFFF" (EC BF BF) .. "\uE000" (EE 80 80), enclosing surrogate ED A0 80 -> U+FFFD > EE 84 80
-        // - page 2: pure-ASCII "a".."z" (fails open because threshold byte 0 is non-ASCII)
+        // - page 0: raw malformed [0x80]..[0x80] (repairs to U+FFFD = EF BF BD > EE) -> MUST survive
+        // - page 1: valid "\uCFFF" (EC BF BF) .. "\uE000" (EE 80 80), enclosing surrogate ED A0 80 -> U+FFFD > EE 84 80 -> MUST survive
+        // - page 2: pure-ASCII "a".."z" (max byte 0x7A < 0x80, so no raw value <= "z" can be lifted past EE) -> soundly pruned
         ColumnIndex descCi = ParquetMetadataConverter.fromParquetColumnIndex(
             ptype,
             new org.apache.parquet.format.ColumnIndex(
@@ -566,7 +569,9 @@ public class OptimizedParquetDynamicThresholdTests extends ESTestCase {
             30L,
             null
         );
-        assertEquals("non-ASCII DESC threshold must fail open for malformed bounds and interiors", 30L, descRanges.selectedRowCount());
+        assertEquals("non-ASCII DESC threshold must keep malformed bounds and interiors", 20L, descRanges.selectedRowCount());
+        assertTrue(descRanges.overlaps(0, 20));
+        assertFalse(descRanges.overlaps(20, 30));
 
         // Pure-ASCII discriminating prefixes STILL prune soundly in both directions (including strict prefix & raw 0xFF).
         ColumnIndex asciiCi = ParquetMetadataConverter.fromParquetColumnIndex(
@@ -812,6 +817,258 @@ public class OptimizedParquetDynamicThresholdTests extends ESTestCase {
         List<String> rows = readNamesWithThreshold(data, new DynamicThreshold("name", true, false, channel));
 
         assertThat(rows.size(), equalTo(500));
+    }
+
+    public void testMalformedUtf8AscendingRowGroupIsNotFalselyPruned() throws Exception {
+        // Raw \xFF sorts above \xF0\x9F\x98\x80, but Utf8Sanitizer replaces \xFF with U+FFFD (\xEF\xBF\xBD), which sorts below.
+        byte[] rawInvalid = new byte[] { (byte) 0xFF, 'a' };
+        byte[] data = writeParquet(
+            REQUIRED_STRING_SCHEMA,
+            1L,
+            2 * 1024 * 1024,
+            1,
+            (group, i) -> group.add("name", Binary.fromConstantByteArray(rawInvalid))
+        );
+        String emoji = "\uD83D\uDE00"; // UTF-8: F0 9F 98 80
+        List<String> rows = readNamesWithThreshold(data, bytesRefThreshold(emoji, true, false));
+        assertEquals(List.of("\uFFFDa"), rows);
+    }
+
+    public void testMalformedUtf8DescendingRowGroupIsNotFalselyPruned() throws Exception {
+        // Raw \x80 sorts below \xC2\x80, but Utf8Sanitizer replaces \x80 with U+FFFD (\xEF\xBF\xBD), which sorts above.
+        byte[] rawInvalid = new byte[] { (byte) 0x80, 'a' };
+        byte[] data = writeParquet(
+            REQUIRED_STRING_SCHEMA,
+            1L,
+            2 * 1024 * 1024,
+            1,
+            (group, i) -> group.add("name", Binary.fromConstantByteArray(rawInvalid))
+        );
+        String u0080 = "\u0080"; // UTF-8: C2 80
+        List<String> rows = readNamesWithThreshold(data, bytesRefThreshold(u0080, false, false));
+        assertEquals(List.of("\uFFFDa"), rows);
+    }
+
+    public void testInteriorMalformedUtf8DescendingRowGroupIsNotFalselyPruned() throws Exception {
+        // Both min (b\xC3\xA9) and max (b\xC4\x80) are valid UTF-8, yet interior b\xC3\xFF sanitizes to b\xEF\xBF\xBD > b\xC4\x81.
+        byte[][] vals = {
+            new byte[] { 'b', (byte) 0xC3, (byte) 0xA9 },
+            new byte[] { 'b', (byte) 0xC3, (byte) 0xFF },
+            new byte[] { 'b', (byte) 0xC4, (byte) 0x80 } };
+        byte[] data = writeParquet(
+            REQUIRED_STRING_SCHEMA,
+            64 * 1024 * 1024,
+            2 * 1024 * 1024,
+            vals.length,
+            (group, i) -> group.add("name", Binary.fromConstantByteArray(vals[i]))
+        );
+        String bound = "b\u0101"; // UTF-8: 62 C4 81
+        List<String> rows = readNamesWithThreshold(data, bytesRefThreshold(bound, false, false));
+        assertEquals(3, rows.size());
+        assertTrue(rows.contains("b\uFFFD\uFFFD"));
+    }
+
+    public void testValidNonAsciiBelowReplacementStillPrunesAscending() throws Exception {
+        // café (63 61 66 C3 A9) < cafð (63 61 66 C3 B0) with all bound bytes < 0xEF: ASC pruning remains sound.
+        byte[] data = writeStringParquet(REQUIRED_STRING_SCHEMA, 1L, 2 * 1024 * 1024, 1, i -> "caf\u00F0");
+        List<String> rows = readNamesWithThreshold(data, bytesRefThreshold("caf\u00E9", true, false));
+        assertTrue(rows.isEmpty());
+    }
+
+    public void testMalformedUtf8BoundsPoisonedBeforeMacroSplitFolding() throws Exception {
+        ParquetFormatReader reader = new ParquetFormatReader(blockFactory);
+
+        // ASC: RG1 = [C0, C2 80, F0 9F 98 80], RG2 = [E1 80 80], threshold D0 90.
+        // Without pre-fold poisoning, folded min becomes E1 80 80 and skips competitive C2 80.
+        byte[][] ascRg1Vals = {
+            new byte[] { (byte) 0xC0 },
+            new byte[] { (byte) 0xC2, (byte) 0x80 },
+            new byte[] { (byte) 0xF0, (byte) 0x9F, (byte) 0x98, (byte) 0x80 } };
+        byte[] ascRg1 = writeParquet(
+            REQUIRED_STRING_SCHEMA,
+            64 * 1024 * 1024,
+            2 * 1024 * 1024,
+            ascRg1Vals.length,
+            (group, i) -> group.add("name", Binary.fromConstantByteArray(ascRg1Vals[i]))
+        );
+        byte[] ascRg2 = writeParquet(
+            REQUIRED_STRING_SCHEMA,
+            64 * 1024 * 1024,
+            2 * 1024 * 1024,
+            1,
+            (group, i) -> group.add("name", Binary.fromConstantByteArray(new byte[] { (byte) 0xE1, (byte) 0x80, (byte) 0x80 }))
+        );
+        var ascColMeta = reader.metadata(storageObject(ascRg1)).statistics().get().columnStatistics().get().get("name");
+        assertTrue(ascColMeta.minValue().isEmpty());
+        RangeAwareFormatReader.SplitRange ascR1 = reader.discoverSplitRanges(storageObject(ascRg1)).get(0);
+        RangeAwareFormatReader.SplitRange ascR2Raw = reader.discoverSplitRanges(storageObject(ascRg2)).get(0);
+        RangeAwareFormatReader.SplitRange ascR2 = new RangeAwareFormatReader.SplitRange(
+            ascR1.offset() + ascR1.length(),
+            ascR2Raw.length(),
+            ascR2Raw.statistics()
+        );
+        List<RangeAwareFormatReader.SplitRange> ascCoalesced = ParquetFormatReader.coalesceRowGroupRanges(
+            List.of(ascR1, ascR2),
+            Long.MAX_VALUE
+        );
+        assertEquals(1, ascCoalesced.size());
+        SplitStats ascMerged = SplitStats.of(ascCoalesced.get(0).statistics());
+        assertNull("malformed RG1 min must stay poisoned after macro-split folding", ascMerged.columnMin("name"));
+        assertTrue(Boolean.TRUE.equals(ascCoalesced.get(0).statistics().get(SourceStatisticsSerializer.columnMinUnservableKey("name"))));
+
+        // DESC: RG1 = [61, F0 9F 98 80, FF], RG2 = [EF BF BE], threshold F0 90 80 80.
+        // Without pre-fold poisoning, folded max becomes EF BF BE and skips competitive emoji F0 9F 98 80.
+        byte[][] descRg1Vals = {
+            new byte[] { 0x61 },
+            new byte[] { (byte) 0xF0, (byte) 0x9F, (byte) 0x98, (byte) 0x80 },
+            new byte[] { (byte) 0xFF } };
+        byte[] descRg1 = writeParquet(
+            REQUIRED_STRING_SCHEMA,
+            64 * 1024 * 1024,
+            2 * 1024 * 1024,
+            descRg1Vals.length,
+            (group, i) -> group.add("name", Binary.fromConstantByteArray(descRg1Vals[i]))
+        );
+        byte[] descRg2 = writeParquet(
+            REQUIRED_STRING_SCHEMA,
+            64 * 1024 * 1024,
+            2 * 1024 * 1024,
+            1,
+            (group, i) -> group.add("name", Binary.fromConstantByteArray(new byte[] { (byte) 0xEF, (byte) 0xBF, (byte) 0xBE }))
+        );
+        var descColMeta = reader.metadata(storageObject(descRg1)).statistics().get().columnStatistics().get().get("name");
+        assertTrue(descColMeta.maxValue().isEmpty());
+        RangeAwareFormatReader.SplitRange descR1 = reader.discoverSplitRanges(storageObject(descRg1)).get(0);
+        RangeAwareFormatReader.SplitRange descR2Raw = reader.discoverSplitRanges(storageObject(descRg2)).get(0);
+        RangeAwareFormatReader.SplitRange descR2 = new RangeAwareFormatReader.SplitRange(
+            descR1.offset() + descR1.length(),
+            descR2Raw.length(),
+            descR2Raw.statistics()
+        );
+        List<RangeAwareFormatReader.SplitRange> descCoalesced = ParquetFormatReader.coalesceRowGroupRanges(
+            List.of(descR1, descR2),
+            Long.MAX_VALUE
+        );
+        assertEquals(1, descCoalesced.size());
+        SplitStats descMerged = SplitStats.of(descCoalesced.get(0).statistics());
+        assertNull("malformed RG1 max must stay poisoned after macro-split folding", descMerged.columnMax("name"));
+        assertTrue(Boolean.TRUE.equals(descCoalesced.get(0).statistics().get(SourceStatisticsSerializer.columnMaxUnservableKey("name"))));
+    }
+
+    public void testBinaryDecimalWithNonUtf8BytesPreservesStats() throws Exception {
+        // -6.78 encoded as 4-byte two's-complement DECIMAL (FF FF FD 5A) is invalid UTF-8 but normalizes to Double, not String.
+        MessageType decSchema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.FIXED_LEN_BYTE_ARRAY)
+            .length(4)
+            .as(LogicalTypeAnnotation.decimalType(2, 9))
+            .named("dec")
+            .named("test_schema");
+        byte[] negDecimal = new byte[] { (byte) 0xFF, (byte) 0xFF, (byte) 0xFD, 0x5A };
+        byte[] data = writeParquet(
+            decSchema,
+            64 * 1024 * 1024,
+            2 * 1024 * 1024,
+            1,
+            (group, i) -> group.add("dec", Binary.fromConstantByteArray(negDecimal))
+        );
+        ParquetFormatReader reader = new ParquetFormatReader(blockFactory);
+        var colMeta = reader.metadata(storageObject(data)).statistics().get().columnStatistics().get().get("dec");
+        assertEquals(-6.78, (Double) colMeta.minValue().get(), 0.0);
+        assertEquals(-6.78, (Double) colMeta.maxValue().get(), 0.0);
+        Map<String, Object> rgStats = reader.discoverSplitRanges(storageObject(data)).get(0).statistics();
+        assertEquals(-6.78, (Double) rgStats.get(SourceStatisticsSerializer.columnMinKey("dec")), 0.0);
+        assertEquals(-6.78, (Double) rgStats.get(SourceStatisticsSerializer.columnMaxKey("dec")), 0.0);
+        assertNull(rgStats.get(SourceStatisticsSerializer.columnMinUnservableKey("dec")));
+        assertNull(rgStats.get(SourceStatisticsSerializer.columnMaxUnservableKey("dec")));
+    }
+
+    public void testMalformedMinPoisonsNonAsciiMaxForFooterFold() throws Exception {
+        // Rows [0x80, 0xC3 0xA9]: MIN is malformed UTF-8 and MAX is valid U+00E9, yet scanning
+        // repairs 0x80 to U+FFFD (EF BF BD) > U+00E9, so neither MIN nor MAX may be served.
+        byte[][] vals = { new byte[] { (byte) 0x80 }, new byte[] { (byte) 0xC3, (byte) 0xA9 } };
+        byte[] data = writeParquet(
+            REQUIRED_STRING_SCHEMA,
+            64 * 1024 * 1024,
+            2 * 1024 * 1024,
+            vals.length,
+            (group, i) -> group.add("name", Binary.fromConstantByteArray(vals[i]))
+        );
+        ParquetFormatReader reader = new ParquetFormatReader(blockFactory);
+        var colMeta = reader.metadata(storageObject(data)).statistics().get().columnStatistics().get().get("name");
+        assertTrue("malformed MIN must not be served", colMeta.minValue().isEmpty());
+        assertTrue("non-ASCII MAX must not be served when MIN is malformed", colMeta.maxValue().isEmpty());
+
+        Map<String, Object> rgStats = reader.discoverSplitRanges(storageObject(data)).get(0).statistics();
+        assertNull(rgStats.get(SourceStatisticsSerializer.columnMinKey("name")));
+        assertNull(rgStats.get(SourceStatisticsSerializer.columnMaxKey("name")));
+        assertTrue(Boolean.TRUE.equals(rgStats.get(SourceStatisticsSerializer.columnMinUnservableKey("name"))));
+        assertTrue(Boolean.TRUE.equals(rgStats.get(SourceStatisticsSerializer.columnMaxUnservableKey("name"))));
+
+        List<String> rows = readNamesWithThreshold(data, null);
+        assertEquals(List.of("\uFFFD", "\u00E9"), rows);
+    }
+
+    public void testWellFormedEndpointsWithInteriorMalformedPoisonUnprovableSide() throws Exception {
+        ParquetFormatReader reader = new ParquetFormatReader(blockFactory);
+
+        // ["a", 0x80, "\u00E9"]: valid endpoints, but interior 0x80 repairs to U+FFFD > U+00E9.
+        // MIN ("a") remains provably exact; MAX must be withheld in both footer fold and per-RG stats.
+        byte[][] maxPoisonVals = { new byte[] { 'a' }, new byte[] { (byte) 0x80 }, new byte[] { (byte) 0xC3, (byte) 0xA9 } };
+        byte[] maxPoisonData = writeParquet(
+            REQUIRED_STRING_SCHEMA,
+            64 * 1024 * 1024,
+            2 * 1024 * 1024,
+            maxPoisonVals.length,
+            (group, i) -> group.add("name", Binary.fromConstantByteArray(maxPoisonVals[i]))
+        );
+        var maxPoisonMeta = reader.metadata(storageObject(maxPoisonData)).statistics().get().columnStatistics().get().get("name");
+        assertEquals("a", maxPoisonMeta.minValue().get());
+        assertTrue("interior malformed byte may lift above non-ASCII MAX", maxPoisonMeta.maxValue().isEmpty());
+        Map<String, Object> maxPoisonRg = reader.discoverSplitRanges(storageObject(maxPoisonData)).get(0).statistics();
+        assertEquals("a", maxPoisonRg.get(SourceStatisticsSerializer.columnMinKey("name")));
+        assertNull(maxPoisonRg.get(SourceStatisticsSerializer.columnMaxKey("name")));
+        assertNull(maxPoisonRg.get(SourceStatisticsSerializer.columnMinUnservableKey("name")));
+        assertTrue(Boolean.TRUE.equals(maxPoisonRg.get(SourceStatisticsSerializer.columnMaxUnservableKey("name"))));
+
+        // ["😀a", F0 9F 98 FF, "🙿"]: valid endpoints, yet interior F0 9F 98 FF repairs to U+FFFD U+FFFD < "😀a".
+        // Both MIN and MAX must be withheld in footer fold and per-RG stats.
+        byte[][] minPoisonVals = {
+            new byte[] { (byte) 0xF0, (byte) 0x9F, (byte) 0x98, (byte) 0x80, 'a' },
+            new byte[] { (byte) 0xF0, (byte) 0x9F, (byte) 0x98, (byte) 0xFF },
+            new byte[] { (byte) 0xF0, (byte) 0x9F, (byte) 0x99, (byte) 0xBF } };
+        byte[] minPoisonData = writeParquet(
+            REQUIRED_STRING_SCHEMA,
+            64 * 1024 * 1024,
+            2 * 1024 * 1024,
+            minPoisonVals.length,
+            (group, i) -> group.add("name", Binary.fromConstantByteArray(minPoisonVals[i]))
+        );
+        var minPoisonMeta = reader.metadata(storageObject(minPoisonData)).statistics().get().columnStatistics().get().get("name");
+        assertTrue("interior malformed byte may drop below >= 0xEF MIN", minPoisonMeta.minValue().isEmpty());
+        assertTrue("interior malformed byte may lift above non-ASCII MAX", minPoisonMeta.maxValue().isEmpty());
+        Map<String, Object> minPoisonRg = reader.discoverSplitRanges(storageObject(minPoisonData)).get(0).statistics();
+        assertNull(minPoisonRg.get(SourceStatisticsSerializer.columnMinKey("name")));
+        assertNull(minPoisonRg.get(SourceStatisticsSerializer.columnMaxKey("name")));
+        assertTrue(Boolean.TRUE.equals(minPoisonRg.get(SourceStatisticsSerializer.columnMinUnservableKey("name"))));
+        assertTrue(Boolean.TRUE.equals(minPoisonRg.get(SourceStatisticsSerializer.columnMaxUnservableKey("name"))));
+
+        // Pure-ASCII valid endpoints still fold cleanly on both sides.
+        byte[][] asciiVals = { new byte[] { 'a' }, new byte[] { 'm' }, new byte[] { 'z' } };
+        byte[] asciiData = writeParquet(
+            REQUIRED_STRING_SCHEMA,
+            64 * 1024 * 1024,
+            2 * 1024 * 1024,
+            asciiVals.length,
+            (group, i) -> group.add("name", Binary.fromConstantByteArray(asciiVals[i]))
+        );
+        var asciiMeta = reader.metadata(storageObject(asciiData)).statistics().get().columnStatistics().get().get("name");
+        assertEquals("a", asciiMeta.minValue().get());
+        assertEquals("z", asciiMeta.maxValue().get());
+        Map<String, Object> asciiRg = reader.discoverSplitRanges(storageObject(asciiData)).get(0).statistics();
+        assertEquals("a", asciiRg.get(SourceStatisticsSerializer.columnMinKey("name")));
+        assertEquals("z", asciiRg.get(SourceStatisticsSerializer.columnMaxKey("name")));
+        assertNull(asciiRg.get(SourceStatisticsSerializer.columnMinUnservableKey("name")));
+        assertNull(asciiRg.get(SourceStatisticsSerializer.columnMaxUnservableKey("name")));
     }
 
     /**

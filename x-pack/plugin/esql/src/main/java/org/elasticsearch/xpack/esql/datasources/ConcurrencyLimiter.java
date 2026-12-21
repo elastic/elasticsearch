@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.esql.datasources;
 import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.tasks.TaskCancelledException;
@@ -116,6 +117,26 @@ class ConcurrencyLimiter implements AdmissionGate {
      * preserved as the cause ({@link EsRejectedExecutionException} has no cause constructor).
      */
     void acquireChecked() {
+        var speculation = StorageRetryCancellation.currentSpeculation();
+        if (speculation != null) {
+            if (speculation.cancelled()) {
+                throw cancelled();
+            }
+            if (semaphore != null) {
+                asyncLock.lock();
+                try {
+                    if (asyncWaiters.isEmpty() == false || semaphore.tryAcquire(0, TimeUnit.NANOSECONDS) == false) {
+                        throw speculation.admissionMiss();
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw cancelled();
+                } finally {
+                    asyncLock.unlock();
+                }
+            }
+            return;
+        }
         try {
             acquire();
         } catch (TimeoutException e) {
@@ -230,6 +251,13 @@ class ConcurrencyLimiter implements AdmissionGate {
         }
     }
 
+    /** A speculative read must fall back to ordinary admission instead of joining the wait queue. */
+    static final class SpeculativeAdmissionException extends RuntimeException {
+        SpeculativeAdmissionException() {
+            super("No concurrency permit available for a speculative read");
+        }
+    }
+
     void release() {
         if (semaphore == null) {
             return;
@@ -279,16 +307,19 @@ class ConcurrencyLimiter implements AdmissionGate {
         }
         List<Runnable> completions = List.of();
         Exception failNow = null;
+        var speculation = StorageRetryCancellation.currentSpeculation();
         asyncLock.lock();
         try {
             if (cancel.getAsBoolean()) {
                 failNow = cancelled();
             } else if (asyncWaiters.isEmpty() && semaphore.tryAcquire()) {
-                AsyncWaiter waiter = new AsyncWaiter(listener, cancel);
+                AsyncWaiter waiter = new AsyncWaiter(listener, cancel, speculation);
                 waiter.completeGrant();
                 completions = takePendingCompletions();
+            } else if (speculation != null) {
+                failNow = speculation.admissionMiss();
             } else {
-                AsyncWaiter waiter = new AsyncWaiter(listener, cancel);
+                AsyncWaiter waiter = new AsyncWaiter(listener, cancel, null);
                 waiter.tracked = tracker.waitStarted(name(), Thread.currentThread().getName());
                 asyncWaiters.addLast(waiter);
                 grantSparesLocked();
@@ -474,17 +505,25 @@ class ConcurrencyLimiter implements AdmissionGate {
     private final class AsyncWaiter {
         private final SubscribableListener<Void> listener;
         private final BooleanSupplier cancel;
+        @Nullable
+        private final StorageRetryCancellation.Speculation speculation;
         private final AtomicBoolean completed = new AtomicBoolean();
         private AdmissionTracker.Wait tracked = AdmissionTracker.NOOP_WAIT;
 
-        private AsyncWaiter(SubscribableListener<Void> listener, BooleanSupplier cancel) {
+        private AsyncWaiter(
+            SubscribableListener<Void> listener,
+            BooleanSupplier cancel,
+            @Nullable StorageRetryCancellation.Speculation speculation
+        ) {
             this.listener = listener;
             this.cancel = cancel;
+            this.speculation = speculation;
         }
 
         private void completeGrant() {
             undelivered.incrementAndGet();
-            pendingCompletions.add(this::deliverGrant);
+            // Delivery can run on a different request's releaser, including during a nested drain.
+            pendingCompletions.add(() -> StorageRetryCancellation.runWithSpeculation(speculation, this::deliverGrant));
         }
 
         private void deliverGrant() {
@@ -504,12 +543,12 @@ class ConcurrencyLimiter implements AdmissionGate {
         }
 
         private void fail(Exception e) {
-            pendingCompletions.add(() -> {
+            pendingCompletions.add(() -> StorageRetryCancellation.runWithSpeculation(speculation, () -> {
                 if (completed.compareAndSet(false, true)) {
                     tracked.finished();
                     listener.onFailure(e);
                 }
-            });
+            }));
         }
     }
 }

@@ -8,7 +8,6 @@
 package org.elasticsearch.xpack.esql.analysis;
 
 import org.elasticsearch.TransportVersion;
-import org.elasticsearch.action.fieldcaps.FieldCapabilities;
 import org.elasticsearch.action.fieldcaps.FieldCapabilitiesIndexResponse;
 import org.elasticsearch.action.fieldcaps.FieldCapabilitiesResponse;
 import org.elasticsearch.action.fieldcaps.IndexFieldCapabilities;
@@ -629,11 +628,10 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
         assertThat(types(plan.output()).getLast(), equalTo(DataType.LONG));
     }
 
-    public void testNodeThatDoesNotReportRuntimeFieldsStillExpands() {
-        TransportVersion beforeRuntimeFields = TransportVersionUtils.getPreviousVersion(FieldCapabilities.FIELD_CAPS_RUNTIME_FIELD);
-        assumeTrue("the nested expansion is older than runtime fields in field caps", beforeRuntimeFields.supports(NestedExpand.VERSION));
-        NestedExpand expand = expand(nestedAnalyzer().minimumTransportVersion(beforeRuntimeFields).query("FROM ne | NESTED_EXPAND items"));
-        assertThat(expand.bound(), is(true));
+    public void testNodeWithoutTheNestedTypeIsRejected() {
+        nestedAnalyzer().minimumTransportVersion(
+            TransportVersionUtils.getPreviousVersion(DataType.DataTypesTransportVersions.ESQL_NESTED_DATA_TYPE)
+        ).error("FROM ne | NESTED_EXPAND items", equalTo("1:25: NESTED_EXPAND requires all nodes to support the nested type"));
     }
 
     public void testOlderNode() {
@@ -651,7 +649,7 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
     }
 
     private TestAnalyzer nestedAnalyzer() {
-        return nestedAnalyzer(minimumVersionAtLeast(NestedExpand.VERSION));
+        return nestedAnalyzer(minimumVersionAtLeast(DataType.DataTypesTransportVersions.ESQL_NESTED_DATA_TYPE));
     }
 
     /** An analyzer over the indices this class describes. */

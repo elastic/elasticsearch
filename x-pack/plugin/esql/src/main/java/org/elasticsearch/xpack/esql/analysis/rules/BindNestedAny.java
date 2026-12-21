@@ -99,10 +99,10 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
      */
     private static Expression scope(NestedAny nested, LogicalPlan input, List<Attribute> output, Map<String, Attribute> assigned) {
         Expression collection = nested.collection();
-        String argument = collection instanceof NamedExpression named ? argumentName(named) : null;
+        String argument = collection instanceof NamedExpression named ? named.name() : null;
         return nested.transformUp(UnresolvedAttribute.class, attribute -> {
             if (attribute == collection) {
-                return input == null ? attribute : unsupportedCollection(attribute, input, output, assigned);
+                return attribute;
             }
             Attribute datasetChild = datasetChild(attribute, output, assigned.keySet());
             if (datasetChild != null) {
@@ -111,34 +111,6 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
             Attribute field = input == null ? null : indexChild(attribute, argument, input, output, assigned);
             return field == null ? attribute : field;
         });
-    }
-
-    /** The name the collection argument has in the query. */
-    private static String argumentName(NamedExpression collection) {
-        return collection instanceof FieldAttribute field && field.field() instanceof NestedScopeField scope
-            ? scope.path()
-            : collection.name();
-    }
-
-    /**
-     * The collection argument where the nodes do not know the nested type yet: the column is then an unsupported attribute, which
-     * cannot be read, so the argument is bound to the private schema of the collection. Any other argument is left to ordinary
-     * resolution.
-     */
-    private static Expression unsupportedCollection(
-        UnresolvedAttribute argument,
-        LogicalPlan input,
-        List<Attribute> output,
-        Map<String, Attribute> assigned
-    ) {
-        if (collectionColumn(argument.name(), output, assigned) instanceof UnsupportedAttribute column) {
-            IndexCollection collection = IndexCollection.of(input, column);
-            FieldAttribute scope = collection == null ? null : collection.schema().get(NestedScopeField.PREFIX + collection.path());
-            if (scope != null) {
-                return scope;
-            }
-        }
-        return argument;
     }
 
     /**
@@ -150,12 +122,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
         if (assigned.containsKey(name)) {
             return assigned.get(name);
         }
-        Attribute column = null;
-        for (Attribute candidate : output) {
-            if (candidate.synthetic() == false && candidate.name().equals(name)) {
-                column = candidate;
-            }
-        }
+        Attribute column = IndexCollection.column(output, name);
         return column != null && CollectionColumnBoundary.namesACollection(column) ? column : null;
     }
 
@@ -195,7 +162,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
         List<Attribute> output,
         Map<String, Attribute> assigned
     ) {
-        boolean column = assigned.containsKey(name) || output.stream().anyMatch(a -> a.synthetic() == false && a.name().equals(name));
+        boolean column = assigned.containsKey(name) || IndexCollection.column(output, name) != null;
         return column && IndexCollection.mappedCollection(input, name) != null;
     }
 
@@ -247,6 +214,12 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
                 LogicalPlan aggregate = NestedRowChecks.aggregateBelow(input);
                 if (aggregate != null) {
                     throw error(any, "NESTED_ANY reads each row's nested documents, so it cannot follow [" + aggregate.sourceText() + "]");
+                }
+                // An index's collection is found through its column, which a node without the nested type gives as unsupported
+                if (context.minimumVersion().supports(DataType.DataTypesTransportVersions.ESQL_NESTED_DATA_TYPE) == false
+                    && readsDataset(any, input) == false
+                    && IndexCollection.readsACollection(input)) {
+                    throw error(any, "NESTED_ANY requires all nodes to support the nested type");
                 }
                 return any.resolved() ? bind(any, input, context.configuration()) : any;
             });
@@ -367,11 +340,9 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
             Map<String, FieldAttribute> byName = new HashMap<>();
             Set<String> paths = new HashSet<>();
             input.forEachDown(EsRelation.class, relation -> {
-                for (Attribute attribute : relation.output()) {
-                    if (attribute instanceof FieldAttribute field && field.field() instanceof NestedScopeField scope) {
-                        byName.putIfAbsent(field.name(), field);
-                        paths.add(scope.path());
-                    }
+                for (FieldAttribute field : IndexCollection.schemaOf(relation).values()) {
+                    byName.putIfAbsent(field.name(), field);
+                    paths.add(((NestedScopeField) field.field()).path());
                 }
             });
             return new Schema(byName, paths);
@@ -456,18 +427,6 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
         Expression named = nested.collection();
         if (named == null) {
             return null;
-        }
-        if (named instanceof FieldAttribute field
-            && field.field() instanceof NestedScopeField scope
-            && scope.kind() == NestedScopeField.Kind.COLLECTION) {
-            // Where the nodes do not know the nested type yet, see unsupportedCollection
-            if (scope.conflict() != null) {
-                throw error(nested, "NESTED_ANY cannot read [" + scope.path() + "]: " + scope.conflict());
-            }
-            if (NestedRowChecks.fromLookupIndex(input, field.id())) {
-                throw lookupError(nested, scope.path());
-            }
-            return scope.path();
         }
         IndexCollection collection = named instanceof Attribute column ? IndexCollection.of(input, column) : null;
         if (collection != null) {

@@ -2027,14 +2027,14 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 throw nestedExpandError(target, "NESTED_EXPAND requires all nodes to support nested expansion");
             }
             String name = target.name();
-            Attribute column = null;
-            for (Attribute attribute : childrenOutput) {
-                if (attribute.synthetic() == false && attribute.name().equals(name)) {
-                    column = attribute;
-                }
-            }
+            Attribute column = IndexCollection.column(childrenOutput, name);
             if (column instanceof DatasetNestedAttribute dataset) {
                 return expandDatasetColumn(expand, dataset);
+            }
+            // An index's collection is found through its column, which a node without the nested type gives as unsupported
+            if (context.minimumVersion().supports(DataType.DataTypesTransportVersions.ESQL_NESTED_DATA_TYPE) == false
+                && IndexCollection.readsACollection(expand.child())) {
+                throw nestedExpandError(target, "NESTED_EXPAND requires all nodes to support the nested type");
             }
             IndexCollection collection = column == null ? null : IndexCollection.of(expand.child(), column);
             if (collection == null) {
@@ -2056,24 +2056,15 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 );
             }
             checkNestedExpandReadsInputRows(expand.child(), target, "nested documents");
-            Map<String, EsField> schemaChildren = new TreeMap<>();
             for (FieldAttribute field : collection.schema().values()) {
                 NestedScopeField child = (NestedScopeField) field.field();
                 String mappedName = field.name().substring(NestedScopeField.PREFIX.length());
-                if (mappedName.startsWith(path + ".") == false) {
-                    continue;
-                }
                 // A child that another index nests under a different path carries a conflict: one path is read for all indices
-                if (child.conflict() != null) {
+                if (mappedName.startsWith(path + ".") && child.conflict() != null) {
                     throw nestedExpandError(target, "NESTED_EXPAND cannot read [" + mappedName + "]: " + child.conflict());
                 }
-                if (child.kind() == NestedScopeField.Kind.VALUE && child.path().equals(path)) {
-                    schemaChildren.put(mappedName.substring(path.length() + 1), child.leaf());
-                }
             }
-            Map<String, EsField> children = NestedAttribute.of(column) instanceof IndexNestedAttribute nested
-                ? childrenOf(nested)
-                : schemaChildren;
+            Map<String, EsField> children = childrenOf((IndexNestedAttribute) NestedAttribute.of(column));
             List<Attribute> expanded = new ArrayList<>();
             List<String> paths = new ArrayList<>();
             Map<String, FieldAttribute> runtimeParents = scope == null
@@ -2112,8 +2103,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
 
         /**
          * The fields of one nested object that an expansion reads, by their path below it, as the collection column carries them. A
-         * collection inside the collection is not one of them. Where no node knows the nested type yet, the column carries none, and
-         * the private schema gives them instead.
+         * collection inside the collection is not one of them.
          */
         private static Map<String, EsField> childrenOf(IndexNestedAttribute collection) {
             Map<String, EsField> children = new TreeMap<>();

@@ -392,7 +392,7 @@ public class AnalyzerNestedCollectionColumnTests extends AnalyzerTestCase {
     private record Reference(String input, String column, String path, String field) {}
 
     private TestAnalyzer nestedAnalyzer() {
-        return AnalyzerNestedExpandTests.nestedAnalyzer(minimumVersionAtLeast(NestedPredicate.VERSION));
+        return AnalyzerNestedExpandTests.nestedAnalyzer(minimumVersionAtLeast(DataType.DataTypesTransportVersions.ESQL_NESTED_DATA_TYPE));
     }
 
     private static void assertNoCollectionColumnLeft(String query, LogicalPlan plan) {

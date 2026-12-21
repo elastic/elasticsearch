@@ -841,7 +841,7 @@ public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
     }
 
     private static TestAnalyzer datasetAndIndexAnalyzer() {
-        return AnalyzerNestedExpandTests.nestedAnalyzer(NestedPredicate.VERSION)
+        return AnalyzerNestedExpandTests.nestedAnalyzer(DataType.DataTypesTransportVersions.ESQL_NESTED_DATA_TYPE)
             .externalSourceUnresolvedFields(project(), S3_PATH, schema());
     }
 

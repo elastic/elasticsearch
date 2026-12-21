@@ -499,7 +499,7 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
     }
 
     private TestAnalyzer nestedAnalyzer() {
-        return AnalyzerNestedExpandTests.nestedAnalyzer(minimumVersionAtLeast(NestedExpand.VERSION));
+        return AnalyzerNestedExpandTests.nestedAnalyzer(minimumVersionAtLeast(DataType.DataTypesTransportVersions.ESQL_NESTED_DATA_TYPE));
     }
 
     private void assertError(String query, Matcher<String> message) {

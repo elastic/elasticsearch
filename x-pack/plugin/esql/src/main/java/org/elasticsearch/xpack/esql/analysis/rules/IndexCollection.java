@@ -21,13 +21,13 @@ import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.join.IndependentSubqueryJoin;
 
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 /**
  * A collection of an index, found from the column that names it. The column carries the fields of one nested object, see
  * {@link NestedAttribute}. The private nested schema of the index still says what only an index knows of a child: how the indices
- * disagree on its mapping, the runtime fields of the parent documents, the collections inside the collection, and on nodes that do
- * not know the nested type yet, which children there are.
+ * disagree on its mapping, the runtime fields of the parent documents, and the collections inside the collection.
  *
  * @param path   the path of the collection in the index
  * @param parent the column of the collection as the index gives it
@@ -52,6 +52,21 @@ public record IndexCollection(String path, Attribute parent, Map<String, FieldAt
         }
         EsField field = nested instanceof IndexNestedAttribute index ? index.field() : null;
         return find(input, column, field, path);
+    }
+
+    /**
+     * The column of {@code output} called {@code name}, or {@code null}. A later column of the name replaces an earlier one, and the
+     * private nested schema is no column.
+     */
+    @Nullable
+    public static Attribute column(List<Attribute> output, String name) {
+        Attribute column = null;
+        for (Attribute attribute : output) {
+            if (attribute.synthetic() == false && attribute.name().equals(name)) {
+                column = attribute;
+            }
+        }
+        return column;
     }
 
     @Nullable
@@ -93,7 +108,18 @@ public record IndexCollection(String path, Attribute parent, Map<String, FieldAt
         return found[0] != null && found[0].kind() == NestedScopeField.Kind.COLLECTION ? found[0] : null;
     }
 
-    private static Map<String, FieldAttribute> schemaOf(EsRelation relation) {
+    /** Whether {@code plan} reads an index that maps a nested collection. */
+    public static boolean readsACollection(LogicalPlan plan) {
+        return plan.anyMatch(
+            p -> p instanceof EsRelation relation
+                && schemaOf(relation).values()
+                    .stream()
+                    .anyMatch(field -> ((NestedScopeField) field.field()).kind() == NestedScopeField.Kind.COLLECTION)
+        );
+    }
+
+    /** The private nested schema of the indices {@code relation} reads, by name. */
+    static Map<String, FieldAttribute> schemaOf(EsRelation relation) {
         Map<String, FieldAttribute> schema = new HashMap<>();
         for (Attribute attribute : relation.output()) {
             if (attribute instanceof FieldAttribute field && field.field() instanceof NestedScopeField) {

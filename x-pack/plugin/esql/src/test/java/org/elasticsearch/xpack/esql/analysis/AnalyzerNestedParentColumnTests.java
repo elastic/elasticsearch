@@ -9,9 +9,7 @@ package org.elasticsearch.xpack.esql.analysis;
 
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.TransportVersion;
-import org.elasticsearch.action.fieldcaps.FieldCapabilitiesIndexResponse;
 import org.elasticsearch.action.fieldcaps.FieldCapabilitiesResponse;
-import org.elasticsearch.action.fieldcaps.IndexFieldCapabilitiesBuilder;
 import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.index.IndexMode;
@@ -203,17 +201,20 @@ public class AnalyzerNestedParentColumnTests extends AnalyzerTestCase {
     }
 
     /**
-     * Where a node does not know the nested type yet, the parent is an unsupported column, which a result can hold, so it stays like
-     * any other unsupported column and is read as no value.
+     * Where a node does not know the nested type yet, the parent is an unsupported column like any other, and the nested commands,
+     * which find the collection through that column, are rejected.
      */
     public void testTheParentIsAnUnsupportedColumnWhereNoNodeKnowsTheNestedTypeYet() {
         TestAnalyzer analyzer = analyzerWithoutTheNestedType();
-        LogicalPlan plan = analyzer.statement("FROM nm | NESTED_EXPAND items | DESCRIBE");
-        assertThat(
-            describedColumns(plan.collect(LocalRelation.class).getFirst()),
-            equalTo(List.of("id", "items", "items.qty", "items.sku"))
-        );
         analyzer.error("FROM nm | WHERE items IS NOT NULL", containsString("Cannot use field [items] with unsupported type [nested]"));
+        analyzer.error("FROM nm | NESTED_EXPAND items", containsString("NESTED_EXPAND requires all nodes to support the nested type"));
+        for (String query : List.of(
+            "FROM nm | WHERE NESTED_ANY(items, items.qty > 1)",
+            "FROM nm | WHERE NESTED_ANY(items.qty > 1)",
+            "FROM nm | EVAL hit = NESTED_ANY(items, items.qty > 1) | DROP hit"
+        )) {
+            analyzer.error(query, containsString("NESTED_ANY requires all nodes to support the nested type"));
+        }
     }
 
     public void testDescribeShowsACollectionAliasAsUnsupported() {
@@ -241,61 +242,6 @@ public class AnalyzerNestedParentColumnTests extends AnalyzerTestCase {
             plan.forEachDown(Dedup.class, dedup -> dedup.keys().forEach(key -> keys.add(key.name())));
             assertThat(query, keys, hasItem("id"));
             assertThat(query, keys, not(hasItem("o")));
-        }
-    }
-
-    public void testTwoMappingsOfTheParentAreOneCollectionWhereNoNodeKnowsTheNestedTypeYet() {
-        TestAnalyzer analyzer = analyzerWithoutTheNestedType(
-            index("nm_a", IndexMode.STANDARD, field("id", "keyword"), field("items", "nested"), field("items.sku", "keyword")),
-            index(
-                "nm_b",
-                IndexMode.STANDARD,
-                field("id", "keyword"),
-                field("items", "nested"),
-                field("items.sku", "keyword"),
-                field("other", "long")
-            )
-        );
-        LogicalPlan expand = analyzer.statement("FROM nm | NESTED_EXPAND items | KEEP id, items.sku");
-        assertThat(onlyExpand(expand).path(), equalTo("items"));
-        assertThat(names(expand), equalTo(List.of("id", "items.sku")));
-        List<NestedPredicate> found = new ArrayList<>();
-        analyzer.statement("FROM nm | WHERE NESTED_ANY(items, items.sku == \"a\")")
-            .forEachExpressionDown(NestedPredicate.class, found::add);
-        assertThat(found, hasSize(1));
-    }
-
-    public void testARuntimeFieldUnderTheParentKeepsItsTypeWhereNoNodeKnowsTheNestedTypeYet() {
-        TestAnalyzer analyzer = analyzerWithoutTheNestedType(
-            index(
-                "nm",
-                IndexMode.STANDARD,
-                field("id", "keyword"),
-                field("items", "nested"),
-                field("items.sku", "keyword"),
-                new IndexFieldCapabilitiesBuilder("items.calc", "long").isRuntimeField(true).build()
-            )
-        );
-        LogicalPlan plan = analyzer.statement("FROM nm | NESTED_EXPAND items | KEEP id, items.sku, items.calc");
-        assertThat(names(plan), equalTo(List.of("id", "items.sku", "items.calc")));
-        assertThat(types(plan), equalTo(List.of(DataType.KEYWORD, DataType.KEYWORD, DataType.LONG)));
-    }
-
-    public void testTheCommandsWorkWhereNoNodeKnowsTheNestedTypeYet() {
-        TestAnalyzer analyzer = analyzerWithoutTheNestedType();
-        LogicalPlan expand = analyzer.statement("FROM nm | NESTED_EXPAND items | KEEP id, items.sku");
-        assertThat(onlyExpand(expand).path(), equalTo("items"));
-        assertThat(names(expand), equalTo(List.of("id", "items.sku")));
-        for (String query : List.of(
-            "FROM nm | WHERE NESTED_ANY(items, items.qty > 1)",
-            "FROM nm | WHERE NESTED_ANY(items.qty > 1)",
-            "FROM nm | EVAL hit = NESTED_ANY(items, items.qty > 1) | DROP hit"
-        )) {
-            LogicalPlan plan = analyzer.statement(query);
-            List<NestedPredicate> found = new ArrayList<>();
-            plan.forEachExpressionDown(NestedPredicate.class, found::add);
-            assertThat(query, found, hasSize(1));
-            assertThat(query, names(plan), equalTo(List.of("id", "items")));
         }
     }
 
@@ -765,7 +711,7 @@ public class AnalyzerNestedParentColumnTests extends AnalyzerTestCase {
     }
 
     private TestAnalyzer nestedAnalyzer() {
-        return AnalyzerNestedExpandTests.nestedAnalyzer(minimumVersionAtLeast(NestedPredicate.VERSION))
+        return AnalyzerNestedExpandTests.nestedAnalyzer(minimumVersionAtLeast(DataType.DataTypesTransportVersions.ESQL_NESTED_DATA_TYPE))
             .addIndex(
                 "ne_clash",
                 resolution(
@@ -807,23 +753,23 @@ public class AnalyzerNestedParentColumnTests extends AnalyzerTestCase {
             );
     }
 
-    private static TestAnalyzer analyzerWithoutTheNestedType() {
-        return analyzerWithoutTheNestedType(
-            index(
-                "nm",
-                IndexMode.STANDARD,
-                field("id", "keyword"),
-                field("items", "nested"),
-                field("items.sku", "keyword"),
-                field("items.qty", "long")
-            )
-        );
-    }
-
     /** An analyzer whose minimum transport version knows nested expansion and predicates but not the nested type. */
-    private static TestAnalyzer analyzerWithoutTheNestedType(FieldCapabilitiesIndexResponse... indices) {
+    private static TestAnalyzer analyzerWithoutTheNestedType() {
         TransportVersion version = NestedPredicate.VERSION;
-        FieldCapabilitiesResponse caps = FieldCapabilitiesResponse.builder().withIndexResponses(List.of(indices)).build();
+        FieldCapabilitiesResponse caps = FieldCapabilitiesResponse.builder()
+            .withIndexResponses(
+                List.of(
+                    index(
+                        "nm",
+                        IndexMode.STANDARD,
+                        field("id", "keyword"),
+                        field("items", "nested"),
+                        field("items.sku", "keyword"),
+                        field("items.qty", "long")
+                    )
+                )
+            )
+            .build();
         IndexResolution resolution = IndexResolver.mergedMappings(
             "nm",
             false,

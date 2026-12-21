@@ -26,6 +26,7 @@ import org.elasticsearch.xpack.stateless.lucene.BlobStoreCacheDirectory;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.function.BooleanSupplier;
 
 import static org.elasticsearch.test.ESIntegTestCase.assertBusy;
 import static org.elasticsearch.test.ESTestCase.assertThat;
@@ -101,6 +102,7 @@ public final class SearchShardCacheWarmingITPlugin extends TestUtils.StatelessPl
             @Nullable Map<BccBlob, WarmTarget> endTargetsToWarm,
             Runnable onShardOpenReady,
             SubscribableListener<Map<String, Object>> warmDurationAttributes,
+            BooleanSupplier recoveryCancelled,
             ActionListener<Void> fullWarmingListener
         ) {
             if (endTargetsToWarm != null && fullWarmingListener != ActionListener.<Void>noop()) {
@@ -123,6 +125,7 @@ public final class SearchShardCacheWarmingITPlugin extends TestUtils.StatelessPl
                 endTargetsToWarm,
                 onShardOpenReady,
                 warmDurationAttributes,
+                recoveryCancelled,
                 fullWarmingListener
             );
         }

@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.optimizer.rules.physical.local;
 
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.cluster.node.DiscoveryNodes;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.compute.aggregation.AggregatorMode;
@@ -211,7 +212,9 @@ public class CountPushdownWiringTests extends ESTestCase {
         FragmentExec fragment = new FragmentExec(countStarAggregate());
         FormatReaderRegistry registry = buildParquetRegistry();
         assertTrue(ComputeService.canSkipSplitDiscovery(fragment, registry));
-        assertFalse(ComputeService.requestPagedListing(fragment, paged, DiscoveryNodes.EMPTY_NODES, null, registry));
+        assertFalse(
+            ComputeService.requestPagedListing(fragment, paged, DiscoveryNodes.EMPTY_NODES, null, registry, TransportVersion.current())
+        );
     }
 
     /**
@@ -513,7 +516,8 @@ public class CountPushdownWiringTests extends ESTestCase {
             SearchStats.EMPTY,
             registry,
             splits,
-            null
+            null,
+            false
         );
 
         return result;

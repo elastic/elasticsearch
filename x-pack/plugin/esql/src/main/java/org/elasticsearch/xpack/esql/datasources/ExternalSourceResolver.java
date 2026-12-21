@@ -230,6 +230,12 @@ public class ExternalSourceResolver {
      */
     private volatile PlanningCpuTracker planningCpu = PlanningCpuTracker.UNMETERED;
     /**
+     * When {@code true}, non-cancellation listing failures on a leader flight are translated to
+     * {@link org.elasticsearch.tasks.TaskCancelledException} so waiting query followers transparently retry.
+     * Production queries leave this {@code false}; background warming sets it {@code true}.
+     */
+    private volatile boolean leaderFailureAsCancellation;
+    /**
      * Test hook. Invoked after each reconcile-gather private-list charge, while that run is still open.
      * Production leaves this null.
      */
@@ -404,6 +410,15 @@ public class ExternalSourceResolver {
      */
     public void planningCpu(PlanningCpuTracker tracker) {
         this.planningCpu = Objects.requireNonNull(tracker);
+    }
+
+    /**
+     * Controls whether non-cancellation listing failures on a leader flight are translated to
+     * {@link org.elasticsearch.tasks.TaskCancelledException} so waiting query followers retry as leader.
+     * Production queries leave this {@code false}; background warming callers set {@code true}.
+     */
+    public void leaderFailureAsCancellation(boolean leaderFailureAsCancellation) {
+        this.leaderFailureAsCancellation = leaderFailureAsCancellation;
     }
 
     /**
@@ -1646,7 +1661,7 @@ public class ExternalSourceResolver {
             datasetFormat = appliesFileDatasetFormat(path, config) ? fileDatasetFormat(path, config) : null;
             fileConfig = datasetFormat != null ? withImpliedFormat(config, datasetFormat) : config;
             strict = isDeclaredSchema(declaredMapping) && datasetFormat != null;
-            extents = listingExtentsFor(demand, strict ? null : schemaResolution, fileConfig, datasetFormat, externalPagedReducers);
+            extents = listingExtentsFor(path, demand, strict ? null : schemaResolution, fileConfig, datasetFormat, externalPagedReducers);
             resolvedProvider = resolveProvider(storagePath, config);
         } catch (Exception e) {
             listener.onFailure(e);
@@ -1669,6 +1684,17 @@ public class ExternalSourceResolver {
             // Strict declaration is the whole schema for every file, so inference is skipped — listing plus,
             // for columnar formats, one anchor footer read. The non-strict overlay is applied by the caller.
             if (strict) {
+                if (demand.isSchemaDiscovery()
+                    && fileConfig.get(PartitionConfig.CONFIG_PARTITION_TYPES) == null
+                    && PartitionConfig.fromConfig(fileConfig).strategy() == PartitionConfig.Strategy.NONE
+                    && FormatNameResolver.rejectConflictingResourceFormats(path, datasetFormat, dataSourceModule.formatReaderRegistry())) {
+                    try {
+                        resolveStrictWithoutListing(path, hints, fileConfig, declaredMapping, datasetFormat, listener);
+                    } finally {
+                        StorageProviderCache.closeLease(provider);
+                    }
+                    return;
+                }
                 resolveStrictMultiFileAsync(
                     path,
                     storagePath,
@@ -2325,9 +2351,10 @@ public class ExternalSourceResolver {
      * Lists a multi-file source via cache or direct expansion. When a prefix bound is active on an
      * {@code EAGER_STATS} query and a complete unbounded listing is already cached, backs off to
      * {@link ListingExtents#UNBOUNDED} so warm dataset-aggregate cache hits stay intact; otherwise, if
-     * the truncated sample detects any path-derived partition columns (declared or inferred), drops the
-     * bound and re-lists eagerly with {@link ListingExtents#UNBOUNDED} so partition detection sees every
-     * path; the discarded sample's planning memory is refunded first.
+     * the truncated sample detects any path-derived partition columns that are not proven fixed by
+     * {@link #templatePartitionSchemaFixedWithoutFullListing}, drops the bound and re-lists eagerly
+     * with {@link ListingExtents#UNBOUNDED} so partition detection sees every path; the discarded
+     * sample's planning memory is refunded first.
      */
     private void listMultiFileAsync(
         String path,
@@ -2382,7 +2409,9 @@ public class ExternalSourceResolver {
         }
         ExternalPlanningReservation.Run sampleRun = planningReservation != null ? planningReservation.openRun() : null;
         ActionListener<FileList> sampleListener = ActionListener.wrap(listing -> {
-            if (listing.isTruncated() && hasPartitionColumns(listing)) {
+            if (listing.isTruncated()
+                && (hasPartitionColumns(listing) || templatePartitionSchemaFixedWithoutFullListing(path, config))
+                && templatePartitionSchemaFixedWithoutFullListing(path, config, listing.partitionMetadata()) == false) {
                 Releasables.close(sampleRun);
                 attempt.run(ListingExtents.UNBOUNDED, planningMemory(), listener);
                 return;
@@ -2404,6 +2433,96 @@ public class ExternalSourceResolver {
     }
 
     /**
+     * Returns {@code true} when {@code path} and {@code config} guarantee a fully-declared,
+     * fixed-depth {@link PartitionConfig.Strategy#TEMPLATE} partition schema without listing every
+     * file in Phase 1.
+     *
+     * <p>All of the following must hold:
+     * <ul>
+     *     <li>{@link PartitionConfig#strategy()} is explicitly {@link PartitionConfig.Strategy#TEMPLATE}
+     *         with at least one placeholder column.</li>
+     *     <li>Every template placeholder has a unique surfaced name (after
+     *         {@link ReservedPartitionNames#surface}), so repeated placeholders cannot disagree and
+     *         cause eager detection to drop all columns.</li>
+     *     <li>Every surfaced placeholder is declared in {@link PartitionConfig#declaredTypes()}, so
+     *         no type is inferred and later pages cannot require widening.</li>
+     *     <li>{@link GlobExpander#matchesFixedNonEmptyTemplate} proves from the parsed
+     *         {@link StoragePath} and {@link org.elasticsearch.xpack.esql.datasources.glob.GlobMatcher}
+     *         that {@code path} is a single non-folder pattern with zero {@code **} segments, every
+     *         directory segment provably non-empty, enough directory depth to cover the template,
+     *         and every right-aligned template literal bound to an exact matching literal segment.</li>
+     * </ul>
+     */
+    static boolean templatePartitionSchemaFixedWithoutFullListing(String path, Map<String, Object> config) {
+        PartitionConfig partitionConfig = PartitionConfig.fromConfig(config);
+        if (partitionConfig.strategy() != PartitionConfig.Strategy.TEMPLATE) {
+            return false;
+        }
+        String template = partitionConfig.pathTemplate();
+        if (template == null || template.isEmpty()) {
+            return false;
+        }
+        List<TemplatePartitionDetector.TemplateSegment> segments = TemplatePartitionDetector.parseTemplate(template);
+        if (segments.isEmpty()) {
+            return false;
+        }
+        Map<String, DataType> declaredTypes = partitionConfig.declaredTypes();
+        Set<String> seenPlaceholders = new HashSet<>();
+        for (TemplatePartitionDetector.TemplateSegment segment : segments) {
+            switch (segment) {
+                case TemplatePartitionDetector.TemplateSegment.Literal ignored -> {
+                }
+                case TemplatePartitionDetector.TemplateSegment.Placeholder(String name) -> {
+                    String surfaced = ReservedPartitionNames.surface(name);
+                    if (seenPlaceholders.add(surfaced) == false) {
+                        return false;
+                    }
+                    if (declaredTypes.containsKey(surfaced) == false) {
+                        return false;
+                    }
+                }
+                case TemplatePartitionDetector.TemplateSegment.Composite ignored -> {
+                    return false;
+                }
+            }
+        }
+        if (seenPlaceholders.isEmpty()) {
+            return false;
+        }
+        return GlobExpander.matchesFixedNonEmptyTemplate(path, segments);
+    }
+
+    /**
+     * Post-sample defense-in-depth overload of
+     * {@link #templatePartitionSchemaFixedWithoutFullListing(String, Map)} that requires non-empty
+     * {@code metadata} whose {@link PartitionMetadata#partitionColumns()} matches the exact expected
+     * surfaced template placeholder names and declared types.
+     */
+    static boolean templatePartitionSchemaFixedWithoutFullListing(
+        String path,
+        Map<String, Object> config,
+        @Nullable PartitionMetadata metadata
+    ) {
+        if (templatePartitionSchemaFixedWithoutFullListing(path, config) == false) {
+            return false;
+        }
+        if (metadata == null || metadata.isEmpty()) {
+            return false;
+        }
+        PartitionConfig partitionConfig = PartitionConfig.fromConfig(config);
+        Map<String, DataType> declaredTypes = partitionConfig.declaredTypes();
+        List<TemplatePartitionDetector.TemplateSegment> segments = TemplatePartitionDetector.parseTemplate(partitionConfig.pathTemplate());
+        Map<String, DataType> expected = new HashMap<>();
+        for (TemplatePartitionDetector.TemplateSegment segment : segments) {
+            if (segment instanceof TemplatePartitionDetector.TemplateSegment.Placeholder(String name)) {
+                String surfaced = ReservedPartitionNames.surface(name);
+                expected.put(surfaced, declaredTypes.get(surfaced));
+            }
+        }
+        return metadata.partitionColumns().equals(expected);
+    }
+
+    /**
      * How far this resolution's listing runs: how many files it returns, and how many paths partition detection
      * folds over. {@link ListingExtents#UNBOUNDED} is the whole glob for both.
      *
@@ -2413,11 +2532,12 @@ public class ExternalSourceResolver {
      *
      * <p>Three things must hold. The mode's schema must not span every file, so a prefix of the listing
      * can answer it. Either the query must not want dataset-wide statistics (which fold every file), or
-     * {@code external_paged_reducers} is enabled for a registered reader without footer-stats aggregate pushdown
-     * (which bounds Phase 1 so Phase 2 can page, though Phase 2 may still list eagerly depending on distribution,
-     * partition walks, or listing shape, and Phase 1 itself starts {@code UNBOUNDED} when {@code partition_types}
-     * or {@code TEMPLATE} partitioning is configured, or drops the bound when the truncated sample detects any
-     * path-derived partition columns). And the
+     * {@code external_paged_reducers} is enabled for a registered reader (which bounds Phase 1 so Phase 2
+     * can page, though Phase 2 may still list eagerly depending on distribution, partition walks, or
+     * listing shape; Phase 1 starts {@code UNBOUNDED} when {@code partition_types} or {@code TEMPLATE}
+     * partitioning is configured — unless {@link #templatePartitionSchemaFixedWithoutFullListing} holds —
+     * or drops the bound when the truncated sample detects any undeclared or variable-depth partition
+     * columns). And the
      * dataset must not have chosen its own file order: a prefix is a prefix in provider order, and any other order
      * makes the listing something other than the whole glob's front, which would move the file {@code FIRST_FILE_WINS}
      * reads. Filters still reach the expander and narrow which keys are kept; this prefix bound still applies, so a
@@ -2425,6 +2545,7 @@ public class ExternalSourceResolver {
      * and split discovery lists the rest.
      */
     private ListingExtents listingExtentsFor(
+        String path,
         ResolutionDemand demand,
         @Nullable FormatReader.SchemaResolution schemaResolution,
         Map<String, Object> config,
@@ -2438,19 +2559,26 @@ public class ExternalSourceResolver {
         // external_paged_reducers is enabled and the format reader supports Phase 2 paging (both text/line
         // formats and footer-stats formats such as Parquet/ORC), in which case Phase 2 pages the full
         // listing instead of holding it from Phase 1. Skip the throwaway sample when partition_types or
-        // TEMPLATE partitioning is explicitly configured, since Phase 1 would re-list UNBOUNDED anyway once
+        // TEMPLATE partitioning is explicitly configured unless every template column is declared and the
+        // glob guarantees fixed directory depth, since Phase 1 would re-list UNBOUNDED anyway once
         // partitions are seen.
         if (demand.requiresStats()) {
             if (canPageEagerStatsInPhase2(formatName, externalPagedReducers) == false) {
                 return ListingExtents.UNBOUNDED;
             }
             PartitionConfig partitionConfig = PartitionConfig.fromConfig(config);
-            if (partitionConfig.declaredTypes().isEmpty() == false || partitionConfig.strategy() == PartitionConfig.Strategy.TEMPLATE) {
+            if ((partitionConfig.declaredTypes().isEmpty() == false || partitionConfig.strategy() == PartitionConfig.Strategy.TEMPLATE)
+                && templatePartitionSchemaFixedWithoutFullListing(path, config) == false) {
                 return ListingExtents.UNBOUNDED;
             }
         }
         if (FileOrderConfig.forListing(config).equals(FileOrderConfig.DEFAULT) == false) {
             return ListingExtents.UNBOUNDED;
+        }
+        if (demand.isSchemaDiscovery()
+            && schemaResolution == FormatReader.SchemaResolution.FIRST_FILE_WINS
+            && PartitionConfig.fromConfig(config).strategy() == PartitionConfig.Strategy.NONE) {
+            return new ListingExtents(1);
         }
         int sampleSize = PartitionConfig.sampleSize(config);
         return new ListingExtents(sampleSize);
@@ -2637,7 +2765,8 @@ public class ExternalSourceResolver {
             usedListings::add,
             extents,
             listener,
-            folderRange
+            folderRange,
+            leaderFailureAsCancellation
         );
     }
 
@@ -5648,6 +5777,43 @@ public class ExternalSourceResolver {
             demand,
             listingListener
         );
+    }
+
+    /**
+     * Completes a strict schema-discovery resolution without listing storage when {@code partition_detection} is
+     * {@code none} (no {@code partition_types} configured), so both the declared schema and the empty partition
+     * set are statically known.
+     * <p>
+     * Static validation and notices still run ({@link DeclaredSchemaResolver#checkDeclaredWidth},
+     * {@link FormatNameResolver#rejectConflictingResourceFormats}, and {@link #emitPartitionSpecNotices}). Because
+     * remote listing is skipped, these schema-only queries waive remote empty-glob ({@code no files matched})
+     * errors, per-listed-file format conflict checks, and remote listing reachability checks beyond provider
+     * construction. Stats are marked partial so the zero file count is never treated as an authoritative count.
+     */
+    private void resolveStrictWithoutListing(
+        String path,
+        @Nullable List<PartitionFilterHintExtractor.PartitionFilterHint> hints,
+        Map<String, Object> fileConfig,
+        DatasetMapping declaredMapping,
+        String sourceType,
+        ActionListener<ExternalSourceResolution.ResolvedSource> listener
+    ) {
+        try {
+            emitPartitionSpecNotices(FileList.EMPTY, hints, fileConfig, declaredMapping);
+            DeclaredSchemaResolver.checkDeclaredWidth(declaredMapping, schemaMaxFields(fileConfig));
+            List<DatasetField> logicalSchema = DeclaredSchemaResolver.declaredAttributes(declaredMapping);
+            rejectDeclaredMappingViolations(PartitionMetadata.EMPTY, declaredMapping);
+            ExternalSourceMetadata extMetadata = wrapAsExternalSourceMetadata(
+                new SimpleSourceMetadata(logicalSchema, sourceType, path),
+                fileConfig,
+                declaredReadSpecOf(declaredMapping)
+            );
+            extMetadata = enrichWithFileCount(extMetadata, 0);
+            extMetadata = markStatsAsPartial(extMetadata);
+            listener.onResponse(new ExternalSourceResolution.ResolvedSource(extMetadata, FileList.EMPTY, Map.of()));
+        } catch (Exception e) {
+            listener.onFailure(e);
+        }
     }
 
     /**

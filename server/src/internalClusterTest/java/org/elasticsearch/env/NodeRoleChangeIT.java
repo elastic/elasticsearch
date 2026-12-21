@@ -12,7 +12,9 @@ package org.elasticsearch.env;
 import org.elasticsearch.cluster.metadata.Metadata;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.gateway.MetadataStateFormat;
 import org.elasticsearch.index.Index;
+import org.elasticsearch.indices.IndicesService;
 import org.elasticsearch.test.ESIntegTestCase;
 import org.elasticsearch.test.InternalTestCluster;
 import org.elasticsearch.test.NodeRoles;
@@ -20,6 +22,7 @@ import org.elasticsearch.test.NodeRoles;
 import java.nio.file.Files;
 import java.nio.file.Path;
 
+import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertHitCount;
 import static org.hamcrest.Matchers.equalTo;
 
@@ -113,6 +116,57 @@ public class NodeRoleChangeIT extends ESIntegTestCase {
 
         ensureGreen(indexName);
         assertHitCount(prepareSearch(indexName).setSize(0), docCount);
+    }
+
+    /**
+     * {@code IndicesClusterStateService} is not registered as an applier on nodes without the data role, so such a node does not clean up
+     * the on-disk data of an index that is deleted while it is in that state. The data is not leaked forever, however: it is removed
+     * (using the index graveyard) once the node starts up again with the data role.
+     */
+    public void testStaleIndexDataIsCleanedUpWhenDataRoleRestored() throws Exception {
+        internalCluster().startMasterOnlyNode();
+        final var nodeNames = internalCluster().startDataOnlyNodes(2);
+        final var reconfiguredNode = randomFrom(nodeNames);
+
+        final var indexName = randomIdentifier();
+        createIndex(indexName, indexSettings(1, 1).build());
+        indexRandom(true, indexName, between(1, 20));
+        ensureGreen(indexName);
+        final Index index = resolveIndex(indexName);
+        assertBusy(
+            () -> internalCluster().getInstances(IndicesService.class)
+                .forEach(indicesService -> assertTrue(indicesService.allPendingDanglingIndicesWritten()))
+        );
+
+        internalCluster().restartNode(reconfiguredNode, new InternalTestCluster.RestartCallback() {
+            @Override
+            public Settings onNodeStopped(String nodeName) {
+                return NodeRoles.noRoles();
+            }
+        });
+        ensureStableCluster(3);
+
+        final var nodeEnvironment = internalCluster().getInstance(NodeEnvironment.class, reconfiguredNode);
+        for (Path indexPath : nodeEnvironment.indexPaths(index)) {
+            assertTrue(indexPath + " should hold index metadata", Files.isDirectory(indexPath.resolve(MetadataStateFormat.STATE_DIR_NAME)));
+        }
+
+        assertAcked(indicesAdmin().prepareDelete(indexName));
+
+        internalCluster().restartNode(reconfiguredNode, new InternalTestCluster.RestartCallback() {
+            @Override
+            public Settings onNodeStopped(String nodeName) {
+                return NodeRoles.dataOnlyNode();
+            }
+        });
+        ensureStableCluster(3);
+
+        final var restartedNodeEnvironment = internalCluster().getInstance(NodeEnvironment.class, reconfiguredNode);
+        assertBusy(() -> {
+            for (Path indexPath : restartedNodeEnvironment.indexPaths(index)) {
+                assertFalse(indexPath + " should have been removed", Files.exists(indexPath));
+            }
+        });
     }
 
     public void testMasterEligibleNodeCanLoseMasterRole() throws Exception {

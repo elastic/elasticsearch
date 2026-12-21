@@ -47,7 +47,7 @@ public class AzureBlobStoreRetryStreamTests extends ESTestCase {
     public void createThreadPool() {
         threadPool = new TestThreadPool(
             getTestName(),
-            AzureRepositoryPlugin.executorBuilder(Settings.EMPTY),
+            AzureRepositoryPlugin.executorBuilder(),
             AzureRepositoryPlugin.nettyEventLoopExecutorBuilder(Settings.EMPTY)
         );
         AzureClientProvider.installSchedulersFactory(threadPool, AzureRepositoryPlugin.REPOSITORY_THREAD_POOL_NAME);

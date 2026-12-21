@@ -62,7 +62,6 @@ import org.elasticsearch.repositories.azure.AzureRepository.Repository;
 import org.elasticsearch.repositories.blobstore.ChunkedBlobOutputStream;
 import org.elasticsearch.rest.RestStatus;
 
-import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -495,16 +494,7 @@ public class AzureBlobStore implements BlobStore {
      * @param chunkSize the chunk size in bytes
      * @return a Flux of ByteBuffers
      */
-    <<<<<<<HEAD
     // package-private and static for testing
-    =======
-    // package-private for testing
-    >>>>>>>
-
-    f746655f3a59 (Isolate Azure upload retries on a
-
-    shared stream (#170987))
-
     static Flux<ByteBuffer> convertStreamToByteBuffer(InputStream delegate, long length, int chunkSize) {
         assert delegate.markSupported() : "An InputStream with mark support was expected";
         final AttemptScopedStream stream = new AttemptScopedStream(delegate);
@@ -566,8 +556,6 @@ public class AzureBlobStore implements BlobStore {
     }
 
     /**
-    <<<<<<< HEAD
-    =======
      * Gives the attempts to upload the same content, each of which starts reading again from the position the stream had when it was
      * wrapped, exclusive access to that one stream. Attempts are numbered as they arrive and only the latest one to have arrived rewinds
      * the stream and reads from it, whatever the order in which the waiting attempts get the lock. Starting an attempt waits for a read
@@ -613,154 +601,6 @@ public class AzureBlobStore implements BlobStore {
     }
 
     /**
-     * Opens a fresh stream from {@code provider} on each subscribe (including Azure SDK retries)
-     * and reads it into {@link ByteBuffer}s without {@link InputStream#mark}/{@link InputStream#reset}.
-     */
-    private static Flux<ByteBuffer> toFlux(
-        String blobName,
-        BlobContainer.BlobMultiPartInputStreamProvider provider,
-        long offset,
-        long length,
-        int byteBufferSize,
-        int part
-    ) {
-        return toFlux(() -> wrapInputStream(blobName, provider.apply(offset, length), part), length, byteBufferSize);
-    }
-
-    /**
-     * Wraps an {@link InputStream} to assert that it is read only by a single thread at a time and to add log traces.
-     */
-    private static InputStream wrapInputStream(final String blobName, final InputStream delegate, final int part) {
-        return new FilterInputStream(delegate) {
-
-            private final AtomicReference<Thread> currentThread = Assertions.ENABLED ? new AtomicReference<>() : null;
-            private final boolean isTraceEnabled = logger.isTraceEnabled();
-
-            @Override
-            public int read(byte[] b, int off, int len) throws IOException {
-                assert assertThread(null, Thread.currentThread());
-                assert ThreadPool.assertCurrentThreadPool(AzureRepositoryPlugin.REPOSITORY_THREAD_POOL_NAME);
-                try {
-                    var result = super.read(b, off, len);
-                    if (isTraceEnabled) {
-                        logger.trace("{} reads {} bytes from {} part {}", Thread.currentThread(), result, blobName, part);
-                    }
-                    return result;
-                } finally {
-                    assert assertThread(Thread.currentThread(), null);
-                }
-            }
-
-            @Override
-            public int read() throws IOException {
-                assert assertThread(null, Thread.currentThread());
-                assert ThreadPool.assertCurrentThreadPool(AzureRepositoryPlugin.REPOSITORY_THREAD_POOL_NAME);
-                try {
-                    var result = super.read();
-                    if (isTraceEnabled) {
-                        logger.trace("{} reads {} byte from {} part {}", Thread.currentThread(), result, blobName, part);
-                    }
-                    return result;
-                } finally {
-                    assert assertThread(Thread.currentThread(), null);
-                }
-            }
-
-            private boolean assertThread(Thread current, Thread updated) {
-                final Thread witness = currentThread.compareAndExchange(current, updated);
-                assert witness == current
-                    : "Unable to set current thread to ["
-                        + updated
-                        + "]: expected thread ["
-                        + current
-                        + "] to be the thread currently accessing the input stream for reading, but thread "
-                        + witness
-                        + " is already reading "
-                        + blobName
-                        + " part "
-                        + part;
-                return true;
-            }
-        };
-    }
-
-    /**
-     * Converts a stream from {@code openStream} into a Flux of ByteBuffer. {@link Flux#using} opens a
-     * fresh stream on each subscribe (including Azure SDK retries) and closes it on terminate.
-     * Does not mark or reset the stream. Also checks that the stream provided the expected number of bytes.
-     *
-     * @param openStream        opens an independent {@link InputStream} for this subscription
-     * @param length            the expected length in bytes of the input stream
-     * @param byteBufferSize    the size of the ByteBuffers to be created
-     */
-    // package-private for testing
-    static Flux<ByteBuffer> toFlux(Callable<InputStream> openStream, long length, final int byteBufferSize) {
-        // Flux.using creates the stream per subscriber so retries resubscribe with a new InputStream.
-        // subscribeOn a different scheduler to avoid blocking the network io threads when reading bytes from disk
-        return Flux.using(openStream, stream -> {
-            // the number of bytes read is updated in a thread pool (repository_azure) and later compared to the expected length in another
-            // thread pool (azure_event_loop), so we need this to be atomic.
-            final var bytesRead = new AtomicLong(0L);
-
-            assert length <= ByteSizeValue.ofMb(100L).getBytes() : length;
-            // length is at most 100MB so it's safe to cast back to an integer
-            final int parts = Math.toIntExact(length / byteBufferSize);
-            final long remaining = length % byteBufferSize;
-
-            // This flux is subscribed by a downstream subscriber (reactor.netty.channel.MonoSendMany) that queues the buffers into netty
-            // output queue. Sadly we are not able to get a signal once the buffer has been flushed, so we have to allocate those and let
-            // the GC to reclaim them. Additionally, the MonoSendMany subscriber requests 128 elements from the flux when it subscribes to
-            // it. This 128 value is hardcoded in reactor.netty.channel.MonoSend.MAX_SIZE). After 128 byte buffers have been published by
-            // the flux, the MonoSendMany subscriber requests 64 more byte buffers (see reactor.netty.channel.MonoSend.REFILL_SIZE) and so
-            // on.
-            //
-            // So this flux instantiates 128 ByteBuffer objects of DEFAULT_UPLOAD_BUFFERS_SIZE bytes in heap every time the NettyOutbound in
-            // the Azure's Netty event loop requests byte buffers to write to the network channel. That represents 128 * 64kb = 8 mb per
-            // flux which is aligned with BlobAsyncClient.BLOB_DEFAULT_HTBB_UPLOAD_BLOCK_SIZE. The creation of the ByteBuffer objects are
-            // forked to the repository_azure thread pool, which has a maximum of 15 threads (most of the time, can be less than that for
-            // nodes with less than 750mb heap). It means that max. 15 * 8 = 120mb bytes are allocated on heap at a time here (omitting the
-            // ones already created and pending garbage collection).
-            //
-            // The buffers are produced with a synchronous map rather than concatMap(Mono.fromCallable(...)): MonoSendMany issues its refill
-            // requests from the Netty event loop, which the subscribeOn below hands to another repository_azure thread, and concatMap's
-            // inner scalar subscription is not safe against such concurrent demand (it can emit a buffer twice and drop the next one,
-            // keeping the body length intact but corrupting the blob). See AzureBlobStoreToFluxTests.
-            return Flux.range(0, remaining == 0 ? parts : parts + 1).map(i -> i * byteBufferSize).map(pos -> {
-                long count = pos + byteBufferSize > length ? length - pos : byteBufferSize;
-                int numOfBytesRead = 0;
-                int offset = 0;
-                int len = (int) count;
-                final byte[] buffer = new byte[len];
-                try {
-                    while (numOfBytesRead != -1 && offset < count) {
-                        numOfBytesRead = stream.read(buffer, offset, len);
-                        offset += numOfBytesRead;
-                        len -= numOfBytesRead;
-                        if (numOfBytesRead != -1) {
-                            bytesRead.addAndGet(numOfBytesRead);
-                        }
-                    }
-                } catch (IOException e) {
-                    throw new UncheckedIOException(e);
-                }
-                if (numOfBytesRead == -1 && bytesRead.get() < length) {
-                    throw new IllegalStateException(
-                        format("Input stream [%s] emitted %d bytes, less than the expected %d bytes.", stream, bytesRead.get(), length)
-                    );
-                }
-                return ByteBuffer.wrap(buffer);
-            }).doOnComplete(() -> {
-                if (bytesRead.get() > length) {
-                    throw new IllegalStateException(
-                        format("Input stream [%s] emitted %d bytes, more than the expected %d bytes.", stream, bytesRead.get(), length)
-                    );
-                }
-            });
-        }, IOUtils::closeWhileHandlingException).subscribeOn(Schedulers.boundedElastic());
-    }
-
-    /**
-    >>>>>>> f746655f3a59 (Isolate Azure upload retries on a shared stream (#170987))
      * Returns the number parts of size of {@code partSize} needed to reach {@code totalSize},
      * along with the size of the last (or unique) part.
      *

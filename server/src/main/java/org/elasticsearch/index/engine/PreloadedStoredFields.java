@@ -55,7 +55,7 @@ final class PreloadedStoredFields implements LeafStoredFieldLoader {
             for (Object value : values) {
                 bytes += switch (value) {
                     case BytesRef bytesRef -> OBJECT_BYTES + bytesRef.length;
-                    case String string -> OBJECT_BYTES + string.length();
+                    case String string -> RamUsageEstimator.sizeOf(string);
                     case Number ignored -> RamUsageEstimator.NUM_BYTES_OBJECT_HEADER + Long.BYTES;
                     default -> OBJECT_BYTES;
                 };

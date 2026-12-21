@@ -65,6 +65,38 @@ public class LuceneSyntheticSourceChangesSnapshotPreloadTests extends EngineTest
         }
     }
 
+    public void testWindowsWithoutRetainedOperationsDoNotEndTheSnapshot() throws Exception {
+        final int prunedDocs = 2_500;
+        indexScatteredHistory(prunedDocs);
+        long expectedSeqNo = prunedDocs;
+        var breaker = new CountingBreaker(NO_LIMIT);
+        try (
+            var snapshot = new LuceneSyntheticSourceChangesSnapshot(
+                engine.config().getMapperService(),
+                engine.acquireSearcher("test", Engine.SearcherScope.INTERNAL),
+                64,
+                randomMaxMemory(),
+                0,
+                NUM_DOCS - 1,
+                false,
+                false,
+                NO_LIMIT,
+                breaker
+            )
+        ) {
+            Translog.Operation op;
+            while ((op = snapshot.next()) != null) {
+                assertThat(op.seqNo(), equalTo(expectedSeqNo));
+                expectedSeqNo++;
+            }
+        }
+        assertThat("every window of pruned operations must be passed over", expectedSeqNo, equalTo((long) NUM_DOCS));
+        assertThat(breaker.getUsed(), equalTo(0L));
+        // the history was pruned on purpose, so the consistency check of the test framework must not
+        // run
+        engine.close();
+    }
+
     public void testBreakerBytesAreGivenBackWhenTheSnapshotCloses() throws Exception {
         indexScatteredHistory();
         var breaker = new CountingBreaker(NO_LIMIT);
@@ -124,6 +156,10 @@ public class LuceneSyntheticSourceChangesSnapshotPreloadTests extends EngineTest
     }
 
     private void indexScatteredHistory() throws IOException {
+        indexScatteredHistory(0);
+    }
+
+    private void indexScatteredHistory(int prunedDocs) throws IOException {
         IOUtils.close(engine, store);
         final var previousOptions = seqNoIndexOptions;
         try {
@@ -138,6 +174,9 @@ public class LuceneSyntheticSourceChangesSnapshotPreloadTests extends EngineTest
             for (int i = 0; i < NUM_DOCS; i++) {
                 ParsedDocument doc = parse(i);
                 doc.rootDoc().add(new NumericDocValuesField("host", randomIntBetween(0, NUM_HOSTS - 1)));
+                if (i < prunedDocs) {
+                    doc.rootDoc().getFields().removeIf(field -> field.name().equals(SourceFieldMapper.RECOVERY_SOURCE_SIZE_NAME));
+                }
                 engine.index(indexForDoc(doc));
                 if ((i + 1) % docsPerFlush == 0) {
                     engine.flush();

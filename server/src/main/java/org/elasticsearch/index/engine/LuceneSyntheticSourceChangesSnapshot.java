@@ -52,6 +52,7 @@ public final class LuceneSyntheticSourceChangesSnapshot extends SearchBasedChang
     private final long maxMemorySizeInBytes;
     private final ReadAheadBudget readAheadBudget;
     private final StoredFieldLoader storedFieldLoader;
+    private final StoredFieldLoader preloadFieldLoader;
     private final SourceLoader sourceLoader;
 
     private final boolean routingDocValues;
@@ -107,6 +108,8 @@ public final class LuceneSyntheticSourceChangesSnapshot extends SearchBasedChang
         // zstd best compression stores upto 2048 docs in a block, so it is likely that in this case docs are co-located in same block:
         boolean forceSequentialReader = CodecService.BEST_COMPRESSION_CODEC.equals(defaultCodec);
         this.storedFieldLoader = StoredFieldLoader.create(false, storedFields, forceSequentialReader);
+        // the window is read in increasing doc ID order, which suits the sequential reader
+        this.preloadFieldLoader = StoredFieldLoader.create(false, storedFields, true);
         RoutingFieldMapper routingMapper = (RoutingFieldMapper) mapperService.mappingLookup().getMapper(RoutingFieldMapper.NAME);
         this.routingDocValues = routingMapper != null && routingMapper.docValues();
         this.lastSeenSeqNo = fromSeqNo - 1;
@@ -147,16 +150,23 @@ public final class LuceneSyntheticSourceChangesSnapshot extends SearchBasedChang
     }
 
     private void loadNextBatch() throws IOException {
-        if (pendingDocs.isEmpty()) {
-            readAheadBudget.releaseReadAhead();
-            SeqNoBatchCollector.SeqNoBatch window = nextWindow();
-            if (window.size() == 0) {
-                return;
+        // a window can hold zero retained operations, so keep looping until real ops are found
+        while (operationQueue.isEmpty()) {
+            if (pendingDocs.isEmpty()) {
+                readAheadBudget.releaseReadAhead();
+                SeqNoBatchCollector.SeqNoBatch window = nextWindow();
+                if (window.size() == 0) {
+                    return;
+                }
+                pendingDocs.addAll(Arrays.asList(transformWindowToRecords(window)));
             }
-            pendingDocs.addAll(Arrays.asList(transformWindowToRecords(window)));
+            loadNextGroup();
         }
-        // a group of documents never spans two windows, so that the stored fields that were read
-        // ahead for a window are released as soon as the window is done
+    }
+
+    // a group of documents never spans two windows, so the stored fields that were read ahead
+    // for a window are released as soon as the window is done
+    private void loadNextGroup() throws IOException {
         List<SearchRecord> documentsToLoad = new ArrayList<>();
         long accumulatedSize = 0;
         while (accumulatedSize < maxMemorySizeInBytes && pendingDocs.isEmpty() == false) {
@@ -207,10 +217,7 @@ public final class LuceneSyntheticSourceChangesSnapshot extends SearchBasedChang
             PreloadedStoredFields preloaded = null;
             if (preloadStoredFields) {
                 if (leafFieldLoader == null) {
-                    leafFieldLoader = storedFieldLoader.getLoader(
-                        leafReaderContext,
-                        segmentDocIdsOfLeaf(window, positionsInDocOrder, i, docBase + maxDoc, docBase)
-                    );
+                    leafFieldLoader = preloadFieldLoader.getLoader(leafReaderContext, null);
                 }
                 leafFieldLoader.advanceTo(segmentDocID);
                 preloaded = PreloadedStoredFields.copyOf(leafFieldLoader);
@@ -231,26 +238,6 @@ public final class LuceneSyntheticSourceChangesSnapshot extends SearchBasedChang
             );
         }
         return documentRecords;
-    }
-
-    // the segment doc IDs of the documents of the window from index {@code from} to the end of the
-    // leaf
-    private static int[] segmentDocIdsOfLeaf(
-        SeqNoBatchCollector.SeqNoBatch window,
-        int[] positionsInDocOrder,
-        int from,
-        int leafEnd,
-        int docBase
-    ) {
-        int to = from;
-        while (to < positionsInDocOrder.length && window.doc(positionsInDocOrder[to]) < leafEnd) {
-            to++;
-        }
-        int[] segmentDocIds = new int[to - from];
-        for (int j = from; j < to; j++) {
-            segmentDocIds[j - from] = window.doc(positionsInDocOrder[j]) - docBase;
-        }
-        return segmentDocIds;
     }
 
     private Translog.Operation[] loadDocuments(List<SearchRecord> documentRecords) throws IOException {

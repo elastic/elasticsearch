@@ -16,6 +16,8 @@ import org.elasticsearch.action.bulk.BulkItemResponse;
 import org.elasticsearch.action.bulk.BulkRequest;
 import org.elasticsearch.action.delete.DeleteRequest;
 import org.elasticsearch.action.support.SubscribableListener;
+import org.elasticsearch.action.update.UpdateRequest;
+import org.elasticsearch.action.update.UpdateResponse;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.index.engine.DocumentMissingException;
@@ -44,6 +46,8 @@ public class SystemIndexStreamDeleter {
 
     /** The most pages one bulk deletes. TODO make this configurable through cluster settings */
     static final int DELETE_BATCH_SIZE = 1000;
+    /** How often the shard retries the tombstone on a version conflict, the number async search uses for its updates. */
+    static final int TOMBSTONE_RETRIES_ON_CONFLICT = 5;
     private final Client storeClient;
     private final SystemIndexStreamReader reader;
     private final int deleteBatchSize;
@@ -116,6 +120,8 @@ public class SystemIndexStreamDeleter {
             }
             StreamMetadata.StreamCompletionInfo completion = tombstoned.completionInfo();
             if (completion == null) {
+                // a running stream that was deleted with force: it has no number of pages, so nothing more is deleted here. The
+                // tombstone makes it an expired stream, and its pages and metadata are left for the reaper of expired streams.
                 deleted.onResponse(true);
             } else {
                 SubscribableListener.<Void>newForked(pagesDeleted -> deletePages(streamId, 0, completion.pages(), pagesDeleted))
@@ -129,10 +135,11 @@ public class SystemIndexStreamDeleter {
      * Sets the expiration to the epoch, so that a reader finds the stream expired whatever its clock says. This is a partial update: it
      * cannot overwrite what another write stored in the other fields, such as the final status.
      * <p>
-     * The listener gets the metadata as stored with the tombstone, or {@code null} if another delete got there first.
+     * The listener gets the metadata as stored with the tombstone, or {@code null} if another delete got there first. This is similar to
+     * {@code AsyncTaskIndexService.updateExpirationTime}.
      */
     private void tombstone(String streamId, ActionListener<StreamMetadata> listener) {
-        storeClient.update(StreamMetadataDocument.expirationUpdateRequest(streamId, Instant.EPOCH), ActionListener.wrap(response -> {
+        ActionListener<UpdateResponse> afterUpdate = ActionListener.wrap(response -> {
             if (response.getResult() == DocWriteResponse.Result.NOOP) {
                 listener.onResponse(null);
             } else {
@@ -144,7 +151,17 @@ public class SystemIndexStreamDeleter {
             } else {
                 listener.onFailure(e);
             }
-        }));
+        });
+        ActionListener.run(
+            afterUpdate,
+            l -> storeClient.update(
+                new UpdateRequest(INDEX, streamId).routing(streamId)
+                    .doc(StreamMetadataDocument.expirationUpdate(Instant.EPOCH))
+                    .retryOnConflict(TOMBSTONE_RETRIES_ON_CONFLICT)
+                    .fetchSource(true),
+                l
+            )
+        );
     }
 
     private void deleteMetadata(String streamId, ActionListener<Boolean> listener) {
@@ -168,20 +185,16 @@ public class SystemIndexStreamDeleter {
             return;
         }
         long to = Math.min(pages, from + deleteBatchSize);
-        long[] seqs = new long[(int) (to - from)];
-        for (int i = 0; i < seqs.length; i++) {
-            seqs[i] = from + i;
-        }
-        deleteBatch(streamId, seqs, listener.delegateFailureAndWrap((l, ignored) -> deletePages(streamId, to, pages, l)));
+        deleteBatch(streamId, from, to, listener.delegateFailureAndWrap((l, ignored) -> deletePages(streamId, to, pages, l)));
     }
 
     /**
-     * Deletes these pages in one bulk. A page that is already gone is no failure. A failure has the status of its first cause, so that a
-     * rejection is a 429 and not a 500.
+     * Deletes the pages from {@code from} to {@code to}, exclusive, in one bulk. A page that is already gone is no failure. A failure has
+     * the status of its first cause, so that a rejection is a 429 and not a 500.
      */
-    private void deleteBatch(String streamId, long[] seqs, ActionListener<Void> listener) {
+    private void deleteBatch(String streamId, long from, long to, ActionListener<Void> listener) {
         BulkRequest bulk = new BulkRequest();
-        for (long seq : seqs) {
+        for (long seq = from; seq < to; seq++) {
             bulk.add(new DeleteRequest(INDEX).id(pageId(streamId, seq)).routing(streamId));
         }
         storeClient.bulk(bulk, ActionListener.wrap(response -> {
@@ -215,8 +228,8 @@ public class SystemIndexStreamDeleter {
                     "failed to delete the pages [{}] to [{}] of stream [{}]",
                     ExceptionsHelper.status(e),
                     e,
-                    seqs[0],
-                    seqs[seqs.length - 1],
+                    from,
+                    to - 1,
                     streamId
                 )
             )

@@ -208,7 +208,7 @@ public class SystemIndexStreamDeleterIT extends AbstractEsqlIntegTestCase {
         assertThat(
             "the shard retries it on a conflict",
             tombstone.retryOnConflict(),
-            equalTo(StreamMetadataDocument.UPDATE_RETRIES_ON_CONFLICT)
+            equalTo(SystemIndexStreamDeleter.TOMBSTONE_RETRIES_ON_CONFLICT)
         );
         assertThat("then the pages, in one bulk", client.requests().get(1), instanceOf(BulkRequest.class));
         List<DocWriteRequest<?>> items = client.bulks().get(0).requests();

@@ -73,15 +73,29 @@ final class StreamMetadataDocument {
             .field(STREAM_WARNINGS, Strings.toString(jsonBuilder().value(metadata.warnings())));
         StreamMetadata.StreamCompletionInfo completion = metadata.completionInfo();
         if (completion != null) {
-            source.field(STREAM_PARTIAL, completion.partial())
-                .field(STREAM_TOOK, completion.tookMillis())
-                .field(STREAM_TOTAL_PAGES, completion.pages())
-                .field(STREAM_TOTAL_ROWS, completion.rows());
-            if (completion.failure() != null) {
-                source.field(STREAM_FAILURE, failureToJson(completion.failure()));
-            }
+            completionFields(source, completion);
         }
         return source.endObject();
+    }
+
+    static XContentBuilder finalStatusUpdate(StreamMetadata finalStatus) throws IOException {
+        StreamMetadata.StreamCompletionInfo completion = finalStatus.completionInfo();
+        if (finalStatus.status() == StreamMetadata.Status.RUNNING || completion == null) {
+            throw new IllegalArgumentException("stream [" + finalStatus.streamId() + "] has no final status");
+        }
+        XContentBuilder source = jsonBuilder().startObject().field(STREAM_STATUS, finalStatus.status().name());
+        completionFields(source, completion);
+        return source.endObject();
+    }
+
+    private static void completionFields(XContentBuilder source, StreamMetadata.StreamCompletionInfo completion) throws IOException {
+        source.field(STREAM_PARTIAL, completion.partial())
+            .field(STREAM_TOOK, completion.tookMillis())
+            .field(STREAM_TOTAL_PAGES, completion.pages())
+            .field(STREAM_TOTAL_ROWS, completion.rows());
+        if (completion.failure() != null) {
+            source.field(STREAM_FAILURE, failureToJson(completion.failure()));
+        }
     }
 
     @Nullable

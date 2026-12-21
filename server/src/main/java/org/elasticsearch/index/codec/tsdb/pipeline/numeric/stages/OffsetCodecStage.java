@@ -24,9 +24,11 @@ import java.io.IOException;
  * <ul>
  *   <li>The range overflows ({@code max - min < 0} as unsigned)</li>
  *   <li>The minimum is already zero</li>
- *   <li>The absolute minimum is small relative to the absolute maximum
- *       ({@code |min| < |max| >>> 2}, compared unsigned)</li>
+ *   <li>The minimum is positive and small relative to the maximum
+ *       ({@code 0 < min < max >>> 2})</li>
  * </ul>
+ * <p>A negative minimum is always removed: left in place, it would reach bit-packing as a
+ * negative value and force 64 bits per value.
  *
  * <h2>Example</h2>
  * <p>Values {@code [1000, 1050, 1100, 1150]} with min={@code 1000}
@@ -71,11 +73,10 @@ public final class OffsetCodecStage implements NumericCodecStage {
         if (min == 0) {
             return;
         }
-        // NOTE: skip when the minimum is small relative to the maximum. Uses unsigned
-        // comparison so the heuristic works for both positive and negative ranges.
-        final long absMin = min < 0 ? -min : min;
-        final long absMax = max < 0 ? -max : max;
-        if (Long.compareUnsigned(absMin, absMax >>> 2) < 0) {
+        // NOTE: skip when a positive minimum is small relative to the maximum: removing it saves at
+        // most two bits per value. A negative minimum is always removed, because bit-packing a
+        // negative value costs 64 bits per value. Matches ES819's TSDBDocValuesEncoder#removeOffset.
+        if (min > 0 && min < (max >>> 2)) {
             return;
         }
 

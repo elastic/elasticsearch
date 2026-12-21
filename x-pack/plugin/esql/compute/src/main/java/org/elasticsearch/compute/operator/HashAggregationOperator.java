@@ -799,7 +799,7 @@ public class HashAggregationOperator implements Operator {
     }
 
     private boolean shouldPromoteToParallel() {
-        return partitioningThresholdReached() || finalStatePromotionThresholdReached();
+        return blockHash.numKeys() > 1 && (partitioningThresholdReached() || finalStatePromotionThresholdReached());
     }
 
     private boolean finalStatePromotionThresholdReached() {

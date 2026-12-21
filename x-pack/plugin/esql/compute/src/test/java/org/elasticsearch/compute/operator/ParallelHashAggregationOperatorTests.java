@@ -355,6 +355,102 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
         }
     }
 
+    public void testSingleGroupFinalValuesDoesNotPromote() {
+        assumeTrue("partitioned block hashes are not supported on this platform", PartitionedBlockHash.supportPartitioning());
+        long threshold = 1024L * 1024L;
+        int valuesPerPage = 16_384; // > threshold/8 (128 KiB) for a single group
+        DriverContext ctx = driverContext();
+        BlockFactory bf = ctx.blockFactory();
+        var groupSpecs = List.of(new BlockHash.GroupSpec(0, ElementType.INT));
+        Function<DriverContext, BlockHash> hashSupplier = dc -> BlockHash.build(groupSpecs, dc.blockFactory(), 128, false);
+        List<GroupingAggregator.Factory> aggs = List.of(new GroupingAggregator.Factory() {
+            @Override
+            public GroupingAggregator apply(DriverContext dc) {
+                return new GroupingAggregator(
+                    new ValuesLongAggregatorFunctionSupplier().groupingAggregator(dc, List.of(1)),
+                    AggregatorMode.FINAL
+                );
+            }
+
+            @Override
+            public String describe() {
+                return "values_long_final";
+            }
+        });
+        var parallelConfig = new HashAggregationOperator.ParallelConfig(
+            randomWorkerExecutor(),
+            4,
+            8,
+            HashAggregationOperator.DEFAULT_PARTITIONING_NUM_KEYS_THRESHOLD,
+            threshold
+        );
+        HashAggregationOperator op = new HashAggregationOperator(
+            AggregatorMode.FINAL,
+            aggs,
+            hashSupplier,
+            HashAggregationOperator.DEFAULT_PARTIAL_EMIT_KEYS_THRESHOLD,
+            HashAggregationOperator.DEFAULT_PARTIAL_EMIT_UNIQUENESS_THRESHOLD,
+            1024,
+            null,
+            ctx,
+            parallelConfig,
+            false
+        );
+        Operator promoted = op;
+        try {
+            // Single group crossing threshold/8 stays unpartitioned.
+            try (IntBlock.Builder keys = bf.newIntBlockBuilder(1); LongBlock.Builder vals = bf.newLongBlockBuilder(valuesPerPage)) {
+                keys.appendInt(0);
+                vals.beginPositionEntry();
+                for (int i = 0; i < valuesPerPage; i++) {
+                    vals.appendLong(i);
+                }
+                vals.endPositionEntry();
+                op.addInput(new Page(keys.build(), vals.build()));
+            }
+            long stateBytes = op.estimatedAggregatorStateBytesForPartitioning();
+            assertEquals(1, op.blockHash.numKeys());
+            assertTrue("expected stateBytes >= threshold/8, got " + stateBytes, stateBytes >= threshold / 8);
+            assertSame(op, op.tryPromote(ctx));
+
+            // Even crossing the full memory threshold for the sole group must not promote.
+            int round = 1;
+            while (op.partitioningThresholdReached() == false) {
+                try (IntBlock.Builder keys = bf.newIntBlockBuilder(1); LongBlock.Builder vals = bf.newLongBlockBuilder(valuesPerPage)) {
+                    keys.appendInt(0);
+                    vals.beginPositionEntry();
+                    long base = round * 100_000L;
+                    for (int i = 0; i < valuesPerPage; i++) {
+                        vals.appendLong(base + i);
+                    }
+                    vals.endPositionEntry();
+                    op.addInput(new Page(keys.build(), vals.build()));
+                }
+                round++;
+            }
+            assertEquals(1, op.blockHash.numKeys());
+            assertTrue(op.partitioningThresholdReached());
+            assertSame(op, op.tryPromote(ctx));
+
+            // Once a second group arrives, parallel partitioning can fan out and promotion fires.
+            try (IntBlock.Builder keys = bf.newIntBlockBuilder(1); LongBlock.Builder vals = bf.newLongBlockBuilder(1)) {
+                keys.appendInt(1);
+                vals.beginPositionEntry();
+                vals.appendLong(42L);
+                vals.endPositionEntry();
+                op.addInput(new Page(keys.build(), vals.build()));
+            }
+            assertEquals(2, op.blockHash.numKeys());
+            promoted = op.tryPromote(ctx);
+            assertTrue(
+                "expected promotion once a second group arrives, got " + promoted,
+                promoted instanceof ParallelHashAggregationOperator
+            );
+        } finally {
+            Releasables.close(promoted);
+        }
+    }
+
     public void testSmall() {
         HashAggregationOperator.ParallelConfig config = new HashAggregationOperator.ParallelConfig(
             randomWorkerExecutor(),

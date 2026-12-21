@@ -5,73 +5,36 @@ priority: 130
 data_stream: {}
 allow_auto_create: true
 _meta:
-  description: OpenTelemetry RUM session replay logs
+  description: OpenTelemetry RUM session replay logs sorted by service and session
   managed: true
 composed_of:
+  # This template takes precedence over logs-otel@template, so we repeat its
+  # shared components in the same order to preserve the OTel logs defaults.
   - logs@mappings
   - logs@settings
   - otel@mappings
   - otel@settings
   - logs-otel@mappings
   - semconv-resource-to-ecs@mappings
-  - logs-rum.replay.otel@ilm
+  # Put dataset defaults before @custom so users can override them.
+  # Replay shares the client session sort.
+  - otel-client-session@settings
+  - logs-rum.replay.otel@mappings
+  - logs-rum.replay.otel@settings
+  # Later settings win, so order overrides from broadest to most specific.
   - logs@custom
   - logs-otel@custom
   - logs-rum.replay.otel@custom
+  # Dynamic templates use the first match, so keep the ECS fallback last.
   - ecs@mappings
 ignore_missing_component_templates:
-  - logs-rum.replay.otel@ilm
   - logs@custom
   - logs-otel@custom
   - logs-rum.replay.otel@custom
+# Inline values take precedence over every @custom component. Only the stream type is fixed here.
 template:
-  settings:
-    index:
-      mode: logsdb_columnar
-      sort:
-        field: ["resource.attributes.service.name", "attributes.session.id"]
-        order: ["asc", "asc"]
-  lifecycle:
-    data_retention: 7d
   mappings:
-    # Columnar indices map unknown fields to keep them in synthetic _source.
-    dynamic: true
     properties:
       data_stream.type:
         type: constant_keyword
         value: logs
-      event_name:
-        type: keyword
-        index: true
-      body.text:
-        type: text
-        index: false
-      attributes.session.id:
-        type: keyword
-        ignore_above: 1024
-        index: true
-      attributes.browser.tab.id:
-        type: keyword
-      attributes.elastic.replay.segment.id:
-        type: keyword
-      attributes.elastic.replay.sequence:
-        type: long
-      attributes.elastic.replay.event.type:
-        type: long
-      attributes.elastic.replay.chunk.index:
-        type: long
-      attributes.elastic.replay.chunk.count:
-        type: long
-      attributes.elastic.replay.packed:
-        type: boolean
-      attributes.elastic.replay.trigger:
-        type: keyword
-      attributes.elastic.replay.format:
-        type: keyword
-      resource.attributes.service.name:
-        type: keyword
-        index: true
-      resource.attributes.telemetry.sdk.language:
-        type: keyword
-        ignore_above: 1024
-        index: true

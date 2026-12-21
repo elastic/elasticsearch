@@ -16,7 +16,6 @@ import org.elasticsearch.xcontent.NamedXContentRegistry;
 import org.elasticsearch.xpack.core.ClientHelper;
 import org.elasticsearch.xpack.core.template.YamlTemplateRegistry;
 
-import static org.elasticsearch.cluster.metadata.DataStreamLifecycle.isDataStreamsLifecycleOnlyMode;
 import static org.elasticsearch.xpack.oteldata.OTelPlugin.OTEL_DATA_REGISTRY_ENABLED;
 
 public class OTelIndexTemplateRegistry extends YamlTemplateRegistry {
@@ -31,16 +30,7 @@ public class OTelIndexTemplateRegistry extends YamlTemplateRegistry {
         NamedXContentRegistry xContentRegistry,
         FeatureService featureService
     ) {
-        super(
-            nodeSettings,
-            clusterService,
-            threadPool,
-            client,
-            xContentRegistry,
-            featureService,
-            name -> isDataStreamsLifecycleOnlyMode(clusterService.getSettings()) == false || name.endsWith("@ilm") == false,
-            NODE_FEATURE_FILTERS
-        );
+        super(nodeSettings, clusterService, threadPool, client, xContentRegistry, featureService);
     }
 
     @Override

@@ -5,31 +5,44 @@ setup:
         wait_for_events: languid
 
 ---
-"RUM replay uses columnar indices and returns the original payload through the message alias":
+teardown:
+  - do:
+      cluster.delete_component_template:
+        name: logs-rum.replay.otel@custom
+        ignore: 404
+
+---
+"RUM replay uses columnar session sorting and data stream retention":
   - do:
       indices.create_data_stream:
         name: logs-rum.replay.otel-default
-
   - do:
       indices.get_data_stream:
         name: logs-rum.replay.otel-default
   - match: { data_streams.0.template: "logs-rum.replay.otel@template" }
   - match: { data_streams.0.lifecycle.data_retention: 7d }
+  - match: { data_streams.0.prefer_ilm: false }
+  - match: { data_streams.0.next_generation_managed_by: "Data stream lifecycle" }
+  - match: { data_streams.0.indices.0.managed_by: "Data stream lifecycle" }
   - set: { data_streams.0.indices.0.index_name: backing_index }
-
   - do:
       indices.get_settings:
         index: $backing_index
   - match: { .$backing_index.settings.index.mode: logsdb_columnar }
-  - match: { .$backing_index.settings.index.sort.field: ["resource.attributes.service.name", "attributes.session.id"] }
-  - match: { .$backing_index.settings.index.sort.order: ["asc", "asc"] }
-  - match: { .$backing_index.settings.index.lifecycle.name: logs-rum.replay.otel-default-policy }
-
+  - match: { .$backing_index.settings.index.sort.field: ["resource.attributes.service.name", "attributes.session.id", "@timestamp"] }
+  - match: { .$backing_index.settings.index.sort.order: ["asc", "asc", "desc"] }
+  - match: { .$backing_index.settings.index.lifecycle.prefer_ilm: "false" }
+  # Columnar mappings list leaf fields by their full dotted path.
   - do:
-      ilm.get_lifecycle:
-        policy: logs-rum.replay.otel-default-policy
-  - match: { logs-rum\.replay\.otel-default-policy.policy.phases.hot.actions.rollover.max_primary_shard_size: 50gb }
-  - match: { logs-rum\.replay\.otel-default-policy.policy.phases.delete.min_age: 7d }
+      indices.get_mapping:
+        index: $backing_index
+  - match: { .$backing_index.mappings.dynamic: "true" }
+  - match: { .$backing_index.mappings.properties.event_name.index: true }
+  - match: { .$backing_index.mappings.properties.attributes\.session\.id.index: true }
+  - match: { .$backing_index.mappings.properties.resource\.attributes\.service\.name.index: true }
+  - match: { .$backing_index.mappings.properties.resource\.attributes\.telemetry\.sdk\.language.index: true }
+  - match: { .$backing_index.mappings.properties.body\.text.type: text }
+  - match: { .$backing_index.mappings.properties.body\.text.index: false }
 
   - do:
       index:
@@ -54,7 +67,20 @@ setup:
             elastic.replay.packed: false
           body:
             text: '{"type":2,"timestamp":1767225600000,"data":{"text":"replay • payload"}}'
-
+  - do:
+      cluster.health:
+        wait_for_events: languid
+  - do:
+      field_caps:
+        index: logs-rum.replay.otel-default
+        fields: ["attributes.browser.tab.id", "attributes.elastic.replay.*"]
+  - match: { fields.attributes\.browser\.tab\.id.keyword.type: keyword }
+  - match: { fields.attributes\.elastic\.replay\.segment\.id.keyword.type: keyword }
+  - match: { fields.attributes\.elastic\.replay\.sequence.long.type: long }
+  - match: { fields.attributes\.elastic\.replay\.event\.type.long.type: long }
+  - match: { fields.attributes\.elastic\.replay\.chunk\.index.long.type: long }
+  - match: { fields.attributes\.elastic\.replay\.chunk\.count.long.type: long }
+  - match: { fields.attributes\.elastic\.replay\.packed.boolean.type: boolean }
   - do:
       search:
         index: logs-rum.replay.otel-default
@@ -77,9 +103,46 @@ setup:
         alias: logs-rum.replay.otel-default
   - is_true: rolled_over
   - set: { new_index: rolled_over_index }
-
   - do:
       indices.get_settings:
         index: $rolled_over_index
   - match: { .$rolled_over_index.settings.index.mode: logsdb_columnar }
-  - match: { .$rolled_over_index.settings.index.lifecycle.name: logs-rum.replay.otel-default-policy }
+  - match: { .$rolled_over_index.settings.index.lifecycle.prefer_ilm: "false" }
+
+---
+"RUM replay custom component overrides the defaults and applies only to replay":
+  - do:
+      cluster.put_component_template:
+        name: logs-rum.replay.otel@custom
+        body:
+          template:
+            settings:
+              index.sort.field: ["@timestamp"]
+              index.sort.order: ["desc"]
+            lifecycle:
+              data_retention: 30d
+            mappings:
+              properties:
+                replay_marker:
+                  type: keyword
+  - do:
+      indices.simulate_index_template:
+        name: logs-rum.replay.otel-production
+  - match: { template.settings.index.mode: logsdb_columnar }
+  - match: { template.settings.index.sort.field: ["@timestamp"] }
+  - match: { template.settings.index.sort.order: ["desc"] }
+  - match: { template.lifecycle.data_retention: 30d }
+  - match: { template.mappings.properties.replay_marker.type: keyword }
+  - do:
+      indices.simulate_index_template:
+        name: logs-browser.otel-production
+  - match: { template.settings.index.mode: logsdb }
+  - match: { template.settings.index.sort.field: ["resource.attributes.service.name", "attributes.session.id", "@timestamp"] }
+  - is_false: template.settings.index.lifecycle.prefer_ilm
+  - is_false: template.mappings.properties.replay_marker
+  - do:
+      indices.simulate_index_template:
+        name: logs-generic.otel-production
+  - match: { template.settings.index.mode: logsdb }
+  - match: { template.settings.index.sort.field: ["resource.attributes.host.name", "@timestamp"] }
+  - is_false: template.mappings.properties.replay_marker

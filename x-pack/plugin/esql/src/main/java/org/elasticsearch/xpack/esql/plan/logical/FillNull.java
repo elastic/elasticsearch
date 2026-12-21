@@ -10,7 +10,6 @@ import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.lucene.BytesRefs;
 import org.elasticsearch.core.Nullable;
-import org.elasticsearch.xpack.esql.analysis.rules.CollectionColumnBoundary;
 import org.elasticsearch.xpack.esql.capabilities.PostAnalysisVerificationAware;
 import org.elasticsearch.xpack.esql.capabilities.TelemetryAware;
 import org.elasticsearch.xpack.esql.common.Failures;
@@ -280,11 +279,10 @@ public class FillNull extends UnaryPlan implements TelemetryAware, PostAnalysisV
      * Whether a {@code *} leaves the column alone: the internal columns, and every column whose name starts with an underscore.
      * By convention those are metadata columns such as {@code _index} and {@code _score}, and a union or a {@code FORK} turns a
      * metadata column into a plain reference column, so the attribute alone cannot tell it from a column that the query made.
-     * A nested collection column holds no value to fill, and the result leaves it out. A column that is named is still filled, see
-     * {@link #fillAliases}.
+     * A column that is named is still filled, see {@link #fillAliases}.
      */
     private static boolean leftAloneByAllFields(Attribute attribute) {
-        return attribute.isInternal() || attribute.name().startsWith("_") || CollectionColumnBoundary.isCollectionColumn(attribute);
+        return attribute.isInternal() || attribute.name().startsWith("_");
     }
 
     public boolean fills(Attribute attribute) {
@@ -547,7 +545,7 @@ public class FillNull extends UnaryPlan implements TelemetryAware, PostAnalysisV
      * The targeted columns that were left unchanged - whatever the reason: the type has no default under
      * {@code DEFAULT}, the value's type is incompatible, the value is out of range for the column, a string could not be
      * parsed into it, the column is {@code null}-typed, or it is an {@link UnsupportedAttribute} that a {@code *} swept up and that is
-     * not {@link UnsupportedAttribute#isAlwaysNull() always null}. {@code FILLNULL} never fails over any of these; they are all
+     * not {@link Attribute#isAlwaysNull() always null}. {@code FILLNULL} never fails over any of these; they are all
      * reported by {@code WarnUnfillableFillNull}, so this list is what it warns about. Only meaningful once the node is
      * resolved.
      */
@@ -566,7 +564,7 @@ public class FillNull extends UnaryPlan implements TelemetryAware, PostAnalysisV
                     continue;
                 }
                 // An unsupported column that is always null holds nothing a fill would replace, so nothing was left unfilled.
-                if (attr instanceof UnsupportedAttribute unsupported && unsupported.isAlwaysNull()) {
+                if (attr.isAlwaysNull()) {
                     continue;
                 }
                 if ((attr.resolved() || attr instanceof UnsupportedAttribute) && filled.contains(attr.name()) == false) {

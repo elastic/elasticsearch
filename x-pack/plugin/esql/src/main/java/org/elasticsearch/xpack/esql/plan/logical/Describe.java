@@ -15,7 +15,6 @@ import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.xpack.esql.analysis.ColumnDescription;
-import org.elasticsearch.xpack.esql.analysis.rules.CollectionColumnBoundary;
 import org.elasticsearch.xpack.esql.capabilities.TelemetryAware;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
@@ -129,10 +128,7 @@ public class Describe extends UnaryPlan implements TelemetryAware {
      * @param descriptions the description of every column of the child, keyed by attribute id
      */
     public LocalRelation describe(Map<NameId, ColumnDescription> descriptions) {
-        List<Attribute> columns = child().output()
-            .stream()
-            .filter(a -> a.synthetic() == false && CollectionColumnBoundary.isCollectionColumn(a) == false)
-            .toList();
+        List<Attribute> columns = child().output().stream().filter(a -> a.synthetic() == false).toList();
         ElementType[] elementTypes = new ElementType[COLUMNS.size()];
         Block.Builder[] builders = new Block.Builder[COLUMNS.size()];
         try {

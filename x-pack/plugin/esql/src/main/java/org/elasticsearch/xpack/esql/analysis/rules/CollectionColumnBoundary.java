@@ -86,6 +86,14 @@ public final class CollectionColumnBoundary extends Rule<LogicalPlan, LogicalPla
     }
 
     /**
+     * Whether {@code NESTED_EXPAND} and {@code NESTED_ANY} find a collection by this column: a collection column, or the mapped parent
+     * where a node does not know the nested type yet.
+     */
+    public static boolean namesACollection(Expression expression) {
+        return isCollectionColumn(expression) || isMappedParent(expression);
+    }
+
+    /**
      * {@code plan} with the collection columns as plain columns: the mapped parents without the fields of their nested objects, and
      * their copies as plain references, which an {@code EVAL} or a {@code RENAME} of a plain parent gives too.
      */

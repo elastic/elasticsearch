@@ -52,8 +52,9 @@ public final class NestedEsField extends EsField implements ChildTypes {
     }
 
     /**
-     * The children of a collection or of an object under it, as ordinary fields: a value is the field resolution made of it, an object
-     * holds its own children, and a collection under the collection is a column of the nested type with its own children.
+     * The children of a collection or of an object under it, as ordinary fields: a value is the field resolution made of it, with the
+     * fields another index maps under it as an object, an object holds its own children, and a collection under the collection is a
+     * column of the nested type with its own children.
      */
     private static Map<String, EsField> childrenOf(EsField scoped) {
         Map<String, EsField> children = new TreeMap<>();
@@ -61,7 +62,8 @@ public final class NestedEsField extends EsField implements ChildTypes {
             String name = entry.getKey();
             EsField child = entry.getValue();
             if (child instanceof NestedScopeField field && field.kind() == NestedScopeField.Kind.VALUE) {
-                children.put(name, field.leaf());
+                // A value that another index maps as an object holds that object's fields too
+                children.put(name, child.getProperties().isEmpty() ? field.leaf() : field.leaf().withProperties(childrenOf(child)));
             } else if (child instanceof NestedScopeField field && field.kind() == NestedScopeField.Kind.COLLECTION) {
                 children.put(name, of(new EsField(name, DataType.NESTED, Map.of(), false, TimeSeriesFieldType.NONE), field));
             } else {

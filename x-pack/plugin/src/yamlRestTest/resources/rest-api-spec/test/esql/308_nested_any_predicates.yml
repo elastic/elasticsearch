@@ -1084,10 +1084,26 @@ setup:
   - match: { error.reason: "/(?s).*Field\\s\\[id\\]\\sis\\soutside\\sthe\\snested\\sscope.*/" }
 
 ---
-"a computed column named like a child replaces it":
+"inside NESTED_ANY a child wins over a computed column of its name":
+  - requires:
+      test_runner_features: [capabilities, allowed_warnings_regex]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [nested_collection_column, nested_collection_reference]
+      reason: "a child that wins over a computed column of its name is not known to older nodes"
   - do:
-      catch: bad_request
+      allowed_warnings_regex:
+        - "No limit defined, adding default limit of \\[.*\\]"
       esql.query:
         body:
           query: 'FROM nested_any_shapes | EVAL items.sku = "z" | WHERE NESTED_ANY(items.sku == "z") | KEEP id'
-  - match: { error.reason: "/(?s).*NESTED_ANY\\scannot\\suse\\s\\[items\\.sku\\].*a\\scolumn\\sof\\sthat\\sname\\sreplaces\\sit\\shere.*/" }
+  - length: { values: 0 }
+  - do:
+      allowed_warnings_regex:
+        - "No limit defined, adding default limit of \\[.*\\]"
+      esql.query:
+        body:
+          query: 'FROM nested_any_shapes | EVAL items.sku = "z" | WHERE NESTED_ANY(items.sku == "a") | KEEP id, items.sku | SORT id'
+  - match: { values: [["1", "z"], ["3", "z"], ["6", "z"]] }

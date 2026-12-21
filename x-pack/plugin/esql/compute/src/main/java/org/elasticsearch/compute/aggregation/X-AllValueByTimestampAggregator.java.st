@@ -131,33 +131,12 @@ public class $Prefix$$Occurrence$$v1_Type$By$v2_Type$Aggregator {
         }
     }
 
-    private static $v2_type$ dominantTimestampAtPosition(int position, $v2_Type$Block timestamps) {
-        assert timestamps.isNull(position) == false : "The timestamp is null at this position";
-        int lo = timestamps.getFirstValueIndex(position);
-        int hi = lo + timestamps.getValueCount(position);
-        $v2_type$ result = timestamps.get$v2_Type$(lo++);
-
-        for (int i = lo; i < hi; i++) {
-            $if(First)$
-            result = Math.min(result, timestamps.get$v2_Type$(i));
-            $else$
-            result = Math.max(result, timestamps.get$v2_Type$(i));
-            $endif$
-        }
-
-        return result;
-    }
-
     public static void combine($Prefix$$v2_Type$$v1_Type$State current, @Position int position, $v1_Type$Block values, $v2_Type$Block timestamps) {
-        $v2_type$ timestamp = timestamps.isNull(position) ? -1 : dominantTimestampAtPosition(position, timestamps);
         boolean timestampPresent = timestamps.isNull(position) == false;
+        $v2_type$ timestamp = timestampPresent ? AbstractAllBy$v2_Type$GroupingState.dominant$Occurrence$Key(position, timestamps) : -1;
 
-        if (current.observed() == false) {
-            // We never saw a timestamp before, regardless of nullability.
+        if (AbstractAllBy$v2_Type$GroupingState.$occurrence$Wins(current.observed(), current.v1Seen(), current.v1(), timestampPresent, timestamp)) {
             overrideState(current, timestampPresent, timestamp, values, position);
-        } else if (timestampPresent && (current.v1Seen() == false || timestamp $if(First)$<$else$>$endif$ current.v1())) {
-            // The incoming timestamp wins against the current one because the latter was either null or older/newer.
-            overrideState(current, true, timestamp, values, position);
         }
     }
 
@@ -173,17 +152,7 @@ public class $Prefix$$Occurrence$$v1_Type$By$v2_Type$Aggregator {
             return;
         }
 
-        if (current.observed()) {
-            // Both the incoming shard and the current shard observed a value, so we must compare timestamps.
-            if (current.v1Seen() == false && timestampPresent == false) {
-                // Both observations have null timestamps. No work is needed.
-                return;
-            }
-            if (timestampPresent && (current.v1Seen() == false || timestamp $if(First)$<$else$>$endif$ current.v1())) {
-                overrideState(current, timestampPresent, timestamp, values, 0);
-            }
-        } else {
-            // The incoming state has observed a value, but we didn't. So we must update.
+        if (AbstractAllBy$v2_Type$GroupingState.$occurrence$Wins(current.observed(), current.v1Seen(), current.v1(), timestampPresent, timestamp)) {
             overrideState(current, timestampPresent, timestamp, values, 0);
         }
     }
@@ -201,12 +170,13 @@ public class $Prefix$$Occurrence$$v1_Type$By$v2_Type$Aggregator {
     }
 
     public static void combine(GroupingState current, int group, @Position int position, $v1_Type$Block values, $v2_Type$Block timestamps) {
+        boolean timestampPresent = timestamps.isNull(position) == false;
         $if(v2_long)$
-        $v2_type$ timestamp = timestamps.isNull(position) ? 0L : dominantTimestampAtPosition(position, timestamps);
+        $v2_type$ timestamp = timestampPresent ? AbstractAllByLongGroupingState.dominant$Occurrence$Key(position, timestamps) : 0L;
         $else$
-        $v2_type$ timestamp = timestamps.isNull(position) ? 0 : dominantTimestampAtPosition(position, timestamps);
+        $v2_type$ timestamp = timestampPresent ? AbstractAllByIntGroupingState.dominant$Occurrence$Key(position, timestamps) : 0;
         $endif$
-        current.collectValue(group, timestamps.isNull(position) == false, timestamp, position, values);
+        current.collectValue(group, timestampPresent, timestamp, position, values);
     }
 
     public static void combineIntermediate(
@@ -250,8 +220,6 @@ public class $Prefix$$Occurrence$$v1_Type$By$v2_Type$Aggregator {
          */
         private ObjectArray<$v1_TailArray$> tailValues;
 
-        private int maxGroupId = -1;
-
         GroupingState(BigArrays bigArrays$if(v1_BytesRef)$, CircuitBreaker breaker$endif$) {
             super(bigArrays);
             $if(v1_BytesRef)$
@@ -276,20 +244,11 @@ public class $Prefix$$Occurrence$$v1_Type$By$v2_Type$Aggregator {
         }
 
         void collectValue(int group, boolean timestampPresent, $v2_type$ timestamp, int position, $v1_Type$Block valuesBlock) {
-            if (group <= maxGroupId) {
-                if (hasValue(group) == false // We never saw this group before, even if it's within bounds.
-                    || (nullKey(group) && timestampPresent) // Or, the incoming non-null timestamp wins against the null one in the state.
-                    || (timestampPresent && timestamp $if(First)$<$else$>$endif$ key(group)) // Or, we found a better timestamp for this group.
-                ) {
-                    updateValue(group, timestampPresent, timestamp, valuesBlock, position);
-                }
-            } else {
-                // We must grow all arrays to accommodate this group id
-                grow(group);
-                maxGroupId = group;
+            if ($occurrence$Wins(group, timestampPresent, timestamp)) {
+                ensureGroupCapacity(group);
                 updateValue(group, timestampPresent, timestamp, valuesBlock, position);
+                trackGroupId(group);
             }
-            trackGroupId(group);
         }
 
         private void updateValue(int group, boolean timestampPresent, $v2_type$ timestamp, $v1_Type$Block valuesBlock, int position) {
@@ -378,7 +337,7 @@ public class $Prefix$$Occurrence$$v1_Type$By$v2_Type$Aggregator {
                     // itself was collected. A lower id can be selected because another aggregator created
                     // it. Emitting that id as timestamp-present uses the unset key (often -1 or 0), which
                     // then wins a FIRST merge.
-                    if (group <= maxGroupId && hasValue(group)) {
+                    if (collected(group)) {
                         observedBlockBuilder.appendBoolean(true);
                         hasTimestampBuilder.appendBoolean(nullKey(group) == false);
                         timestampsBuilder.append$v2_Type$(key(group));
@@ -464,7 +423,7 @@ $endif$
             try (var valuesBuilder = blockFactory.new$v1_Type$BlockBuilder(groups.getPositionCount())) {
                 for (int p = 0; p < groups.getPositionCount(); p++) {
                     int group = groups.getInt(p);
-                    if (group > maxGroupId || hasValue(group) == false || nullValue(group)) {
+                    if (collected(group) == false || nullValue(group)) {
                         valuesBuilder.appendNull();
                         continue;
                     }

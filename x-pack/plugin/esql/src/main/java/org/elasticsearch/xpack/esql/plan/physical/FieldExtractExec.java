@@ -77,13 +77,24 @@ public class FieldExtractExec extends UnaryExec implements EstimatesRowSize {
         List<Attribute> attributesToExtract,
         MappedFieldType.FieldExtractPreference defaultPreference
     ) {
-        this(source, child, attributesToExtract, defaultPreference, Set.of(), Set.of(), Set.of());
+        this(source, child, attributesToExtract, extractSourceAttributesFrom(child), defaultPreference, Set.of(), Set.of(), Set.of());
+    }
+
+    public FieldExtractExec(
+        Source source,
+        PhysicalPlan child,
+        List<Attribute> attributesToExtract,
+        @Nullable Attribute sourceAttribute,
+        MappedFieldType.FieldExtractPreference defaultPreference
+    ) {
+        this(source, child, attributesToExtract, sourceAttribute, defaultPreference, Set.of(), Set.of(), Set.of());
     }
 
     protected FieldExtractExec(
         Source source,
         PhysicalPlan child,
         List<Attribute> attributesToExtract,
+        @Nullable Attribute sourceAttribute,
         MappedFieldType.FieldExtractPreference defaultPreference,
         Set<Attribute> docValuesAttributes,
         Set<Attribute> boundsAttributes,
@@ -91,7 +102,7 @@ public class FieldExtractExec extends UnaryExec implements EstimatesRowSize {
     ) {
         super(source, child);
         this.attributesToExtract = attributesToExtract;
-        this.sourceAttribute = extractSourceAttributesFrom(child);
+        this.sourceAttribute = sourceAttribute;
         this.docValuesAttributes = docValuesAttributes;
         this.boundsAttributes = boundsAttributes;
         this.centroidAttributes = centroidAttributes;
@@ -105,7 +116,7 @@ public class FieldExtractExec extends UnaryExec implements EstimatesRowSize {
             in.readNamedWriteableCollectionAsList(Attribute.class),
             MappedFieldType.FieldExtractPreference.NONE
         );
-        // defaultPreference is only used on the data node and never serialized.
+        // defaultPreference and explicit sourceAttribute are only used on the data node and never serialized.
         // docValueAttributes, fieldFunctionAttributes and boundsAttributes are only used on the data node and never serialized.
     }
 
@@ -114,7 +125,7 @@ public class FieldExtractExec extends UnaryExec implements EstimatesRowSize {
         Source.EMPTY.writeTo(out);
         out.writeNamedWriteable(child());
         out.writeNamedWriteableCollection(attributesToExtract());
-        // defaultPreference is only used on the data node and never serialized.
+        // defaultPreference and explicit sourceAttribute are only used on the data node and never serialized.
         // docValueAttributes, fieldFunctionAttributes and boundsAttributes are only used on the data node and never serialized.
     }
 
@@ -139,7 +150,7 @@ public class FieldExtractExec extends UnaryExec implements EstimatesRowSize {
 
     @Override
     protected NodeInfo<? extends FieldExtractExec> info() {
-        return NodeInfo.create(this, FieldExtractExec::new, child(), attributesToExtract, defaultPreference);
+        return NodeInfo.create(this, FieldExtractExec::new, child(), attributesToExtract, sourceAttribute, defaultPreference);
     }
 
     @Override
@@ -148,6 +159,7 @@ public class FieldExtractExec extends UnaryExec implements EstimatesRowSize {
             source(),
             newChild,
             attributesToExtract,
+            sourceAttribute,
             defaultPreference,
             docValuesAttributes,
             boundsAttributes,
@@ -160,6 +172,7 @@ public class FieldExtractExec extends UnaryExec implements EstimatesRowSize {
             source(),
             child(),
             attributesToExtract,
+            sourceAttribute,
             defaultPreference,
             docValuesAttributes,
             boundsAttributes,
@@ -172,6 +185,7 @@ public class FieldExtractExec extends UnaryExec implements EstimatesRowSize {
             source(),
             child(),
             attributesToExtract,
+            sourceAttribute,
             defaultPreference,
             docValuesAttributes,
             boundsAttributes,
@@ -184,6 +198,7 @@ public class FieldExtractExec extends UnaryExec implements EstimatesRowSize {
             source(),
             child(),
             attributesToExtract,
+            sourceAttribute,
             defaultPreference,
             docValuesAttributes,
             boundsAttributes,
@@ -196,6 +211,7 @@ public class FieldExtractExec extends UnaryExec implements EstimatesRowSize {
             source(),
             child(),
             attributesToExtract,
+            sourceAttribute,
             defaultPreference,
             docValuesAttributes,
             boundsAttributes,
@@ -246,7 +262,7 @@ public class FieldExtractExec extends UnaryExec implements EstimatesRowSize {
 
     @Override
     public int hashCode() {
-        return Objects.hash(attributesToExtract, docValuesAttributes, boundsAttributes, centroidAttributes, child());
+        return Objects.hash(attributesToExtract, sourceAttribute, docValuesAttributes, boundsAttributes, centroidAttributes, child());
     }
 
     @Override
@@ -261,6 +277,7 @@ public class FieldExtractExec extends UnaryExec implements EstimatesRowSize {
 
         FieldExtractExec other = (FieldExtractExec) obj;
         return Objects.equals(attributesToExtract, other.attributesToExtract)
+            && Objects.equals(sourceAttribute, other.sourceAttribute)
             && Objects.equals(docValuesAttributes, other.docValuesAttributes)
             && Objects.equals(boundsAttributes, other.boundsAttributes)
             && Objects.equals(centroidAttributes, other.centroidAttributes)

@@ -38,10 +38,23 @@ public abstract class AbstractAllByKeyGroupingState extends AbstractArrayState {
      */
     private BitArray nullKey;
 
+    private int maxGroupId = -1;
+
     @SuppressWarnings("this-escape")
     protected AbstractAllByKeyGroupingState(BigArrays bigArrays) {
         super(bigArrays);
         enableGroupIdTracking(new SeenGroupIds.Empty());
+    }
+
+    protected final boolean collected(int group) {
+        return group <= maxGroupId && hasValue(group);
+    }
+
+    protected final void ensureGroupCapacity(int group) {
+        if (group > maxGroupId) {
+            grow(group);
+            maxGroupId = group;
+        }
     }
 
     protected final boolean nullValue(int group) {

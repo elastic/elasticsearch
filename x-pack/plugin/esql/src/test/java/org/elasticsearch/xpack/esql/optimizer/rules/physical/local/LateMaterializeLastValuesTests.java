@@ -8,21 +8,32 @@
 package org.elasticsearch.xpack.esql.optimizer.rules.physical.local;
 
 import org.elasticsearch.compute.aggregation.AggregatorMode;
+import org.elasticsearch.index.mapper.MappedFieldType;
+import org.elasticsearch.xpack.esql.common.Failures;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
+import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Last;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.LastDocId;
 import org.elasticsearch.xpack.esql.optimizer.AbstractLocalPhysicalPlanOptimizerTests;
+import org.elasticsearch.xpack.esql.optimizer.PhysicalVerifier;
 import org.elasticsearch.xpack.esql.plan.physical.AggregateExec;
+import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
+import org.elasticsearch.xpack.esql.plan.physical.EvalExec;
 import org.elasticsearch.xpack.esql.plan.physical.FieldExtractExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
+import org.elasticsearch.xpack.esql.plan.physical.ProjectExec;
 import org.elasticsearch.xpack.esql.session.Configuration;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
+import java.util.stream.Collectors;
 
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsInAnyOrder;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.hasSize;
 
@@ -59,6 +70,7 @@ public class LateMaterializeLastValuesTests extends AbstractLocalPhysicalPlanOpt
         AggregateExec initial = initialAggregate(plan);
         assertThat(lastDocIds(initial), hasSize(2));
         assertThat(extractedAbove(plan, initial), containsInAnyOrder(List.of("first_name"), List.of("last_name")));
+        assertStackedExtractions(plan, initial, 2);
     }
 
     public void testSameFieldAcrossDifferentSorts() {
@@ -73,6 +85,37 @@ public class LateMaterializeLastValuesTests extends AbstractLocalPhysicalPlanOpt
         assertThat(lasts(initial), empty());
         assertThat(extractedBelow(initial), empty());
         assertThat(extractedAbove(plan, initial), contains(List.of("first_name"), List.of("first_name")));
+        assertStackedExtractions(plan, initial, 2);
+    }
+
+    public void testAggregateOutputShadowingExtractedField() {
+        PhysicalPlan plan = plannerOptimizer.plan("""
+            FROM test
+            | STATS first_name = COUNT(*), a = LAST(first_name, hire_date) BY languages
+            """);
+
+        AggregateExec initial = initialAggregate(plan);
+        assertThat(lastDocIds(initial), hasSize(1));
+        assertThat(extractedBelow(initial), empty());
+        assertThat(extractedAbove(plan, initial), contains(List.of("first_name")));
+    }
+
+    public void testFieldExtractExecRequiresDocSourceAttribute() {
+        PhysicalPlan plan = plannerOptimizer.plan("""
+            FROM test
+            | STATS a = LAST(first_name, hire_date) BY languages
+            """);
+        AggregateExec initial = initialAggregate(plan);
+        Attribute nonDoc = initial.output().stream().filter(a -> EsQueryExec.isDocAttribute(a) == false).findFirst().orElseThrow();
+        FieldExtractExec invalid = new FieldExtractExec(
+            Source.EMPTY,
+            initial,
+            List.of(),
+            nonDoc,
+            MappedFieldType.FieldExtractPreference.NONE
+        );
+        Failures failures = PhysicalVerifier.LOCAL_INSTANCE.verify(invalid, invalid.output());
+        assertThat(failures.toString(), containsString("must read a [_doc] attribute"));
     }
 
     public void testIsNotNullChecksDoNotCountAsReads() {
@@ -179,9 +222,45 @@ public class LateMaterializeLastValuesTests extends AbstractLocalPhysicalPlanOpt
         List<List<String>> extracted = new ArrayList<>();
         plan.forEachDown(FieldExtractExec.class, extract -> {
             if (extract.anyMatch(node -> node == aggregate)) {
-                extracted.add(extract.attributesToExtract().stream().map(Attribute::name).toList());
+                extracted.add(
+                    extract.attributesToExtract()
+                        .stream()
+                        .map(attr -> attr instanceof FieldAttribute fa ? fa.fieldName().string() : attr.name())
+                        .toList()
+                );
             }
         });
         return extracted;
+    }
+
+    /**
+     * Checks that multi-sort extractions stack directly above {@code aggregate}, each targeting its own
+     * {@code _doc} output without intermediate per-sort {@link EvalExec} or {@link ProjectExec} hops.
+     */
+    private static void assertStackedExtractions(PhysicalPlan plan, AggregateExec aggregate, int expectedSorts) {
+        Set<Attribute> docOutputs = aggregate.output().stream().filter(EsQueryExec::isDocAttribute).collect(Collectors.toSet());
+        assertThat(docOutputs, hasSize(expectedSorts));
+
+        List<FieldExtractExec> extracts = new ArrayList<>();
+        List<EvalExec> evals = new ArrayList<>();
+        List<ProjectExec> projects = new ArrayList<>();
+        plan.forEachDown(node -> {
+            if (node == aggregate || node.anyMatch(n -> n == aggregate) == false) {
+                return;
+            }
+            if (node instanceof FieldExtractExec extract) {
+                extracts.add(extract);
+            } else if (node instanceof EvalExec eval) {
+                evals.add(eval);
+            } else if (node instanceof ProjectExec project) {
+                projects.add(project);
+            }
+        });
+        assertThat(extracts, hasSize(expectedSorts));
+        Set<Attribute> sources = extracts.stream().map(FieldExtractExec::sourceAttribute).collect(Collectors.toSet());
+        assertThat(sources, hasSize(expectedSorts));
+        assertThat(sources, containsInAnyOrder(docOutputs.toArray(Attribute[]::new)));
+        assertThat("one EvalExec renames all sorts together", evals, hasSize(1));
+        assertThat("no per-sort drop ProjectExec between extractions", projects, hasSize(1));
     }
 }

@@ -150,6 +150,32 @@ public class ConfigDatabasesTests extends ESTestCase {
         });
     }
 
+    /**
+     * FileWatcher can replay a file-deleted notification for a file it already reported deleted
+     * (see FileWatcher.FileObserver#deleteChild, which never resets a deleted child's own
+     * {@code exists} flag). A second {@code updateDatabase(file, false)} call for the same,
+     * already-removed file must be tolerated rather than asserting/throwing.
+     * See https://github.com/elastic/elasticsearch/issues/170269 and
+     * https://github.com/elastic/elasticsearch/issues/170271.
+     */
+    public void testUpdateDatabaseToleratesDuplicateDeleteNotification() throws Exception {
+        Path configDir = createTempDir();
+        copyDatabase("GeoLite2-City.mmdb", configDir);
+        Path databaseFile = configDir.resolve("GeoLite2-City.mmdb");
+
+        ConfigDatabases configDatabases = new ConfigDatabases(configDir, new GeoIpCache(0));
+        configDatabases.initialize(resourceWatcherService);
+        assertThat(configDatabases.getDatabase("GeoLite2-City.mmdb"), notNullValue());
+
+        Files.delete(databaseFile);
+        configDatabases.updateDatabase(databaseFile, false);
+        assertThat(configDatabases.getDatabase("GeoLite2-City.mmdb"), nullValue());
+
+        // Replay of the same delete notification for the same, already-removed file.
+        configDatabases.updateDatabase(databaseFile, false);
+        assertThat(configDatabases.getDatabase("GeoLite2-City.mmdb"), nullValue());
+    }
+
     private static Path prepareConfigDir() {
         Path dir = createTempDir();
         copyDefaultDatabases(dir);

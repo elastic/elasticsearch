@@ -35,6 +35,7 @@ import org.elasticsearch.xpack.esql.analysis.rules.BindNestedAny;
 import org.elasticsearch.xpack.esql.analysis.rules.DetermineUnmappedFieldsToKeep;
 import org.elasticsearch.xpack.esql.analysis.rules.NestedRowChecks;
 import org.elasticsearch.xpack.esql.analysis.rules.ReplaceAnyParams;
+import org.elasticsearch.xpack.esql.analysis.rules.ResolveFlattenedKeys;
 import org.elasticsearch.xpack.esql.analysis.rules.ResolveFunctions;
 import org.elasticsearch.xpack.esql.analysis.rules.ResolveHighlight;
 import org.elasticsearch.xpack.esql.analysis.rules.ResolveHighlightFieldMappings;
@@ -77,6 +78,7 @@ import org.elasticsearch.xpack.esql.core.expression.UnsupportedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.VirtualAttribute;
 import org.elasticsearch.xpack.esql.core.expression.predicate.BinaryOperator;
 import org.elasticsearch.xpack.esql.core.expression.predicate.operator.comparison.BinaryComparison;
+import org.elasticsearch.xpack.esql.core.tree.Node;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.CompactMultiTypeEsField;
 import org.elasticsearch.xpack.esql.core.type.DataType;
@@ -384,6 +386,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 new ReplaceAnyParams(),
                 new ResolveUnionTypes(),  // Must be after ResolveRefs, so union types can be found
                 new ResolveUnionTypesInUnionAll(),
+                new ResolveFlattenedKeys(),
                 new ResolveUnmapped(),
                 new InsertDefaultInnerTimeSeriesAggregate(),
                 new ImplicitCastAggregateMetricDoubles(),
@@ -1928,7 +1931,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
          */
         @Override
         public LogicalPlan apply(LogicalPlan plan, AnalyzerContext context) {
-            if (context.viewSettings().isEmpty()) {
+            if (context.viewSettings().isEmpty() && context.hasFlattenedParents() == false) {
                 return super.apply(plan, context);
             }
             return applyInViewScope(plan, context);
@@ -1941,9 +1944,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             for (int i = 0; i < children.size(); i++) {
                 AnalyzerContext childContext = context;
                 if (plan instanceof BranchPlan branchPlan && branchPlan.isViewBranch(i)) {
-                    childContext = context.withUnmappedResolution(
-                        resolutionForView(context, branchPlan.branchIdentity(i).settingsViewName())
-                    );
+                    childContext = context.forView(resolutionForView(context, branchPlan.branchIdentity(i).settingsViewName()));
                 }
                 LogicalPlan newChild = applyInViewScope(children.get(i), childContext);
                 changed |= newChild != children.get(i);
@@ -1981,9 +1982,9 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             var resolved = switch (plan) {
                 case Aggregate a -> resolveAggregate(a, childrenOutput);
                 case Completion c -> resolveCompletion(c, childrenOutput);
-                case Drop d -> resolveDrop(d, context.unmappedResolution());
-                case Rename r -> resolveRename(r, context.unmappedResolution());
-                case Keep k -> resolveKeep(k, context.unmappedResolution());
+                case Drop d -> resolveDrop(d, context.unmappedResolution(), context.hasFlattenedParents());
+                case Rename r -> resolveRename(r, context.unmappedResolution(), context.hasFlattenedParents());
+                case Keep k -> resolveKeep(k, context.unmappedResolution(), context.hasFlattenedParents());
                 case MergePlan mergePlan -> resolveMergePlan(mergePlan, context);
                 case Eval p -> resolveEval(p, childrenOutput);
                 case Enrich p -> resolveEnrich(p, childrenOutput);
@@ -2011,7 +2012,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
          */
         private LogicalPlan resolveNestedExpand(NestedExpand expand, List<Attribute> childrenOutput, AnalyzerContext context) {
             if (expand.bound()) {
-                return expand;
+                return reResolveBoundNestedExpand(expand, childrenOutput);
             }
             NamedExpression target = expand.target();
             // The plan can only run if every node can read and serialize the command
@@ -2083,6 +2084,66 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             List<Attribute> expanded = new ArrayList<>();
             List<String> paths = new ArrayList<>();
             Map<String, FieldAttribute> runtimeParents = runtimeFieldsOfTheParent(childrenOutput, scope, expand.child());
+            appendExpandedChildren(expand, path, children, runtimeParents, expanded, paths);
+            return new NestedExpand(expand.source(), expand.child(), null, path, expanded, paths);
+        }
+
+        /**
+         * Absorbs nested flattened-key attributes that {@link ResolveFlattenedKeys} injected after this
+         * {@link NestedExpand} was first bound, preserving every existing expanded attribute and its {@link NameId}.
+         */
+        private static LogicalPlan reResolveBoundNestedExpand(NestedExpand expand, List<Attribute> childrenOutput) {
+            String path = expand.path();
+            String rootName = NestedScopeField.PREFIX + path;
+            FieldAttribute root = null;
+            for (Attribute attribute : childrenOutput) {
+                if (attribute instanceof FieldAttribute field
+                    && field.name().equals(rootName)
+                    && field.field() instanceof NestedScopeField scope
+                    && scope.kind() == NestedScopeField.Kind.COLLECTION) {
+                    root = field;
+                    break;
+                }
+            }
+            Set<String> existingPaths = new HashSet<>(expand.paths());
+            List<FieldAttribute> newChildren = new ArrayList<>();
+            for (Attribute attribute : childrenOutput) {
+                if (attribute instanceof FieldAttribute field
+                    && field.field() instanceof NestedScopeField child
+                    && inNestedPath(field.name(), rootName)) {
+                    if (child.conflict() != null) {
+                        String publicName = field.name().substring(NestedScopeField.PREFIX.length());
+                        throw nestedExpandError(expand, "NESTED_EXPAND cannot read [" + publicName + "]: " + child.conflict());
+                    }
+                    if (child.kind() == NestedScopeField.Kind.VALUE && child.path().equals(path)) {
+                        String relative = field.name().substring(NestedScopeField.PREFIX.length() + path.length() + 1);
+                        if (existingPaths.contains(relative) == false) {
+                            newChildren.add(field);
+                        }
+                    }
+                }
+            }
+            if (newChildren.isEmpty()) {
+                return expand;
+            }
+            newChildren.sort(Comparator.comparing(FieldAttribute::name));
+            List<Attribute> expanded = new ArrayList<>(expand.expanded());
+            List<String> paths = new ArrayList<>(expand.paths());
+            Map<String, FieldAttribute> runtimeParents = root == null
+                ? Map.of()
+                : runtimeFieldsOfTheParent(childrenOutput, (NestedScopeField) root.field(), expand.child());
+            appendExpandedChildren(expand, path, newChildren, runtimeParents, expanded, paths);
+            return expand.with(expanded, paths);
+        }
+
+        private static void appendExpandedChildren(
+            NestedExpand expand,
+            String path,
+            List<FieldAttribute> children,
+            Map<String, FieldAttribute> runtimeParents,
+            List<Attribute> expanded,
+            List<String> paths
+        ) {
             for (FieldAttribute child : children) {
                 String relative = child.name().substring(NestedScopeField.PREFIX.length() + path.length() + 1);
                 String childName = path + "." + relative;
@@ -2111,7 +2172,6 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                     .toList();
                 expanded.add(new UnsupportedAttribute(expand.source(), childName, new UnsupportedEsField(childName, types), message));
             }
-            return new NestedExpand(expand.source(), expand.child(), null, path, expanded, paths);
         }
 
         /** Fails for a column that is not a list of structs or has lost its field, and for a name that has columns below it. */
@@ -2223,8 +2283,8 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             }
         }
 
-        private static VerificationException nestedExpandError(Expression expression, String message) {
-            return new VerificationException(List.of(Failure.fail(expression, message)));
+        private static VerificationException nestedExpandError(Node<?> node, String message) {
+            return new VerificationException(List.of(Failure.fail(node, message)));
         }
 
         private LogicalPlan resolveAggregate(Aggregate aggregate, List<Attribute> childrenOutput) {
@@ -2931,6 +2991,40 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             Set<String> materializedUnmappedFieldNames = alignMentionedUnmapped ? materializedUnmappedFieldNames(mergePlan) : Set.of();
 
             List<LogicalPlan> branches = mergePlan.children();
+            // Align mapped flattened keys across sibling branches before unmapped-field loading so a branch with a
+            // mapped flattened parent materializes its typed key rather than null-filling or loading from _source.
+            if (context.configuration().flattenedKeys(context.minimumVersion()) && context.hasFlattenedParents()) {
+                List<LogicalPlan> alignedBranches = new ArrayList<>(branches.size());
+                boolean aligned = false;
+                for (int i = 0; i < branches.size(); i++) {
+                    LogicalPlan branch = branches.get(i);
+                    Set<String> currentNames = branch.outputSet().names();
+                    AnalyzerContext branchContext = (mergePlan instanceof BranchPlan branchPlan && branchPlan.isViewBranch(i))
+                        ? context.forView(resolutionForView(context, branchPlan.branchIdentity(i).settingsViewName()))
+                        : context;
+                    for (Attribute attr : outputUnion) {
+                        if (currentNames.contains(attr.name()) == false && siblingColumnMayBeFlattenedKey(attr)) {
+                            LogicalPlan updated = ResolveFlattenedKeys.injectOrdinaryKey(branch, attr.name(), branchContext);
+                            if (updated != branch) {
+                                branch = updated;
+                                aligned = true;
+                            }
+                        }
+                    }
+                    alignedBranches.add(branch);
+                }
+                if (aligned) {
+                    mergePlan = mergePlan.replaceSubPlans(alignedBranches);
+                    branches = mergePlan.children();
+                    changed = true;
+                    outputUnion = new ArrayList<>(MergePlan.mergeColumns(branches, mergePlan.output()));
+                    if (alignUnmappedAcrossBranches
+                        && fork != null
+                        && branches.stream().anyMatch(plan -> canSurfaceFromSource(plan, null, false, null))) {
+                        addDroppedUnmappedFieldsMissingFromMerge(outputUnion, unmappedFieldsDroppedByProjection((Fork) mergePlan));
+                    }
+                }
+            }
             for (int i = 0; i < branches.size(); i++) {
                 LogicalPlan logicalPlan = branches.get(i);
                 Source source = logicalPlan.source();
@@ -3006,6 +3100,13 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 && attr.synthetic() == false
                 && attr.dataType() != NULL
                 && attr.dataType() != UNSUPPORTED;
+        }
+
+        private static boolean siblingColumnMayBeFlattenedKey(Attribute attr) {
+            return attr instanceof MetadataAttribute == false
+                && MetadataAttribute.isSupported(attr.name()) == false
+                && attr.synthetic() == false
+                && NO_FIELDS_NAME.equals(attr.name()) == false;
         }
 
         /**
@@ -3646,8 +3747,8 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
          * row foo = 1, bar = 2 | keep foo, *   ->  foo, bar
          * row foo = 1, bar = 2 | keep bar*, foo, *   ->  bar, foo
          */
-        private static LogicalPlan resolveKeep(Keep keep, UnmappedResolution unmappedResolution) {
-            if (unmappedResolution != UnmappedResolution.DEFAULT) {
+        private static LogicalPlan resolveKeep(Keep keep, UnmappedResolution unmappedResolution, boolean hasFlattenedParents) {
+            if (unmappedResolution != UnmappedResolution.DEFAULT || hasFlattenedParents) {
                 UnmatchedPatterns unmatchedPatterns = unmappedResolution.loadsAllUnmappedFields()
                     ? UnmatchedPatterns.IGNORE
                     : UnmatchedPatterns.FAIL;
@@ -3779,18 +3880,22 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             return resolvedProjections;
         }
 
-        private static LogicalPlan resolveDrop(Drop drop, UnmappedResolution unmappedResolution) {
-            return unmappedResolution != UnmappedResolution.DEFAULT
-                ? new ResolvingProject(
+        private static LogicalPlan resolveDrop(Drop drop, UnmappedResolution unmappedResolution, boolean hasFlattenedParents) {
+            if (unmappedResolution != UnmappedResolution.DEFAULT || hasFlattenedParents) {
+                UnmatchedPatterns unmatchedPatterns = unmappedResolution != UnmappedResolution.DEFAULT
+                    ? UnmatchedPatterns.IGNORE
+                    : UnmatchedPatterns.FAIL;
+                return new ResolvingProject(
                     drop.source(),
                     drop.child(),
                     new ResolvingProject.Command(
                         ResolvingProject.Kind.DROP,
                         drop.removals(),
-                        inputAttributes -> dropResolver(drop.removals(), inputAttributes, UnmatchedPatterns.IGNORE)
+                        inputAttributes -> dropResolver(drop.removals(), inputAttributes, unmatchedPatterns)
                     )
-                )
-                : new Project(drop.source(), drop.child(), dropResolver(drop.removals(), drop.output(), UnmatchedPatterns.FAIL));
+                );
+            }
+            return new Project(drop.source(), drop.child(), dropResolver(drop.removals(), drop.output(), UnmatchedPatterns.FAIL));
         }
 
         private static List<NamedExpression> dropResolver(
@@ -3856,8 +3961,8 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             return new ArrayList<>(resolvedProjections);
         }
 
-        private LogicalPlan resolveRename(Rename rename, UnmappedResolution unmappedResolution) {
-            return unmappedResolution == UnmappedResolution.DEFAULT
+        private LogicalPlan resolveRename(Rename rename, UnmappedResolution unmappedResolution, boolean hasFlattenedParents) {
+            return unmappedResolution == UnmappedResolution.DEFAULT && hasFlattenedParents == false
                 ? new Project(rename.source(), rename.child(), projectionsForRename(rename, rename.child().output(), log))
                 : new ResolvingProject(
                     rename.source(),
@@ -4957,9 +5062,10 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 // The cast reused a field an earlier cast created, so no field was generated to carry through the projects between
                 // the two. Bind it for this node within the scope. Only projects below this node are touched, so the scope's final
                 // projection is not widened.
+                boolean keepResolvingProjects = context.unmappedResolution().loadsAllUnmappedFields() || context.hasFlattenedParents();
                 List<LogicalPlan> children = plan.children()
                     .stream()
-                    .map(c -> carryOverSyntheticAttributesThroughProjects(c, context.unmappedResolution().loadsAllUnmappedFields()))
+                    .map(c -> carryOverSyntheticAttributesThroughProjects(c, keepResolvingProjects))
                     .toList();
                 if (children.equals(plan.children()) == false) {
                     plan = plan.replaceChildren(children);
@@ -4970,6 +5076,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             }
 
             if (generatedUnionFields) {
+                boolean keepResolvingProjects = context.unmappedResolution().loadsAllUnmappedFields() || context.hasFlattenedParents();
                 List<FieldAttribute> generated = state.unionFieldAttributes.stream().map(attr -> (FieldAttribute) attr.inner()).toList();
                 // An expanded child is not a field of the relation: its conversion is part of the expansion that reads it.
                 if (state.convertedChildren.isEmpty() == false) {
@@ -4978,7 +5085,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                     plan = carryOverSyntheticAttributesThroughProjects(
                         plan,
                         attr -> convertedChildren.contains(attr.id()),
-                        context.unmappedResolution().loadsAllUnmappedFields()
+                        keepResolvingProjects
                     );
                 }
                 plan = addGeneratedFieldsToEsRelations(
@@ -4987,7 +5094,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                         .filter(fa -> state.convertedChildren.containsKey(fa.id()) == false)
                         .filter(fa -> state.nestedPredicateConversions.contains(fa.id()) == false)
                         .toList(),
-                    context.unmappedResolution().loadsAllUnmappedFields()
+                    keepResolvingProjects
                 );
             }
 
@@ -6269,7 +6376,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 planWithConvertFunctionsPushedDown = carryOverSyntheticAttributesThroughProjects(
                     planWithConvertFunctionsPushedDown,
                     null,
-                    context.unmappedResolution().loadsAllUnmappedFields()
+                    context.unmappedResolution().loadsAllUnmappedFields() || context.hasFlattenedParents()
                 );
             }
 

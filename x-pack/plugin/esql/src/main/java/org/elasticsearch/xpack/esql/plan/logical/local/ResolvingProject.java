@@ -13,9 +13,11 @@ import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedAttribute;
+import org.elasticsearch.xpack.esql.core.expression.VirtualAttribute;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.util.CollectionUtils;
+import org.elasticsearch.xpack.esql.plan.logical.Keep;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.UnmappedFieldsAttribute;
@@ -131,6 +133,10 @@ public class ResolvingProject extends Project {
         return command.kind();
     }
 
+    public List<? extends NamedExpression> commandProjections() {
+        return command.projections();
+    }
+
     /** Whether KEEP/DROP/RENAME would keep a field named {@code name} that is materialized only after this node was resolved. */
     public boolean admitsLateUnmappedField(String name) {
         return switch (command.kind()) {
@@ -167,10 +173,6 @@ public class ResolvingProject extends Project {
     @Override
     public ResolvingProject replaceChild(LogicalPlan newChild) {
         ResolvingProject recomputed = new ResolvingProject(source(), newChild, command);
-        // LOAD_ALL stamps _unmapped_fields. Convert synthetics must survive re-resolution of that KEEP/DROP.
-        if (newChild.output().stream().anyMatch(a -> a instanceof UnmappedFieldsAttribute) == false) {
-            return recomputed;
-        }
         Set<String> names = new HashSet<>(Expressions.names(recomputed.projections()));
         Set<String> childNames = newChild.outputSet().names();
         var missingSynthetics = projections().stream()
@@ -216,6 +218,13 @@ public class ResolvingProject extends Project {
     }
 
     public Project asProject() {
+        if (command.kind() == Kind.KEEP) {
+            for (NamedExpression ne : projections()) {
+                if (ne instanceof VirtualAttribute) {
+                    return new Keep(source(), child(), projections());
+                }
+            }
+        }
         return new Project(source(), child(), projections());
     }
 }

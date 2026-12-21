@@ -13,16 +13,21 @@ import org.elasticsearch.cluster.metadata.Metadata;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.common.regex.Regex;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.analysis.AnalysisRegistry;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.querydsl.QueryDslTimestampBoundsExtractor.TimestampBounds;
+import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolution;
 import org.elasticsearch.xpack.esql.expression.function.EsqlFunctionRegistry;
 import org.elasticsearch.xpack.esql.expression.promql.function.PromqlFunctionRegistry;
+import org.elasticsearch.xpack.esql.index.FlattenedParents;
 import org.elasticsearch.xpack.esql.index.IndexResolution;
 import org.elasticsearch.xpack.esql.inference.InferenceResolution;
 import org.elasticsearch.xpack.esql.plan.IndexPattern;
 import org.elasticsearch.xpack.esql.plan.LinkedIndexPattern;
+import org.elasticsearch.xpack.esql.plan.logical.EqlRelation;
+import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 import org.elasticsearch.xpack.esql.session.Configuration;
@@ -64,6 +69,9 @@ public class AnalyzerContext {
     private final Map<String, ViewQuerySettings> viewSettings;
     private final EsqlFlags flags;
     private final Set<String> fieldNames;
+    private final boolean hasFlattenedParents;
+    @Nullable
+    private final Boolean viewLoadsUnmapped;
 
     public AnalyzerContext(
         Configuration configuration,
@@ -159,6 +167,8 @@ public class AnalyzerContext {
         this.preserveViewBoundaries = preserveViewBoundaries;
         this.viewSettings = viewSettings;
         this.flags = flags;
+        this.hasFlattenedParents = hasAnyFlattenedParents(indexResolution.values()) || hasAnyFlattenedParents(linkedResolution.values());
+        this.viewLoadsUnmapped = null;
 
         assert minimumVersion != null : "AnalyzerContext must have a minimum transport version";
         assert flags != null : "AnalyzerContext must have flags";
@@ -166,15 +176,31 @@ public class AnalyzerContext {
             : "AnalyzerContext [" + minimumVersion + "] is not on or before current transport version [" + TransportVersion.current() + "]";
     }
 
+    private static boolean hasAnyFlattenedParents(Iterable<IndexResolution> resolutions) {
+        for (IndexResolution ir : resolutions) {
+            if (ir != null && ir.isValid() && ir.get() != null && ir.get().flattenedParents().isEmpty() == false) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /**
      * A context that resolves names with {@code unmappedResolution} and otherwise shares this one, including the warning sets.
      * Warnings recorded while resolving a view branch stay visible on the context that started analysis.
      */
     AnalyzerContext withUnmappedResolution(UnmappedResolution unmappedResolution) {
-        return new AnalyzerContext(this, unmappedResolution);
+        return new AnalyzerContext(this, unmappedResolution, this.viewLoadsUnmapped);
     }
 
-    private AnalyzerContext(AnalyzerContext other, UnmappedResolution unmappedResolution) {
+    /**
+     * A context scoped to a view branch whose effective {@code unmapped_fields} setting is {@code viewResolution}.
+     */
+    public AnalyzerContext forView(UnmappedResolution viewResolution) {
+        return new AnalyzerContext(this, viewResolution, viewResolution.loadsUnmappedFields());
+    }
+
+    private AnalyzerContext(AnalyzerContext other, UnmappedResolution unmappedResolution, @Nullable Boolean viewLoadsUnmapped) {
         this.configuration = other.configuration;
         this.functionRegistry = other.functionRegistry;
         this.promqlFunctionRegistry = other.promqlFunctionRegistry;
@@ -198,6 +224,8 @@ public class AnalyzerContext {
         this.viewSettings = other.viewSettings;
         this.flags = other.flags;
         this.fieldNames = other.fieldNames;
+        this.hasFlattenedParents = other.hasFlattenedParents;
+        this.viewLoadsUnmapped = viewLoadsUnmapped;
     }
 
     // for testing only
@@ -273,6 +301,53 @@ public class AnalyzerContext {
      */
     public Map<LinkedIndexPattern, IndexResolution> linkedResolution() {
         return linkedResolution;
+    }
+
+    public boolean hasFlattenedParents() {
+        return hasFlattenedParents;
+    }
+
+    public FlattenedParents flattenedParents(EsRelation esr) {
+        if (hasFlattenedParents == false || esr.indexMode() == IndexMode.LOOKUP) {
+            return FlattenedParents.EMPTY;
+        }
+        IndexPattern base = new IndexPattern(Source.EMPTY, esr.indexPattern());
+        if (viewLoadsUnmapped != null) {
+            IndexResolution viewRes = indexResolution.get(base.insideView(viewLoadsUnmapped));
+            if (viewRes != null && viewRes.isValid() && viewRes.get() != null) {
+                return viewRes.get().flattenedParents();
+            }
+        }
+        IndexResolution res = indexResolution.get(base);
+        if (res != null && res.isValid() && res.get() != null) {
+            return res.get().flattenedParents();
+        }
+        for (Map.Entry<LinkedIndexPattern, IndexResolution> entry : linkedResolution.entrySet()) {
+            IndexResolution lr = entry.getValue();
+            if (lr != null && lr.isValid() && lr.get() != null && lr.get().name().equals(esr.indexPattern())) {
+                return lr.get().flattenedParents();
+            }
+        }
+        for (Map.Entry<IndexPattern, IndexResolution> entry : indexResolution.entrySet()) {
+            if (entry.getKey().isEqlSource() == false && entry.getKey().indexPattern().equals(esr.indexPattern())) {
+                IndexResolution ir = entry.getValue();
+                if (ir != null && ir.isValid() && ir.get() != null) {
+                    return ir.get().flattenedParents();
+                }
+            }
+        }
+        return FlattenedParents.EMPTY;
+    }
+
+    public FlattenedParents flattenedParents(EqlRelation eqlr) {
+        if (hasFlattenedParents == false) {
+            return FlattenedParents.EMPTY;
+        }
+        IndexResolution res = indexResolution.get(eqlr.indexPattern());
+        if (res != null && res.isValid() && res.get() != null) {
+            return res.get().flattenedParents();
+        }
+        return FlattenedParents.EMPTY;
     }
 
     public EnrichResolution enrichResolution() {

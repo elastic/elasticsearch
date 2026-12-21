@@ -120,7 +120,7 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
      * columns to the EQL source's output. Same {@code NO_FIELDS}-marker replacement as {@code EsRelation}, and an empty
      * add returns the same instance so the analyzer batch reaches a fixed point.
      */
-    private static EqlRelation withAdditionalAttributes(EqlRelation eqlr, List<? extends Attribute> fields) {
+    static EqlRelation withAdditionalAttributes(EqlRelation eqlr, List<? extends Attribute> fields) {
         if (fields.isEmpty()) {
             return eqlr;
         }
@@ -493,7 +493,7 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
      * unresolvable by attaching a custom message. This needs to be removed for {@link Analyzer.ResolveRefs} to attempt resolving them
      * again. That's what this method does.
      */
-    private static LogicalPlan refreshPlan(LogicalPlan plan, Set<UnresolvedAttribute> maybeNowResolvableAttributes) {
+    static LogicalPlan refreshPlan(LogicalPlan plan, Set<UnresolvedAttribute> maybeNowResolvableAttributes) {
         Map<UnresolvedAttribute, UnresolvedAttribute> oldAttributesToNewAttributes = new HashMap<>();
         Function<UnresolvedAttribute, UnresolvedAttribute> refresh = ua -> {
             if (maybeNowResolvableAttributes.contains(ua)) {
@@ -697,14 +697,14 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
      * Unresolved {@code leftFields} of a {@link Join} whose name is absent from the left child's output → {@code _source} load
      * candidates. Left keys must resolve against the left side only (mirrors {@code ResolveRefs} join resolution).
      */
-    private static void collectUnresolvedLeftKeys(Join join, Set<String> leftOutputNames, Consumer<UnresolvedAttribute> sink) {
+    static void collectUnresolvedLeftKeys(Join join, Set<String> leftOutputNames, Consumer<UnresolvedAttribute> sink) {
         collectUnresolvedLeftKeys(join, leftOutputNames, Set.of(), sink);
     }
 
     /**
      * @param notLeftKeys names to leave out: of the right side, for the left fields of a join ON expression, that has both operands there
      */
-    private static void collectUnresolvedLeftKeys(
+    static void collectUnresolvedLeftKeys(
         Join join,
         Set<String> leftOutputNames,
         Set<String> notLeftKeys,
@@ -719,7 +719,7 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
         }
     }
 
-    private static boolean leaveUnresolved(UnresolvedAttribute attribute) {
+    static boolean leaveUnresolved(UnresolvedAttribute attribute) {
         return attribute instanceof UnresolvedPattern || attribute instanceof UnresolvedTimestamp
         // Exclude metadata fields so they fail with a proper verification error instead of being silently nullified/loaded.
             || MetadataAttribute.isSupported(attribute.name());

@@ -95,15 +95,6 @@ public class FieldNameUtils {
     private static final String HIGHLIGHT_MATCH = "match";
     private static final String HIGHLIGHT_MATCH_PHRASE = "match_phrase";
 
-    /**
-     * The names the query uses as fields, which a {@code flattened} field may hold as keys.
-     */
-    public static Set<String> namedFields(LogicalPlan parsed) {
-        Set<String> names = new HashSet<>();
-        parsed.forEachExpressionDown(UnresolvedAttribute.class, ua -> names.add(ua.name()));
-        return names;
-    }
-
     public static PreAnalysisResult resolveFieldNames(LogicalPlan parsed, boolean hasEnriches, boolean includePrefixFields) {
         return addNestedExpand(parsed, collectFieldNames(parsed, hasEnriches, includePrefixFields));
     }

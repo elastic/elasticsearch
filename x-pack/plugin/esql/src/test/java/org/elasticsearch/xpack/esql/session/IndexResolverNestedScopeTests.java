@@ -18,6 +18,7 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
 import org.elasticsearch.xpack.esql.core.type.TypeConflictedField;
+import org.elasticsearch.xpack.esql.index.EsIndex;
 
 import java.util.Arrays;
 import java.util.HashMap;
@@ -221,10 +222,11 @@ public class IndexResolverNestedScopeTests extends ESTestCase {
             new IndexFieldCapabilitiesBuilder("items.attrs.color", "keyword").isRuntimeField(true).build()
         );
         FieldCapabilitiesIndexResponse flattened = index("flattened", field("items", "nested"), field("items.attrs", "flattened"));
-        IndexResolver.NamedFields named = new IndexResolver.NamedFields(Set.of("items.attrs.color"), Set.of());
-        Map<String, EsField> mapping = resolve(named, true, runtime, flattened);
+        var esIndex = resolveIndex(true, TransportVersion.current(), true, true, runtime, flattened);
+        Map<String, EsField> mapping = esIndex.mapping();
         assertThat(nestedLeaf(mapping, "items", "attrs").getProperties(), anEmptyMap());
         assertThat(ordinary(mapping, "items", "attrs").getProperties().get("color").getDataType(), equalTo(DataType.KEYWORD));
+        assertThat(esIndex.flattenedParents().resolveNestedKey("items.attrs.color", "items").getDataType(), equalTo(DataType.KEYWORD));
     }
 
     private static EsField nestedLeaf(Map<String, EsField> mapping, String collection, String name) {
@@ -235,33 +237,6 @@ public class IndexResolverNestedScopeTests extends ESTestCase {
         return index(name, field("id", "keyword"), field("items", "nested"), field("items.sku", "keyword"), field("items.qty", "long"));
     }
 
-    private static Map<String, EsField> resolve(
-        IndexResolver.NamedFields namedFields,
-        boolean nestedScope,
-        FieldCapabilitiesIndexResponse... indices
-    ) {
-        FieldCapabilitiesResponse caps = FieldCapabilitiesResponse.builder().withIndexResponses(List.of(indices)).build();
-        return IndexResolver.mergedMappings(
-            "*",
-            false,
-            new IndexResolver.FieldsInfo(
-                caps,
-                TransportVersion.current(),
-                false,
-                false,
-                false,
-                false,
-                false,
-                false,
-                true,
-                namedFields,
-                nestedScope
-            ),
-            false,
-            IndexResolver.DO_NOT_GROUP
-        ).get().mapping();
-    }
-
     private static Map<String, EsField> resolve(boolean nestedScope, FieldCapabilitiesIndexResponse... indices) {
         return resolve(nestedScope, TransportVersion.current(), true, indices);
     }
@@ -270,6 +245,16 @@ public class IndexResolverNestedScopeTests extends ESTestCase {
         boolean nestedScope,
         TransportVersion minTransportVersion,
         boolean flattenedDataTypeEnabled,
+        FieldCapabilitiesIndexResponse... indices
+    ) {
+        return resolveIndex(nestedScope, minTransportVersion, flattenedDataTypeEnabled, false, indices).mapping();
+    }
+
+    private static EsIndex resolveIndex(
+        boolean nestedScope,
+        TransportVersion minTransportVersion,
+        boolean flattenedDataTypeEnabled,
+        boolean flattenedKeysEnabled,
         FieldCapabilitiesIndexResponse... indices
     ) {
         FieldCapabilitiesResponse caps = FieldCapabilitiesResponse.builder().withIndexResponses(List.of(indices)).build();
@@ -286,12 +271,13 @@ public class IndexResolverNestedScopeTests extends ESTestCase {
                 false,
                 false,
                 flattenedDataTypeEnabled,
-                null,
+                flattenedKeysEnabled,
+                Set.of(),
                 nestedScope
             ),
             false,
             IndexResolver.DO_NOT_GROUP
-        ).get().mapping();
+        ).get();
     }
 
     private static IndexFieldCapabilities field(String name, String type) {

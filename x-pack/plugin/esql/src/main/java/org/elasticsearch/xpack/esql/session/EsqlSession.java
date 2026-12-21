@@ -2594,9 +2594,7 @@ public class EsqlSession {
                 configuration,
                 executionInfo,
                 trackedUnmappedFieldIndices,
-                configuration.flattenedKeys()
-                    ? new IndexResolver.NamedFields(FieldNameUtils.namedFields(parsed), result.parentPaths())
-                    : null,
+                configuration.flattenedKeys(),
                 result,
                 requestFilter,
                 queryTimeFilters,
@@ -3384,7 +3382,7 @@ public class EsqlSession {
         Configuration configuration,
         EsqlExecutionInfo executionInfo,
         boolean trackUnmappedFieldIndices,
-        @Nullable IndexResolver.NamedFields namedFields,
+        boolean flattenedKeysEnabled,
         PreAnalysisResult result,
         QueryBuilder requestFilter,
         Map<IndexPattern, QueryBuilder> queryTimeFilters,
@@ -3420,7 +3418,7 @@ public class EsqlSession {
                     // A view body resolves under its own definition's unmapped_fields (DEFAULT without a SET), never the
                     // caller's: a view is a virtual index with no _source of its own to load from.
                     e.getKey().isInsideView() ? e.getKey().viewLoadsUnmappedFields() : trackUnmappedFieldIndices,
-                    namedFields,
+                    flattenedKeysEnabled,
                     r,
                     indexFilter(fieldCapsFilter(e.getKey(), viewInternalPatterns, requestFilter), queryTimeFilters.get(e.getKey())),
                     l
@@ -3445,7 +3443,7 @@ public class EsqlSession {
                     // A view body resolves under its own definition's unmapped_fields (DEFAULT without a SET), never the
                     // caller's: a view is a virtual index with no _source of its own to load from.
                     e.getKey().isInsideView() ? e.getKey().viewLoadsUnmappedFields() : trackUnmappedFieldIndices,
-                    namedFields,
+                    flattenedKeysEnabled,
                     r,
                     indexFilter(fieldCapsFilter(e.getKey(), viewInternalPatterns, requestFilter), queryTimeFilters.get(e.getKey())),
                     routingInfoCapture,
@@ -3461,7 +3459,7 @@ public class EsqlSession {
                             preAnalysis,
                             executionInfo,
                             trackUnmappedFieldIndices,
-                            namedFields,
+                            flattenedKeysEnabled,
                             r,
                             requestFilter,
                             ll
@@ -3492,7 +3490,7 @@ public class EsqlSession {
         PreAnalyzer.PreAnalysis preAnalysis,
         EsqlExecutionInfo executionInfo,
         boolean trackUnmappedFieldIndices,
-        @Nullable IndexResolver.NamedFields namedFields,
+        boolean flattenedKeysEnabled,
         PreAnalysisResult result,
         QueryBuilder requestFilter,
         ActionListener<PreAnalysisResult> listener
@@ -3534,7 +3532,8 @@ public class EsqlSession {
                 preAnalysis.needsAnalyzerGroups(),
                 preAnalysis.needsFieldSemantics(),
                 trackUnmappedFieldIndices,
-                namedFields,
+                flattenedKeysEnabled,
+                result.parentPaths(),
                 indicesExpressionGrouper,
                 mergedCapsSink,
                 planningCpu.meteredCpu(listener.delegateFailureAndWrap((l, indexResolution) -> {
@@ -3554,7 +3553,8 @@ public class EsqlSession {
                             preAnalysis.needsAnalyzerGroups(),
                             preAnalysis.needsFieldSemantics(),
                             trackUnmappedFieldIndices,
-                            namedFields,
+                            flattenedKeysEnabled,
+                            result.parentPaths(),
                             indicesExpressionGrouper,
                             mergedCapsSink,
                             planningCpu.meteredCpu(retryListener)
@@ -3639,7 +3639,7 @@ public class EsqlSession {
         PreAnalyzer.PreAnalysis preAnalysis,
         EsqlExecutionInfo executionInfo,
         boolean trackUnmappedFieldIndices,
-        @Nullable IndexResolver.NamedFields namedFields,
+        boolean flattenedKeysEnabled,
         PreAnalysisResult result,
         QueryBuilder requestFilter,
         ActionListener<PreAnalysisResult> listener
@@ -3660,7 +3660,8 @@ public class EsqlSession {
             preAnalysis.needsAnalyzerGroups(),
             preAnalysis.needsFieldSemantics(),
             trackUnmappedFieldIndices,
-            namedFields,
+            flattenedKeysEnabled,
+            result.parentPaths(),
             null,
             result.indexViewOrigins(),
             planningCpu.meteredCpu(listener.delegateFailureAndWrap((l, indexResolution) -> {
@@ -3680,7 +3681,7 @@ public class EsqlSession {
         PreAnalyzer.PreAnalysis preAnalysis,
         EsqlExecutionInfo executionInfo,
         boolean trackUnmappedFieldIndices,
-        @Nullable IndexResolver.NamedFields namedFields,
+        boolean flattenedKeysEnabled,
         PreAnalysisResult result,
         QueryBuilder requestFilter,
         @Nullable Consumer<TargetProjects> routingInfoCapture,
@@ -3705,7 +3706,8 @@ public class EsqlSession {
             preAnalysis.needsAnalyzerGroups(),
             preAnalysis.needsFieldSemantics(),
             trackUnmappedFieldIndices,
-            namedFields,
+            flattenedKeysEnabled,
+            result.parentPaths(),
             routingInfoCapture,
             result.indexViewOrigins(),
             planningCpu.meteredCpu(ActionListener.wrap(indexResolution -> {
@@ -3730,7 +3732,8 @@ public class EsqlSession {
                         preAnalysis.needsAnalyzerGroups(),
                         preAnalysis.needsFieldSemantics(),
                         trackUnmappedFieldIndices,
-                        namedFields,
+                        flattenedKeysEnabled,
+                        result.parentPaths(),
                         null,
                         result.indexViewOrigins(),
                         planningCpu.meteredCpu(retryListener)

@@ -468,3 +468,115 @@ id:keyword | attributes.zone:keyword
 f1         | null
 f2         | null
 ;
+
+// Outer flattened keys stay on the left side and are not materialized on an unrelated JOIN subquery
+keyDoesNotLeakIntoSubqueryJoinRight
+skip_flattened_rewrite: join_subquery_on_rejects_flattened
+required_capability: flattened_keys
+required_capability: flattened_keys_scoped_resolution
+required_capability: join_on_subquery
+
+FROM flattened_paths_mapped
+| LEFT OUTER JOIN (FROM flattened_paths_mapped | WHERE id == "f1") ON id
+| KEEP id, attributes.host
+| SORT id
+;
+
+id:keyword | attributes.host:keyword
+f1         | a
+f2         | c
+;
+
+// A flattened key explicitly selected in a JOIN subquery is exposed without leaking onto the left side
+keySelectedInSubqueryJoinRight
+skip_flattened_rewrite: join_subquery_on_rejects_flattened
+required_capability: flattened_keys
+required_capability: flattened_keys_scoped_resolution
+required_capability: join_on_subquery
+
+FROM flattened_paths_mapped
+| KEEP id
+| LEFT OUTER JOIN (FROM flattened_paths_mapped | KEEP id, attributes.env) ON id
+| KEEP id, attributes.env
+| SORT id
+;
+
+id:keyword | attributes.env:keyword
+f1         | prod
+f2         | null
+;
+
+keyUsedAsJoinKeyOnBothSides
+required_capability: flattened_keys
+required_capability: flattened_keys_scoped_resolution
+required_capability: join_on_subquery
+required_capability: inner_join_on_subquery
+
+FROM flattened_paths_mapped
+| INNER JOIN (FROM flattened_paths_mapped | WHERE attributes.env == "prod" | KEEP attributes.host) ON attributes.host
+| KEEP id, attributes.host
+| SORT id
+;
+
+id:keyword | attributes.host:keyword
+f1         | a
+;
+
+keyAdmittedByKeepWildcard
+required_capability: flattened_keys
+required_capability: flattened_keys_scoped_resolution
+
+FROM flattened_paths_mapped
+| KEEP id, attributes.*
+| WHERE attributes.host == "a"
+| KEEP id, attributes.host
+;
+
+id:keyword | attributes.host:keyword
+f1         | a
+;
+
+keyRenamedAndBlockedByOldName
+required_capability: flattened_keys
+required_capability: flattened_keys_scoped_resolution
+
+FROM flattened_paths_mapped
+| RENAME attributes.host AS host
+| KEEP id, host
+| SORT id
+;
+
+id:keyword | host:keyword
+f1         | a
+f2         | c
+;
+
+keyShadowedByEval
+required_capability: flattened_keys
+required_capability: flattened_keys_scoped_resolution
+
+FROM flattened_paths_mapped
+| EVAL attributes.host = "override"
+| KEEP id, attributes.host
+| SORT id
+;
+
+id:keyword | attributes.host:keyword
+f1         | override
+f2         | override
+;
+
+keyInWhereInSubquery
+required_capability: flattened_keys
+required_capability: flattened_keys_scoped_resolution
+required_capability: where_in_subquery_without_view
+
+FROM flattened_paths_mapped
+| WHERE attributes.host IN (FROM flattened_paths_mapped | WHERE attributes.env == "prod" | KEEP attributes.host)
+| KEEP id, attributes.host
+;
+
+id:keyword | attributes.host:keyword
+f1         | a
+;
+

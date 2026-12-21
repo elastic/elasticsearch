@@ -18,6 +18,7 @@ import org.elasticsearch.xpack.esql.session.IndexResolver;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static java.util.Collections.emptySortedSet;
 import static org.hamcrest.Matchers.anEmptyMap;
@@ -281,7 +282,8 @@ public class FieldSemanticsTests extends ESTestCase {
             false,
             needsFieldSemantics,
             false,
-            null,
+            false,
+            Set.of(),
             false
         );
         return IndexResolver.mergedMappings("idx", false, info, false, IndexResolver.DO_NOT_GROUP).get().fieldSemantics();

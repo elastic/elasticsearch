@@ -627,6 +627,12 @@ public class EsqlCapabilities {
         PARENT_PATHS_ARE_NOT_FIELDS(FLATTENED_KEYS.isEnabled()),
 
         /**
+         * Keys of {@code flattened} fields are materialized on demand per query scope during analysis rather than across the whole
+         * query AST, so flattened keys respect projection and {@code JOIN} subquery boundaries.
+         */
+        FLATTENED_KEYS_SCOPED_RESOLUTION(FLATTENED_KEYS.isEnabled()),
+
+        /**
          * Support for requesting the "_ignored" metadata field.
          */
         METADATA_IGNORED_FIELD,

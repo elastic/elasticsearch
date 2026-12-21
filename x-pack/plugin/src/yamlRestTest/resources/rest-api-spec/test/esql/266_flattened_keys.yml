@@ -368,3 +368,30 @@ setup:
         body:
           query: 'FROM not_indexed METADATA _id | WHERE attrs.bar == "a" | KEEP _id | LIMIT 10'
   - match: { values: [ [ "n1" ] ] }
+
+---
+"a key is scoped by projections and subquery joins":
+  - requires:
+      test_runner_features: [ capabilities ]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: [ ]
+          capabilities: [ flattened_keys_scoped_resolution, join_on_subquery ]
+      reason: "Flattened keys are resolved per scope"
+  - do:
+      catch: /Unknown column \[attrs\.bar\]/
+      esql.query:
+        body:
+          query: 'FROM unmapped METADATA _id | LEFT OUTER JOIN (FROM flat METADATA _id | KEEP _id) ON _id | KEEP _id, attrs.bar'
+  - do:
+      catch: /Unknown column \[attrs\.bar\]/
+      esql.query:
+        body:
+          query: 'FROM flat METADATA _id | KEEP _id | WHERE attrs.bar == "a"'
+  - do:
+      catch: /Unknown column \[attrs\.bar\]/
+      esql.query:
+        body:
+          query: 'FROM flat METADATA _id | DROP attrs.bar | WHERE attrs.bar == "a"'
+

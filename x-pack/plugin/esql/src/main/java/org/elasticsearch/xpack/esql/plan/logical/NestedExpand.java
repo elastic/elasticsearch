@@ -119,7 +119,26 @@ public final class NestedExpand extends AbstractNestedExpand {
 
     @Override
     public boolean expressionsResolved() {
-        return bound();
+        if (bound() == false) {
+            return false;
+        }
+        String prefix = NestedScopeField.PREFIX + path + ".";
+        for (Attribute attr : child().output()) {
+            if (attr instanceof FieldAttribute field
+                && field.field() instanceof NestedScopeField child
+                && field.name().startsWith(prefix)) {
+                if (child.conflict() != null) {
+                    return false;
+                }
+                if (child.kind() == NestedScopeField.Kind.VALUE && child.path().equals(path)) {
+                    String relative = field.name().substring(prefix.length());
+                    if (paths().contains(relative) == false) {
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
     }
 
     @Override

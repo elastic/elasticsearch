@@ -18,10 +18,12 @@ import org.elasticsearch.cluster.node.DiscoveryNodeRole;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.Strings;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.index.reindex.ReindexAction;
 import org.elasticsearch.node.ShutdownPrepareService;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.reindex.ReindexPlugin;
 import org.elasticsearch.tasks.TaskId;
+import org.elasticsearch.tasks.TaskInfo;
 import org.elasticsearch.tasks.TaskResult;
 import org.elasticsearch.tasks.TaskResultsService;
 import org.elasticsearch.test.ESIntegTestCase;
@@ -42,10 +44,13 @@ import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertNoFailures;
+import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 
 /**
  * Integration tests for {@code GET _reindex} (listing) transparently showing relocated tasks
@@ -105,18 +110,28 @@ public class ReindexListRelocationIT extends ESIntegTestCase {
 
         // Verify listing after relocation preserves original identity
 
-        // The listed running time adds the relocated task's nanoTime-based running time to the gap between the two tasks' start
-        // times, which are System.currentTimeMillis() readings. These are truncated to whole milliseconds and on Windows only advance
-        // once per OS clock tick (15.6ms by default). 20ms gives a nice cushion here
-        final long expectedMinimumRunningTimeNanos = TimeUnit.MILLISECONDS.toNanos(System.currentTimeMillis() - originalStartTimeMillis)
-            - TimeUnit.MILLISECONDS.toNanos(20);
+        final TaskInfo taskInfoBeforeRelocation = getSingleUnadjustedReindexTaskInfo();
         final Map<String, Object> relocatedTask = getSingleListedReindexTask();
+        final TaskInfo taskInfoAfterRelocation = getSingleUnadjustedReindexTaskInfo();
+
+        assertThat(taskInfoAfterRelocation.taskId(), equalTo(taskInfoBeforeRelocation.taskId()));
+        assertThat(taskInfoBeforeRelocation.originalTaskId(), equalTo(originalTaskId));
+        assertThat(taskInfoBeforeRelocation.originalStartTimeMillis(), equalTo(originalStartTimeMillis));
+        assertThat("relocated task started after the original", taskInfoBeforeRelocation.startTime(), greaterThan(originalStartTimeMillis));
+        final long relocationGapNanos = TimeUnit.MILLISECONDS.toNanos(taskInfoBeforeRelocation.startTime() - originalStartTimeMillis);
 
         assertThat("listed task ID is the original, not the relocated", relocatedTask.get("id"), equalTo(originalTaskId.toString()));
         assertThat("listed start time is the original", relocatedTask.get("start_time_in_millis"), equalTo(originalStartTimeMillis));
         assertThat("listed task is not cancelled", relocatedTask.get("cancelled"), is(false));
         final long runningTimeNanos = ((Number) relocatedTask.get("running_time_in_nanos")).longValue();
-        assertThat("running time accounts for relocation gap", runningTimeNanos, greaterThanOrEqualTo(expectedMinimumRunningTimeNanos));
+        assertThat(
+            "running time accounts for relocation gap",
+            runningTimeNanos,
+            allOf(
+                greaterThanOrEqualTo(taskInfoBeforeRelocation.runningTimeNanos() + relocationGapNanos),
+                lessThanOrEqualTo(taskInfoAfterRelocation.runningTimeNanos() + relocationGapNanos)
+            )
+        );
 
         // Speed up the reindex and let it finish so the test is quick and doesn't hang
         final TaskId relocatedTaskId = getRelocatedTaskIdFromTasksIndex(originalTaskId);
@@ -136,6 +151,18 @@ public class ReindexListRelocationIT extends ESIntegTestCase {
         final ListReindexResponse response = client().execute(TransportListReindexAction.TYPE, new ListReindexRequest(true)).actionGet();
         final Map<String, Object> responseMap = XContentTestUtils.convertToMap(response);
         return ObjectPath.evaluate(responseMap, "reindex");
+    }
+
+    private TaskInfo getSingleUnadjustedReindexTaskInfo() {
+        final List<TaskInfo> tasks = clusterAdmin().prepareListTasks()
+            .setActions(ReindexAction.NAME)
+            .get()
+            .getTasks()
+            .stream()
+            .filter(t -> t.parentTaskId().isSet() == false)
+            .toList();
+        assertThat("exactly one reindex task running", tasks, hasSize(1));
+        return tasks.getFirst();
     }
 
     private Map<String, Object> getSingleListedReindexTask() throws IOException {

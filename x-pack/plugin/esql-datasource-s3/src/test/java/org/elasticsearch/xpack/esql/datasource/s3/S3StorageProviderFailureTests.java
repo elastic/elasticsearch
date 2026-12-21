@@ -325,6 +325,41 @@ public class S3StorageProviderFailureTests extends ESTestCase {
         assertFalse(S3StorageProvider.shouldSkipConnectionTest(config));
     }
 
+    /** Hosts under amazonaws.com that are not S3 endpoints (EC2, load balancers) may front an S3-compatible store: not probed. */
+    public void testTestConnectionNonS3AwsHostIsSkipped() {
+        for (String endpoint : new String[] {
+            "http://ec2-198-51-100-1.compute-1.amazonaws.com:9000",
+            "https://my-lb-123.us-east-1.elb.amazonaws.com" }) {
+            assertTrue(endpoint, S3StorageProvider.shouldSkipConnectionTest(S3Configuration.fromFields("key", "secret", endpoint, null)));
+        }
+    }
+
+    public void testRegionFromAwsEndpoint() {
+        assertEquals("eu-west-1", S3StorageProvider.regionFromAwsEndpoint("https://s3.eu-west-1.amazonaws.com"));
+        assertEquals("cn-north-1", S3StorageProvider.regionFromAwsEndpoint("https://s3.cn-north-1.amazonaws.com.cn"));
+        assertEquals("us-gov-west-1", S3StorageProvider.regionFromAwsEndpoint("https://s3.us-gov-west-1.amazonaws.com"));
+        assertEquals("us-gov-west-1", S3StorageProvider.regionFromAwsEndpoint("https://s3-fips.dualstack.us-gov-west-1.amazonaws.com"));
+        assertEquals("eu-west-1", S3StorageProvider.regionFromAwsEndpoint("https://bucket.vpce-0123-abcd.s3.eu-west-1.vpce.amazonaws.com"));
+        assertEquals("us-west-2", S3StorageProvider.regionFromAwsEndpoint("https://s3-us-west-2.amazonaws.com"));
+        assertNull("global endpoint names no region", S3StorageProvider.regionFromAwsEndpoint("https://s3.amazonaws.com"));
+        assertNull("not an S3 host", S3StorageProvider.regionFromAwsEndpoint("http://ec2-198-51-100-1.compute-1.amazonaws.com:9000"));
+        assertNull("not an AWS host", S3StorageProvider.regionFromAwsEndpoint("https://s3.eu-west-1.example.com"));
+        assertNull(S3StorageProvider.regionFromAwsEndpoint(null));
+    }
+
+    public void testStsClientRegionFromAwsEndpoint() {
+        AwsCredentialsProvider creds = StaticCredentialsProvider.create(AwsBasicCredentials.create("key", "secret"));
+        S3Configuration china = S3Configuration.fromFields("key", "secret", "https://s3.cn-north-1.amazonaws.com.cn", null);
+        try (StsClient sts = S3StorageProvider.buildStsClient(china, creds, 1)) {
+            assertEquals(Region.CN_NORTH_1, sts.serviceClientConfiguration().region());
+        }
+        // An explicit region still wins over the endpoint.
+        S3Configuration explicit = S3Configuration.fromFields("key", "secret", "https://s3.cn-north-1.amazonaws.com.cn", "cn-northwest-1");
+        try (StsClient sts = S3StorageProvider.buildStsClient(explicit, creds, 1)) {
+            assertEquals(Region.CN_NORTHWEST_1, sts.serviceClientConfiguration().region());
+        }
+    }
+
     public void testTestConnectionLookalikeAwsHostIsSkipped() {
         assertTrue(
             S3StorageProvider.shouldSkipConnectionTest(

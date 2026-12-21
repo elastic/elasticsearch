@@ -1175,12 +1175,14 @@ public class S3StorageProvider implements StorageProvider {
      * Tests that the credentials are accepted by AWS by calling the Security Token Service
      * {@code GetCallerIdentity} operation. Unlike {@code ListBuckets} it needs no IAM permission, so bucket-scoped
      * credentials are verified like any others, and it needs neither a bucket nor its region. The region is
-     * {@code sts_region}, then {@code region}, then {@code us-east-1}; {@code sts_endpoint} is honored.
+     * {@code sts_region}, then {@code region}, then the region named in an AWS S3 {@code endpoint}, then {@code us-east-1};
+     * {@code sts_endpoint} is honored.
      *
      * <p>Two configurations have nothing to verify and return normally: anonymous access (no credentials), and a custom
      * non-AWS {@code endpoint} without an {@code sts_endpoint} (an S3-compatible store such as MinIO, which does not implement
      * the Security Token Service; see {@link #shouldSkipConnectionTest(S3Configuration)}). The probe needs a network path to
-     * the Security Token Service, which is separate from the one to S3. A failed call propagates the AWS SDK's exception, whose message is shown to the caller.
+     * the Security Token Service, which is separate from the one to S3. A failed call propagates the AWS SDK's exception,
+     * whose message is shown to the caller.
      *
      * <p>Called from the factory's {@code testConnection} on a GENERIC thread — blocking I/O is expected.
      */
@@ -1220,17 +1222,51 @@ public class S3StorageProvider implements StorageProvider {
     }
 
     private static boolean isAwsEndpoint(String endpoint) {
+        return awsS3Host(endpoint) != null;
+    }
+
+    /**
+     * The lower-cased host of an AWS S3 endpoint (regional, dual-stack, FIPS, access point, virtual-hosted bucket or VPC
+     * endpoint), or {@code null} for any other endpoint. A host counts only when it is under {@code amazonaws.com} or
+     * {@code amazonaws.com.cn} <em>and</em> one of its labels is {@code s3} or starts with {@code s3-}: other hosts under
+     * those domains, such as EC2 and load balancer names, are customer-controlled and may front an S3-compatible store.
+     */
+    @Nullable
+    private static String awsS3Host(String endpoint) {
         String host;
         try {
             host = URI.create(endpoint).getHost();
         } catch (IllegalArgumentException e) {
-            return false;
+            return null;
         }
         if (host == null) {
-            return false;
+            return null;
         }
         host = host.toLowerCase(Locale.ROOT);
-        return host.endsWith(".amazonaws.com") || host.endsWith(".amazonaws.com.cn");
+        if (host.endsWith(".amazonaws.com") == false && host.endsWith(".amazonaws.com.cn") == false) {
+            return null;
+        }
+        for (String label : host.split("\\.")) {
+            if (label.equals("s3") || label.startsWith("s3-")) {
+                return host;
+            }
+        }
+        return null;
+    }
+
+    private static final Pattern AWS_REGION_IN_HOST = Pattern.compile(
+        "(?:^|[.-])((?:us-gov|us|eu|ap|sa|ca|me|af|il|mx|cn)-[a-z]+-\\d+)(?:[.-]|$)"
+    );
+
+    /** The AWS region named in an AWS S3 endpoint host, such as {@code cn-north-1}, or {@code null} when there is none. */
+    @Nullable
+    static String regionFromAwsEndpoint(@Nullable String endpoint) {
+        String host = endpoint == null ? null : awsS3Host(endpoint);
+        if (host == null) {
+            return null;
+        }
+        var matcher = AWS_REGION_IN_HOST.matcher(host);
+        return matcher.find() ? matcher.group(1) : null;
     }
 
     static StsClient buildStsClient(
@@ -1249,7 +1285,12 @@ public class S3StorageProvider implements StorageProvider {
                 c.defaultProfileFileSupplier(() -> emptyProfileFile);
                 c.retryStrategy(AwsRetryStrategy.standardRetryStrategy());
             });
+        // sts_region, then region, then the region named in an AWS S3 endpoint (so a China or GovCloud endpoint reaches the
+        // STS of its own partition), then us-east-1.
         String region = Strings.hasText(config.stsRegion()) ? config.stsRegion() : config.region();
+        if (Strings.hasText(region) == false) {
+            region = regionFromAwsEndpoint(config.endpoint());
+        }
         builder.region(Strings.hasText(region) ? Region.of(region) : Region.US_EAST_1);
         if (Strings.hasText(config.stsEndpoint())) {
             builder.endpointOverride(URI.create(config.stsEndpoint()));

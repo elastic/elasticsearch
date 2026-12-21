@@ -380,10 +380,11 @@ public abstract class SingleFieldFullTextFunction extends FullTextFunction
      *     be used in ways that do not analyze it, like {@code HIGHLIGHT}, which reads each branch's mapping.</li>
      * </ul>
      * <p>
-     * Only reachable when push-down left the search above the merge. {@code PushDownFiltersIntoFork} moves a filter
-     * into the branches whenever at least one of them has no pipeline breaker, and
-     * {@code PushDownFilterAndLimitIntoUnionAll} always does, unless a pipeline breaker sits above the merge. Either
-     * restores a search that each branch runs on its own column. {@code MV_EXPAND} substitutes the analyzer the same
+     * Only reachable when push-down left the search above the merge. {@code PushDownFilterAndLimitIntoUnionAll}
+     * moves a filter into the branches only when that filter's child is the merge. A {@code FORK} also requires that
+     * at least one branch can accept a pipeline breaker (an unbounded {@code SORT}, or an {@code EsRelation} with no
+     * pipeline breaker). A subquery union has no breaker gate. Either way, a pushed search runs on each branch's own
+     * column. {@code MV_EXPAND} substitutes the analyzer the same
      * way but is deliberately not checked: it did so before a runtime search was allowed above a pipeline breaker at
      * all, so narrowing it now would break working queries rather than restrict newly opened ground. {@code HIGHLIGHT}
      * is not checked either, for a different reason: it never searches an index, so there is no index behaviour for a

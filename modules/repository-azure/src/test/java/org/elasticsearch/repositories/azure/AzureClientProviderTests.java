@@ -20,6 +20,7 @@ import reactor.netty.transport.TransportConfig;
 
 import com.azure.storage.common.policy.RequestRetryOptions;
 
+import org.elasticsearch.Build;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.blobstore.OperationPurpose;
 import org.elasticsearch.common.settings.MockSecureSettings;
@@ -363,6 +364,29 @@ public class AzureClientProviderTests extends ESTestCase {
                 new AzureClientProvider.ConnectionProviderKey(null, "clientName3", "account3")
             ),
             toEvictAll
+        );
+    }
+
+    public void testPartnerAttributionUserAgent() {
+        final String prefix = AzureClientProvider.APN_USER_AGENT_PREFIX;
+        assertEquals("APN/1.0 Elastic/1.0 Elasticsearch/" + Build.current().version(), prefix);
+
+        // no user agent set yet
+        assertEquals(prefix, AzureClientProvider.withPartnerAttribution(null));
+        assertEquals(prefix, AzureClientProvider.withPartnerAttribution(""));
+
+        // the APN tokens are prepended to the Azure SDK's own user agent
+        final String sdkUserAgent = "azsdk-java-azure-storage-blob/12.0.0 (17.0.1; Linux 5.15)";
+        final String tagged = AzureClientProvider.withPartnerAttribution(sdkUserAgent);
+        assertEquals(prefix + " " + sdkUserAgent, tagged);
+    }
+
+    public void testPartnerAttributionIsEnabledByDefault() {
+        assertTrue(AzureClientProvider.PARTNER_ATTRIBUTION_ENABLED.get(Settings.EMPTY));
+        assertFalse(
+            AzureClientProvider.PARTNER_ATTRIBUTION_ENABLED.get(
+                Settings.builder().put(AzureClientProvider.PARTNER_ATTRIBUTION_ENABLED.getKey(), false).build()
+            )
         );
     }
 

@@ -13,6 +13,7 @@ import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.escf.EscfBatch;
 import org.elasticsearch.escf.EscfColumn;
+import org.elasticsearch.escf.EscfColumnKind;
 import org.elasticsearch.escf.EscfEncoder;
 import org.elasticsearch.index.mapper.NestedBatchShredder.Children;
 import org.elasticsearch.index.mapper.NestedBatchShredder.Fallback;
@@ -204,6 +205,40 @@ public class NestedBatchShredderTests extends AbstractShardBatchMapperResolveTes
                 assertEquals("1.50", column(children, "k").getStringValue(0).string());
             }
         }
+    }
+
+    public void testElementKeepsTheSpellingOfADouble() throws IOException {
+        try (EscfBatch batch = encode("{\"n\":[{\"k\":1.50},{\"k\":2.5}]}")) {
+            final Children children = shred(batch);
+            try (EscfBatch elements = children.batch()) {
+                assertEquals(Set.of("k"), children.floatingKeys());
+                final EscfColumn k = column(children, "k");
+                assertEquals(EscfColumnKind.DOUBLE, k.kind());
+                assertEquals("1.50", k.getStringValue(0).string());
+                assertEquals("2.5", k.getStringValue(1).string());
+            }
+        }
+    }
+
+    public void testArrayOfDoublesOfAnElementIsAColumnOfDoublesWithItsSpellings() throws IOException {
+        try (EscfBatch batch = encode("{\"n\":[{\"tags\":[0.5,1.50]},{\"tags\":[2.50,3.0e0]},{\"tags\":[4.5]}]}")) {
+            final Children children = shred(batch);
+            try (EscfBatch elements = children.batch()) {
+                final EscfColumn tags = column(children, "tags");
+                assertEquals(EscfColumnKind.ARRAY, tags.kind());
+                assertEquals(List.of("0.5", "1.50"), texts(tags.getArrayValue(0)));
+                assertEquals(List.of("2.50", "3.0e0"), texts(tags.getArrayValue(1)));
+                assertEquals(List.of("4.5"), texts(tags.getArrayValue(2)));
+            }
+        }
+    }
+
+    private static List<String> texts(ArrayReader array) {
+        final List<String> values = new ArrayList<>();
+        while (array.next()) {
+            values.add(array.textValue().string());
+        }
+        return values;
     }
 
     // ---------------------------------------------------------------------------------------------------------------------------

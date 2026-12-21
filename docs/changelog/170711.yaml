@@ -1,0 +1,6 @@
+area: Security
+issues:
+ - 170515
+pr: 170711
+summary: Fix PKCS#12 sniffing for JDK 28 empty keystores
+type: bug

@@ -304,11 +304,6 @@ tests:
   - :x-pack:plugin:stateless:internalClusterTest
   method: testShardFilesNotDeletedOnStateNotRecoveredDedicatedMaster
   issue: https://github.com/elastic/elasticsearch/issues/164248
-- class: org.elasticsearch.xpack.esql.heap_attack.HeapAttackSubqueryIT
-  tasks:
-  - :test:external-modules:test-esql-heap-attack:javaRestTest
-  method: testGiantTextFieldInSubqueryIntermediateResultsWithSort
-  issue: https://github.com/elastic/elasticsearch/issues/164383
 - class: org.elasticsearch.xpack.esql.qa.mixed.MixedClusterEsqlCurrentCoordinatorSpecK8sTimeseriesIncreaseIT
   tasks:
   - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.6.0#csvSpecTestsCurrentCoordinator
@@ -585,9 +580,18 @@ tests:
   - :qa:mixed-cluster:v9.6.1#yamlRestTest
   method: test {yaml=search.vectors/280_vectordb_columnar_index_mode/Create vectordb_columnar index with dynamic text and vector fields}
   issue: https://github.com/elastic/elasticsearch/issues/171045
-- class: org.elasticsearch.xpack.esql.qa.mixed.EsqlClientYamlIT
+- class: org.elasticsearch.reindex.management.ReindexListRelocationIT
   tasks:
-  - :x-pack:plugin:esql:qa:server:mixed-cluster:v8.19.27#yamlRestTest
-  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.6.1#yamlRestTest
-  method: test {yaml=esql/323_no_mapped_fields/LOOKUP JOIN on a mapping without fields}
-  issue: https://github.com/elastic/elasticsearch/issues/171073
+  - :modules:reindex-management:internalClusterTest
+  method: testListReindexShowsOriginalIdentityAfterRelocation
+  issue: https://github.com/elastic/elasticsearch/issues/171199
+- class: org.elasticsearch.search.basic.SearchWithRandomIOExceptionsIT
+  tasks:
+  - :server:internalClusterTest
+  method: testRandomDirectoryIOExceptions
+  issue: https://github.com/elastic/elasticsearch/issues/171247
+- class: org.elasticsearch.xpack.esql.action.IntoTypesIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: testEveryTypeIsWrittenTwiceToADynamicDestination
+  issue: https://github.com/elastic/elasticsearch/issues/171285

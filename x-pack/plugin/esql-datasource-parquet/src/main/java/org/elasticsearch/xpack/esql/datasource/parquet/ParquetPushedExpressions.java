@@ -18,7 +18,6 @@ import org.apache.parquet.filter2.predicate.FilterPredicate;
 import org.apache.parquet.filter2.predicate.Operators;
 import org.apache.parquet.hadoop.metadata.ColumnPath;
 import org.apache.parquet.io.api.Binary;
-import org.apache.parquet.schema.GroupType;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.PrimitiveType;
@@ -29,9 +28,11 @@ import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BooleanBlock;
 import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.BytesRefVector;
+import org.elasticsearch.compute.data.BytesRefVectorBlock;
 import org.elasticsearch.compute.data.ConstantDoubleVector;
 import org.elasticsearch.compute.data.ConstantIntVector;
 import org.elasticsearch.compute.data.ConstantLongVector;
+import org.elasticsearch.compute.data.DirectBytesRefVector;
 import org.elasticsearch.compute.data.DoubleArrayVector;
 import org.elasticsearch.compute.data.DoubleBlock;
 import org.elasticsearch.compute.data.DoubleVector;
@@ -52,6 +53,7 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Tuple;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
+import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
@@ -61,6 +63,7 @@ import org.elasticsearch.xpack.esql.core.util.ByteMatchers;
 import org.elasticsearch.xpack.esql.datasources.pushdown.PushdownPredicates;
 import org.elasticsearch.xpack.esql.datasources.pushdown.StringPrefixUtils;
 import org.elasticsearch.xpack.esql.datasources.spi.DeclaredTypeCoercions;
+import org.elasticsearch.xpack.esql.datasources.spi.FilterPushdownSupport;
 import org.elasticsearch.xpack.esql.expression.function.scalar.ip.CIDRMatch;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvCompare;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvContains;
@@ -96,6 +99,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.function.BiPredicate;
 import java.util.function.Function;
 import java.util.function.LongPredicate;
@@ -236,6 +240,12 @@ final class ParquetPushedExpressions {
 
     List<Expression> expressions() {
         return expressions;
+    }
+
+    /** Whether a conjunct was pushed as {@code YES}, so only this reader evaluates it ({@code FilterExec} no longer does). */
+    boolean evaluatedOnlyHere() {
+        return expressions.stream()
+            .anyMatch(e -> ParquetFilterPushdownSupport.pushabilityOfRewritten(e) == FilterPushdownSupport.Pushability.YES);
     }
 
     @Override
@@ -1935,8 +1945,8 @@ final class ParquetPushedExpressions {
 
     /**
      * Resolves a (possibly dotted) {@code name} to the leaf {@link PrimitiveType} in {@code schema}.
-     * A literal top-level field named exactly {@code "a.b.c"} wins over the dotted-path traversal
-     * {@code a -> b -> c}. Returns {@code null} when the path is missing, lands on a group
+     * A field named exactly {@code "a.b.c"} wins over the dotted-path traversal {@code a -> b -> c},
+     * at the top level and below a struct alike. Returns {@code null} when the path is missing, lands on a group
      * (e.g. an intermediate STRUCT, MAP, or LIST) rather than a primitive, or any type on the
      * resolved path is {@link Type.Repetition#REPEATED}. parquet-mr FilterPredicates cannot
      * target a repeated column ({@code maxRepLevel > 0}); a 2-level {@code repeated} leaf is a
@@ -1957,8 +1967,8 @@ final class ParquetPushedExpressions {
     }
 
     /**
-     * Physical parquet-mr path for {@code dottedName}: a one-element array when the file has a
-     * top-level leaf named exactly that string, otherwise one segment per group walked.
+     * Physical parquet-mr path for {@code dottedName}: one element per field on the path, each
+     * of which may itself contain dots (a literal name wins over its dotted split at every level).
      */
     @Nullable
     static String[] resolveColumnPath(MessageType schema, String dottedName) {
@@ -1977,59 +1987,21 @@ final class ParquetPushedExpressions {
 
     private record ResolvedLeaf(PrimitiveType type, String[] path) {}
 
+    /**
+     * Resolves the column the same way the read path projects it ({@link ExpansionPlan#findColumn}), then declines anything
+     * that is not a pushable primitive, has a repeated field on its path, or (when {@code pruning}) is an ambiguous nested name.
+     */
     @Nullable
     private static ResolvedLeaf resolveLeaf(MessageType schema, String dottedName, boolean pruning) {
-        if (schema.containsField(dottedName)) {
-            PrimitiveType primitive = pushablePrimitive(schema.getType(dottedName));
-            return primitive == null ? null : new ResolvedLeaf(primitive, new String[] { dottedName });
+        String[] path = ExpansionPlan.findColumn(schema, dottedName);
+        PrimitiveType primitive = path == null ? null : pushablePrimitive(schema.getType(path));
+        if (primitive == null || schema.getMaxRepetitionLevel(path) > 0) {
+            return null;
         }
-        // Walk left-to-right, allowing literal-dot top-level prefixes to compose with nested
-        // children — the exact-name fast path above already handled the no-dot case. Probe each
-        // prefix via substring rather than re-joining segments on every iteration; when
-        // {@code dottedName} has no dot at all the loop is skipped and we return null below.
-        String[] segments = dottedName.split("\\.");
-        int probeDot = dottedName.indexOf('.');
-        int prefixLen = 1;
-        while (probeDot >= 0) {
-            String topLevel = dottedName.substring(0, probeDot);
-            if (schema.containsField(topLevel)) {
-                Type field = schema.getType(topLevel);
-                boolean repeatedOnPath = field.isRepetition(Type.Repetition.REPEATED);
-                for (int i = prefixLen; i < segments.length; i++) {
-                    if (field.isPrimitive()) {
-                        return null;
-                    }
-                    GroupType group = field.asGroupType();
-                    if (group.containsField(segments[i]) == false) {
-                        field = null;
-                        break;
-                    }
-                    field = group.getType(segments[i]);
-                    repeatedOnPath |= field.isRepetition(Type.Repetition.REPEATED);
-                }
-                if (field != null) {
-                    // Stop at the first prefix match (matching buildProjectedSchema's first-match break)
-                    // instead of falling through a repeated or non-pushable path to a later literal-dot group.
-                    if (repeatedOnPath) {
-                        return null;
-                    }
-                    PrimitiveType primitive = pushablePrimitive(field);
-                    if (primitive == null) {
-                        return null;
-                    }
-                    String[] path = new String[1 + segments.length - prefixLen];
-                    path[0] = topLevel;
-                    System.arraycopy(segments, prefixLen, path, 1, segments.length - prefixLen);
-                    if (pruning && isAmbiguousDottedLeaf(schema, dottedName, path)) {
-                        return null;
-                    }
-                    return new ResolvedLeaf(primitive, path);
-                }
-            }
-            probeDot = dottedName.indexOf('.', probeDot + 1);
-            prefixLen++;
+        if (pruning && path.length > 1 && isAmbiguousDottedLeaf(schema, dottedName, path)) {
+            return null;
         }
-        return null;
+        return new ResolvedLeaf(primitive, path);
     }
 
     private static boolean isAmbiguousDottedLeaf(MessageType schema, String dottedName, String[] matchedPath) {
@@ -2717,6 +2689,17 @@ final class ParquetPushedExpressions {
         return Binary.fromString(value.toString());
     }
 
+    /** Every column the pushed expressions refer to, also those no level of the filter evaluates. */
+    Set<String> referencedColumnNames() {
+        Set<String> names = new TreeSet<>();
+        for (Expression expr : expressions) {
+            for (Attribute attribute : expr.references()) {
+                names.add(attribute.name());
+            }
+        }
+        return names;
+    }
+
     /**
      * Returns the set of column names referenced by the pushed filter expressions.
      * This is useful for identifying which columns participate in predicates so that
@@ -3034,7 +3017,7 @@ final class ParquetPushedExpressions {
             if (literal == null) {
                 return null;
             }
-            return evaluateComparison(bc, block, literal, rowCount, dictCache);
+            return evaluateComparison(bc, bc, block, literal, rowCount, intermediateMask, dictCache);
         }
         if (expr instanceof In inExpr && inExpr.value() instanceof NamedExpression ne) {
             Block block = blocks.get(ne.name());
@@ -3528,7 +3511,7 @@ final class ParquetPushedExpressions {
         int rowCount,
         @Nullable Map<Expression, boolean[]> dictCache
     ) {
-        return evaluateComparison(bc, bc, block, literal, rowCount, dictCache);
+        return evaluateComparison(bc, bc, block, literal, rowCount, null, dictCache);
     }
 
     /**
@@ -3542,6 +3525,18 @@ final class ParquetPushedExpressions {
         Block block,
         Object literal,
         int rowCount,
+        @Nullable Map<Expression, boolean[]> dictCache
+    ) {
+        return evaluateComparison(cacheKey, bc, block, literal, rowCount, null, dictCache);
+    }
+
+    private static WordMask evaluateComparison(
+        Expression cacheKey,
+        EsqlBinaryComparison bc,
+        Block block,
+        Object literal,
+        int rowCount,
+        @Nullable WordMask intermediateMask,
         @Nullable Map<Expression, boolean[]> dictCache
     ) {
         WordMask mask = new WordMask();
@@ -3621,42 +3616,47 @@ final class ParquetPushedExpressions {
             Predicate<BytesRef> matcher = bytesRefComparisonMatcher(bc, val);
             boolean[] dictMatches = memoizedDictionaryMatches(dictCache, cacheKey, obb.getDictionaryVector(), matcher);
             applyDictionaryMatches(obb, dictMatches, mask, rowCount);
-        } else if (block instanceof BytesRefBlock bb) {
-            BytesRef val = toByteRef(literal);
-            Predicate<BytesRef> matcher = bytesRefComparisonMatcher(bc, val);
-            BytesRef scratch = new BytesRef();
-            if (block.mayHaveMultivaluedFields()) {
-                for (int i = 0; i < rowCount; i++) {
-                    if (block.getValueCount(i) == 1 && matcher.test(bb.getBytesRef(block.getFirstValueIndex(i), scratch))) {
-                        mask.set(i);
+        } else if (block instanceof BytesRefVectorBlock bvb
+            && (bc instanceof Equals || bc instanceof NotEquals)
+            && bvb.asVector() instanceof DirectBytesRefVector direct) {
+                assert bvb.mayHaveNulls() == false && bvb.mayHaveMultivaluedFields() == false;
+                evaluateDirectBytesRefEquality(direct, toByteRef(literal), bc instanceof NotEquals, rowCount, intermediateMask, mask);
+            } else if (block instanceof BytesRefBlock bb) {
+                BytesRef val = toByteRef(literal);
+                Predicate<BytesRef> matcher = bytesRefComparisonMatcher(bc, val);
+                BytesRef scratch = new BytesRef();
+                if (block.mayHaveMultivaluedFields()) {
+                    for (int i = 0; i < rowCount; i++) {
+                        if (block.getValueCount(i) == 1 && matcher.test(bb.getBytesRef(block.getFirstValueIndex(i), scratch))) {
+                            mask.set(i);
+                        }
+                    }
+                } else {
+                    for (int i = 0; i < rowCount; i++) {
+                        if (block.isNull(i) == false && matcher.test(bb.getBytesRef(i, scratch))) {
+                            mask.set(i);
+                        }
+                    }
+                }
+            } else if (block instanceof BooleanBlock boolBlock) {
+                boolean val = (Boolean) literal;
+                if (block.mayHaveMultivaluedFields()) {
+                    for (int i = 0; i < rowCount; i++) {
+                        if (block.getValueCount(i) == 1
+                            && compareResult(Boolean.compare(boolBlock.getBoolean(block.getFirstValueIndex(i)), val), bc)) {
+                            mask.set(i);
+                        }
+                    }
+                } else {
+                    for (int i = 0; i < rowCount; i++) {
+                        if (block.isNull(i) == false && compareResult(Boolean.compare(boolBlock.getBoolean(i), val), bc)) {
+                            mask.set(i);
+                        }
                     }
                 }
             } else {
-                for (int i = 0; i < rowCount; i++) {
-                    if (block.isNull(i) == false && matcher.test(bb.getBytesRef(i, scratch))) {
-                        mask.set(i);
-                    }
-                }
+                return null;
             }
-        } else if (block instanceof BooleanBlock boolBlock) {
-            boolean val = (Boolean) literal;
-            if (block.mayHaveMultivaluedFields()) {
-                for (int i = 0; i < rowCount; i++) {
-                    if (block.getValueCount(i) == 1
-                        && compareResult(Boolean.compare(boolBlock.getBoolean(block.getFirstValueIndex(i)), val), bc)) {
-                        mask.set(i);
-                    }
-                }
-            } else {
-                for (int i = 0; i < rowCount; i++) {
-                    if (block.isNull(i) == false && compareResult(Boolean.compare(boolBlock.getBoolean(i), val), bc)) {
-                        mask.set(i);
-                    }
-                }
-            }
-        } else {
-            return null;
-        }
         return mask;
     }
 
@@ -3851,6 +3851,46 @@ final class ParquetPushedExpressions {
             return entry -> ByteMatchers.equals(entry, val) == false;
         }
         return entry -> compareResult(entry.compareTo(val), bc);
+    }
+
+    private static void evaluateDirectBytesRefEquality(
+        DirectBytesRefVector direct,
+        BytesRef val,
+        boolean negate,
+        int rowCount,
+        @Nullable WordMask intermediateMask,
+        WordMask mask
+    ) {
+        int[] offsets = direct.rawStartOffsets();
+        assert rowCount <= direct.getPositionCount() && direct.getPositionCount() < offsets.length;
+        int needleLen = val.length;
+        if (needleLen == 0) {
+            // Empty-string equality reduces to an offsets-only check with no byte[] dereference.
+            for (int i = 0; i < rowCount; i++) {
+                if (intermediateMask != null && intermediateMask.get(i) == false) {
+                    continue;
+                }
+                if ((offsets[i] == offsets[i + 1]) != negate) {
+                    mask.set(i);
+                }
+            }
+            return;
+        }
+        byte[] data = direct.rawBytes();
+        byte[] needle = val.bytes;
+        int needleOff = val.offset;
+        int needleEnd = needleOff + needleLen;
+        for (int i = 0; i < rowCount; i++) {
+            if (intermediateMask != null && intermediateMask.get(i) == false) {
+                continue;
+            }
+            int start = offsets[i];
+            int end = offsets[i + 1];
+            boolean eq = end - start == needleLen && Arrays.equals(data, start, end, needle, needleOff, needleEnd);
+            if (eq != negate) {
+                mask.set(i);
+            }
+        }
     }
 
     private static boolean compareResult(int cmp, EsqlBinaryComparison bc) {
@@ -4295,7 +4335,7 @@ final class ParquetPushedExpressions {
         // x86 (AVX2/AVX-512) and ARM (NEON) with partial-inlining for sizes <= 64 bytes — typical
         // URL/path prefixes ("https://", "https://www.") fit comfortably in that fast path. The
         // helper performs the length pre-check internally.
-        return evaluateLiteralPredicate(sw, block, rowCount, intermediateMask, dictCache, entry -> ByteMatchers.startsWith(entry, prefix));
+        return evaluateLiteralPredicate(sw, block, rowCount, intermediateMask, dictCache, LiteralMatchKind.STARTS_WITH, prefix);
     }
 
     private static WordMask evaluateEndsWith(
@@ -4310,7 +4350,7 @@ final class ParquetPushedExpressions {
             return null;
         }
         BytesRef suffix = toByteRef(suffixValue);
-        return evaluateLiteralPredicate(ew, block, rowCount, intermediateMask, dictCache, entry -> ByteMatchers.endsWith(entry, suffix));
+        return evaluateLiteralPredicate(ew, block, rowCount, intermediateMask, dictCache, LiteralMatchKind.ENDS_WITH, suffix);
     }
 
     private static WordMask evaluateContains(
@@ -4325,20 +4365,19 @@ final class ParquetPushedExpressions {
             return null;
         }
         BytesRef literal = toByteRef(substrValue);
-        return evaluateLiteralPredicate(
-            c,
-            block,
-            rowCount,
-            intermediateMask,
-            dictCache,
-            entry -> ByteMatchers.containsLiteral(entry, literal)
-        );
+        return evaluateLiteralPredicate(c, block, rowCount, intermediateMask, dictCache, LiteralMatchKind.CONTAINS, literal);
+    }
+
+    private enum LiteralMatchKind {
+        STARTS_WITH,
+        ENDS_WITH,
+        CONTAINS
     }
 
     /**
      * Shared mask-builder for the LIKE-family literal predicates (StartsWith, EndsWith, Contains).
-     * The dictionary path ignores {@code intermediateMask}, the scalar path honors it (same
-     * contract as evaluateWildcardLike).
+     * The dictionary path ignores {@code intermediateMask}, the scalar and packed-vector paths
+     * honor it (same contract as evaluateWildcardLike).
      *
      * <p><b>Cache key.</b> {@code expr} is used as an <em>identity</em> key in {@code dictCache}
      * (intentional, matching the WildcardLike path): two structurally-equal but distinct
@@ -4352,19 +4391,37 @@ final class ParquetPushedExpressions {
         int rowCount,
         @Nullable WordMask intermediateMask,
         @Nullable Map<Expression, boolean[]> dictCache,
-        Predicate<BytesRef> matcher
+        LiteralMatchKind kind,
+        BytesRef target
     ) {
         if (block instanceof OrdinalBytesRefBlock obb && shouldShortCircuitOnDictionary(obb)) {
+            Predicate<BytesRef> matcher = matcherFor(kind, target);
             WordMask mask = new WordMask();
             mask.reset(rowCount);
             boolean[] dictMatches = memoizedDictionaryMatches(dictCache, expr, obb.getDictionaryVector(), matcher);
             applyDictionaryMatches(obb, dictMatches, mask, rowCount);
             return mask;
         }
+        if (block instanceof BytesRefVectorBlock bvb && bvb.asVector() instanceof DirectBytesRefVector direct) {
+            assert bvb.mayHaveNulls() == false && bvb.mayHaveMultivaluedFields() == false;
+            return switch (kind) {
+                case STARTS_WITH -> applyDirectStartsWith(direct, rowCount, intermediateMask, target);
+                case ENDS_WITH -> applyDirectEndsWith(direct, rowCount, intermediateMask, target);
+                case CONTAINS -> applyDirectContains(direct, rowCount, intermediateMask, target);
+            };
+        }
         if (block instanceof BytesRefBlock bb) {
-            return applyMatcherToBytesRefBlock(bb, rowCount, intermediateMask, matcher);
+            return applyMatcherToBytesRefBlock(bb, rowCount, intermediateMask, matcherFor(kind, target));
         }
         return null;
+    }
+
+    private static Predicate<BytesRef> matcherFor(LiteralMatchKind kind, BytesRef target) {
+        return switch (kind) {
+            case STARTS_WITH -> entry -> ByteMatchers.startsWith(entry, target);
+            case ENDS_WITH -> entry -> ByteMatchers.endsWith(entry, target);
+            case CONTAINS -> entry -> ByteMatchers.containsLiteral(entry, target);
+        };
     }
 
     /**
@@ -4465,16 +4522,36 @@ final class ParquetPushedExpressions {
             return maskSingleValuedRows(block, rowCount);
         }
         // Use the affix-contains dispatch when the pattern matches that shape; see CompiledWildcard.
-        Predicate<BytesRef> matcher = matcherFor(compiled);
         if (block instanceof OrdinalBytesRefBlock obb && shouldShortCircuitOnDictionary(obb)) {
+            Predicate<BytesRef> matcher = matcherFor(compiled);
             WordMask mask = new WordMask();
             mask.reset(rowCount);
             boolean[] dictMatches = memoizedDictionaryMatches(dictCache, wl, obb.getDictionaryVector(), matcher);
             applyDictionaryMatches(obb, dictMatches, mask, rowCount);
             return mask;
         }
+        if (block instanceof BytesRefVectorBlock bvb && bvb.asVector() instanceof DirectBytesRefVector direct) {
+            assert bvb.mayHaveNulls() == false && bvb.mayHaveMultivaluedFields() == false;
+            AffixBytes shape = compiled.shape();
+            if (shape != null) {
+                BytesRef prefix = shape.prefix();
+                BytesRef literal = shape.literal();
+                BytesRef suffix = shape.suffix();
+                if (prefix == null && suffix == null && literal != null) {
+                    return applyDirectContains(direct, rowCount, intermediateMask, literal);
+                }
+                if (literal == null && suffix == null && prefix != null) {
+                    return applyDirectStartsWith(direct, rowCount, intermediateMask, prefix);
+                }
+                if (prefix == null && literal == null && suffix != null) {
+                    return applyDirectEndsWith(direct, rowCount, intermediateMask, suffix);
+                }
+                return applyDirectAffixContains(direct, rowCount, intermediateMask, prefix, literal, suffix);
+            }
+            return applyDirectAutomaton(direct, rowCount, intermediateMask, compiled.matcher);
+        }
         if (block instanceof BytesRefBlock bb) {
-            return applyMatcherToBytesRefBlock(bb, rowCount, intermediateMask, matcher);
+            return applyMatcherToBytesRefBlock(bb, rowCount, intermediateMask, matcherFor(compiled));
         }
         return null;
     }
@@ -4892,6 +4969,123 @@ final class ParquetPushedExpressions {
                         mask.set(i);
                     }
                 }
+            }
+        }
+        return mask;
+    }
+
+    private static WordMask applyDirectStartsWith(
+        DirectBytesRefVector direct,
+        int rowCount,
+        @Nullable WordMask intermediateMask,
+        BytesRef prefix
+    ) {
+        WordMask mask = new WordMask();
+        mask.reset(rowCount);
+        byte[] data = direct.rawBytes();
+        int[] offsets = direct.rawStartOffsets();
+        assert rowCount <= direct.getPositionCount() && direct.getPositionCount() < offsets.length;
+        for (int i = 0; i < rowCount; i++) {
+            if (intermediateMask != null && intermediateMask.get(i) == false) {
+                continue;
+            }
+            int start = offsets[i];
+            if (ByteMatchers.startsWith(data, start, offsets[i + 1] - start, prefix)) {
+                mask.set(i);
+            }
+        }
+        return mask;
+    }
+
+    private static WordMask applyDirectEndsWith(
+        DirectBytesRefVector direct,
+        int rowCount,
+        @Nullable WordMask intermediateMask,
+        BytesRef suffix
+    ) {
+        WordMask mask = new WordMask();
+        mask.reset(rowCount);
+        byte[] data = direct.rawBytes();
+        int[] offsets = direct.rawStartOffsets();
+        assert rowCount <= direct.getPositionCount() && direct.getPositionCount() < offsets.length;
+        for (int i = 0; i < rowCount; i++) {
+            if (intermediateMask != null && intermediateMask.get(i) == false) {
+                continue;
+            }
+            int start = offsets[i];
+            if (ByteMatchers.endsWith(data, start, offsets[i + 1] - start, suffix)) {
+                mask.set(i);
+            }
+        }
+        return mask;
+    }
+
+    private static WordMask applyDirectContains(
+        DirectBytesRefVector direct,
+        int rowCount,
+        @Nullable WordMask intermediateMask,
+        BytesRef literal
+    ) {
+        WordMask mask = new WordMask();
+        mask.reset(rowCount);
+        byte[] data = direct.rawBytes();
+        int[] offsets = direct.rawStartOffsets();
+        assert rowCount <= direct.getPositionCount() && direct.getPositionCount() < offsets.length;
+        for (int i = 0; i < rowCount; i++) {
+            if (intermediateMask != null && intermediateMask.get(i) == false) {
+                continue;
+            }
+            int start = offsets[i];
+            if (ByteMatchers.containsLiteral(data, start, offsets[i + 1] - start, literal)) {
+                mask.set(i);
+            }
+        }
+        return mask;
+    }
+
+    private static WordMask applyDirectAffixContains(
+        DirectBytesRefVector direct,
+        int rowCount,
+        @Nullable WordMask intermediateMask,
+        @Nullable BytesRef prefix,
+        @Nullable BytesRef literal,
+        @Nullable BytesRef suffix
+    ) {
+        WordMask mask = new WordMask();
+        mask.reset(rowCount);
+        byte[] data = direct.rawBytes();
+        int[] offsets = direct.rawStartOffsets();
+        assert rowCount <= direct.getPositionCount() && direct.getPositionCount() < offsets.length;
+        for (int i = 0; i < rowCount; i++) {
+            if (intermediateMask != null && intermediateMask.get(i) == false) {
+                continue;
+            }
+            int start = offsets[i];
+            if (ByteMatchers.affixContains(data, start, offsets[i + 1] - start, prefix, literal, suffix)) {
+                mask.set(i);
+            }
+        }
+        return mask;
+    }
+
+    private static WordMask applyDirectAutomaton(
+        DirectBytesRefVector direct,
+        int rowCount,
+        @Nullable WordMask intermediateMask,
+        ByteRunAutomaton runner
+    ) {
+        WordMask mask = new WordMask();
+        mask.reset(rowCount);
+        byte[] data = direct.rawBytes();
+        int[] offsets = direct.rawStartOffsets();
+        assert rowCount <= direct.getPositionCount() && direct.getPositionCount() < offsets.length;
+        for (int i = 0; i < rowCount; i++) {
+            if (intermediateMask != null && intermediateMask.get(i) == false) {
+                continue;
+            }
+            int start = offsets[i];
+            if (runner.run(data, start, offsets[i + 1] - start)) {
+                mask.set(i);
             }
         }
         return mask;

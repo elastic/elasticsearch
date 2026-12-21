@@ -409,9 +409,24 @@ public class ExternalSourceCacheService implements Closeable {
         putSchemaIfWithinCeiling(key, entry);
     }
 
-    /** Byte budget of the per-file schema cache (one fifth of the external cache, as before the split). */
+    /** Byte budget of the per-file schema cache (one fifth of the external cache, as before the split), or {@code 0} when disabled. */
     public long schemaBudget() {
-        return schemaStore.budgetBytes();
+        return enabled ? schemaStore.budgetBytes() : 0L;
+    }
+
+    /** Current retained byte weight of the listing cache, or {@code 0} when disabled. */
+    public long listingWeightBytes() {
+        return enabled ? listingStore.weightBytes() : 0L;
+    }
+
+    /** Byte budget of the listing cache, or {@code 0} when disabled. */
+    public long listingBudgetBytes() {
+        return enabled ? listingStore.budgetBytes() : 0L;
+    }
+
+    /** Current retained byte weight of the per-file schema cache, or {@code 0} when disabled. */
+    public long schemaWeightBytes() {
+        return enabled ? schemaStore.weightBytes() : 0L;
     }
 
     /**

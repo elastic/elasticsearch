@@ -463,6 +463,26 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
         assertThat("warm repeat must pay 0 backend LIST pages", CountingStorageProvider.backendListingPages(), equalTo(0L));
     }
 
+    public void testWarmParquetFilteredLimitPrunesRejectedTailFiles() throws Exception {
+        String dataset = registerParquetValDataset("parquet_warm_limit_tail", FILES, 10, 2, f -> f == FILES - 1);
+        String coordinator = internalCluster().getNodeNames()[0];
+        query(coordinator, "FROM " + dataset + " | STATS avg = AVG(val)").close();
+        CountingStorageProvider.reset();
+
+        var request = syncEsqlQueryRequest("FROM " + dataset + " | WHERE val == 1 | KEEP val | LIMIT 5");
+        request.pragmas(new QueryPragmas(Settings.builder().put(QueryPragmas.TASK_CONCURRENCY.getKey(), 1).build()));
+        request.acceptedPragmaRisks(true);
+        request.profile(true);
+        try (var response = client(coordinator).execute(EsqlQueryAction.INSTANCE, request).actionGet()) {
+            assertEquals(List.of(List.of(1), List.of(1), List.of(1), List.of(1), List.of(1)), getValuesList(response));
+            assertEquals("only the matching tail file is planned", 1, response.getExecutionInfo().queryProfile().filesScanned());
+        }
+        assertTrue(
+            "no rejected file should be read, read=" + CountingStorageProvider.pathsRead(),
+            CountingStorageProvider.pathsRead().stream().allMatch(path -> path.endsWith("part-0011.parquet"))
+        );
+    }
+
     /**
      * Cold-repeat terminal-first-page pin: two identical filtered-{@code LIMIT} queries on a 12-file
      * Parquet glob with a two-file schema sample and {@code listPageSize(12)} hit EOF on Page 1,
@@ -941,24 +961,63 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
         );
     }
 
-    public void testMultiNodeAdaptiveParquetReducerStaysEager() throws Exception {
+    /**
+     * Multi-node adaptive {@code external_paged_reducers} over Parquet: both {@code STATS} and
+     * {@code TopN} ({@code SORT | LIMIT}) use the coordinator {@code ExternalSplitBroker} to page
+     * cold listings, reuse warm EOF-promoted listings with 0 LISTs, and match eager query results.
+     */
+    public void testMultiNodeAdaptiveParquetStatsAndTopNPageListings() throws Exception {
         assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
         internalCluster().ensureAtLeastNumDataNodes(2);
-        String dataset = registerParquetValDataset("adaptive_multinode_pq", 4, 2, 1, f -> f % 2 == 0);
+        String pagedStatsDataset = registerParquetValDataset("adaptive_multinode_pq_stats", 4, 2, 1, f -> f % 2 == 0);
+        String eagerStatsDataset = registerParquetValDataset("adaptive_multinode_pq_stats_eager", 4, 2, 1, f -> f % 2 == 0);
+        String adaptiveTopNDataset = registerParquetValDataset("adaptive_multinode_pq_topn", 4, 2, 1, f -> f % 2 == 0);
         String coordinator = internalCluster().getNodeNames()[0];
-        query(coordinator, "FROM " + dataset + " | LIMIT 0", null).close();
+        query(coordinator, "FROM " + pagedStatsDataset + " | LIMIT 0", null).close();
+        query(coordinator, "FROM " + eagerStatsDataset + " | LIMIT 0", null).close();
+        query(coordinator, "FROM " + adaptiveTopNDataset + " | LIMIT 0", null).close();
 
         QueryPragmas adaptive = new QueryPragmas(Settings.builder().put(QueryPragmas.EXTERNAL_PAGED_REDUCERS.getKey(), true).build());
-        for (String q : List.of(
-            "FROM " + dataset + " | STATS c = COUNT(*) BY val | SORT val",
-            "FROM " + dataset + " | SORT id | LIMIT 2"
-        )) {
-            CountingStorageProvider.reset();
-            CountingStorageProvider.listPageSize(2);
-            try (EsqlQueryResponse r = query(coordinator, q, adaptive)) {
-                assertThat(getValuesList(r).isEmpty(), equalTo(false));
-            }
-            assertThat("multi-node adaptive Parquet reducer must stay eager", CountingStorageProvider.listingPages(), equalTo(0L));
+        QueryPragmas eager = new QueryPragmas(Settings.builder().put(QueryPragmas.EXTERNAL_PAGED_REDUCERS.getKey(), false).build());
+
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(2);
+        List<List<Object>> pagedStatsRows;
+        try (EsqlQueryResponse r = query(coordinator, "FROM " + pagedStatsDataset + " | STATS c = COUNT(*) BY val | SORT val", adaptive)) {
+            pagedStatsRows = getValuesList(r);
+        }
+        assertThat("multi-node adaptive Parquet STATS must page listings", CountingStorageProvider.listingPages(), equalTo(2L));
+
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(2);
+        List<List<Object>> eagerStatsRows;
+        try (EsqlQueryResponse r = query(coordinator, "FROM " + eagerStatsDataset + " | STATS c = COUNT(*) BY val | SORT val", eager)) {
+            eagerStatsRows = getValuesList(r);
+        }
+        assertThat("eager Parquet STATS must not page listings", CountingStorageProvider.listingPages(), equalTo(0L));
+        assertThat(pagedStatsRows, equalTo(eagerStatsRows));
+        assertThat(pagedStatsRows, equalTo(List.of(List.of(4L, 0), List.of(4L, 1))));
+
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(2);
+        List<List<Object>> adaptiveTopNRows;
+        try (EsqlQueryResponse r = query(coordinator, "FROM " + adaptiveTopNDataset + " | SORT id, val | LIMIT 2", adaptive)) {
+            adaptiveTopNRows = getValuesList(r);
+        }
+        assertThat("multi-node adaptive Parquet TopN must page listings", CountingStorageProvider.listingPages(), equalTo(2L));
+
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(2);
+        try (EsqlQueryResponse r = query(coordinator, "FROM " + adaptiveTopNDataset + " | SORT id, val | LIMIT 2", adaptive)) {
+            assertThat(getValuesList(r), equalTo(adaptiveTopNRows));
+        }
+        assertThat("warm repeat multi-node adaptive Parquet TopN must pay 0 LISTs", CountingStorageProvider.listingPasses(), equalTo(0L));
+        assertThat(CountingStorageProvider.listingPages(), equalTo(0L));
+
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(2);
+        try (EsqlQueryResponse r = query(coordinator, "FROM " + eagerStatsDataset + " | SORT id, val | LIMIT 2", eager)) {
+            assertThat(adaptiveTopNRows, equalTo(getValuesList(r)));
         }
     }
 

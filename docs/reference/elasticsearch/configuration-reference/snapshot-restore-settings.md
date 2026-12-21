@@ -30,6 +30,11 @@ $$$snapshot-max-concurrent-ops$$$
 
     This limit applies in total to all ongoing snapshot creation, cloning, and deletion operations. {{es}} will reject any operations that would exceed this limit.
 
+$$$snapshot-dedicated-restore-pool$$$
+
+`snapshot.use_dedicated_restore_pool` {applies_to}`stack: ga 9.7`
+:   ([Dynamic](docs-content://deploy-manage/stack-settings.md#dynamic-cluster-setting), boolean) Set to `true` to run new blob-store shard restores on the `snapshot_restore` thread pool. A restore can then read shard data while all snapshot workers are uploading files. Defaults to `false`, which runs shard restores on the shared `snapshot` pool. Each shard uses the pool selected when its restore starts. Running uploads and restores concurrently can increase disk and repository load.
+
 $$$repositories-default-repository$$$
 
 `repositories.default_repository` {applies_to}`stack: ga 9.4`

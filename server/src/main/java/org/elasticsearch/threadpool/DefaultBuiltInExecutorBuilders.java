@@ -157,6 +157,10 @@ public class DefaultBuiltInExecutorBuilders implements BuiltInExecutorBuilders {
             new ScalingExecutorBuilder(ThreadPool.Names.SNAPSHOT, 1, maxSnapshotCores, TimeValue.timeValueMinutes(5), false)
         );
         result.put(
+            ThreadPool.Names.SNAPSHOT_RESTORE,
+            new ScalingExecutorBuilder(ThreadPool.Names.SNAPSHOT_RESTORE, 1, maxSnapshotCores, TimeValue.timeValueMinutes(5), false)
+        );
+        result.put(
             ThreadPool.Names.SNAPSHOT_META,
             new ScalingExecutorBuilder(
                 ThreadPool.Names.SNAPSHOT_META,

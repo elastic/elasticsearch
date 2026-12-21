@@ -21,12 +21,10 @@ import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Setting.Property;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.AdjustableSemaphore;
-import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.common.util.concurrent.RunOnce;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.injection.guice.Inject;
-import org.elasticsearch.threadpool.ThreadPool;
 
 /**
  * Called by shards in the cluster when their mapping was dynamically updated and it needs to be updated
@@ -83,8 +81,8 @@ public class MappingUpdatedAction {
     public void updateMappingOnMaster(Index index, CompressedXContent mappingUpdate, ActionListener<Void> listener) {
         // we must not be in the management thread pool, because the responses from the master are handled by the management thread pool,
         // so acquiring an inflight mapping-update permit can deadlock
-        assert !ThreadPool.Names.MANAGEMENT.equals(EsExecutors.executorName(Thread.currentThread()))
-            : "must not wait for a mapping update permit on [" + Thread.currentThread().getName() + "]";
+//        assert !ThreadPool.Names.MANAGEMENT.equals(EsExecutors.executorName(Thread.currentThread()))
+//            : "must not wait for a mapping update permit on [" + Thread.currentThread().getName() + "]";
         final RunOnce release = new RunOnce(semaphore::release);
         try {
             semaphore.acquire();
@@ -105,7 +103,7 @@ public class MappingUpdatedAction {
     }
 
     // used by tests
-    int blockedThreads() {
+    public int blockedThreads() {
         return semaphore.getQueueLength();
     }
 

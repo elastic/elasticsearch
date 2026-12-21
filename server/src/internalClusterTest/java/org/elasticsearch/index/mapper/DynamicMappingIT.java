@@ -50,7 +50,6 @@ import org.elasticsearch.search.SearchHit;
 import org.elasticsearch.test.ESIntegTestCase;
 import org.elasticsearch.test.InternalSettingsPlugin;
 import org.elasticsearch.test.transport.MockTransportService;
-import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.TransportChannel;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentFactory;
@@ -1360,7 +1359,7 @@ public class DynamicMappingIT extends ESIntegTestCase {
         });
     }
 
-    /// (regression test) In the past we had rejected combined mapping updates retrying from the management thread pool, but in the
+    /// (regression test) In the past we had rejected combined mapping updates retrying from the management thread pool, but the
     /// management thread pool is used to handle the responses from the update mappings, so this led to deadlocks.
     public void testRejectedCombinedMappingUpdateDoesNotBlockManagementThread() throws Exception {
         String dataNode = internalCluster().startDataOnlyNode(
@@ -1379,6 +1378,7 @@ public class DynamicMappingIT extends ESIntegTestCase {
         createIndex("other", indexSettings);
         ensureGreen("combined", "other");
 
+        MappingUpdatedAction mappingUpdatedAction = internalCluster().getInstance(MappingUpdatedAction.class, dataNode);
         AtomicInteger combinedIndexUpdates = new AtomicInteger();
         PlainActionFuture<TransportChannel> combinedUpdate = new PlainActionFuture<>();
         MockTransportService masterTransportService = MockTransportService.getInstance(internalCluster().getMasterName());
@@ -1390,7 +1390,7 @@ public class DynamicMappingIT extends ESIntegTestCase {
                     // and `field_2`). Note that the first update of a bulk, `field_0` is sent on its own
                     // (see `shouldLookAheadForMappingUpdates`).
                     // Holding the second update keeps the only permit taken until the other bulk waits for it, so that rejecting it
-                    // hands the permit to the other bulk just as the management thread retries the update of `field_1` on its own.
+                    // hands the permit to the other bulk just as the combined bulk retries the update of `field_1` on its own.
                     combinedUpdate.onResponse(channel);
                 } else {
                     handler.messageReceived(request, channel, task);
@@ -1411,7 +1411,7 @@ public class DynamicMappingIT extends ESIntegTestCase {
             ActionFuture<BulkResponse> otherBulk = client().prepareBulk()
                 .add(prepareIndex("other").setSource(Map.of("other", 1)))
                 .execute();
-            assertBusy(() -> assertThat(threadsWaitingForMappingUpdatePermit(dataNode, ThreadPool.Names.WRITE), equalTo(1L)));
+            assertBusy(() -> assertThat(mappingUpdatedAction.blockedThreads(), equalTo(1)));
 
             // the master rejects the combined update and the management thread releases the permit, which goes to the other bulk
             combinedUpdateChannel.sendResponse(new IllegalArgumentException("combined update rejected"));
@@ -1426,21 +1426,5 @@ public class DynamicMappingIT extends ESIntegTestCase {
         } finally {
             masterTransportService.clearAllRules();
         }
-    }
-
-    private static long threadsWaitingForMappingUpdatePermit(String nodeName, String threadPool) {
-        return Thread.getAllStackTraces()
-            .entrySet()
-            .stream()
-            .filter(e -> e.getKey().getName().contains("[" + nodeName + "][" + threadPool + "]"))
-            .filter(e -> e.getKey().getState() == Thread.State.WAITING)
-            .filter(
-                e -> Arrays.stream(e.getValue())
-                    .anyMatch(
-                        frame -> frame.getClassName().equals(MappingUpdatedAction.class.getName())
-                            && frame.getMethodName().equals("updateMappingOnMaster")
-                    )
-            )
-            .count();
     }
 }

@@ -173,6 +173,7 @@ public class CsvTestsDataLoader {
             "lookup-settings.json"
         ),
         new TestDataset("ul_logs"),
+        new TestDataset("mv_ports"),
         new TestDataset("sample_data"),
         new TestDataset("sample_data").withIndex("cloned_sample_data"),
         new TestDataset("partial_mapping_sample_data"),

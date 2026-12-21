@@ -32,6 +32,7 @@ import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.analysis.AnalyzerRules.ParameterizedAnalyzerRule;
 import org.elasticsearch.xpack.esql.analysis.rules.BindNestedAny;
+import org.elasticsearch.xpack.esql.analysis.rules.CollectionColumnBoundary;
 import org.elasticsearch.xpack.esql.analysis.rules.DetermineUnmappedFieldsToKeep;
 import org.elasticsearch.xpack.esql.analysis.rules.NestedRowChecks;
 import org.elasticsearch.xpack.esql.analysis.rules.ReplaceAnyParams;
@@ -400,6 +401,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 // doesn't type check is given the type error it would have for any value of the parameter.
                 ReplaceAnyParams.lastResort(),
                 new HideNestedScopeFields(),
+                new CollectionColumnBoundary(),
                 new RejectCollisionsPolicyIntoDataStream(),
                 new DropMetadataColumnsFromInto(),
                 new ResolveDescribe(),
@@ -783,9 +785,10 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
      * <p>
      *     Public for testing.
      * </p>
-     * TODO: One path. The parent of nested objects is no column here, and its children are the private nested schema. When
-     * its field is a {@code NestedEsField}, it is a column that a query can name, and the nested commands find it as they
-     * find a dataset's list, see {@code NestedAttribute#of}.
+     * The parent of nested objects is a column of the nested type whose field is a {@code NestedEsField}, which carries its
+     * children, see {@code NestedAttribute#of}.
+     * TODO: One path. The nested commands still read the children of an index from the private nested schema. They should find
+     * the column as they find a dataset's list.
      */
     public static List<Attribute> mappingAsAttributes(Source source, Map<String, EsField> mapping) {
         var list = new ArrayList<Attribute>();
@@ -1041,7 +1044,8 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
         @Override
         public LogicalPlan apply(LogicalPlan plan) {
             if (plan.anyMatch(AbstractNestedExpand.class::isInstance) == false
-                && plan.anyMatch(p -> AbstractNestedPredicate.usedBy(p, NestedPredicate.class)) == false) {
+                && plan.anyMatch(p -> AbstractNestedPredicate.usedBy(p, NestedPredicate.class)) == false
+                && CollectionColumnBoundary.readsACollection(plan) == false) {
                 return plan;
             }
             Set<String> hidden = new HashSet<>();
@@ -2112,11 +2116,17 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                     "NESTED_EXPAND cannot read [" + name + "] from a LOOKUP JOIN index; that index's documents are not the rows being read"
                 );
             }
-            if (childrenOutput.stream().anyMatch(a -> a.synthetic() == false && a.name().equals(path))) {
+            if (childrenOutput.stream()
+                .anyMatch(a -> a.synthetic() == false && a.name().equals(path) && CollectionColumnBoundary.isMappedParent(a) == false)) {
                 throw nestedExpandError(target, "NESTED_EXPAND cannot use [" + path + "]: a column of that name replaces it here");
             }
             if (collections.stream().anyMatch(parent -> path.startsWith(parent + "."))) {
                 throw nestedExpandError(target, "NESTED_EXPAND supports one nesting level");
+            }
+            // The collection is still found by its mapped name, so its column must still be there under that name: a RENAME or a DROP
+            // of the column takes the collection away too.
+            if (childrenOutput.stream().noneMatch(a -> a.name().equals(path) && CollectionColumnBoundary.isMappedParent(a))) {
+                throw nestedExpandError(target, "NESTED_EXPAND requires a mapped nested field, not [" + name + "]");
             }
             checkNestedExpandReadsInputRows(expand.child(), target, "nested documents");
             List<FieldAttribute> children = new ArrayList<>();
@@ -2415,12 +2425,6 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             if (allGroupingsResolved == false || Resolvables.resolved(aggregates) == false) {
                 Holder<Boolean> changed = new Holder<>(false);
 
-                Map<NameId, Alias> groupingsById = new HashMap<>();
-                for (Expression grouping : newGroupings) {
-                    if (grouping instanceof Alias alias) {
-                        groupingsById.put(alias.id(), alias);
-                    }
-                }
                 List<NamedExpression> newAggregates = new ArrayList<>(aggregates.size());
                 // If no groupings are resolved, skip the resolution of the references to groupings in the aggregates, resolve the
                 // aggregations that do not reference to groupings, so that the fields/attributes referenced by the aggregations can be
@@ -2428,15 +2432,6 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 int aggsIndexLimit = resolvedGroupings.isEmpty() ? aggregates.size() - groupings.size() : aggregates.size();
                 for (int i = 0; i < aggregates.size(); i++) {
                     NamedExpression maybeResolvedAgg = aggregates.get(i);
-                    // An INLINE STATS has each grouping with a name of its own in its aggregates a second time. That copy is the
-                    // grouping, so its names are those of the input and not those of the groupings.
-                    if (maybeResolvedAgg instanceof Alias copy && groupingsById.get(copy.id()) instanceof Alias grouping) {
-                        if (grouping.equals(copy) == false) {
-                            changed.set(true);
-                        }
-                        newAggregates.add(grouping);
-                        continue;
-                    }
                     if (i < aggsIndexLimit) { // Skip resolving references to groupings in the aggs if no groupings are resolved yet.
                         maybeResolvedAgg = (NamedExpression) maybeResolvedAgg.transformUp(UnresolvedAttribute.class, ua -> {
                             Expression ne = ua;

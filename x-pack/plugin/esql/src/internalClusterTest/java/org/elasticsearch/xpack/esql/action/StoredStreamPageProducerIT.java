@@ -1119,7 +1119,7 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
         final CancellableTask task = new CancellableTask(1, "test", "test", "read of a stored stream", TaskId.EMPTY_TASK_ID, Map.of());
         /** How the action completed, each time it did: the failure, or the response of a success. */
         final List<Object> completions = Collections.synchronizedList(new ArrayList<>());
-        final AtomicReference<Throwable> error = new AtomicReference<>();
+        final AtomicReference<Exception> error = new AtomicReference<>();
         final AtomicInteger rows = new AtomicInteger();
         final AtomicInteger reads = new AtomicInteger();
         final AtomicReference<Runnable> heldRead = new AtomicReference<>();
@@ -1200,9 +1200,9 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
         }
 
         @Override
-        public void onError(@Nullable StreamFooter footer, Throwable throwable) {
+        public void onError(@Nullable StreamFooter footer, Exception e) {
             this.footer = footer;
-            error.set(throwable);
+            error.set(e);
         }
 
         @Override

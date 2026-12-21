@@ -44,7 +44,7 @@ public class EsqlStreamQueryRequestTests extends ESTestCase {
         public void onComplete(StreamFooter footer) {}
 
         @Override
-        public void onError(StreamFooter footer, Throwable throwable) {}
+        public void onError(StreamFooter footer, Exception e) {}
     };
 
     public void testDropNullColumnsStoredOnRequest() {

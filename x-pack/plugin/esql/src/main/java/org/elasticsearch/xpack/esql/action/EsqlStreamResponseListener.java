@@ -685,8 +685,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
     }
 
     @Override
-    public void onError(@Nullable StreamFooter footer, Throwable throwable) {
-        Exception e = throwable instanceof Exception ex ? ex : new RuntimeException(throwable);
+    public void onError(@Nullable StreamFooter footer, Exception e) {
         if (subscribed == false) {
             preStartFooter = footer;
             return;

@@ -50,5 +50,5 @@ public interface EsqlStreamListener {
      * The footer is null if the failure has no footer.
      * After {@link #onStart}, {@code footer.error()} is always set if the footer is not null.
      */
-    void onError(@Nullable StreamFooter footer, Throwable throwable);
+    void onError(@Nullable StreamFooter footer, Exception e);
 }

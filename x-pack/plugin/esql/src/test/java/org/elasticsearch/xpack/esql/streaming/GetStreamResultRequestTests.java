@@ -42,7 +42,7 @@ public class GetStreamResultRequestTests extends ESTestCase {
         public void onComplete(StreamFooter footer) {}
 
         @Override
-        public void onError(StreamFooter footer, Throwable throwable) {}
+        public void onError(StreamFooter footer, Exception e) {}
     };
 
     private static GetStreamResultRequest request(long maxRows, long maxBytes) {

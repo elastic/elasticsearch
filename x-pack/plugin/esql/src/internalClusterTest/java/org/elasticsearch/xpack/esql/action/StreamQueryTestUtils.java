@@ -133,8 +133,8 @@ public final class StreamQueryTestUtils {
             }
 
             @Override
-            public void onError(@Nullable StreamFooter footer, Throwable throwable) {
-                listener.onError(footer, throwable);
+            public void onError(@Nullable StreamFooter footer, Exception e) {
+                listener.onError(footer, e);
             }
         };
         queryClient.execute(
@@ -165,7 +165,7 @@ public final class StreamQueryTestUtils {
             public void onComplete(StreamFooter footer) {}
 
             @Override
-            public void onError(@Nullable StreamFooter footer, Throwable throwable) {}
+            public void onError(@Nullable StreamFooter footer, Exception e) {}
         };
         ActionFuture<ActionResponse.Empty> future = client.execute(
             EsqlStreamQueryAction.INSTANCE,
@@ -239,7 +239,7 @@ public final class StreamQueryTestUtils {
     public static class CountingStreamSubscriber implements EsqlStreamListener {
 
         public final AtomicInteger rowCount = new AtomicInteger();
-        public final AtomicReference<Throwable> failure = new AtomicReference<>();
+        public final AtomicReference<Exception> failure = new AtomicReference<>();
         public final CountDownLatch completed = new CountDownLatch(1);
         public volatile StreamHeader header;
         public volatile StreamFooter footer;
@@ -263,9 +263,9 @@ public final class StreamQueryTestUtils {
         }
 
         @Override
-        public void onError(@Nullable StreamFooter footer, Throwable throwable) {
+        public void onError(@Nullable StreamFooter footer, Exception e) {
             this.footer = footer;
-            failure.set(throwable);
+            failure.set(e);
             completed.countDown();
         }
 
@@ -276,11 +276,9 @@ public final class StreamQueryTestUtils {
         }
 
         public void rethrowIfFailed() throws Exception {
-            Throwable t = failure.get();
-            if (t instanceof Exception e) {
+            Exception e = failure.get();
+            if (e != null) {
                 throw e;
-            } else if (t != null) {
-                throw new AssertionError("subscriber received unexpected error", t);
             }
         }
     }

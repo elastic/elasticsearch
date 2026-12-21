@@ -1030,32 +1030,7 @@ public final class InternalTestCluster extends TestCluster {
 
     private void closeNode(MockNode node) throws IOException {
         assert Thread.holdsLock(this);
-        try {
-            node.close();
-        } catch (IOException | RuntimeException closeFailure) {
-            // Node.close collects component exceptions even when it completes the shutdown sequence.
-            if (node.isClosed()) {
-                try {
-                    awaitNodeShutdown(node);
-                } catch (RuntimeException | AssertionError awaitFailure) {
-                    closeFailure.addSuppressed(awaitFailure);
-                }
-            }
-            throw closeFailure;
-        }
-        awaitNodeShutdown(node);
-    }
-
-    private void awaitNodeShutdown(MockNode node) {
-        try {
-            if (node.awaitClose(10, TimeUnit.SECONDS) == false) {
-                throw new AssertionError("Node didn't close within 10 seconds.");
-            }
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new AssertionError("Interruption while waiting for the node to close", e);
-        }
-        nodesPendingShutdown.remove(node);
+        node.closeAndAwait(() -> nodesPendingShutdown.remove(node));
     }
 
     private final class NodeAndClient implements Closeable {

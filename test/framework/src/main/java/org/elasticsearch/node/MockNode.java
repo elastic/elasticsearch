@@ -27,6 +27,7 @@ import org.elasticsearch.common.util.MockBigArrays;
 import org.elasticsearch.common.util.MockPageCacheRecycler;
 import org.elasticsearch.common.util.PageCacheRecycler;
 import org.elasticsearch.core.IOUtils;
+import org.elasticsearch.core.Releasable;
 import org.elasticsearch.env.Environment;
 import org.elasticsearch.http.HttpServerTransport;
 import org.elasticsearch.indices.ExecutorSelector;
@@ -310,7 +311,7 @@ public class MockNode extends Node {
 
     // handle for temporarily entitled node paths for this node; these will be removed on close.
     private final Closeable entitledNodePaths;
-    // An assertion can stop the component close loop after the node lifecycle was marked closed.
+    // Stop can fail before CLOSED, and an Error can abort the component close loop after CLOSED.
     private boolean closeAborted;
 
     public MockNode(final Settings settings, final Collection<Class<? extends Plugin>> classpathPlugins) {
@@ -367,9 +368,34 @@ public class MockNode extends Node {
     public synchronized void close() throws IOException {
         try {
             super.close();
-        } catch (AssertionError e) {
-            closeAborted |= isClosed();
+        } catch (RuntimeException e) {
+            closeAborted |= isClosed() == false;
             throw e;
+        } catch (Error e) {
+            closeAborted = true;
+            throw e;
+        }
+    }
+
+    /**
+     * Confirms shutdown before running {@code onShutdown}, even if {@link #close()} reports a component failure.
+     * A close failure remains the primary exception if shutdown cannot be confirmed.
+     */
+    public synchronized void closeAndAwait(Runnable onShutdown) throws IOException {
+        try (Releasable awaitShutdown = () -> {
+            if (isClosed()) {
+                try {
+                    if (awaitClose(10, TimeUnit.SECONDS) == false) {
+                        throw new AssertionError("Node didn't close within 10 seconds.");
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError("Interruption while waiting for the node to close", e);
+                }
+                onShutdown.run();
+            }
+        }) {
+            close();
         }
     }
 

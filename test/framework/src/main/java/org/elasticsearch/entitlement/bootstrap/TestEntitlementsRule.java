@@ -113,24 +113,23 @@ public class TestEntitlementsRule implements TestRule {
             unwrappedConfigPath = fPath.getDelegate();
         }
         EntitledNodePaths entitledNodePaths = new EntitledNodePaths(settings, unwrappedConfigPath);
-        addEntitledNodePaths(entitledNodePaths);
+        final long generation;
+        synchronized (pathLookup) {
+            addEntitledNodePaths(entitledNodePaths);
+            generation = pathLookup.generation();
+        }
         AtomicBoolean removed = new AtomicBoolean();
         return () -> {
             // paths can be registered more than once (e.g. a config dir shared by nodes), so only ever remove our own entries once
             if (removed.compareAndSet(false, true)) {
-                removeEntitledNodePaths(entitledNodePaths);
+                synchronized (pathLookup) {
+                    // A suite reset already removed this grant; the same paths may belong to a new node now.
+                    if (generation == pathLookup.generation()) {
+                        removeEntitledNodePaths(entitledNodePaths);
+                    }
+                }
             }
         };
-    }
-
-    /**
-     * Revoke all entitled node paths.
-     */
-    public void revokeAllEntitledNodePaths() {
-        if (policyManager != null) {
-            pathLookup.reset();
-            policyManager.clearModuleEntitlementsCache();
-        }
     }
 
     private record EntitledNodePaths(Settings settings, Path configPath) {

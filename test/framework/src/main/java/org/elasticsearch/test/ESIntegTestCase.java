@@ -135,7 +135,6 @@ import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.core.Booleans;
 import org.elasticsearch.core.CheckedRunnable;
 import org.elasticsearch.core.FixForMultiProject;
-import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.TimeValue;
@@ -219,6 +218,7 @@ import org.junit.BeforeClass;
 import org.junit.Rule;
 import org.junit.rules.TestRule;
 
+import java.io.Closeable;
 import java.io.IOException;
 import java.io.StringWriter;
 import java.lang.annotation.Annotation;
@@ -582,35 +582,30 @@ public abstract class ESIntegTestCase extends ESTestCase {
 
     private TestCluster buildAndPutCluster(Scope currentClusterScope, long seed) throws Exception {
         final Class<?> clazz = this.getClass();
-        TestCluster testCluster = clusters.remove(clazz); // remove this cluster first
-        clearClusters(); // all leftovers are gone by now... this is really just a double safety if we miss something somewhere
-        switch (currentClusterScope) {
-            case SUITE -> {
-                if (testCluster == null) { // only build if it's not there yet
-                    testCluster = buildWithPrivateContext(currentClusterScope, seed);
-                }
-            }
-            case TEST -> {
-                // close the previous one and create a new one
-                if (testCluster != null) {
-                    IOUtils.closeWhileHandlingException(testCluster::close);
-                    TEST_ENTITLEMENTS.revokeAllEntitledNodePaths();
-                }
-                testCluster = buildTestCluster(currentClusterScope, seed);
-            }
-        }
+        closeClusters(currentClusterScope == Scope.SUITE ? clazz : null);
+        TestCluster testCluster = switch (currentClusterScope) {
+            case SUITE -> clusters.containsKey(clazz) ? clusters.get(clazz) : buildWithPrivateContext(currentClusterScope, seed);
+            case TEST -> buildTestCluster(currentClusterScope, seed);
+        };
         clusters.put(clazz, testCluster);
         return testCluster;
     }
 
-    private static void clearClusters() throws Exception {
+    private static void closeClusters(@Nullable Class<?> suiteToKeep) throws Exception {
         try (RestClient clientToClose = restClient) {
-            try {
-                CloseableTestClusterWrapper.closeAll(CloseableTestClusterWrapper.wrap(clusters.values()));
-            } finally {
-                clusters.clear();
-                restClient = null;
+            restClient = null;
+            List<Closeable> toClose = new ArrayList<>(clusters.size());
+            for (var entry : clusters.entrySet()) {
+                Class<?> suite = entry.getKey();
+                if (suite != suiteToKeep) {
+                    TestCluster cluster = entry.getValue();
+                    toClose.add(() -> {
+                        cluster.close();
+                        clusters.remove(suite);
+                    });
+                }
             }
+            CloseableTestClusterWrapper.closeAll(toClose);
         }
         assertBusy(() -> {
             int numChannels = RestCancellableNodeClient.getNumChannels();
@@ -627,7 +622,7 @@ public abstract class ESIntegTestCase extends ESTestCase {
 
     private void afterInternal(boolean afterClass) throws Exception {
         final Scope currentClusterScope = getCurrentClusterScope();
-        try (AutoCloseable cleanup = currentClusterScope == Scope.TEST ? ESIntegTestCase::clearClusters : null) {
+        try (AutoCloseable cleanup = currentClusterScope == Scope.TEST ? () -> closeClusters(null) : null) {
             if (isInternalCluster()) {
                 internalCluster().clearDisruptionScheme();
             }
@@ -3118,9 +3113,9 @@ public abstract class ESIntegTestCase extends ESTestCase {
     public static void afterClass() throws Exception {
         try {
             if (runTestScopeLifecycle()) {
-                clearClusters();
+                closeClusters(null);
             } else {
-                try (AutoCloseable cleanup = ESIntegTestCase::clearClusters) {
+                try (AutoCloseable cleanup = () -> closeClusters(null)) {
                     INSTANCE.printTestMessage("cleaning up after");
                     INSTANCE.afterInternal(true);
                 }
@@ -3129,6 +3124,8 @@ public abstract class ESIntegTestCase extends ESTestCase {
                 checkStaticState();
             }
         } finally {
+            // Retry failed closes within this suite, but never carry a failed cluster into the next suite.
+            clusters.clear();
             SUITE_SEED = null;
             currentCluster = null;
             INSTANCE = null;

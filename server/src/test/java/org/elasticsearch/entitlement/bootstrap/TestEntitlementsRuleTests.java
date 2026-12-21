@@ -10,6 +10,7 @@
 package org.elasticsearch.entitlement.bootstrap;
 
 import org.elasticsearch.action.support.ActiveShardCount;
+import org.elasticsearch.common.component.AbstractLifecycleComponent;
 import org.elasticsearch.common.network.NetworkModule;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.IOUtils;
@@ -28,6 +29,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Phaser;
@@ -45,6 +47,25 @@ import static org.hamcrest.Matchers.containsString;
 
 /** Verifies the path grants used by real test nodes throughout shutdown and cleanup. */
 public class TestEntitlementsRuleTests extends ESTestCase {
+    public void testClosingHandleAfterResetDoesNotRemoveNewGrant() throws IOException {
+        assumeTrue("requires test entitlements", TestEntitlementBootstrap.isEnabledForTests());
+        Path repo = createTempDir();
+        Settings settings = Settings.builder()
+            .put(PATH_HOME_SETTING.getKey(), createTempDir())
+            .put(PATH_REPO_SETTING.getKey(), repo)
+            .build();
+        try (var stale = TEST_ENTITLEMENTS.addEntitledNodePaths(settings, null)) {
+            assertTrue(hasGrant(SHARED_REPO, repo));
+            TestEntitlementBootstrap.testPathLookup().reset();
+            assertFalse(hasGrant(SHARED_REPO, repo));
+            try (var current = TEST_ENTITLEMENTS.addEntitledNodePaths(settings, null)) {
+                stale.close();
+                assertTrue(hasGrant(SHARED_REPO, repo));
+            }
+            assertFalse(hasGrant(SHARED_REPO, repo));
+        }
+    }
+
     public void testSingleNodeRetainsGrantsUntilShutdownIsConfirmed() throws Exception {
         assumeTrue("requires test entitlements", TestEntitlementBootstrap.isEnabledForTests());
         Path unique = createTempDir();
@@ -162,12 +183,70 @@ public class TestEntitlementsRuleTests extends ESTestCase {
         }
     }
 
+    public void testSingleNodeReleasesGrantsWhenPluginCloseFailsButNodeStops() throws Exception {
+        assumeTrue("requires test entitlements", TestEntitlementBootstrap.isEnabledForTests());
+        Path repo = createTempDir();
+        try (var node = newSingleNode(repo, FailOnClosePlugin.class)) {
+            node.start();
+            assertTrue(hasGrant(SHARED_REPO, repo));
+            IOException failure = expectThrows(IOException.class, () -> node.closeAndAwait(() -> {}));
+            assertEquals("simulated plugin close failure", failure.getMessage());
+            assertFalse(hasGrant(SHARED_REPO, repo));
+        }
+    }
+
+    public void testNodeRetainsGrantsAfterStopIsAborted() throws Exception {
+        assumeTrue("requires test entitlements", TestEntitlementBootstrap.isEnabledForTests());
+        Path repo = createTempDir();
+        try (var node = newSingleNode(repo, FailOnStopPlugin.class)) {
+            node.start();
+            var failure = expectThrows(IllegalStateException.class, () -> node.closeAndAwait(() -> fail("shutdown was not confirmed")));
+            assertEquals("simulated plugin stop failure", failure.getMessage());
+            assertFalse(node.isClosed());
+            var retry = expectThrows(IllegalStateException.class, () -> node.closeAndAwait(() -> fail("shutdown was not confirmed")));
+            assertThat(retry.getMessage(), containsString("shutdown was aborted"));
+            assertTrue(hasGrant(SHARED_REPO, repo));
+        }
+    }
+
     /** Simulates a plugin failure that Node.close reports after closing the other components. */
     public static class FailOnClosePlugin extends Plugin {
         @Override
         public void close() throws IOException {
             throw new IOException("simulated plugin close failure");
         }
+    }
+
+    /** Aborts the stop sequence before Node.close marks the node closed. */
+    public static class FailOnStopPlugin extends Plugin {
+        @Override
+        public Collection<?> createComponents(PluginServices services) {
+            return List.of(new AbstractLifecycleComponent() {
+                @Override
+                protected void doStart() {}
+
+                @Override
+                protected void doStop() {
+                    throw new IllegalStateException("simulated plugin stop failure");
+                }
+
+                @Override
+                protected void doClose() {}
+            });
+        }
+    }
+
+    private static MockNode newSingleNode(Path repo, Class<? extends Plugin> plugin) {
+        Settings settings = nodeSettings().put(PATH_HOME_SETTING.getKey(), createTempDir())
+            .put(PATH_REPO_SETTING.getKey(), repo)
+            .put(DISCOVERY_TYPE_SETTING.getKey(), "single-node")
+            .build();
+        return new MockNode(
+            settings,
+            List.of(getTestTransportPlugin(), MockHttpTransport.TestPlugin.class, plugin),
+            true,
+            TEST_ENTITLEMENTS.addEntitledNodePaths(settings, null)
+        );
     }
 
     private static Settings.Builder nodeSettings() {

@@ -16,20 +16,14 @@ import org.elasticsearch.compute.data.UninitializedArrays;
 import java.nio.ByteBuffer;
 
 /**
- * Bulk decoder for Parquet {@code DELTA_BINARY_PACKED}-encoded {@code INT32} and {@code INT64}
- * pages. Avoids per-value virtual dispatch and whole-page {@code long[]} buffering by decoding
- * one miniblock at a time into reusable scratch buffers with cached little-endian packers.
- *
- * <p>Unusual valid header shapes (for example {@code blockSize > 4096} or
- * {@code miniBlockCount > 64}) return {@code false} from {@link #init(ByteBuffer, boolean)} so
- * {@link PageColumnReader} can fall back to parquet-java's values reader without touching the
- * caller's buffer position.
+ * Streaming bulk decoder for Parquet {@code DELTA_BINARY_PACKED}-encoded {@code INT32} and
+ * {@code INT64} pages. Avoids per-value virtual dispatch and whole-page or whole-block allocations
+ * by decoding in bounded 32- or 8-value chunks with cached little-endian packers and reading each
+ * miniblock's bit-width byte directly from the block header slice.
  */
 final class DeltaBinaryPackedDecoder {
 
-    private static final int MAX_BLOCK_SIZE = 4096;
-    private static final int MAX_MINI_BLOCK_COUNT = 64;
-    private static final long MAX_FALLBACK_ALLOC_BYTES = 4L * 1024L * 1024L;
+    private static final int CHUNK_SIZE = 32;
 
     private static final BytePacker[] INT_PACKERS = createIntPackers();
     private static final BytePackerForLong[] LONG_PACKERS = createLongPackers();
@@ -51,7 +45,7 @@ final class DeltaBinaryPackedDecoder {
     }
 
     // Input state: either a zero-copy view into a heap ByteBuffer's backing array or a
-    // direct/read-only ByteBuffer read into scratchBytes one miniblock at a time.
+    // direct/read-only ByteBuffer read into scratchBytes one chunk at a time.
     private byte[] heapBytes;
     private int heapPos;
     private int heapLimit;
@@ -66,16 +60,18 @@ final class DeltaBinaryPackedDecoder {
     private int valuesRead;
     private int valuesProduced;
 
-    // Current block header state.
-    private int[] bitWidths;
+    // Current block header state (bit-widths remain in the input buffer; no per-block array).
+    private int bitWidthsPos;
     private int miniBlockIndex;
+    private int miniBlockBitWidth;
+    private int miniBlockValuesLeft;
     private long currentMinDelta;
 
     // Current scalar state (firstValue before emission, running sum afterwards).
     private int lastInt;
     private long lastLong;
 
-    // Reusable miniblock decode buffers (at most one miniblock, bounded by MAX_BLOCK_SIZE).
+    // Fixed O(1) reusable decode buffers (at most CHUNK_SIZE values).
     private int[] intBuf;
     private long[] longBuf;
     private int bufPos;
@@ -86,8 +82,7 @@ final class DeltaBinaryPackedDecoder {
      *
      * @param valueBytes page payload bytes; its position is not modified
      * @param isInt64 {@code true} for {@code INT64} pages, {@code false} for {@code INT32} pages
-     * @return {@code true} if this decoder handles the page, {@code false} if the caller should
-     *     delegate to the fallback reader
+     * @return {@code true} when the page header is valid and the decoder is initialized
      */
     boolean init(ByteBuffer valueBytes, boolean isInt64) {
         return init(valueBytes, isInt64, Integer.MAX_VALUE);
@@ -95,13 +90,13 @@ final class DeltaBinaryPackedDecoder {
 
     /**
      * Initializes the decoder for a {@code DELTA_BINARY_PACKED} page payload whose physical page
-     * contains at most {@code maxValueCount} values.
+     * contains at most {@code maxValueCount} values. Streams any valid block/miniblock geometry in
+     * O(1) memory without allocating whole-block or bit-width arrays.
      *
      * @param valueBytes page payload bytes; its position is not modified
      * @param isInt64 {@code true} for {@code INT64} pages, {@code false} for {@code INT32} pages
      * @param maxValueCount upper bound on {@code totalValueCount} from page metadata
-     * @return {@code true} if this decoder handles the page, {@code false} if the caller should
-     *     delegate an oversized valid header to the fallback reader
+     * @return {@code true} when the page header is valid and the decoder is initialized
      */
     boolean init(ByteBuffer valueBytes, boolean isInt64, int maxValueCount) {
         resetState();
@@ -136,9 +131,8 @@ final class DeltaBinaryPackedDecoder {
         int blockSize = readUnsignedVarInt();
         int miniBlocks = readUnsignedVarInt();
 
-        // Validate header dimensions before any fallback delegation: parquet-java does not
-        // enforce the 128-value block rule and eagerly allocates arrays from encoded metadata.
-        // The Parquet spec requires valuesPerMiniBlock to be a multiple of 32; multiples of 8
+        // Validate header dimensions up front: parquet-java does not enforce the 128-value block
+        // rule. The Parquet spec requires valuesPerMiniBlock to be a multiple of 32; multiples of 8
         // are accepted here for compatibility with parquet-java (DeltaBinaryPackingConfig).
         if (blockSize <= 0 || (blockSize & 127) != 0) {
             throw new ParquetDecodingException("Invalid DELTA_BINARY_PACKED blockSize: " + blockSize);
@@ -163,37 +157,11 @@ final class DeltaBinaryPackedDecoder {
             );
         }
 
-        // Delegate oversized valid headers to the fallback reader only when the block header fits
-        // in the remaining bytes and parquet-java's eager long[] + int[] allocations stay bounded.
-        if (blockSize > MAX_BLOCK_SIZE || miniBlocks > MAX_MINI_BLOCK_COUNT) {
-            if (total > 1 && remainingBytes() < miniBlocks) {
-                throw new ParquetDecodingException(
-                    "Truncated DELTA_BINARY_PACKED miniblock bit-widths: need " + miniBlocks + " bytes, remaining " + remainingBytes()
-                );
-            }
-            long paddedMiniBlocks = ((long) total + computedMiniBlockSize - 1L) / computedMiniBlockSize;
-            long eagerBufferValues = paddedMiniBlocks * computedMiniBlockSize + 1L;
-            if (eagerBufferValues > Integer.MAX_VALUE || eagerBufferValues > Long.MAX_VALUE / Long.BYTES) {
-                throw new ParquetDecodingException("DELTA_BINARY_PACKED page buffer size overflow for totalValueCount: " + total);
-            }
-            long eagerAllocBytes = eagerBufferValues * Long.BYTES + (long) miniBlocks * Integer.BYTES;
-            if (eagerAllocBytes > MAX_FALLBACK_ALLOC_BYTES) {
-                throw new ParquetDecodingException(
-                    "DELTA_BINARY_PACKED fallback allocation " + eagerAllocBytes + " bytes exceeds limit " + MAX_FALLBACK_ALLOC_BYTES
-                );
-            }
-            resetState();
-            return false;
-        }
-
         this.miniBlockCount = miniBlocks;
         this.miniBlockSize = computedMiniBlockSize;
         this.totalValueCount = total;
         this.miniBlockIndex = miniBlocks;
-
-        if (bitWidths == null || bitWidths.length < miniBlocks) {
-            bitWidths = new int[miniBlocks];
-        }
+        this.miniBlockValuesLeft = 0;
 
         if (total == 0) {
             if (remainingBytes() > 0) {
@@ -209,13 +177,20 @@ final class DeltaBinaryPackedDecoder {
             lastInt = (int) firstValue;
         }
 
-        if (isInt64) {
-            if (longBuf == null || longBuf.length < miniBlockSize) {
-                longBuf = UninitializedArrays.newLongArray(miniBlockSize);
+        if (total > 1) {
+            if (remainingBytes() < miniBlocks) {
+                throw new ParquetDecodingException(
+                    "Truncated DELTA_BINARY_PACKED miniblock bit-widths: need " + miniBlocks + " bytes, remaining " + remainingBytes()
+                );
             }
-        } else {
-            if (intBuf == null || intBuf.length < miniBlockSize) {
-                intBuf = UninitializedArrays.newIntArray(miniBlockSize);
+            if (isInt64) {
+                if (longBuf == null) {
+                    longBuf = UninitializedArrays.newLongArray(CHUNK_SIZE);
+                }
+            } else {
+                if (intBuf == null) {
+                    intBuf = UninitializedArrays.newIntArray(CHUNK_SIZE);
+                }
             }
         }
         return true;
@@ -236,7 +211,10 @@ final class DeltaBinaryPackedDecoder {
         totalValueCount = 0;
         valuesRead = 0;
         valuesProduced = 0;
+        bitWidthsPos = 0;
         miniBlockIndex = 0;
+        miniBlockBitWidth = 0;
+        miniBlockValuesLeft = 0;
         currentMinDelta = 0;
         lastInt = 0;
         lastLong = 0;
@@ -272,13 +250,17 @@ final class DeltaBinaryPackedDecoder {
                 pos += take;
                 valuesRead += take;
                 remaining -= take;
-            } else if (remaining >= miniBlockSize && totalValueCount - valuesProduced >= miniBlockSize) {
-                decodeIntMiniBlock(dest, pos, miniBlockSize);
-                pos += miniBlockSize;
-                valuesRead += miniBlockSize;
-                remaining -= miniBlockSize;
             } else {
-                loadNextIntMiniBlock();
+                beginMiniBlockIfNeeded();
+                int chunkSize = miniBlockValuesLeft >= CHUNK_SIZE ? CHUNK_SIZE : 8;
+                if (remaining >= chunkSize && totalValueCount - valuesProduced >= chunkSize) {
+                    decodeIntChunk(dest, pos, chunkSize, chunkSize);
+                    pos += chunkSize;
+                    valuesRead += chunkSize;
+                    remaining -= chunkSize;
+                } else {
+                    loadNextIntChunk(chunkSize);
+                }
             }
         }
     }
@@ -311,13 +293,17 @@ final class DeltaBinaryPackedDecoder {
                 pos += take;
                 valuesRead += take;
                 remaining -= take;
-            } else if (remaining >= miniBlockSize && totalValueCount - valuesProduced >= miniBlockSize) {
-                decodeLongMiniBlock(dest, pos, miniBlockSize);
-                pos += miniBlockSize;
-                valuesRead += miniBlockSize;
-                remaining -= miniBlockSize;
             } else {
-                loadNextLongMiniBlock();
+                beginMiniBlockIfNeeded();
+                int chunkSize = miniBlockValuesLeft >= CHUNK_SIZE ? CHUNK_SIZE : 8;
+                if (remaining >= chunkSize && totalValueCount - valuesProduced >= chunkSize) {
+                    decodeLongChunk(dest, pos, chunkSize, chunkSize);
+                    pos += chunkSize;
+                    valuesRead += chunkSize;
+                    remaining -= chunkSize;
+                } else {
+                    loadNextLongChunk(chunkSize);
+                }
             }
         }
     }
@@ -345,10 +331,14 @@ final class DeltaBinaryPackedDecoder {
                 bufPos += take;
                 valuesRead += take;
                 remaining -= take;
-            } else if (isInt64) {
-                loadNextLongMiniBlock();
             } else {
-                loadNextIntMiniBlock();
+                beginMiniBlockIfNeeded();
+                int chunkSize = miniBlockValuesLeft >= CHUNK_SIZE ? CHUNK_SIZE : 8;
+                if (isInt64) {
+                    loadNextLongChunk(chunkSize);
+                } else {
+                    loadNextIntChunk(chunkSize);
+                }
             }
         }
     }
@@ -366,16 +356,16 @@ final class DeltaBinaryPackedDecoder {
         }
     }
 
-    private void loadNextIntMiniBlock() {
-        int valid = Math.min(miniBlockSize, totalValueCount - valuesProduced);
-        decodeIntMiniBlock(intBuf, 0, valid);
+    private void loadNextIntChunk(int chunkSize) {
+        int valid = Math.min(chunkSize, totalValueCount - valuesProduced);
+        decodeIntChunk(intBuf, 0, chunkSize, valid);
         bufPos = 0;
         bufLen = valid;
     }
 
-    private void loadNextLongMiniBlock() {
-        int valid = Math.min(miniBlockSize, totalValueCount - valuesProduced);
-        decodeLongMiniBlock(longBuf, 0, valid);
+    private void loadNextLongChunk(int chunkSize) {
+        int valid = Math.min(chunkSize, totalValueCount - valuesProduced);
+        decodeLongChunk(longBuf, 0, chunkSize, valid);
         bufPos = 0;
         bufLen = valid;
     }
@@ -389,23 +379,32 @@ final class DeltaBinaryPackedDecoder {
             throw new ParquetDecodingException("Truncated DELTA_BINARY_PACKED miniblock bit-widths");
         }
         if (heapBytes != null) {
-            for (int i = 0; i < miniBlockCount; i++) {
-                bitWidths[i] = heapBytes[heapPos++] & 0xFF;
-            }
+            bitWidthsPos = heapPos;
+            heapPos += miniBlockCount;
         } else {
-            for (int i = 0; i < miniBlockCount; i++) {
-                bitWidths[i] = directBuf.get() & 0xFF;
-            }
+            bitWidthsPos = directBuf.position();
+            directBuf.position(bitWidthsPos + miniBlockCount);
         }
         miniBlockIndex = 0;
     }
 
-    private void decodeIntMiniBlock(int[] dst, int dstOffset, int valid) {
-        loadBlockHeaderIfNeeded();
-        int bitWidth = bitWidths[miniBlockIndex++];
-        if (bitWidth > 32) {
-            throw new ParquetDecodingException("Invalid DELTA_BINARY_PACKED INT32 bit width: " + bitWidth);
+    private void beginMiniBlockIfNeeded() {
+        if (miniBlockValuesLeft > 0) {
+            return;
         }
+        loadBlockHeaderIfNeeded();
+        int idx = bitWidthsPos + miniBlockIndex++;
+        int bitWidth = (heapBytes != null ? heapBytes[idx] : directBuf.get(idx)) & 0xFF;
+        int maxBitWidth = isInt64 ? 64 : 32;
+        if (bitWidth > maxBitWidth) {
+            throw new ParquetDecodingException("Invalid DELTA_BINARY_PACKED " + (isInt64 ? "INT64" : "INT32") + " bit width: " + bitWidth);
+        }
+        miniBlockBitWidth = bitWidth;
+        miniBlockValuesLeft = miniBlockSize;
+    }
+
+    private void decodeIntChunk(int[] dst, int dstOffset, int chunkSize, int valid) {
+        int bitWidth = miniBlockBitWidth;
         int minDelta = (int) currentMinDelta;
         int prev = lastInt;
 
@@ -415,11 +414,12 @@ final class DeltaBinaryPackedDecoder {
                 dst[dstOffset + i] = prev;
             }
             lastInt = prev;
+            miniBlockValuesLeft -= chunkSize;
             valuesProduced += valid;
             return;
         }
 
-        int byteLen = (miniBlockSize * bitWidth) >>> 3;
+        int byteLen = (chunkSize * bitWidth) >>> 3;
         byte[] src;
         int srcOffset;
         if (heapBytes != null) {
@@ -439,18 +439,10 @@ final class DeltaBinaryPackedDecoder {
         }
 
         BytePacker packer = INT_PACKERS[bitWidth];
-        int unpacked = 0;
-        int inOff = srcOffset;
-        int step32Bytes = bitWidth << 2;
-        while (unpacked + 32 <= miniBlockSize) {
-            packer.unpack32Values(src, inOff, dst, dstOffset + unpacked);
-            inOff += step32Bytes;
-            unpacked += 32;
-        }
-        while (unpacked < miniBlockSize) {
-            packer.unpack8Values(src, inOff, dst, dstOffset + unpacked);
-            inOff += bitWidth;
-            unpacked += 8;
+        if (chunkSize == CHUNK_SIZE) {
+            packer.unpack32Values(src, srcOffset, dst, dstOffset);
+        } else {
+            packer.unpack8Values(src, srcOffset, dst, dstOffset);
         }
 
         for (int i = 0; i < valid; i++) {
@@ -458,15 +450,12 @@ final class DeltaBinaryPackedDecoder {
             dst[dstOffset + i] = prev;
         }
         lastInt = prev;
+        miniBlockValuesLeft -= chunkSize;
         valuesProduced += valid;
     }
 
-    private void decodeLongMiniBlock(long[] dst, int dstOffset, int valid) {
-        loadBlockHeaderIfNeeded();
-        int bitWidth = bitWidths[miniBlockIndex++];
-        if (bitWidth > 64) {
-            throw new ParquetDecodingException("Invalid DELTA_BINARY_PACKED INT64 bit width: " + bitWidth);
-        }
+    private void decodeLongChunk(long[] dst, int dstOffset, int chunkSize, int valid) {
+        int bitWidth = miniBlockBitWidth;
         long minDelta = currentMinDelta;
         long prev = lastLong;
 
@@ -476,11 +465,12 @@ final class DeltaBinaryPackedDecoder {
                 dst[dstOffset + i] = prev;
             }
             lastLong = prev;
+            miniBlockValuesLeft -= chunkSize;
             valuesProduced += valid;
             return;
         }
 
-        int byteLen = (miniBlockSize * bitWidth) >>> 3;
+        int byteLen = (chunkSize * bitWidth) >>> 3;
         byte[] src;
         int srcOffset;
         if (heapBytes != null) {
@@ -500,18 +490,10 @@ final class DeltaBinaryPackedDecoder {
         }
 
         BytePackerForLong packer = LONG_PACKERS[bitWidth];
-        int unpacked = 0;
-        int inOff = srcOffset;
-        int step32Bytes = bitWidth << 2;
-        while (unpacked + 32 <= miniBlockSize) {
-            packer.unpack32Values(src, inOff, dst, dstOffset + unpacked);
-            inOff += step32Bytes;
-            unpacked += 32;
-        }
-        while (unpacked < miniBlockSize) {
-            packer.unpack8Values(src, inOff, dst, dstOffset + unpacked);
-            inOff += bitWidth;
-            unpacked += 8;
+        if (chunkSize == CHUNK_SIZE) {
+            packer.unpack32Values(src, srcOffset, dst, dstOffset);
+        } else {
+            packer.unpack8Values(src, srcOffset, dst, dstOffset);
         }
 
         for (int i = 0; i < valid; i++) {
@@ -519,6 +501,7 @@ final class DeltaBinaryPackedDecoder {
             dst[dstOffset + i] = prev;
         }
         lastLong = prev;
+        miniBlockValuesLeft -= chunkSize;
         valuesProduced += valid;
     }
 

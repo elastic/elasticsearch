@@ -187,29 +187,37 @@ public class DeltaBinaryPackedDecoderTests extends ESTestCase {
         assertArrayEquals(expectedLongs, actualLongs);
     }
 
-    public void testFallbackOnOversizedValidConfigAndRejectMalformedBeforeFallback() throws IOException {
+    public void testLargeValidConfigStreamsAndRejectsMalformed() throws IOException {
         DeltaBinaryPackedDecoder decoder = new DeltaBinaryPackedDecoder();
-        int[][] oversizedValidShapes = {
-            { 8192, 16 }, // blockSize > 4096
-            { 1024, 128 } // miniBlockCount > 64
+        int[][] largeValidShapes = {
+            { 8192, 16 }, // blockSize > 4096, miniBlockSize == 512
+            { 8192, 1 }, // miniBlockSize == 8192 > 32
+            { 1024, 128 } // miniBlockCount > 64, miniBlockSize == 8
         };
-        for (int[] shape : oversizedValidShapes) {
+        int[] expected4 = { 42, 42, 42, 42 };
+        for (int[] shape : largeValidShapes) {
             ByteArrayOutputStream out = new ByteArrayOutputStream();
             writeUnsignedVarInt(out, shape[0]);
             writeUnsignedVarInt(out, shape[1]);
-            writeUnsignedVarInt(out, 4);
+            writeUnsignedVarInt(out, expected4.length);
             writeZigZagVarLong(out, 42L);
             writeZigZagVarLong(out, 0L);
             for (int i = 0; i < shape[1]; i++) {
                 out.write(0);
             }
-            ByteBuffer buf = ByteBuffer.wrap(out.toByteArray());
-            buf.position(0);
-            assertFalse("expected fallback for " + Arrays.toString(shape), decoder.init(buf, false, 4));
-            assertEquals("buffer position must not move on fallback", 0, buf.position());
+            byte[] payload = out.toByteArray();
+            for (boolean direct : new boolean[] { false, true }) {
+                ByteBuffer buf = direct ? toDirectBuffer(payload) : ByteBuffer.wrap(payload);
+                int startPos = buf.position();
+                assertTrue("expected streaming decode for " + Arrays.toString(shape), decoder.init(buf, false, expected4.length));
+                assertEquals("buffer position must not move", startPos, buf.position());
+                int[] actual = new int[expected4.length];
+                decoder.readInts(actual, 0, actual.length);
+                assertArrayEquals(expected4, actual);
+            }
         }
 
-        // Malformed header dimensions must be rejected with ParquetDecodingException before fallback.
+        // Malformed header dimensions must be rejected with ParquetDecodingException.
         int[][] malformedShapes = {
             { 0, 4 }, // blockSize == 0
             { 192, 4 }, // blockSize not multiple of 128
@@ -227,8 +235,7 @@ public class DeltaBinaryPackedDecoderTests extends ESTestCase {
             expectThrows(ParquetDecodingException.class, () -> decoder.init(buf, false, 4));
         }
 
-        // totalValueCount exceeding page metadata must be rejected even on an oversized blockSize
-        // header so corrupt metadata cannot trigger parquet-java eager buffer allocation.
+        // totalValueCount exceeding page metadata must be rejected even on a large blockSize header.
         ByteArrayOutputStream overCount = new ByteArrayOutputStream();
         writeUnsignedVarInt(overCount, 8192);
         writeUnsignedVarInt(overCount, 16);
@@ -236,7 +243,7 @@ public class DeltaBinaryPackedDecoderTests extends ESTestCase {
         writeZigZagVarLong(overCount, 0L);
         expectThrows(ParquetDecodingException.class, () -> decoder.init(ByteBuffer.wrap(overCount.toByteArray()), false, 10));
 
-        // Oversized header whose eager buffer size overflows int must be rejected before fallback.
+        // Truncated large-block stream with totalValueCount > 1 must still reject missing bit-width bytes.
         ByteArrayOutputStream eagerOverflow = new ByteArrayOutputStream();
         writeUnsignedVarInt(eagerOverflow, 8192);
         writeUnsignedVarInt(eagerOverflow, 1);
@@ -244,16 +251,19 @@ public class DeltaBinaryPackedDecoderTests extends ESTestCase {
         writeZigZagVarLong(eagerOverflow, 0L);
         expectThrows(ParquetDecodingException.class, () -> decoder.init(ByteBuffer.wrap(eagerOverflow.toByteArray()), true));
 
-        // Oversized header whose computed lengths fit in int but whose eager long[] allocation
-        // (1_048_577 * 8 bytes > 4 MiB) exceeds the fallback allocation budget.
-        ByteArrayOutputStream overBudget = new ByteArrayOutputStream();
-        writeUnsignedVarInt(overBudget, 1_048_576);
-        writeUnsignedVarInt(overBudget, 1);
-        writeUnsignedVarInt(overBudget, 2);
-        writeZigZagVarLong(overBudget, 0L);
-        writeZigZagVarLong(overBudget, 0L);
-        overBudget.write(0);
-        expectThrows(ParquetDecodingException.class, () -> decoder.init(ByteBuffer.wrap(overBudget.toByteArray()), true, 2));
+        // Huge blockSize with totalValueCount == 2 and bitWidth == 0 streams in O(1) memory without
+        // allocating a block-sized buffer.
+        ByteArrayOutputStream hugeBlockTwoValues = new ByteArrayOutputStream();
+        writeUnsignedVarInt(hugeBlockTwoValues, 1_048_576);
+        writeUnsignedVarInt(hugeBlockTwoValues, 1);
+        writeUnsignedVarInt(hugeBlockTwoValues, 2);
+        writeZigZagVarLong(hugeBlockTwoValues, 7L);
+        writeZigZagVarLong(hugeBlockTwoValues, 3L);
+        hugeBlockTwoValues.write(0);
+        assertTrue(decoder.init(ByteBuffer.wrap(hugeBlockTwoValues.toByteArray()), true, 2));
+        long[] twoLongs = new long[2];
+        decoder.readLongs(twoLongs, 0, 2);
+        assertArrayEquals(new long[] { 7L, 10L }, twoLongs);
 
         // Oversized miniBlockCount with totalValueCount > 1 exceeding remaining bytes on a tiny page.
         ByteArrayOutputStream hugeMiniBlocks = new ByteArrayOutputStream();
@@ -263,20 +273,40 @@ public class DeltaBinaryPackedDecoderTests extends ESTestCase {
         writeZigZagVarLong(hugeMiniBlocks, 0L);
         expectThrows(ParquetDecodingException.class, () -> decoder.init(ByteBuffer.wrap(hugeMiniBlocks.toByteArray()), false, 2));
 
-        // Oversized bitWidths table (1_048_576 * 4 bytes + 129 * 8 bytes > 4 MiB) even when totalValueCount == 1.
-        ByteArrayOutputStream overBudgetWidths = new ByteArrayOutputStream();
-        writeUnsignedVarInt(overBudgetWidths, 134_217_728);
-        writeUnsignedVarInt(overBudgetWidths, 1_048_576);
-        writeUnsignedVarInt(overBudgetWidths, 1);
-        writeZigZagVarLong(overBudgetWidths, 0L);
-        expectThrows(ParquetDecodingException.class, () -> decoder.init(ByteBuffer.wrap(overBudgetWidths.toByteArray()), true, 1));
+        // Huge miniBlockCount with totalValueCount == 1 allocates no bitWidths table and returns firstValue.
+        ByteArrayOutputStream hugeWidthsSingleValue = new ByteArrayOutputStream();
+        writeUnsignedVarInt(hugeWidthsSingleValue, 134_217_728);
+        writeUnsignedVarInt(hugeWidthsSingleValue, 1_048_576);
+        writeUnsignedVarInt(hugeWidthsSingleValue, 1);
+        writeZigZagVarLong(hugeWidthsSingleValue, 99L);
+        assertTrue(decoder.init(ByteBuffer.wrap(hugeWidthsSingleValue.toByteArray()), true, 1));
+        long[] singleLong = new long[1];
+        decoder.readLongs(singleLong, 0, 1);
+        assertArrayEquals(new long[] { 99L }, singleLong);
 
-        // Valid blockSize > 4096 encoded by parquet-java writer decodes identically through fallback.
-        int[] values = buildInt32Pattern(150);
-        byte[] largeBlock = encodeInts(values, 8192, 16);
-        ByteBuffer buf = ByteBuffer.wrap(largeBlock);
-        assertFalse(decoder.init(buf, false, values.length));
-        assertEquals(0, buf.position());
+        // Valid blockSize > 4096 encoded by parquet-java writer (single and multi-block) streams identically.
+        int[] singleBlockValues = buildInt32Pattern(150);
+        int[] multiBlockValues = buildInt32Pattern(8300);
+        int[][] intConfigs = { { 8192, 16 }, { 8192, 256 }, { 8192, 1 } };
+        for (int[] values : new int[][] { singleBlockValues, multiBlockValues }) {
+            for (int[] cfg : intConfigs) {
+                byte[] largeBlock = encodeInts(values, cfg[0], cfg[1]);
+                for (boolean direct : new boolean[] { false, true }) {
+                    ByteBuffer buf = direct ? toDirectBuffer(largeBlock) : ByteBuffer.wrap(largeBlock);
+                    int startPos = buf.position();
+                    assertTrue(decoder.init(buf, false, values.length));
+                    assertEquals(startPos, buf.position());
+                    assertChunkedReadAndSkipInts(decoder, values, "int32 " + Arrays.toString(cfg) + " direct=" + direct);
+                }
+            }
+        }
+        long[] multiBlockLongs = buildInt64Pattern(8300);
+        byte[] largeLongBlock = encodeLongs(multiBlockLongs, 8192, 16);
+        for (boolean direct : new boolean[] { false, true }) {
+            ByteBuffer buf = direct ? toDirectBuffer(largeLongBlock) : ByteBuffer.wrap(largeLongBlock);
+            assertTrue(decoder.init(buf, true, multiBlockLongs.length));
+            assertChunkedReadAndSkipLongs(decoder, multiBlockLongs, "int64 [8192, 16] direct=" + direct);
+        }
     }
 
     public void testPageColumnReaderSkipsExcludedPageAndCrossesDeltaToPlainBoundary() throws IOException {
@@ -622,8 +652,8 @@ public class DeltaBinaryPackedDecoderTests extends ESTestCase {
         }
     }
 
-    public void testPageColumnReaderFallsBackForLargeBlockSize() throws IOException {
-        int[] expected = buildInt32Pattern(140);
+    public void testPageColumnReaderStreamsLargeIntBlockSize() throws IOException {
+        int[] expected = buildInt32Pattern(8300);
         byte[] payload = encodeInts(expected, 8192, 16);
         ColumnDescriptor desc = Types.buildMessage()
             .required(PrimitiveTypeName.INT32)
@@ -647,6 +677,7 @@ public class DeltaBinaryPackedDecoderTests extends ESTestCase {
         BlockFactory blockFactory = new BlockFactory(new NoopCircuitBreaker("test"), BigArrays.NON_RECYCLING_INSTANCE);
         try (PageColumnReader pcr = new PageColumnReader(pageReader, desc, info, RowRanges.all(expected.length))) {
             try (IntBlock b = (IntBlock) pcr.readBatch(expected.length, blockFactory)) {
+                assertNull("large-block INT32 page must stream without fallbackReader", pcr.fallbackReaderForTest());
                 assertEquals(expected.length, b.getPositionCount());
                 for (int i = 0; i < expected.length; i++) {
                     assertEquals(expected[i], b.getInt(i));
@@ -655,8 +686,8 @@ public class DeltaBinaryPackedDecoderTests extends ESTestCase {
         }
     }
 
-    public void testPageColumnReaderLargeLongBlockFallback() throws IOException {
-        long[] expected = buildInt64Pattern(140);
+    public void testPageColumnReaderStreamsLargeLongBlockSize() throws IOException {
+        long[] expected = buildInt64Pattern(8300);
         byte[] payload = encodeLongs(expected, 8192, 16);
         ColumnDescriptor desc = Types.buildMessage()
             .required(PrimitiveTypeName.INT64)
@@ -680,6 +711,7 @@ public class DeltaBinaryPackedDecoderTests extends ESTestCase {
         BlockFactory blockFactory = new BlockFactory(new NoopCircuitBreaker("test"), BigArrays.NON_RECYCLING_INSTANCE);
         try (PageColumnReader pcr = new PageColumnReader(pageReader, desc, info, RowRanges.all(expected.length))) {
             try (LongBlock b = (LongBlock) pcr.readBatch(expected.length, blockFactory)) {
+                assertNull("large-block INT64 page must stream without fallbackReader", pcr.fallbackReaderForTest());
                 assertEquals(expected.length, b.getPositionCount());
                 for (int i = 0; i < expected.length; i++) {
                     assertEquals(expected[i], b.getLong(i));
@@ -744,6 +776,15 @@ public class DeltaBinaryPackedDecoderTests extends ESTestCase {
                 pos += take;
             }
         }
+    }
+
+    private static ByteBuffer toDirectBuffer(byte[] bytes) {
+        int prefix = 3;
+        ByteBuffer direct = ByteBuffer.allocateDirect(prefix + bytes.length);
+        direct.position(prefix);
+        direct.put(bytes);
+        direct.position(prefix);
+        return direct;
     }
 
     private static int[] buildInt32Pattern(int count) {

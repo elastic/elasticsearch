@@ -6,3 +6,6 @@ ALL-UNNAMED:
   # Bulk aggregation reduces off-heap Arrow buffers via MemorySegment (AbstractArrowBufVector#valuesSegment),
   # whose MemorySegment.reinterpret(...) is a restricted native-access method.
   - load_native_libraries
+  # UninitializedArrays gets jdk.internal.misc.Unsafe to allocate arrays without zeroing them.
+  # Arrow's MemoryUtil opens the private theUnsafe field of sun.misc.Unsafe and private members of java.nio buffers.
+  - private_jdk_access

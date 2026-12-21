@@ -88,7 +88,6 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.function.Predicate;
 
 import static fixture.gcs.TestUtils.createServiceAccount;
 import static java.nio.charset.StandardCharsets.UTF_8;
@@ -302,17 +301,6 @@ public class GoogleCloudStorageBlobContainerRetriesTests extends AbstractBlobCon
     @Override
     protected void addSuccessfulDownloadHeaders(HttpExchange exchange, byte[] blobContents, int contentLength) {
         exchange.getResponseHeaders().add("x-goog-generation", String.valueOf(randomNonNegativeInt()));
-    }
-
-    @Override
-    protected Predicate<Throwable> suppressedExceptionsFilter() {
-        // In tests that don't send a full response like `testReadBlobWithReadTimeouts`
-        // we'll attempt to drain the remaining response body when we close the blob stream to keep the connection open.
-        // But since the tests are set up to never sends the full response, we fail and get an additional raw exception
-        // from the HTTP client (like "premature end of response") that is added to suppressed exceptions list.
-        // Tests that use the number of suppressed exceptions to assert the number of retries performed don't expect that
-        // so we filter those out (they don't matter for the asserts anyway).
-        return t -> t instanceof StorageException;
     }
 
     public void testShouldRetryOnConnectionRefused() {

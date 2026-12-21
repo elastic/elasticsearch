@@ -20,7 +20,9 @@ import org.apache.hc.client5.http.ConnectTimeoutException;
 import org.apache.hc.client5.http.HttpHostConnectException;
 import org.apache.hc.core5.http.ConnectionClosedException;
 import org.apache.hc.core5.http.ConnectionRequestTimeoutException;
+import org.apache.hc.core5.http.Method;
 import org.apache.hc.core5.http.NoHttpResponseException;
+import org.apache.hc.core5.http.message.BasicClassicHttpRequest;
 import org.apache.http.HttpRequest;
 import org.apache.http.HttpResponse;
 import org.apache.http.entity.ContentType;
@@ -267,6 +269,47 @@ public class GoogleCloudStorageClientBuilderTests extends ESTestCase {
             var proxy = new Proxy(Proxy.Type.HTTP, new InetSocketAddress(InetAddress.getLoopbackAddress(), proxyServer.getPort()));
             assertEquals(proxyProjectId, GoogleCloudStorageClientBuilder.getDefaultProjectId(proxy));
         }
+    }
+
+    public void testIsMediaDownload() {
+        var nonGet = new BasicClassicHttpRequest(Method.POST, "https://storage.googleapis.com/storage/v1/b/bucket/o/object?alt=media");
+        assertFalse(GoogleCloudStorageClientBuilder.isMediaDownload(nonGet));
+
+        var emptyQuery = new BasicClassicHttpRequest(Method.POST, "https://storage.googleapis.com/storage/v1/b/bucket/o/object?");
+        assertFalse(GoogleCloudStorageClientBuilder.isMediaDownload(emptyQuery));
+
+        var beginningAltMedia = new BasicClassicHttpRequest(
+            Method.GET,
+            "https://storage.googleapis.com/storage/v1/b/bucket/o/object?alt=media"
+        );
+        assertTrue(GoogleCloudStorageClientBuilder.isMediaDownload(beginningAltMedia));
+
+        var middleAltMedia = new BasicClassicHttpRequest(
+            Method.GET,
+            "https://storage.googleapis.com/storage/v1/b/bucket/o/object?hello=world&alt=media&goodbye=world"
+        );
+        assertTrue(GoogleCloudStorageClientBuilder.isMediaDownload(middleAltMedia));
+
+        var endAltMedia = new BasicClassicHttpRequest(
+            Method.GET,
+            "https://storage.googleapis.com/storage/v1/b/bucket/o/object?hello=world&goodbye=world&alt=media"
+        );
+        assertTrue(GoogleCloudStorageClientBuilder.isMediaDownload(endAltMedia));
+
+        var altJson = new BasicClassicHttpRequest(Method.GET, "https://storage.googleapis.com/storage/v1/b/bucket/o/object?alt=json");
+        assertFalse(GoogleCloudStorageClientBuilder.isMediaDownload(altJson));
+
+        var fakeAltMedia = new BasicClassicHttpRequest(
+            Method.GET,
+            "https://storage.googleapis.com/storage/v1/b/bucket/o/object?fakealt=media"
+        );
+        assertFalse(GoogleCloudStorageClientBuilder.isMediaDownload(fakeAltMedia));
+
+        var fakeAltMedia2 = new BasicClassicHttpRequest(
+            Method.GET,
+            "https://storage.googleapis.com/storage/v1/b/bucket/o/object?alt=mediaa"
+        );
+        assertFalse(GoogleCloudStorageClientBuilder.isMediaDownload(fakeAltMedia2));
     }
 
     /// Shape produced by `JsonResumableSessionPutTask` when a chunk PUT throws an `IOException`

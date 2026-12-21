@@ -89,7 +89,6 @@ class GoogleCloudStorageRetryingInputStream extends RetryingInputStream<Long> {
                     if (lastGeneration == null) {
                         lastGeneration = parseGenerationHeader(resp);
                     }
-
                     final Long contentLength = resp.getHeaders().getContentLength();
                     InputStream content = new InputStreamWithStorageReference(resp.getContent(), storageRef);
                     toRelease = null;

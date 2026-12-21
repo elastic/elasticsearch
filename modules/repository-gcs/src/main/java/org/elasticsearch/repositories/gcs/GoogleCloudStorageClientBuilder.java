@@ -23,22 +23,35 @@ import com.google.cloud.http.HttpTransportOptions;
 import com.google.cloud.storage.StorageOptions;
 import com.google.cloud.storage.StorageRetryStrategy;
 
+import org.apache.hc.client5.http.classic.ExecChain;
+import org.apache.hc.client5.http.classic.ExecChainHandler;
+import org.apache.hc.client5.http.classic.ExecRuntime;
 import org.apache.hc.client5.http.impl.classic.HttpClientBuilder;
 import org.apache.hc.client5.http.impl.io.PoolingHttpClientConnectionManager;
 import org.apache.hc.client5.http.impl.io.PoolingHttpClientConnectionManagerBuilder;
 import org.apache.hc.client5.http.impl.routing.SystemDefaultRoutePlanner;
 import org.apache.hc.client5.http.ssl.DefaultClientTlsStrategy;
 import org.apache.hc.client5.http.ssl.TlsSocketStrategy;
+import org.apache.hc.core5.http.ClassicHttpRequest;
+import org.apache.hc.core5.http.ClassicHttpResponse;
 import org.apache.hc.core5.http.ConnectionClosedException;
 import org.apache.hc.core5.http.ConnectionRequestTimeoutException;
+import org.apache.hc.core5.http.Header;
+import org.apache.hc.core5.http.HttpEntity;
+import org.apache.hc.core5.http.HttpException;
+import org.apache.hc.core5.http.HttpHeaders;
 import org.apache.hc.core5.http.HttpHost;
+import org.apache.hc.core5.http.HttpStatus;
+import org.apache.hc.core5.http.Method;
 import org.apache.hc.core5.http.NoHttpResponseException;
 import org.apache.hc.core5.http.io.SocketConfig;
+import org.apache.hc.core5.http.io.entity.HttpEntityWrapper;
 import org.apache.hc.core5.ssl.SSLContexts;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.common.Strings;
+import org.elasticsearch.common.blobstore.Headers;
 import org.elasticsearch.common.util.FeatureFlag;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.SuppressForbidden;
@@ -187,6 +200,9 @@ public class GoogleCloudStorageClientBuilder {
             }
         }
 
+        // "Last" since we want to wrap the final response stream and don't want anyone else to touch it.
+        httpClientBuilder.addExecInterceptorLast(DiscardConnectionOnIncompleteResponse.NAME, new DiscardConnectionOnIncompleteResponse());
+
         return new Apache5HttpTransport(httpClientBuilder.build());
     }
 
@@ -195,6 +211,98 @@ public class GoogleCloudStorageClientBuilder {
         return address.getAddress() == null
             ? new HttpHost("http", address.getHostString(), address.getPort())
             : new HttpHost("http", address.getAddress(), address.getHostString(), address.getPort());
+    }
+
+    private static final String ALT_MEDIA = "alt=media";
+
+    /// Wraps the response stream to be able to discard it and close the connection if an incomplete response was received.
+    private static final class DiscardConnectionOnIncompleteResponse implements ExecChainHandler {
+        static final String NAME = "discard-connection-on-incomplete-response";
+
+        @Override
+        public ClassicHttpResponse execute(ClassicHttpRequest request, ExecChain.Scope scope, ExecChain chain) throws IOException,
+            HttpException {
+            final ClassicHttpResponse response = chain.proceed(request, scope);
+            final HttpEntity entity = response.getEntity();
+
+            // Don't mess with error responses or plain JSON requests, see `isMediaDownload`.
+            if (entity != null
+                && isMediaDownload(request)
+                && (response.getCode() == HttpStatus.SC_OK || response.getCode() == HttpStatus.SC_PARTIAL_CONTENT)) {
+                Header contentRange = response.getFirstHeader(HttpHeaders.CONTENT_RANGE);
+                long length = contentRange != null
+                    ? Headers.getResponseLengthFromContentRange(contentRange.getValue(), -1, -1)
+                    : entity.getContentLength();
+                response.setEntity(new DiscardOnIncompleteResponseEntity(entity, length, scope.execRuntime));
+            }
+            return response;
+        }
+    }
+
+    /// All the logic in `DiscardConnectionOnIncompleteResponse` is only relevant to media requests
+    /// (requests to read actual blob content) since they are large enough to matter.
+    /// So we perform this check to determine if this is a media request.
+    /// See [docs](https://docs.cloud.google.com/storage/docs/json_api/v1/objects/get#parameters).
+    static boolean isMediaDownload(ClassicHttpRequest request) {
+        if (Method.GET.isSame(request.getMethod()) == false) {
+            return false;
+        }
+
+        final String path = request.getPath();   // raw path, then '?' and the raw query
+        int queryParameterStart = path.indexOf('?') + 1;
+        if (queryParameterStart == 0) {
+            return false;
+        }
+        while (queryParameterStart < path.length()) {
+            int end = path.indexOf('&', queryParameterStart);
+            if (end == -1) {
+                end = path.length();
+            }
+            if (end - queryParameterStart == ALT_MEDIA.length() && path.startsWith(ALT_MEDIA, queryParameterStart)) {
+                return true;
+            }
+            queryParameterStart = end + 1;
+        }
+        return false;
+    }
+
+    private static final class DiscardOnIncompleteResponseEntity extends HttpEntityWrapper {
+        private final ExecRuntime execRuntime;
+        private final long length;
+
+        private AbortOnIncompleteResponseInputStream content;
+
+        DiscardOnIncompleteResponseEntity(HttpEntity entity, long length, ExecRuntime execRuntime) {
+            super(entity);
+            this.execRuntime = execRuntime;
+            this.length = length;
+        }
+
+        @Override
+        public InputStream getContent() throws IOException {
+            if (content == null) {
+                content = new AbortOnIncompleteResponseInputStream(super.getContent(), length, execRuntime::discardEndpoint);
+            }
+            return content;
+        }
+
+        @Override
+        public void close() throws IOException {
+            // null content means we didn't even attempt to read the response so surely it's not complete unless it's empty
+            if (content == null) {
+                if (length == 0) {
+                    super.close();
+                } else {
+                    execRuntime.discardEndpoint();
+                }
+            } else {
+                if (content.isFullyConsumed()) {
+                    super.close();
+                } else {
+                    execRuntime.discardEndpoint();
+                }
+            }
+        }
     }
 
     private HttpTransport createJavaNetHttpTransport(GoogleCloudStorageClientSettings gcsClientSettings) throws IOException {
@@ -287,9 +395,7 @@ public class GoogleCloudStorageClientBuilder {
         }
         if (gcsClientSettings.getCredential() == null) {
             try {
-                storageOptionsBuilder.setCredentials(
-                    GoogleCredentials.getApplicationDefault(httpTransportOptions.getHttpTransportFactory())
-                );
+                storageOptionsBuilder.setCredentials(GoogleCredentials.getApplicationDefault());
             } catch (Exception e) {
                 logger.warn("failed to load Application Default Credentials", e);
             }

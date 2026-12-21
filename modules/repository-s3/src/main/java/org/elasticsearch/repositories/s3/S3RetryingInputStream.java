@@ -18,6 +18,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.elasticsearch.Version;
 import org.elasticsearch.common.blobstore.BlobVersionMismatchException;
+import org.elasticsearch.common.blobstore.Headers;
 import org.elasticsearch.common.blobstore.OperationPurpose;
 import org.elasticsearch.common.blobstore.RetryingInputStream;
 import org.elasticsearch.core.Nullable;
@@ -153,36 +154,7 @@ class S3RetryingInputStream extends RetryingInputStream<String> {
         // Returns the content range of the object if response contains the Content-Range header.
         final var rangeString = getObjectResponse.contentRange();
         if (rangeString != null) {
-            if (rangeString.startsWith("bytes ") == false) {
-                throw new IllegalArgumentException(
-                    "unexpected Content-range header [" + rangeString + "], should have started with [bytes ]"
-                );
-            }
-            final var hyphenPos = rangeString.indexOf('-');
-            if (hyphenPos == -1) {
-                throw new IllegalArgumentException("could not parse Content-range header [" + rangeString + "], missing hyphen");
-            }
-            final var slashPos = rangeString.indexOf('/');
-            if (slashPos == -1) {
-                throw new IllegalArgumentException("could not parse Content-range header [" + rangeString + "], missing slash");
-            }
-
-            final var rangeStart = Long.parseLong(rangeString, "bytes ".length(), hyphenPos, 10);
-            final var rangeEnd = Long.parseLong(rangeString, hyphenPos + 1, slashPos, 10);
-            if (rangeEnd < rangeStart) {
-                throw new IllegalArgumentException("invalid Content-range header [" + rangeString + "]");
-            }
-            if (rangeStart != expectedStart) {
-                throw new IllegalArgumentException(
-                    "unexpected Content-range header [" + rangeString + "], should have started at " + expectedStart
-                );
-            }
-            if (rangeEnd > expectedEnd) {
-                throw new IllegalArgumentException(
-                    "unexpected Content-range header [" + rangeString + "], should have ended no later than " + expectedEnd
-                );
-            }
-            return rangeEnd - rangeStart + 1L;
+            return Headers.getResponseLengthFromContentRange(rangeString, expectedStart, expectedEnd);
         }
         return getObjectResponse.contentLength();
     }

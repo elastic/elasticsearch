@@ -1732,7 +1732,7 @@ public class TSDBSyntheticIdPostingsFormatTests extends ESTestCase {
                         }
 
                         @Override
-                        public DocValuesSkipper getSkipper(FieldInfo field) throws IOException {
+                        public DocValuesSkipper getSkipper(FieldInfo field) {
                             if (TSDBSyntheticIdPostingsFormat.TS_ID.equals(field.name)) {
                                 tsIdSkippers.incrementAndGet();
                             }
@@ -1740,8 +1740,8 @@ public class TSDBSyntheticIdPostingsFormatTests extends ESTestCase {
                         }
 
                         @Override
-                        public void checkIntegrity() throws IOException {
-                            delegateProducer.checkIntegrity();
+                        public void checkIntegrity(org.apache.lucene.index.MergePolicy.OneMerge merge) throws IOException {
+                            delegateProducer.checkIntegrity(merge);
                         }
 
                         @Override

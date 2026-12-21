@@ -27,11 +27,8 @@ import org.apache.lucene.search.DocAndFloatFeatureBuffer;
 import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.TotalHitCountCollectorManager;
-<<<<<<< HEAD
-import org.apache.lucene.store.DataAccessHint;
-=======
 import org.apache.lucene.search.VectorScorer;
->>>>>>> 6116412ba844b5dcc4a8a1be91fe58b2caba25bb
+import org.apache.lucene.store.DataAccessHint;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.tests.index.RandomIndexWriter;
 import org.apache.lucene.tests.util.TestUtil;

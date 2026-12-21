@@ -178,15 +178,11 @@ public class TSDBSyntheticIdFieldsProducer extends FieldsProducer {
     private int docsWithSyntheticId() {
         int count = docsWithSyntheticId;
         if (count == -1) {
-<<<<<<< HEAD
             try {
-                count = new TSDBSyntheticIdDocValuesHolder(fieldInfos, docValuesProducer, maxDocs).countDocsWithTsId();
+                count = new TSDBSyntheticIdDocValuesHolder(fieldInfos, docValuesProducer, maxDocs, tsIdSkipIndex).countDocsWithTsId();
             } catch (IOException e) {
                 throw new UncheckedIOException(e);
             }
-=======
-            count = new TSDBSyntheticIdDocValuesHolder(fieldInfos, docValuesProducer, maxDocs, tsIdSkipIndex).countDocsWithTsId();
->>>>>>> 6116412ba844b5dcc4a8a1be91fe58b2caba25bb
             docsWithSyntheticId = count;
         }
         return count;

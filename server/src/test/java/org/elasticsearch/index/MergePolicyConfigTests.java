@@ -44,11 +44,7 @@ import java.util.stream.Collectors;
 
 import static org.elasticsearch.index.IndexSettingsTests.newIndexMeta;
 import static org.hamcrest.Matchers.containsString;
-<<<<<<< HEAD
-=======
-import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
->>>>>>> 6116412ba844b5dcc4a8a1be91fe58b2caba25bb
 
 public class MergePolicyConfigTests extends ESTestCase {
     protected final ShardId shardId = new ShardId("index", "_na_", 1);

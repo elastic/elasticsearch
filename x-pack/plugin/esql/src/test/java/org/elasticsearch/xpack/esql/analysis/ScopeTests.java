@@ -124,6 +124,26 @@ public class ScopeTests extends ESTestCase {
     }
 
     /**
+     * A child is looked up in an index of the columns by their name, and not by going through the columns, so that a wide
+     * command over a wide index stays cheap. The index is built at the first lookup and kept up with what is defined after it:
+     * it has to answer as a scope does that is built from the columns as they are.
+     */
+    public void testTheChildLookupKeepsUpWithDefinitions() {
+        List<String> names = List.of("a", "a.b", "a.b.c", "d");
+        List<String> lookups = List.of("a.k", "a.b.k", "a.b.c.k", "a.b.c.d.k", "d.k", "d.e.k");
+        Scope scope = Scope.of(List.of(column("a", DataType.FLATTENED), column("d", DataType.KEYWORD)), true);
+        for (int i = 0; i < 50; i++) {
+            if (i > 0 || randomBoolean()) {
+                scope.define(alias(randomFrom(names), column("x", randomFrom(DataType.FLATTENED, DataType.KEYWORD))));
+            }
+            Scope fresh = Scope.of(scope.columns(), true);
+            for (String lookup : lookups) {
+                assertThat(lookup, scope.meaning(unresolved(lookup)), equalTo(fresh.meaning(unresolved(lookup))));
+            }
+        }
+    }
+
+    /**
      * What is under a name that is not resolved yet is only known once it is resolved. Until then the name is in the place of the
      * column that it will hide.
      */

@@ -63,6 +63,13 @@ public final class Scope {
      * is first asked, see {@link #byName()}: a command whose names are all columns resolves them without it.
      */
     private Map<String, Attribute> byName;
+    /**
+     * The {@link #columns} that a name can be a child of, by their name and in their order: the map-like ones, and those that are
+     * not resolved, which may turn out to be map-like. This is what the child of a name is looked up in, one lookup per prefix of
+     * the name, so that the lookup does not depend on how many columns and names there are. Built when a child is first looked
+     * up, see {@link #parents()}, and kept up with the columns from then on.
+     */
+    private Map<String, List<Attribute>> parents;
     private final List<Attribute> defined = new ArrayList<>();
     private final Set<String> pending = new HashSet<>();
 
@@ -106,6 +113,31 @@ public final class Scope {
         return byName;
     }
 
+    private Map<String, List<Attribute>> parents() {
+        if (parents == null) {
+            parents = new HashMap<>();
+            for (Attribute column : columns) {
+                addParent(column);
+            }
+        }
+        return parents;
+    }
+
+    /** Called for a column that is added to {@link #columns}, once {@link #parents} is built. */
+    private void addParent(Attribute column) {
+        if (column.synthetic() == false && (column instanceof UnresolvedAttribute || MapLike.isMapLike(column.dataType()))) {
+            parents.computeIfAbsent(column.name(), name -> new ArrayList<>(1)).add(column);
+        }
+    }
+
+    /** Called for a column that is removed from {@link #columns}. */
+    private void removeParent(Attribute column) {
+        List<Attribute> sameName = parents == null ? null : parents.get(column.name());
+        if (sameName != null) {
+            sameName.removeIf(parent -> parent == column);
+        }
+    }
+
     /**
      * The scope of the aggregates of a {@code STATS} that has this scope as its input: its groupings, then its input. The last
      * grouping of a name is what the name means. A grouping that is not resolved yet is pending, and hides the groupings before it
@@ -114,6 +146,7 @@ public final class Scope {
      */
     public Scope ofAggregates(List<Expression> groupings) {
         List<Attribute> resolved = new ArrayList<>(groupings.size());
+        Set<String> resolvedNames = new HashSet<>();
         Set<String> unresolved = new HashSet<>();
         for (int i = groupings.size() - 1; i >= 0; i--) {
             Attribute grouping = Expressions.attribute(groupings.get(i));
@@ -121,8 +154,9 @@ public final class Scope {
                 if (grouping.resolved()) {
                     if (unresolved.contains(grouping.name()) == false) {
                         resolved.add(grouping);
+                        resolvedNames.add(grouping.name());
                     }
-                } else if (resolved.stream().noneMatch(later -> later.name().equals(grouping.name()))) {
+                } else if (resolvedNames.contains(grouping.name()) == false) {
                     unresolved.add(grouping.name());
                 }
             }
@@ -269,11 +303,15 @@ public final class Scope {
             Attribute existing = columns.stream().filter(column -> column.name().equals(definition.name())).findFirst().orElse(null);
             if (existing != null) {
                 columns.remove(existing);
+                removeParent(existing);
             }
         }
         pending.remove(definition.name());
         Attribute attribute = definition.toAttribute();
         columns.add(attribute);
+        if (parents != null) {
+            addParent(attribute);
+        }
         byName.put(attribute.name(), attribute);
         defined.add(attribute);
     }
@@ -292,10 +330,18 @@ public final class Scope {
         // What a name is the name of is not to change with the columns
         byName();
         columns.removeIf(column -> column.name().equals(to));
+        if (parents != null) {
+            parents.remove(to);
+        }
         Attribute renamed = columns.stream().filter(column -> column.name().equals(from)).findFirst().orElse(null);
         if (renamed != null) {
             columns.remove(renamed);
-            columns.add(renamed.withName(to));
+            removeParent(renamed);
+            Attribute underNewName = renamed.withName(to);
+            columns.add(underNewName);
+            if (parents != null) {
+                addParent(underNewName);
+            }
             pending.remove(to);
         } else {
             pending.remove(from);
@@ -341,14 +387,11 @@ public final class Scope {
                     return PENDING;
                 }
                 String path = full.substring(dot + 1);
-                for (Attribute map : columns) {
-                    if (map.synthetic() || map.name().equals(prefix) == false) {
-                        continue;
-                    }
+                for (Attribute map : parents().getOrDefault(prefix, List.of())) {
                     if (map instanceof UnresolvedAttribute) {
                         return PENDING;
                     }
-                    if (MapLike.isMapLike(map.dataType()) && MapLike.of(map.dataType()).childType(path) != null) {
+                    if (MapLike.of(map.dataType()).childType(path) != null) {
                         return new Child(map, path);
                     }
                 }

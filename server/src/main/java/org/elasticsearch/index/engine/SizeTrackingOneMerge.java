@@ -12,6 +12,8 @@ package org.elasticsearch.index.engine;
 import org.apache.lucene.index.CodecReader;
 import org.apache.lucene.index.MergePolicy;
 import org.apache.lucene.index.SegmentCommitInfo;
+import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
@@ -31,6 +33,8 @@ import java.util.OptionalLong;
  * The recorded value is a snapshot of the size at commit time, which is what merge metrics want (the bytes this merge produced); it does
  * not reflect later deletes or doc-values updates to the segment.
  * <p>
+ * It also lets others subscribe to be notified when the merge is flagged as aborted, see {@link #addAbortListener}.
+ * <p>
  * {@link ThreadPoolMergeScheduler} requires the merges it runs to be of this type, so any {@link InternalEngine#wrapMergePolicy} override
  * must produce merges that extend it.
  */
@@ -39,6 +43,8 @@ public class SizeTrackingOneMerge extends MergePolicy.OneMerge {
 
     private final MergePolicy.OneMerge wrapped;
     private volatile OptionalLong mergedSegmentSizeInBytes = OptionalLong.empty();
+    // completed when the merge is first flagged as aborted
+    private final SubscribableListener<Void> abortListeners = new SubscribableListener<>();
 
     public SizeTrackingOneMerge(MergePolicy.OneMerge wrapped) {
         super(wrapped);
@@ -65,6 +71,24 @@ public class SizeTrackingOneMerge extends MergePolicy.OneMerge {
                 logger.debug(() -> Strings.format("failed to read size of merged segment [%s], falling back to estimate", mergeInfo), e);
             }
         }
+    }
+
+    /**
+     * Subscribes the given listener to be notified, once, when this merge is flagged as aborted (see {@link #setAborted()}). If the merge
+     * is already flagged, the listener is notified right away, on the calling thread. A merge that is never aborted never notifies.
+     * <p>
+     * The listener is notified on the thread that flags the merge, which can be holding the {@code IndexWriter} lock, so it must return
+     * promptly, and must not block.
+     */
+    public void addAbortListener(ActionListener<Void> listener) {
+        abortListeners.addListener(listener);
+    }
+
+    @Override
+    public void setAborted() {
+        super.setAborted();
+        // a merge can be flagged as aborted multiple times, but the listeners are only notified the first time
+        abortListeners.onResponse(null);
     }
 
     /**

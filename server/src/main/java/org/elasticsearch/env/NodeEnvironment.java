@@ -24,8 +24,6 @@ import org.apache.lucene.store.NativeFSLockFactory;
 import org.elasticsearch.Build;
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
-import org.elasticsearch.cluster.node.DiscoveryNode;
-import org.elasticsearch.cluster.node.DiscoveryNodeRole;
 import org.elasticsearch.common.Randomness;
 import org.elasticsearch.common.ReferenceDocs;
 import org.elasticsearch.common.UUIDs;
@@ -298,14 +296,6 @@ public final class NodeEnvironment implements Closeable {
                     IOUtils.fsync(legacyNodesPath, false);
                     IOUtils.fsync(dataPath, true);
                 }
-            }
-
-            if (DiscoveryNode.canContainData(settings) == false) {
-                if (DiscoveryNode.isMasterNode(settings) == false) {
-                    ensureNoIndexMetadata(dataPaths);
-                }
-
-                ensureNoShardData(dataPaths);
             }
 
             this.nodeMetadata = loadNodeMetadata(settings, logger, dataPaths);
@@ -1103,76 +1093,6 @@ public final class NodeEnvironment implements Closeable {
                 }
             }
         }
-    }
-
-    private static void ensureNoShardData(final DataPath[] dataPaths) throws IOException {
-        List<Path> shardDataPaths = collectShardDataPaths(dataPaths);
-        if (shardDataPaths.isEmpty() == false) {
-            final String message = String.format(
-                Locale.ROOT,
-                "node does not have the %s role but has shard data: %s. Use 'elasticsearch-node repurpose' tool to clean up",
-                DiscoveryNodeRole.DATA_ROLE.roleName(),
-                shardDataPaths
-            );
-            throw new IllegalStateException(message);
-        }
-    }
-
-    private static void ensureNoIndexMetadata(final DataPath[] dataPaths) throws IOException {
-        List<Path> indexMetadataPaths = collectIndexMetadataPaths(dataPaths);
-        if (indexMetadataPaths.isEmpty() == false) {
-            final String message = String.format(
-                Locale.ROOT,
-                "node does not have the %s and %s roles but has index metadata: %s. Use 'elasticsearch-node repurpose' tool to clean up",
-                DiscoveryNodeRole.DATA_ROLE.roleName(),
-                DiscoveryNodeRole.MASTER_ROLE.roleName(),
-                indexMetadataPaths
-            );
-            throw new IllegalStateException(message);
-        }
-    }
-
-    /**
-     * Collect the paths containing shard data in the indicated node paths. The returned paths will point to the shard data folder.
-     */
-    static List<Path> collectShardDataPaths(DataPath[] dataPaths) throws IOException {
-        return collectIndexSubPaths(dataPaths, NodeEnvironment::isShardPath);
-    }
-
-    /**
-     * Collect the paths containing index meta data in the indicated node paths. The returned paths will point to the
-     * {@link MetadataStateFormat#STATE_DIR_NAME} folder
-     */
-    static List<Path> collectIndexMetadataPaths(DataPath[] dataPaths) throws IOException {
-        return collectIndexSubPaths(dataPaths, NodeEnvironment::isIndexMetadataPath);
-    }
-
-    private static List<Path> collectIndexSubPaths(DataPath[] dataPaths, Predicate<Path> subPathPredicate) throws IOException {
-        List<Path> indexSubPaths = new ArrayList<>();
-        for (DataPath dataPath : dataPaths) {
-            Path indicesPath = dataPath.indicesPath;
-            if (Files.isDirectory(indicesPath)) {
-                try (DirectoryStream<Path> indexStream = Files.newDirectoryStream(indicesPath)) {
-                    for (Path indexPath : indexStream) {
-                        if (Files.isDirectory(indexPath)) {
-                            try (Stream<Path> shardStream = Files.list(indexPath)) {
-                                shardStream.filter(subPathPredicate).map(Path::toAbsolutePath).forEach(indexSubPaths::add);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        return indexSubPaths;
-    }
-
-    private static boolean isShardPath(Path path) {
-        return Files.isDirectory(path) && path.getFileName().toString().chars().allMatch(Character::isDigit);
-    }
-
-    private static boolean isIndexMetadataPath(Path path) {
-        return Files.isDirectory(path) && path.getFileName().toString().equals(MetadataStateFormat.STATE_DIR_NAME);
     }
 
     /**

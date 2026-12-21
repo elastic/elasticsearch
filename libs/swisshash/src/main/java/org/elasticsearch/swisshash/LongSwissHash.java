@@ -256,7 +256,7 @@ public final class LongSwissHash extends SwissHash implements LongHashTable, Par
      * Returns the partition index using a 64-bit mix of the key, which is independent of the 32-bit hash
      * used for the control byte and slot index.
      */
-    private static int partition(long key) {
+    static int partition(long key) {
         return (int) (BitMixer.mix64(key) & PARTITION_MASK);
     }
 
@@ -627,11 +627,11 @@ public final class LongSwissHash extends SwissHash implements LongHashTable, Par
         /**
          * Returns {@code true} if every key was appended, allowing the caller to apply append-only optimizations.
          */
-        boolean mergeKeys(long[] keys, int[] ids, int len) {
+        boolean mergeKeys(long[] keys, int[] ids, int len, boolean distinct) {
             Objects.checkFromIndexSize(0, len, keys.length);
             Objects.checkFromIndexSize(0, len, ids.length);
             final int preSize = size;
-            if (preSize == 0) {
+            if (preSize == 0 && distinct) {
                 appendKeys(keys, ids, len);
                 return true;
             }
@@ -786,8 +786,11 @@ public final class LongSwissHash extends SwissHash implements LongHashTable, Par
     static final class LongPartitionedHashKeys implements PartitionedHashKeys {
         final int[] partitionCounts;
         final long[][] partitionKeys;
+        /** Whether no key appears twice; false for {@link LongRecentKeys}. */
+        final boolean distinct;
 
-        LongPartitionedHashKeys(CircuitBreaker breaker, int estimatePartitionCount) {
+        LongPartitionedHashKeys(CircuitBreaker breaker, int estimatePartitionCount, boolean distinct) {
+            this.distinct = distinct;
             estimatePartitionCount = ArrayUtil.oversize(estimatePartitionCount, Long.BYTES);
             long usedBytes = (long) NUM_PARTITIONS * Integer.BYTES + (long) NUM_PARTITIONS * estimatePartitionCount * Long.BYTES;
             breaker.addEstimateBytesAndMaybeBreak(usedBytes, "LongSwissHash#partition");
@@ -814,6 +817,22 @@ public final class LongSwissHash extends SwissHash implements LongHashTable, Par
                     final int id = idOffset + (positions[base + i] & 0xFFFF);
                     final long keyOffset = keyOffset(id);
                     sub[writeOffset++] = (long) LONG_HANDLE.get(keyPages[(int) (keyOffset >> PAGE_SHIFT)], (int) (keyOffset & PAGE_MASK));
+                }
+            }
+        }
+
+        void splitKeys(CircuitBreaker breaker, long[] keys, int idOffset, short[] positions, int[] fills) {
+            for (int p = 0; p < NUM_PARTITIONS; p++) {
+                final int c = fills[p];
+                if (c == 0) {
+                    continue;
+                }
+                int writeOffset = partitionCounts[p];
+                ensureCapacity(breaker, p, writeOffset + c);
+                final long[] sub = partitionKeys[p];
+                final int base = p * PARTITION_WRITE_BATCH;
+                for (int i = 0; i < c; i++) {
+                    sub[writeOffset++] = keys[idOffset + (positions[base + i] & 0xFFFF)];
                 }
             }
         }
@@ -862,7 +881,7 @@ public final class LongSwissHash extends SwissHash implements LongHashTable, Par
         int pageIndex = 0;
         byte[] keyPage = keyPages[0];
         int indexInPage = 0;
-        var partitionedKeys = new LongPartitionedHashKeys(breaker, Math.max(Math.ceilDiv(size, NUM_PARTITIONS), 1));
+        var partitionedKeys = new LongPartitionedHashKeys(breaker, Math.max(Math.ceilDiv(size, NUM_PARTITIONS), 1), true);
         final int[] partitionOffsets = partitionedKeys.partitionCounts;
         boolean success = false;
         try {
@@ -913,7 +932,7 @@ public final class LongSwissHash extends SwissHash implements LongHashTable, Par
         if (smallCore != null) {
             return smallCore.mergeKeys(subKeys.partitionKeys[partitionIndex], resultIds, keysInPartition);
         } else {
-            return bigCore.mergeKeys(subKeys.partitionKeys[partitionIndex], resultIds, keysInPartition);
+            return bigCore.mergeKeys(subKeys.partitionKeys[partitionIndex], resultIds, keysInPartition, subKeys.distinct);
         }
     }
 

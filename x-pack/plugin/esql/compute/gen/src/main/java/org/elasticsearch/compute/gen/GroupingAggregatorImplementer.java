@@ -112,6 +112,7 @@ public class GroupingAggregatorImplementer {
     private final boolean processNulls;
     private final boolean supportsPartitioning;
     private final boolean hasCombinePartition;
+    private final boolean hasCreatePartitioningSplitter;
     /**
      * True when partition values are {@code BytesRefSequence} and must be merged via
      * {@code combineIntermediate} rather than {@code combine}. This applies when the state
@@ -185,6 +186,12 @@ public class GroupingAggregatorImplementer {
         this.anyArgumentSupportsVectors = aggParams.stream().anyMatch(a -> a instanceof StandardArgument && a.supportsVectorReadAccess());
         this.processNulls = processNulls;
         this.supportsPartitioning = supportsPartitioning;
+        this.hasCreatePartitioningSplitter = optionalStaticMethod(
+            declarationType,
+            requireType(PARTITION_SPLITTER),
+            requireName("createPartitioningSplitter"),
+            requireArgs(requireType(aggState.type()), requireType(CIRCUIT_BREAKER))
+        ) != null;
         this.hasCombinePartition = optionalStaticMethod(
             declarationType,
             requireVoidType(),
@@ -318,6 +325,7 @@ public class GroupingAggregatorImplementer {
             builder.addMethod(supportPartitioning());
             builder.addMethod(createPartitioningSplitter());
             builder.addMethod(combinePartition());
+            builder.addMethod(reset());
         }
         builder.addMethod(toStringMethod());
         builder.addMethod(close());
@@ -936,13 +944,28 @@ public class GroupingAggregatorImplementer {
             .build();
     }
 
+    private MethodSpec reset() {
+        return MethodSpec.methodBuilder("reset")
+            .addAnnotation(Override.class)
+            .addModifiers(Modifier.PUBLIC)
+            .returns(TypeName.BOOLEAN)
+            .addParameter(TypeName.INT, "groups")
+            .addStatement("return state.reset(groups)")
+            .build();
+    }
+
     private MethodSpec createPartitioningSplitter() {
         return MethodSpec.methodBuilder("createPartitioningSplitter")
             .addAnnotation(Override.class)
             .addModifiers(Modifier.PUBLIC)
             .addParameter(CIRCUIT_BREAKER, "breaker")
             .returns(PARTITION_SPLITTER)
-            .addStatement("return state.createPartitioningSplitter(breaker)")
+            .addStatement(
+                hasCreatePartitioningSplitter
+                    ? "return $T.createPartitioningSplitter(state, breaker)"
+                    : "return state.createPartitioningSplitter(breaker)",
+                hasCreatePartitioningSplitter ? new Object[] { declarationType } : new Object[0]
+            )
             .build();
     }
 

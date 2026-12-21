@@ -147,9 +147,12 @@ abstract class SingleDimensionValuesSource<T extends Comparable<T>> implements R
     // would let CompositeAggregator#getLeafCollector return inner.competitiveIterator() for numeric and date sources too.
     // This matters for logsdb and tsdb, where @timestamp is always skipper backed.
     protected boolean checkIfSortedDocsIsApplicable(IndexReader reader, MappedFieldType fieldType) {
-        if (fieldType == null || (missingBucket && afterValue == null) || fieldType.indexType().hasDenseIndex() == false ||
-        // inverse of the natural order
-            reverseMul == -1) {
+        // sorted docs only visit docs with a value, so a missing bucket must sort before the after key
+        if (fieldType == null
+            || (missingBucket && (afterValue == null || missingOrder.compareAnyValueToMissing(reverseMul) < 0))
+            || fieldType.indexType().hasDenseIndex() == false
+            // inverse of the natural order
+            || reverseMul == -1) {
             return false;
         }
 

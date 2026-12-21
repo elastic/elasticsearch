@@ -157,8 +157,8 @@ class GlobalOrdinalValuesSource extends SingleDimensionValuesSource<BytesRef> {
         if (cmp == 0 && isTopValueInsertionPoint) {
             // the top value is missing in this shard, the comparison is against
             // the insertion point of the top value so equality means that the value
-            // is "after" the insertion point.
-            return missingOrder.compareAnyValueToMissing(reverseMul);
+            // is "after" the insertion point. Both sides are real terms, so only the sort order decides.
+            return reverseMul;
         }
         return cmp;
     }

@@ -146,11 +146,6 @@ tests:
   - :x-pack:plugin:ml:qa:native-multi-node-tests:javaRestTest
   method: testFailedDeploymentStats
   issue: https://github.com/elastic/elasticsearch/issues/157341
-- class: org.elasticsearch.compute.operator.exchange.ExchangeServiceTests
-  tasks:
-  - :x-pack:plugin:esql:compute:test
-  method: testExchangeSourceContinueOnFailure
-  issue: https://github.com/elastic/elasticsearch/issues/157535
 - class: org.elasticsearch.xpack.stateless.cache.SearchCommitPrefetcherIT
   tasks:
   - :x-pack:plugin:stateless:internalClusterTest
@@ -584,6 +579,7 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: testRefreshFalseLeavesRowsInvisibleUntilRefreshed
   issue: https://github.com/elastic/elasticsearch/issues/169324
+<<<<<<< HEAD
 - class: org.elasticsearch.action.admin.cluster.node.tasks.TasksIT
   tasks:
   - :server:internalClusterTest
@@ -594,6 +590,23 @@ tests:
   - :x-pack:plugin:ml:qa:native-multi-node-tests:javaRestTest
   method: testRealtimeAfterSparseLookbackShouldSkipEmptyBuckets
   issue: https://github.com/elastic/elasticsearch/issues/169710
+=======
+- class: org.elasticsearch.index.codec.vectors.ES814HnswScalarQuantizedVectorsFormatTests
+  tasks:
+  - :server:test
+  method: testRandomWithUpdatesAndGraph
+  issue: https://github.com/elastic/elasticsearch/issues/160957
+- class: org.elasticsearch.index.codec.vectors.es816.ES816HnswBinaryQuantizedVectorsFormatTests
+  tasks:
+  - :server:test
+  method: testRandomWithUpdatesAndGraph
+  issue: https://github.com/elastic/elasticsearch/issues/160958
+- class: org.elasticsearch.index.codec.vectors.es818.ES818HnswBinaryQuantizedVectorsFormatTests
+  tasks:
+  - :server:test
+  method: testRandomWithUpdatesAndGraph
+  issue: https://github.com/elastic/elasticsearch/issues/160380
+>>>>>>> 6116412ba844b5dcc4a8a1be91fe58b2caba25bb
 - class: org.elasticsearch.xpack.esql.optimizer.rules.RuleUtilsFoldableRefsTests
   tasks:
   - :x-pack:plugin:esql:test
@@ -653,11 +666,6 @@ tests:
   - :x-pack:plugin:stateless:internalClusterTest
   method: testStressWithRelocationFailures
   issue: https://github.com/elastic/elasticsearch/issues/170470
-- class: org.elasticsearch.xpack.encryption.ProjectEncryptionKeyIT
-  tasks:
-  - :x-pack:plugin:encryption:internalClusterTest
-  method: testKeyIsGeneratedOnFreshCluster
-  issue: https://github.com/elastic/elasticsearch/issues/170499
 - class: org.elasticsearch.xpack.ccr.CcrTimeSeriesDataStreamsIT
   tasks:
   - :x-pack:plugin:ccr:internalClusterTest
@@ -683,3 +691,33 @@ tests:
   - :x-pack:plugin:searchable-snapshots:heapPressureTest
   method: testHeldRequestCacheHitsDoNotKillTheDataNode
   issue: https://github.com/elastic/elasticsearch/issues/170726
+- class: org.elasticsearch.indices.breaker.HierarchyCircuitBreakerServiceTests
+  tasks:
+  - :server:test
+  method: testParentTriggersG1GCBeforeBreaking
+  issue: https://github.com/elastic/elasticsearch/issues/170974
+- class: org.elasticsearch.index.codec.columnar.ColumnarKeywordCodecTests
+  tasks:
+  - :server:test
+  method: testAKeywordFieldWithoutAnIndexWritesFiltersAndKeepsTermQueriesExact
+  issue: https://github.com/elastic/elasticsearch/issues/170976
+- class: org.elasticsearch.index.codec.tsdb.ES819DocValuesDuelTests
+  tasks:
+  - :server:test
+  method: testDuel
+  issue: https://github.com/elastic/elasticsearch/issues/170979
+- class: org.elasticsearch.index.codec.tsdb.es95.ES95VsES819DocValuesDuelTests
+  tasks:
+  - :server:test
+  method: testDuel
+  issue: https://github.com/elastic/elasticsearch/issues/170981
+- class: org.elasticsearch.backwards.MixedClusterClientYamlTestSuiteIT
+  tasks:
+  - :qa:mixed-cluster:v9.6.1#yamlRestTest
+  method: test {yaml=search.vectors/280_vectordb_columnar_index_mode/Create vectordb_columnar index with dynamic text and vector fields}
+  issue: https://github.com/elastic/elasticsearch/issues/171045
+- class: org.elasticsearch.reindex.management.ReindexListRelocationIT
+  tasks:
+  - :modules:reindex-management:internalClusterTest
+  method: testListReindexShowsOriginalIdentityAfterRelocation
+  issue: https://github.com/elastic/elasticsearch/issues/171199

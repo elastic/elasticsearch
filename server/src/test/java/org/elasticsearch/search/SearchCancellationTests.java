@@ -11,6 +11,7 @@ package org.elasticsearch.search;
 import org.apache.lucene.document.Document;
 import org.apache.lucene.document.Field;
 import org.apache.lucene.document.IntPoint;
+import org.apache.lucene.document.KnnByteVectorField;
 import org.apache.lucene.document.KnnFloatVectorField;
 import org.apache.lucene.document.StringField;
 import org.apache.lucene.index.FloatVectorValues;
@@ -22,15 +23,22 @@ import org.apache.lucene.index.PointValues;
 import org.apache.lucene.index.Terms;
 import org.apache.lucene.index.TermsEnum;
 import org.apache.lucene.search.AcceptDocs;
+import org.apache.lucene.search.DocAndFloatFeatureBuffer;
+import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.TotalHitCountCollectorManager;
+<<<<<<< HEAD
 import org.apache.lucene.store.DataAccessHint;
+=======
+import org.apache.lucene.search.VectorScorer;
+>>>>>>> 6116412ba844b5dcc4a8a1be91fe58b2caba25bb
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.tests.index.RandomIndexWriter;
 import org.apache.lucene.tests.util.TestUtil;
 import org.apache.lucene.util.automaton.CompiledAutomaton;
 import org.apache.lucene.util.automaton.RegExp;
 import org.elasticsearch.common.lucene.search.Queries;
+import org.elasticsearch.core.CheckedSupplier;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.search.internal.ContextIndexSearcher;
 import org.elasticsearch.tasks.TaskCancelledException;
@@ -42,12 +50,14 @@ import java.io.IOException;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
 
 public class SearchCancellationTests extends ESTestCase {
 
     private static final String STRING_FIELD_NAME = "foo";
     private static final String POINT_FIELD_NAME = "point";
     private static final String KNN_FIELD_NAME = "vector";
+    private static final String KNN_BYTE_FIELD_NAME = "byte_vector";
 
     private static Directory dir;
     private static IndexReader reader;
@@ -232,6 +242,59 @@ public class SearchCancellationTests extends ESTestCase {
         searcher.removeQueryCancellation(cancellation);
         // On the first doc when already canceled, it throws, but with the cancellation removed, it should not
         iterator.nextDoc();
+    }
+
+    /** Scoring a batch through {@link VectorScorer#bulk} on the exitable reader must throw once the search is cancelled. */
+    public void testExitableDirectoryReaderVectorBulkScorers() throws IOException {
+        AtomicBoolean cancelled = new AtomicBoolean(false);
+        Runnable cancellation = () -> {
+            if (cancelled.get()) {
+                throw new TaskCancelledException("cancelled");
+            }
+        };
+        try (Directory bulkDir = newDirectory(); RandomIndexWriter w = new RandomIndexWriter(random(), bulkDir)) {
+            // More documents than fit in one batch, so that some are left to score after the first batch
+            int numDocs = between(VectorScorer.DEFAULT_BULK_BATCH_SIZE + 1, 4 * VectorScorer.DEFAULT_BULK_BATCH_SIZE);
+            for (int i = 0; i < numDocs; i++) {
+                Document doc = new Document();
+                doc.add(new KnnFloatVectorField(KNN_FIELD_NAME, new float[] { 1.0f, 0.5f, 42.0f }));
+                doc.add(new KnnByteVectorField(KNN_BYTE_FIELD_NAME, new byte[] { 1, 2, 42 }));
+                w.addDocument(doc);
+            }
+            w.forceMerge(1);
+            try (IndexReader singleSegmentReader = w.getReader()) {
+                ContextIndexSearcher searcher = new ContextIndexSearcher(
+                    singleSegmentReader,
+                    IndexSearcher.getDefaultSimilarity(),
+                    IndexSearcher.getDefaultQueryCache(),
+                    IndexSearcher.getDefaultQueryCachingPolicy(),
+                    true
+                );
+                searcher.addQueryCancellation(cancellation);
+                final LeafReader leaf = getOnlyLeafReader(searcher.getIndexReader());
+                float[] floatTarget = new float[] { 1f, 1f, 1f };
+                byte[] byteTarget = new byte[] { 1, 1, 1 };
+
+                assertBulkScoringIsCancellable(cancelled, leaf, () -> leaf.getFloatVectorValues(KNN_FIELD_NAME).scorer(floatTarget));
+                assertBulkScoringIsCancellable(cancelled, leaf, () -> leaf.getFloatVectorValues(KNN_FIELD_NAME).rescorer(floatTarget));
+                assertBulkScoringIsCancellable(cancelled, leaf, () -> leaf.getByteVectorValues(KNN_BYTE_FIELD_NAME).scorer(byteTarget));
+                assertBulkScoringIsCancellable(cancelled, leaf, () -> leaf.getByteVectorValues(KNN_BYTE_FIELD_NAME).rescorer(byteTarget));
+            }
+        }
+    }
+
+    private static void assertBulkScoringIsCancellable(
+        AtomicBoolean cancelled,
+        LeafReader leaf,
+        CheckedSupplier<VectorScorer, IOException> scorerSupplier
+    ) throws IOException {
+        cancelled.set(false); // Avoid exception during construction of the wrapper objects
+        VectorScorer.Bulk bulk = scorerSupplier.get().bulk(randomBoolean() ? null : DocIdSetIterator.all(leaf.maxDoc()));
+        DocAndFloatFeatureBuffer buffer = new DocAndFloatFeatureBuffer();
+        bulk.nextDocsAndScores(DocIdSetIterator.NO_MORE_DOCS, null, buffer);
+        assertThat(buffer.size, greaterThan(0));
+        cancelled.set(true);
+        expectThrows(TaskCancelledException.class, () -> bulk.nextDocsAndScores(DocIdSetIterator.NO_MORE_DOCS, null, buffer));
     }
 
     private static class PointValuesIntersectVisitor implements PointValues.IntersectVisitor {

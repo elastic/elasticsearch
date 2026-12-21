@@ -9,6 +9,7 @@
 
 package org.elasticsearch.index.fielddata;
 
+import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.search.SortField;
 import org.apache.lucene.search.SortedNumericSelector;
 import org.apache.lucene.search.SortedNumericSortField;
@@ -79,6 +80,15 @@ public abstract class IndexNumericFieldData implements IndexFieldData<LeafNumeri
      * The numeric type of this number.
      */
     public abstract NumericType getNumericType();
+
+    /**
+     * The longs the segment stores for this field, as {@code SORTED_NUMERIC} doc values would hold them, without converting
+     * them to the field's value type. Slicing hashes these, so a field's layout must not change which slice a document lands in.
+     * Override when the field's doc values are not {@code SORTED_NUMERIC}.
+     */
+    public SortedNumericLongValues storedLongValues(LeafReader reader) throws IOException {
+        return SortedNumericLongValues.getLongValues(getFieldName(), reader);
+    }
 
     /**
      * Returns the {@link SortField} to used for sorting.

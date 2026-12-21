@@ -537,7 +537,7 @@ class ExitableDirectoryReader extends FilterDirectoryReader {
 
                 @Override
                 public VectorScorer.Bulk bulk(DocIdSetIterator matchingDocs) throws IOException {
-                    return scorer.bulk(matchingDocs);
+                    return exitableBulk(scorer.bulk(matchingDocs), queryCancellation);
                 }
 
                 @Override
@@ -564,7 +564,7 @@ class ExitableDirectoryReader extends FilterDirectoryReader {
 
                 @Override
                 public VectorScorer.Bulk bulk(DocIdSetIterator matchingDocs) throws IOException {
-                    return scorer.bulk(matchingDocs);
+                    return exitableBulk(scorer.bulk(matchingDocs), queryCancellation);
                 }
 
                 @Override
@@ -627,7 +627,7 @@ class ExitableDirectoryReader extends FilterDirectoryReader {
 
                 @Override
                 public VectorScorer.Bulk bulk(DocIdSetIterator matchingDocs) throws IOException {
-                    return scorer.bulk(matchingDocs);
+                    return exitableBulk(scorer.bulk(matchingDocs), queryCancellation);
                 }
 
                 @Override
@@ -654,7 +654,7 @@ class ExitableDirectoryReader extends FilterDirectoryReader {
 
                 @Override
                 public VectorScorer.Bulk bulk(DocIdSetIterator matchingDocs) throws IOException {
-                    return scorer.bulk(matchingDocs);
+                    return exitableBulk(scorer.bulk(matchingDocs), queryCancellation);
                 }
 
                 @Override
@@ -678,6 +678,14 @@ class ExitableDirectoryReader extends FilterDirectoryReader {
         public FloatVectorValues copy() throws IOException {
             return new ExitableFloatVectorValues(in.copy(), queryCancellation);
         }
+    }
+
+    /** Wraps the bulk scorer so that query cancellation is checked before each batch of documents is scored. */
+    private static VectorScorer.Bulk exitableBulk(VectorScorer.Bulk bulk, QueryCancellation queryCancellation) {
+        return (upTo, liveDocs, buffer) -> {
+            queryCancellation.checkCancelled();
+            return bulk.nextDocsAndScores(upTo, liveDocs, buffer);
+        };
     }
 
     /** Wraps the iterator in an exitable iterator, specializing for KnnVectorValues.DocIndexIterator. */

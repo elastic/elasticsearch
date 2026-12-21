@@ -21,6 +21,7 @@ import org.apache.parquet.filter2.dictionarylevel.DictionaryFilter;
 import org.apache.parquet.filter2.predicate.FilterApi;
 import org.apache.parquet.filter2.predicate.FilterPredicate;
 import org.apache.parquet.filter2.predicate.LogicalInverseRewriter;
+import org.apache.parquet.filter2.predicate.Operators;
 import org.apache.parquet.filter2.predicate.UserDefinedPredicate;
 import org.apache.parquet.hadoop.metadata.BlockMetaData;
 import org.apache.parquet.hadoop.metadata.ColumnChunkMetaData;
@@ -41,6 +42,7 @@ import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.EnumSet;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -578,6 +580,97 @@ public class DictionaryPruningTests extends ESTestCase {
         }
     }
 
+    /**
+     * A non-contiguous {@code IN} that covers every dictionary entry matches every row, which statistics alone cannot
+     * prove. One entry outside the set, a null, a plain fallback page or a page not fetched for pruning undoes it.
+     */
+    public void testAllMatchWhenTheDictionaryIsCovered() throws IOException {
+        FilterPredicate in = FilterApi.in(FilterApi.intColumn("id"), hashSet(1, 5, 9, 42));
+        BlockMetaData block = block(intCol("id", 1, 9));
+        assertFalse("statistics cannot prove it", TriviallyPassesChecker.check(in, block));
+        assertTrue(allMatch(in, block, Set.of("id"), store(Map.of("id", () -> ints(1, 5, 9)))));
+        assertFalse(allMatch(in, block, Set.of("id"), store(Map.of("id", () -> ints(1, 5, 7, 9)))));
+
+        IntStatistics withNulls = intStats(1, 9);
+        withNulls.setNumNulls(3);
+        BlockMetaData nullable = block(chunk("id", PrimitiveType.PrimitiveTypeName.INT32, withNulls, PURE, 100L, 1L, 200L));
+        assertFalse(allMatch(in, nullable, Set.of("id"), store(Map.of("id", () -> ints(1, 5, 9)))));
+        // DictionaryFilter ignores nulls when it drops the negated Eq, so only the null guard stops this one.
+        FilterPredicate notThree = FilterApi.notEq(FilterApi.intColumn("id"), 3);
+        assertTrue(allMatch(notThree, block, Set.of("id"), store(Map.of("id", () -> ints(1, 5, 9)))));
+        assertFalse(allMatch(notThree, nullable, Set.of("id"), store(Map.of("id", () -> ints(1, 5, 9)))));
+
+        BlockMetaData fallback = block(chunk("id", PrimitiveType.PrimitiveTypeName.INT32, intStats(1, 9), PLAIN_FALLBACK, 100L, 1L, 200L));
+        assertFalse(allMatch(in, fallback, Set.of("id"), store(Map.of("id", () -> ints(1, 5, 9)))));
+
+        RecordingStore unfetched = store(Map.of("id", () -> ints(1, 5, 9)));
+        assertFalse(allMatch(in, block, Set.of(), unfetched));
+        assertEquals("a page not fetched for pruning is not read", List.of(), unfetched.reads);
+    }
+
+    /** A conjunct statistics prove needs no dictionary; an absent column, floating point or a guarded column never proves. */
+    public void testAllMatchMixesStatisticsAndDictionaryProofs() throws IOException {
+        FilterPredicate in = FilterApi.in(FilterApi.intColumn("id"), hashSet(1, 5, 9, 42));
+        BlockMetaData block = block(intCol("id", 1, 9), intCol("x", 10, 20));
+        Map<String, Supplier<DictionaryPage>> pages = Map.of("id", () -> ints(1, 5, 9));
+        FilterPredicate withStatsConjunct = FilterApi.and(in, FilterApi.gt(FilterApi.intColumn("x"), 5));
+        assertTrue(allMatch(withStatsConjunct, block, Set.of("id"), store(pages)));
+        FilterPredicate withUndecidedConjunct = FilterApi.and(in, FilterApi.gt(FilterApi.intColumn("x"), 15));
+        assertFalse(allMatch(withUndecidedConjunct, block, Set.of("id"), store(pages)));
+
+        // DictionaryFilter answers "cannot match" for an absent column, which would make this NotEq all-match.
+        assertFalse(allMatch(FilterApi.notEq(FilterApi.intColumn("absent"), 3), block, Set.of("absent"), store(pages)));
+
+        BlockMetaData floats = block(floatCol("f", 0f, 1f));
+        FilterPredicate notZero = FilterApi.notEq(FilterApi.floatColumn("f"), 0f);
+        assertFalse(allMatch(notZero, floats, Set.of("f"), store(Map.of("f", () -> floats(-0f, 1f)))));
+
+        DictionaryPruning.DictionaryAllMatch guarded = new DictionaryPruning.DictionaryAllMatch(
+            new boolean[1],
+            Set.of(ColumnPath.get("id")),
+            Set.of()
+        );
+        assertFalse(DictionaryPruning.allMatch(in, block, Set.of("id"), guarded, store(pages)));
+
+        DictionaryPruning.allMatchDisabledForTests.set(true);
+        try {
+            assertFalse(allMatch(in, block, Set.of("id"), store(pages)));
+        } finally {
+            DictionaryPruning.allMatchDisabledForTests.remove();
+        }
+    }
+
+    /**
+     * Strings, where statistics never prove a multi-value {@code IN} and truncated bounds leave a prefix range
+     * undecided: the shapes {@code k IN ("a", "c", "e", "z")}, {@code k == "a"} and {@code STARTS_WITH(k, "ab")}.
+     */
+    public void testAllMatchOnStringDictionaries() throws IOException {
+        BinaryStatistics noBounds = new BinaryStatistics();
+        noBounds.setNumNulls(0);
+        BlockMetaData block = block(chunk("k", PrimitiveType.PrimitiveTypeName.BINARY, noBounds, PURE, 100L, 1L, 200L));
+        Operators.BinaryColumn k = FilterApi.binaryColumn("k");
+        FilterPredicate in = FilterApi.in(
+            k,
+            // A mutable set: DictionaryFilter asks it about null.
+            new HashSet<>(List.of(Binary.fromString("a"), Binary.fromString("c"), Binary.fromString("e"), Binary.fromString("z")))
+        );
+        assertTrue(allMatch(in, block, Set.of("k"), store(Map.of("k", () -> strings("a", "c", "e")))));
+        assertFalse(allMatch(in, block, Set.of("k"), store(Map.of("k", () -> strings("a", "b", "e")))));
+
+        FilterPredicate eq = FilterApi.eq(k, Binary.fromString("a"));
+        assertTrue(allMatch(eq, block, Set.of("k"), store(Map.of("k", () -> strings("a")))));
+        assertFalse(allMatch(eq, block, Set.of("k"), store(Map.of("k", () -> strings("a", "b")))));
+
+        FilterPredicate prefix = FilterApi.and(FilterApi.gtEq(k, Binary.fromString("ab")), FilterApi.lt(k, Binary.fromString("ac")));
+        assertTrue(allMatch(prefix, block, Set.of("k"), store(Map.of("k", () -> strings("aba", "abz")))));
+        assertFalse(allMatch(prefix, block, Set.of("k"), store(Map.of("k", () -> strings("aba", "acz")))));
+    }
+
+    private static boolean allMatch(FilterPredicate predicate, BlockMetaData block, Set<String> fetched, DictionaryPageReadStore store) {
+        DictionaryPruning.DictionaryAllMatch sink = new DictionaryPruning.DictionaryAllMatch(new boolean[1], Set.of(), Set.of());
+        return DictionaryPruning.allMatch(predicate, block, fetched, sink, store);
+    }
+
     private static BlockMetaData block(ColumnChunkMetaData... columns) {
         BlockMetaData block = new BlockMetaData();
         block.setRowCount(100);
@@ -687,6 +780,16 @@ public class DictionaryPruningTests extends ESTestCase {
             buf.putFloat(value);
         }
         return page(buf.array(), values.length);
+    }
+
+    private static DictionaryPage strings(String... values) {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        for (String value : values) {
+            byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
+            out.writeBytes(ByteBuffer.allocate(Integer.BYTES).order(ByteOrder.LITTLE_ENDIAN).putInt(bytes.length).array());
+            out.writeBytes(bytes);
+        }
+        return page(out.toByteArray(), values.length);
     }
 
     private static DictionaryPage page(byte[] raw, int count) {

@@ -442,101 +442,139 @@ public final class SnapshotsService extends AbstractLifecycleComponent implement
         }
         final String snapshotName = IndexNameExpressionResolver.resolveDateMathExpression(request.target());
         SnapshotsServiceUtils.validate(repositoryName, snapshotName);
-        // TODO: create snapshot UUID in CloneSnapshotRequest and make this operation idempotent to cleanly deal with transport layer
-        // retries
-        final SnapshotId snapshotId = new SnapshotId(snapshotName, UUIDs.randomBase64UUID());
-        final Snapshot snapshot = new Snapshot(projectId, repositoryName, snapshotId);
+        final Snapshot snapshot = new Snapshot(projectId, repositoryName, new SnapshotId(snapshotName, UUIDs.randomBase64UUID()));
         initializingClones.add(snapshot);
-        executeConsistentStateUpdate(repository, repositoryData -> new ClusterStateUpdateTask(request.masterNodeTimeout()) {
+        submitCreateCloneRequest(request, snapshot, ActionListener.releaseBefore(() -> initializingClones.remove(snapshot), listener));
+    }
 
-            private SnapshotsInProgress.Entry newEntry;
+    private void submitCreateCloneRequest(CloneSnapshotRequest request, Snapshot snapshot, ActionListener<Void> listener) {
+        final var projectId = snapshot.getProjectId();
+        final var repositoryName = request.repository();
+        final Repository repository;
+        try {
+            repository = repositoriesService.repository(projectId, repositoryName);
+        } catch (Exception e) {
+            listener.onFailure(e);
+            return;
+        }
 
-            @Override
-            public ClusterState execute(ClusterState currentState) {
-                final var projectMetadata = currentState.metadata().getProject(projectId);
-                SnapshotsServiceUtils.ensureRepositoryExists(repositoryName, projectMetadata);
-                SnapshotsServiceUtils.ensureSnapshotNameAvailableInRepo(repositoryData, snapshotName, repositoryName);
-                SnapshotsServiceUtils.ensureNoCleanupInProgress(currentState, repositoryName, snapshotName, "clone snapshot");
-                SnapshotsServiceUtils.ensureNotReadOnly(projectMetadata, repositoryName);
-                final SnapshotsInProgress snapshots = SnapshotsInProgress.get(currentState);
-                SnapshotsServiceUtils.ensureSnapshotNameNotRunning(snapshots, projectId, repositoryName, snapshotName);
-                SnapshotsServiceUtils.validate(repositoryName, snapshotName, projectMetadata);
+        final var snapshotName = snapshot.getSnapshotId().getName();
+        assert initializingClones.contains(snapshot);
+        repositoryDataMasterServiceCache.acquire(
+            repository,
+            EsExecutors.DIRECT_EXECUTOR_SERVICE, // Listener is lightweight, only submits a cluster state update task, no need to fork
+            listener.delegateFailureAndWrap((l, repositoryDataRef) -> {
+                assert initializingClones.contains(snapshot);
+                final var cloneTaskDescription = "clone_snapshot [" + request.source() + "][" + snapshotName + ']';
 
-                final SnapshotId sourceSnapshotId = repositoryData.getSnapshotIds()
-                    .stream()
-                    .filter(src -> src.getName().equals(request.source()))
-                    .findAny()
-                    .orElseThrow(() -> new SnapshotMissingException(repositoryName, request.source()));
-                final SnapshotDeletionsInProgress deletionsInProgress = SnapshotDeletionsInProgress.get(currentState);
-                if (deletionsInProgress.getEntries().stream().anyMatch(entry -> entry.snapshots().contains(sourceSnapshotId))) {
-                    throw new ConcurrentSnapshotExecutionException(
-                        repositoryName,
-                        sourceSnapshotId.getName(),
-                        "cannot clone from snapshot that is being deleted"
-                    );
-                }
-                ensureBelowConcurrencyLimit(repositoryName, snapshotName, snapshots, deletionsInProgress);
-                final List<String> indicesForSnapshot = new ArrayList<>();
-                for (IndexId indexId : repositoryData.getIndices().values()) {
-                    if (repositoryData.getSnapshots(indexId).contains(sourceSnapshotId)) {
-                        indicesForSnapshot.add(indexId.getName());
+                class CreateCloneTask implements ClusterStateTaskListener {
+                    @Override
+                    public void onFailure(Exception e) {
+                        repositoryDataRef.close();
+                        SnapshotsServiceUtils.logSnapshotFailure("clone", snapshot, e);
+                        l.onFailure(e);
                     }
                 }
-                final List<String> matchingIndices = SnapshotUtils.filterIndices(
-                    indicesForSnapshot,
-                    request.indices(),
-                    request.indicesOptions()
-                );
-                if (matchingIndices.isEmpty()) {
-                    throw new SnapshotException(
-                        new Snapshot(projectId, repositoryName, sourceSnapshotId),
-                        "No indices in the source snapshot ["
-                            + sourceSnapshotId
-                            + "] matched requested pattern ["
-                            + Strings.arrayToCommaDelimitedString(request.indices())
-                            + "]"
-                    );
-                }
-                newEntry = SnapshotsInProgress.startClone(
-                    snapshot,
-                    sourceSnapshotId,
-                    repositoryData.resolveIndices(matchingIndices),
-                    threadPool.absoluteTimeInMillis(),
-                    repositoryData.getGenId(),
-                    SnapshotsServiceUtils.minCompatibleVersion(
-                        currentState.nodes().getMaxDataNodeCompatibleIndexVersion(),
-                        repositoryData,
-                        null
-                    )
-                // NB minCompatibleVersion iterates over all the snapshots in the current repositoryData, which probably should happen on a
-                // different thread. Also is the _current_ repositoryData the right thing to consider? The minimum repository format version
-                // can only advance during a snapshot delete which today is never concurrent to other writes, but a future version may allow
-                // for more concurrency between deletes and writes that breaks some assumptions in this area.
-                );
-                return ClusterState.builder(currentState).putCustom(SnapshotsInProgress.TYPE, snapshots.withAddedEntry(newEntry)).build();
-            }
 
-            @Override
-            public void onFailure(Exception e) {
-                initializingClones.remove(snapshot);
-                SnapshotsServiceUtils.logSnapshotFailure("clone", snapshot, e);
-                listener.onFailure(e);
-            }
+                // No batching here, we create a fresh queue each time.
+                clusterService.getMasterService()
+                    .<CreateCloneTask>createTaskQueue(cloneTaskDescription, Priority.NORMAL, batchExecutionContext -> {
+                        assert initializingClones.contains(snapshot);
+                        final var currentState = batchExecutionContext.initialState();
+                        final var repositoryData = repositoryDataRef.getIfAvailable(
+                            SnapshotsServiceUtils.getRepositoryMetadataSafe(repositoryName, currentState.projectState(projectId).metadata())
+                        );
 
-            @Override
-            public void clusterStateProcessed(ClusterState oldState, final ClusterState newState) {
-                logger.info("snapshot clone [{}] started", snapshot);
-                addSnapshotFinalizationListener(snapshot, listener.delegateFailureAndWrap((l, r) -> l.onResponse(null)));
-                createShardCloneEntries(repository, newEntry);
-            }
-        }, "clone_snapshot [" + request.source() + "][" + snapshotName + ']', listener::onFailure);
+                        if (repositoryData == null) {
+                            batchExecutionContext.taskContexts().getFirst().success(() -> {
+                                repositoryDataRef.close();
+                                submitCreateCloneRequest(request, snapshot, l);
+                            });
+                            return currentState;
+                        }
+
+                        final var projectMetadata = currentState.metadata().getProject(projectId);
+                        SnapshotsServiceUtils.ensureRepositoryExists(repositoryName, projectMetadata);
+                        SnapshotsServiceUtils.ensureSnapshotNameAvailableInRepo(repositoryData, snapshotName, repositoryName);
+                        SnapshotsServiceUtils.ensureNoCleanupInProgress(currentState, repositoryName, snapshotName, "clone snapshot");
+                        SnapshotsServiceUtils.ensureNotReadOnly(projectMetadata, repositoryName);
+                        final SnapshotsInProgress snapshots = SnapshotsInProgress.get(currentState);
+                        SnapshotsServiceUtils.ensureSnapshotNameNotRunning(snapshots, projectId, repositoryName, snapshotName);
+                        SnapshotsServiceUtils.validate(repositoryName, snapshotName, projectMetadata);
+
+                        final SnapshotId sourceSnapshotId = repositoryData.getSnapshotIds()
+                            .stream()
+                            .filter(src -> src.getName().equals(request.source()))
+                            .findAny()
+                            .orElseThrow(() -> new SnapshotMissingException(repositoryName, request.source()));
+                        final SnapshotDeletionsInProgress deletionsInProgress = SnapshotDeletionsInProgress.get(currentState);
+                        if (deletionsInProgress.getEntries().stream().anyMatch(entry -> entry.snapshots().contains(sourceSnapshotId))) {
+                            throw new ConcurrentSnapshotExecutionException(
+                                repositoryName,
+                                sourceSnapshotId.getName(),
+                                "cannot clone from snapshot that is being deleted"
+                            );
+                        }
+                        ensureBelowConcurrencyLimit(repositoryName, snapshotName, snapshots, deletionsInProgress);
+                        final List<String> indicesForSnapshot = new ArrayList<>();
+                        for (IndexId indexId : repositoryData.getIndices().values()) {
+                            if (repositoryData.getSnapshots(indexId).contains(sourceSnapshotId)) {
+                                indicesForSnapshot.add(indexId.getName());
+                            }
+                        }
+                        final List<String> matchingIndices = SnapshotUtils.filterIndices(
+                            indicesForSnapshot,
+                            request.indices(),
+                            request.indicesOptions()
+                        );
+                        if (matchingIndices.isEmpty()) {
+                            throw new SnapshotException(
+                                new Snapshot(projectId, repositoryName, sourceSnapshotId),
+                                "No indices in the source snapshot ["
+                                    + sourceSnapshotId
+                                    + "] matched requested pattern ["
+                                    + Strings.arrayToCommaDelimitedString(request.indices())
+                                    + "]"
+                            );
+                        }
+                        final var newEntry = SnapshotsInProgress.startClone(
+                            snapshot,
+                            sourceSnapshotId,
+                            repositoryData.resolveIndices(matchingIndices),
+                            threadPool.absoluteTimeInMillis(),
+                            repositoryData.getGenId(),
+                            SnapshotsServiceUtils.minCompatibleVersion(
+                                currentState.nodes().getMaxDataNodeCompatibleIndexVersion(),
+                                repositoryData,
+                                null
+                            )
+                        // NB minCompatibleVersion iterates over all the snapshots in the current repositoryData, which probably should
+                        // happen on a different thread. Also is the _current_ repositoryData the right thing to consider? The minimum
+                        // repository format version can only advance during a snapshot delete which today is never concurrent to other
+                        // writes, but a future version may allow for more concurrency between deletes and writes that breaks some
+                        // assumptions in this area.
+                        );
+                        final var updatedState = ClusterState.builder(currentState)
+                            .putCustom(SnapshotsInProgress.TYPE, snapshots.withAddedEntry(newEntry))
+                            .build();
+                        batchExecutionContext.taskContexts().getFirst().success(() -> {
+                            repositoryDataRef.close();
+                            logger.info("snapshot clone [{}] started", snapshot);
+                            addSnapshotFinalizationListener(snapshot, l.map(ignored -> null));
+                            createShardCloneEntries(newEntry);
+                        });
+                        return updatedState;
+                    })
+                    .submitTask(cloneTaskDescription, new CreateCloneTask(), request.masterNodeTimeout());
+            })
+        );
     }
 
     /// Determine the number of shards in each index of a clone operation and populate the [SnapshotsInProgress.Entry] with its shard-level
     /// work.
     ///
     /// @param cloneEntry Newly-created clone operation in the cluster state, containing no shard-level work yet.
-    private void createShardCloneEntries(Repository repository, SnapshotsInProgress.Entry cloneEntry) {
+    private void createShardCloneEntries(SnapshotsInProgress.Entry cloneEntry) {
         final Collection<IndexId> indices = cloneEntry.indices().values();
         final SnapshotId sourceSnapshot = cloneEntry.source();
         final Snapshot targetSnapshot = cloneEntry.snapshot();
@@ -548,6 +586,17 @@ public final class SnapshotsService extends AbstractLifecycleComponent implement
             logger.info(() -> "Failed to start snapshot clone [" + cloneEntry + "]", e);
             removeFailedSnapshotFromClusterState(targetSnapshot, e, null, UpdatedShardGenerations.EMPTY);
         };
+
+        final Repository repository;
+        try {
+            repository = repositoriesService.repository(cloneEntry.projectId(), cloneEntry.repository());
+        } catch (Exception e) {
+            // The existence of the clone entry prevents the removal of the repository, and we're still on the master thread here.
+            // Nonetheless we can still technically encounter a missing repository if we failed over to another node that aborted the clone
+            // and then removed the repository before we got as far as running this.
+            onFailure.accept(e);
+            return;
+        }
 
         // 1. step, load SnapshotInfo to make sure that source snapshot was successful for the indices we want to clone
         // TODO: we could skip this step for snapshots with state SUCCESS

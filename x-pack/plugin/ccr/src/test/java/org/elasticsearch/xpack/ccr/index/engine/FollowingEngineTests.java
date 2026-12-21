@@ -71,7 +71,11 @@ import org.elasticsearch.index.store.Store;
 import org.elasticsearch.index.translog.Translog;
 import org.elasticsearch.index.translog.TranslogConfig;
 import org.elasticsearch.indices.breaker.NoneCircuitBreakerService;
+<<<<<<< HEAD
 import org.elasticsearch.plugins.internal.XContentMeteringParserDecorator;
+=======
+import org.elasticsearch.indices.recovery.RecoverySettings;
+>>>>>>> 6116412ba844b5dcc4a8a1be91fe58b2caba25bb
 import org.elasticsearch.test.DummyShardLock;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.threadpool.TestThreadPool;
@@ -772,7 +776,8 @@ public class FollowingEngineTests extends ESTestCase {
                                 true,
                                 randomBoolean(),
                                 randomBoolean(),
-                                randomLongBetween(1, ByteSizeValue.ofMb(32).getBytes())
+                                randomLongBetween(1, ByteSizeValue.ofMb(32).getBytes()),
+                                RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes()
                             )
                         )
                     ) {

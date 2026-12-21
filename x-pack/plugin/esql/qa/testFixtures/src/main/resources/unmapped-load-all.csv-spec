@@ -8264,3 +8264,22 @@ c:long | unmapped_message:keyword
 1      | DISCONNECTED FROM 10.1.0.3
 3      | DISCONNECTION ERROR
 ;
+
+// An INLINE STATS grouping alias named like the unmapped field that its definition reads. The field in the definition is an input field.
+inlineStatsGroupingAliasOfTheUnmappedFieldItReads
+required_capability: inline_stats_fix_grouping_named_like_a_column_it_reads
+
+SET unmapped_fields="LOAD_ALL"\;
+FROM partial_mapping_sample_data
+| INLINE STATS c = COUNT(*) BY unmapped_message = TO_UPPER(unmapped_message)
+| KEEP @timestamp, c, unmapped_message
+| SORT @timestamp DESC
+| LIMIT 4
+;
+
+@timestamp:datetime      | c:long | unmapped_message:keyword
+2024-10-23T13:55:01.543Z | 1      | DISCONNECTED FROM 10.1.0.1
+2024-10-23T13:53:55.832Z | 3      | DISCONNECTION ERROR
+2024-10-23T13:52:55.015Z | 3      | DISCONNECTION ERROR
+2024-10-23T13:51:54.732Z | 3      | DISCONNECTION ERROR
+;

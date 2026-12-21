@@ -331,7 +331,9 @@ public class DatasetWarmingKeyParityIT extends AbstractEsqlIntegTestCase {
         }
         assertThat("declared scan must issue 0 S3 LIST calls", s3ListCount.get(), equalTo(0));
 
-        // 2. Paged / multi-file dataset: LIMIT 10 + full scan hit warmed listing, schema, and footers.
+        // 2. Paged / multi-file dataset: first LIMIT 10 after restart pays only the bounded Phase-1 sample LIST
+        // (an unbounded cached listing is not served for bounded schema sampling per ExternalListingPassCountIT),
+        // while Phase 2 hits the warmed unbounded listing and schema caches; repeat LIMIT 10 and full scan issue 0 LISTs.
         s3ListCount.set(0);
         s3GetCount.set(0);
         listingHitsBefore = cacheStat(cacheService, "listing_cache.hits");
@@ -349,7 +351,18 @@ public class DatasetWarmingKeyParityIT extends AbstractEsqlIntegTestCase {
             cacheStat(cacheService, "schema_cache.hits") - schemaHitsBefore,
             greaterThan(0L)
         );
-        assertThat("paged LIMIT 10 must issue 0 S3 LIST calls", s3ListCount.get(), equalTo(0));
+        assertThat(
+            "first paged LIMIT 10 may issue only the bounded Phase-1 sample S3 LIST call; Phase 2 must hit warmed cache",
+            s3ListCount.get(),
+            equalTo(1)
+        );
+
+        s3ListCount.set(0);
+        s3GetCount.set(0);
+        try (EsqlQueryResponse response = run(syncEsqlQueryRequest("FROM ds_paged | LIMIT 10"))) {
+            assertThat(getValuesList(response), hasSize(10));
+        }
+        assertThat("repeat paged LIMIT 10 must issue 0 S3 LIST calls", s3ListCount.get(), equalTo(0));
 
         EsqlQueryRequest pagedScan = syncEsqlQueryRequest("FROM ds_paged | STATS c = COUNT(*), s = SUM(value)");
         pagedScan.profile(true);

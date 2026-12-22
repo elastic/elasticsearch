@@ -76,6 +76,9 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -3901,24 +3904,37 @@ public class TopNOperatorTests extends OperatorTestCase {
     }
 
     private static void holdLockAndRun(Object lock, long holdMillis, Runnable action) throws Exception {
-        java.util.concurrent.CountDownLatch locked = new java.util.concurrent.CountDownLatch(1);
+        Thread main = Thread.currentThread();
+        CountDownLatch locked = new CountDownLatch(1);
+        AtomicBoolean observedBlocked = new AtomicBoolean();
+        AtomicBoolean actionDone = new AtomicBoolean();
         Thread holder = new Thread(() -> {
             synchronized (lock) {
                 locked.countDown();
-                try {
-                    Thread.sleep(holdMillis);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
+                long waitDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                while (actionDone.get() == false && System.nanoTime() < waitDeadline) {
+                    if (main.getState() == Thread.State.BLOCKED) {
+                        observedBlocked.set(true);
+                        try {
+                            Thread.sleep(holdMillis);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                        break;
+                    }
+                    Thread.onSpinWait();
                 }
             }
         }, "global-topk-lock-holder");
         holder.start();
         try {
-            assertTrue("lock holder did not acquire lock", locked.await(5, java.util.concurrent.TimeUnit.SECONDS));
+            assertTrue("lock holder did not acquire lock", locked.await(5, TimeUnit.SECONDS));
             action.run();
         } finally {
+            actionDone.set(true);
             holder.join(5_000);
         }
+        assertTrue("action did not block on globalTopK lock", observedBlocked.get());
     }
 
     private static Page ascendingPage(BlockFactory blockFactory, long start, int count) {

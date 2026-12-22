@@ -1286,7 +1286,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
      * fully-typed {@link EqlRelation}. Two independent facts fix the output schema:
      * <ul>
      *   <li>The result mode (event / sequence / sample) the parser derived from the EQL query string. Sequence and sample
-     *       queries prepend the synthetics {@code _sequence}, {@code _sequence_stage} and {@code join_keys}.</li>
+     *       queries prepend the synthetics {@code _sequence}, {@code _sequence_stage} and {@code _join_keys}.</li>
      *   <li>The index pattern's field-caps mapping — resolved through the SAME shared path {@code FROM} uses
      *       ({@code IndexResolver} / {@link Analyzer#mappingAsAttributes}), carried in {@link AnalyzerContext#indexResolution()}
      *       keyed by the pattern — becomes one typed column per mapped field. Mapped types the converter cannot extract

@@ -109,14 +109,15 @@ cmd.exe
 sequenceQueryUnnestsToOneRowPerEvent
 required_capability: eql_command
 required_capability: eql_command_size_independent_of_limit
+required_capability: eql_command_underscore_join_keys
 
 EQL eql_test "sequence by pid [process where true] [network where true]" WITH {"event_category_field": "category"}
-| KEEP join_keys, _sequence_stage
-| SORT join_keys, _sequence_stage
+| KEEP _join_keys, _sequence_stage
+| SORT _join_keys, _sequence_stage
 ;
 warning:Line 1:1: EQL query used the default size of [10] matches. Set WITH {\"size\": n} to return more.
 
-join_keys:keyword | _sequence_stage:integer
+_join_keys:keyword | _sequence_stage:integer
 100               | 0
 100               | 1
 200               | 0
@@ -155,15 +156,16 @@ sequenceQueryAppliesRequestFilterBeforeMatching
 required_capability: eql_command
 required_capability: eql_command_request_filter
 required_capability: eql_command_size_independent_of_limit
+required_capability: eql_command_underscore_join_keys
 request_time_filter: 2026-07-22T10:00:01.000Z,2026-07-22T10:00:03.000Z
 
 EQL eql_test "sequence by pid [process where true] [network where true]" WITH {"event_category_field": "category"}
-| KEEP join_keys, _sequence_stage
-| SORT join_keys, _sequence_stage
+| KEEP _join_keys, _sequence_stage
+| SORT _join_keys, _sequence_stage
 ;
 warning:Line 1:1: EQL query used the default size of [10] matches. Set WITH {\"size\": n} to return more.
 
-join_keys:keyword | _sequence_stage:integer
+_join_keys:keyword | _sequence_stage:integer
 200               | 0
 200               | 1
 ;

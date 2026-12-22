@@ -114,7 +114,7 @@ public class EqlSourceOperatorTests extends AnyOperatorTestCase {
     private static final List<Attribute> SEQUENCE_SYNTHETICS = List.of(
         new ReferenceAttribute(Source.EMPTY, "_sequence", LONG),
         new ReferenceAttribute(Source.EMPTY, "_sequence_stage", INTEGER),
-        new ReferenceAttribute(Source.EMPTY, "join_keys", KEYWORD)
+        new ReferenceAttribute(Source.EMPTY, "_join_keys", KEYWORD)
     );
 
     private ThreadPool threadPool;
@@ -263,7 +263,7 @@ public class EqlSourceOperatorTests extends AnyOperatorTestCase {
 
     /**
      * Happy path, sequence mode: the response unnests to one row per event with the {@code _sequence}/
-     * {@code _sequence_stage}/{@code join_keys} synthetics, and a missing event yields a null field row while keeping
+     * {@code _sequence_stage}/{@code _join_keys} synthetics, and a missing event yields a null field row while keeping
      * its synthetics.
      */
     public void testSequenceModeProducesSyntheticsAndMissingNulls() {

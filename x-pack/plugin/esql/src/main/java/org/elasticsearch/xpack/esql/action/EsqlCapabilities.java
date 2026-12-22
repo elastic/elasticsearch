@@ -3268,6 +3268,11 @@ public class EsqlCapabilities {
         EQL_COMMAND_ERRORS_AND_SHADOWED_FIELDS(Build.current().isSnapshot()),
 
         /**
+         * The join-keys column of an EQL sequence or sample is named {@code _join_keys}. Added in #171347.
+         */
+        EQL_COMMAND_UNDERSCORE_JOIN_KEYS(Build.current().isSnapshot()),
+
+        /**
          * Support for the EXTERNAL command (datasource access).
          */
         EXTERNAL_CSV_IP_SUPPORT,

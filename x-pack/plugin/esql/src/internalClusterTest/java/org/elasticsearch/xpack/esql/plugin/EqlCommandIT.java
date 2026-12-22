@@ -182,14 +182,14 @@ public class EqlCommandIT extends AbstractEsqlIntegTestCase {
         try (EsqlQueryResponse resp = run(query)) {
             assertColumnNames(
                 resp.columns(),
-                List.of("_sequence", "_sequence_stage", "join_keys", "@timestamp", "event.category", "process.name", "process.pid")
+                List.of("_sequence", "_sequence_stage", "_join_keys", "@timestamp", "event.category", "process.name", "process.pid")
             );
             assertColumnTypes(resp.columns(), List.of("long", "integer", "keyword", "date", "keyword", "keyword", "long"));
 
             List<List<Object>> rows = getValuesList(resp);
             assertThat(rows, hasSize(2)); // one sequence, two events (process then network), unnested
 
-            // Row 0: the process event (stage 0). join_keys is the pid the sequence matched on.
+            // Row 0: the process event (stage 0). _join_keys is the pid the sequence matched on.
             assertEquals(0L, rows.get(0).get(0));
             assertEquals(0, rows.get(0).get(1));
             assertEquals("100", Objects.toString(rows.get(0).get(2)));

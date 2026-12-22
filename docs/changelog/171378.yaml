@@ -1,12 +1,19 @@
-area: "Authorization, ILM+SLM"
+area: Authorization
 breaking:
-  area: "Authorization, ILM+SLM"
-  details: Please describe the details of this change for the release notes. You can
-    use asciidoc.
-  impact: Please describe the impact of this change to users
+  area: Authorization
+  details: >-
+    Clone, shrink and split authorized only the source index. The name of the index that they create was not checked
+    for a create privilege, unlike a create index request, a rollover with an explicit new index name, bulk and
+    reindex. These APIs now require the `indices:admin/create` privilege on the target index, which the index
+    privileges `create_index`, `manage` and `all` grant.
+  impact: >-
+    A clone, shrink or split is denied with a 403 when the target index name is not covered by a `create_index`,
+    `manage` or `all` privilege of the caller. Grant one of these privileges on the names that the requests create.
+    This includes index lifecycle management, which runs shrink as the user who last put or updated the policy, under
+    generated target names that start with `shrink-`. The role of that user needs the privilege on those names.
   notable: false
-  title: Require `create_index` on resize target index
+  title: Require `create_index` on the target index of clone, shrink and split
 issues: []
 pr: 171378
-summary: Require `create_index` on resize target index
-type: "breaking, bug"
+summary: Require `create_index` on the target index of clone, shrink and split
+type: breaking

@@ -33,6 +33,7 @@ import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAllS
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertNoFailures;
 import static org.elasticsearch.xcontent.XContentFactory.jsonBuilder;
 import static org.hamcrest.Matchers.contains;
+import static org.hamcrest.Matchers.containsString;
 
 public class TermsEnumTests extends ESSingleNodeTestCase {
 
@@ -184,7 +185,7 @@ public class TermsEnumTests extends ESSingleNodeTestCase {
             assertFalse(response.isComplete());
             assertTrue(response.getTerms().isEmpty());
             assertEquals(1, response.getFailedShards());
-            assertThat(response.getShardFailures().get(0).reason(), containsString("is not an IP string literal."));
+            assertThat(response.getShardFailures()[0].reason(), containsString("is not an IP string literal."));
         }
     }
 

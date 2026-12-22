@@ -5277,6 +5277,13 @@ public class EsqlCapabilities {
         NESTED_COLLECTION_COLUMN(NESTED_EXPAND.isEnabled()),
 
         /**
+         * {@code NESTED_EXPAND} and {@code NESTED_ANY} read an index's nested collection through its column under any name: an
+         * {@code EVAL} copy, a {@code RENAME} or a {@code KEEP} of it. Inside {@code NESTED_ANY} a name under the collection is a
+         * field of its nested objects, whatever other columns are called.
+         */
+        NESTED_COLLECTION_REFERENCE(NESTED_EXPAND.isEnabled()),
+
+        /**
          * A full-text function over a child of {@code NESTED_EXPAND} searches, and scores, the child documents with the mapping of the
          * field, as it does inside {@code NESTED_ANY}. Nodes without this reject it, so a mixed cluster must not run tests of the
          * new behavior.

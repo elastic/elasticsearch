@@ -48,6 +48,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.SplitProvider;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageProviderFactory;
+import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNull;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
 import org.elasticsearch.xpack.esql.plan.physical.ExternalSourceExec;
 
@@ -256,6 +257,7 @@ public class FileSplitProviderPruningTests extends ESTestCase {
                 Settings.EMPTY,
                 null,
                 listingService,
+                null,
                 null
             );
 
@@ -287,6 +289,7 @@ public class FileSplitProviderPruningTests extends ESTestCase {
                 Settings.EMPTY,
                 null,
                 new DatasetListingService(Settings.EMPTY, null, null, null, null),
+                null,
                 null
             );
             Map<String, Object> ffwConfig = Map.of("schema_resolution", "first_file_wins");
@@ -414,6 +417,14 @@ public class FileSplitProviderPruningTests extends ESTestCase {
                 discoverPaths(provider, yearFiles, List.of(badOut), SAFE_SKIP_ROW, List.of(eq2024))
             );
         }
+    }
+
+    /** A condition on a list column binds like one on any other column. */
+    public void testConditionOnAListColumnIsBound() {
+        DatasetField field = DatasetField.list("answers", true, DatasetField.value("e", DataType.KEYWORD, true));
+        ReferenceAttribute answers = Analyzer.datasetFieldAsAttribute(SRC, field);
+        List<Expression> conditions = List.of(new IsNull(SRC, answers));
+        assertEquals(conditions, SplitDiscoveryPhase.boundPruningConditions(conditions, List.of(refAttr("v", DataType.INTEGER), answers)));
     }
 
     private static SplitDiscoveryContext discoveryCtx(

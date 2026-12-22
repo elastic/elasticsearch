@@ -1,0 +1,5 @@
+area: Distributed
+issues: []
+pr: 171062
+summary: Fix deadlock in combined mapping updates
+type: bug

@@ -1,7 +1,7 @@
 {
   "cluster.state": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-cluster-state",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-cluster-state",
       "description": "Get the cluster state"
     },
     "stability": "stable",

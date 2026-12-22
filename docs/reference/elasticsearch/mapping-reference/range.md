@@ -290,6 +290,8 @@ results in the following response:
 
 `range` fields support [synthetic `_source`](/reference/elasticsearch/mapping-reference/mapping-source-field.md#synthetic-source) in their default configuration.
 
+{applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` In [columnar index modes](/reference/elasticsearch/columnar/index.md#columnar-source-fidelity), all `range` fields, including `ip_range`, keep their values in their original order, with duplicates. The sorting and deduplication described in this section applies only to synthetic `_source` in other index modes. Stored `_source` returns the values as indexed.
+
 Synthetic source may sort `range` field values and remove duplicates for all `range` fields except `ip_range`. Ranges are sorted by their lower bound and then by upper bound. For example:
 
 $$$synthetic-source-range-sorting-example$$$

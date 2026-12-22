@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.esql.datasources.spi;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 
 import java.util.List;
+import java.util.Set;
 
 /**
  * SPI interface for filter pushdown support in external data sources.
@@ -56,6 +57,17 @@ public interface FilterPushdownSupport {
      */
     default Pushability canPush(Expression expr) {
         return Pushability.NO;
+    }
+
+    /**
+     * Returns a pushdown support scoped to the given multivalued column names so formats that
+     * distinguish single-valued vs multivalued columns for exact {@link Pushability#YES}
+     * promotion can keep predicates on multivalued columns at {@link Pushability#RECHECK}.
+     * Callers pass column names in the same name space (physical vs logical) as the expressions
+     * subsequently handed to {@link #pushFilters(List)} / {@link #canPush(Expression)}.
+     */
+    default FilterPushdownSupport withMultivaluedColumns(Set<String> multivaluedColumns) {
+        return this;
     }
 
     /**

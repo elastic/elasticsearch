@@ -1,0 +1,5 @@
+area: Inference
+issues: []
+pr: 170850
+summary: '[Inference API] Stop sending hardcoded `"n": 1` in chat completion requests'
+type: bug

@@ -10,6 +10,8 @@ package org.elasticsearch.xpack.esql.approximation;
 import org.apache.lucene.util.SetOnce;
 import org.elasticsearch.compute.data.DoubleBlock;
 import org.elasticsearch.compute.data.LongBlock;
+import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.core.Releasables;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
@@ -182,7 +184,14 @@ public class Approximation implements ApproximationDriver {
 
     @Override
     public UnaryOperator<LogicalPlan> processResult(Result result) {
-        Double p = processResult(rowCount(result));
+        Double p;
+        try {
+            assert result.pages().size() == 1;
+            assert result.pages().getFirst().getPositionCount() == 1;
+            p = processResult(result.pages().getFirst(), 0);
+        } finally {
+            Releasables.close(result.pages());
+        }
         if (p == null) {
             return UnaryOperator.identity();
         }
@@ -190,15 +199,17 @@ public class Approximation implements ApproximationDriver {
     }
 
     /**
-     * Processes the subplan results.
+     * Processes the result of the last subplan, which is the row at the position in the page,
+     * without closing the page. The first blocks of the page are those of the subplan. The page
+     * may have other rows and blocks after those, which are ignored.
      * Returns the sample probability suitable for approximation if possible,
      * or null if more subplans need to be executed to obtain it.
      */
-    Double processResult(long rowCount) {
+    Double processResult(Page page, int position) {
         if (sourceRowCount.get() == null) {
-            return processSourceCount(rowCount);
+            return processSourceCount(rowCount(page, position));
         } else {
-            return processCount(rowCount);
+            return processCount(rowCount(page, position));
         }
     }
 
@@ -367,7 +378,7 @@ public class Approximation implements ApproximationDriver {
      * To be safe, the maximum iteration count is capped at 10, and an exception is thrown
      * when this count is exceeded.
      */
-    Double processCount(long rowCount) {
+    private Double processCount(long rowCount) {
         subPlanIterationCount += 1;
         if (subPlanIterationCount > 10) {
             throw new IllegalStateException("Approximation count iteration limit exceeded");
@@ -396,20 +407,14 @@ public class Approximation implements ApproximationDriver {
     }
 
     /**
-     * Returns the row count in the result and closes the result.
+     * Returns the row count at the position in the page of a count subplan, which is in the first block.
      */
-    static long rowCount(Result countResult) {
-        assert countResult.pages().size() == 1;
-        assert countResult.pages().getFirst().getBlockCount() == 1;
-        assert countResult.pages().getFirst().getPositionCount() == 1;
-
-        long rowCount = switch (countResult.pages().getFirst().getBlock(0)) {
-            case DoubleBlock doubleBlock -> Math.round(doubleBlock.getDouble(0));
-            case LongBlock longBlock -> longBlock.getLong(0);
-            default -> throw new IllegalStateException("Unexpected value: " + countResult.pages().getFirst().getBlock(0));
+    private static long rowCount(Page page, int position) {
+        return switch (page.getBlock(0)) {
+            case DoubleBlock doubleBlock -> Math.round(doubleBlock.getDouble(doubleBlock.getFirstValueIndex(position)));
+            case LongBlock longBlock -> longBlock.getLong(longBlock.getFirstValueIndex(position));
+            default -> throw new IllegalStateException("Unexpected value: " + page.getBlock(0));
         };
-        countResult.pages().getFirst().close();
-        return rowCount;
     }
 
     /**

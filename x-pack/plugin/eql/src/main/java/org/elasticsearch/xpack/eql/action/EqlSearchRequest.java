@@ -421,6 +421,10 @@ public class EqlSearchRequest extends UntypedActionRequest implements IndicesReq
         return caps;
     }
 
+    /**
+     * Whether field-caps were supplied. The ES|QL {@code EQL} command's profile output reports {@code field_caps_reused} when this is
+     * true and no runtime mappings are set. Read it before the search runs: {@link #takePreResolvedFieldCaps()} clears it.
+     */
     public boolean hasPreResolvedFieldCaps() {
         return preResolvedFieldCaps != null;
     }

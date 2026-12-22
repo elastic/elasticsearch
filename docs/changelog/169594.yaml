@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 169594
+summary: "ESQL:DS: Coalesce Parquet dictionary ref releases on driver threads"
+type: enhancement

@@ -97,4 +97,59 @@ public class AbstractBlockRefCountedTests extends ESTestCase {
         assertThat(counted.closeCount.get(), equalTo(1));
         assertFalse(counted.hasReferences());
     }
+
+    public void testReleaseRefsClosesOnExactZeroAndRunsOnClose() {
+        var counted = new TestRefCounted();
+        AtomicInteger onClose = new AtomicInteger();
+        counted.attachReleasable(onClose::incrementAndGet);
+        int extra = randomIntBetween(1, 8);
+        for (int i = 0; i < extra; i++) {
+            counted.incRef();
+        }
+        counted.makeRefCountsThreadSafe();
+
+        counted.releaseRefs(extra);
+        assertThat(counted.closeCount.get(), equalTo(0));
+        assertThat(onClose.get(), equalTo(0));
+        assertTrue(counted.hasReferences());
+
+        counted.releaseRefs(1);
+        assertThat(counted.closeCount.get(), equalTo(1));
+        assertThat(onClose.get(), equalTo(1));
+        assertFalse(counted.hasReferences());
+    }
+
+    public void testReleaseRefsDoesNotWriteWhenShort() {
+        var counted = new TestRefCounted();
+        counted.incRef();
+        counted.makeRefCountsThreadSafe();
+
+        expectThrows(IllegalStateException.class, () -> counted.releaseRefs(3));
+        assertThat(counted.closeCount.get(), equalTo(0));
+        assertTrue(counted.hasReferences());
+
+        assertFalse(counted.decRef());
+        assertTrue(counted.decRef());
+        assertThat(counted.closeCount.get(), equalTo(1));
+    }
+
+    public void testReleaseRefsMixedWithDecRefClosesOnce() {
+        var counted = new TestRefCounted();
+        AtomicInteger onClose = new AtomicInteger();
+        counted.attachReleasable(onClose::incrementAndGet);
+        counted.incRef();
+        counted.makeRefCountsThreadSafe();
+
+        startInParallel(2, i -> {
+            if (i == 0) {
+                counted.decRef();
+            } else {
+                counted.releaseRefs(1);
+            }
+        });
+
+        assertThat(counted.closeCount.get(), equalTo(1));
+        assertThat(onClose.get(), equalTo(1));
+        assertFalse(counted.hasReferences());
+    }
 }

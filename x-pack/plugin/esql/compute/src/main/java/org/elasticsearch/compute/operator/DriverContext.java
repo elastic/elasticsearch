@@ -14,6 +14,7 @@ import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.concurrent.TaskLoadAttribution;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.LocalCircuitBreaker;
+import org.elasticsearch.compute.data.SharedDictionaryReleases;
 import org.elasticsearch.core.CheckedRunnable;
 import org.elasticsearch.core.CheckedSupplier;
 import org.elasticsearch.core.Nullable;
@@ -82,6 +83,12 @@ public class DriverContext {
     private final BlockFactory blockFactory;
 
     private final AsyncActions asyncActions = new AsyncActions();
+
+    /**
+     * Pending releases of shared dictionary vectors closed on this driver. Flushed from
+     * {@link #finish()} and whenever {@link Driver#run} leaves the thread.
+     */
+    private final SharedDictionaryReleases dictionaryReleases = new SharedDictionaryReleases();
 
     private final WarningsMode warningsMode;
 
@@ -229,6 +236,11 @@ public class DriverContext {
         return snapshot.get() != null;
     }
 
+    /** Pending dictionary releases recorded while this driver is running. */
+    public SharedDictionaryReleases dictionaryReleases() {
+        return dictionaryReleases;
+    }
+
     /**
      * Finishes this context. Further mutating operations should not be performed.
      */
@@ -238,6 +250,13 @@ public class DriverContext {
         }
         // must be called by the thread executing the driver.
         // no more updates to this context.
+        RuntimeException flushFailure = null;
+        try {
+            dictionaryReleases.flush();
+        } catch (RuntimeException e) {
+            // Still publish the snapshot below so the caller can close the local breaker.
+            flushFailure = e;
+        }
         asyncActions.finish();
         var itr = workingSet.iterator();
         workingSet = null;
@@ -251,6 +270,9 @@ public class DriverContext {
             warningsSnapshot = List.copyOf(warnings);
         }
         snapshot.compareAndSet(null, new Snapshot(releasableSet));
+        if (flushFailure != null) {
+            throw flushFailure;
+        }
     }
 
     /**

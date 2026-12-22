@@ -7668,7 +7668,7 @@ public class LogicalPlanOptimizerTests extends AbstractLogicalPlanOptimizerTests
     }
 
     public void testMetricsDuplicateGroupingNamesOnUnmappedField() {
-        String mode = randomFrom("nullify", "load");
+        String mode = randomFrom("nullify", "load", "load_all");
         String statement = "SET unmapped_fields=\""
             + mode
             + "\"; TS k8s | STATS m = max(rate(network.total_cost)) BY missing = "
@@ -7680,6 +7680,79 @@ public class LogicalPlanOptimizerTests extends AbstractLogicalPlanOptimizerTests
         int column = statement.indexOf("missing =") + 1;
         int shadowingColumn = statement.indexOf("missing, cluster") + 1;
         assertWarnings("Line 1:" + column + ": Field 'missing' shadowed by field at line 1:" + shadowingColumn);
+    }
+
+    public void testMetricsDuplicateGroupingNamesOnTwoDimensions() {
+        LogicalPlan plan = planMetricsStatement("TS k8s | STATS m = max(rate(network.total_cost)) BY x = cluster, x = pod");
+
+        assertThat(plan.output().stream().map(Attribute::name).toList(), equalTo(List.of("m", "x")));
+        List<String> firstPassFields = firstPass(plan).aggregates()
+            .stream()
+            .flatMap(aggregate -> aggregate.references().stream())
+            .map(Attribute::name)
+            .toList();
+        assertThat(firstPassFields, hasItem("pod"));
+        assertThat(firstPassFields, not(hasItem("cluster")));
+        assertWarnings("Line 1:53: Field 'x' shadowed by field at line 1:66");
+    }
+
+    public void testMetricsSameDimensionGroupedTwice() {
+        LogicalPlan plan = planMetricsStatement("TS k8s | STATS m = max(rate(network.total_cost)) BY pod, pod");
+
+        assertThat(plan.output().stream().map(Attribute::name).toList(), equalTo(List.of("m", "pod")));
+        assertWarnings("Line 1:53: Field 'pod' shadowed by field at line 1:58");
+    }
+
+    /**
+     * Only one time bucket is allowed. A shadowed one does not count.
+     */
+    public void testMetricsDuplicateGroupingNamesOnTimeBucket() {
+        LogicalPlan plan = planMetricsStatement("TS k8s | STATS m = max(rate(network.total_cost)) BY b = TBUCKET(1h), b = TBUCKET(5m)");
+
+        assertThat(plan.output().stream().map(Attribute::name).toList(), equalTo(List.of("m", "b")));
+        assertThat(firstPass(plan).timeBucket().buckets().fold(FoldContext.small()), equalTo(Duration.ofMinutes(5)));
+        assertWarnings("Line 1:53: Field 'b' shadowed by field at line 1:70");
+    }
+
+    /**
+     * A histogram {@code BUCKET} reads the per-series aggregation of an aggregate over the same field. It has to stay when a later
+     * aggregate shadows the output of that aggregate.
+     */
+    public void testMetricsHistogramBucketKeepsInputOfAggregateShadowedByAggregate() {
+        LogicalPlan plan = planMetricsStatement(
+            "TS exp_histo_sample | STATS x = COUNT(responseTime, b), x = COUNT(@timestamp) BY b = BUCKET(responseTime, 42)"
+        );
+
+        assertThat(plan.output().stream().map(Attribute::name).toList(), equalTo(List.of("x", "b")));
+        assertTrue("the histogram is merged per series", containsExpression(firstPass(plan), HistogramMergeOverTime.class));
+        assertWarnings("Line 1:29: Field 'x' shadowed by field at line 1:57");
+    }
+
+    /**
+     * Same as above, with the grouping itself shadowing the only aggregate over the histogram.
+     */
+    public void testMetricsHistogramBucketKeepsInputOfAggregateShadowedByGrouping() {
+        LogicalPlan plan = planMetricsStatement("TS exp_histo_sample | STATS b = COUNT(responseTime, b) BY b = BUCKET(responseTime, 42)");
+
+        assertThat(plan.output().stream().map(Attribute::name).toList(), equalTo(List.of("b")));
+        assertTrue("the histogram is merged per series", containsExpression(firstPass(plan), HistogramMergeOverTime.class));
+        assertWarnings("Line 1:29: Field 'b' shadowed by field at line 1:59");
+    }
+
+    /**
+     * A bare time-series aggregate groups by an implicit {@code _timeseries}, which the aggregates do not list. It still shadows an
+     * aggregate of the same name.
+     */
+    public void testMetricsImplicitTimeSeriesGroupingShadowsAggregate() {
+        LogicalPlan plan = planMetricsStatement("TS k8s | STATS _timeseries = rate(network.total_cost) BY TBUCKET(1h)");
+
+        assertThat(plan.output().stream().map(Attribute::name).toList(), equalTo(List.of("_timeseries", "TBUCKET(1h)")));
+        assertThat(plan.output().getFirst().dataType(), equalTo(KEYWORD));
+        assertWarnings("Line 1:16: Field '_timeseries' shadowed by field at line 1:10");
+    }
+
+    private static TimeSeriesAggregate firstPass(LogicalPlan plan) {
+        return plan.collect(TimeSeriesAggregate.class).getFirst();
     }
 
     /**

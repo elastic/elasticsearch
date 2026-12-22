@@ -187,7 +187,8 @@ public final class TranslateTimeSeriesAggregate extends AnalyzerRules.Parameteri
         if (inputAggregate.resolved() == false) {
             return inputAggregate;
         }
-        TimeSeriesAggregate aggregate = replaceSurrogateTimeseriesAggs(removeShadowedExpressions(inputAggregate, context));
+        TimeSeriesAggregate unshadowed = replaceSurrogateTimeseriesAggs(inputAggregate);
+        TimeSeriesAggregate aggregate = removeShadowedExpressions(unshadowed, context);
         Holder<Attribute> tsid = new Holder<>();
         // Only look at the time-series source feeding this aggregate. Do not cross into nested sub-plans
         // (the right-hand side of a join, e.g. an IN-subquery rewritten to a SemiJoin), which carry their
@@ -206,16 +207,7 @@ public final class TranslateTimeSeriesAggregate extends AnalyzerRules.Parameteri
                 // due to InsertDefaultInnerTimeSeriesAggregate, we'll always have a TimeSeriesAggregateFunction here
                 Expression outerAgg = function.transformDown(AggregateFunction.class, af -> {
                     if (af instanceof TimeSeriesAggregateFunction tsAgg) {
-                        if (tsAgg.requiredTimeSeriesSource()) {
-                            requiredTimeSeriesSource.set(Boolean.TRUE);
-                        }
-                        AggregateFunction firstStageFn = tsAgg.perTimeSeriesAggregation();
-                        Alias newAgg = timeSeriesAggs.computeIfAbsent(firstStageFn, k -> {
-                            Alias firstStageAlias = new Alias(tsAgg.source(), internalNames.next(tsAgg.functionName()), firstStageFn);
-                            firstPassAggs.add(firstStageAlias);
-                            return firstStageAlias;
-                        });
-                        return newAgg.toAttribute();
+                        return addToFirstPass(tsAgg, timeSeriesAggs, firstPassAggs, internalNames, requiredTimeSeriesSource);
                     }
                     return withLossySummation(withoutInlineFilter(af));
                 });
@@ -310,7 +302,17 @@ public final class TranslateTimeSeriesAggregate extends AnalyzerRules.Parameteri
                     } else {
                         assert g instanceof Alias : "g must be an Alias at this point";
                         if (unwrapped instanceof Bucket bucket && bucket.field().dataType().isHistogram()) {
-                            Bucket secondPassBucket = histogramBucketForSecondPass(bucket, firstPassAggs);
+                            // Search the aggregates before shadowing: the only one over the histogram may have a shadowed output,
+                            // and the grouping still needs its per-series aggregation.
+                            TimeSeriesAggregateFunction histogramAgg = histogramAggregation(bucket, unshadowed.aggregates());
+                            Attribute bucketInput = addToFirstPass(
+                                histogramAgg,
+                                timeSeriesAggs,
+                                firstPassAggs,
+                                internalNames,
+                                requiredTimeSeriesSource
+                            );
+                            Bucket secondPassBucket = histogramBucketForSecondPass(bucket, bucketInput);
                             secondPassGroupings.add(new Alias(g.source(), g.name(), secondPassBucket, g.id()));
                         } else if (unwrapped instanceof Bucket && timeBucket == null) {
                             throw new IllegalArgumentException(
@@ -435,31 +437,61 @@ public final class TranslateTimeSeriesAggregate extends AnalyzerRules.Parameteri
         };
     }
 
-    private static Bucket histogramBucketForSecondPass(Bucket bucket, List<NamedExpression> firstPassAggs) {
-        Alias bucketInput = null;
-        AggregateFunction bucketInputAggregation = null;
-        for (NamedExpression candidate : firstPassAggs) {
-            if (candidate instanceof Alias alias
-                && Alias.unwrap(alias) instanceof TimeSeriesAggregateFunction aggregation
-                && aggregation.field().semanticEquals(bucket.field())) {
-                if (bucketInputAggregation != null && bucketInputAggregation.semanticEquals(aggregation) == false) {
-                    throw new EsqlIllegalArgumentException(
-                        "all uses of histogram field [{}] must have the same per-series aggregation",
-                        bucket.field().sourceText()
-                    );
-                }
-                bucketInput = alias;
-                bucketInputAggregation = aggregation;
-            }
+    /**
+     * Adds the per-series aggregation of {@code tsAgg} to the first pass, unless an equal one is already there.
+     *
+     * @return the first-pass output that holds the result
+     */
+    private static Attribute addToFirstPass(
+        TimeSeriesAggregateFunction tsAgg,
+        Map<AggregateFunction, Alias> timeSeriesAggs,
+        List<NamedExpression> firstPassAggs,
+        TemporaryNameGenerator internalNames,
+        Holder<Boolean> requiredTimeSeriesSource
+    ) {
+        if (tsAgg.requiredTimeSeriesSource()) {
+            requiredTimeSeriesSource.set(Boolean.TRUE);
         }
-        if (bucketInput == null) {
+        return timeSeriesAggs.computeIfAbsent(tsAgg.perTimeSeriesAggregation(), firstStageFn -> {
+            Alias firstStageAlias = new Alias(tsAgg.source(), internalNames.next(tsAgg.functionName()), firstStageFn);
+            firstPassAggs.add(firstStageAlias);
+            return firstStageAlias;
+        }).toAttribute();
+    }
+
+    /**
+     * Finds the aggregate function that provides the per-series aggregation of the histogram that {@code bucket} groups by.
+     */
+    private static TimeSeriesAggregateFunction histogramAggregation(Bucket bucket, List<? extends NamedExpression> aggregates) {
+        List<TimeSeriesAggregateFunction> candidates = new ArrayList<>();
+        for (NamedExpression aggregate : aggregates) {
+            aggregate.forEachDown(TimeSeriesAggregateFunction.class, tsAgg -> {
+                if (tsAgg.perTimeSeriesAggregation() instanceof TimeSeriesAggregateFunction perSeries
+                    && perSeries.field().semanticEquals(bucket.field())) {
+                    candidates.add(tsAgg);
+                }
+            });
+        }
+        if (candidates.isEmpty()) {
             throw new EsqlIllegalArgumentException(
                 "histogram field [{}] used in BUCKET must also be aggregated in the same STATS command",
                 bucket.field().sourceText()
             );
         }
+        TimeSeriesAggregateFunction first = candidates.getFirst();
+        AggregateFunction expected = first.perTimeSeriesAggregation();
+        if (candidates.stream().anyMatch(candidate -> expected.semanticEquals(candidate.perTimeSeriesAggregation()) == false)) {
+            throw new EsqlIllegalArgumentException(
+                "all uses of histogram field [{}] must have the same per-series aggregation",
+                bucket.field().sourceText()
+            );
+        }
+        return first;
+    }
+
+    private static Bucket histogramBucketForSecondPass(Bucket bucket, Attribute bucketInput) {
         List<Expression> children = new ArrayList<>(bucket.children());
-        children.set(0, bucketInput.toAttribute());
+        children.set(0, bucketInput);
         return (Bucket) bucket.replaceChildren(children);
     }
 
@@ -470,14 +502,16 @@ public final class TranslateTimeSeriesAggregate extends AnalyzerRules.Parameteri
      * leave the second pass with a missing reference. The rewrite also ends some plans with a {@link Project} over the groupings and
      * aggregates, which {@link RemoveStatsOverride} does not touch.
      * <p>
-     * The aggregates end with an attribute for each grouping, in grouping order. So the last expression of each name is the same in
-     * both lists, and an aggregate alias with the name of a grouping gives way to the grouping.
+     * The grouping attributes are taken from the groupings and not from the aggregates, because the implicit {@code _timeseries}
+     * grouping has no attribute in the aggregates. An aggregate alias with the name of any grouping gives way to the grouping.
      */
     private static TimeSeriesAggregate removeShadowedExpressions(TimeSeriesAggregate aggregate, AnalyzerContext context) {
         Consumer<String> warn = context.deferredHeaderWarnings()::add;
         List<Expression> groupings = RemoveStatsOverride.keepLastNamedExpression(aggregate.groupings(), warn);
-        List<? extends NamedExpression> aggregates = RemoveStatsOverride.keepLastNamedExpression(aggregate.aggregates(), warn);
-        if (groupings == aggregate.groupings() && aggregates == aggregate.aggregates()) {
+        List<? extends NamedExpression> aliases = aggregate.aggregates().stream().filter(Alias.class::isInstance).toList();
+        List<? extends NamedExpression> merged = mergeExpressions(aliases, groupings);
+        List<? extends NamedExpression> aggregates = RemoveStatsOverride.keepLastNamedExpression(merged, warn);
+        if (groupings == aggregate.groupings() && aggregates == merged) {
             return aggregate;
         }
         return aggregate.with(aggregate.child(), groupings, aggregates);

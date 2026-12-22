@@ -497,6 +497,29 @@ public class PushExpressionsToFieldLoadTests extends AbstractLocalPhysicalPlanOp
         as(field.functionConfig(), DenseVectorFieldMapper.VectorSimilarityFunctionConfig.class);
     }
 
+    /**
+     * A one-element query vector reaches the pushdown as a single number rather than a list. Running it through the planner checks
+     * that the query still gets pushed down to field loading instead of failing with a {@link ClassCastException}.
+     */
+    public void testVectorFunctionWithSingleElementVectorReplaced() {
+        float value = randomIntBetween(-100, 100);
+        PhysicalPlan plan = allTypesPlannerOptimizer.plan(String.format(Locale.ROOT, """
+            from test_all
+            | eval s = v_cosine(dense_vector, [%s])
+            | sort s desc
+            | limit 1
+            """, value));
+
+        EvalExec evalExec = findFirst(plan, EvalExec.class, e -> e.fields().stream().anyMatch(f -> f.name().equals("s")));
+        assertNotNull("Should find EvalExec with field 's'", evalExec);
+        Alias sAlias = evalExec.fields().stream().filter(f -> f.name().equals("s")).findFirst().orElseThrow();
+        FieldAttribute fieldAttr = as(sAlias.child(), FieldAttribute.class);
+        assertThat(fieldAttr.fieldName().string(), equalTo("dense_vector"));
+        FunctionEsField field = as(fieldAttr.field(), FunctionEsField.class);
+        var config = as(field.functionConfig(), DenseVectorFieldMapper.VectorSimilarityFunctionConfig.class);
+        assertArrayEquals(new float[] { value }, config.vector(), 0.0f);
+    }
+
     public void testVectorFunctionsReplacedWithTopN() {
         SimilarityFunctionTestCase testCase = SimilarityFunctionTestCase.random("dense_vector");
         PhysicalPlan plan = allTypesPlannerOptimizer.plan(String.format(Locale.ROOT, """

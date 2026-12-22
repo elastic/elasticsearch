@@ -8,6 +8,11 @@
 package org.elasticsearch.xpack.esql.expression.function.vector;
 
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.index.mapper.MappedFieldType;
+import org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper.DenseVectorFieldType;
+import org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper.ElementType;
+import org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper.VectorSimilarity;
 import org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper.VectorSimilarityFunctionConfig;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
@@ -22,6 +27,7 @@ import org.elasticsearch.xpack.esql.stats.SearchStats;
 
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 
 import static org.hamcrest.Matchers.instanceOf;
 
@@ -49,11 +55,35 @@ public class VectorSimilaritySingleDimensionPushdownTests extends ESTestCase {
     };
 
     public void testSingleElementVectorWithLiteralAsSecondValue() {
-        assertSingleElementVectorIsPushedDown(new CosineSimilarity(Source.EMPTY, VECTOR_FIELD, singleElementLiteral()));
+        float value = randomFloat();
+        assertSingleElementVectorIsPushedDown(new CosineSimilarity(Source.EMPTY, VECTOR_FIELD, singleElementLiteral(value)), value);
     }
 
     public void testSingleElementVectorWithLiteralAsFirstValue() {
-        assertSingleElementVectorIsPushedDown(new CosineSimilarity(Source.EMPTY, singleElementLiteral(), VECTOR_FIELD));
+        float value = randomFloat();
+        assertSingleElementVectorIsPushedDown(new CosineSimilarity(Source.EMPTY, singleElementLiteral(value), VECTOR_FIELD), value);
+    }
+
+    /**
+     * With a real {@code float} dense_vector field type the one-element literal is pushed down as a {@code float[]}.
+     */
+    public void testSingleElementVectorOnFloatFieldType() {
+        float value = randomFloat();
+        PushedBlockLoaderExpression pushed = pushDownDenseVector(ElementType.FLOAT, value);
+        assertNotNull(pushed);
+        assertThat(pushed.config(), instanceOf(VectorSimilarityFunctionConfig.class));
+        assertArrayEquals(new float[] { value }, ((VectorSimilarityFunctionConfig) pushed.config()).vector(), 0.0f);
+    }
+
+    /**
+     * With a real {@code byte} dense_vector field type the one-element literal is pushed down as a {@code byte[]}.
+     */
+    public void testSingleElementVectorOnByteFieldType() {
+        byte value = (byte) randomIntBetween(Byte.MIN_VALUE, Byte.MAX_VALUE);
+        PushedBlockLoaderExpression pushed = pushDownDenseVector(ElementType.BYTE, value);
+        assertNotNull(pushed);
+        assertThat(pushed.config(), instanceOf(VectorSimilarityFunctionConfig.class));
+        assertArrayEquals(new byte[] { value }, ((VectorSimilarityFunctionConfig) pushed.config()).vectorAsBytes());
     }
 
     /**
@@ -66,22 +96,55 @@ public class VectorSimilaritySingleDimensionPushdownTests extends ESTestCase {
     }
 
     public void testMultiDimensionListLiteralControl() {
-        Literal literal = new Literal(Source.EMPTY, List.of(0.5f, 0.25f), DataType.DENSE_VECTOR);
+        List<Float> dimensions = randomList(2, 2, ESTestCase::randomFloat);
+        Literal literal = new Literal(Source.EMPTY, dimensions, DataType.DENSE_VECTOR);
         PushedBlockLoaderExpression pushed = new CosineSimilarity(Source.EMPTY, VECTOR_FIELD, literal).tryPushToFieldLoading(INDEXED_STATS);
         assertNotNull(pushed);
         assertThat(pushed.config(), instanceOf(VectorSimilarityFunctionConfig.class));
-        assertArrayEquals(new float[] { 0.5f, 0.25f }, ((VectorSimilarityFunctionConfig) pushed.config()).vector(), 0.0f);
+        float[] result = ((VectorSimilarityFunctionConfig) pushed.config()).vector();
+        for (int i = 0; i < dimensions.size(); i++) {
+            assertEquals(dimensions.get(i), result[i], 0.0f);
+        }
     }
 
-    private static Literal singleElementLiteral() {
-        return new Literal(Source.EMPTY, 0.5f, DataType.DENSE_VECTOR);
+    private static Literal singleElementLiteral(float value) {
+        return new Literal(Source.EMPTY, value, DataType.DENSE_VECTOR);
     }
 
-    private static void assertSingleElementVectorIsPushedDown(VectorSimilarityFunction function) {
+    private static void assertSingleElementVectorIsPushedDown(VectorSimilarityFunction function, float value) {
         PushedBlockLoaderExpression pushed = function.tryPushToFieldLoading(INDEXED_STATS);
         assertNotNull("a one-element vector must still be pushed down", pushed);
         assertSame(VECTOR_FIELD, pushed.field());
         assertThat(pushed.config(), instanceOf(VectorSimilarityFunctionConfig.class));
-        assertArrayEquals(new float[] { 0.5f }, ((VectorSimilarityFunctionConfig) pushed.config()).vector(), 0.0f);
+        assertArrayEquals(new float[] { value }, ((VectorSimilarityFunctionConfig) pushed.config()).vector(), 0.0f);
+    }
+
+    /**
+     * Pushes down a one-element vector against stats that report a real dense_vector field type.
+     */
+    private static PushedBlockLoaderExpression pushDownDenseVector(ElementType elementType, float value) {
+        SearchStats stats = new DisabledSearchStats() {
+            @Override
+            public boolean isIndexed(FieldName field) {
+                return true;
+            }
+
+            @Override
+            public MappedFieldType fieldType(FieldName name) {
+                return new DenseVectorFieldType(
+                    name.string(),
+                    IndexVersion.current(),
+                    elementType,
+                    1,
+                    true,
+                    VectorSimilarity.COSINE,
+                    null,
+                    Map.of(),
+                    false
+                );
+            }
+        };
+        Literal literal = new Literal(Source.EMPTY, value, DataType.DENSE_VECTOR);
+        return new CosineSimilarity(Source.EMPTY, VECTOR_FIELD, literal).tryPushToFieldLoading(stats);
     }
 }

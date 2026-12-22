@@ -1,0 +1,5 @@
+[
+  { "name": "items", "type": "string", "nullable": true,
+    "metadata": {"elastic:type": "nested", "ARROW:extension:name": "arrow.json", "ARROW:extension:metadata": ""},
+    "values": ["[{\"qty\":1,\"sku\":\"a\"},{\"qty\":2,\"sku\":\"b\"}]", null, "[{\"qty\":5,\"sku\":\"c\"}]"] }
+]

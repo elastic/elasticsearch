@@ -38,6 +38,8 @@ public final class NestedExpandExec extends UnaryExec implements EstimatesRowSiz
     private final List<Attribute> expanded;
     private final List<String> paths;
     @Nullable
+    private final Attribute container;
+    @Nullable
     private final Integer estimatedRowSize;
 
     public NestedExpandExec(
@@ -46,12 +48,14 @@ public final class NestedExpandExec extends UnaryExec implements EstimatesRowSiz
         String path,
         List<Attribute> expanded,
         List<String> paths,
+        @Nullable Attribute container,
         @Nullable Integer estimatedRowSize
     ) {
         super(source, child);
         this.path = path;
         this.expanded = List.copyOf(expanded);
         this.paths = List.copyOf(paths);
+        this.container = container;
         this.estimatedRowSize = estimatedRowSize;
     }
 
@@ -62,6 +66,7 @@ public final class NestedExpandExec extends UnaryExec implements EstimatesRowSiz
             in.readString(),
             in.readNamedWriteableCollectionAsList(Attribute.class),
             in.readStringCollectionAsList(),
+            NestedExpand.readContainer(in),
             null
         );
     }
@@ -74,6 +79,7 @@ public final class NestedExpandExec extends UnaryExec implements EstimatesRowSiz
         out.writeString(path);
         out.writeNamedWriteableCollection(expanded);
         out.writeStringCollection(paths);
+        NestedExpand.writeContainer(out, container, "NESTED_EXPAND");
     }
 
     @Override
@@ -93,6 +99,12 @@ public final class NestedExpandExec extends UnaryExec implements EstimatesRowSiz
         return paths;
     }
 
+    /** The column whose value holds the nested objects, or {@code null} when they are read through the row's {@code _doc}. */
+    @Nullable
+    public Attribute container() {
+        return container;
+    }
+
     /**
      * Estimated size of a row of the pages this emits, including the columns operators after it add, or {@code null}
      * before {@link #estimateRowSize} has run.
@@ -110,13 +122,15 @@ public final class NestedExpandExec extends UnaryExec implements EstimatesRowSiz
     public PhysicalPlan estimateRowSize(State state) {
         state.add(false, output());
         int size = Math.max(state.consumeAllFields(true), 1);
-        return Objects.equals(estimatedRowSize, size) ? this : new NestedExpandExec(source(), child(), path, expanded, paths, size);
+        return Objects.equals(estimatedRowSize, size)
+            ? this
+            : new NestedExpandExec(source(), child(), path, expanded, paths, container, size);
     }
 
     @Override
     protected AttributeSet computeReferences() {
-        // The operator reads child documents through the parent _doc, which is not one of its output columns.
-        return NestedExpand.docAttributes(child().output());
+        // The operator reads child documents through the parent _doc, which is not one of its output columns, or a container's value.
+        return container != null ? AttributeSet.of(container) : NestedExpand.docAttributes(child().output());
     }
 
     @Override
@@ -126,17 +140,17 @@ public final class NestedExpandExec extends UnaryExec implements EstimatesRowSiz
 
     @Override
     protected NodeInfo<NestedExpandExec> info() {
-        return NodeInfo.create(this, NestedExpandExec::new, child(), path, expanded, paths, estimatedRowSize);
+        return NodeInfo.create(this, NestedExpandExec::new, child(), path, expanded, paths, container, estimatedRowSize);
     }
 
     @Override
     public NestedExpandExec replaceChild(PhysicalPlan newChild) {
-        return new NestedExpandExec(source(), newChild, path, expanded, paths, estimatedRowSize);
+        return new NestedExpandExec(source(), newChild, path, expanded, paths, container, estimatedRowSize);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(child(), path, expanded, paths, estimatedRowSize);
+        return Objects.hash(child(), path, expanded, paths, container, estimatedRowSize);
     }
 
     @Override
@@ -152,6 +166,7 @@ public final class NestedExpandExec extends UnaryExec implements EstimatesRowSiz
             && path.equals(other.path)
             && expanded.equals(other.expanded)
             && paths.equals(other.paths)
+            && Objects.equals(container, other.container)
             && Objects.equals(estimatedRowSize, other.estimatedRowSize);
     }
 }

@@ -13,6 +13,7 @@ import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
+import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
@@ -21,6 +22,8 @@ import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.expression.UnsupportedAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.type.EsField;
+import org.elasticsearch.xpack.esql.core.type.NestedEsField;
 import org.elasticsearch.xpack.esql.core.type.UnsupportedEsField;
 import org.elasticsearch.xpack.esql.core.util.NumericUtils;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToText;
@@ -335,6 +338,8 @@ public class FillNullTests extends ESTestCase {
             if (DataType.isRepresentableInOutput(type) == false
                 || type == DataType.NULL             // a NULL column has its own coverage, see testNullTypedColumnIsSkipped
                 || type == DataType.UNSUPPORTED      // only an UnsupportedAttribute, see testUnsupportedColumnIsReportedUnlessAlwaysNull
+                || type == DataType.NESTED           // holds a value only as a nested parent, see
+                                                     // testNestedColumnIsReportedUnlessAlwaysNull
                 || type == DataType.SOURCE           // _source/_tsid: a bare `*` skips them by their underscore names and no mapped
                 || type == DataType.TSID_DATA_TYPE) {// field carries them; the renamed case is testRenamedSourceAndTsidColumnsAreReported
                 continue;
@@ -375,6 +380,27 @@ public class FillNullTests extends ESTestCase {
             assertTrue("an unsupported column is never filled", materialized.fillAliases().isEmpty());
             assertEquals(Set.of("may_hold_values"), unfillableNames(materialized));
         }
+    }
+
+    /**
+     * A nested column has no type to fill it as, so it is never filled. The parent of an index's nested objects that holds them, as its
+     * field carries their fields, is reported as left unchanged; a nested column that holds no value is always null, so it is not.
+     */
+    public void testNestedColumnIsReportedUnlessAlwaysNull() {
+        EsField plain = new EsField("always_null", DataType.NESTED, Map.of(), false, EsField.TimeSeriesFieldType.NONE);
+        Attribute holdsValue = new FieldAttribute(
+            Source.EMPTY,
+            "holds_value",
+            new NestedEsField(
+                new EsField("holds_value", DataType.NESTED, Map.of(), false, EsField.TimeSeriesFieldType.NONE),
+                Map.of("qty", new EsField("qty", DataType.LONG, Map.of(), true, EsField.TimeSeriesFieldType.NONE))
+            )
+        );
+        Attribute alwaysNull = new FieldAttribute(Source.EMPTY, "always_null", plain);
+        List<Attribute> output = List.of(holdsValue, alwaysNull);
+        FillNull materialized = materialize(allFields(output), output, TEST_CFG);
+        assertTrue("a nested column is never filled", materialized.fillAliases().isEmpty());
+        assertEquals(Set.of("holds_value"), unfillableNames(materialized));
     }
 
     /**

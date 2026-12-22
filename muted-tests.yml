@@ -499,11 +499,6 @@ tests:
   - :x-pack:plugin:otel-data:javaRestTest
   method: testKillSwitchBypassesBatchIndexing
   issue: https://github.com/elastic/elasticsearch/issues/170310
-- class: org.elasticsearch.xpack.stateless.StatelessHollowIndexShardsIT
-  tasks:
-  - :x-pack:plugin:stateless:internalClusterTest
-  method: testStressWithRelocationFailures
-  issue: https://github.com/elastic/elasticsearch/issues/170470
 - class: org.elasticsearch.xpack.ccr.CcrTimeSeriesDataStreamsIT
   tasks:
   - :x-pack:plugin:ccr:internalClusterTest
@@ -559,16 +554,6 @@ tests:
   - :server:internalClusterTest
   method: testRandomDirectoryIOExceptions
   issue: https://github.com/elastic/elasticsearch/issues/171247
-- class: org.elasticsearch.xpack.esql.action.IntoTypesIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: testEveryTypeIsWrittenTwiceToADynamicDestination
-  issue: https://github.com/elastic/elasticsearch/issues/171285
-- class: org.elasticsearch.xpack.esql.CsvFillNullIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: test {csv-spec:exemplars.metricOnlyInDataStreamWithoutExemplars}
-  issue: https://github.com/elastic/elasticsearch/issues/171355
 - class: org.elasticsearch.xpack.esql.action.ExternalPagedReducerMultiNodeIT
   tasks:
   - :x-pack:plugin:esql:internalClusterTest

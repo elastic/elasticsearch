@@ -1,7 +1,7 @@
 {
   "license.post": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-license-post",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-license-post",
       "description": "Update the license"
     },
     "stability": "stable",

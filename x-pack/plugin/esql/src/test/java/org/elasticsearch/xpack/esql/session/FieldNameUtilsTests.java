@@ -20,6 +20,7 @@ import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.expression.function.UnresolvedFunction;
 import org.elasticsearch.xpack.esql.parser.EsqlConfig;
 import org.elasticsearch.xpack.esql.plan.IndexPattern;
@@ -129,12 +130,25 @@ public class FieldNameUtilsTests extends ESTestCase {
         assertThat(nestedScope(query), is(true));
     }
 
-    public void testAliasWithoutANestedCommandDoesNotAskForTheNestedScope() {
-        assertThat(nestedScope("from test | eval o = items | keep id"), is(false));
+    public void testAliasWithoutANestedCommandAsksForTheNestedScopeOfTheValueOfTheParent() {
+        assertThat(nestedScope("from test | eval o = items | keep id"), is(DataType.NESTED.supportedVersion().supportedLocally()));
     }
 
-    public void testAQueryWithoutNestedPredicatesIsNotNestedScoped() {
-        assertThat(nestedScope("from test | where id > 1 | keep id"), is(false));
+    public void testAQueryWithoutNestedPredicatesAsksForTheNestedScopeOfTheValueOfTheParent() {
+        assertThat(nestedScope("from test | where id > 1 | keep id"), is(DataType.NESTED.supportedVersion().supportedLocally()));
+    }
+
+    /** Where a node cannot read the value of a nested parent, a query without nested commands finds the same fields as on main. */
+    public void testAQueryWithoutNestedCommandsDoesNotAskForTheNestedScopeWhereANodeCannotReadTheValue() {
+        for (String query : List.of("from test | where id > 1 | keep id", "from test | eval o = items | keep id", "from test")) {
+            assertThat(query, nestedScope(query, false), is(false));
+        }
+    }
+
+    public void testNestedCommandsAskForTheNestedScopeWhereANodeCannotReadTheValue() {
+        for (String query : List.of("from test | nested_expand items", "from test | where nested_any(items.price > 1)")) {
+            assertThat(query, nestedScope(query, false), is(true));
+        }
     }
 
     public void testNestedWithoutNarrowingAsksForAllFields() {
@@ -5026,6 +5040,11 @@ public class FieldNameUtilsTests extends ESTestCase {
     private boolean nestedScope(String query) {
         var parsed = InSubqueryResolver.resolve(TEST_PARSER.parseQuery(query, false));
         return FieldNameUtils.resolveFieldNames(parsed, false, includePrefixFields).nestedScope();
+    }
+
+    private boolean nestedScope(String query, boolean discoverNestedParents) {
+        var parsed = InSubqueryResolver.resolve(TEST_PARSER.parseQuery(query, false));
+        return FieldNameUtils.resolveFieldNames(parsed, false, includePrefixFields, discoverNestedParents).nestedScope();
     }
 
     private void assertFieldNames(String query, Set<String> expected) {

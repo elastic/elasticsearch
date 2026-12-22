@@ -214,6 +214,9 @@ tasks.named("yamlRestCompatTestTransform").configure(
     task.skipTest("esql/180_match_operator/match on eval column", "Match works now with non-mapped columns")
     task.skipTest("esql/180_match_operator/match on overwritten column", "Match works now with non-mapped columns")
     task.skipTest("esql/100_bug_fix/unsupported and invalid mapped fields", "An object is not a leaf")
+    task.skipTest("esql/40_unsupported_types/nested declared in mapping", "A nested parent is now a column that holds its objects")
+    task.skipTest("esql/40_unsupported_types/nested declared inline", "A nested parent is now a column that holds its objects")
+    task.skipTest("esql/40_unsupported_types/double nested declared in mapping", "A nested parent is now a column that holds its objects")
     task.skipTest(
       "esql/323_no_mapped_fields/LOOKUP JOIN on a mapping without fields",
       "The <no-fields> column is now dropped when other columns are present"

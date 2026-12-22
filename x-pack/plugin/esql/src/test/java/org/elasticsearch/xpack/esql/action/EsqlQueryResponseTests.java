@@ -84,6 +84,7 @@ import org.elasticsearch.xpack.esql.CsvTestUtils;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.DateUtils;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedContainerCodec;
 import org.elasticsearch.xpack.esql.planner.PlannerUtils;
 import org.elasticsearch.xpack.versionfield.Version;
 import org.junit.After;
@@ -97,6 +98,7 @@ import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
@@ -1509,6 +1511,74 @@ public class EsqlQueryResponseTests extends AbstractChunkedSerializingTestCase<E
                         ]
                       ]
                     }"""));
+            }
+        }
+    }
+
+    public void testNestedXContentAndValues() {
+        try (
+            LongBlock.Builder ttl = blockFactory.newLongBlockBuilder(2);
+            BytesRefBlock.Builder name = blockFactory.newBytesRefBlockBuilder(2);
+            LongBlock.Builder seen = blockFactory.newLongBlockBuilder(2)
+        ) {
+            ttl.appendLong(60).appendNull();
+            name.appendBytesRef(new BytesRef("a.example"));
+            name.beginPositionEntry()
+                .appendBytesRef(new BytesRef("b.example"))
+                .appendBytesRef(new BytesRef("c.example"))
+                .endPositionEntry();
+            seen.appendLong(0).appendNull();
+            try (
+                Page children = new Page(name.build(), seen.build(), ttl.build());
+                BytesRefBlock.Builder answers = blockFactory.newBytesRefBlockBuilder(2)
+            ) {
+                NestedContainerCodec.append(
+                    answers,
+                    List.of("name", "seen", "ttl"),
+                    List.of(DataType.KEYWORD, DataType.DATETIME, DataType.LONG),
+                    children,
+                    blockFactory,
+                    NestedContainerCodec.MAX_ENCODED_BYTES
+                );
+                answers.appendNull();
+                try (
+                    EsqlQueryResponse response = new EsqlQueryResponse(
+                        List.of(new ColumnInfoImpl("answers", DataType.NESTED, null)),
+                        List.of(new Page(answers.build())),
+                        0,
+                        0,
+                        null,
+                        false,
+                        null,
+                        false,
+                        false,
+                        ZoneOffset.UTC,
+                        0L,
+                        0L,
+                        null
+                    )
+                ) {
+                    String json = Strings.toString(wrapAsToXContent(response), false, false);
+                    assertThat(
+                        json,
+                        containsString(
+                            "\"columns\":[{\"name\":\"answers\",\"type\":\"nested\"}],\"values\":[[[{\"name\":\"a.example\","
+                                + "\"seen\":\"1970-01-01T00:00:00.000Z\",\"ttl\":60},{\"name\":[\"b.example\",\"c.example\"]}]],[null]]"
+                        )
+                    );
+                    assertThat(
+                        getValuesList(response.values()),
+                        equalTo(
+                            List.of(
+                                List.of(
+                                    "[{\"name\":\"a.example\",\"seen\":\"1970-01-01T00:00:00.000Z\",\"ttl\":60},"
+                                        + "{\"name\":[\"b.example\",\"c.example\"]}]"
+                                ),
+                                Collections.singletonList(null)
+                            )
+                        )
+                    );
+                }
             }
         }
     }

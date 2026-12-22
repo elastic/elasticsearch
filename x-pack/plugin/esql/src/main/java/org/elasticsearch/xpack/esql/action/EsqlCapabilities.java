@@ -5289,6 +5289,20 @@ public class EsqlCapabilities {
         NESTED_COLLECTION_REFERENCE(NESTED_EXPAND.isEnabled()),
 
         /**
+         * The column of an index's nested parent holds the nested objects of its row in a query that discovers nested fields, one
+         * with {@code NESTED_EXPAND} or {@code NESTED_ANY}: the result returns it, and its copies, as an array of the objects, typed
+         * {@code nested}. An expanded parent, and the nested parent of a merge or of a {@code LOOKUP JOIN} index, is still an
+         * unsupported column of nulls.
+         */
+        NESTED_COLLECTION_VALUE(NESTED_EXPAND.isEnabled()),
+
+        /**
+         * Every query discovers the nested parents of the index it reads, not only one with {@code NESTED_EXPAND} or
+         * {@code NESTED_ANY}, so a plain {@code FROM} returns their values too.
+         */
+        NESTED_COLLECTION_VALUE_IN_EVERY_QUERY(NESTED_EXPAND.isEnabled()),
+
+        /**
          * A full-text function over a child of {@code NESTED_EXPAND} searches, and scores, the child documents with the mapping of the
          * field, as it does inside {@code NESTED_ANY}. Nodes without this reject it, so a mixed cluster must not run tests of the
          * new behavior.

@@ -14,11 +14,14 @@ import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.analysis.AnalyzerNestedExpandDatasetTests;
 import org.elasticsearch.xpack.esql.common.Failures;
+import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
+import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.type.NestedEsField;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.Match;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.MatchOperator;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.MatchPhrase;
@@ -462,12 +465,31 @@ public class NestedExpandOptimizerTests extends AbstractLogicalPlanOptimizerTest
         assertThat(fieldNames(local), hasItem("items.qty"));
     }
 
-    /** A data node's stats count a field of a nested object as not extractable from its parent, so none exists there. */
+    public void testLocalOptimizerKeepsTheNestedParentItReturns() {
+        assumeTrue("the nested type needs the nested feature flag", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
+        for (String query : List.of("FROM ne | KEEP id, items", "FROM ne | EVAL o = items | KEEP id, o")) {
+            LogicalPlan local = localPlan(optimize(analyze(query, NestedEsField.ESQL_NESTED_CONTAINER)));
+            List<String> nulled = new ArrayList<>();
+            local.forEachExpressionDown(Alias.class, alias -> {
+                if (alias.child() instanceof Literal literal && literal.value() == null) {
+                    nulled.add(alias.name());
+                }
+            });
+            assertThat(query, nulled, is(empty()));
+        }
+    }
+
+    /**
+     * A data node's stats count neither the parent of nested objects, an object, nor a field of a nested object, which is not
+     * extractable from its parent, as a field, so none exists there.
+     */
     private static LogicalPlan localPlan(LogicalPlan plan) {
         var stats = new EsqlTestUtils.TestSearchStats() {
             @Override
             public boolean exists(FieldAttribute.FieldName field) {
-                return field.string().startsWith("items.") == false && field.string().startsWith("$$items.") == false;
+                return field.string().equals("items") == false
+                    && field.string().startsWith("items.") == false
+                    && field.string().startsWith("$$items.") == false;
             }
         };
         return new LocalLogicalPlanOptimizer(new LocalLogicalOptimizerContext(EsqlTestUtils.TEST_CFG, FoldContext.small(), stats))
@@ -514,7 +536,10 @@ public class NestedExpandOptimizerTests extends AbstractLogicalPlanOptimizerTest
     }
 
     private LogicalPlan analyze(String query) {
-        TransportVersion required = DataType.DataTypesTransportVersions.ESQL_NESTED_DATA_TYPE;
+        return analyze(query, DataType.DataTypesTransportVersions.ESQL_NESTED_DATA_TYPE);
+    }
+
+    private LogicalPlan analyze(String query, TransportVersion required) {
         return nestedAnalyzer(minimumVersion.supports(required) ? minimumVersion : required).query(query);
     }
 

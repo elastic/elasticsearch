@@ -297,16 +297,16 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
         );
     }
 
-    /** A union's output holds the nested schema as reference attributes, which the expansion does not read. */
-    public void testExpansionAfterSubqueryIsRejected() {
-        nestedAnalyzer().error(
+    /** The rows of a merge have no nested documents of their own, so a collection cannot be expanded after one yet. */
+    public void testExpansionAfterAMergeIsRejected() {
+        for (String query : List.of(
             "FROM ne, (FROM ne | WHERE id == \"1\") | NESTED_EXPAND items | KEEP items.sku",
-            containsString("NESTED_EXPAND requires a mapped nested field, not [items]")
-        );
-        nestedAnalyzer().error(
             "FROM ne, (FROM ne_orders) | NESTED_EXPAND items | KEEP items.sku",
-            containsString("NESTED_EXPAND requires a mapped nested field, not [items]")
-        );
+            "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | NESTED_EXPAND items | KEEP id, items.sku",
+            "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | RENAME items AS i | NESTED_EXPAND i | KEEP id, i.sku"
+        )) {
+            nestedAnalyzer().error(query, containsString("cannot be read after a FORK or a subquery yet"));
+        }
     }
 
     /**
@@ -588,10 +588,7 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
     }
 
     public void testChildOfNestedField() {
-        nestedAnalyzer().error(
-            "FROM ne | NESTED_EXPAND items.sku",
-            equalTo("1:25: NESTED_EXPAND requires a mapped nested field, not [items.sku]")
-        );
+        nestedAnalyzer().error("FROM ne | NESTED_EXPAND items.sku", equalTo("1:25: Unknown column [items.sku], did you mean [items]?"));
     }
 
     public void testOneNestingLevel() {
@@ -647,7 +644,7 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
     public void testColumnNamedLikeTheCollection() {
         nestedAnalyzer().error(
             "FROM ne | EVAL items = 1 | NESTED_EXPAND items",
-            equalTo("1:42: NESTED_EXPAND cannot use [items]: a column of that name replaces it here")
+            equalTo("1:42: NESTED_EXPAND requires a mapped nested field, not [items]")
         );
     }
 

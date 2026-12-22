@@ -277,6 +277,7 @@ public final class LastDocIdByLongGroupingAggregatorFunction implements Grouping
 
     @Override
     public void close() {
+        // Don't clear contextRefs: emitted DocVectors look up their shards in it when released, after this close.
         Releasables.closeExpectNoException(state, () -> {
             for (RefCounted ref : contextRefs.values()) {
                 ref.decRef();

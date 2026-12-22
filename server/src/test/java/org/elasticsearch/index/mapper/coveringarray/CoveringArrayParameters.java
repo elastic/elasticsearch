@@ -10,8 +10,8 @@
 package org.elasticsearch.index.mapper.coveringarray;
 
 import org.elasticsearch.index.IndexMode;
+import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.mapper.SourceFieldMapper;
-import org.elasticsearch.index.mapper.flattened.FlattenedFieldMapper;
 import org.elasticsearch.test.coveringarray.CoveringArray;
 import org.elasticsearch.test.coveringarray.CoveringArray.Parameter;
 import org.elasticsearch.test.coveringarray.CoveringArray.Row;
@@ -76,6 +76,9 @@ final class CoveringArrayParameters {
         Parameter.of("null_value", ABSENT, "set"),
         // absent takes index.ignore_above; both are inert in strict columnar (Mapper.IgnoreAbove.isNoOp), so longer values must read back
         Parameter.of("field.ignore_above", ABSENT, "3"),
+        Parameter.of("index.sort", "default", "asc", "desc"),
+        Parameter.of("index.sort.mode", "min", "max"),
+        Parameter.of("index.sort.missing", "_first", "_last"),
         Parameter.of("multi_field", "none", "keyword"),
         // leaving it out means true; strict columnar replaces these values, see of()
         Parameter.of("root_dynamic", "true", "false", "strict", "runtime"),
@@ -95,14 +98,20 @@ final class CoveringArrayParameters {
         Parameter.of("segments", "one", "merged")
     );
 
-    private static final List<Parameter> STRICT_COLUMNAR = List.of(
-        Parameter.of("field.multi_value", ABSENT, "true", "false"),
-        Parameter.of("field.nullability", ABSENT, "true", "false"),
-        Parameter.of("field.on_failure", ABSENT, "fail", "ignore"),
-        Parameter.of("index.multi_value", "true", "false"),
-        Parameter.of("index.nullability", "true", "false"),
-        Parameter.of("index.on_failure", "fail", "ignore")
-    );
+    private static final List<Parameter> STRICT_COLUMNAR = Stream.concat(
+        Stream.of(
+            Parameter.of("field.multi_value", ABSENT, "true", "false"),
+            Parameter.of("field.nullability", ABSENT, "true", "false"),
+            Parameter.of("field.on_failure", ABSENT, "fail", "ignore"),
+            Parameter.of("index.multi_value", "true", "false"),
+            Parameter.of("index.nullability", "true", "false"),
+            Parameter.of("index.on_failure", "fail", "ignore")
+        ),
+        // true stores long fields as ColumNAR columns, false as sorted-numeric doc values; the setting exists only while its flag is on
+        IndexSettings.BINARY_NUMERIC_DOC_VALUES_FEATURE_FLAG.isEnabled()
+            ? Stream.of(Parameter.of("index.binary_numeric_doc_values", "true", "false"))
+            : Stream.empty()
+    ).toList();
 
     private CoveringArrayParameters() {}
 
@@ -141,12 +150,8 @@ final class CoveringArrayParameters {
                 // only strict columnar accepts the doc_values parameters (DocValuesParameter#checkTopLevelParse)
                 List<Parameter> parameters = Stream.concat(COMMON.stream(), STRICT_COLUMNAR.stream()).toList();
 
-                // runtime is rejected (ObjectMapper), false is accepted but ignored (CoveringArrayField#siblingDynamic), flattened is the
-                // _unmapped sink
-                List<String> rootDynamic = FlattenedFieldMapper.UNMAPPED_FIELDS_FEATURE_FLAG.isEnabled()
-                    ? List.of("true", "false", "strict", "flattened")
-                    : List.of("true", "false", "strict");
-                parameters = withValues(parameters, "root_dynamic", rootDynamic);
+                // runtime is rejected (ObjectMapper), false is accepted but ignored (CoveringArrayField#siblingDynamic)
+                parameters = withValues(parameters, "root_dynamic", List.of("true", "false", "strict"));
 
                 yield withValues(parameters, "subobject_dynamic", List.of("none", ABSENT, "true", "false", "strict"));
             }
@@ -161,7 +166,8 @@ final class CoveringArrayParameters {
 
     /**
      * The rule of every table: excludes the mapping parameters a field type does not accept, which the mapping parser rejects in every
-     * index mode. A check that depends on the mode would take the index mode as an argument.
+     * index mode, and the index sort on a type ES cannot sort an index by. A check that depends on the mode would take the index mode as
+     * an argument.
      */
     private static boolean typeAcceptsParameters(Map<String, String> row) {
         String type = row.get("type");
@@ -173,6 +179,11 @@ final class CoveringArrayParameters {
             return false;
         }
         if ("set".equals(row.get("null_value")) && type.equals("text")) {
+            return false;
+        }
+        // an index sort on half_float fails with "invalid index sort field" (IndexSortConfig#validateIndexSortField; see #72741)
+        String sort = row.get("index.sort");
+        if (sort != null && sort.equals("default") == false && type.equals("half_float")) {
             return false;
         }
         return ABSENT.equals(row.getOrDefault("field.ignore_above", ABSENT)) || type.equals("keyword");

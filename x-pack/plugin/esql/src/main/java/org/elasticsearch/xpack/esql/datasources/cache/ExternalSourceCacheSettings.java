@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.esql.datasources.cache;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.unit.MemorySizeValue;
+import org.elasticsearch.common.util.FeatureFlag;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.StripeColumnScope;
@@ -314,6 +315,105 @@ public final class ExternalSourceCacheSettings {
         Setting.Property.NodeScope
     );
 
+    /**
+     * Tail prefetch size used to size internal warming byte budgets against {@link #WARMING_MAX_REQUESTS}.
+     */
+    public static final long FOOTER_TAIL_PREFETCH_BYTES = 64L * 1024L;
+
+    /**
+     * Feature flag gating background external dataset cache warming (snapshot-on, release-off).
+     */
+    public static final FeatureFlag WARMING_FEATURE_FLAG = new FeatureFlag("esql_external_cache_warming");
+
+    /**
+     * Enables background warming of external dataset listings, schemas, and columnar footers on
+     * startup, first query use, and refreshed listings.
+     */
+    public static final Setting<Boolean> WARMING_ENABLED = Setting.boolSetting(
+        "esql.external.cache.warming.enabled",
+        false,
+        Setting.Property.NodeScope,
+        Setting.Property.Dynamic
+    );
+
+    /**
+     * Optional periodic polling interval for checking active recently-used datasets once their
+     * listing TTL has elapsed ({@code 0s} disables polling).
+     */
+    public static final Setting<TimeValue> WARMING_POLL_INTERVAL = Setting.timeSetting(
+        "esql.external.cache.warming.poll_interval",
+        TimeValue.ZERO,
+        TimeValue.ZERO,
+        Setting.Property.NodeScope,
+        Setting.Property.Dynamic
+    );
+
+    /**
+     * Maximum number of newest versioned files per dataset whose footers are warmed in one pass.
+     */
+    public static final Setting<Integer> WARMING_MAX_FILES_PER_DATASET = Setting.intSetting(
+        "esql.external.cache.warming.max_files_per_dataset",
+        128,
+        1,
+        10_000,
+        Setting.Property.NodeScope
+    );
+
+    /**
+     * Maximum number of storage requests a warming pass may issue before stopping.
+     */
+    public static final Setting<Integer> WARMING_MAX_REQUESTS = Setting.intSetting(
+        "esql.external.cache.warming.max_requests",
+        500,
+        1,
+        100_000,
+        Setting.Property.NodeScope
+    );
+
+    /**
+     * Enables the node-local SSD/disk {@link DiskSlabByteCache} backing {@link ExternalByteCache}
+     * under {@code <data>/esql-cache}. When enabled with a positive {@link #DISK_CACHE_MAX_SIZE},
+     * raw footer bytes are delegated off-heap so zero raw bytes are admitted to JVM heap.
+     */
+    public static final Setting<Boolean> DISK_CACHE_ENABLED = Setting.boolSetting(
+        "esql.external.cache.disk.enabled",
+        false,
+        Setting.Property.NodeScope
+    );
+
+    /**
+     * Maximum disk budget for {@link DiskSlabByteCache} under {@code <data>/esql-cache}
+     * ({@code 0b} disables disk caching even if {@link #DISK_CACHE_ENABLED} is {@code true}).
+     */
+    public static final Setting<ByteSizeValue> DISK_CACHE_MAX_SIZE = Setting.byteSizeSetting(
+        "esql.external.cache.disk.max_size",
+        ByteSizeValue.ZERO,
+        ByteSizeValue.ZERO,
+        ByteSizeValue.ofTb(16),
+        Setting.Property.NodeScope
+    );
+
+    /**
+     * Whether {@link DiskSlabByteCache} also caches immutable, versioned remote range reads via
+     * {@link CachingStorageProvider}. Disabling allows footers-only benchmarking on the same binary.
+     */
+    public static final Setting<Boolean> DISK_CACHE_RANGE_READS_ENABLED = Setting.boolSetting(
+        "esql.external.cache.disk.range_reads.enabled",
+        true,
+        Setting.Property.NodeScope
+    );
+
+    /**
+     * Admission policy for {@link DiskSlabByteCache.Kind#DATA} range reads: {@code "second_touch"}
+     * (default, gated by the 256 KiB rotating Bloom doorkeeper) or {@code "always"}.
+     */
+    public static final Setting<String> DISK_CACHE_DATA_ADMISSION = Setting.simpleString(
+        "esql.external.cache.disk.data_admission",
+        "second_touch",
+        value -> DiskSlabByteCache.DataAdmission.parse(value),
+        Setting.Property.NodeScope
+    );
+
     public static List<Setting<?>> settings() {
         return List.of(
             CACHE_SIZE,
@@ -330,7 +430,15 @@ public final class ExternalSourceCacheSettings {
             FOOTER_CACHE_SIZE,
             FOOTER_PARSED_CACHE_SIZE,
             FOOTER_CACHE_TTL,
-            FOOTER_COALESCE
+            FOOTER_COALESCE,
+            WARMING_ENABLED,
+            WARMING_POLL_INTERVAL,
+            WARMING_MAX_FILES_PER_DATASET,
+            WARMING_MAX_REQUESTS,
+            DISK_CACHE_ENABLED,
+            DISK_CACHE_MAX_SIZE,
+            DISK_CACHE_RANGE_READS_ENABLED,
+            DISK_CACHE_DATA_ADMISSION
         );
     }
 }

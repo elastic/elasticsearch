@@ -121,7 +121,7 @@ public class DelimitedTextStructureFinder implements TextStructureFinder {
         sampleLines = null;
 
         Tuple<SortedMap<String, Object>, SortedMap<String, FieldStats>> mappingsAndFieldStats = TextStructureUtils
-            .guessMappingsAndCalculateFieldStats(explanation, sampleRecords, timeoutChecker, overrides.getTimestampFormat());
+            .guessMappingsAndCalculateFieldStats(explanation, sampleRecords, overrides, timeoutChecker);
 
         SortedMap<String, Object> fieldMappings = mappingsAndFieldStats.v1();
 

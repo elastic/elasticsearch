@@ -101,9 +101,9 @@ public class ExpressionTests extends ESTestCase {
 
     public void testSingleQuotedStringForbidden() {
         ParsingException e = expectThrows(ParsingException.class, () -> expr("'hello world'"));
-        assertEquals("line 1:2: Use double quotes [\"] to define string literals, not single quotes [']", e.getMessage());
+        assertEquals("line 1:1: Use double quotes [\"] to define string literals, not single quotes [']", e.getMessage());
         e = expectThrows(ParsingException.class, () -> parser.createStatement("process where name=='hello world'"));
-        assertEquals("line 1:22: Use double quotes [\"] to define string literals, not single quotes [']", e.getMessage());
+        assertEquals("line 1:21: Use double quotes [\"] to define string literals, not single quotes [']", e.getMessage());
     }
 
     public void testDoubleQuotedString() {
@@ -115,16 +115,16 @@ public class ExpressionTests extends ESTestCase {
 
     public void testSingleQuotedUnescapedStringDisallowed() {
         ParsingException e = expectThrows(ParsingException.class, () -> expr("?'hello world'"));
-        assertEquals("line 1:2: Use triple double quotes [\"\"\"] to define unescaped string literals, not [?']", e.getMessage());
+        assertEquals("line 1:1: Use triple double quotes [\"\"\"] to define unescaped string literals, not [?']", e.getMessage());
         e = expectThrows(ParsingException.class, () -> parser.createStatement("process where name == ?'hello world'"));
-        assertEquals("line 1:24: Use triple double quotes [\"\"\"] to define unescaped string literals, not [?']", e.getMessage());
+        assertEquals("line 1:23: Use triple double quotes [\"\"\"] to define unescaped string literals, not [?']", e.getMessage());
     }
 
     public void testDoubleQuotedUnescapedStringForbidden() {
         ParsingException e = expectThrows(ParsingException.class, () -> expr("?\"hello world\""));
-        assertEquals("line 1:2: Use triple double quotes [\"\"\"] to define unescaped string literals, not [?\"]", e.getMessage());
+        assertEquals("line 1:1: Use triple double quotes [\"\"\"] to define unescaped string literals, not [?\"]", e.getMessage());
         e = expectThrows(ParsingException.class, () -> parser.createStatement("process where name == ?\"hello world\""));
-        assertEquals("line 1:24: Use triple double quotes [\"\"\"] to define unescaped string literals, not [?\"]", e.getMessage());
+        assertEquals("line 1:23: Use triple double quotes [\"\"\"] to define unescaped string literals, not [?\"]", e.getMessage());
     }
 
     public void testTripleDoubleQuotedUnescapedString() {
@@ -215,7 +215,7 @@ public class ExpressionTests extends ESTestCase {
         for (String str : strings) {
             e = expectThrows(ParsingException.class, "Expected syntax error", () -> expr("\"" + str + "\""));
             assertEquals(
-                "line 1:2: Unicode sequence should use [2-8] hex digits, [" + str + "] has [" + (str.length() - 4) + "]",
+                "line 1:1: Unicode sequence should use [2-8] hex digits, [" + str + "] has [" + (str.length() - 4) + "]",
                 e.getMessage()
             );
         }
@@ -236,14 +236,14 @@ public class ExpressionTests extends ESTestCase {
         String[] strings = new String[] { "\\u{10000000}", "\\u{FFFFFFFa}", "\\u{FFFF0000}", };
         for (String str : strings) {
             ParsingException e = expectThrows(ParsingException.class, "Expected syntax error", () -> expr("\"" + str + "\""));
-            assertEquals("line 1:2: Invalid unicode character code [" + str.substring(3, str.length() - 1) + "]", e.getMessage());
+            assertEquals("line 1:1: Invalid unicode character code [" + str.substring(3, str.length() - 1) + "]", e.getMessage());
         }
 
         strings = new String[] { "\\u{d800}", "\\u{dB12}", "\\u{DcF7}", "\\u{dFFF}", };
         for (String str : strings) {
             ParsingException e = expectThrows(ParsingException.class, "Expected syntax error", () -> expr("\"" + str + "\""));
             assertEquals(
-                "line 1:2: Invalid unicode character code, [" + str.substring(3, str.length() - 1) + "] is a surrogate code",
+                "line 1:1: Invalid unicode character code, [" + str.substring(3, str.length() - 1) + "] is a surrogate code",
                 e.getMessage()
             );
         }

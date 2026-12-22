@@ -39,6 +39,7 @@ import org.elasticsearch.xpack.esql.expression.function.aggregate.Idelta;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Increase;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Irate;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Last;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.LastDocId;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.LastOverTime;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Latest;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.LegacyIrate;
@@ -277,6 +278,7 @@ public class ApproximationSupportTests extends ESTestCase {
         // - https://en.wikipedia.org/wiki/Extreme_value_theory
         // - https://en.wikipedia.org/wiki/Generalized_extreme_value_distribution
         FirstDocId.class,
+        LastDocId.class,
         First.class,
         Last.class,
         Earliest.class,

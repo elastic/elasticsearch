@@ -90,6 +90,25 @@ public class TransportSimulateBulkActionIT extends ESIntegTestCase {
         assertThat(fields.size(), equalTo(1));
     }
 
+    public void testMappingValidationRejectsUndetectableSource() {
+        String indexName = randomAlphaOfLength(20).toLowerCase(Locale.ROOT);
+        // simulate only validates against an index that has mappings
+        indicesAdmin().create(new CreateIndexRequest(indexName).mapping("""
+            {"_doc": {"properties": {"foo": {"type": "keyword"}}}}""")).actionGet();
+        BulkRequest bulkRequest = new SimulateBulkRequest(Map.of(), Map.of(), Map.of(), Map.of());
+        // YAML without a leading --- parses, but its bytes do not show that they are YAML, so it could not be read back
+        bulkRequest.add(new IndexRequest(indexName).source("foo: bar\n", XContentType.YAML).id(randomUUID()));
+        bulkRequest.add(new IndexRequest(indexName).source("---\nfoo: bar\n", XContentType.YAML).id(randomUUID()));
+        BulkResponse response = client().execute(new ActionType<BulkResponse>(SimulateBulkAction.NAME), bulkRequest).actionGet();
+        assertThat(response.getItems().length, equalTo(2));
+        assertFalse(response.hasFailures());
+        assertThat(
+            ((SimulateIndexResponse) response.getItems()[0].getResponse()).getException().getMessage(),
+            containsString("[application/yaml] cannot be detected")
+        );
+        assertNull(((SimulateIndexResponse) response.getItems()[1].getResponse()).getException());
+    }
+
     @SuppressWarnings("unchecked")
     public void testMappingValidationIndexExistsTemplateSubstitutions() throws IOException {
         /*

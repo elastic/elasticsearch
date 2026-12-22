@@ -1102,12 +1102,13 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
             long maxEntry = service.listingMaxEntryBytes();
             StoragePath path = StoragePath.of("s3://bucket/lru/a.csv");
             String pattern = "s3://bucket/lru/*.csv";
-            long baseBytes = GlobExpander.compactedListingOf(List.of(new StorageEntry(path, 10, Instant.EPOCH, "")), pattern, HIVE_ON)
+            long baseBytes = GlobExpander.compactedListingOf(List.of(new StorageEntry(path, 10, Instant.EPOCH)), pattern, HIVE_ON)
                 .estimatedBytes();
             LongFunction<FileList> weightedList = targetBytes -> {
                 int padChars = Math.toIntExact((targetBytes - baseBytes) / Character.BYTES);
+                StoragePath paddedPath = StoragePath.of("s3://bucket/lru/a" + "p".repeat(padChars) + ".csv");
                 FileList built = GlobExpander.compactedListingOf(
-                    List.of(new StorageEntry(path, 10, Instant.EPOCH, "v".repeat(padChars))),
+                    List.of(new StorageEntry(paddedPath, 10, Instant.EPOCH)),
                     pattern,
                     HIVE_ON
                 );
@@ -1306,7 +1307,7 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
             long maxEntry = service.listingMaxEntryBytes();
             StoragePath path = StoragePath.of("s3://bucket/boundary/a.csv");
             String pattern = "s3://bucket/boundary/*.csv";
-            long baseBytes = GlobExpander.compactedListingOf(List.of(new StorageEntry(path, 10, Instant.EPOCH, "")), pattern, HIVE_ON)
+            long baseBytes = GlobExpander.compactedListingOf(List.of(new StorageEntry(path, 10, Instant.EPOCH)), pattern, HIVE_ON)
                 .estimatedBytes();
             long boundaryBytes = maxEntry & ~1L;
             assertTrue(
@@ -1314,8 +1315,9 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
                 maxEntry - boundaryBytes < ExternalSourceCacheService.LISTING_ENTRY_SHALLOW_BYTES
             );
             int padChars = Math.toIntExact((boundaryBytes - baseBytes) / Character.BYTES);
+            StoragePath paddedPath = StoragePath.of("s3://bucket/boundary/a" + "p".repeat(padChars) + ".csv");
             FileList boundaryList = GlobExpander.compactedListingOf(
-                List.of(new StorageEntry(path, 10, Instant.EPOCH, "v".repeat(padChars))),
+                List.of(new StorageEntry(paddedPath, 10, Instant.EPOCH)),
                 pattern,
                 HIVE_ON
             );

@@ -293,8 +293,9 @@ public abstract class GenerativeRestTest extends ESRestTestCase implements Query
         // Queries can time out in the test cluster (e.g. ip_location on non-IP values, wide
         // inline-stats schemas, CHANGE_POINT + LOOKUP JOIN). The timeout itself is a test
         // infrastructure limit; the query was valid ES|QL.
+        // The client formats the timeout with the default locale, so its digits and grouping separators vary.
         // https://github.com/elastic/elasticsearch/issues/158881
-        "\\d[\\d ,]*milliseconds timeout on connection.*"
+        "milliseconds timeout on connection"
     );
 
     /**
@@ -1877,7 +1878,7 @@ public abstract class GenerativeRestTest extends ESRestTestCase implements Query
     /**
      * Large datasets that the random queries shouldn't use, because they make the queries slow.
      */
-    private static final Set<String> EXCLUDED_DATASETS = Set.of("many_numbers", "many_series");
+    private static final Set<String> EXCLUDED_DATASETS = Set.of("few_series", "many_numbers", "many_series");
 
     protected List<String> availableIndices() throws IOException {
         List<String> indices = new ArrayList<>(

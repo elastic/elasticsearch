@@ -1,7 +1,7 @@
 {
   "security.enable_user": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-security-enable-user",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-security-enable-user",
       "description": "Enable users"
     },
     "stability": "stable",

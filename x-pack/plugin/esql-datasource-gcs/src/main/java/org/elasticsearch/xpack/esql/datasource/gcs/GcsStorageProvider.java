@@ -307,15 +307,27 @@ public class GcsStorageProvider implements StorageProvider {
 
     @Override
     public StorageIterator listObjects(StoragePath prefix, boolean recursive) throws IOException {
-        validateGcsScheme(prefix);
-        String bucket = prefix.host();
-        String objectPrefix = extractObjectName(prefix);
+        return listObjects(prefix, "", recursive);
+    }
 
+    /**
+     * GCS lists by object-name prefix natively, so {@code namePrefix} is appended to the directory's
+     * prefix and the store performs the narrowing server-side.
+     */
+    @Override
+    public StorageIterator listObjects(StoragePath directory, String namePrefix, boolean recursive) throws IOException {
+        validateGcsScheme(directory);
+        String bucket = directory.host();
+        String objectPrefix = listingObjectPrefix(directory, namePrefix);
+        return new GcsStorageIterator(storage(), bucket, objectPrefix, directory, recursive);
+    }
+
+    private static String listingObjectPrefix(StoragePath dir, String namePrefix) {
+        String objectPrefix = extractObjectName(dir);
         if (objectPrefix.isEmpty() == false && objectPrefix.endsWith(StoragePath.PATH_SEPARATOR) == false) {
             objectPrefix += StoragePath.PATH_SEPARATOR;
         }
-
-        return new GcsStorageIterator(storage(), bucket, objectPrefix, prefix, recursive);
+        return objectPrefix + namePrefix;
     }
 
     @Override

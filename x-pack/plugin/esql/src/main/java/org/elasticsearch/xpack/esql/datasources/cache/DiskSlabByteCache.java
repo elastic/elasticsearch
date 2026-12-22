@@ -2214,6 +2214,10 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
             }
         }
         if (needRotate == false) {
+            if (hasHeadroomForBytes(bytesNeeded, "active slab write") == false) {
+                recordPressureEvent();
+                return null;
+            }
             return active;
         }
         if (ring.physicalSlabCount.get() >= ring.maxSlabs) {
@@ -2237,7 +2241,7 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
                 return null;
             }
         }
-        if (hasHeadroomForNewSlab(ring.slabSizeBytes) == false) {
+        if (hasHeadroomForBytes(ring.slabSizeBytes, "slab allocation") == false) {
             recordPressureEvent();
             return null;
         }
@@ -2251,7 +2255,7 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
         }
     }
 
-    private boolean hasHeadroomForNewSlab(long slabSizeBytes) {
+    private boolean hasHeadroomForBytes(long bytesNeeded, String reason) {
         if (diskSpaceProbe == null) {
             return true;
         }
@@ -2259,10 +2263,11 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
             long total = diskSpaceProbe.totalBytes();
             long usable = diskSpaceProbe.usableBytes();
             long headroom = diskSpaceProbe.requiredHeadroomBytes(total);
-            if (usable < headroom || usable - headroom < slabSizeBytes) {
+            if (usable < headroom || usable - headroom < bytesNeeded) {
                 logger.debug(
-                    "skipping ES|QL disk cache slab allocation of [{}] bytes: usable [{}], headroom [{}], total [{}]",
-                    slabSizeBytes,
+                    "skipping ES|QL disk cache {} of [{}] bytes: usable [{}], headroom [{}], total [{}]",
+                    reason,
+                    bytesNeeded,
                     usable,
                     headroom,
                     total
@@ -2271,7 +2276,7 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
             }
             return true;
         } catch (IOException e) {
-            logger.debug("failed to query disk headroom for ES|QL disk cache; skipping slab allocation", e);
+            logger.debug("failed to query disk headroom for ES|QL disk cache; skipping {}", reason, e);
             return false;
         }
     }
@@ -2301,6 +2306,10 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
             }
             if (oldSlot.length > ring.slabSizeBytes - dest.writePos) {
                 continue;
+            }
+            if (hasHeadroomForBytes(oldSlot.length, "second-chance relocation") == false) {
+                recordPressureEvent();
+                return;
             }
             if (dest.entries.size() >= ring.maxSlabEntries) {
                 if (compactedDest == false) {

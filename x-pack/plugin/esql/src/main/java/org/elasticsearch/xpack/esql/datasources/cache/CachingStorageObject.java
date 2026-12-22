@@ -235,13 +235,14 @@ public final class CachingStorageObject implements StorageObject, ResumeBypassin
         AtomicReference<Releasable> fallbackHandle = new AtomicReference<>(() -> {});
         Supplier<ThreadContext.StoredContext> storedContext = threadContext == null ? null : threadContext.newRestorableContext(false);
         StorageRetryCancellation.ContextSnapshot callerContext = StorageRetryCancellation.captureContext();
+        CacheInsertionObserver callerObserver = CacheInsertionObserver.current();
         DiskSlabByteCache.ReadTask task = new DiskSlabByteCache.ReadTask() {
             @Override
             public void run() {
                 if (startedOrAborted.compareAndSet(false, true) == false) {
                     return;
                 }
-                runUnder(storedContext, callerContext, () -> {
+                runUnder(storedContext, callerContext, callerObserver, () -> {
                     if (cancelled.get()) {
                         listener.onFailure(new TaskCancelledException("disk cache read cancelled"));
                         return;
@@ -317,7 +318,7 @@ public final class CachingStorageObject implements StorageObject, ResumeBypassin
                 if (startedOrAborted.compareAndSet(false, true) == false) {
                     return;
                 }
-                runUnder(storedContext, callerContext, () -> {
+                runUnder(storedContext, callerContext, callerObserver, () -> {
                     if (cancelled.get()) {
                         listener.onFailure(new TaskCancelledException("disk cache read cancelled"));
                     } else {
@@ -359,13 +360,19 @@ public final class CachingStorageObject implements StorageObject, ResumeBypassin
     private static void runUnder(
         @Nullable Supplier<ThreadContext.StoredContext> storedContext,
         StorageRetryCancellation.ContextSnapshot callerContext,
+        @Nullable CacheInsertionObserver callerObserver,
         Runnable action
     ) {
         if (storedContext == null) {
-            callerContext.run(action);
+            try (Releasable ignoredObserver = CacheInsertionObserver.activate(callerObserver)) {
+                callerContext.run(action);
+            }
             return;
         }
-        try (ThreadContext.StoredContext ignored = storedContext.get()) {
+        try (
+            ThreadContext.StoredContext ignored = storedContext.get();
+            Releasable ignoredObserver = CacheInsertionObserver.activate(callerObserver)
+        ) {
             callerContext.run(action);
         }
     }

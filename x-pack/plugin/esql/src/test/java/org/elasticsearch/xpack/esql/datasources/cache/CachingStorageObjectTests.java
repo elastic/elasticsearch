@@ -34,6 +34,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.time.Instant;
 import java.util.Arrays;
+import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
@@ -391,7 +392,7 @@ public class CachingStorageObjectTests extends ESTestCase {
         Path dir = createTempDir("caching-affinity");
         byte[] content = randomByteArrayOfLength(4096);
         StorageIdentity id = StorageIdentity.unique();
-        FakeStorageObject delegate = new FakeStorageObject(id, StoragePath.of("s3://bucket/aff.parquet"), content, "v1", content.length, 0);
+        FakeStorageObject delegate = new FakeStorageObject(id, "s3://bucket/aff.parquet", content, "v1", content.length, 0);
         try (DiskSlabByteCache cache = newAlwaysAdmitCache(dir, 16 * 1024)) {
             CachingStorageObject cached = new CachingStorageObject(delegate, cache);
             assertArrayEquals(Arrays.copyOfRange(content, 0, 512), readAsync(cached, 0, 512, Runnable::run));
@@ -451,11 +452,27 @@ public class CachingStorageObjectTests extends ESTestCase {
         ThreadContext threadContext = new ThreadContext(Settings.EMPTY);
         ExternalPlanningIo io = new ExternalPlanningIo();
         RowGroupIo lease = new RowGroupIo();
+        Releasable cancelHook = () -> {};
+        CacheInsertionObserver observer = new CacheInsertionObserver() {
+            @Override
+            public void onListingInserted() {}
+
+            @Override
+            public void onSchemaInserted() {}
+
+            @Override
+            public void onFooterBytesInserted() {}
+
+            @Override
+            public void onParsedFooterInserted() {}
+        };
         AtomicReference<String> seenHeader = new AtomicReference<>();
         AtomicReference<ExternalPlanningIo> seenIo = new AtomicReference<>();
         AtomicReference<RowGroupIo> seenLease = new AtomicReference<>();
         AtomicReference<Boolean> seenCancel = new AtomicReference<>();
-        FakeStorageObject delegate = new FakeStorageObject(id, StoragePath.of("s3://bucket/ctx.parquet"), content, "v1", content.length, 0) {
+        AtomicReference<Boolean> seenHook = new AtomicReference<>();
+        AtomicReference<CacheInsertionObserver> seenObserver = new AtomicReference<>();
+        FakeStorageObject delegate = new FakeStorageObject(id, "s3://bucket/ctx.parquet", content, "v1", content.length, 0) {
             @Override
             public Releasable startReadBytesAsync(
                 long position,
@@ -469,6 +486,8 @@ public class CachingStorageObjectTests extends ESTestCase {
                 StorageIoAffinity.Scope scope = StorageIoAffinity.current();
                 seenLease.set(scope == null ? null : scope.lease());
                 seenCancel.set(StorageRetryCancellation.current() != null);
+                seenHook.set(StorageRetryCancellation.currentCancelHooks().contains(cancelHook));
+                seenObserver.set(CacheInsertionObserver.current());
                 return super.startReadBytesAsync(position, length, factory, executor, listener);
             }
         };
@@ -484,30 +503,39 @@ public class CachingStorageObjectTests extends ESTestCase {
             try (
                 ThreadContext.StoredContext ignoredTc = threadContext.stashContext();
                 Releasable ignoredIo = ExternalPlanningIo.activate(io);
-                StorageIoAffinity.Scope ignoredAff = StorageIoAffinity.open(lease, true)
+                StorageIoAffinity.Scope ignoredAff = StorageIoAffinity.open(lease, true);
+                Releasable ignoredObs = CacheInsertionObserver.activate(observer)
             ) {
                 threadContext.putHeader("x-query-id", "q-hit");
-                StorageRetryCancellation.runWithCancellation(() -> false, () -> cached.startReadBytesAsync(
-                    0,
-                    512,
-                    HEAP_FACTORY,
-                    Runnable::run,
-                    ActionListener.wrap(buf -> {
-                        try {
-                            seenHeader.set(threadContext.getHeader("x-query-id"));
-                            seenIo.set(ExternalPlanningIo.current());
-                            StorageIoAffinity.Scope s = StorageIoAffinity.current();
-                            seenLease.set(s == null ? null : s.lease());
-                            seenCancel.set(StorageRetryCancellation.current() != null);
-                        } finally {
-                            buf.close();
-                            hitLatch.countDown();
-                        }
-                    }, e -> {
-                        hitFailure.set(e);
-                        hitLatch.countDown();
+                StorageRetryCancellation.runWithCancellation(
+                    () -> false,
+                    () -> StorageRetryCancellation.callWithCancelHooks(List.of(cancelHook), () -> {
+                        cached.startReadBytesAsync(
+                            0,
+                            512,
+                            HEAP_FACTORY,
+                            Runnable::run,
+                            ActionListener.wrap(buf -> {
+                                try {
+                                    seenHeader.set(threadContext.getHeader("x-query-id"));
+                                    seenIo.set(ExternalPlanningIo.current());
+                                    StorageIoAffinity.Scope s = StorageIoAffinity.current();
+                                    seenLease.set(s == null ? null : s.lease());
+                                    seenCancel.set(StorageRetryCancellation.current() != null);
+                                    seenHook.set(StorageRetryCancellation.currentCancelHooks().contains(cancelHook));
+                                    seenObserver.set(CacheInsertionObserver.current());
+                                } finally {
+                                    buf.close();
+                                    hitLatch.countDown();
+                                }
+                            }, e -> {
+                                hitFailure.set(e);
+                                hitLatch.countDown();
+                            })
+                        );
+                        return null;
                     })
-                ));
+                );
             }
             assertTrue(hitLatch.await(5, TimeUnit.SECONDS));
             assertNull(hitFailure.get());
@@ -515,6 +543,8 @@ public class CachingStorageObjectTests extends ESTestCase {
             assertSame(io, seenIo.get());
             assertSame(lease, seenLease.get());
             assertEquals(Boolean.TRUE, seenCancel.get());
+            assertEquals(Boolean.TRUE, seenHook.get());
+            assertSame(observer, seenObserver.get());
 
             // (2) Corrupt slab -> fallback initiation sees issuing context
             try (FileChannel ch = FileChannel.open(dir.resolve("data-slab-0.bin"), StandardOpenOption.READ, StandardOpenOption.WRITE)) {
@@ -528,29 +558,40 @@ public class CachingStorageObjectTests extends ESTestCase {
             seenIo.set(null);
             seenLease.set(null);
             seenCancel.set(null);
+            seenHook.set(null);
+            seenObserver.set(null);
             CountDownLatch fbLatch = new CountDownLatch(1);
             try (
                 ThreadContext.StoredContext ignoredTc = threadContext.stashContext();
                 Releasable ignoredIo = ExternalPlanningIo.activate(io);
-                StorageIoAffinity.Scope ignoredAff = StorageIoAffinity.open(lease, true)
+                StorageIoAffinity.Scope ignoredAff = StorageIoAffinity.open(lease, true);
+                Releasable ignoredObs = CacheInsertionObserver.activate(observer)
             ) {
                 threadContext.putHeader("x-query-id", "q-fallback");
-                StorageRetryCancellation.runWithCancellation(() -> false, () -> cached.startReadBytesAsync(
-                    0,
-                    512,
-                    HEAP_FACTORY,
-                    Runnable::run,
-                    ActionListener.wrap(buf -> {
-                        buf.close();
-                        fbLatch.countDown();
-                    }, e -> fbLatch.countDown())
-                ));
+                StorageRetryCancellation.runWithCancellation(
+                    () -> false,
+                    () -> StorageRetryCancellation.callWithCancelHooks(List.of(cancelHook), () -> {
+                        cached.startReadBytesAsync(
+                            0,
+                            512,
+                            HEAP_FACTORY,
+                            Runnable::run,
+                            ActionListener.wrap(buf -> {
+                                buf.close();
+                                fbLatch.countDown();
+                            }, e -> fbLatch.countDown())
+                        );
+                        return null;
+                    })
+                );
             }
             assertTrue(fbLatch.await(5, TimeUnit.SECONDS));
             assertEquals("q-fallback", seenHeader.get());
             assertSame(io, seenIo.get());
             assertSame(lease, seenLease.get());
             assertEquals(Boolean.TRUE, seenCancel.get());
+            assertEquals(Boolean.TRUE, seenHook.get());
+            assertSame(observer, seenObserver.get());
 
             // (3) Abort on close sees issuing context
             assertArrayEquals(Arrays.copyOfRange(content, 512, 1024), readAsync(cached, 512, 512, Runnable::run));
@@ -579,30 +620,41 @@ public class CachingStorageObjectTests extends ESTestCase {
             seenIo.set(null);
             seenLease.set(null);
             seenCancel.set(null);
+            seenHook.set(null);
+            seenObserver.set(null);
             CountDownLatch abortLatch = new CountDownLatch(1);
             try (
                 ThreadContext.StoredContext ignoredTc = threadContext.stashContext();
                 Releasable ignoredIo = ExternalPlanningIo.activate(io);
-                StorageIoAffinity.Scope ignoredAff = StorageIoAffinity.open(lease, true)
+                StorageIoAffinity.Scope ignoredAff = StorageIoAffinity.open(lease, true);
+                Releasable ignoredObs = CacheInsertionObserver.activate(observer)
             ) {
                 threadContext.putHeader("x-query-id", "q-abort");
-                StorageRetryCancellation.runWithCancellation(() -> false, () -> cached.startReadBytesAsync(
-                    512,
-                    512,
-                    HEAP_FACTORY,
-                    Runnable::run,
-                    ActionListener.wrap(buf -> {
-                        buf.close();
-                        abortLatch.countDown();
-                    }, e -> {
-                        seenHeader.set(threadContext.getHeader("x-query-id"));
-                        seenIo.set(ExternalPlanningIo.current());
-                        StorageIoAffinity.Scope s = StorageIoAffinity.current();
-                        seenLease.set(s == null ? null : s.lease());
-                        seenCancel.set(StorageRetryCancellation.current() != null);
-                        abortLatch.countDown();
+                StorageRetryCancellation.runWithCancellation(
+                    () -> false,
+                    () -> StorageRetryCancellation.callWithCancelHooks(List.of(cancelHook), () -> {
+                        cached.startReadBytesAsync(
+                            512,
+                            512,
+                            HEAP_FACTORY,
+                            Runnable::run,
+                            ActionListener.wrap(buf -> {
+                                buf.close();
+                                abortLatch.countDown();
+                            }, e -> {
+                                seenHeader.set(threadContext.getHeader("x-query-id"));
+                                seenIo.set(ExternalPlanningIo.current());
+                                StorageIoAffinity.Scope s = StorageIoAffinity.current();
+                                seenLease.set(s == null ? null : s.lease());
+                                seenCancel.set(StorageRetryCancellation.current() != null);
+                                seenHook.set(StorageRetryCancellation.currentCancelHooks().contains(cancelHook));
+                                seenObserver.set(CacheInsertionObserver.current());
+                                abortLatch.countDown();
+                            })
+                        );
+                        return null;
                     })
-                ));
+                );
             }
             try {
                 cache.close();
@@ -611,13 +663,15 @@ public class CachingStorageObjectTests extends ESTestCase {
                 assertSame(io, seenIo.get());
                 assertSame(lease, seenLease.get());
                 assertEquals(Boolean.TRUE, seenCancel.get());
+                assertEquals(Boolean.TRUE, seenHook.get());
+                assertSame(observer, seenObserver.get());
             } finally {
                 release.countDown();
             }
         }
     }
 
-    private static final class FakeStorageObject implements StorageObject {
+    private static class FakeStorageObject implements StorageObject {
         private final StorageIdentity identity;
         private final StoragePath path;
         private final byte[] data;
@@ -628,7 +682,7 @@ public class CachingStorageObjectTests extends ESTestCase {
         final AtomicInteger reads = new AtomicInteger();
         final AtomicReference<RuntimeException> throwOnAsyncRead = new AtomicReference<>();
 
-        private FakeStorageObject(
+        FakeStorageObject(
             StorageIdentity identity,
             String uri,
             byte[] data,

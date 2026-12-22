@@ -457,7 +457,7 @@ public class ThreadPoolMergeScheduler extends MergeScheduler implements Elastics
         MergeTask backlogged;
         while ((backlogged = backloggedMergeTasks.poll()) != null) {
             try {
-                abortMergeTask(backlogged);
+                threadPoolMergeExecutorService.abortBackloggedMergeTask(backlogged);
                 count += 1;
             } catch (Exception e) {
                 assert false : e;
@@ -472,11 +472,6 @@ public class ThreadPoolMergeScheduler extends MergeScheduler implements Elastics
             throw firstException;
         }
         return count;
-    }
-
-    private void abortMergeTask(MergeTask mergeTask) {
-        // abort immediately using the thread pool executor to handle throttling
-        threadPoolMergeExecutorService.abortMergeTask(mergeTask);
     }
 
     private synchronized void enqueueBackloggedTasks() {

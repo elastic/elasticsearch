@@ -1334,6 +1334,63 @@ public class ThreadPoolMergeSchedulerTests extends ESTestCase {
         }
     }
 
+    public void testOnTragicEvent_leavesNoExecutionsBehindInThreadPool() throws Exception {
+        final Settings settings = Settings.builder()
+            .put(EsExecutors.NODE_PROCESSORS_SETTING.getKey(), 4)
+            // a single merge of the scheduler runs at a time, so the others are backlogged
+            .put(MergeSchedulerConfig.MAX_THREAD_COUNT_SETTING.getKey(), 1)
+            .put(MergeSchedulerConfig.MAX_MERGE_COUNT_SETTING.getKey(), 100)
+            .put(ThreadPoolMergeExecutorService.INDICES_MERGE_DISK_CHECK_INTERVAL_SETTING.getKey(), "0s")
+            .build();
+        nodeEnvironment = newNodeEnvironment(settings);
+        try (TestThreadPool threadPool = new TestThreadPool(getTestName(), settings)) {
+            final var executor = ThreadPoolMergeExecutorServiceTests.getThreadPoolMergeExecutorService(
+                threadPool,
+                settings,
+                nodeEnvironment
+            );
+            final var threadPoolExecutor = (ThreadPoolExecutor) threadPool.executor(ThreadPool.Names.MERGE);
+            final var scheduler = newScheduler(executor, settings, MergeMetrics.NOOP);
+
+            // one merge runs, and blocks
+            final var running = new TestMerge();
+            final var runningMergeStarted = new CountDownLatch(1);
+            final var releaseRunningMerge = new CountDownLatch(1);
+            doAnswer(invocation -> {
+                runningMergeStarted.countDown();
+                safeAwait(releaseRunningMerge);
+                return null;
+            }).when(running.source).merge(any());
+            scheduler.merge(running.source, MergeTrigger.SEGMENT_FLUSH);
+            safeAwait(runningMergeStarted);
+
+            // the other merges are backlogged by the scheduler, while the thread pool keeps an execution waiting for each of them
+            final List<TestMerge> backlogged = new ArrayList<>();
+            for (int i = 0; i < randomIntBetween(1, 2); i++) {
+                final var merge = new TestMerge();
+                backlogged.add(merge);
+                scheduler.merge(merge.source, MergeTrigger.SEGMENT_FLUSH);
+            }
+            assertBusy(() -> assertThat(scheduler.getBackloggedMergeTasks().size(), equalTo(backlogged.size())));
+
+            scheduler.onTragicEvent(new IOException("simulated merge failure"));
+
+            for (var merge : backlogged) {
+                verify(merge.oneMerge).setAborted();
+            }
+            // only the running merge is left in the thread pool
+            assertBusy(() -> {
+                assertThat(threadPoolExecutor.getActiveCount(), equalTo(1));
+                assertThat(threadPoolExecutor.getQueue().size(), equalTo(0));
+            });
+            releaseRunningMerge.countDown();
+            assertBusy(() -> {
+                assertThat(threadPoolExecutor.getActiveCount(), equalTo(0));
+                assertTrue(executor.allDone());
+            });
+        }
+    }
+
     /// A merge of the shard can fail while pending merges are being aborted. The failure is a tragic event, which first aborts the merges
     /// that the scheduler still has, and then closes the IndexWriter. Closing waits for every merge that was pulled from the IndexWriter
     /// to be done. The IndexWriter can be closed by the thread that aborts pending merges, if it aborts a merge after the tragic event.

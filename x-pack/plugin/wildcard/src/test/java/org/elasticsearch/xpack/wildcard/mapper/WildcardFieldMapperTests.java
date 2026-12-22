@@ -2052,7 +2052,7 @@ public class WildcardFieldMapperTests extends MapperTestCase {
 
     private void addFields(LuceneDocument parseDoc, Document doc, String docContent) throws IOException {
         ArrayList<IndexableField> fields = new ArrayList<>();
-        wildcardFieldType.createFields(docContent, parseDoc, fields);
+        wildcardFieldType.createFields(docContent, parseDoc, fields, false);
 
         for (IndexableField indexableField : fields) {
             doc.add(indexableField);

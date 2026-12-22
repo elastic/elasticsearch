@@ -273,22 +273,8 @@ public class WildcardFieldMapper extends FieldMapper {
         final boolean storeIgnoredFieldsInBinaryDocValues;
         final BinaryDocValuesFormat binaryFormat;
 
-        private static boolean usesColumnarPayload(IndexSettings indexSettings) {
-            boolean columnarPayload = indexSettings.getMode().isStrictColumnar()
-                && indexSettings.getIndexVersionCreated().onOrAfter(IndexVersions.COLUMNAR_WILDCARD_PAYLOAD);
-            assert columnarPayload == false || ColumnarNullPolicy.dropsNulls(indexSettings) : "a columnar payload holds no null slots";
-            return columnarPayload;
-        }
-
         public Builder(final String name, IndexVersion indexVersionCreated) {
-            this(
-                name,
-                getIgnoreAboveDefaultValue(IndexMode.STANDARD, indexVersionCreated),
-                IndexMode.STANDARD,
-                indexVersionCreated,
-                true,
-                false
-            );
+            this(name, getIgnoreAboveDefaultValue(IndexMode.STANDARD, indexVersionCreated), IndexMode.STANDARD, indexVersionCreated, true);
         }
 
         private Builder(String name, MappingParserContext mappingParserContext) {
@@ -300,9 +286,7 @@ public class WildcardFieldMapper extends FieldMapper {
                 mappingParserContext.getIndexSettings()
                     .getIndexVersionCreated()
                     .onOrAfter(IndexVersions.STORE_IGNORED_WILDCARD_FIELDS_IN_BINARY_DOC_VALUES)
-                    && mappingParserContext.getIndexSettings().useTimeSeriesDocValuesFormat(),
-                // The codec stores the column, so the column is written in the payload it reads. Older indices keep their format.
-                usesColumnarPayload(mappingParserContext.getIndexSettings())
+                    && mappingParserContext.getIndexSettings().useTimeSeriesDocValuesFormat()
             );
         }
 
@@ -311,18 +295,20 @@ public class WildcardFieldMapper extends FieldMapper {
             int ignoreAboveDefault,
             IndexMode indexMode,
             IndexVersion indexCreatedVersion,
-            boolean storeIgnoredFieldsInBinaryDocValues,
-            boolean columnarPayloadBinaryDocValues
+            boolean storeIgnoredFieldsInBinaryDocValues
         ) {
             super(name);
             this.ignoreAboveDefault = ignoreAboveDefault;
             this.indexMode = indexMode;
             this.indexCreatedVersion = indexCreatedVersion;
             this.storeIgnoredFieldsInBinaryDocValues = storeIgnoredFieldsInBinaryDocValues;
-            if (columnarPayloadBinaryDocValues) {
-                this.binaryFormat = BinaryDocValuesFormat.COLUMNAR_PAYLOAD;
-            } else if (indexMode.isStrictColumnar()) {
-                this.binaryFormat = BinaryDocValuesFormat.ARRAY_ORDER_INLINE_NULL;
+            if (indexMode.isStrictColumnar()) {
+                // The codec stores the column, so the column is written in the payload it reads. Older indices keep their format.
+                this.binaryFormat = indexCreatedVersion.onOrAfter(IndexVersions.COLUMNAR_WILDCARD_PAYLOAD)
+                    ? BinaryDocValuesFormat.COLUMNAR_PAYLOAD
+                    : BinaryDocValuesFormat.ARRAY_ORDER_INLINE_NULL;
+                assert binaryFormat != BinaryDocValuesFormat.COLUMNAR_PAYLOAD
+                    || ColumnarNullPolicy.dropsNulls(indexMode, indexCreatedVersion) : "a columnar payload holds no null slots";
             } else {
                 this.binaryFormat = BinaryDocValuesFormat.SEPARATE_COUNT;
             }
@@ -1589,7 +1575,7 @@ public class WildcardFieldMapper extends FieldMapper {
                     }
                 }
             } else {
-                createFields(value, parseDoc, fields);
+                createFields(value, parseDoc, fields, context.isPartOfArray());
             }
         } else if (fieldType().binaryFormat() == BinaryDocValuesFormat.ARRAY_ORDER_INLINE_NULL
             && ColumnarNullPolicy.keepsNullSlot(context)) {
@@ -1605,7 +1591,7 @@ public class WildcardFieldMapper extends FieldMapper {
         return originalName;
     }
 
-    void createFields(String value, LuceneDocument parseDoc, List<IndexableField> fields) {
+    void createFields(String value, LuceneDocument parseDoc, List<IndexableField> fields, boolean isPartOfArray) {
         String ngramValue = addLineEndChars(value);
         Field ngramField = new Field(fieldType().name(), ngramValue, NGRAM_FIELD_TYPE);
         fields.add(ngramField);
@@ -1613,19 +1599,32 @@ public class WildcardFieldMapper extends FieldMapper {
         BytesRef binaryValue = new BytesRef(value.getBytes(StandardCharsets.UTF_8));
         switch (fieldType().binaryFormat()) {
             // The ColumNAR codec splits a document's values apart, so the count travels in the blob; see ColumnarBinaryDocValuesField.
-            case COLUMNAR_PAYLOAD -> ColumnarBinaryDocValuesField.recordValue(
-                parseDoc,
-                fieldType().name(),
-                binaryValue,
-                MultiValuedBinaryDocValuesField.ValueOrdering.UNSORTED
-            );
+            case COLUMNAR_PAYLOAD -> {
+                if (isPartOfArray) {
+                    ColumnarBinaryDocValuesField.recordValue(
+                        parseDoc,
+                        fieldType().name(),
+                        binaryValue,
+                        MultiValuedBinaryDocValuesField.ValueOrdering.UNSORTED
+                    );
+                } else {
+                    ColumnarBinaryDocValuesField.recordSingleValue(
+                        parseDoc,
+                        fieldType().name(),
+                        binaryValue,
+                        MultiValuedBinaryDocValuesField.ValueOrdering.UNSORTED
+                    );
+                }
+            }
             // In-order path: values are recorded in document order, keeping duplicates, directly in the field's own binary doc-values
             // column instead of the sorted-and-deduplicated set used elsewhere.
-            case ARRAY_ORDER_INLINE_NULL -> MultiValuedBinaryDocValuesField.ArrayOrderInlineNull.recordValue(
-                parseDoc,
-                fieldType().name(),
-                binaryValue
-            );
+            case ARRAY_ORDER_INLINE_NULL -> {
+                if (isPartOfArray) {
+                    MultiValuedBinaryDocValuesField.ArrayOrderInlineNull.recordValue(parseDoc, fieldType().name(), binaryValue);
+                } else {
+                    MultiValuedBinaryDocValuesField.ArrayOrderInlineNull.recordSingleValue(parseDoc, fieldType().name(), binaryValue);
+                }
+            }
             case SEPARATE_COUNT -> MultiValuedBinaryDocValuesField.addToBinaryFieldInDoc(
                 parseDoc,
                 fieldType().name(),

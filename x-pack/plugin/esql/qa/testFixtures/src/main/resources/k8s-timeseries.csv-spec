@@ -1685,6 +1685,7 @@ tx:integer | pod:keyword
 
 // The last of two groupings of the same name wins
 tsDuplicateGroupingNamesLastIsDimension
+skip_flattened_rewrite: field_extract_shadowing_warning
 required_capability: ts_command_v0
 required_capability: fix_aggs_multiple_input_fields
 required_capability: fix_ts_stats_duplicate_grouping_names
@@ -1704,6 +1705,7 @@ tx:integer | pod:keyword
 ;
 
 tsDuplicateGroupingNamesLastIsExpression
+skip_flattened_rewrite: field_extract_shadowing_warning
 required_capability: ts_command_v0
 required_capability: fix_aggs_multiple_input_fields
 required_capability: fix_ts_stats_duplicate_grouping_names

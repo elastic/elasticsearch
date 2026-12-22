@@ -47,7 +47,7 @@ public final class LoadAllFromLoad {
     private static final Set<String> NESTED_EXPAND_UNSUPPORTED_BY_LOAD_ALL = Set.of(
         "nested_expand.dropUnmappedBeforeExpandLoad",
         "nested_expand.dropUnmappedBeforeExpandInForkBranchesLoad",
-        "nested_expand.parentColumnIsAColumnOfNullsWhenUnmappedFieldsAreLoaded",
+        "nested_expand.expandedParentIsAColumnOfNullsWhenUnmappedFieldsAreLoaded",
         "nested_expand.expandThroughARenameWhenUnmappedFieldsAreLoaded",
         "nested_expand.keptCollectionColumnBesideAWildcardWhenUnmappedFieldsAreLoaded",
         "nested_expand.droppedCollectionColumnWhenUnmappedFieldsAreLoaded",

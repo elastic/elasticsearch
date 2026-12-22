@@ -270,11 +270,16 @@ public abstract class Attribute extends NamedExpression {
 
     /**
      * Whether this column is {@code null} in every row, so it cannot tell rows apart and there is nothing in it to fill or write.
-     * A column of the {@link DataType#NESTED nested} type is, as long as it holds no value: the result shows it as an unsupported
-     * column of nulls.
+     * A column of the {@link DataType#NESTED nested} type is, unless it holds the nested objects of its row, which only the parent of
+     * an index's nested objects and its copies do, see {@code CollectionColumnBoundary}.
      */
     public boolean isAlwaysNull() {
         return dataType() == DataType.NESTED;
+    }
+
+    /** The type the result shows for this column: a nested column that holds no value is an unsupported column of nulls. */
+    public DataType resultType() {
+        return dataType() == DataType.NESTED && isAlwaysNull() ? DataType.UNSUPPORTED : dataType();
     }
 
     protected void checkAndSerializeQualifier(PlanStreamOutput out, TransportVersion version) throws IOException {

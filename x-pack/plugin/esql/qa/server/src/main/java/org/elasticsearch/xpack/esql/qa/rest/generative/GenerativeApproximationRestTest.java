@@ -22,6 +22,7 @@ import java.util.regex.Pattern;
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.APPROXIMATION_INLINE_STATS_V2;
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.APPROXIMATION_V7;
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.FIX_SUM_AGG_LONG_OVERFLOW;
+import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.NESTED_COLLECTION_VALUE;
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND;
 import static org.elasticsearch.xpack.esql.approximation.ApproximationColumns.CERTIFIED_COLUMN_PREFIX;
 import static org.elasticsearch.xpack.esql.approximation.ApproximationColumns.CONFIDENCE_INTERVAL_COLUMN_PREFIX;
@@ -74,6 +75,10 @@ public abstract class GenerativeApproximationRestTest extends EsqlSpecTestCase {
         // Subqueries in approximation require the inline stats capability.
         if (testCase.requiredCapabilities.contains(SUBQUERY_IN_FROM_COMMAND.capabilityName())
             && APPROXIMATION_INLINE_STATS_V2.isEnabled() == false) {
+            return false;
+        }
+        // Approximation runs the query in FORK branches, below which a nested parent holds no value yet.
+        if (testCase.requiredCapabilities.contains(NESTED_COLLECTION_VALUE.capabilityName())) {
             return false;
         }
         // DESCRIBE lists the approximation columns as rows, see approximation.csv-spec.

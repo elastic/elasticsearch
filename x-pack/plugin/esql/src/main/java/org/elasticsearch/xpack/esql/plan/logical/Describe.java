@@ -191,7 +191,7 @@ public class Describe extends UnaryPlan implements TelemetryAware {
     private static Object[] row(Attribute column) {
         Object[] row = new Object[COLUMNS.size()];
         row[index("name")] = column.name();
-        row[index("type")] = column.dataType().outputType();
+        row[index("type")] = column.resultType().outputType();
         return row;
     }
 

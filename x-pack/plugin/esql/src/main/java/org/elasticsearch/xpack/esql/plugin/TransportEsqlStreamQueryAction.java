@@ -650,7 +650,7 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
                 originalTypes = new ArrayList<>(ua.originalTypes());
                 Collections.sort(originalTypes);
             }
-            return new ColumnInfoImpl(c.name(), c.dataType(), originalTypes, columnMetadata.get(c.id()));
+            return new ColumnInfoImpl(c.name(), c.resultType(), originalTypes, columnMetadata.get(c.id()));
         }).toList();
     }
 

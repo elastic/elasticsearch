@@ -18,6 +18,7 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.InvalidMappedRoleField;
+import org.elasticsearch.xpack.esql.core.type.NestedEsField;
 import org.elasticsearch.xpack.esql.core.type.PotentiallyUnmappedKeywordEsField;
 import org.elasticsearch.xpack.esql.core.type.TypeConflictedField;
 import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
@@ -445,6 +446,12 @@ public sealed class FieldAttribute extends TypedAttribute permits TimeSeriesMeta
     @Override
     public boolean isCollection() {
         return field.isCollection();
+    }
+
+    /** The mapped parent of nested objects holds them as its value as long as its field carries their fields. */
+    @Override
+    public boolean isAlwaysNull() {
+        return super.isAlwaysNull() && field instanceof NestedEsField == false;
     }
 
     public EsField field() {

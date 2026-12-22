@@ -301,8 +301,16 @@ public abstract class PositionToXContent {
                     return builder.value(TimeSeriesIdFieldMapper.encodeTsid(bytesRef));
                 }
             };
+            case NESTED -> new PositionToXContent(block) {
+                @Override
+                protected XContentBuilder valueToXContent(XContentBuilder builder, ToXContent.Params params, int valueIndex)
+                    throws IOException {
+                    BytesRef container = ((BytesRefBlock) block).getBytesRef(valueIndex, scratch);
+                    return builder.value(ResponseValueUtils.nestedObjects(container, zoneId));
+                }
+            };
             case DATE_PERIOD, TIME_DURATION, DOC_DATA_TYPE, SHORT, BYTE, OBJECT, FLOAT, HALF_FLOAT, SCALED_FLOAT, PARTIAL_AGG,
-                TIME_SERIES_METADATA_DATA_TYPE, NESTED -> throw new IllegalArgumentException(
+                TIME_SERIES_METADATA_DATA_TYPE -> throw new IllegalArgumentException(
                     "can't convert values of type [" + columnInfo.type() + "]"
                 );
         };

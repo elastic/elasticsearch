@@ -92,14 +92,25 @@ public class GroupingEqualityTests extends ESTestCase {
     }
 
     /**
-     * Groupable types whose {@code ==} result can be the oracle. {@code null}, {@code _source} and {@code _tsid}
-     * have no evaluator. {@code dense_vector} compares element by element, in order, and only the row-key hash
-     * can group it. Its {@code NaN} and signed-zero exceptions are pinned with the {@code double} ones.
+     * Groupable without {@code ==}. {@code DEDUP} groups a {@code nested} column by its packed objects, while {@code ==} on it is a
+     * read of the collection as a value, which the analysis rejects.
+     */
+    private static final List<DataType> GROUPABLE_WITHOUT_EQUALS = List.of(
+        DataType.NULL,
+        DataType.SOURCE,
+        DataType.TSID_DATA_TYPE,
+        DataType.NESTED
+    );
+
+    /**
+     * Groupable types whose {@code ==} result can be the oracle: those {@link #GROUPABLE_WITHOUT_EQUALS} have no evaluator.
+     * {@code dense_vector} compares element by element, in order, and only the row-key hash can group it. Its {@code NaN} and
+     * signed-zero exceptions are pinned with the {@code double} ones.
      */
     private static List<DataType> equalityTypes(BlockHashKind kind) {
         return Arrays.stream(DataType.values())
             .filter(DataType::isGroupable)
-            .filter(type -> type != DataType.NULL && type != DataType.SOURCE && type != DataType.TSID_DATA_TYPE)
+            .filter(type -> GROUPABLE_WITHOUT_EQUALS.contains(type) == false)
             .filter(type -> type != DataType.DENSE_VECTOR || kind == BlockHashKind.ROW)
             .toList();
     }
@@ -648,7 +659,7 @@ public class GroupingEqualityTests extends ESTestCase {
                 );
             }
         }
-        for (DataType type : List.of(DataType.NULL, DataType.SOURCE, DataType.TSID_DATA_TYPE)) {
+        for (DataType type : GROUPABLE_WITHOUT_EQUALS) {
             ElementType elementType = PlannerUtils.toElementType(type);
             try (Block input = repeatedKeyBlock(elementType, blockFactory)) {
                 assertRoundTrip(

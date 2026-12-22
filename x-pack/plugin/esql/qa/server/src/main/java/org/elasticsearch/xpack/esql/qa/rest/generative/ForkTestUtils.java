@@ -19,6 +19,7 @@ import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.EXEMPLARS
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.FORK_V9;
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.INTO_COMMAND;
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.METRICS_GROUP_BY_ALL;
+import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.NESTED_COLLECTION_VALUE;
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.PROMQL_COMMAND_V0;
 import static org.elasticsearch.xpack.esql.qa.rest.RestEsqlTestCase.hasCapabilities;
 import static org.junit.Assume.assumeFalse;
@@ -73,6 +74,9 @@ public class ForkTestUtils {
         if (testCase.requiredCapabilities.contains(APPROXIMATION_V7.capabilityName())
             || testCase.requiredCapabilitiesLocalCluster.contains(APPROXIMATION_V7.capabilityName())) {
             return "Tests using query approximation are skipped since they contain FORKs";
+        }
+        if (testCase.requiredCapabilities.contains(NESTED_COLLECTION_VALUE.capabilityName())) {
+            return "Tests of the value of a nested parent are skipped since below a FORK it holds no value yet";
         }
         return null;
     }

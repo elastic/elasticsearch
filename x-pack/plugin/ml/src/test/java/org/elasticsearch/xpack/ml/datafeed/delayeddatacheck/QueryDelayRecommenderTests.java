@@ -66,7 +66,13 @@ public class QueryDelayRecommenderTests extends ESTestCase {
 
     public void testRecommendShouldIgnoreBucketsWhoseGapIsNotLate() {
         // A scope gap bucket with a large delay must not change the value, and neither must it trigger the window limit.
-        BucketWithMissingData notLate = BucketWithMissingData.fromMissingLateAndBucket(5, 0, new Bucket("job", new Date(0), 60), WINDOW_MS);
+        BucketWithMissingData notLate = BucketWithMissingData.fromMissingLateAndBucket(
+            5,
+            0,
+            new Bucket("job", new Date(0), 60),
+            WINDOW_MS,
+            null
+        );
         List<BucketWithMissingData> missing = List.of(notLate, missing(4 * MINUTE_MS));
 
         Recommendation recommendation = QueryDelayRecommender.recommend(missing, QUERY_DELAY_MS, WINDOW_MS, CHECK_INTERVAL_MS, 0);
@@ -113,6 +119,8 @@ public class QueryDelayRecommenderTests extends ESTestCase {
         Recommendation recommendation = QueryDelayRecommender.fromMeasurement(
             measured,
             strict(),
+            List.of(),
+            0,
             QUERY_DELAY_MS,
             WINDOW_MS,
             CHECK_INTERVAL_MS
@@ -127,6 +135,8 @@ public class QueryDelayRecommenderTests extends ESTestCase {
         Recommendation recommendation = QueryDelayRecommender.fromMeasurement(
             measured,
             strict(),
+            List.of(),
+            0,
             QUERY_DELAY_MS,
             WINDOW_MS,
             CHECK_INTERVAL_MS
@@ -141,12 +151,43 @@ public class QueryDelayRecommenderTests extends ESTestCase {
         Recommendation recommendation = QueryDelayRecommender.fromMeasurement(
             measured,
             strict(),
+            List.of(),
+            0,
             QUERY_DELAY_MS,
             WINDOW_MS,
             CHECK_INTERVAL_MS
         );
 
         assertThat(recommendation, equalTo(strict()));
+    }
+
+    public void testCheckRiseAfterTheMeasuredDelayShouldAddItsStrictBound() {
+        // A check saw no rise at 10m, after the measured 4m. The rise at 20m plus the 5m lead of the first chunk gives 24.9m.
+        Result measured = new Result(OptionalLong.of(4 * MINUTE_MS), false);
+
+        Recommendation recommendation = fromMeasurement(measured, checkRise(20 * MINUTE_MS, 10 * MINUTE_MS), 5 * MINUTE_MS);
+
+        assertThat(recommendation, equalTo(new Recommendation(30 * MINUTE_MS, false)));
+    }
+
+    public void testCheckRiseShouldCountFromTheMeasuredDelayPlusTheRunOffset() {
+        long measuredMs = 4 * MINUTE_MS;
+        Result measured = new Result(OptionalLong.of(measuredMs), false);
+        long offsetMs = QueryDelayMeasurement.RUN_OFFSET_MS;
+
+        Recommendation atBound = fromMeasurement(measured, checkRise(20 * MINUTE_MS, measuredMs + offsetMs), 0);
+        Recommendation belowBound = fromMeasurement(measured, checkRise(20 * MINUTE_MS, measuredMs + offsetMs - 1), 0);
+
+        assertThat(atBound, equalTo(new Recommendation(20 * MINUTE_MS, false)));
+        assertThat(belowBound, equalTo(new Recommendation(5 * MINUTE_MS, false)));
+    }
+
+    public void testCheckRiseWithoutAReadBeforeItShouldNotCount() {
+        Result measured = new Result(OptionalLong.of(4 * MINUTE_MS), false);
+
+        Recommendation recommendation = fromMeasurement(measured, checkRise(20 * MINUTE_MS, null), 0);
+
+        assertThat(recommendation, equalTo(new Recommendation(5 * MINUTE_MS, false)));
     }
 
     public void testMessageWithRecommendation() {
@@ -221,6 +262,22 @@ public class QueryDelayRecommenderTests extends ESTestCase {
 
         assertThat(recommender.isStepUp(recommend(4 * MINUTE_MS), 24 * HOUR_MS - 1), is(false));
         assertThat(recommender.isStepUp(recommend(4 * MINUTE_MS), 24 * HOUR_MS), is(true));
+    }
+
+    private static Recommendation fromMeasurement(Result measured, BucketWithMissingData checkRise, long firstChunkLeadMs) {
+        return QueryDelayRecommender.fromMeasurement(
+            measured,
+            strict(),
+            List.of(checkRise),
+            firstChunkLeadMs,
+            QUERY_DELAY_MS,
+            WINDOW_MS,
+            CHECK_INTERVAL_MS
+        );
+    }
+
+    private static BucketWithMissingData checkRise(long observedDelayMs, Long delayBeforeRiseMs) {
+        return BucketWithMissingData.fromMissingLateAndBucket(1, 1, new Bucket("job", new Date(0), 60), observedDelayMs, delayBeforeRiseMs);
     }
 
     private static Recommendation strict() {

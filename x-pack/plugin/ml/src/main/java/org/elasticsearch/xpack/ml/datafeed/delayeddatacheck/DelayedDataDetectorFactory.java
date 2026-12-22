@@ -152,30 +152,40 @@ public class DelayedDataDetectorFactory {
         private final Bucket bucket;
         @Nullable
         private final Long observedDelayMs;
+        @Nullable
+        private final Long delayBeforeRiseMs;
 
         public static BucketWithMissingData fromMissingAndBucket(long missingDocumentCount, Bucket bucket) {
-            return new BucketWithMissingData(missingDocumentCount, missingDocumentCount, bucket, null);
+            return new BucketWithMissingData(missingDocumentCount, missingDocumentCount, bucket, null, null);
         }
 
         /** A bucket without search-time counts: the whole gap counts as late. */
         public static BucketWithMissingData fromMissingAndBucket(long missingDocumentCount, Bucket bucket, @Nullable Long observedDelayMs) {
-            return new BucketWithMissingData(missingDocumentCount, missingDocumentCount, bucket, observedDelayMs);
+            return new BucketWithMissingData(missingDocumentCount, missingDocumentCount, bucket, observedDelayMs, null);
         }
 
         public static BucketWithMissingData fromMissingLateAndBucket(
             long missingDocumentCount,
             long lateDocumentCount,
             Bucket bucket,
-            @Nullable Long observedDelayMs
+            @Nullable Long observedDelayMs,
+            @Nullable Long delayBeforeRiseMs
         ) {
-            return new BucketWithMissingData(missingDocumentCount, lateDocumentCount, bucket, observedDelayMs);
+            return new BucketWithMissingData(missingDocumentCount, lateDocumentCount, bucket, observedDelayMs, delayBeforeRiseMs);
         }
 
-        private BucketWithMissingData(long missingDocumentCount, long lateDocumentCount, Bucket bucket, @Nullable Long observedDelayMs) {
+        private BucketWithMissingData(
+            long missingDocumentCount,
+            long lateDocumentCount,
+            Bucket bucket,
+            @Nullable Long observedDelayMs,
+            @Nullable Long delayBeforeRiseMs
+        ) {
             this.missingDocumentCount = missingDocumentCount;
             this.lateDocumentCount = lateDocumentCount;
             this.bucket = bucket;
             this.observedDelayMs = observedDelayMs;
+            this.delayBeforeRiseMs = delayBeforeRiseMs;
         }
 
         public long getTimeStamp() {
@@ -207,6 +217,15 @@ public class DelayedDataDetectorFactory {
             return observedDelayMs;
         }
 
+        /**
+         * Returns the time from the bucket end to the last check before the rise, which saw no rise, or {@code null} if no check
+         * read the bucket before the rise. The late documents became searchable after it.
+         */
+        @Nullable
+        public Long getDelayBeforeRiseMs() {
+            return delayBeforeRiseMs;
+        }
+
         @Override
         public boolean equals(Object other) {
             if (other == this) {
@@ -222,12 +241,13 @@ public class DelayedDataDetectorFactory {
             return Objects.equals(that.bucket, bucket)
                 && Objects.equals(that.missingDocumentCount, missingDocumentCount)
                 && lateDocumentCount == that.lateDocumentCount
-                && Objects.equals(that.observedDelayMs, observedDelayMs);
+                && Objects.equals(that.observedDelayMs, observedDelayMs)
+                && Objects.equals(that.delayBeforeRiseMs, delayBeforeRiseMs);
         }
 
         @Override
         public int hashCode() {
-            return Objects.hash(bucket, missingDocumentCount, lateDocumentCount, observedDelayMs);
+            return Objects.hash(bucket, missingDocumentCount, lateDocumentCount, observedDelayMs, delayBeforeRiseMs);
         }
     }
 

@@ -57,10 +57,11 @@ public class DatafeedDelayedDataDetector implements DelayedDataDetector {
     /**
      * The read history of one bucket.
      * @param highestCount the highest event count of all complete reads. A lower read that recovers later is not a rise.
-     * @param lastReadTimeMs the time of the last complete read
+     * @param lastReadTimeMs the time of the last complete read that saw the highest count
      * @param riseTimeMs the time of the read that last saw the count rise above the highest count, or {@code null} if no read saw a rise
+     * @param readBeforeRiseTimeMs the last read time before that rise, or {@code null} if no check read the bucket before it
      */
-    record BucketReadHistory(long highestCount, long lastReadTimeMs, Long riseTimeMs) {}
+    record BucketReadHistory(long highestCount, long lastReadTimeMs, Long riseTimeMs, Long readBeforeRiseTimeMs) {}
 
     DatafeedDelayedDataDetector(long bucketSpan, long window, String jobId, Client client, BucketEventCounter bucketEventCounter) {
         this(bucketSpan, window, jobId, client, bucketEventCounter, System::currentTimeMillis);
@@ -130,7 +131,10 @@ public class DatafeedDelayedDataDetector implements DelayedDataDetector {
                 // Only the late part of the gap says how long the data takes to become searchable.
                 Long riseTimeMs = bucketHistory == null || late <= 0 ? null : bucketHistory.riseTimeMs();
                 Long observedDelayMs = riseTimeMs == null ? null : riseTimeMs - bucketEndMs;
-                missingData.add(BucketWithMissingData.fromMissingLateAndBucket(missing, late, bucket, observedDelayMs));
+                Long delayBeforeRiseMs = riseTimeMs == null || bucketHistory.readBeforeRiseTimeMs() == null
+                    ? null
+                    : bucketHistory.readBeforeRiseTimeMs() - bucketEndMs;
+                missingData.add(BucketWithMissingData.fromMissingLateAndBucket(missing, late, bucket, observedDelayMs, delayBeforeRiseMs));
             }
         }
         firstCheckDone |= read.complete();
@@ -145,11 +149,14 @@ public class DatafeedDelayedDataDetector implements DelayedDataDetector {
         if (previous == null) {
             // The datafeed read this bucket with its finalized count. A bucket that is new since the last check and has more events
             // now got them before this read. At the first check the rise time is unknown.
-            updated = new BucketReadHistory(count, readTimeMs, firstCheckDone && late > 0 ? readTimeMs : null);
+            updated = new BucketReadHistory(count, readTimeMs, firstCheckDone && late > 0 ? readTimeMs : null, null);
         } else if (count > previous.highestCount()) {
-            updated = new BucketReadHistory(count, readTimeMs, readTimeMs);
+            updated = new BucketReadHistory(count, readTimeMs, readTimeMs, previous.lastReadTimeMs());
+        } else if (count == previous.highestCount()) {
+            updated = new BucketReadHistory(count, readTimeMs, previous.riseTimeMs(), previous.readBeforeRiseTimeMs());
         } else {
-            updated = new BucketReadHistory(previous.highestCount(), readTimeMs, previous.riseTimeMs());
+            // A lower read can miss documents that were already searchable, so it is no lower bound for a later rise.
+            updated = previous;
         }
         history.put(bucketStartMs, updated);
         return updated;

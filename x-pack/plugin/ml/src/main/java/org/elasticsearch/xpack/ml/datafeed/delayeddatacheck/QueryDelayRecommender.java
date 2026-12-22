@@ -91,11 +91,14 @@ public class QueryDelayRecommender {
     /**
      * Returns the value of a measurement. Without a measured rise, or with a rise at the end of the young range, the measured delay
      * can be too short, so the strict bound applies.
+     * @param missingData the buckets of the last check. Their rises count when they came later than the measured delay.
      */
     @Nullable
     public static Recommendation fromMeasurement(
         QueryDelayMeasurement.Result measured,
         @Nullable Recommendation strictBound,
+        List<BucketWithMissingData> missingData,
+        long firstChunkLeadMs,
         long queryDelayMs,
         long windowMs,
         long checkIntervalMs
@@ -103,7 +106,18 @@ public class QueryDelayRecommender {
         if (measured.riseAgeMs().isEmpty() || measured.reachedYoungRangeEnd()) {
             return strictBound;
         }
-        return recommend(measured.riseAgeMs().getAsLong(), queryDelayMs, windowMs, checkIntervalMs);
+        long measuredMs = measured.riseAgeMs().getAsLong();
+        long delayMs = measuredMs;
+        for (BucketWithMissingData bucket : missingData) {
+            Long beforeRiseMs = bucket.getDelayBeforeRiseMs();
+            // A check that saw no rise at an age above the measured value means that the young reads missed these documents.
+            if (bucket.getLateDocumentCount() > 0
+                && beforeRiseMs != null
+                && beforeRiseMs - QueryDelayMeasurement.RUN_OFFSET_MS >= measuredMs) {
+                delayMs = Math.max(delayMs, bucket.getObservedDelayMs() - QueryDelayMeasurement.RUN_OFFSET_MS + firstChunkLeadMs);
+            }
+        }
+        return recommend(delayMs, queryDelayMs, windowMs, checkIntervalMs);
     }
 
     private static Recommendation recommend(long delayMs, long queryDelayMs, long windowMs, long checkIntervalMs) {

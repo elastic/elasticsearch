@@ -108,15 +108,16 @@ public class DatafeedDelayedDataDetectorTests extends ESTestCase {
         counts.put(bucket.getTimestamp().getTime(), 7L);
         now.set(LATEST_FINALIZED_BUCKET_MS + 5 * BUCKET_SPAN_MS);
         long riseSeenAt = now.get();
+        long readBeforeRise = LATEST_FINALIZED_BUCKET_MS + BUCKET_SPAN_MS - bucketEnd;
         assertThat(
             detector.detectMissingData(LATEST_FINALIZED_BUCKET_MS),
-            equalTo(List.of(BucketWithMissingData.fromMissingAndBucket(4L, bucket, riseSeenAt - bucketEnd)))
+            equalTo(List.of(BucketWithMissingData.fromMissingLateAndBucket(4L, 4L, bucket, riseSeenAt - bucketEnd, readBeforeRise)))
         );
 
         now.set(LATEST_FINALIZED_BUCKET_MS + 9 * BUCKET_SPAN_MS);
         assertThat(
             detector.detectMissingData(LATEST_FINALIZED_BUCKET_MS),
-            equalTo(List.of(BucketWithMissingData.fromMissingAndBucket(4L, bucket, riseSeenAt - bucketEnd)))
+            equalTo(List.of(BucketWithMissingData.fromMissingLateAndBucket(4L, 4L, bucket, riseSeenAt - bucketEnd, readBeforeRise)))
         );
     }
 
@@ -137,7 +138,17 @@ public class DatafeedDelayedDataDetectorTests extends ESTestCase {
         long laterRiseSeenAt = now.get();
         assertThat(
             detector.detectMissingData(LATEST_FINALIZED_BUCKET_MS),
-            equalTo(List.of(BucketWithMissingData.fromMissingAndBucket(5L, bucket, laterRiseSeenAt - bucketEnd)))
+            equalTo(
+                List.of(
+                    BucketWithMissingData.fromMissingLateAndBucket(
+                        5L,
+                        5L,
+                        bucket,
+                        laterRiseSeenAt - bucketEnd,
+                        LATEST_FINALIZED_BUCKET_MS + 3 * BUCKET_SPAN_MS - bucketEnd
+                    )
+                )
+            )
         );
     }
 
@@ -195,8 +206,46 @@ public class DatafeedDelayedDataDetectorTests extends ESTestCase {
         now.set(LATEST_FINALIZED_BUCKET_MS + 7 * BUCKET_SPAN_MS);
         assertThat(
             detector.detectMissingData(LATEST_FINALIZED_BUCKET_MS),
-            equalTo(List.of(BucketWithMissingData.fromMissingAndBucket(4L, bucket, riseSeenAt - bucketEnd)))
+            equalTo(
+                List.of(
+                    BucketWithMissingData.fromMissingLateAndBucket(
+                        4L,
+                        4L,
+                        bucket,
+                        riseSeenAt - bucketEnd,
+                        LATEST_FINALIZED_BUCKET_MS + BUCKET_SPAN_MS - bucketEnd
+                    )
+                )
+            )
         );
+    }
+
+    public void testLowerReadShouldNotMoveTheReadBeforeTheRise() {
+        Bucket bucket = newBucket(LATEST_FINALIZED_BUCKET_MS - 2 * BUCKET_SPAN_MS, 3L);
+        long bucketEnd = bucket.getTimestamp().getTime() + BUCKET_SPAN_MS;
+        Map<Long, Long> counts = new HashMap<>(Map.of(bucket.getTimestamp().getTime(), 3L));
+        AtomicLong now = new AtomicLong(LATEST_FINALIZED_BUCKET_MS + BUCKET_SPAN_MS);
+        DatafeedDelayedDataDetector detector = detector(() -> List.of(bucket), counts, now);
+        detector.detectMissingData(LATEST_FINALIZED_BUCKET_MS);
+
+        now.set(LATEST_FINALIZED_BUCKET_MS + 3 * BUCKET_SPAN_MS);
+        long lastReadWithoutRise = now.get();
+        detector.detectMissingData(LATEST_FINALIZED_BUCKET_MS);
+
+        counts.put(bucket.getTimestamp().getTime(), 2L);
+        now.set(LATEST_FINALIZED_BUCKET_MS + 5 * BUCKET_SPAN_MS);
+        detector.detectMissingData(LATEST_FINALIZED_BUCKET_MS);
+
+        counts.put(bucket.getTimestamp().getTime(), 7L);
+        now.set(LATEST_FINALIZED_BUCKET_MS + 7 * BUCKET_SPAN_MS);
+        BucketWithMissingData expected = BucketWithMissingData.fromMissingLateAndBucket(
+            4L,
+            4L,
+            bucket,
+            now.get() - bucketEnd,
+            lastReadWithoutRise - bucketEnd
+        );
+        assertThat(detector.detectMissingData(LATEST_FINALIZED_BUCKET_MS), equalTo(List.of(expected)));
     }
 
     public void testPartialReadShouldNotChangeTheHistory() {
@@ -220,7 +269,17 @@ public class DatafeedDelayedDataDetectorTests extends ESTestCase {
         now.set(LATEST_FINALIZED_BUCKET_MS + 5 * BUCKET_SPAN_MS);
         assertThat(
             detector.detectMissingData(LATEST_FINALIZED_BUCKET_MS),
-            equalTo(List.of(BucketWithMissingData.fromMissingAndBucket(4L, bucket, now.get() - bucketEnd)))
+            equalTo(
+                List.of(
+                    BucketWithMissingData.fromMissingLateAndBucket(
+                        4L,
+                        4L,
+                        bucket,
+                        now.get() - bucketEnd,
+                        LATEST_FINALIZED_BUCKET_MS + BUCKET_SPAN_MS - bucketEnd
+                    )
+                )
+            )
         );
     }
 
@@ -249,7 +308,15 @@ public class DatafeedDelayedDataDetectorTests extends ESTestCase {
         assertThat(
             result.missing(),
             equalTo(
-                List.of(BucketWithMissingData.fromMissingLateAndBucket(4L, 4L, result.bucket(), result.readTimeMs() - result.bucketEndMs()))
+                List.of(
+                    BucketWithMissingData.fromMissingLateAndBucket(
+                        4L,
+                        4L,
+                        result.bucket(),
+                        result.readTimeMs() - result.bucketEndMs(),
+                        null
+                    )
+                )
             )
         );
     }
@@ -258,14 +325,14 @@ public class DatafeedDelayedDataDetectorTests extends ESTestCase {
         // The aggregation left 4 documents out, so the scope count is above the sent count and the counter equals the scope count.
         Result result = secondCheckWithSearchCounts(new DocCounts(7, 3, false), 7L);
 
-        assertThat(result.missing(), equalTo(List.of(BucketWithMissingData.fromMissingLateAndBucket(4L, 0L, result.bucket(), null))));
+        assertThat(result.missing(), equalTo(List.of(BucketWithMissingData.fromMissingLateAndBucket(4L, 0L, result.bucket(), null, null))));
     }
 
     public void testGapOfDocumentsTheJobDroppedShouldNotRecordARiseOrBeLate() {
         // All 7 documents were sent, and the job analyzed 3.
         Result result = secondCheckWithSearchCounts(new DocCounts(7, 7, false), 7L);
 
-        assertThat(result.missing(), equalTo(List.of(BucketWithMissingData.fromMissingLateAndBucket(4L, 0L, result.bucket(), null))));
+        assertThat(result.missing(), equalTo(List.of(BucketWithMissingData.fromMissingLateAndBucket(4L, 0L, result.bucket(), null, null))));
     }
 
     public void testMixedGapShouldOnlyCountDocumentsAboveTheScopeAsLate() {
@@ -275,7 +342,15 @@ public class DatafeedDelayedDataDetectorTests extends ESTestCase {
         assertThat(
             result.missing(),
             equalTo(
-                List.of(BucketWithMissingData.fromMissingLateAndBucket(5L, 3L, result.bucket(), result.readTimeMs() - result.bucketEndMs()))
+                List.of(
+                    BucketWithMissingData.fromMissingLateAndBucket(
+                        5L,
+                        3L,
+                        result.bucket(),
+                        result.readTimeMs() - result.bucketEndMs(),
+                        null
+                    )
+                )
             )
         );
     }

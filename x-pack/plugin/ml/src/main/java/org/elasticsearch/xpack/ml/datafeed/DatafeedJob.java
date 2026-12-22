@@ -121,6 +121,7 @@ class DatafeedJob {
     private volatile long consecutiveDelayedDataBuckets;
     // The last missing data that a check found and its strict bound, for the warning at the end of a measurement.
     private volatile long missingDocumentCount;
+    private volatile List<BucketWithMissingData> latestMissingData = List.of();
     private volatile String latestBucketWithMissingData;
     @Nullable
     private volatile Recommendation strictBound;
@@ -431,12 +432,13 @@ class DatafeedJob {
                     queryDelayMs,
                     delayedDataDetector.getWindow(),
                     delayedDataCheckInterval(),
-                    Math.max(0, bucketSpanMs - frequencyMs)
+                    firstChunkLeadMs()
                 );
                 if (checkStrictBound != null) {
                     strictBound = checkStrictBound;
                 }
                 missingDocumentCount = totalRecordsMissing;
+                latestMissingData = missingDataBuckets;
                 latestBucketWithMissingData = XContentElasticsearchExtension.DEFAULT_FORMATTER.format(
                     lastBucket.getTimestamp().toInstant()
                 );
@@ -499,6 +501,11 @@ class DatafeedJob {
         }
     }
 
+    // The first frequency chunk of a bucket is searched this long before the bucket end.
+    private long firstChunkLeadMs() {
+        return Math.max(0, bucketSpanMs - frequencyMs);
+    }
+
     private void measureQueryDelay() {
         if (queryDelayMeasurement == null || isRunning() == false || isIsolated) {
             return;
@@ -512,6 +519,8 @@ class DatafeedJob {
         Recommendation recommendation = QueryDelayRecommender.fromMeasurement(
             result,
             strictBound,
+            latestMissingData,
+            firstChunkLeadMs(),
             queryDelayMs,
             delayedDataDetector.getWindow(),
             delayedDataCheckInterval()

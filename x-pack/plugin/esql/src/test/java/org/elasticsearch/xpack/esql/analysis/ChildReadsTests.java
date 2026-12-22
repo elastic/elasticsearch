@@ -736,16 +736,18 @@ public class ChildReadsTests extends ESTestCase {
     }
 
     /**
-     * An aggregate that names a grouping waits for the grouping to resolve, which one under a type conflict never does. Without
-     * {@code unmapped_fields} the name in the aggregate is reported as unknown next to the conflict, as it is for a grouping by an
-     * unsupported column.
+     * An aggregate that names a grouping waits for the grouping to resolve, which one under a type conflict never does. The name
+     * in the aggregate is reported as unknown next to the conflict, as it is for a grouping by an unsupported column. It is a
+     * child and no unmapped field, so this is the same in every mode of {@code unmapped_fields}.
      */
     public void testAnAggregateThatNamesAGroupingUnderATypeConflict() {
         String stats = " | STATS c = COUNT(*), m = MAX(attrs.host) BY attrs.host";
-        flat().error(
-            "FROM conflicted" + stats,
-            allOf(startsWith("Found 2 problems"), containsString(conflict("attrs")), containsString("Unknown column [attrs.host]"))
-        );
+        for (String set : MODES) {
+            flat().statementError(
+                set + "FROM conflicted" + stats,
+                allOf(startsWith("Found 2 problems"), containsString(conflict("attrs")), containsString("Unknown column [attrs.host]"))
+            );
+        }
         flat().error(
             "FROM unsupported | STATS c = COUNT(*), m = MAX(attrs) BY attrs",
             allOf(
@@ -754,12 +756,6 @@ public class ChildReadsTests extends ESTestCase {
                 containsString("Unknown column [attrs]")
             )
         );
-        for (String mode : List.of("nullify", "load")) {
-            flat().statementError(
-                "SET unmapped_fields=\"" + mode + "\"; FROM conflicted" + stats,
-                allOf(startsWith("Found 1 problem"), containsString(conflict("attrs")))
-            );
-        }
     }
 
     /**
@@ -831,10 +827,11 @@ public class ChildReadsTests extends ESTestCase {
     }
 
     /**
-     * A name in the place of a column is no child, see {@link #testCommandsThatTakeColumnsDoNotTakeAChild}, so the conflict of the
-     * column above it does not matter there: {@code unmapped_fields} decides.
+     * A command that takes the name of a column takes no child, see {@link #testCommandsThatTakeColumnsDoNotTakeAChild}, also
+     * under a column with a type conflict. The name is a child there and no unmapped field, so it is an unknown column in every
+     * mode of {@code unmapped_fields}.
      */
-    public void testANameInThePlaceOfAColumnUnderATypeConflictIsUnmapped() {
+    public void testANameInThePlaceOfAColumnUnderATypeConflictIsUnknown() {
         for (String command : List.of(
             "KEEP attrs.host",
             "DROP attrs.host",
@@ -843,10 +840,8 @@ public class ChildReadsTests extends ESTestCase {
             "LOOKUP JOIN lk_host ON attrs.host",
             "LOOKUP JOIN lk_name ON attrs.host == lname"
         )) {
-            flat().error("FROM conflicted | " + command, containsString("Unknown column [attrs.host]"));
-            for (String mode : List.of("nullify", "load")) {
-                LogicalPlan plan = flat().statement("SET unmapped_fields=\"" + mode + "\"; FROM conflicted | " + command);
-                assertThat(mode + ": " + command, relationFields(plan, "conflicted"), hasItem("attrs.host"));
+            for (String set : MODES) {
+                flat().statementError(set + "FROM conflicted | " + command, containsString("Unknown column [attrs.host]"));
             }
         }
         flat().error("FROM conflicted | KEEP attrs.*", containsString("No matches found for pattern [attrs.*]"));

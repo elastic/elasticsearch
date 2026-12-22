@@ -9,7 +9,6 @@
 
 package org.elasticsearch.cluster;
 
-import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.Metadata;
 import org.elasticsearch.index.shard.ShardId;
 
@@ -70,17 +69,9 @@ public final class SearchCopyDemandResolver {
         if (cached != null) {
             return cached;
         }
-        final int replicas = metadata.findIndex(shardId.getIndex()).map(IndexMetadata::getNumberOfReplicas).orElse(0);
-        final SearchCopyDemand searchCopyDemand;
-        if (replicas < 1) {
-            searchCopyDemand = NO_DEMAND;
-        } else {
-            final SearchCopyDemand total = clusterInfo.getPerShardDemands().get(shardId);
-            final double cpu = total == null ? 0d : total.cpuDemand();
-            final double threads = total == null ? 0d : total.threadDemand();
-            searchCopyDemand = new SearchCopyDemand(cpu / (double) replicas, threads / (double) replicas);
-        }
-        final SearchCopyDemand raced = perReplicaDemands.putIfAbsent(shardId, searchCopyDemand);
-        return raced == null ? searchCopyDemand : raced;
+        return perReplicaDemands.computeIfAbsent(
+            shardId,
+            (id) -> SearchCopyDemand.perReplicaDemand(metadata, clusterInfo.getPerShardDemands(), shardId)
+        );
     }
 }

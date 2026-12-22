@@ -366,7 +366,7 @@ public class SearchHitTests extends AbstractWireSerializingTestCase<SearchHit> {
 
     /**
      * Assert the original compressed buffer is released exactly once when the hit swaps in the uncompressed copy, however many times
-     * the source is read afterwards.
+     * the source is read afterwards, and closing the hit releases nothing more of it because the copy holds no reference.
      */
     public void testGetSourceRefReleasesCompressedSourceOnce() throws IOException {
         BytesReference json = randomJson();
@@ -388,8 +388,11 @@ public class SearchHitTests extends AbstractWireSerializingTestCase<SearchHit> {
                 assertSame(first, searchHit.getSourceRef());
             }
             assertThat(buffer.refCount(), equalTo(refsBefore - 1));
-        } finally {
+
+            assertThat(first, not(instanceOf(RefCounted.class)));
             searchHit.decRef();
+            assertThat(buffer.refCount(), equalTo(refsBefore - 1));
+        } finally {
             while (buffer.hasReferences()) {
                 buffer.decRef();
             }
@@ -412,29 +415,6 @@ public class SearchHitTests extends AbstractWireSerializingTestCase<SearchHit> {
             assertThat(searchHit.getSourceAsString(), equalTo(json.utf8ToString()));
         } finally {
             searchHit.decRef();
-        }
-    }
-
-    /**
-     * Assert closing the hit after its source was uncompressed releases nothing more of the original buffer, and that the copy is a plain
-     * reference with nothing to release.
-     */
-    public void testClosingHitAfterUncompressingDoesNotReleaseOriginalAgain() throws IOException {
-        AbstractRefCounted buffer = AbstractRefCounted.of(() -> {});
-        for (int i = between(1, 3); i > 0; i--) {
-            buffer.incRef();
-        }
-        int refsBefore = buffer.refCount();
-        SearchHit searchHit = new SearchHit(0, "id");
-        try {
-            searchHit.sourceRef(compressedInto(buffer, randomJson()));
-            assertThat(searchHit.getSourceRef(), not(instanceOf(RefCounted.class)));
-            searchHit.decRef();
-            assertThat(buffer.refCount(), equalTo(refsBefore - 1));
-        } finally {
-            while (buffer.hasReferences()) {
-                buffer.decRef();
-            }
         }
     }
 

@@ -458,7 +458,7 @@ public class Driver implements Releasable, Describable {
                     || nextOp instanceof ExchangeSinkOperator
                     || nextOp instanceof LimitOperator
                     || nextOp instanceof PageToBatchPageOperator
-                    || nextOp instanceof StreamingPageOperator : "next operator should not be finished yet: " + nextOp;
+                    || nextOp instanceof ClosableSink : "next operator should not be finished yet: " + nextOp;
                 Page page = op.getOutput();
                 if (page == null) {
                     // No result, just move to the next iteration
@@ -646,8 +646,8 @@ public class Driver implements Releasable, Describable {
                 if (driver.discardTrackingSource != null) {
                     sinkOperator.setOnPageDiscarded(driver::notifySourceOfDiscard);
                 }
-            } else if (driver.activeOperators.getLast() instanceof StreamingPageOperator streamingOperator) {
-                streamingOperator.addCompletionListener(ActionListener.running(driver::finishEarly));
+            } else if (driver.activeOperators.getLast() instanceof ClosableSink closableSink) {
+                closableSink.addCompletionListener(ActionListener.running(driver::finishEarly));
             }
         }
     }

@@ -20,7 +20,9 @@ import java.util.TreeMap;
  * The field of the parent of an index's nested objects, of the {@link DataType#NESTED} type, which holds the fields of one nested
  * object. They are kept apart from the properties, which are the fields of the parent documents that are named under the parent.
  * <p>
- * It is written as the {@link EsField} it extends: a plan read back from the wire has that field, without the nested fields.
+ * It is written as the {@link EsField} it extends: a plan read back from the wire has that field, without the nested fields and
+ * the {@link #scope}. Both are only for the analysis on the coordinator, which replaces this field with a plain one before the plan
+ * is sent, see {@code CollectionColumnBoundary}. So {@link #equals} compares them, and a round trip does not give this class back.
  */
 public final class NestedEsField extends EsField implements ChildTypes {
     private final Map<String, EsField> nestedFields;
@@ -66,6 +68,8 @@ public final class NestedEsField extends EsField implements ChildTypes {
      * disagree on the nested mapping of a field, and which names some index defines as runtime fields of the parent documents.
      * {@code NESTED_EXPAND} and {@code NESTED_ANY} read it from the column, wherever the column was copied to. {@code null} for a
      * field that was not made from the private nested schema.
+     * <p>
+     * TODO: Derive this from the children the column carries and drop it, see elastic/esql-planning#3239.
      */
     @Nullable
     public NestedScopeField scope() {

@@ -25,6 +25,12 @@ import java.util.Map;
  * search {@code items.note}. This names the column in each such search by the field's name in the index, keeping its id. It runs
  * once the filters have been pushed through the renames, which turns a search of an alias into one of the column, and before the
  * query of each search is built from that name.
+ * <p>
+ * Only a function that searches one field can search an expanded child: one that names no field, as {@code QSTR}, cannot follow
+ * {@code NESTED_EXPAND}, see {@code FullTextFunction#checkCommandsBeforeExpression}.
+ * <p>
+ * TODO: Give the expanded child its mapped name where it is bound, as {@code NESTED_ANY} does, and drop this rule, see
+ * elastic/esql-planning#3239.
  */
 public final class SearchExpandedChildrenByMappedName extends Rule<LogicalPlan, LogicalPlan> {
 
@@ -49,7 +55,10 @@ public final class SearchExpandedChildrenByMappedName extends Rule<LogicalPlan, 
             p -> p instanceof Highlight ? p : p.transformExpressionsOnlyUp(SingleFieldFullTextFunction.class, function -> {
                 if (function.field() instanceof FieldAttribute column && mappedNames.containsKey(column.id())) {
                     String mapped = mappedNames.get(column.id());
-                    return function.transformDown(FieldAttribute.class, field -> field == column ? field.withName(mapped) : field);
+                    return function.transformDown(
+                        FieldAttribute.class,
+                        field -> field.id().equals(column.id()) ? field.withName(mapped) : field
+                    );
                 }
                 return function;
             })

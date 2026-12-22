@@ -78,6 +78,8 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
     /**
      * Each assignment sees the columns the earlier assignments of the same {@code EVAL} define: a copy of a collection column is
      * that collection, and any other assignment replaces a column of its name.
+     * <p>
+     * TODO: The scope of a name in #171053 knows what the earlier assignments define, so this tracking goes away with it.
      */
     private static LogicalPlan scopeEval(Eval eval, LogicalPlan input, List<Attribute> childrenOutput) {
         Map<String, Attribute> assigned = new HashMap<>();
@@ -163,7 +165,11 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
         return null;
     }
 
-    /** Whether a column of the input or of the same {@code EVAL} that is no collection has the name of a collection an index maps. */
+    /**
+     * Whether a column of the input or of the same {@code EVAL} that is no collection has the name of a collection an index maps.
+     * <p>
+     * TODO: This reads the private nested schema in the relation output, which goes away with elastic/esql-planning#3239.
+     */
     private static boolean replacesAMappedCollection(
         String name,
         LogicalPlan input,
@@ -213,16 +219,6 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
             if (nested == null) {
                 return p;
             }
-            if (context.minimumVersion().supports(NestedPredicate.VERSION) == false) {
-                throw error(nested, "NESTED_ANY requires all nodes to support nested predicates");
-            }
-            if (context.minimumVersion().supports(NestedPredicate.FULL_TEXT) == false) {
-                p.forEachExpression(NestedAny.class, any -> {
-                    if (any.body().anyMatch(FullTextFunction.class::isInstance)) {
-                        throw error(any, "NESTED_ANY requires all nodes to support full-text functions in its predicate");
-                    }
-                });
-            }
             if (p instanceof Filter == false && p instanceof Eval == false) {
                 throw error(nested, "NESTED_ANY is supported in EVAL and WHERE");
             }
@@ -231,16 +227,24 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
             }
             LogicalPlan input = p.children().getFirst();
             return p.transformExpressionsOnlyUp(NestedAny.class, any -> {
-                // An aggregate drops the nested documents before the fields can be bound, so report that first.
-                LogicalPlan aggregate = NestedRowChecks.aggregateBelow(input);
-                if (aggregate != null) {
-                    throw error(any, "NESTED_ANY reads each row's nested documents, so it cannot follow [" + aggregate.sourceText() + "]");
-                }
-                // An index's collection is found through its column, which a node without the nested type gives as unsupported
+                // An index's collection is found through its column, which a node without the nested type gives as unsupported.
+                // That type is newer than the predicate, so this also covers the nodes that cannot run it.
                 if (context.minimumVersion().supports(DataType.DataTypesTransportVersions.ESQL_NESTED_DATA_TYPE) == false
                     && readsDataset(any, input) == false
                     && CollectionColumnBoundary.mapsACollection(input)) {
                     throw error(any, "NESTED_ANY requires all nodes to support the nested type");
+                }
+                if (context.minimumVersion().supports(NestedPredicate.VERSION) == false) {
+                    throw error(any, "NESTED_ANY requires all nodes to support nested predicates");
+                }
+                if (context.minimumVersion().supports(NestedPredicate.FULL_TEXT) == false
+                    && any.body().anyMatch(FullTextFunction.class::isInstance)) {
+                    throw error(any, "NESTED_ANY requires all nodes to support full-text functions in its predicate");
+                }
+                // An aggregate drops the nested documents before the fields can be bound, so report that first.
+                LogicalPlan aggregate = NestedRowChecks.aggregateBelow(input);
+                if (aggregate != null) {
+                    throw error(any, "NESTED_ANY reads each row's nested documents, so it cannot follow [" + aggregate.sourceText() + "]");
                 }
                 return any.resolved() ? bind(any, input, context.configuration()) : any;
             });
@@ -257,7 +261,8 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
      * Both sources find the collection from its column, and read the fields of its nested objects as the column describes them: a
      * dataset's {@link NestedAttribute}, and an index's together with what only its indices know, see {@link NestedEsField#scope}.
      * <p>
-     * TODO: One path. The two still bind apart, see {@link #bindDataset} and {@link #checkSearchesChildren}.
+     * TODO: One path. The two still bind apart, see {@link #bindDataset} and {@link #checkSearchesChildren}, and
+     * elastic/esql-planning#3239.
      */
     private static Expression bind(NestedAny nested, LogicalPlan input, Configuration configuration) {
         Expression body = nested.body();
@@ -282,7 +287,8 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
      * document. Anything else, such as an expression over a child, is an error.
      * <p>
      * TODO: One path. Only an index has this rule, and a dataset refuses full-text search in {@link #bindDataset}. With one
-     * path, whether a child can be searched is a question for the source of the {@link NestedAttribute}.
+     * path, whether a child can be searched is a question for the source of the {@link NestedAttribute}, see
+     * elastic/esql-planning#3239.
      */
     private static void checkSearchesChildren(NestedAny nested, Expression body) {
         body.forEachDown(SingleFieldFullTextFunction.class, function -> {
@@ -557,7 +563,8 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
      * {@code ChildTypes} for the type of each name the predicate reads, so that the same binding also serves a column whose
      * children cannot be listed, as those of {@code flattened} and of a map are. The child fields are for
      * {@code NESTED_EXPAND}, which needs all of them. {@code ChildTypes} cannot yet tell a struct from a path that does not
-     * exist, nor say that a child is a list, a map, or a path two fields share, and this binding asks all three.
+     * exist, nor say that a child is a list, a map, or a path two fields share, and this binding asks all three. See
+     * elastic/esql-planning#3239.
      */
     private static Expression bindDataset(NestedAny nested, LogicalPlan input, Configuration configuration) {
         Expression body = nested.body();

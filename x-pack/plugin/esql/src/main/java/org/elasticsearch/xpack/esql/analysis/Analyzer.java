@@ -2082,19 +2082,21 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 return expand;
             }
             NamedExpression target = expand.target();
+            String name = target.name();
+            Attribute column = CollectionColumnBoundary.column(childrenOutput, name);
+            // An index's collection is found through its column, which a node without the nested type gives as unsupported. That
+            // type is newer than the command, so this also covers the nodes that cannot run it.
+            if (column instanceof DatasetNestedAttribute == false
+                && context.minimumVersion().supports(DataType.DataTypesTransportVersions.ESQL_NESTED_DATA_TYPE) == false
+                && CollectionColumnBoundary.mapsACollection(expand.child())) {
+                throw nestedExpandError(target, "NESTED_EXPAND requires all nodes to support the nested type");
+            }
             // The plan can only run if every node can read and serialize the command
             if (context.minimumVersion().supports(NestedExpand.VERSION) == false) {
                 throw nestedExpandError(target, "NESTED_EXPAND requires all nodes to support nested expansion");
             }
-            String name = target.name();
-            Attribute column = CollectionColumnBoundary.column(childrenOutput, name);
             if (column instanceof DatasetNestedAttribute dataset) {
                 return expandDatasetColumn(expand, dataset);
-            }
-            // An index's collection is found through its column, which a node without the nested type gives as unsupported
-            if (context.minimumVersion().supports(DataType.DataTypesTransportVersions.ESQL_NESTED_DATA_TYPE) == false
-                && CollectionColumnBoundary.mapsACollection(expand.child())) {
-                throw nestedExpandError(target, "NESTED_EXPAND requires all nodes to support the nested type");
             }
             if (column != null && NestedRowChecks.collectionOfALookupIndex(expand.child(), column)) {
                 throw nestedExpandError(
@@ -2126,13 +2128,15 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 : runtimeFieldsOfTheParent(childrenOutput, scope, expand.child());
             boolean copy = NestedRowChecks.isACopy(expand.child(), collection);
             for (Map.Entry<String, List<EsField>> child : collection.childFields().entrySet()) {
+                assert child.getValue().size() == 1 : "a child of an index's collection is one field: " + child;
                 EsField field = child.getValue().getFirst();
                 // A collection inside the collection is not expanded
                 if (field instanceof NestedEsField) {
                     continue;
                 }
                 String relative = child.getKey();
-                // A key of a flattened child is there because the query names it, which may be a column other than this copy
+                // A key of a flattened child is there because the query names it, which may be a column other than this copy.
+                // TODO: read the keys the query names through this copy once a name has a scope, see #171053
                 if (copy && isUnderFlattenedField(collection.field(), relative)) {
                     continue;
                 }
@@ -2193,6 +2197,8 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
          * Fails for a name that no collection column of the input has but that an index maps as a collection, saying why it cannot be
          * expanded here: another column of that name replaces it, the indices disagree on it, or it is inside another collection.
          * A name that is no collection at all is left to the other checks.
+         * <p>
+         * TODO: This reads the private nested schema in the relation output, which goes away with elastic/esql-planning#3239.
          */
         private static void failForAMappedName(NestedExpand expand, @Nullable Attribute column, List<Attribute> childrenOutput) {
             NamedExpression target = expand.target();

@@ -710,6 +710,17 @@ setup:
         body:
           query: 'FROM ne_copied_keys | EVAL saved = items | EVAL items.attrs.geo.size = "x" | WHERE items.attrs.geo.size == "x" | EVAL saved.attrs.geo.size = "sentinel" | NESTED_EXPAND saved | KEEP saved.qty, saved.attrs.geo.size | LIMIT 10'
   - match: { values.0: [1, "sentinel"] }
+  # The expansion of the collection itself reads the key, and that of a copy does not, until #171053
+  - do:
+      esql.query:
+        body:
+          query: 'FROM ne_copied_keys | NESTED_EXPAND items | KEEP items.qty, items.attrs.size | LIMIT 10'
+  - match: { values.0: [1, "M"] }
+  - do:
+      catch: /Unknown column \[o\.attrs\.size\]/
+      esql.query:
+        body:
+          query: 'FROM ne_copied_keys | EVAL o = items | NESTED_EXPAND o | KEEP o.qty, o.attrs.size | LIMIT 10'
   # Where another index maps the flattened field as a keyword, the field is a conflict, and its keys are still none of the copy's
   - do:
       indices.create:

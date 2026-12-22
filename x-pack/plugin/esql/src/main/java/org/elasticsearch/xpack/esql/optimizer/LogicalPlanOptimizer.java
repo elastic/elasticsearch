@@ -186,6 +186,7 @@ public class LogicalPlanOptimizer extends ParameterizedRuleExecutor<LogicalPlan,
 
     private static final List<Batch<LogicalPlan>> POST_SUBSTITUTION_BATCHES = List.of(
         POST_SUBSTITUTION_FILTER_PUSHDOWN,
+        // The pushdown can carry a search through a rename again. On a search it already renamed, it changes nothing.
         SEARCH_EXPANDED_CHILDREN_BY_MAPPED_NAME,
         new Batch<>("Set as Optimized", Limiter.ONCE, new SetAsOptimized())
     );

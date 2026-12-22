@@ -624,14 +624,6 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
         );
     }
 
-    public void testFullTextFunctionOnANodeThatOnlySupportsNestedPredicatesIsRejected() {
-        TransportVersion version = TransportVersionUtils.getPreviousVersion(NestedPredicate.FULL_TEXT);
-        nestedAnalyzer(version).error(
-            "FROM ne_text | WHERE NESTED_ANY(MATCH(items.note, \"a\"))",
-            containsString("NESTED_ANY requires all nodes to support full-text functions in its predicate")
-        );
-    }
-
     public void testRuntimeFieldUnderThePathIsOutsideTheNestedScope() {
         nestedAnalyzer().error(
             "FROM ne_rt | WHERE NESTED_ANY(items.calc == 1)",
@@ -731,15 +723,8 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
         );
     }
 
-    public void testOlderNodeIsRejected() {
-        nestedAnalyzer(TransportVersionUtils.randomVersionNotSupporting(NestedPredicate.VERSION)).error(
-            "FROM ne | WHERE NESTED_ANY(items.sku == \"a\")",
-            containsString("NESTED_ANY requires all nodes to support nested predicates")
-        );
-    }
-
     public void testNodeWithoutTheNestedTypeIsRejected() {
-        nestedAnalyzer(TransportVersionUtils.getPreviousVersion(DataType.DataTypesTransportVersions.ESQL_NESTED_DATA_TYPE)).error(
+        nestedAnalyzer(TransportVersionUtils.randomVersionNotSupporting(DataType.DataTypesTransportVersions.ESQL_NESTED_DATA_TYPE)).error(
             "FROM ne | WHERE NESTED_ANY(items.sku == \"a\")",
             containsString("NESTED_ANY requires all nodes to support the nested type")
         );

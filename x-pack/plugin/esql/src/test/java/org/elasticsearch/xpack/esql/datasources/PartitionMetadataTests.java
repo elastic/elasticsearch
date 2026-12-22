@@ -563,4 +563,77 @@ public class PartitionMetadataTests extends ESTestCase {
         assertEquals(2024, right.getValue(0, a, "year"));
     }
 
+    public void testValuedOverEnforcesTemplateDepthAndPreservesAcrossCopies() {
+        List<StorageEntry> sample = List.of(new StorageEntry(StoragePath.of("s3://b/logs/2024/a.csv"), 10, java.time.Instant.EPOCH));
+        PartitionMetadata detected = new TemplatePartitionDetector("{year}").detect(sample, w -> {});
+        assertEquals(2, detected.templateDepth());
+
+        List<StorageEntry> mixed = List.of(
+            new StorageEntry(StoragePath.of("s3://b/logs/2024/a.csv"), 10, java.time.Instant.EPOCH),
+            new StorageEntry(StoragePath.of("s3://b/logs/2024/01/b.csv"), 10, java.time.Instant.EPOCH),
+            new StorageEntry(StoragePath.of("s3://b/logs/2024/01/15/c.csv"), 10, java.time.Instant.EPOCH)
+        );
+        PartitionConfig templateCfg = PartitionConfig.fromConfig(
+            Map.of(PartitionConfig.CONFIG_PARTITIONING_DETECTION, "template", PartitionConfig.CONFIG_PARTITIONING_PATH, "{year}")
+        );
+        FileList mixedFiles = GlobExpander.fileListOf(mixed, "s3://b/logs/" + "**/*.csv");
+        PartitionMetadata rebound = detected.valuedOver(mixedFiles, templateCfg);
+        assertEquals(2, rebound.templateDepth());
+        assertEquals(2024, rebound.getValue(0, "year"));
+        assertNull("depth 3 must read null, never month=01", rebound.getValue(1, "year"));
+        assertNull("depth 4 must read null, never day=15", rebound.getValue(2, "year"));
+
+        // Depth survives withoutPerFileEvidence, shareByGroups, valuedOver o valuedOver, and retyped.
+        PartitionMetadata stripped = detected.withoutPerFileEvidence();
+        assertEquals(2, stripped.templateDepth());
+        PartitionMetadata twoFiles = new TemplatePartitionDetector("{year}").detect(
+            List.of(
+                new StorageEntry(StoragePath.of("s3://b/logs/2024/a.csv"), 10, java.time.Instant.EPOCH),
+                new StorageEntry(StoragePath.of("s3://b/logs/2024/b.csv"), 10, java.time.Instant.EPOCH)
+            ),
+            w -> {}
+        );
+        assertEquals(2, twoFiles.shareByGroups(new short[] { 0, 0 }, 1).templateDepth());
+        assertEquals(2, rebound.valuedOver(mixedFiles, templateCfg).templateDepth());
+        PartitionMetadata retyped = detected.retyped(Map.of("year", DataType.KEYWORD));
+        assertEquals(2, retyped.templateDepth());
+        assertEquals(DataType.KEYWORD, retyped.partitionColumns().get("year"));
+
+        // equals/hashCode distinguish different templateDepth values.
+        assertNotEquals(detected, detected.withTemplateDepth(3));
+        assertNotEquals(retyped, retyped.withTemplateDepth(-1));
+        assertEquals(detected, detected.withTemplateDepth(2));
+        assertEquals(detected.hashCode(), detected.withTemplateDepth(2).hashCode());
+
+        // AUTO with template only (no Hive keys): enforces stamped depth and ignores conflicting Hive keys.
+        PartitionConfig autoCfg = PartitionConfig.fromConfig(
+            Map.of(PartitionConfig.CONFIG_PARTITIONING_DETECTION, "auto", PartitionConfig.CONFIG_PARTITIONING_PATH, "{year}")
+        );
+        PartitionMetadata autoDetected = new AutoPartitionDetector(autoCfg).detect(sample, w -> {});
+        assertEquals(2, autoDetected.templateDepth());
+        FileList autoMixed = GlobExpander.fileListOf(
+            List.of(
+                new StorageEntry(StoragePath.of("s3://b/logs/2024/a.csv"), 10, java.time.Instant.EPOCH),
+                new StorageEntry(StoragePath.of("s3://b/logs/2024/01/b.csv"), 10, java.time.Instant.EPOCH),
+                new StorageEntry(StoragePath.of("s3://b/logs/2024/01/15/c.csv"), 10, java.time.Instant.EPOCH),
+                new StorageEntry(StoragePath.of("s3://b/logs/year=1999/d.csv"), 10, java.time.Instant.EPOCH),
+                new StorageEntry(StoragePath.of("s3://b/logs/year=1999/01/e.csv"), 10, java.time.Instant.EPOCH)
+            ),
+            "s3://b/logs/" + "**/*.csv"
+        );
+        PartitionMetadata autoRebound = autoDetected.valuedOver(autoMixed, autoCfg);
+        assertEquals(2024, autoRebound.getValue(0, "year"));
+        assertNull(autoRebound.getValue(1, "year"));
+        assertNull(autoRebound.getValue(2, "year"));
+        assertNull("matching-depth Hive key must not bypass template provenance", autoRebound.getValue(3, "year"));
+        assertNull("mismatched-depth Hive key must not bypass template provenance", autoRebound.getValue(4, "year"));
+
+        // AUTO where Hive wins stays unconstrained (-1).
+        List<StorageEntry> hiveSample = List.of(
+            new StorageEntry(StoragePath.of("s3://b/logs/year=2024/a.csv"), 10, java.time.Instant.EPOCH)
+        );
+        PartitionMetadata hiveWon = new AutoPartitionDetector(autoCfg).detect(hiveSample, w -> {});
+        assertEquals(-1, hiveWon.templateDepth());
+    }
+
 }

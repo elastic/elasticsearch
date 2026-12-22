@@ -804,6 +804,64 @@ public class DataNodeRequestSenderTests extends ComputeTestCase {
         assertThat(response.failedShards, equalTo(0));
     }
 
+    /**
+     * Under the default routing wait, a snapshot's shard whose reader only its holder can read fails as soon as the holder
+     * refuses the request or can't be reached. No other copy can read that version, so there is nothing to wait for, and
+     * the started copy that the routing offers on another node is not asked.
+     */
+    public void testWritableSnapshotShardFailsWithoutWaitingForRouting() {
+        RecordedMetrics recorded = new RecordedMetrics();
+        ShardSearchContextId readerId = new ShardSearchContextId("session", 1);
+        Exception unavailable = randomNodeUnavailableFailure(node1);
+        var sent = ConcurrentCollections.<NodeRequest>newQueue();
+        var future = setup(List.of(targetShard(shard1, readerId, node1)), (node, shards, aliasFilters, listener) -> {
+            sent.add(new NodeRequest(node, shards, aliasFilters));
+            runWithDelay(() -> listener.onFailure(unavailable, false));
+        }).snapshot(new SnapshotReaders(Map.of(shard1.shardId(), new SearchContextIdForNode(null, node1.getId(), readerId))))
+            .allowPartialResults(true)
+            .resolver(shardIds -> Map.of(shard1.shardId(), List.of(node2)))
+            .routingWaitTimeout(DEFAULT_ROUTING_WAIT_TIMEOUT)
+            .metrics(recorded)
+            .start();
+        // well before the routing wait would end
+        var response = future.actionGet(10, TimeUnit.SECONDS);
+        assertThat(response.failedShards, equalTo(1));
+        assertThat(response.failures.get(0).getCause(), instanceOf(reportedAs(unavailable)));
+        assertThat(recorded.routingWaits(), equalTo(0L));
+        assertThat(sent.stream().map(NodeRequest::node).toList(), equalTo(List.of(node1)));
+        assertThat(sent.remove().shards().getFirst().readerId(), equalTo(readerId));
+    }
+
+    /**
+     * Under the default routing wait, a snapshot's shard whose reader any copy can reopen is read on the started copy that
+     * the routing offers once its holder refuses the request or can't be reached. That copy reopens the same reader.
+     */
+    public void testReproducibleSnapshotShardIsReadOnAnotherCopyWhenItsHolderFails() {
+        RecordedMetrics recorded = new RecordedMetrics();
+        ShardSearchContextId readerId = new ShardSearchContextId("session", 1, "commit");
+        Exception unavailable = randomNodeUnavailableFailure(node1);
+        var sent = ConcurrentCollections.<NodeRequest>newQueue();
+        var response = safeGet(setup(List.of(targetShard(shard1, readerId, node1)), (node, shards, aliasFilters, listener) -> {
+            sent.add(new NodeRequest(node, shards, aliasFilters));
+            if (node.equals(node1)) {
+                runWithDelay(() -> listener.onFailure(unavailable, false));
+            } else {
+                runWithDelay(() -> listener.onResponse(ok()));
+            }
+        }).snapshot(new SnapshotReaders(Map.of(shard1.shardId(), new SearchContextIdForNode(null, node1.getId(), readerId))))
+            .resolver(shardIds -> Map.of(shard1.shardId(), List.of(node2)))
+            .routingWaitTimeout(DEFAULT_ROUTING_WAIT_TIMEOUT)
+            .metrics(recorded)
+            .start());
+        assertThat(response.successfulShards, equalTo(1));
+        assertThat(response.failedShards, equalTo(0));
+        assertThat(recorded.routingWaits(), equalTo(0L));
+        assertThat(sent.stream().map(NodeRequest::node).toList(), equalTo(List.of(node1, node2)));
+        for (NodeRequest request : sent) {
+            assertThat(request.shards().getFirst().readerId(), equalTo(readerId));
+        }
+    }
+
     public void testRetryMovedShard() {
         var attempt = new AtomicInteger(0);
         var response = safeGet(

@@ -410,6 +410,7 @@ public class SplitDiscoveryPhaseErrorTests extends ESTestCase {
                 Settings.EMPTY,
                 null,
                 ls,
+                null,
                 null
             );
 

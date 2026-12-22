@@ -1,7 +1,7 @@
 {
   "inference.put_groq": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-inference-put-groq",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-inference-put-groq",
       "description": "Create a Groq inference endpoint"
     },
     "stability": "stable",

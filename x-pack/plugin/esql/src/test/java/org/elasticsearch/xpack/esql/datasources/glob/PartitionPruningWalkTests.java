@@ -13,6 +13,7 @@ import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.core.CheckedRunnable;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.Releasables;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.threadpool.TestThreadPool;
@@ -23,6 +24,7 @@ import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
+import org.elasticsearch.xpack.esql.datasources.DelegatingStorageProvider;
 import org.elasticsearch.xpack.esql.datasources.PartitionConfig;
 import org.elasticsearch.xpack.esql.datasources.PartitionFilterHintExtractor.Operator;
 import org.elasticsearch.xpack.esql.datasources.PartitionFilterHintExtractor.PartitionFilterHint;
@@ -33,6 +35,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.ExternalUnavailableException
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageChildren;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
+import org.elasticsearch.xpack.esql.datasources.spi.StorageProvider;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.And;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThanOrEqual;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.LessThan;
@@ -1850,6 +1853,53 @@ public class PartitionPruningWalkTests extends ESTestCase {
         );
     }
 
+    public void testDiscoverSurvivorsLimitFloorsSparseFirstSurvivorInsteadOfFlattening() throws IOException {
+        // 100 dirs (97 pruned + 3 surviving), each with 1 file (k=1 < MIN_FINISH_SAMPLE=12):
+        // - unfloored: remaining=2, flat=ceil(100*1/1000)=1 -> gap=+1 (would flatten)
+        // - floored: remaining=2, flat=ceil(100*12/1000)=2 -> gap=0 (stays paged)
+        // Non-reducing LIMIT (allowSecondProbe == false) skips the second probe and must keep
+        // floorPrefix = true so a tiny first survivor cannot flatten the wide prefix.
+        List<StorageEntry> tree = new ArrayList<>(100);
+        for (int i = 0; i < 100; i++) {
+            tree.add(ListingWalkHarness.entry("s3://bucket/data/year=" + i + "/f-0.parquet"));
+        }
+        ListingWalkHarness harness = new ListingWalkHarness(tree);
+        List<PartitionFilterHint> hints = List.of(new PartitionFilterHint("year", Operator.GREATER_THAN_OR_EQUAL, List.of(97L), false));
+        GlobExpander.WalkSurvivors limitSurvivors = PartitionPruningWalk.discoverSurvivors(
+            harness,
+            StoragePath.of("s3://bucket/data/"),
+            new GlobMatcher("year=*/*.parquet"),
+            ExclusionConfig.fromConfig(null).compile(),
+            hints,
+            Integer.MAX_VALUE,
+            "year=*/*.parquet",
+            null,
+            null,
+            Integer.MAX_VALUE,
+            PartitionPruningWalk.DEFAULT_MAX_DIRECTORY_LISTINGS,
+            () -> false,
+            null,
+            Map.of("year", DataType.LONG),
+            Integer.MAX_VALUE,
+            null,
+            PlanningMemory.NONE,
+            false
+        );
+        try {
+            assertNotNull(limitSurvivors);
+            assertFalse(
+                "LIMIT scan must keep floorPrefix=true rather than flatten on sparse first survivor",
+                limitSurvivors.flattenFallback()
+            );
+            assertEquals(3, limitSurvivors.survivingDirs().size());
+            assertEquals("second probe must not run under non-reducing LIMIT", -1, limitSurvivors.secondProbedDirIndex());
+        } finally {
+            if (limitSurvivors != null) {
+                limitSurvivors.close();
+            }
+        }
+    }
+
     private static PartitionPruningWalk.WalkResult tryWalk(
         ListingWalkHarness provider,
         List<PartitionFilterHint> hints,
@@ -2284,6 +2334,134 @@ public class PartitionPruningWalkTests extends ESTestCase {
             "@timestamp",
             new EsField("@timestamp", DataType.DATETIME, Map.of(), false, EsField.TimeSeriesFieldType.NONE)
         );
+    }
+
+    public void testDiscoverSurvivorsDefersProbeWhenSlotZeroUnshapedUnderLimit() throws Exception {
+        // Slot 0 is an unshaped _temporary directory; non-reducing LIMIT (allowSecondProbe=false) must defer
+        // the cost probe instead of LISTing the shaped year=2025 survivor before demand reaches it.
+        List<StorageEntry> files = List.of(
+            ListingWalkHarness.entry("s3://bucket/logs/_temporary/junk.csv"),
+            ListingWalkHarness.entry("s3://bucket/logs/year=2024/drop.csv"),
+            ListingWalkHarness.entry("s3://bucket/logs/year=2025/a.csv"),
+            ListingWalkHarness.entry("s3://bucket/logs/year=2026/b.csv")
+        );
+        List<String> pageListedDirs = new ArrayList<>();
+        ListingWalkHarness base = new ListingWalkHarness(files, 1000);
+        StorageProvider provider = new DelegatingStorageProvider() {
+            @Override
+            protected StorageProvider delegate() {
+                return base;
+            }
+
+            @Override
+            public void close() throws IOException {
+                base.close();
+            }
+
+            @Override
+            public StorageProvider.ListingPage listObjectsPage(StoragePath dir, String namePrefix, boolean recursive, String token)
+                throws IOException {
+                pageListedDirs.add(dir.path());
+                return base.listObjectsPage(dir, namePrefix, recursive, token);
+            }
+        };
+        List<PartitionFilterHint> hints = List.of(new PartitionFilterHint("year", Operator.GREATER_THAN_OR_EQUAL, List.of(2025)));
+        GlobExpander.WalkSurvivors discovery = PartitionPruningWalk.discoverSurvivors(
+            provider,
+            StoragePath.of("s3://bucket/logs/"),
+            new GlobMatcher("**/*.csv"),
+            ExclusionConfig.fromConfig(null).compile(),
+            hints,
+            Integer.MAX_VALUE,
+            "**/*.csv",
+            null,
+            null,
+            Integer.MAX_VALUE,
+            PartitionPruningWalk.DEFAULT_MAX_DIRECTORY_LISTINGS,
+            () -> false,
+            null,
+            Map.of("year", DataType.INTEGER),
+            Integer.MAX_VALUE,
+            null,
+            null,
+            PlanningMemory.NONE,
+            false
+        );
+        assertNotNull(discovery);
+        assertFalse(discovery.flattenFallback());
+        assertEquals(-1, discovery.probedDirIndex());
+        assertEquals(-1, discovery.secondProbedDirIndex());
+        assertTrue("non-reducing LIMIT must not probe any survivor dir, got " + pageListedDirs, pageListedDirs.isEmpty());
+        Releasables.close(discovery);
+    }
+
+    public void testDiscoverSurvivorsShortSecondPageWithTokenKeepsFloor() throws Exception {
+        // 100 dirs (97 pruned + 3 surviving): survivor 0 returns 1 obj (complete), survivor 1 returns 2 objs
+        // with a non-null continuation token. Non-null token must keep floorPrefix=true so discovery stays paged.
+        List<StorageEntry> files = new ArrayList<>();
+        for (int y = 1900; y < 1997; y++) {
+            files.add(ListingWalkHarness.entry("s3://bucket/logs/year=" + y + "/drop.csv"));
+        }
+        files.add(ListingWalkHarness.entry("s3://bucket/logs/year=2025/a.csv"));
+        files.add(ListingWalkHarness.entry("s3://bucket/logs/year=2026/b0.csv"));
+        files.add(ListingWalkHarness.entry("s3://bucket/logs/year=2026/b1.csv"));
+        files.add(ListingWalkHarness.entry("s3://bucket/logs/year=2026/b2.csv"));
+        files.add(ListingWalkHarness.entry("s3://bucket/logs/year=2027/c.csv"));
+
+        ListingWalkHarness base = new ListingWalkHarness(files, 1000);
+        StorageProvider provider = new DelegatingStorageProvider() {
+            @Override
+            protected StorageProvider delegate() {
+                return base;
+            }
+
+            @Override
+            public void close() throws IOException {
+                base.close();
+            }
+
+            @Override
+            public StorageProvider.ListingPage listObjectsPage(StoragePath dir, String namePrefix, boolean recursive, String token)
+                throws IOException {
+                if (dir.path().contains("year=2026") && token == null) {
+                    return new StorageProvider.ListingPage(
+                        List.of(
+                            ListingWalkHarness.entry("s3://bucket/logs/year=2026/b0.csv"),
+                            ListingWalkHarness.entry("s3://bucket/logs/year=2026/b1.csv")
+                        ),
+                        "more-token"
+                    );
+                }
+                return base.listObjectsPage(dir, namePrefix, recursive, token);
+            }
+        };
+        List<PartitionFilterHint> hints = List.of(new PartitionFilterHint("year", Operator.GREATER_THAN_OR_EQUAL, List.of(2025)));
+        GlobExpander.WalkSurvivors discovery = PartitionPruningWalk.discoverSurvivors(
+            provider,
+            StoragePath.of("s3://bucket/logs/"),
+            new GlobMatcher("**/*.csv"),
+            ExclusionConfig.fromConfig(null).compile(),
+            hints,
+            Integer.MAX_VALUE,
+            "**/*.csv",
+            null,
+            null,
+            Integer.MAX_VALUE,
+            PartitionPruningWalk.DEFAULT_MAX_DIRECTORY_LISTINGS,
+            () -> false,
+            null,
+            Map.of("year", DataType.INTEGER),
+            Integer.MAX_VALUE,
+            null,
+            null,
+            PlanningMemory.NONE,
+            true
+        );
+        assertNotNull(discovery);
+        assertFalse("short second probe with continuation token must keep floorPrefix and stay paged", discovery.flattenFallback());
+        assertEquals(3, discovery.survivingDirs().size());
+        assertEquals("more-token", discovery.secondProbedPage().nextToken());
+        Releasables.close(discovery);
     }
 
     public void testCompositeFolderRangePruningStrayBadAndInferenceAnchorParent() throws Exception {

@@ -20,6 +20,8 @@ import java.io.InputStream;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -375,6 +377,193 @@ public class FooterByteCacheTests extends ESTestCase {
         assertEquals(0L, zeroBudget.weightBytes());
         zeroBudget.put(k1, randomByteArrayOfLength(1));
         assertEquals(0L, zeroBudget.weightBytes());
+    }
+
+    public void testDefaultHeapAdapterWrapsFooterByteCache() throws ExecutionException {
+        ExternalByteCache heapAdapter = cache.activeStore();
+        assertTrue(heapAdapter.isHeapBacked());
+        assertEquals(cache.maxWeightBytes(), heapAdapter.maxWeightBytes());
+        assertEquals(cache.maxEntryBytes(), heapAdapter.maxEntryBytes());
+
+        FooterByteCache.Key key1 = new FooterByteCache.Key(AbstractTestStorageObject.NOOP, "a.parquet", 1000, "v1");
+        FooterByteCache.Key key2 = new FooterByteCache.Key(AbstractTestStorageObject.NOOP, "b.parquet", 2000, "v1");
+        byte[] data1 = randomByteArrayOfLength(256);
+        byte[] data2 = randomByteArrayOfLength(128);
+
+        heapAdapter.put(key1, data1);
+        assertEquals(256L, heapAdapter.weightBytes());
+        assertEquals(256L, cache.weightBytes());
+        assertEquals(1, cache.entryCountForTests());
+        assertArrayEquals(data1, heapAdapter.get(key1));
+        assertArrayEquals(data1, cache.get(key1));
+
+        AtomicInteger loads = new AtomicInteger();
+        assertArrayEquals(data2, heapAdapter.getOrLoad(key2, k -> {
+            loads.incrementAndGet();
+            return data2;
+        }));
+        assertArrayEquals(data2, heapAdapter.getOrLoad(key2, k -> {
+            loads.incrementAndGet();
+            return data2;
+        }));
+        assertEquals(1, loads.get());
+        assertEquals(384L, cache.weightBytes());
+        assertEquals(2, cache.entryCountForTests());
+
+        heapAdapter.invalidateAll();
+        assertEquals(0L, cache.weightBytes());
+        assertEquals(0, cache.entryCountForTests());
+        assertNull(heapAdapter.get(key1));
+    }
+
+    public void testExternalByteCacheBindingEnforcesSingleStoreAndZeroHeapAdmission() throws ExecutionException {
+        Map<FooterByteCache.Key, byte[]> ssdMap = new ConcurrentHashMap<>();
+        long ssdMaxEntry = 4L * 1024 * 1024;
+        ExternalByteCache ssdStore = new ExternalByteCache() {
+            @Override
+            public byte[] get(FooterByteCache.Key key) {
+                return ssdMap.get(key);
+            }
+
+            @Override
+            public void put(FooterByteCache.Key key, byte[] bytes) {
+                ssdMap.put(key, bytes);
+            }
+
+            @Override
+            public void invalidateAll() {
+                ssdMap.clear();
+            }
+
+            @Override
+            public long weightBytes() {
+                return ssdMap.values().stream().mapToLong(b -> b.length).sum();
+            }
+
+            @Override
+            public long maxWeightBytes() {
+                return 64L * 1024 * 1024;
+            }
+
+            @Override
+            public long maxEntryBytes() {
+                return ssdMaxEntry;
+            }
+
+            @Override
+            public boolean isHeapBacked() {
+                return false;
+            }
+        };
+
+        FooterByteCache delegated = FooterByteCache.fromSettings(Settings.EMPTY, ssdStore);
+        assertSame(ssdStore, delegated.activeStore());
+        assertFalse(delegated.activeStore().isHeapBacked());
+        assertEquals(0L, delegated.weightBytes());
+        assertEquals(0L, delegated.maxWeightBytes());
+        assertEquals(ssdMaxEntry, delegated.maxEntryBytes());
+
+        FooterByteCache.Key key1 = new FooterByteCache.Key(AbstractTestStorageObject.NOOP, "a.parquet", 1000, "v1");
+        FooterByteCache.Key key2 = new FooterByteCache.Key(AbstractTestStorageObject.NOOP, "b.parquet", 2000, "v1");
+        byte[] data1 = randomByteArrayOfLength(256);
+        byte[] data2 = randomByteArrayOfLength(128);
+
+        delegated.put(key1, data1);
+        assertEquals("zero bytes admitted to heap FooterByteCache", 0L, delegated.weightBytes());
+        assertEquals(0, delegated.entryCountForTests());
+        assertArrayEquals("delegated put must store directly into SSD ExternalByteCache", data1, delegated.get(key1));
+        assertArrayEquals(data1, ssdMap.get(key1));
+
+        AtomicInteger loads = new AtomicInteger();
+        assertArrayEquals(data2, delegated.getOrLoad(key2, k -> {
+            loads.incrementAndGet();
+            return data2;
+        }));
+        assertArrayEquals(data2, delegated.getOrLoad(key2, k -> {
+            loads.incrementAndGet();
+            return data2;
+        }));
+        assertEquals("SSD store must serve second getOrLoad without re-loading", 1, loads.get());
+        assertEquals(0L, delegated.weightBytes());
+        assertEquals(0, delegated.entryCountForTests());
+        assertEquals(384L, ssdStore.weightBytes());
+
+        FooterByteCache.Key keyErr = new FooterByteCache.Key(AbstractTestStorageObject.NOOP, "err.parquet", 3000, "v1");
+        ExecutionException ex = expectThrows(ExecutionException.class, () -> delegated.getOrLoad(keyErr, k -> {
+            throw new RuntimeException("simulated delegated load failure");
+        }));
+        assertNotNull(ex.getCause());
+        assertEquals("simulated delegated load failure", ex.getCause().getMessage());
+
+        delegated.invalidateAll();
+        assertEquals(0, ssdMap.size());
+        assertNull(delegated.get(key1));
+        assertEquals(0L, delegated.weightBytes());
+        assertEquals(0, delegated.entryCountForTests());
+    }
+
+    public void testExternalByteCacheReportsInsertionsWithoutCountingHitsReplacementsOrRefusals() throws ExecutionException {
+        Map<FooterByteCache.Key, byte[]> ssdMap = new ConcurrentHashMap<>();
+        long ssdMaxEntry = 256L;
+        ExternalByteCache ssdStore = new ExternalByteCache() {
+            @Override
+            public byte[] get(FooterByteCache.Key key) {
+                return ssdMap.get(key);
+            }
+
+            @Override
+            public void put(FooterByteCache.Key key, byte[] bytes) {
+                if (bytes.length > 0 && bytes.length <= ssdMaxEntry) {
+                    ssdMap.put(key, bytes);
+                }
+            }
+
+            @Override
+            public long maxEntryBytes() {
+                return ssdMaxEntry;
+            }
+        };
+        FooterByteCache delegated = FooterByteCache.fromSettings(Settings.EMPTY, ssdStore);
+        AtomicInteger inserted = new AtomicInteger();
+        CacheInsertionObserver observer = new CacheInsertionObserver() {
+            @Override
+            public void onListingInserted() {}
+
+            @Override
+            public void onSchemaInserted() {}
+
+            @Override
+            public void onFooterBytesInserted() {
+                inserted.incrementAndGet();
+            }
+
+            @Override
+            public void onParsedFooterInserted() {}
+        };
+        try (var ignored = CacheInsertionObserver.activate(observer)) {
+            FooterByteCache.Key k1 = new FooterByteCache.Key(AbstractTestStorageObject.NOOP, "a.parquet", 100, "v1");
+            FooterByteCache.Key k2 = new FooterByteCache.Key(AbstractTestStorageObject.NOOP, "b.parquet", 200, "v1");
+            FooterByteCache.Key kBig = new FooterByteCache.Key(AbstractTestStorageObject.NOOP, "big.parquet", 300, "v1");
+
+            delegated.put(k1, randomByteArrayOfLength(64));
+            assertEquals(1, inserted.get());
+            // Replacing an existing entry must not increment insertion count.
+            delegated.put(k1, randomByteArrayOfLength(64));
+            assertEquals(1, inserted.get());
+            // Empty and oversized writes must not increment insertion count.
+            delegated.put(kBig, new byte[0]);
+            delegated.put(kBig, randomByteArrayOfLength(512));
+            assertEquals(1, inserted.get());
+
+            // Miss via getOrLoad inserts once; subsequent hit does not increment.
+            delegated.getOrLoad(k2, key -> randomByteArrayOfLength(64));
+            assertEquals(2, inserted.get());
+            delegated.getOrLoad(k2, key -> randomByteArrayOfLength(64));
+            assertEquals(2, inserted.get());
+            // Oversized load via getOrLoad is refused and not counted.
+            delegated.getOrLoad(kBig, key -> randomByteArrayOfLength(512));
+            assertEquals(2, inserted.get());
+        }
     }
 
     /** A storage object at {@code path} with the given version. Only what key building reads is implemented. */

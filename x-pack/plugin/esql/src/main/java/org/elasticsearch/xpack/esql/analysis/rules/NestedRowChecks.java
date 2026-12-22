@@ -15,6 +15,9 @@ import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.join.Join;
 import org.elasticsearch.xpack.esql.plan.logical.join.LookupJoin;
 
+import java.util.List;
+import java.util.function.Predicate;
+
 /**
  * Questions the commands that read a nested object's child documents, {@code NESTED_EXPAND} and {@code NESTED_ANY}, ask about
  * the plan below them. Child documents belong to a row of the index the query reads, so each question is about whether the rows
@@ -58,6 +61,18 @@ public final class NestedRowChecks {
             plan = plan instanceof Join join ? join.left() : plan.children().getFirst();
         }
         return null;
+    }
+
+    /**
+     * Whether {@code plan} or a plan that made its rows matches {@code predicate}. The rows of a join are those of its left side: its
+     * right side, such as an {@code IN} subquery or a lookup index, has rows of its own. Those of a merge are those of all its branches.
+     */
+    public static boolean anyMatchAlongRows(LogicalPlan plan, Predicate<LogicalPlan> predicate) {
+        if (predicate.test(plan)) {
+            return true;
+        }
+        List<LogicalPlan> inputs = plan instanceof Join join ? List.of(join.left()) : plan.children();
+        return inputs.stream().anyMatch(input -> anyMatchAlongRows(input, predicate));
     }
 
     private static boolean containsAttribute(LogicalPlan plan, NameId id) {

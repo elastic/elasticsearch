@@ -9,11 +9,11 @@ package org.elasticsearch.xpack.esql.streaming;
 
 import org.elasticsearch.action.ActionRequestValidationException;
 import org.elasticsearch.compute.data.Page;
-import org.elasticsearch.compute.operator.StreamFooter;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.action.EsqlStreamListener;
 import org.elasticsearch.xpack.esql.action.EsqlStreamSubscription;
+import org.elasticsearch.xpack.esql.action.StreamFooter;
 import org.elasticsearch.xpack.esql.action.StreamHeader;
 import org.elasticsearch.xpack.esql.action.StreamedQueryStats;
 
@@ -45,7 +45,7 @@ public class GetStreamResultRequestTests extends ESTestCase {
         public void onComplete(StreamFooter footer) {}
 
         @Override
-        public void onError(StreamFooter footer, Throwable throwable) {}
+        public void onError(StreamFooter footer, Exception e) {}
     };
 
     private static GetStreamResultRequest request(long maxRows, long maxBytes) {

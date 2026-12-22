@@ -22,6 +22,7 @@ import org.gradle.api.file.Directory;
 import org.gradle.api.file.FileSystemOperations;
 import org.gradle.api.file.FileTree;
 import org.gradle.api.logging.Logger;
+import org.gradle.api.provider.Provider;
 import org.gradle.api.tasks.compile.JavaCompile;
 import org.gradle.api.tasks.testing.Test;
 import org.gradle.plugins.ide.idea.IdeaPlugin;
@@ -32,7 +33,6 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
-import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -123,27 +123,22 @@ public class EsqlFunctionPlugin implements Plugin<Project> {
         for (String folder : DOC_FOLDERS) {
             File tempDir = project.file("build/testrun/test/temp/" + folder);
             File commandsExamplesFile = new File(tempDir, "commands.examples");
-            String pluginName = project.getExtensions().getByType(PluginPropertiesExtension.class).getName();
+            Provider<String> pluginName = project.getExtensions().getByType(PluginPropertiesExtension.class).getName();
+            Directory docFolder = project.getLayout().getSettingsDirectory().dir("docs/reference/query-languages/" + folder);
+            Provider<Directory> snippetsDocDir = docFolder.dir(pluginName.map(n -> "_snippets/generated/" + n));
+            Provider<Directory> imagesDocDir = docFolder.dir(pluginName.map(n -> "images/generated/" + n));
+            Provider<Directory> kibanaDocDir = docFolder.dir(pluginName.map(n -> "kibana/generated/" + n));
             FileTree mdFiles = project.fileTree(
-                new File(
-                    project.getLayout().getSettingsDirectory().getAsFile(),
-                    "docs/reference/query-languages/" + folder + "/_snippets/generated/" + pluginName + "/commands/examples/"
-                ),
+                snippetsDocDir.map(d -> d.dir("commands/examples")),
                 tree -> tree.include("**/*.csv-spec/*.md")
             );
-
-            Path docFolder = new File(project.getLayout().getSettingsDirectory().getAsFile(), "docs/reference/query-languages/" + folder)
-                .toPath();
-            File snippetsDocFolder = docFolder.resolve("_snippets/generated/" + pluginName).toFile();
-            File imagesDocFolder = docFolder.resolve("images/generated/" + pluginName).toFile();
-            File kibanaDocFolder = docFolder.resolve("kibana/generated/" + pluginName).toFile();
             File snippetsFolder = project.file("build/testrun/test/temp/" + folder + "/_snippets");
             File imagesFolder = project.file("build/testrun/test/temp/" + folder + "/images");
             File kibanaFolder = project.file("build/testrun/test/temp/" + folder + "/kibana");
             // Function page shells are hand-written, but the tests generate the applies_to at the top of their front matter.
             // The tests can only write to their temp dir, so the shells are copied there first, and changed ones come back.
             boolean hasShells = folder.equals("esql");
-            File shellsDocFolder = docFolder.resolve("functions-operators").toFile();
+            File shellsDocFolder = docFolder.dir("functions-operators").getAsFile();
             File shellsFolder = project.file("build/testrun/test/temp/" + folder + "/functions-operators");
             File changedShellsFolder = project.file("build/testrun/test/temp/" + folder + "/functions-operators-changed");
 
@@ -167,6 +162,9 @@ public class EsqlFunctionPlugin implements Plugin<Project> {
                                 + " example specifications from csv-spec files."
                         );
                     if (isCi) {
+                        File snippetsDocFolder = snippetsDocDir.get().getAsFile();
+                        File imagesDocFolder = imagesDocDir.get().getAsFile();
+                        File kibanaDocFolder = kibanaDocDir.get().getAsFile();
                         injected.getFs().sync(spec -> {
                             spec.from(snippetsDocFolder);
                             spec.into(snippetsFolder);
@@ -186,7 +184,7 @@ public class EsqlFunctionPlugin implements Plugin<Project> {
                 }
             });
 
-            test.systemProperty("es.pluginName", pluginName);
+            test.getJvmArgumentProviders().add(() -> List.of("-Des.pluginName=" + pluginName.get()));
             if (isCi) {
                 test.systemProperty("generateDocs", "assert");
             } else {
@@ -212,10 +210,10 @@ public class EsqlFunctionPlugin implements Plugin<Project> {
                             settingsTree,
                             commandsExamplesTree,
                             snippetsFolder,
-                            snippetsDocFolder
+                            snippetsDocDir.get().getAsFile()
                         );
-                        syncImages(logger, injected, folder, imagesTree, imagesFolder, imagesDocFolder);
-                        syncKibana(logger, injected, folder, kibanaTree, kibanaFolder, kibanaDocFolder);
+                        syncImages(logger, injected, folder, imagesTree, imagesFolder, imagesDocDir.get().getAsFile());
+                        syncKibana(logger, injected, folder, kibanaTree, kibanaFolder, kibanaDocDir.get().getAsFile());
                         if (hasShells) {
                             // the tests only write shells whose applies_to changed, so this is usually empty
                             injected.getFs().copy(spec -> {

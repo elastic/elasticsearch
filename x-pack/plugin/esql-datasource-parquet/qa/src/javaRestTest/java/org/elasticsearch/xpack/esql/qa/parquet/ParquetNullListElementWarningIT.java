@@ -18,6 +18,8 @@ import org.apache.parquet.hadoop.example.ExampleParquetWriter;
 import org.apache.parquet.hadoop.metadata.CompressionCodecName;
 import org.apache.parquet.io.OutputFile;
 import org.apache.parquet.io.PositionOutputStream;
+import org.apache.parquet.io.api.Binary;
+import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.PrimitiveType;
 import org.apache.parquet.schema.Types;
@@ -53,6 +55,7 @@ import java.util.Set;
 
 import static org.elasticsearch.xcontent.XContentFactory.jsonBuilder;
 import static org.elasticsearch.xpack.esql.datasources.S3FixtureUtils.WAREHOUSE;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasItem;
 
@@ -170,6 +173,177 @@ public class ParquetNullListElementWarningIT extends AbstractFromDatasetSubquery
     }
 
     /**
+     * Regression pin for Libra 4983190475: {@code WHERE tags == 'x'} over a Parquet {@code LIST}
+     * column must stay {@code RECHECK} (not promote to {@code YES}) and must not drop multivalued
+     * rows inside the reader, so {@code FilterExec} preserves the standard ES|QL
+     * {@code "single-value function encountered multi-value"} warning.
+     */
+    public void testScalarPredicateOnListColumnPreservesMultiValueWarning() throws Exception {
+        String ds = "mv_warn_s3_ds";
+        String dataset = "mv_warn_s3";
+        String blob = WAREHOUSE + "/standalone/mv_scalar_filter_warning.parquet";
+        BackendFixture s3Backend = new S3BackendFixture(s3Fixture);
+        s3Backend.uploadBlob(blob, tagsListParquetBytes());
+        putDataSource(ds, s3Backend.dataSourceType(), s3Backend.dataSourceSettings());
+        putDataset(dataset, ds, s3Backend.resourceUri(blob), Map.of());
+        try {
+            String query = "FROM " + dataset + " | WHERE tags == \"x\" | KEEP id | SORT id ASC";
+            RestClient coordinator = perNodeClients().values().iterator().next();
+            for (String mode : DISTRIBUTION_MODES) {
+                QueryOutcome outcome = runQueryWithMode(coordinator, query, mode);
+                assertThat("[" + mode + "] values", outcome.body().get("values"), equalTo(List.of(List.of(1))));
+                assertThat(
+                    "[" + mode + "] multi-value warning",
+                    outcome.warnings(),
+                    hasItem(containsString("single-value function encountered multi-value"))
+                );
+            }
+        } finally {
+            deleteIgnoringMissing("/_query/dataset/" + dataset);
+            deleteIgnoringMissing("/_query/data_source/" + ds);
+        }
+    }
+
+    /**
+     * Regression pin for Libra 4983190488: {@code NOT (missing = 1 AND a = 1) OR b = 1} across
+     * {@code union_by_name} files where {@code missing} is absent from file 2 must NOT collapse
+     * {@code missing = 1 AND a = 1} to {@code UNKNOWN} and drop rows with {@code a = 0, b = 0}.
+     */
+    public void testNotMissingAndPresentOrPresentUnionByNamePreservesFalseRows() throws Exception {
+        String ds = "not_and_3vl_s3_ds";
+        String dataset = "not_and_3vl_s3";
+        String prefix = WAREHOUSE + "/standalone/not_and_3vl";
+        BackendFixture s3Backend = new S3BackendFixture(s3Fixture);
+        s3Backend.uploadBlob(prefix + "-1.parquet", fileWithMissingColumnBytes());
+        s3Backend.uploadBlob(prefix + "-2.parquet", fileWithoutMissingColumnBytes());
+        putDataSource(ds, s3Backend.dataSourceType(), s3Backend.dataSourceSettings());
+        putDataset(dataset, ds, s3Backend.resourceUri(prefix + "-*.parquet"), Map.of("schema_resolution", "union_by_name"));
+        try {
+            String query = "FROM " + dataset + " | WHERE NOT (missing == 1 AND a == 1) OR b == 1 | KEEP id | SORT id ASC";
+            RestClient coordinator = perNodeClients().values().iterator().next();
+            for (String mode : DISTRIBUTION_MODES) {
+                QueryOutcome outcome = runQueryWithMode(coordinator, query, mode);
+                // Row 1 (missing=1, a=1, b=0): NOT(T AND T) OR F = F (dropped)
+                // Row 2 (missing=absent/NULL, a=0, b=0): NOT(NULL AND F) OR F = NOT(F) OR F = T (kept!)
+                // Row 3 (missing=absent/NULL, a=1, b=0): NOT(NULL AND T) OR F = NOT(NULL) OR F = NULL (dropped)
+                // Row 4 (missing=absent/NULL, a=1, b=1): NOT(NULL AND T) OR T = T (kept!)
+                assertThat("[" + mode + "] values", outcome.body().get("values"), equalTo(List.of(List.of(2), List.of(4))));
+            }
+        } finally {
+            deleteIgnoringMissing("/_query/dataset/" + dataset);
+            deleteIgnoringMissing("/_query/data_source/" + ds);
+        }
+    }
+
+    /**
+     * Regression pin for t39 P2 #2: on a multi-file {@code FIRST_FILE_WINS} dataset where file 1
+     * anchors {@code tags} as scalar {@code STRING} (so {@code WHERE tags == "x"} and
+     * {@code WHERE NOT (tags == "x")} keep {@code Pushability.YES} with no {@code FilterOperator})
+     * and file 2 has {@code LIST<STRING> tags}, the reader must still emit
+     * {@code "single-value function encountered multi-value"} and produce exact 3VL rows matching
+     * unpushed {@code FilterExec} ({@code union_by_name}).
+     */
+    public void testFirstFileWinsScalarAnchorAndListFollowerPreservesPushdownAndMultiValueWarning() throws Exception {
+        String ds = "ffw_mv_warn_s3_ds";
+        String ffwDataset = "ffw_mv_warn_s3";
+        String unionDataset = "ffw_mv_warn_union_s3";
+        String prefix = WAREHOUSE + "/standalone/ffw_mv_warn";
+        BackendFixture s3Backend = new S3BackendFixture(s3Fixture);
+        s3Backend.uploadBlob(prefix + "-1.parquet", tagsScalarAnchorParquetBytes());
+        s3Backend.uploadBlob(prefix + "-2.parquet", tagsListFollowerParquetBytes());
+        putDataSource(ds, s3Backend.dataSourceType(), s3Backend.dataSourceSettings());
+        putDataset(ffwDataset, ds, s3Backend.resourceUri(prefix + "-*.parquet"), Map.of());
+        putDataset(unionDataset, ds, s3Backend.resourceUri(prefix + "-*.parquet"), Map.of("schema_resolution", "union_by_name"));
+        try {
+            RestClient coordinator = perNodeClients().values().iterator().next();
+            for (String mode : DISTRIBUTION_MODES) {
+                QueryOutcome ffwEq = runQueryWithMode(
+                    coordinator,
+                    "FROM " + ffwDataset + " | WHERE tags == \"x\" | KEEP id | SORT id ASC",
+                    mode
+                );
+                QueryOutcome unionEq = runQueryWithMode(
+                    coordinator,
+                    "FROM " + unionDataset + " | WHERE tags == \"x\" | KEEP id | SORT id ASC",
+                    mode
+                );
+                assertFalse("[" + mode + "] FIRST_FILE_WINS eq must keep YES pushdown (no FilterOperator)", ffwEq.hasFilterOperator());
+                assertTrue("[" + mode + "] union_by_name eq must retain FilterOperator for RECHECK", unionEq.hasFilterOperator());
+                assertThat("[" + mode + "] eq values", ffwEq.body().get("values"), equalTo(List.of(List.of(1), List.of(3))));
+                assertThat("[" + mode + "] eq matches FilterExec", ffwEq.body().get("values"), equalTo(unionEq.body().get("values")));
+                assertThat(
+                    "[" + mode + "] FIRST_FILE_WINS eq MV warning header",
+                    ffwEq.warnings(),
+                    hasItem(
+                        containsString(
+                            "evaluation of [tags == \\\"x\\\"] failed, treating result as null. Only first 20 failures recorded."
+                        )
+                    )
+                );
+                assertThat(
+                    "[" + mode + "] FIRST_FILE_WINS eq MV warning detail",
+                    ffwEq.warnings(),
+                    hasItem(containsString("java.lang.IllegalArgumentException: single-value function encountered multi-value"))
+                );
+                assertThat(
+                    "[" + mode + "] union_by_name eq MV warning header",
+                    unionEq.warnings(),
+                    hasItem(
+                        containsString(
+                            "evaluation of [tags == \\\"x\\\"] failed, treating result as null. Only first 20 failures recorded."
+                        )
+                    )
+                );
+                assertThat(
+                    "[" + mode + "] union_by_name eq MV warning detail",
+                    unionEq.warnings(),
+                    hasItem(containsString("java.lang.IllegalArgumentException: single-value function encountered multi-value"))
+                );
+
+                QueryOutcome ffwNotEq = runQueryWithMode(
+                    coordinator,
+                    "FROM " + ffwDataset + " | WHERE NOT (tags == \"x\") | KEEP id | SORT id ASC",
+                    mode
+                );
+                QueryOutcome unionNotEq = runQueryWithMode(
+                    coordinator,
+                    "FROM " + unionDataset + " | WHERE NOT (tags == \"x\") | KEEP id | SORT id ASC",
+                    mode
+                );
+                assertFalse(
+                    "[" + mode + "] FIRST_FILE_WINS NOT(eq) must keep YES pushdown (no FilterOperator)",
+                    ffwNotEq.hasFilterOperator()
+                );
+                assertTrue("[" + mode + "] union_by_name NOT(eq) must retain FilterOperator", unionNotEq.hasFilterOperator());
+                assertThat("[" + mode + "] NOT(eq) values", ffwNotEq.body().get("values"), equalTo(List.of(List.of(2), List.of(5))));
+                assertThat(
+                    "[" + mode + "] NOT(eq) matches FilterExec",
+                    ffwNotEq.body().get("values"),
+                    equalTo(unionNotEq.body().get("values"))
+                );
+                assertThat(
+                    "[" + mode + "] FIRST_FILE_WINS NOT(eq) MV warning header",
+                    ffwNotEq.warnings(),
+                    hasItem(
+                        containsString(
+                            "evaluation of [tags == \\\"x\\\"] failed, treating result as null. Only first 20 failures recorded."
+                        )
+                    )
+                );
+                assertThat(
+                    "[" + mode + "] FIRST_FILE_WINS NOT(eq) MV warning detail",
+                    ffwNotEq.warnings(),
+                    hasItem(containsString("java.lang.IllegalArgumentException: single-value function encountered multi-value"))
+                );
+            }
+        } finally {
+            deleteIgnoringMissing("/_query/dataset/" + ffwDataset);
+            deleteIgnoringMissing("/_query/dataset/" + unionDataset);
+            deleteIgnoringMissing("/_query/data_source/" + ds);
+        }
+    }
+
+    /**
      * One client per cluster node, each pinned to that node so it is the coordinator for every request it carries.
      * The shared {@code client()} spreads requests over all nodes, which would leave the placement being tested to
      * chance. Built once per suite and closed in {@link #closePerNodeClients()}.
@@ -229,6 +403,22 @@ public class ParquetNullListElementWarningIT extends AbstractFromDatasetSubquery
                 }
             }
             return nodes;
+        }
+
+        @SuppressWarnings("unchecked")
+        boolean hasFilterOperator() {
+            Map<String, Object> profile = (Map<String, Object>) body.get("profile");
+            if (profile == null) {
+                return false;
+            }
+            for (Map<String, Object> driver : (List<Map<String, Object>>) profile.get("drivers")) {
+                for (Map<String, Object> operator : (List<Map<String, Object>>) driver.get("operators")) {
+                    if (String.valueOf(operator.get("operator")).contains("FilterOperator")) {
+                        return true;
+                    }
+                }
+            }
+            return false;
         }
     }
 
@@ -291,6 +481,179 @@ public class ParquetNullListElementWarningIT extends AbstractFromDatasetSubquery
             }
         }
         return row;
+    }
+
+    private static byte[] tagsListParquetBytes() throws IOException {
+        MessageType schema = new MessageType(
+            "tags_list",
+            Types.required(PrimitiveType.PrimitiveTypeName.INT64).named("id"),
+            Types.optionalList()
+                .optionalElement(PrimitiveType.PrimitiveTypeName.BINARY)
+                .as(LogicalTypeAnnotation.stringType())
+                .named("tags")
+        );
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        SimpleGroupFactory factory = new SimpleGroupFactory(schema);
+        try (
+            ParquetWriter<Group> writer = ExampleParquetWriter.builder(byteArrayOutputFile(baos))
+                .withConf(new PlainParquetConfiguration())
+                .withType(schema)
+                .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
+                .build()
+        ) {
+            Group r1 = factory.newGroup();
+            r1.append("id", 1L);
+            r1.addGroup("tags").addGroup("list").append("element", Binary.fromString("x"));
+            writer.write(r1);
+
+            Group r2 = factory.newGroup();
+            r2.append("id", 2L);
+            Group t2 = r2.addGroup("tags");
+            t2.addGroup("list").append("element", Binary.fromString("x"));
+            t2.addGroup("list").append("element", Binary.fromString("y"));
+            writer.write(r2);
+
+            Group r3 = factory.newGroup();
+            r3.append("id", 3L);
+            r3.addGroup("tags").addGroup("list").append("element", Binary.fromString("z"));
+            writer.write(r3);
+        }
+        return baos.toByteArray();
+    }
+
+    private static byte[] tagsScalarAnchorParquetBytes() throws IOException {
+        MessageType schema = new MessageType(
+            "tags_scalar_anchor",
+            Types.required(PrimitiveType.PrimitiveTypeName.INT64).named("id"),
+            Types.optional(PrimitiveType.PrimitiveTypeName.BINARY).as(LogicalTypeAnnotation.stringType()).named("tags")
+        );
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        SimpleGroupFactory factory = new SimpleGroupFactory(schema);
+        try (
+            ParquetWriter<Group> writer = ExampleParquetWriter.builder(byteArrayOutputFile(baos))
+                .withConf(new PlainParquetConfiguration())
+                .withType(schema)
+                .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
+                .build()
+        ) {
+            Group r1 = factory.newGroup();
+            r1.append("id", 1L);
+            r1.append("tags", Binary.fromString("x"));
+            writer.write(r1);
+
+            Group r2 = factory.newGroup();
+            r2.append("id", 2L);
+            r2.append("tags", Binary.fromString("y"));
+            writer.write(r2);
+        }
+        return baos.toByteArray();
+    }
+
+    private static byte[] tagsListFollowerParquetBytes() throws IOException {
+        MessageType schema = new MessageType(
+            "tags_list_follower",
+            Types.required(PrimitiveType.PrimitiveTypeName.INT64).named("id"),
+            Types.optionalList()
+                .optionalElement(PrimitiveType.PrimitiveTypeName.BINARY)
+                .as(LogicalTypeAnnotation.stringType())
+                .named("tags")
+        );
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        SimpleGroupFactory factory = new SimpleGroupFactory(schema);
+        try (
+            ParquetWriter<Group> writer = ExampleParquetWriter.builder(byteArrayOutputFile(baos))
+                .withConf(new PlainParquetConfiguration())
+                .withType(schema)
+                .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
+                .build()
+        ) {
+            Group r3 = factory.newGroup();
+            r3.append("id", 3L);
+            r3.addGroup("tags").addGroup("list").append("element", Binary.fromString("x"));
+            writer.write(r3);
+
+            Group r4 = factory.newGroup();
+            r4.append("id", 4L);
+            Group t4 = r4.addGroup("tags");
+            t4.addGroup("list").append("element", Binary.fromString("x"));
+            t4.addGroup("list").append("element", Binary.fromString("y"));
+            writer.write(r4);
+
+            Group r5 = factory.newGroup();
+            r5.append("id", 5L);
+            r5.addGroup("tags").addGroup("list").append("element", Binary.fromString("z"));
+            writer.write(r5);
+
+            Group r6 = factory.newGroup();
+            r6.append("id", 6L);
+            r6.addGroup("tags");
+            writer.write(r6);
+        }
+        return baos.toByteArray();
+    }
+
+    private static byte[] fileWithMissingColumnBytes() throws IOException {
+        MessageType schema = new MessageType(
+            "with_missing",
+            Types.required(PrimitiveType.PrimitiveTypeName.INT64).named("id"),
+            Types.required(PrimitiveType.PrimitiveTypeName.INT64).named("missing"),
+            Types.required(PrimitiveType.PrimitiveTypeName.INT64).named("a"),
+            Types.required(PrimitiveType.PrimitiveTypeName.INT64).named("b")
+        );
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        SimpleGroupFactory factory = new SimpleGroupFactory(schema);
+        try (
+            ParquetWriter<Group> writer = ExampleParquetWriter.builder(byteArrayOutputFile(baos))
+                .withConf(new PlainParquetConfiguration())
+                .withType(schema)
+                .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
+                .build()
+        ) {
+            Group r1 = factory.newGroup();
+            r1.append("id", 1L);
+            r1.append("missing", 1L);
+            r1.append("a", 1L);
+            r1.append("b", 0L);
+            writer.write(r1);
+        }
+        return baos.toByteArray();
+    }
+
+    private static byte[] fileWithoutMissingColumnBytes() throws IOException {
+        MessageType schema = new MessageType(
+            "without_missing",
+            Types.required(PrimitiveType.PrimitiveTypeName.INT64).named("id"),
+            Types.required(PrimitiveType.PrimitiveTypeName.INT64).named("a"),
+            Types.required(PrimitiveType.PrimitiveTypeName.INT64).named("b")
+        );
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        SimpleGroupFactory factory = new SimpleGroupFactory(schema);
+        try (
+            ParquetWriter<Group> writer = ExampleParquetWriter.builder(byteArrayOutputFile(baos))
+                .withConf(new PlainParquetConfiguration())
+                .withType(schema)
+                .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
+                .build()
+        ) {
+            Group r2 = factory.newGroup();
+            r2.append("id", 2L);
+            r2.append("a", 0L);
+            r2.append("b", 0L);
+            writer.write(r2);
+
+            Group r3 = factory.newGroup();
+            r3.append("id", 3L);
+            r3.append("a", 1L);
+            r3.append("b", 0L);
+            writer.write(r3);
+
+            Group r4 = factory.newGroup();
+            r4.append("id", 4L);
+            r4.append("a", 1L);
+            r4.append("b", 1L);
+            writer.write(r4);
+        }
+        return baos.toByteArray();
     }
 
     private static OutputFile byteArrayOutputFile(ByteArrayOutputStream baos) {

@@ -10,12 +10,14 @@ package org.elasticsearch.xpack.esql.datasource.parquet;
 import org.apache.parquet.filter2.predicate.FilterPredicate;
 import org.apache.parquet.filter2.predicate.Operators;
 import org.apache.parquet.filter2.predicate.UserDefinedPredicate;
+import org.apache.parquet.hadoop.metadata.ColumnPath;
 import org.apache.parquet.internal.column.columnindex.ColumnIndex;
 import org.apache.parquet.internal.column.columnindex.OffsetIndex;
 import org.apache.parquet.io.api.Binary;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.PrimitiveType;
+import org.apache.parquet.schema.Type;
 import org.elasticsearch.compute.data.UninitializedArrays;
 import org.elasticsearch.core.Nullable;
 
@@ -391,7 +393,7 @@ final class ColumnIndexRowRangesComputer implements FilterPredicate.Visitor<RowR
      * Builds RowRanges from the pages whose min/max satisfy the predicate.
      */
     private <T extends Comparable<T>> RowRanges evaluateLeaf(Operators.Column<T> column, PagePredicate<T> predicate) {
-        String columnPath = column.getColumnPath().toDotString();
+        ColumnPath columnPath = column.getColumnPath();
         ColumnIndex ci = metadata.getColumnIndex(rowGroupOrdinal, columnPath);
         OffsetIndex oi = metadata.getOffsetIndex(rowGroupOrdinal, columnPath);
         if (ci == null || oi == null) {
@@ -400,16 +402,21 @@ final class ColumnIndexRowRangesComputer implements FilterPredicate.Visitor<RowR
 
         // Resolve the file-level primitive type from the captured MessageType so decodeValue can
         // pick the right reader (FLOAT vs DOUBLE) and reject non-native DOUBLE backings (DECIMAL,
-        // Float16) instead of misreading the raw bytes. Looked up by the column's segments, since a
-        // nested leaf (or a field whose name contains a dot) is not found by its dotted string. When
-        // the column is absent (e.g. legacy metadata built without a schema, or a path not in the
-        // file), we fall back to keeping all rows so FilterExec rechecks per-row.
+        // Float16) instead of misreading the raw bytes. Lookup by exact ColumnPath segments keeps
+        // nested leaves (including fields whose names contain dots) and colliding literal "a.b" vs
+        // nested "a"."b" columns distinct. When the column is absent (e.g. legacy metadata built
+        // without a schema, or a path not in the file), we fall back to keeping all rows so
+        // FilterExec rechecks per-row.
         MessageType schema = metadata.schema();
-        String[] segments = column.getColumnPath().toArray();
-        if (schema.containsPath(segments) == false) {
+        String[] pathSegments = columnPath.toArray();
+        if (schema.containsPath(pathSegments) == false) {
             return all();
         }
-        PrimitiveType primitive = schema.getType(segments).asPrimitiveType();
+        Type schemaType = schema.getType(pathSegments);
+        if (schemaType.isPrimitive() == false) {
+            return all();
+        }
+        PrimitiveType primitive = schemaType.asPrimitiveType();
         Comparator<T> cmp = comparatorFor(column.getColumnType(), primitive);
 
         int pageCount = oi.getPageCount();

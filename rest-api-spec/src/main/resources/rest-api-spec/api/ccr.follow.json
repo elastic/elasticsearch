@@ -1,7 +1,7 @@
 {
   "ccr.follow": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-ccr-follow",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-ccr-follow",
       "description": "Create a follower"
     },
     "stability": "stable",

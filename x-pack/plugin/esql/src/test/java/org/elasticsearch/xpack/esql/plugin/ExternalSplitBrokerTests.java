@@ -34,6 +34,7 @@ import org.elasticsearch.xpack.esql.datasources.ListingContinuation;
 import org.elasticsearch.xpack.esql.datasources.PartitionMetadata;
 import org.elasticsearch.xpack.esql.datasources.StorageEntry;
 import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
+import org.elasticsearch.xpack.esql.datasources.spi.ExternalPlanningIo;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.ListingResume;
@@ -555,6 +556,51 @@ public class ExternalSplitBrokerTests extends ESTestCase {
         hold2.close();
         assertTrue(pull(broker, 1).eof());
         broker.close();
+    }
+
+    /** Verifies {@link ExternalSplitBroker} records empty waits strictly when a pull genuinely parks. */
+    public void testParkedPullRecordsEmptyWaitAndReadyPullDoesNot() throws Exception {
+        FileSplit p1 = split("p1.csv");
+        FileSplit p2 = split("p2.csv");
+        FileSplit p3 = split("p3.csv");
+        ExternalPlanningIo io = new ExternalPlanningIo();
+        SplitDiscoveryContext seed = new SplitDiscoveryContext(null, FileList.EMPTY, Map.of(), PartitionMetadata.EMPTY, List.of())
+            .withPagedListing(true);
+        ExternalSliceQueue queue = new ExternalSliceQueue(List.of(p1), new ListingContinuation(seed, new ListingResume("tok-2", 0, 0), io));
+        AtomicInteger refillCalls = new AtomicInteger();
+        AtomicReference<ActionListener<SplitDiscoveryResult>> parkedListener = new AtomicReference<>();
+        queue.setRefill((cont, cancelled, listener) -> {
+            if (refillCalls.getAndIncrement() == 0) {
+                parkedListener.set(listener);
+            } else {
+                listener.onResponse(new SplitDiscoveryResult(List.of(p3), 1, false, 0L, null, null, List.of()));
+            }
+        });
+
+        try (ExternalSplitBroker broker = new ExternalSplitBroker(queue, 1, () -> false)) {
+            // Pull from ready Page 1 splits: no refill, no empty wait.
+            assertThat(pull(broker, 1).splits(), contains(p1));
+            assertEquals(new ExternalPlanningIo.RefillPagingStats(0, 0), io.snapshotAndResetRefillPagingStats());
+
+            // Queue is empty and Page 2 refill stays in flight: broker pull genuinely parks.
+            PlainActionFuture<NextExternalSplitsResponse> parked = new PlainActionFuture<>();
+            broker.nextSplits(1, null, parked);
+            assertFalse(parked.isDone());
+            assertNotNull(parkedListener.get());
+            assertEquals(new ExternalPlanningIo.RefillPagingStats(0, 1), io.snapshotAndResetRefillPagingStats());
+
+            // Completing Page 2 serves p2 and records 1 refill page with no extra wait.
+            parkedListener.get()
+                .onResponse(
+                    new SplitDiscoveryResult(List.of(p2), 1, false, 0L, null, null, List.of()).withResume(new ListingResume("tok-3", 1, 1))
+                );
+            assertThat(parked.actionGet(5, TimeUnit.SECONDS).splits(), contains(p2));
+            assertEquals(new ExternalPlanningIo.RefillPagingStats(1, 0), io.snapshotAndResetRefillPagingStats());
+
+            // Synchronous ready refill serves p3 without parking: 1 refill page, 0 empty waits.
+            assertThat(pull(broker, 1).splits(), contains(p3));
+            assertEquals(new ExternalPlanningIo.RefillPagingStats(1, 0), io.snapshotAndResetRefillPagingStats());
+        }
     }
 
     private static TransportChannel responseChannel(PlainActionFuture<NextExternalSplitsResponse> future) {

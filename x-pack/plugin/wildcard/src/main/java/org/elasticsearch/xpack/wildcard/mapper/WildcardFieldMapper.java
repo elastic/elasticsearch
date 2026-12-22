@@ -104,6 +104,7 @@ import org.elasticsearch.index.mapper.blockloader.docvalues.BytesRefsFromBinaryM
 import org.elasticsearch.index.mapper.blockloader.docvalues.BytesRefsFromCustomBinaryBlockLoader;
 import org.elasticsearch.index.query.SearchExecutionContext;
 import org.elasticsearch.lucene.search.FuzzyQueries;
+import org.elasticsearch.lucene.search.cost.TermsQueryCostEstimator;
 import org.elasticsearch.search.aggregations.support.CoreValuesSourceType;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentParser;
@@ -1333,7 +1334,7 @@ public class WildcardFieldMapper extends FieldMapper {
         @Override
         public Query termsQuery(Collection<?> values, @Nullable SearchExecutionContext context) {
             final BytesRef[] terms = buildTerms(values);
-            final Query aproxQuery;
+            final Query approxQuery;
             if (terms.length < WILDCARD_TERMS_EXPANSION_LIMIT) {
                 // If there are few terms, we can approximate each term using a BooleanQuery.
                 final BooleanQuery.Builder builder = new BooleanQuery.Builder();
@@ -1348,7 +1349,7 @@ public class WildcardFieldMapper extends FieldMapper {
                         builder.add(rewritten.build(), Occur.SHOULD);
                     }
                 }
-                aproxQuery = builder.build();
+                approxQuery = builder.build();
             } else {
                 // If there are too many terms, we cannot rewrite approximate into a BooleanQuery as it will use too much memory.
                 // Instead, we generate a TermInSetQuery. In order to match the necessary documents we need to add at least one token
@@ -1366,10 +1367,18 @@ public class WildcardFieldMapper extends FieldMapper {
                     }
                     tokens.clear();
                 }
-                aproxQuery = new TermInSetQuery(name(), tokenList);
+                final TermInSetQuery tokensQuery = new TermInSetQuery(name(), tokenList);
+                if (context != null) {
+                    context.addCircuitBreakerMemory(
+                        new TermsQueryCostEstimator(tokensQuery.ramBytesUsed()).estimate(),
+                        ChildMemoryCircuitBreaker.CATEGORY_TERMS
+                    );
+                    context.markQueryMemoryPreCharged(tokensQuery);
+                }
+                approxQuery = tokensQuery;
             }
             final Query confirmed = BinaryDvConfirmedQuery.fromTerms(
-                new ConstantScoreQuery(aproxQuery),
+                new ConstantScoreQuery(approxQuery),
                 name(),
                 arrayOrderBinaryDocValues,
                 terms

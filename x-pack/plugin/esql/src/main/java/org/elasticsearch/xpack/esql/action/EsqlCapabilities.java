@@ -5199,6 +5199,12 @@ public class EsqlCapabilities {
         DESCRIBE_INTERVAL,
 
         /**
+         * With approximation on, {@code DESCRIBE} reports the columns that approximation adds, with {@code origin: approximation}
+         * and the {@code approximation.type} and {@code approximation.column} columns.
+         */
+        DESCRIBE_APPROXIMATION_COLUMNS,
+
+        /**
          * Fixes a bug in the planner where {@code TS} queries failed with an {@link IllegalStateException} when an aggregation
          * with a filter combined several aggregate functions, such as {@code max(...) - min(...) WHERE ...}.
          */
@@ -5375,6 +5381,15 @@ public class EsqlCapabilities {
         OPTIONAL_FIELDS_FIX_STATS_GROUPING_ALIAS_OF_UNMAPPED_FIELD,
 
         /**
+         * An {@code INLINE STATS} grouping with the name of a column that its definition reads, as in
+         * {@code INLINE STATS ... BY x = LENGTH(x)}, reads that column in the whole command. The grouping was resolved a second time
+         * against its own output, which failed when the grouping has another type than the column. And under
+         * {@code unmapped_fields="load"}, {@code "load_all"} and {@code "nullify"}, an unmapped field that such a grouping reads is
+         * loaded or nullified instead of failing with "Unknown column", as for {@code STATS}.
+         */
+        INLINE_STATS_FIX_GROUPING_NAMED_LIKE_A_COLUMN_IT_READS,
+
+        /**
          * The ES|QL "Any" controls: the {@code param_any_value} query setting, and the query parameters holding its value, which stand
          * for "no filter on this".
          */
@@ -5543,6 +5558,14 @@ public class EsqlCapabilities {
          * See https://github.com/elastic/elasticsearch/pull/162662.
          */
         DROP_NO_FIELDS_WITH_OTHER_COLUMNS,
+
+        /**
+         * A full-text function over a child of {@code NESTED_ANY} or {@code NESTED_EXPAND} is refused where a shard holds the child
+         * as another type than its column, such as a {@code long} child that a shard holds as a key of a {@code flattened} field.
+         * {@code NESTED_EXPAND} searches a key of a {@code keyword} column, which it refused before. Nodes without this behave
+         * differently, so a mixed cluster must not run tests of the new behavior.
+         */
+        NESTED_SEARCHES_CHILD_OF_COLUMN_TYPE(NESTED_EXPAND.isEnabled()),
 
         // Last capability should still have a comma for fewer merge conflicts when adding new ones :)
         // This comment prevents the semicolon from being on the previous capability when Spotless formats the file.

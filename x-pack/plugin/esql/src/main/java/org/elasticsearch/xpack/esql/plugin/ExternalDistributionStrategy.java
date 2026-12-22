@@ -65,6 +65,10 @@ public interface ExternalDistributionStrategy {
      * <p>A plain {@code Limit} is absent on purpose: it does reduce rows, but a limit-only read is
      * cheapest where the limit is applied once, and the shared {@code Limiter} already makes a local
      * collapse correct.
+     *
+     * <p>An {@code INTO} counts here too, because it needs the gather. So a read that only a {@code LIMIT} bounds is planned as a
+     * reducing one when it is written with {@code INTO}: its listing is not paged, and every split is listed before the first one
+     * is read. Telling the two apart for {@code INTO} is left for when that cost matters.
      */
     static boolean hasReducingOperator(PhysicalPlan plan) {
         return needsGatherBoundary(plan);

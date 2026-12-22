@@ -21,7 +21,6 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Collection;
 import java.util.List;
-import java.util.LongSummaryStatistics;
 import java.util.Map;
 import java.util.stream.LongStream;
 
@@ -34,13 +33,14 @@ import static org.hamcrest.Matchers.hasSize;
 /**
  * {@code INTO} with a dataset as its source. The rows of the dataset are read by one node or by several, depending on how the
  * splits are distributed, and each of them writes what it reads. So every case runs with each way of distributing the splits,
- * and checks that every row is in the destination once.
+ * and checks that the destination holds every row once, by reading all of its ids back.
  */
 @ESIntegTestCase.ClusterScope(numDataNodes = 2)
 public class IntoExternalSourceIT extends AbstractExternalDataSourceIT {
 
     private static final int FILES = 8;
-    private static final int ROWS_PER_FILE = 2_000;
+    /** Few enough rows for the destination to be read back in one result, which is truncated at 10000 rows. */
+    private static final int ROWS_PER_FILE = 1_000;
     private static final long ROWS = FILES * ROWS_PER_FILE;
     private static final String INDEX = "local_rows";
     private static final int INDEX_DOCS = 10;
@@ -160,19 +160,12 @@ public class IntoExternalSourceIT extends AbstractExternalDataSourceIT {
         return destination;
     }
 
-    /**
-     * Checks that the destination holds the {@code ids}, each of them once: by how many rows it has, and by the sum, the lowest and
-     * the highest of their ids, so that a row that is missing or was written twice shows.
-     */
+    /** Checks that the destination holds the {@code ids}, each of them once: no row is missing, and none was written twice. */
     private void assertDestination(String destination, String distribution, LongStream ids) {
-        LongSummaryStatistics expected = ids.summaryStatistics();
-        String query = "FROM " + destination + " | STATS c = COUNT(*), s = SUM(id), low = MIN(id), high = MAX(id)";
+        List<List<Object>> expected = ids.sorted().<List<Object>>mapToObj(id -> List.of(id)).toList();
+        String query = "FROM " + destination + " | KEEP id | SORT id | LIMIT " + (expected.size() + 1);
         try (EsqlQueryResponse response = run(syncEsqlQueryRequest(query), TIMEOUT)) {
-            assertThat(
-                "distribution [" + distribution + "]",
-                getValuesList(response),
-                equalTo(List.of(List.of(expected.getCount(), expected.getSum(), expected.getMin(), expected.getMax())))
-            );
+            assertThat("distribution [" + distribution + "]", getValuesList(response), equalTo(expected));
         }
     }
 }

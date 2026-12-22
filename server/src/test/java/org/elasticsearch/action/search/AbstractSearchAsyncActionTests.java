@@ -57,6 +57,7 @@ import org.elasticsearch.search.internal.ShardSearchContextId;
 import org.elasticsearch.search.internal.ShardSearchRequest;
 import org.elasticsearch.search.query.QuerySearchResult;
 import org.elasticsearch.search.query.SearchTimeoutException;
+import org.elasticsearch.search.scheduling.SearchLoadMetrics;
 import org.elasticsearch.snapshots.RestoringShardTestState;
 import org.elasticsearch.snapshots.ShardRestoringException;
 import org.elasticsearch.tasks.TaskCancelHelper;
@@ -1084,6 +1085,27 @@ public class AbstractSearchAsyncActionTests extends ESTestCase {
         }
     }
 
+    public void testFailedSearchKeepsWhatShardsReported() {
+        try (ArraySearchPhaseResults<SearchPhaseResult> results = new ArraySearchPhaseResults<>(3)) {
+            AtomicReference<Exception> failure = new AtomicReference<>();
+            AbstractSearchAsyncAction<SearchPhaseResult> action = createAction(
+                new SearchRequest(),
+                results,
+                ActionListener.wrap(r -> fail("search should fail"), failure::set),
+                false,
+                new AtomicLong()
+            );
+            action.accumulateDirectoryMetrics(searchLoad(new SearchLoadMetrics(100, 60, 5)));
+            action.accumulateDirectoryMetrics(searchLoad(new SearchLoadMetrics(50, 40, 7)));
+            action.onPhaseFailure("query", "", new TaskCancelledException("cancelled"));
+            assertNotNull(failure.get());
+            assertEquals(
+                new SearchLoadMetrics(150, 100, 12),
+                action.task.directoryMetricsSoFar().metrics(SearchLoadMetrics.NAME).cast(SearchLoadMetrics.class)
+            );
+        }
+    }
+
     public void testAccumulateDirectoryMetricsSkipsEmptyMetrics() {
         try (ArraySearchPhaseResults<SearchPhaseResult> results = new ArraySearchPhaseResults<>(3)) {
             AbstractSearchAsyncAction<SearchPhaseResult> action = createAction(
@@ -1259,6 +1281,12 @@ public class AbstractSearchAsyncActionTests extends ESTestCase {
     private static DirectoryMetrics directoryMetricsOf(DirectoryMetricsTests.Counter metric) {
         DirectoryMetrics.Builder builder = new DirectoryMetrics.Builder();
         builder.add(metric.getWriteableName(), metric);
+        return builder.build();
+    }
+
+    private static DirectoryMetrics searchLoad(SearchLoadMetrics load) {
+        DirectoryMetrics.Builder builder = new DirectoryMetrics.Builder();
+        builder.add(SearchLoadMetrics.NAME, load);
         return builder.build();
     }
 

@@ -10,11 +10,12 @@
 
 exemplarsOfSingleMetric
 required_capability: exemplars_setting_release
+required_capability: exemplars_exemplar_source_column
 SET exemplars=true\;
 TS metrics-cpu | STATS AVG(cpu_time)
 ;
 
-@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | _source:_source
+@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | exemplar_source:_source
 2024-05-10T00:02:20.000Z | cpu_time            | 2.9          | trace-idle-cpu1-cpu  | span-5          | "{""@timestamp"":""2024-05-10T00:02:20.000Z"",""attributes"":{""cpu"":""cpu1"",""state"":""idle""},""metric_name"":""cpu_time"",""span_id"":""span-5"",""trace_id"":""trace-idle-cpu1-cpu"",""value"":2.9}"
 2024-05-10T00:01:10.000Z | cpu_time            | 8.1          | trace-busy-cpu0-cpu  | span-2          | "{""@timestamp"":""2024-05-10T00:01:10.000Z"",""attributes"":{""cpu"":""cpu0"",""state"":""busy""},""metric_name"":""cpu_time"",""span_id"":""span-2"",""trace_id"":""trace-busy-cpu0-cpu"",""value"":8.1}"
 2024-05-10T00:00:10.000Z | cpu_time            | 1.7          | trace-idle-cpu0-cpu  | span-1          | "{""@timestamp"":""2024-05-10T00:00:10.000Z"",""attributes"":{""cpu"":""cpu0"",""state"":""idle""},""metric_name"":""cpu_time"",""span_id"":""span-1"",""trace_id"":""trace-idle-cpu0-cpu"",""value"":1.7}"
@@ -23,11 +24,12 @@ TS metrics-cpu | STATS AVG(cpu_time)
 // A limit in the setting returns only that many of the most recent exemplars.
 exemplarsLimit
 required_capability: exemplars_setting_release
+required_capability: exemplars_exemplar_source_column
 SET exemplars={"limit": 2}\;
 TS metrics-cpu | STATS AVG(cpu_time)
 ;
 
-@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | _source:_source
+@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | exemplar_source:_source
 2024-05-10T00:02:20.000Z | cpu_time            | 2.9          | trace-idle-cpu1-cpu  | span-5          | "{""@timestamp"":""2024-05-10T00:02:20.000Z"",""attributes"":{""cpu"":""cpu1"",""state"":""idle""},""metric_name"":""cpu_time"",""span_id"":""span-5"",""trace_id"":""trace-idle-cpu1-cpu"",""value"":2.9}"
 2024-05-10T00:01:10.000Z | cpu_time            | 8.1          | trace-busy-cpu0-cpu  | span-2          | "{""@timestamp"":""2024-05-10T00:01:10.000Z"",""attributes"":{""cpu"":""cpu0"",""state"":""busy""},""metric_name"":""cpu_time"",""span_id"":""span-2"",""trace_id"":""trace-busy-cpu0-cpu"",""value"":8.1}"
 ;
@@ -36,11 +38,12 @@ TS metrics-cpu | STATS AVG(cpu_time)
 // streams are time series ones whose dimensions mirror those of the metrics, plus metric_name.
 exemplarsWithTimeseries
 required_capability: exemplars_setting_release
+required_capability: exemplars_exemplar_source_column
 SET exemplars={"include_timeseries": true}\;
 TS metrics-cpu | WHERE attributes.state == "idle" | STATS AVG(cpu_time) BY attributes.cpu
 ;
 
-@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | _timeseries:keyword                                                                   | _source:_source
+@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | _timeseries:keyword                                                                   | exemplar_source:_source
 2024-05-10T00:02:20.000Z | cpu_time            | 2.9          | trace-idle-cpu1-cpu  | span-5          | "{""attributes"":{""cpu"":""cpu1"",""state"":""idle""},""metric_name"":""cpu_time""}" | "{""@timestamp"":""2024-05-10T00:02:20.000Z"",""attributes"":{""cpu"":""cpu1"",""state"":""idle""},""metric_name"":""cpu_time"",""span_id"":""span-5"",""trace_id"":""trace-idle-cpu1-cpu"",""value"":2.9}"
 2024-05-10T00:00:10.000Z | cpu_time            | 1.7          | trace-idle-cpu0-cpu  | span-1          | "{""attributes"":{""cpu"":""cpu0"",""state"":""idle""},""metric_name"":""cpu_time""}" | "{""@timestamp"":""2024-05-10T00:00:10.000Z"",""attributes"":{""cpu"":""cpu0"",""state"":""idle""},""metric_name"":""cpu_time"",""span_id"":""span-1"",""trace_id"":""trace-idle-cpu0-cpu"",""value"":1.7}"
 ;
@@ -48,32 +51,35 @@ TS metrics-cpu | WHERE attributes.state == "idle" | STATS AVG(cpu_time) BY attri
 // include_timeseries combines with a limit, and an explicit false is the default.
 exemplarsWithTimeseriesAndLimit
 required_capability: exemplars_setting_release
+required_capability: exemplars_exemplar_source_column
 SET exemplars={"limit": 1, "include_timeseries": true}\;
 TS metrics-cpu | STATS AVG(cpu_time)
 ;
 
-@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | _timeseries:keyword                                                                   | _source:_source
+@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | _timeseries:keyword                                                                   | exemplar_source:_source
 2024-05-10T00:02:20.000Z | cpu_time            | 2.9          | trace-idle-cpu1-cpu  | span-5          | "{""attributes"":{""cpu"":""cpu1"",""state"":""idle""},""metric_name"":""cpu_time""}" | "{""@timestamp"":""2024-05-10T00:02:20.000Z"",""attributes"":{""cpu"":""cpu1"",""state"":""idle""},""metric_name"":""cpu_time"",""span_id"":""span-5"",""trace_id"":""trace-idle-cpu1-cpu"",""value"":2.9}"
 ;
 
 exemplarsWithoutTimeseriesExplicitly
 required_capability: exemplars_setting_release
+required_capability: exemplars_exemplar_source_column
 SET exemplars={"include_timeseries": false}\;
 TS metrics-cpu | STATS AVG(cpu_time) WHERE attributes.state == "busy"
 ;
 
-@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | _source:_source
+@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | exemplar_source:_source
 2024-05-10T00:01:10.000Z | cpu_time            | 8.1          | trace-busy-cpu0-cpu  | span-2          | "{""@timestamp"":""2024-05-10T00:01:10.000Z"",""attributes"":{""cpu"":""cpu0"",""state"":""busy""},""metric_name"":""cpu_time"",""span_id"":""span-2"",""trace_id"":""trace-busy-cpu0-cpu"",""value"":8.1}"
 ;
 
 // The full field name of a metric in a passthrough object selects the same exemplars as its short name.
 metricReferencedByFullFieldName
 required_capability: exemplars_setting_release
+required_capability: exemplars_exemplar_source_column
 SET exemplars=true\;
 TS metrics-cpu | STATS AVG(metrics.cpu_time)
 ;
 
-@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | _source:_source
+@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | exemplar_source:_source
 2024-05-10T00:02:20.000Z | cpu_time            | 2.9          | trace-idle-cpu1-cpu  | span-5          | "{""@timestamp"":""2024-05-10T00:02:20.000Z"",""attributes"":{""cpu"":""cpu1"",""state"":""idle""},""metric_name"":""cpu_time"",""span_id"":""span-5"",""trace_id"":""trace-idle-cpu1-cpu"",""value"":2.9}"
 2024-05-10T00:01:10.000Z | cpu_time            | 8.1          | trace-busy-cpu0-cpu  | span-2          | "{""@timestamp"":""2024-05-10T00:01:10.000Z"",""attributes"":{""cpu"":""cpu0"",""state"":""busy""},""metric_name"":""cpu_time"",""span_id"":""span-2"",""trace_id"":""trace-busy-cpu0-cpu"",""value"":8.1}"
 2024-05-10T00:00:10.000Z | cpu_time            | 1.7          | trace-idle-cpu0-cpu  | span-1          | "{""@timestamp"":""2024-05-10T00:00:10.000Z"",""attributes"":{""cpu"":""cpu0"",""state"":""idle""},""metric_name"":""cpu_time"",""span_id"":""span-1"",""trace_id"":""trace-idle-cpu0-cpu"",""value"":1.7}"
@@ -82,11 +88,12 @@ TS metrics-cpu | STATS AVG(metrics.cpu_time)
 // A metric aggregated several times, under its full and its short name, selects its exemplars once.
 sameMetricByFullAndShortName
 required_capability: exemplars_setting_release
+required_capability: exemplars_exemplar_source_column
 SET exemplars=true\;
 TS metrics-cpu | STATS AVG(cpu_time), MAX(metrics.cpu_time)
 ;
 
-@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | _source:_source
+@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | exemplar_source:_source
 2024-05-10T00:02:20.000Z | cpu_time            | 2.9          | trace-idle-cpu1-cpu  | span-5          | "{""@timestamp"":""2024-05-10T00:02:20.000Z"",""attributes"":{""cpu"":""cpu1"",""state"":""idle""},""metric_name"":""cpu_time"",""span_id"":""span-5"",""trace_id"":""trace-idle-cpu1-cpu"",""value"":2.9}"
 2024-05-10T00:01:10.000Z | cpu_time            | 8.1          | trace-busy-cpu0-cpu  | span-2          | "{""@timestamp"":""2024-05-10T00:01:10.000Z"",""attributes"":{""cpu"":""cpu0"",""state"":""busy""},""metric_name"":""cpu_time"",""span_id"":""span-2"",""trace_id"":""trace-busy-cpu0-cpu"",""value"":8.1}"
 2024-05-10T00:00:10.000Z | cpu_time            | 1.7          | trace-idle-cpu0-cpu  | span-1          | "{""@timestamp"":""2024-05-10T00:00:10.000Z"",""attributes"":{""cpu"":""cpu0"",""state"":""idle""},""metric_name"":""cpu_time"",""span_id"":""span-1"",""trace_id"":""trace-idle-cpu0-cpu"",""value"":1.7}"
@@ -96,33 +103,36 @@ TS metrics-cpu | STATS AVG(cpu_time), MAX(metrics.cpu_time)
 // object system. Its root-level alias and its metric name are disk_io, without the regular parent either.
 metricInNestedPassthroughObject
 required_capability: exemplars_setting_release
+required_capability: exemplars_exemplar_source_column
 SET exemplars=true\;
 TS metrics-cpu | STATS AVG(system.metrics.disk_io)
 ;
 
-@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | _source:_source
+@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | exemplar_source:_source
 2024-05-10T00:03:30.000Z | disk_io             | 33.0         | trace-busy-cpu1-disk | span-11         | "{""@timestamp"":""2024-05-10T00:03:30.000Z"",""attributes"":{""cpu"":""cpu1"",""state"":""busy""},""metric_name"":""disk_io"",""span_id"":""span-11"",""trace_id"":""trace-busy-cpu1-disk"",""value"":33.0}"
 2024-05-10T00:00:20.000Z | disk_io             | 12.5         | trace-idle-cpu0-disk | span-10         | "{""@timestamp"":""2024-05-10T00:00:20.000Z"",""attributes"":{""cpu"":""cpu0"",""state"":""idle""},""metric_name"":""disk_io"",""span_id"":""span-10"",""trace_id"":""trace-idle-cpu0-disk"",""value"":12.5}"
 ;
 
 metricInNestedPassthroughObjectByAlias
 required_capability: exemplars_setting_release
+required_capability: exemplars_exemplar_source_column
 SET exemplars=true\;
 TS metrics-cpu | STATS AVG(disk_io)
 ;
 
-@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | _source:_source
+@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | exemplar_source:_source
 2024-05-10T00:03:30.000Z | disk_io             | 33.0         | trace-busy-cpu1-disk | span-11         | "{""@timestamp"":""2024-05-10T00:03:30.000Z"",""attributes"":{""cpu"":""cpu1"",""state"":""busy""},""metric_name"":""disk_io"",""span_id"":""span-11"",""trace_id"":""trace-busy-cpu1-disk"",""value"":33.0}"
 2024-05-10T00:00:20.000Z | disk_io             | 12.5         | trace-idle-cpu0-disk | span-10         | "{""@timestamp"":""2024-05-10T00:00:20.000Z"",""attributes"":{""cpu"":""cpu0"",""state"":""idle""},""metric_name"":""disk_io"",""span_id"":""span-10"",""trace_id"":""trace-idle-cpu0-disk"",""value"":12.5}"
 ;
 
 multipleMetrics
 required_capability: exemplars_setting_release
+required_capability: exemplars_exemplar_source_column
 SET exemplars=true\;
 TS metrics-cpu | STATS AVG(cpu_time), MAX(metrics.memory_usage)
 ;
 
-@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | _source:_source
+@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | exemplar_source:_source
 2024-05-10T00:04:10.000Z | memory_usage        | 105.0        | trace-idle-cpu0-mem  | span-9          | "{""@timestamp"":""2024-05-10T00:04:10.000Z"",""attributes"":{""cpu"":""cpu0"",""state"":""idle""},""metric_name"":""memory_usage"",""span_id"":""span-9"",""trace_id"":""trace-idle-cpu0-mem"",""value"":105.0}"
 2024-05-10T00:03:10.000Z | memory_usage        | 420.0        | trace-busy-cpu1-mem  | span-7          | "{""@timestamp"":""2024-05-10T00:03:10.000Z"",""attributes"":{""cpu"":""cpu1"",""state"":""busy""},""metric_name"":""memory_usage"",""span_id"":""span-7"",""trace_id"":""trace-busy-cpu1-mem"",""value"":420.0}"
 2024-05-10T00:02:20.000Z | cpu_time            | 2.9          | trace-idle-cpu1-cpu  | span-5          | "{""@timestamp"":""2024-05-10T00:02:20.000Z"",""attributes"":{""cpu"":""cpu1"",""state"":""idle""},""metric_name"":""cpu_time"",""span_id"":""span-5"",""trace_id"":""trace-idle-cpu1-cpu"",""value"":2.9}"
@@ -134,11 +144,12 @@ TS metrics-cpu | STATS AVG(cpu_time), MAX(metrics.memory_usage)
 // A metric that is only referenced in the filter of an aggregate function is not aggregated, so its exemplars are not selected.
 metricInAggregateFilterIsNotSelected
 required_capability: exemplars_setting_release
+required_capability: exemplars_exemplar_source_column
 SET exemplars=true\;
 TS metrics-cpu | STATS AVG(cpu_time) WHERE memory_usage > 400
 ;
 
-@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | _source:_source
+@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | exemplar_source:_source
 2024-05-10T00:02:20.000Z | cpu_time            | 2.9          | trace-idle-cpu1-cpu  | span-5          | "{""@timestamp"":""2024-05-10T00:02:20.000Z"",""attributes"":{""cpu"":""cpu1"",""state"":""idle""},""metric_name"":""cpu_time"",""span_id"":""span-5"",""trace_id"":""trace-idle-cpu1-cpu"",""value"":2.9}"
 2024-05-10T00:01:10.000Z | cpu_time            | 8.1          | trace-busy-cpu0-cpu  | span-2          | "{""@timestamp"":""2024-05-10T00:01:10.000Z"",""attributes"":{""cpu"":""cpu0"",""state"":""busy""},""metric_name"":""cpu_time"",""span_id"":""span-2"",""trace_id"":""trace-busy-cpu0-cpu"",""value"":8.1}"
 2024-05-10T00:00:10.000Z | cpu_time            | 1.7          | trace-idle-cpu0-cpu  | span-1          | "{""@timestamp"":""2024-05-10T00:00:10.000Z"",""attributes"":{""cpu"":""cpu0"",""state"":""idle""},""metric_name"":""cpu_time"",""span_id"":""span-1"",""trace_id"":""trace-idle-cpu0-cpu"",""value"":1.7}"
@@ -147,11 +158,12 @@ TS metrics-cpu | STATS AVG(cpu_time) WHERE memory_usage > 400
 // A filter on dimensions before STATS selects the exemplars of the filtered series.
 dimensionFilter
 required_capability: exemplars_setting_release
+required_capability: exemplars_exemplar_source_column
 SET exemplars=true\;
 TS metrics-cpu | WHERE attributes.state == "idle" | STATS AVG(cpu_time) BY attributes.cpu
 ;
 
-@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | _source:_source
+@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | exemplar_source:_source
 2024-05-10T00:02:20.000Z | cpu_time            | 2.9          | trace-idle-cpu1-cpu  | span-5          | "{""@timestamp"":""2024-05-10T00:02:20.000Z"",""attributes"":{""cpu"":""cpu1"",""state"":""idle""},""metric_name"":""cpu_time"",""span_id"":""span-5"",""trace_id"":""trace-idle-cpu1-cpu"",""value"":2.9}"
 2024-05-10T00:00:10.000Z | cpu_time            | 1.7          | trace-idle-cpu0-cpu  | span-1          | "{""@timestamp"":""2024-05-10T00:00:10.000Z"",""attributes"":{""cpu"":""cpu0"",""state"":""idle""},""metric_name"":""cpu_time"",""span_id"":""span-1"",""trace_id"":""trace-idle-cpu0-cpu"",""value"":1.7}"
 ;
@@ -159,11 +171,12 @@ TS metrics-cpu | WHERE attributes.state == "idle" | STATS AVG(cpu_time) BY attri
 // Dimensions in passthrough objects can be referred to by their short name too, as the exemplar data streams have both.
 dimensionFilterByAlias
 required_capability: exemplars_setting_release
+required_capability: exemplars_exemplar_source_column
 SET exemplars=true\;
 TS metrics-cpu | WHERE state == "idle" | WHERE cpu == "cpu1" | STATS AVG(cpu_time)
 ;
 
-@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | _source:_source
+@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | exemplar_source:_source
 2024-05-10T00:02:20.000Z | cpu_time            | 2.9          | trace-idle-cpu1-cpu  | span-5          | "{""@timestamp"":""2024-05-10T00:02:20.000Z"",""attributes"":{""cpu"":""cpu1"",""state"":""idle""},""metric_name"":""cpu_time"",""span_id"":""span-5"",""trace_id"":""trace-idle-cpu1-cpu"",""value"":2.9}"
 ;
 
@@ -171,21 +184,23 @@ TS metrics-cpu | WHERE state == "idle" | WHERE cpu == "cpu1" | STATS AVG(cpu_tim
 // selects no series.
 dimensionFilterOnUnmappedField
 required_capability: exemplars_setting_release
+required_capability: exemplars_exemplar_source_column
 SET exemplars=true\;
 TS metrics-cpu | WHERE attributes.unmapped == "idle" | STATS AVG(cpu_time)
 ;
 
-@timestamp:date | metric_name:keyword | value:double | trace_id:keyword | span_id:keyword | _source:_source
+@timestamp:date | metric_name:keyword | value:double | trace_id:keyword | span_id:keyword | exemplar_source:_source
 ;
 
 // ... unless the filter accepts a missing value.
 dimensionFilterOnUnmappedFieldAcceptingNull
 required_capability: exemplars_setting_release
+required_capability: exemplars_exemplar_source_column
 SET exemplars=true\;
 TS metrics-cpu | WHERE attributes.unmapped IS NULL | STATS AVG(cpu_time) BY attributes.cpu
 ;
 
-@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | _source:_source
+@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | exemplar_source:_source
 2024-05-10T00:02:20.000Z | cpu_time            | 2.9          | trace-idle-cpu1-cpu  | span-5          | "{""@timestamp"":""2024-05-10T00:02:20.000Z"",""attributes"":{""cpu"":""cpu1"",""state"":""idle""},""metric_name"":""cpu_time"",""span_id"":""span-5"",""trace_id"":""trace-idle-cpu1-cpu"",""value"":2.9}"
 2024-05-10T00:01:10.000Z | cpu_time            | 8.1          | trace-busy-cpu0-cpu  | span-2          | "{""@timestamp"":""2024-05-10T00:01:10.000Z"",""attributes"":{""cpu"":""cpu0"",""state"":""busy""},""metric_name"":""cpu_time"",""span_id"":""span-2"",""trace_id"":""trace-busy-cpu0-cpu"",""value"":8.1}"
 2024-05-10T00:00:10.000Z | cpu_time            | 1.7          | trace-idle-cpu0-cpu  | span-1          | "{""@timestamp"":""2024-05-10T00:00:10.000Z"",""attributes"":{""cpu"":""cpu0"",""state"":""idle""},""metric_name"":""cpu_time"",""span_id"":""span-1"",""trace_id"":""trace-idle-cpu0-cpu"",""value"":1.7}"
@@ -193,11 +208,12 @@ TS metrics-cpu | WHERE attributes.unmapped IS NULL | STATS AVG(cpu_time) BY attr
 
 timestampFilter
 required_capability: exemplars_setting_release
+required_capability: exemplars_exemplar_source_column
 SET exemplars=true\;
 TS metrics-cpu | WHERE @timestamp >= "2024-05-10T00:01:00.000Z" | STATS AVG(cpu_time)
 ;
 
-@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | _source:_source
+@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | exemplar_source:_source
 2024-05-10T00:02:20.000Z | cpu_time            | 2.9          | trace-idle-cpu1-cpu  | span-5          | "{""@timestamp"":""2024-05-10T00:02:20.000Z"",""attributes"":{""cpu"":""cpu1"",""state"":""idle""},""metric_name"":""cpu_time"",""span_id"":""span-5"",""trace_id"":""trace-idle-cpu1-cpu"",""value"":2.9}"
 2024-05-10T00:01:10.000Z | cpu_time            | 8.1          | trace-busy-cpu0-cpu  | span-2          | "{""@timestamp"":""2024-05-10T00:01:10.000Z"",""attributes"":{""cpu"":""cpu0"",""state"":""busy""},""metric_name"":""cpu_time"",""span_id"":""span-2"",""trace_id"":""trace-busy-cpu0-cpu"",""value"":8.1}"
 ;
@@ -206,11 +222,12 @@ TS metrics-cpu | WHERE @timestamp >= "2024-05-10T00:01:00.000Z" | STATS AVG(cpu_
 // value 1.7 is selected although the metrics query only aggregates samples with cpu_time > 2.
 metricValueFilterIsNotApplied
 required_capability: exemplars_setting_release
+required_capability: exemplars_exemplar_source_column
 SET exemplars=true\;
 TS metrics-cpu | WHERE attributes.state == "idle" AND cpu_time > 2 | STATS AVG(cpu_time)
 ;
 
-@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | _source:_source
+@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | exemplar_source:_source
 2024-05-10T00:02:20.000Z | cpu_time            | 2.9          | trace-idle-cpu1-cpu  | span-5          | "{""@timestamp"":""2024-05-10T00:02:20.000Z"",""attributes"":{""cpu"":""cpu1"",""state"":""idle""},""metric_name"":""cpu_time"",""span_id"":""span-5"",""trace_id"":""trace-idle-cpu1-cpu"",""value"":2.9}"
 2024-05-10T00:00:10.000Z | cpu_time            | 1.7          | trace-idle-cpu0-cpu  | span-1          | "{""@timestamp"":""2024-05-10T00:00:10.000Z"",""attributes"":{""cpu"":""cpu0"",""state"":""idle""},""metric_name"":""cpu_time"",""span_id"":""span-1"",""trace_id"":""trace-idle-cpu0-cpu"",""value"":1.7}"
 ;
@@ -218,11 +235,12 @@ TS metrics-cpu | WHERE attributes.state == "idle" AND cpu_time > 2 | STATS AVG(c
 // A disjunction is applied or dropped as a whole, so a dimension filter in a disjunction with a metric value filter is dropped too.
 disjunctionWithMetricValueFilterIsNotApplied
 required_capability: exemplars_setting_release
+required_capability: exemplars_exemplar_source_column
 SET exemplars=true\;
 TS metrics-cpu | WHERE attributes.state == "busy" OR cpu_time < 2 | STATS AVG(cpu_time)
 ;
 
-@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | _source:_source
+@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | exemplar_source:_source
 2024-05-10T00:02:20.000Z | cpu_time            | 2.9          | trace-idle-cpu1-cpu  | span-5          | "{""@timestamp"":""2024-05-10T00:02:20.000Z"",""attributes"":{""cpu"":""cpu1"",""state"":""idle""},""metric_name"":""cpu_time"",""span_id"":""span-5"",""trace_id"":""trace-idle-cpu1-cpu"",""value"":2.9}"
 2024-05-10T00:01:10.000Z | cpu_time            | 8.1          | trace-busy-cpu0-cpu  | span-2          | "{""@timestamp"":""2024-05-10T00:01:10.000Z"",""attributes"":{""cpu"":""cpu0"",""state"":""busy""},""metric_name"":""cpu_time"",""span_id"":""span-2"",""trace_id"":""trace-busy-cpu0-cpu"",""value"":8.1}"
 2024-05-10T00:00:10.000Z | cpu_time            | 1.7          | trace-idle-cpu0-cpu  | span-1          | "{""@timestamp"":""2024-05-10T00:00:10.000Z"",""attributes"":{""cpu"":""cpu0"",""state"":""idle""},""metric_name"":""cpu_time"",""span_id"":""span-1"",""trace_id"":""trace-idle-cpu0-cpu"",""value"":1.7}"
@@ -232,11 +250,12 @@ TS metrics-cpu | WHERE attributes.state == "busy" OR cpu_time < 2 | STATS AVG(cp
 // An exemplar belongs to exactly one metric, so excluding the samples with a memory_usage excludes the memory_usage exemplars.
 metricNullCheckFilterIsApplied
 required_capability: exemplars_setting_release
+required_capability: exemplars_exemplar_source_column
 SET exemplars=true\;
 TS metrics-cpu | WHERE TO_LONG(memory_usage) IS NULL AND attributes.state == "idle" | STATS AVG(cpu_time), MAX(memory_usage)
 ;
 
-@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | _source:_source
+@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | exemplar_source:_source
 2024-05-10T00:02:20.000Z | cpu_time            | 2.9          | trace-idle-cpu1-cpu  | span-5          | "{""@timestamp"":""2024-05-10T00:02:20.000Z"",""attributes"":{""cpu"":""cpu1"",""state"":""idle""},""metric_name"":""cpu_time"",""span_id"":""span-5"",""trace_id"":""trace-idle-cpu1-cpu"",""value"":2.9}"
 2024-05-10T00:00:10.000Z | cpu_time            | 1.7          | trace-idle-cpu0-cpu  | span-1          | "{""@timestamp"":""2024-05-10T00:00:10.000Z"",""attributes"":{""cpu"":""cpu0"",""state"":""idle""},""metric_name"":""cpu_time"",""span_id"":""span-1"",""trace_id"":""trace-idle-cpu0-cpu"",""value"":1.7}"
 ;
@@ -244,11 +263,12 @@ TS metrics-cpu | WHERE TO_LONG(memory_usage) IS NULL AND attributes.state == "id
 // Requiring one of the aggregated metrics excludes the exemplars of the other ones.
 metricNotNullCheckFilterIsApplied
 required_capability: exemplars_setting_release
+required_capability: exemplars_exemplar_source_column
 SET exemplars=true\;
 TS metrics-cpu | WHERE cpu_time IS NOT NULL | STATS AVG(cpu_time), MAX(memory_usage)
 ;
 
-@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | _source:_source
+@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | exemplar_source:_source
 2024-05-10T00:02:20.000Z | cpu_time            | 2.9          | trace-idle-cpu1-cpu  | span-5          | "{""@timestamp"":""2024-05-10T00:02:20.000Z"",""attributes"":{""cpu"":""cpu1"",""state"":""idle""},""metric_name"":""cpu_time"",""span_id"":""span-5"",""trace_id"":""trace-idle-cpu1-cpu"",""value"":2.9}"
 2024-05-10T00:01:10.000Z | cpu_time            | 8.1          | trace-busy-cpu0-cpu  | span-2          | "{""@timestamp"":""2024-05-10T00:01:10.000Z"",""attributes"":{""cpu"":""cpu0"",""state"":""busy""},""metric_name"":""cpu_time"",""span_id"":""span-2"",""trace_id"":""trace-busy-cpu0-cpu"",""value"":8.1}"
 2024-05-10T00:00:10.000Z | cpu_time            | 1.7          | trace-idle-cpu0-cpu  | span-1          | "{""@timestamp"":""2024-05-10T00:00:10.000Z"",""attributes"":{""cpu"":""cpu0"",""state"":""idle""},""metric_name"":""cpu_time"",""span_id"":""span-1"",""trace_id"":""trace-idle-cpu0-cpu"",""value"":1.7}"
@@ -256,21 +276,23 @@ TS metrics-cpu | WHERE cpu_time IS NOT NULL | STATS AVG(cpu_time), MAX(memory_us
 
 metricNotNullCheckOnOtherMetricSelectsNothing
 required_capability: exemplars_setting_release
+required_capability: exemplars_exemplar_source_column
 SET exemplars=true\;
 TS metrics-cpu | WHERE memory_usage IS NOT NULL | STATS AVG(cpu_time)
 ;
 
-@timestamp:date | metric_name:keyword | value:double | trace_id:keyword | span_id:keyword | _source:_source
+@timestamp:date | metric_name:keyword | value:double | trace_id:keyword | span_id:keyword | exemplar_source:_source
 ;
 
 // A filter on a value computed by EVAL cannot be evaluated on the exemplars and is not applied.
 filterOnEvalIsNotApplied
 required_capability: exemplars_setting_release
+required_capability: exemplars_exemplar_source_column
 SET exemplars=true\;
 TS metrics-cpu | EVAL busy = attributes.state == "busy" | WHERE busy | STATS AVG(cpu_time)
 ;
 
-@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | _source:_source
+@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | exemplar_source:_source
 2024-05-10T00:02:20.000Z | cpu_time            | 2.9          | trace-idle-cpu1-cpu  | span-5          | "{""@timestamp"":""2024-05-10T00:02:20.000Z"",""attributes"":{""cpu"":""cpu1"",""state"":""idle""},""metric_name"":""cpu_time"",""span_id"":""span-5"",""trace_id"":""trace-idle-cpu1-cpu"",""value"":2.9}"
 2024-05-10T00:01:10.000Z | cpu_time            | 8.1          | trace-busy-cpu0-cpu  | span-2          | "{""@timestamp"":""2024-05-10T00:01:10.000Z"",""attributes"":{""cpu"":""cpu0"",""state"":""busy""},""metric_name"":""cpu_time"",""span_id"":""span-2"",""trace_id"":""trace-busy-cpu0-cpu"",""value"":8.1}"
 2024-05-10T00:00:10.000Z | cpu_time            | 1.7          | trace-idle-cpu0-cpu  | span-1          | "{""@timestamp"":""2024-05-10T00:00:10.000Z"",""attributes"":{""cpu"":""cpu0"",""state"":""idle""},""metric_name"":""cpu_time"",""span_id"":""span-1"",""trace_id"":""trace-idle-cpu0-cpu"",""value"":1.7}"
@@ -279,11 +301,12 @@ TS metrics-cpu | EVAL busy = attributes.state == "busy" | WHERE busy | STATS AVG
 // A filter after STATS applies to the aggregated result, even on a grouping dimension, and is not applied to the exemplars.
 filterAfterStatsIsNotApplied
 required_capability: exemplars_setting_release
+required_capability: exemplars_exemplar_source_column
 SET exemplars=true\;
 TS metrics-cpu | STATS AVG(cpu_time) BY attributes.cpu | WHERE attributes.cpu == "cpu1"
 ;
 
-@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | _source:_source
+@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | exemplar_source:_source
 2024-05-10T00:02:20.000Z | cpu_time            | 2.9          | trace-idle-cpu1-cpu  | span-5          | "{""@timestamp"":""2024-05-10T00:02:20.000Z"",""attributes"":{""cpu"":""cpu1"",""state"":""idle""},""metric_name"":""cpu_time"",""span_id"":""span-5"",""trace_id"":""trace-idle-cpu1-cpu"",""value"":2.9}"
 2024-05-10T00:01:10.000Z | cpu_time            | 8.1          | trace-busy-cpu0-cpu  | span-2          | "{""@timestamp"":""2024-05-10T00:01:10.000Z"",""attributes"":{""cpu"":""cpu0"",""state"":""busy""},""metric_name"":""cpu_time"",""span_id"":""span-2"",""trace_id"":""trace-busy-cpu0-cpu"",""value"":8.1}"
 2024-05-10T00:00:10.000Z | cpu_time            | 1.7          | trace-idle-cpu0-cpu  | span-1          | "{""@timestamp"":""2024-05-10T00:00:10.000Z"",""attributes"":{""cpu"":""cpu0"",""state"":""idle""},""metric_name"":""cpu_time"",""span_id"":""span-1"",""trace_id"":""trace-idle-cpu0-cpu"",""value"":1.7}"
@@ -293,11 +316,12 @@ TS metrics-cpu | STATS AVG(cpu_time) BY attributes.cpu | WHERE attributes.cpu ==
 // memory_usage exemplar are selected, not the busy cpu_time or the idle memory_usage ones.
 aggregateFilters
 required_capability: exemplars_setting_release
+required_capability: exemplars_exemplar_source_column
 SET exemplars=true\;
 TS metrics-cpu | STATS AVG(cpu_time) WHERE attributes.state == "idle", MAX(memory_usage) WHERE attributes.state == "busy"
 ;
 
-@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | _source:_source
+@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | exemplar_source:_source
 2024-05-10T00:03:10.000Z | memory_usage        | 420.0        | trace-busy-cpu1-mem  | span-7          | "{""@timestamp"":""2024-05-10T00:03:10.000Z"",""attributes"":{""cpu"":""cpu1"",""state"":""busy""},""metric_name"":""memory_usage"",""span_id"":""span-7"",""trace_id"":""trace-busy-cpu1-mem"",""value"":420.0}"
 2024-05-10T00:02:20.000Z | cpu_time            | 2.9          | trace-idle-cpu1-cpu  | span-5          | "{""@timestamp"":""2024-05-10T00:02:20.000Z"",""attributes"":{""cpu"":""cpu1"",""state"":""idle""},""metric_name"":""cpu_time"",""span_id"":""span-5"",""trace_id"":""trace-idle-cpu1-cpu"",""value"":2.9}"
 2024-05-10T00:00:10.000Z | cpu_time            | 1.7          | trace-idle-cpu0-cpu  | span-1          | "{""@timestamp"":""2024-05-10T00:00:10.000Z"",""attributes"":{""cpu"":""cpu0"",""state"":""idle""},""metric_name"":""cpu_time"",""span_id"":""span-1"",""trace_id"":""trace-idle-cpu0-cpu"",""value"":1.7}"
@@ -306,11 +330,12 @@ TS metrics-cpu | STATS AVG(cpu_time) WHERE attributes.state == "idle", MAX(memor
 // A WHERE before STATS applies to all metrics, on top of the filters of the aggregate functions.
 aggregateFiltersAndSharedFilter
 required_capability: exemplars_setting_release
+required_capability: exemplars_exemplar_source_column
 SET exemplars=true\;
 TS metrics-cpu | WHERE attributes.cpu == "cpu1" | STATS AVG(cpu_time) WHERE attributes.state == "idle", MAX(memory_usage) WHERE attributes.state == "busy"
 ;
 
-@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | _source:_source
+@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | exemplar_source:_source
 2024-05-10T00:03:10.000Z | memory_usage        | 420.0        | trace-busy-cpu1-mem  | span-7          | "{""@timestamp"":""2024-05-10T00:03:10.000Z"",""attributes"":{""cpu"":""cpu1"",""state"":""busy""},""metric_name"":""memory_usage"",""span_id"":""span-7"",""trace_id"":""trace-busy-cpu1-mem"",""value"":420.0}"
 2024-05-10T00:02:20.000Z | cpu_time            | 2.9          | trace-idle-cpu1-cpu  | span-5          | "{""@timestamp"":""2024-05-10T00:02:20.000Z"",""attributes"":{""cpu"":""cpu1"",""state"":""idle""},""metric_name"":""cpu_time"",""span_id"":""span-5"",""trace_id"":""trace-idle-cpu1-cpu"",""value"":2.9}"
 ;
@@ -318,11 +343,12 @@ TS metrics-cpu | WHERE attributes.cpu == "cpu1" | STATS AVG(cpu_time) WHERE attr
 // Without an outer aggregation, the time series aggregate functions aggregate each time series on their own, under their filters.
 overTimeAggregationsWithoutOuterAggregation
 required_capability: exemplars_setting_release
+required_capability: exemplars_exemplar_source_column
 SET exemplars=true\;
 TS metrics-cpu | WHERE attributes.cpu == "cpu1" | STATS MAX_OVER_TIME(cpu_time) WHERE attributes.state == "idle", LAST_OVER_TIME(memory_usage) WHERE attributes.state == "busy"
 ;
 
-@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | _source:_source
+@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | exemplar_source:_source
 2024-05-10T00:03:10.000Z | memory_usage        | 420.0        | trace-busy-cpu1-mem  | span-7          | "{""@timestamp"":""2024-05-10T00:03:10.000Z"",""attributes"":{""cpu"":""cpu1"",""state"":""busy""},""metric_name"":""memory_usage"",""span_id"":""span-7"",""trace_id"":""trace-busy-cpu1-mem"",""value"":420.0}"
 2024-05-10T00:02:20.000Z | cpu_time            | 2.9          | trace-idle-cpu1-cpu  | span-5          | "{""@timestamp"":""2024-05-10T00:02:20.000Z"",""attributes"":{""cpu"":""cpu1"",""state"":""idle""},""metric_name"":""cpu_time"",""span_id"":""span-5"",""trace_id"":""trace-idle-cpu1-cpu"",""value"":2.9}"
 ;
@@ -331,11 +357,12 @@ TS metrics-cpu | WHERE attributes.cpu == "cpu1" | STATS MAX_OVER_TIME(cpu_time) 
 // one is explicit (MAX_OVER_TIME) or implicit (AVG(memory_usage) aggregates LAST_OVER_TIME(memory_usage)).
 overTimeAggregationInOuterAggregation
 required_capability: exemplars_setting_release
+required_capability: exemplars_exemplar_source_column
 SET exemplars=true\;
 TS metrics-cpu | WHERE attributes.state == "idle" | STATS MAX(MAX_OVER_TIME(cpu_time)) WHERE attributes.cpu == "cpu0", AVG(memory_usage) BY attributes.cpu
 ;
 
-@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | _source:_source
+@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | exemplar_source:_source
 2024-05-10T00:04:10.000Z | memory_usage        | 105.0        | trace-idle-cpu0-mem  | span-9          | "{""@timestamp"":""2024-05-10T00:04:10.000Z"",""attributes"":{""cpu"":""cpu0"",""state"":""idle""},""metric_name"":""memory_usage"",""span_id"":""span-9"",""trace_id"":""trace-idle-cpu0-mem"",""value"":105.0}"
 2024-05-10T00:02:10.000Z | memory_usage        | 310.0        | trace-idle-cpu1-mem  | span-4          | "{""@timestamp"":""2024-05-10T00:02:10.000Z"",""attributes"":{""cpu"":""cpu1"",""state"":""idle""},""metric_name"":""memory_usage"",""span_id"":""span-4"",""trace_id"":""trace-idle-cpu1-mem"",""value"":310.0}"
 2024-05-10T00:00:10.000Z | cpu_time            | 1.7          | trace-idle-cpu0-cpu  | span-1          | "{""@timestamp"":""2024-05-10T00:00:10.000Z"",""attributes"":{""cpu"":""cpu0"",""state"":""idle""},""metric_name"":""cpu_time"",""span_id"":""span-1"",""trace_id"":""trace-idle-cpu0-cpu"",""value"":1.7}"
@@ -344,11 +371,12 @@ TS metrics-cpu | WHERE attributes.state == "idle" | STATS MAX(MAX_OVER_TIME(cpu_
 // Everything after STATS processes the aggregated result, which is never computed.
 everythingAfterStatsIsIgnored
 required_capability: exemplars_setting_release
+required_capability: exemplars_exemplar_source_column
 SET exemplars=true\;
 TS metrics-cpu | STATS avg = AVG(cpu_time) BY attributes.cpu | KEEP avg | SORT avg | LIMIT 1
 ;
 
-@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | _source:_source
+@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | exemplar_source:_source
 2024-05-10T00:02:20.000Z | cpu_time            | 2.9          | trace-idle-cpu1-cpu  | span-5          | "{""@timestamp"":""2024-05-10T00:02:20.000Z"",""attributes"":{""cpu"":""cpu1"",""state"":""idle""},""metric_name"":""cpu_time"",""span_id"":""span-5"",""trace_id"":""trace-idle-cpu1-cpu"",""value"":2.9}"
 2024-05-10T00:01:10.000Z | cpu_time            | 8.1          | trace-busy-cpu0-cpu  | span-2          | "{""@timestamp"":""2024-05-10T00:01:10.000Z"",""attributes"":{""cpu"":""cpu0"",""state"":""busy""},""metric_name"":""cpu_time"",""span_id"":""span-2"",""trace_id"":""trace-busy-cpu0-cpu"",""value"":8.1}"
 2024-05-10T00:00:10.000Z | cpu_time            | 1.7          | trace-idle-cpu0-cpu  | span-1          | "{""@timestamp"":""2024-05-10T00:00:10.000Z"",""attributes"":{""cpu"":""cpu0"",""state"":""idle""},""metric_name"":""cpu_time"",""span_id"":""span-1"",""trace_id"":""trace-idle-cpu0-cpu"",""value"":1.7}"
@@ -358,12 +386,13 @@ TS metrics-cpu | STATS avg = AVG(cpu_time) BY attributes.cpu | KEEP avg | SORT a
 // plain double like for any other metric.
 exponentialHistogramMetric
 required_capability: exemplars_setting_release
+required_capability: exemplars_exemplar_source_column
 required_capability: exponential_histogram_tech_preview
 SET exemplars=true\;
 TS metrics-cpu | STATS p95 = PERCENTILE(LAST_OVER_TIME(request_duration), 95) BY attributes.cpu
 ;
 
-@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | _source:_source
+@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | exemplar_source:_source
 2024-05-10T00:03:20.000Z | request_duration    | 38.0         | trace-busy-cpu1-dur  | span-8          | "{""@timestamp"":""2024-05-10T00:03:20.000Z"",""attributes"":{""cpu"":""cpu1"",""state"":""busy""},""metric_name"":""request_duration"",""span_id"":""span-8"",""trace_id"":""trace-busy-cpu1-dur"",""value"":38.0}"
 2024-05-10T00:02:30.000Z | request_duration    | 9.5          | trace-idle-cpu1-dur  | span-6          | "{""@timestamp"":""2024-05-10T00:02:30.000Z"",""attributes"":{""cpu"":""cpu1"",""state"":""idle""},""metric_name"":""request_duration"",""span_id"":""span-6"",""trace_id"":""trace-idle-cpu1-dur"",""value"":9.5}"
 2024-05-10T00:01:20.000Z | request_duration    | 47.5         | trace-busy-cpu0-dur  | span-3          | "{""@timestamp"":""2024-05-10T00:01:20.000Z"",""attributes"":{""cpu"":""cpu0"",""state"":""busy""},""metric_name"":""request_duration"",""span_id"":""span-3"",""trace_id"":""trace-busy-cpu0-dur"",""value"":47.5}"
@@ -371,12 +400,13 @@ TS metrics-cpu | STATS p95 = PERCENTILE(LAST_OVER_TIME(request_duration), 95) BY
 
 exponentialHistogramAndGaugeMetrics
 required_capability: exemplars_setting_release
+required_capability: exemplars_exemplar_source_column
 required_capability: exponential_histogram_tech_preview
 SET exemplars=true\;
 TS metrics-cpu | STATS AVG(cpu_time), MAX(MAX_OVER_TIME(metrics.request_duration)) BY attributes.cpu
 ;
 
-@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | _source:_source
+@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | exemplar_source:_source
 2024-05-10T00:03:20.000Z | request_duration    | 38.0         | trace-busy-cpu1-dur  | span-8          | "{""@timestamp"":""2024-05-10T00:03:20.000Z"",""attributes"":{""cpu"":""cpu1"",""state"":""busy""},""metric_name"":""request_duration"",""span_id"":""span-8"",""trace_id"":""trace-busy-cpu1-dur"",""value"":38.0}"
 2024-05-10T00:02:30.000Z | request_duration    | 9.5          | trace-idle-cpu1-dur  | span-6          | "{""@timestamp"":""2024-05-10T00:02:30.000Z"",""attributes"":{""cpu"":""cpu1"",""state"":""idle""},""metric_name"":""request_duration"",""span_id"":""span-6"",""trace_id"":""trace-idle-cpu1-dur"",""value"":9.5}"
 2024-05-10T00:02:20.000Z | cpu_time            | 2.9          | trace-idle-cpu1-cpu  | span-5          | "{""@timestamp"":""2024-05-10T00:02:20.000Z"",""attributes"":{""cpu"":""cpu1"",""state"":""idle""},""metric_name"":""cpu_time"",""span_id"":""span-5"",""trace_id"":""trace-idle-cpu1-cpu"",""value"":2.9}"
@@ -388,12 +418,13 @@ TS metrics-cpu | STATS AVG(cpu_time), MAX(MAX_OVER_TIME(metrics.request_duration
 // PROMQL metrics queries select the exemplars of the metrics of their selectors.
 promqlMetricsQuery
 required_capability: exemplars_setting_release
+required_capability: exemplars_exemplar_source_column
 required_capability: promql_command_v0
 SET exemplars=true\;
 PROMQL index=metrics-cpu start="2024-05-10T00:00:00.000Z" end="2024-05-10T00:05:00.000Z" step=1m (avg(avg_over_time(cpu_time[1m])))
 ;
 
-@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | _source:_source
+@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | exemplar_source:_source
 2024-05-10T00:02:20.000Z | cpu_time            | 2.9          | trace-idle-cpu1-cpu  | span-5          | "{""@timestamp"":""2024-05-10T00:02:20.000Z"",""attributes"":{""cpu"":""cpu1"",""state"":""idle""},""metric_name"":""cpu_time"",""span_id"":""span-5"",""trace_id"":""trace-idle-cpu1-cpu"",""value"":2.9}"
 2024-05-10T00:01:10.000Z | cpu_time            | 8.1          | trace-busy-cpu0-cpu  | span-2          | "{""@timestamp"":""2024-05-10T00:01:10.000Z"",""attributes"":{""cpu"":""cpu0"",""state"":""busy""},""metric_name"":""cpu_time"",""span_id"":""span-2"",""trace_id"":""trace-busy-cpu0-cpu"",""value"":8.1}"
 2024-05-10T00:00:10.000Z | cpu_time            | 1.7          | trace-idle-cpu0-cpu  | span-1          | "{""@timestamp"":""2024-05-10T00:00:10.000Z"",""attributes"":{""cpu"":""cpu0"",""state"":""idle""},""metric_name"":""cpu_time"",""span_id"":""span-1"",""trace_id"":""trace-idle-cpu0-cpu"",""value"":1.7}"
@@ -403,12 +434,13 @@ PROMQL index=metrics-cpu start="2024-05-10T00:00:00.000Z" end="2024-05-10T00:05:
 // series aggregation (same labels, no vector matching) ...
 promqlBinaryOperation
 required_capability: exemplars_setting_release
+required_capability: exemplars_exemplar_source_column
 required_capability: promql_command_v0
 SET exemplars=true\;
 PROMQL index=metrics-cpu start="2024-05-10T00:00:00.000Z" end="2024-05-10T00:05:00.000Z" step=1m (sum by (attributes.cpu) (avg_over_time(cpu_time[1m])) / sum by (attributes.cpu) (avg_over_time(memory_usage[1m])))
 ;
 
-@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | _source:_source
+@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | exemplar_source:_source
 2024-05-10T00:04:10.000Z | memory_usage        | 105.0        | trace-idle-cpu0-mem  | span-9          | "{""@timestamp"":""2024-05-10T00:04:10.000Z"",""attributes"":{""cpu"":""cpu0"",""state"":""idle""},""metric_name"":""memory_usage"",""span_id"":""span-9"",""trace_id"":""trace-idle-cpu0-mem"",""value"":105.0}"
 2024-05-10T00:03:10.000Z | memory_usage        | 420.0        | trace-busy-cpu1-mem  | span-7          | "{""@timestamp"":""2024-05-10T00:03:10.000Z"",""attributes"":{""cpu"":""cpu1"",""state"":""busy""},""metric_name"":""memory_usage"",""span_id"":""span-7"",""trace_id"":""trace-busy-cpu1-mem"",""value"":420.0}"
 2024-05-10T00:02:20.000Z | cpu_time            | 2.9          | trace-idle-cpu1-cpu  | span-5          | "{""@timestamp"":""2024-05-10T00:02:20.000Z"",""attributes"":{""cpu"":""cpu1"",""state"":""idle""},""metric_name"":""cpu_time"",""span_id"":""span-5"",""trace_id"":""trace-idle-cpu1-cpu"",""value"":2.9}"
@@ -420,12 +452,13 @@ PROMQL index=metrics-cpu start="2024-05-10T00:00:00.000Z" end="2024-05-10T00:05:
 // ... or to two separate ones joined by explicit vector matching.
 promqlBinaryOperationWithVectorMatching
 required_capability: exemplars_setting_release
+required_capability: exemplars_exemplar_source_column
 required_capability: promql_command_v0
 SET exemplars=true\;
 PROMQL index=metrics-cpu start="2024-05-10T00:00:00.000Z" end="2024-05-10T00:05:00.000Z" step=1m (sum by (attributes.cpu) (avg_over_time(cpu_time[1m])) / on (attributes.cpu) sum by (attributes.cpu) (avg_over_time(memory_usage[1m])))
 ;
 
-@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | _source:_source
+@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | exemplar_source:_source
 2024-05-10T00:04:10.000Z | memory_usage        | 105.0        | trace-idle-cpu0-mem  | span-9          | "{""@timestamp"":""2024-05-10T00:04:10.000Z"",""attributes"":{""cpu"":""cpu0"",""state"":""idle""},""metric_name"":""memory_usage"",""span_id"":""span-9"",""trace_id"":""trace-idle-cpu0-mem"",""value"":105.0}"
 2024-05-10T00:03:10.000Z | memory_usage        | 420.0        | trace-busy-cpu1-mem  | span-7          | "{""@timestamp"":""2024-05-10T00:03:10.000Z"",""attributes"":{""cpu"":""cpu1"",""state"":""busy""},""metric_name"":""memory_usage"",""span_id"":""span-7"",""trace_id"":""trace-busy-cpu1-mem"",""value"":420.0}"
 2024-05-10T00:02:20.000Z | cpu_time            | 2.9          | trace-idle-cpu1-cpu  | span-5          | "{""@timestamp"":""2024-05-10T00:02:20.000Z"",""attributes"":{""cpu"":""cpu1"",""state"":""idle""},""metric_name"":""cpu_time"",""span_id"":""span-5"",""trace_id"":""trace-idle-cpu1-cpu"",""value"":2.9}"
@@ -438,12 +471,13 @@ PROMQL index=metrics-cpu start="2024-05-10T00:00:00.000Z" end="2024-05-10T00:05:
 // the range of the selector to the end.
 promqlLabelMatcherAndTimeRange
 required_capability: exemplars_setting_release
+required_capability: exemplars_exemplar_source_column
 required_capability: promql_command_v0
 SET exemplars=true\;
 PROMQL index=metrics-cpu start="2024-05-10T00:00:00.000Z" end="2024-05-10T00:02:00.000Z" step=1m (avg(avg_over_time(cpu_time{attributes.state="idle"}[1m])))
 ;
 
-@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | _source:_source
+@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | exemplar_source:_source
 2024-05-10T00:00:10.000Z | cpu_time            | 1.7          | trace-idle-cpu0-cpu  | span-1          | "{""@timestamp"":""2024-05-10T00:00:10.000Z"",""attributes"":{""cpu"":""cpu0"",""state"":""idle""},""metric_name"":""cpu_time"",""span_id"":""span-1"",""trace_id"":""trace-idle-cpu0-cpu"",""value"":1.7}"
 ;
 
@@ -451,23 +485,25 @@ PROMQL index=metrics-cpu start="2024-05-10T00:00:00.000Z" end="2024-05-10T00:02:
 // label matches as the empty string: a matcher that rejects the empty string selects nothing ...
 promqlLabelMatcherOnUnmappedLabel
 required_capability: exemplars_setting_release
+required_capability: exemplars_exemplar_source_column
 required_capability: promql_command_v0
 SET exemplars=true\;
 PROMQL index=metrics-cpu step=1m (avg(cpu_time{attributes.unmapped!=""}))
 ;
 
-@timestamp:date | metric_name:keyword | value:double | trace_id:keyword | span_id:keyword | _source:_source
+@timestamp:date | metric_name:keyword | value:double | trace_id:keyword | span_id:keyword | exemplar_source:_source
 ;
 
 // ... and one that accepts it selects the exemplars of every series.
 promqlLabelMatcherOnUnmappedLabelAcceptingEmpty
 required_capability: exemplars_setting_release
+required_capability: exemplars_exemplar_source_column
 required_capability: promql_command_v0
 SET exemplars=true\;
 PROMQL index=metrics-cpu step=1m (avg(cpu_time{attributes.unmapped!="busy"}))
 ;
 
-@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | _source:_source
+@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | exemplar_source:_source
 2024-05-10T00:02:20.000Z | cpu_time            | 2.9          | trace-idle-cpu1-cpu  | span-5          | "{""@timestamp"":""2024-05-10T00:02:20.000Z"",""attributes"":{""cpu"":""cpu1"",""state"":""idle""},""metric_name"":""cpu_time"",""span_id"":""span-5"",""trace_id"":""trace-idle-cpu1-cpu"",""value"":2.9}"
 2024-05-10T00:01:10.000Z | cpu_time            | 8.1          | trace-busy-cpu0-cpu  | span-2          | "{""@timestamp"":""2024-05-10T00:01:10.000Z"",""attributes"":{""cpu"":""cpu0"",""state"":""busy""},""metric_name"":""cpu_time"",""span_id"":""span-2"",""trace_id"":""trace-busy-cpu0-cpu"",""value"":8.1}"
 2024-05-10T00:00:10.000Z | cpu_time            | 1.7          | trace-idle-cpu0-cpu  | span-1          | "{""@timestamp"":""2024-05-10T00:00:10.000Z"",""attributes"":{""cpu"":""cpu0"",""state"":""idle""},""metric_name"":""cpu_time"",""span_id"":""span-1"",""trace_id"":""trace-idle-cpu0-cpu"",""value"":1.7}"
@@ -477,12 +513,13 @@ PROMQL index=metrics-cpu step=1m (avg(cpu_time{attributes.unmapped!="busy"}))
 // translated to one shared time series aggregation ...
 promqlBinaryOperationWithLabelMatchers
 required_capability: exemplars_setting_release
+required_capability: exemplars_exemplar_source_column
 required_capability: promql_command_v0
 SET exemplars=true\;
 PROMQL index=metrics-cpu start="2024-05-10T00:00:00.000Z" end="2024-05-10T00:05:00.000Z" step=1m (sum by (attributes.cpu) (avg_over_time(cpu_time{attributes.state="idle"}[1m])) / sum by (attributes.cpu) (avg_over_time(memory_usage{attributes.state="busy"}[1m])))
 ;
 
-@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | _source:_source
+@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | exemplar_source:_source
 2024-05-10T00:03:10.000Z | memory_usage        | 420.0        | trace-busy-cpu1-mem  | span-7          | "{""@timestamp"":""2024-05-10T00:03:10.000Z"",""attributes"":{""cpu"":""cpu1"",""state"":""busy""},""metric_name"":""memory_usage"",""span_id"":""span-7"",""trace_id"":""trace-busy-cpu1-mem"",""value"":420.0}"
 2024-05-10T00:02:20.000Z | cpu_time            | 2.9          | trace-idle-cpu1-cpu  | span-5          | "{""@timestamp"":""2024-05-10T00:02:20.000Z"",""attributes"":{""cpu"":""cpu1"",""state"":""idle""},""metric_name"":""cpu_time"",""span_id"":""span-5"",""trace_id"":""trace-idle-cpu1-cpu"",""value"":2.9}"
 2024-05-10T00:00:10.000Z | cpu_time            | 1.7          | trace-idle-cpu0-cpu  | span-1          | "{""@timestamp"":""2024-05-10T00:00:10.000Z"",""attributes"":{""cpu"":""cpu0"",""state"":""idle""},""metric_name"":""cpu_time"",""span_id"":""span-1"",""trace_id"":""trace-idle-cpu0-cpu"",""value"":1.7}"
@@ -491,12 +528,13 @@ PROMQL index=metrics-cpu start="2024-05-10T00:00:00.000Z" end="2024-05-10T00:05:
 // ... or to two separate ones joined by explicit vector matching.
 promqlBinaryOperationWithVectorMatchingAndLabelMatchers
 required_capability: exemplars_setting_release
+required_capability: exemplars_exemplar_source_column
 required_capability: promql_command_v0
 SET exemplars=true\;
 PROMQL index=metrics-cpu start="2024-05-10T00:00:00.000Z" end="2024-05-10T00:05:00.000Z" step=1m (sum by (attributes.cpu) (avg_over_time(cpu_time{attributes.state="idle"}[1m])) / on (attributes.cpu) sum by (attributes.cpu) (avg_over_time(memory_usage{attributes.state="busy"}[1m])))
 ;
 
-@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | _source:_source
+@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | exemplar_source:_source
 2024-05-10T00:03:10.000Z | memory_usage        | 420.0        | trace-busy-cpu1-mem  | span-7          | "{""@timestamp"":""2024-05-10T00:03:10.000Z"",""attributes"":{""cpu"":""cpu1"",""state"":""busy""},""metric_name"":""memory_usage"",""span_id"":""span-7"",""trace_id"":""trace-busy-cpu1-mem"",""value"":420.0}"
 2024-05-10T00:02:20.000Z | cpu_time            | 2.9          | trace-idle-cpu1-cpu  | span-5          | "{""@timestamp"":""2024-05-10T00:02:20.000Z"",""attributes"":{""cpu"":""cpu1"",""state"":""idle""},""metric_name"":""cpu_time"",""span_id"":""span-5"",""trace_id"":""trace-idle-cpu1-cpu"",""value"":2.9}"
 2024-05-10T00:00:10.000Z | cpu_time            | 1.7          | trace-idle-cpu0-cpu  | span-1          | "{""@timestamp"":""2024-05-10T00:00:10.000Z"",""attributes"":{""cpu"":""cpu0"",""state"":""idle""},""metric_name"":""cpu_time"",""span_id"":""span-1"",""trace_id"":""trace-idle-cpu0-cpu"",""value"":1.7}"
@@ -504,13 +542,14 @@ PROMQL index=metrics-cpu start="2024-05-10T00:00:00.000Z" end="2024-05-10T00:05:
 
 exponentialHistogramPromqlMetricsQuery
 required_capability: exemplars_setting_release
+required_capability: exemplars_exemplar_source_column
 required_capability: promql_command_v0
 required_capability: promql_histogram_sum_count_avg
 SET exemplars=true\;
 PROMQL index=metrics-cpu start="2024-05-10T00:00:00.000Z" end="2024-05-10T00:05:00.000Z" step=1m (histogram_count(request_duration))
 ;
 
-@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | _source:_source
+@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | exemplar_source:_source
 2024-05-10T00:03:20.000Z | request_duration    | 38.0         | trace-busy-cpu1-dur  | span-8          | "{""@timestamp"":""2024-05-10T00:03:20.000Z"",""attributes"":{""cpu"":""cpu1"",""state"":""busy""},""metric_name"":""request_duration"",""span_id"":""span-8"",""trace_id"":""trace-busy-cpu1-dur"",""value"":38.0}"
 2024-05-10T00:02:30.000Z | request_duration    | 9.5          | trace-idle-cpu1-dur  | span-6          | "{""@timestamp"":""2024-05-10T00:02:30.000Z"",""attributes"":{""cpu"":""cpu1"",""state"":""idle""},""metric_name"":""request_duration"",""span_id"":""span-6"",""trace_id"":""trace-idle-cpu1-dur"",""value"":9.5}"
 2024-05-10T00:01:20.000Z | request_duration    | 47.5         | trace-busy-cpu0-dur  | span-3          | "{""@timestamp"":""2024-05-10T00:01:20.000Z"",""attributes"":{""cpu"":""cpu0"",""state"":""busy""},""metric_name"":""request_duration"",""span_id"":""span-3"",""trace_id"":""trace-busy-cpu0-dur"",""value"":47.5}"
@@ -520,30 +559,33 @@ PROMQL index=metrics-cpu start="2024-05-10T00:00:00.000Z" end="2024-05-10T00:05:
 // columns it cannot find in any mapping are nullified.
 exemplarsWithoutExemplarDataStream
 required_capability: exemplars_setting_release
+required_capability: exemplars_exemplar_source_column
 SET exemplars=true\;
 TS metrics-noexemplars | STATS AVG(cpu_time)
 ;
 
-@timestamp:null | metric_name:null | value:null | trace_id:null | span_id:null | _source:_source
+@timestamp:null | metric_name:null | value:null | trace_id:null | span_id:null | exemplar_source:_source
 ;
 
 metricsWithoutExemplarDataStreamWildcard
 required_capability: exemplars_setting_release
+required_capability: exemplars_exemplar_source_column
 SET exemplars=true\;
 TS metrics-noexemplars* | STATS AVG(cpu_time)
 ;
 
-@timestamp:null | metric_name:null | value:null | trace_id:null | span_id:null | _source:_source
+@timestamp:null | metric_name:null | value:null | trace_id:null | span_id:null | exemplar_source:_source
 ;
 
 // Only the metrics-* expressions of a mixed index pattern contribute exemplars, and only those whose exemplar data stream exists.
 mixedIndexPattern
 required_capability: exemplars_setting_release
+required_capability: exemplars_exemplar_source_column
 SET exemplars=true\;
 TS metrics-cpu,metrics-noexemplars,k8s | STATS AVG(cpu_time) BY attributes.cpu
 ;
 
-@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | _source:_source
+@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | exemplar_source:_source
 2024-05-10T00:02:20.000Z | cpu_time            | 2.9          | trace-idle-cpu1-cpu  | span-5          | "{""@timestamp"":""2024-05-10T00:02:20.000Z"",""attributes"":{""cpu"":""cpu1"",""state"":""idle""},""metric_name"":""cpu_time"",""span_id"":""span-5"",""trace_id"":""trace-idle-cpu1-cpu"",""value"":2.9}"
 2024-05-10T00:01:10.000Z | cpu_time            | 8.1          | trace-busy-cpu0-cpu  | span-2          | "{""@timestamp"":""2024-05-10T00:01:10.000Z"",""attributes"":{""cpu"":""cpu0"",""state"":""busy""},""metric_name"":""cpu_time"",""span_id"":""span-2"",""trace_id"":""trace-busy-cpu0-cpu"",""value"":8.1}"
 2024-05-10T00:00:10.000Z | cpu_time            | 1.7          | trace-idle-cpu0-cpu  | span-1          | "{""@timestamp"":""2024-05-10T00:00:10.000Z"",""attributes"":{""cpu"":""cpu0"",""state"":""idle""},""metric_name"":""cpu_time"",""span_id"":""span-1"",""trace_id"":""trace-idle-cpu0-cpu"",""value"":1.7}"
@@ -552,11 +594,12 @@ TS metrics-cpu,metrics-noexemplars,k8s | STATS AVG(cpu_time) BY attributes.cpu
 // A metric of a data stream without exemplars selects no exemplars, because no exemplar of the other data streams carries its name.
 metricOnlyInDataStreamWithoutExemplars
 required_capability: exemplars_setting_release
+required_capability: exemplars_exemplar_source_column
 SET exemplars=true\;
 TS metrics-cpu,metrics-k8s | STATS AVG(cpu_time), MAX(RATE(network.total_bytes_in))
 ;
 
-@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | _source:_source
+@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | exemplar_source:_source
 2024-05-10T00:02:20.000Z | cpu_time            | 2.9          | trace-idle-cpu1-cpu  | span-5          | "{""@timestamp"":""2024-05-10T00:02:20.000Z"",""attributes"":{""cpu"":""cpu1"",""state"":""idle""},""metric_name"":""cpu_time"",""span_id"":""span-5"",""trace_id"":""trace-idle-cpu1-cpu"",""value"":2.9}"
 2024-05-10T00:01:10.000Z | cpu_time            | 8.1          | trace-busy-cpu0-cpu  | span-2          | "{""@timestamp"":""2024-05-10T00:01:10.000Z"",""attributes"":{""cpu"":""cpu0"",""state"":""busy""},""metric_name"":""cpu_time"",""span_id"":""span-2"",""trace_id"":""trace-busy-cpu0-cpu"",""value"":8.1}"
 2024-05-10T00:00:10.000Z | cpu_time            | 1.7          | trace-idle-cpu0-cpu  | span-1          | "{""@timestamp"":""2024-05-10T00:00:10.000Z"",""attributes"":{""cpu"":""cpu0"",""state"":""idle""},""metric_name"":""cpu_time"",""span_id"":""span-1"",""trace_id"":""trace-idle-cpu0-cpu"",""value"":1.7}"
@@ -566,20 +609,22 @@ TS metrics-cpu,metrics-k8s | STATS AVG(cpu_time), MAX(RATE(network.total_bytes_i
 // therefore all of their exemplars.
 dimensionFilterOnlyInDataStreamWithoutExemplars
 required_capability: exemplars_setting_release
+required_capability: exemplars_exemplar_source_column
 SET exemplars=true\;
 TS metrics-cpu,metrics-k8s | WHERE cluster == "prod" | STATS AVG(cpu_time), MAX(RATE(network.total_bytes_in))
 ;
 
-@timestamp:date | metric_name:keyword | value:double | trace_id:keyword | span_id:keyword | _source:_source
+@timestamp:date | metric_name:keyword | value:double | trace_id:keyword | span_id:keyword | exemplar_source:_source
 ;
 
 dimensionFilterInDataStreamWithExemplars
 required_capability: exemplars_setting_release
+required_capability: exemplars_exemplar_source_column
 SET exemplars=true\;
 TS metrics-cpu,metrics-k8s | WHERE attributes.state == "idle" | STATS AVG(cpu_time), MAX(RATE(network.total_bytes_in))
 ;
 
-@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | _source:_source
+@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | exemplar_source:_source
 2024-05-10T00:02:20.000Z | cpu_time            | 2.9          | trace-idle-cpu1-cpu  | span-5          | "{""@timestamp"":""2024-05-10T00:02:20.000Z"",""attributes"":{""cpu"":""cpu1"",""state"":""idle""},""metric_name"":""cpu_time"",""span_id"":""span-5"",""trace_id"":""trace-idle-cpu1-cpu"",""value"":2.9}"
 2024-05-10T00:00:10.000Z | cpu_time            | 1.7          | trace-idle-cpu0-cpu  | span-1          | "{""@timestamp"":""2024-05-10T00:00:10.000Z"",""attributes"":{""cpu"":""cpu0"",""state"":""idle""},""metric_name"":""cpu_time"",""span_id"":""span-1"",""trace_id"":""trace-idle-cpu0-cpu"",""value"":1.7}"
 ;
@@ -587,26 +632,29 @@ TS metrics-cpu,metrics-k8s | WHERE attributes.state == "idle" | STATS AVG(cpu_ti
 // Only metrics of the data stream without exemplars are aggregated: the exemplar data stream exists, but holds none of them.
 onlyMetricsOfDataStreamWithoutExemplars
 required_capability: exemplars_setting_release
+required_capability: exemplars_exemplar_source_column
 SET exemplars=true\;
 TS metrics-cpu,metrics-k8s | STATS MAX(RATE(network.total_bytes_in)) BY cluster
 ;
 
-@timestamp:date | metric_name:keyword | value:double | trace_id:keyword | span_id:keyword | _source:_source
+@timestamp:date | metric_name:keyword | value:double | trace_id:keyword | span_id:keyword | exemplar_source:_source
 ;
 
 // A TS query without STATS aggregates no metrics, so it selects no exemplars.
 tsWithoutStats
 required_capability: exemplars_setting_release
+required_capability: exemplars_exemplar_source_column
 SET exemplars=true\;
 TS metrics-cpu | KEEP @timestamp, cpu_time
 ;
 
-@timestamp:date | metric_name:keyword | value:double | trace_id:keyword | span_id:keyword | _source:_source
+@timestamp:date | metric_name:keyword | value:double | trace_id:keyword | span_id:keyword | exemplar_source:_source
 ;
 
 // Without the setting the metrics query runs as usual.
 settingDisabledRunsMetricsQuery
 required_capability: exemplars_setting_release
+required_capability: exemplars_exemplar_source_column
 SET exemplars=false\;
 TS metrics-cpu | STATS avg = AVG(cpu_time)
 ;

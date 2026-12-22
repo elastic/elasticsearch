@@ -12,6 +12,7 @@ import org.apache.lucene.search.ScoreMode;
 import org.apache.lucene.search.Weight;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.TransportVersion;
+import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.bulk.EscfBulkService;
 import org.elasticsearch.action.fieldcaps.FieldCapabilitiesResponse;
 import org.elasticsearch.action.support.SubscribableListener;
@@ -80,7 +81,6 @@ import org.elasticsearch.compute.operator.SinkOperator.SinkOperatorFactory;
 import org.elasticsearch.compute.operator.SourceOperator;
 import org.elasticsearch.compute.operator.SourceOperator.SourceOperatorFactory;
 import org.elasticsearch.compute.operator.SparklineGenerateEmptyBucketsOperator;
-import org.elasticsearch.compute.operator.StreamingPageOperator;
 import org.elasticsearch.compute.operator.StringExtractOperator;
 import org.elasticsearch.compute.operator.TimeSeriesCollapseOperator;
 import org.elasticsearch.compute.operator.TsInfoOperator;
@@ -160,6 +160,7 @@ import org.elasticsearch.xpack.esql.datasources.AsyncExternalSourceOperatorFacto
 import org.elasticsearch.xpack.esql.datasources.CoalescedSplit;
 import org.elasticsearch.xpack.esql.datasources.DeclaredReadSpec;
 import org.elasticsearch.xpack.esql.datasources.DeferredExtractionCapable;
+import org.elasticsearch.xpack.esql.datasources.DynamicSplitSourceRef;
 import org.elasticsearch.xpack.esql.datasources.ExternalFieldExtractOperator;
 import org.elasticsearch.xpack.esql.datasources.ExternalLimitSplits;
 import org.elasticsearch.xpack.esql.datasources.ExternalMetadataColumns;
@@ -283,6 +284,7 @@ import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 import org.elasticsearch.xpack.esql.score.ScoreMapper;
 import org.elasticsearch.xpack.esql.session.Configuration;
 import org.elasticsearch.xpack.esql.session.EsqlCCSUtils;
+import org.elasticsearch.xpack.esql.streaming.StreamingPageOperator;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -409,20 +411,37 @@ public class LocalExecutionPlanner {
     private final ExternalComputeContext externalCompute;
 
     /**
+     * Pulls the next batch of splits for a worker executing a paged external scan against the coordinator's split
+     * broker.
+     */
+    @FunctionalInterface
+    public interface RemoteSplitPuller {
+        void pull(DynamicSplitSourceRef ref, BooleanSupplier isCancelled, ActionListener<ExternalSliceQueue.RemoteBatch> listener);
+    }
+
+    /**
+     * Pairs the serialized {@link DynamicSplitSourceRef} with the transport puller bound to this compute attempt.
+     */
+    public record RemoteSplitSource(DynamicSplitSourceRef ref, RemoteSplitPuller puller) {}
+
+    /**
      * Per-compute identity and load targets for federated (external) source operators.
      *
-     * @param queryId        coordinator task of the query, or {@code null} when the caller did not supply one
-     * @param load           fallback target that wraps the producer executor when no per-dataset entry matches;
-     *                       {@code null} leaves it unwrapped
-     * @param ioTarget       fallback target that wraps the file-read executor when no per-dataset entry matches;
-     *                       {@code null} leaves it unwrapped
-     * @param datasetTargets per-dataset targets keyed by {@link ExternalSourceExec#datasetName()}
+     * @param queryId           coordinator task of the query, or {@code null} when the caller did not supply one
+     * @param load              fallback target that wraps the producer executor when no per-dataset entry matches;
+     *                          {@code null} leaves it unwrapped
+     * @param ioTarget          fallback target that wraps the file-read executor when no per-dataset entry matches;
+     *                          {@code null} leaves it unwrapped
+     * @param datasetTargets    per-dataset targets keyed by {@link ExternalSourceExec#datasetName()}
+     * @param remoteSplitSource dynamic split broker pull configuration for a worker running a paged external source,
+     *                          or {@code null}
      */
     public record ExternalComputeContext(
         @Nullable TaskId queryId,
         @Nullable TaskLoadAttribution.Target load,
         @Nullable TaskLoadAttribution.Target ioTarget,
-        Map<String, TaskLoadAttribution.Target> datasetTargets
+        Map<String, TaskLoadAttribution.Target> datasetTargets,
+        @Nullable RemoteSplitSource remoteSplitSource
     ) {
         public ExternalComputeContext {
             datasetTargets = Map.copyOf(datasetTargets);
@@ -433,7 +452,7 @@ public class LocalExecutionPlanner {
             @Nullable TaskLoadAttribution.Target load,
             @Nullable TaskLoadAttribution.Target ioTarget
         ) {
-            this(queryId, load, ioTarget, Map.of());
+            this(queryId, load, ioTarget, Map.of(), null);
         }
 
         /** Identity: no query id, registry executors unwrapped. */
@@ -448,7 +467,7 @@ public class LocalExecutionPlanner {
             Map<String, TaskLoadAttribution.Target> datasetTargets,
             @Nullable TaskLoadAttribution.Target fallback
         ) {
-            return new ExternalComputeContext(queryId, fallback, fallback, datasetTargets);
+            return new ExternalComputeContext(queryId, fallback, fallback, datasetTargets, null);
         }
 
         @Nullable
@@ -1351,7 +1370,7 @@ public class LocalExecutionPlanner {
             SharedMinCompetitive.Supplier minCompetitive = tryBuildExternalMinCompetitive(topNExec, source, topNExec.minCompetitive());
             TopNOperator.GlobalTopKMergeConfig globalTopKMerge = null;
             if (minCompetitive != null) {
-                if (common.limit > 1) {
+                if (common.limit > 1 && context.plannerSettings().minCompetitiveGlobalMergeEnabled()) {
                     SharedGlobalTopK.Supplier globalTopK = new SharedGlobalTopK.Supplier(
                         blockFactory.breaker(),
                         common.limit,
@@ -1365,7 +1384,9 @@ public class LocalExecutionPlanner {
                 }
             } else if (luceneMinCompetitivePilot != null) {
                 minCompetitive = luceneMinCompetitivePilot.supplier();
-                if (luceneMinCompetitivePilot.globalTopK() != null && common.limit > 1) {
+                if (luceneMinCompetitivePilot.globalTopK() != null
+                    && common.limit > 1
+                    && context.plannerSettings().minCompetitiveGlobalMergeEnabled()) {
                     globalTopKMerge = new TopNOperator.GlobalTopKMergeConfig(
                         luceneMinCompetitivePilot.globalTopK(),
                         context.plannerSettings().minCompetitiveGlobalMergeBatchPages(),
@@ -2781,6 +2802,8 @@ public class LocalExecutionPlanner {
         FileList fileList = externalSource.fileList();
         int splitCount = externalSource.splits().size();
         ListingContinuation listingContinuation = externalSource.listingContinuation();
+        RemoteSplitSource remoteSplitSource = externalCompute.remoteSplitSource();
+        boolean hasDynamicSplitSource = remoteSplitSource != null;
         ExternalSliceQueue sliceQueue = null;
 
         /*
@@ -2792,10 +2815,10 @@ public class LocalExecutionPlanner {
          * double-counting the rows the slice-queue instances also read. The multi-file read path is therefore
          * only for the no-splits case, where this instance owns the whole resolved FileList.
          * <p>
-         * A paged-listing continuation keeps the slice-queue path open even when the first page produced
-         * zero splits: refill may still find survivors. instanceCount stays at least 1 so one driver starts.
+         * A paged-listing continuation or remote split broker keeps the slice-queue path open even when the
+         * initial seed has zero splits: refill may still deliver work. instanceCount stays at least 1 so one driver starts.
          */
-        boolean useSliceQueue = splitCount > 0 || listingContinuation != null;
+        boolean useSliceQueue = splitCount > 0 || listingContinuation != null || hasDynamicSplitSource;
         int taskConcurrency = context.queryPragmas().taskConcurrency(context.settings());
         int maxConcurrentOpenSegments = context.queryPragmas().maxConcurrentOpenSegments();
         ExternalScanShape shape = externalScanShape(
@@ -2804,14 +2827,23 @@ public class LocalExecutionPlanner {
             context.reducingExternalScan(),
             false,
             pageSize,
-            maxConcurrentOpenSegments
+            maxConcurrentOpenSegments,
+            hasDynamicSplitSource
         );
         int instanceCount = shape.instanceCount();
         int filteredLimitRampStart = shape.filteredLimitRampStart();
         if (useSliceQueue) {
-            sliceQueue = new ExternalSliceQueue(externalSource.splits(), listingContinuation, shape.lowWater(), shape.coalesceFloor());
-            if (listingContinuation != null && listingContinuation.pagedStatsFoldSpec() != null) {
-                context.pagedStatsQueues().put(externalSource, sliceQueue);
+            if (hasDynamicSplitSource) {
+                sliceQueue = ExternalSliceQueue.forRemotePull(
+                    externalSource.splits(),
+                    (isCancelled, listener) -> remoteSplitSource.puller().pull(remoteSplitSource.ref(), isCancelled, listener),
+                    shape.lowWater()
+                );
+            } else {
+                sliceQueue = new ExternalSliceQueue(externalSource.splits(), listingContinuation, shape.lowWater(), shape.coalesceFloor());
+                if (listingContinuation != null && listingContinuation.pagedStatsFoldSpec() != null) {
+                    context.pagedStatsQueues().put(externalSource, sliceQueue);
+                }
             }
         }
         int effectiveBufferSize = shape.bufferPages();
@@ -3662,7 +3694,8 @@ public class LocalExecutionPlanner {
         boolean reducingExternalScan,
         boolean hasObservedLimit,
         int pageSize,
-        int maxConcurrentOpenSegments
+        int maxConcurrentOpenSegments,
+        boolean hasDynamicSplitSource
     ) {
         int pushedLimit = externalSource.pushedLimit();
         boolean filterPushed = externalSource.pushedFilter() != null;
@@ -3693,17 +3726,14 @@ public class LocalExecutionPlanner {
         int coalesceFloor = 0;
         // The scan fragment often has no AggregateExec/TopNExec (those sit above the exchange),
         // so reducingExternalScan is false there. ListingContinuation.reducing is the coordinator
-        // stamp from requestPagedListing; the request pragma is not a reducer signal (unpushed
-        // WHERE | LIMIT also has a continuation and NO_LIMIT).
-        if (listingContinuation != null
-            && pushedLimit == FormatReader.NO_LIMIT
-            && (reducingExternalScan || listingContinuation.reducing())) {
+        // stamp from requestPagedListing; remote workers pull from a coordinator broker and inherit
+        // the same reducing-scan sizing via hasDynamicSplitSource.
+        boolean pagedReducing = (listingContinuation != null && (reducingExternalScan || listingContinuation.reducing()))
+            || hasDynamicSplitSource;
+        if (pagedReducing && pushedLimit == FormatReader.NO_LIMIT) {
             instanceCount = Math.max(1, taskConcurrency);
             lowWater = instanceCount;
-            // Page 1 was coalesced with ComputeService.externalCoalesceFloor (task_concurrency
-            // times eligible workers). Refill pages use this node's instanceCount. Coordinator-only
-            // and single-node scans are the same value; a later multi-node hop is Step 3.
-            coalesceFloor = instanceCount;
+            coalesceFloor = listingContinuation != null ? instanceCount : 0;
         }
         int bufferPages = externalSourceBufferSize(scanBoundingLimit, instanceCount, pageSize);
         int perReaderSegmentWindow = AsyncExternalSourceOperatorFactory.effectiveOpenSegmentWindow(

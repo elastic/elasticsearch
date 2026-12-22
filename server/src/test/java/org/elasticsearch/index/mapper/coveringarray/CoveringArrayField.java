@@ -9,7 +9,9 @@
 
 package org.elasticsearch.index.mapper.coveringarray;
 
+import org.apache.lucene.document.InetAddressPoint;
 import org.apache.lucene.sandbox.document.HalfFloatPoint;
+import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.network.InetAddresses;
 import org.elasticsearch.common.network.NetworkAddress;
 import org.elasticsearch.core.Booleans;
@@ -100,6 +102,22 @@ record CoveringArrayField(Row row) {
             case "ip" -> NetworkAddress.format(InetAddresses.forString((String) value));
             case "keyword", "text" -> value;
             default -> throw new AssertionError("no canonical form for " + type());
+        };
+    }
+
+    /** One scalar as a block holds it, or null for a null that null_value does not replace. */
+    Object blockScalar(Object value) {
+        Object c = canonical(value);
+        if (c == null) {
+            return null;
+        }
+        return switch (type()) {
+            case "keyword", "text" -> new BytesRef((String) c);
+            case "long", "integer", "short", "byte", "double", "float", "half_float", "boolean" -> c;
+            case "date" -> DateFieldMapper.DEFAULT_DATE_TIME_FORMATTER.parseMillis((String) c);
+            case "date_nanos" -> DateFieldMapper.DEFAULT_DATE_TIME_NANOS_FORMATTER.parseNanos((String) c);
+            case "ip" -> new BytesRef(InetAddressPoint.encode(InetAddresses.forString((String) c)));
+            default -> throw new AssertionError(type());
         };
     }
 

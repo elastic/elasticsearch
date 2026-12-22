@@ -54,9 +54,7 @@ class IsolatedProjectsArchUnitSpec extends AbstractArchUnitSpec {
         "org.elasticsearch.gradle.internal.info.GlobalBuildInfoPlugin",
     ] as Set
 
-    private static final Set<String> KNOWN_GET_ALL_SUB_PROJECTS = [
-        "org.elasticsearch.gradle.internal.BaseInternalPluginBuildPlugin",
-    ] as Set
+    private static final Set<String> KNOWN_GET_ALL_SUB_PROJECTS = [] as Set
 
     private static final Set<String> KNOWN_ALL_SUB_PROJECTS_CALLBACK = [] as Set
 

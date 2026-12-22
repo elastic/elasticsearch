@@ -11,6 +11,8 @@ import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.tasks.TaskCancelledException;
+import org.elasticsearch.xpack.esql.datasources.cache.CachingStorageObject;
+import org.elasticsearch.xpack.esql.datasources.cache.CachingStorageProvider;
 import org.elasticsearch.xpack.esql.datasources.cache.StorageProviderCache;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalPlanningIo;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageChildren;
@@ -93,6 +95,9 @@ public final class BudgetedStorageProvider extends DelegatingStorageProvider {
         if (provider instanceof BudgetedStorageProvider) {
             return provider;
         }
+        if (provider instanceof CachingStorageProvider caching) {
+            return caching.wrappingDelegate(inner -> wrapDirect(inner, gate));
+        }
         if (provider instanceof RetryableStorageProvider retryable) {
             return retryable.wrappingDelegate(inner -> wrapDirect(inner, gate), true);
         }
@@ -102,6 +107,9 @@ public final class BudgetedStorageProvider extends DelegatingStorageProvider {
     static StorageObject wrapObject(StorageObject object, @Nullable FileSplitProvider.WarmingGate gate) {
         if (object == null || gate == null || object instanceof BudgetedStorageObject) {
             return object;
+        }
+        if (object instanceof CachingStorageObject caching) {
+            return caching.wrappingDelegate(inner -> wrapObject(inner, gate));
         }
         if (object instanceof RetryableStorageObject retryable) {
             return retryable.wrappingDelegate(inner -> wrapObject(inner, gate), true);

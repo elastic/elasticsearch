@@ -198,41 +198,123 @@ public class TransformFailureHandlerTests extends ESTestCase {
     }
 
     /**
-     * A shard that is being restored is handled like a {@link ClusterBlockException}: on the search path it is a counted retry, so the
-     * transform fails once {@code num_failure_retries} is used up, unless it is unattended, in which case it retries indefinitely.
+     * A shard that is being restored is waited for: the run is an uncounted retry, so the transform keeps retrying through the restore
+     * instead of failing once {@code num_failure_retries} is used up, whether or not it is unattended.
      */
     public void testHandleIndexerFailure_ShardRestoringException() {
-        List.of(true, false).forEach((unattended) -> {
-            assertRetry(new ShardRestoringException(randomAlphaOfLength(10), randomUUID()), unattended);
-        });
-    }
-
-    public void testHandleIndexerFailure_ShardRestoringExceptionWrappedInSearchPhaseExecutionException() {
-        List.of(true, false).forEach((unattended) -> {
-            assertRetry(
-                new SearchPhaseExecutionException(
-                    randomAlphaOfLength(10),
-                    randomAlphaOfLength(10),
-                    List.of(new ShardSearchFailure(new ShardRestoringException(randomAlphaOfLength(10), randomUUID())))
-                ),
-                unattended
-            );
-        });
+        assertWaitsForRestore(new ShardRestoringException(randomAlphaOfLength(10), randomUUID()));
     }
 
     /**
-     * On the bulk path it is an uncounted retry, so the transform keeps retrying through the restore instead of failing. Unlike a
-     * {@link ClusterBlockException}, a restore sets no cluster block on the destination index, so the transform must not be marked as
-     * waiting for an index block to be removed.
+     * The restore as the failure of a shard, which is how a search reports it when it gets as far as asking the shards.
+     */
+    public void testHandleIndexerFailure_ShardRestoringExceptionWrappedInSearchPhaseExecutionException() {
+        assertWaitsForRestore(
+            new SearchPhaseExecutionException(
+                randomAlphaOfLength(10),
+                randomAlphaOfLength(10),
+                List.of(new ShardSearchFailure(new ShardRestoringException(randomAlphaOfLength(10), randomUUID())))
+            )
+        );
+    }
+
+    /**
+     * The restore as the cause of a search failure that has no shard failures, inside the failure of the phase that ran the check. This
+     * is how a search that is rejected for its missing shards reports it, which is the only way a stateless cluster does: there the
+     * restoring shard has no copy to ask.
+     */
+    public void testHandleIndexerFailure_ShardRestoringExceptionAsCauseOfSearchPhaseExecutionException() {
+        assertWaitsForRestore(
+            new SearchPhaseExecutionException(
+                randomAlphaOfLength(10),
+                randomAlphaOfLength(10),
+                new SearchPhaseExecutionException(
+                    randomAlphaOfLength(10),
+                    randomAlphaOfLength(10),
+                    new ShardRestoringException(randomAlphaOfLength(10), randomUUID()),
+                    List.of()
+                ),
+                List.of()
+            )
+        );
+    }
+
+    /**
+     * The restore behind the exception that a failure to retrieve a checkpoint is wrapped in.
+     */
+    public void testHandleIndexerFailure_ShardRestoringExceptionWrappedInRuntimeException() {
+        assertWaitsForRestore(
+            new RuntimeException(
+                "Failed to retrieve checkpoint due to: " + randomAlphaOfLength(10),
+                new ShardRestoringException(randomAlphaOfLength(10), randomUUID())
+            )
+        );
+    }
+
+    /**
+     * On the bulk path it is waited for in the same way. Unlike a {@link ClusterBlockException}, a restore sets no cluster block on the
+     * destination index, so the transform must not be marked as waiting for an index block to be removed.
      */
     public void testHandleIndexerFailure_BulkIndexExceptionWrappingShardRestoringException() {
-        final BulkIndexingException bulkIndexingException = new BulkIndexingException(
-            randomAlphaOfLength(10),
-            new ShardRestoringException(randomAlphaOfLength(10), randomUUID()),
-            randomBoolean()
+        assertWaitsForRestore(
+            new BulkIndexingException(
+                randomAlphaOfLength(10),
+                new ShardRestoringException(randomAlphaOfLength(10), randomUUID()),
+                randomBoolean()
+            )
+        );
+    }
+
+    /**
+     * A failure that is not a restore ends the wait, and is counted as it always was.
+     */
+    public void testHandleIndexerFailure_OtherFailureEndsTheWaitForARestore() {
+        SettingsConfig settings = new SettingsConfig.Builder().setNumFailureRetries(2).build();
+        MockTransformContextListener contextListener = new MockTransformContextListener();
+        TransformContext context = new TransformContext(TransformTaskState.STARTED, "", 0, contextListener);
+        TransformFailureHandler handler = new TransformFailureHandler(
+            MockTransformAuditor.createMockAuditor(),
+            context,
+            randomAlphaOfLength(10)
         );
 
-        List.of(true, false).forEach((unattended) -> { assertUncountedRetry(bulkIndexingException, unattended, false); });
+        assertNoFailure(handler, new ShardRestoringException(randomAlphaOfLength(10), randomUUID()), contextListener, settings, false);
+        assertEquals(1, context.getRestoreWaitCount());
+
+        assertNoFailure(handler, new Exception(), contextListener, settings, true);
+        assertEquals(0, context.getRestoreWaitCount());
+        assertNull(context.getLastRestoreWaitFailure());
+        assertEquals(1, context.getFailureCount());
+    }
+
+    /**
+     * A restore that starts after failures have been counted does not clear them: the transform cannot tell whether they still apply
+     * until a run succeeds. The count is neither reset nor added to by the wait, and counting carries on from it afterwards.
+     */
+    public void testHandleIndexerFailure_WaitForARestoreKeepsCountedFailures() {
+        SettingsConfig settings = new SettingsConfig.Builder().setNumFailureRetries(2).build();
+        MockTransformContextListener contextListener = new MockTransformContextListener();
+        TransformContext context = new TransformContext(TransformTaskState.STARTED, "", 0, contextListener);
+        TransformFailureHandler handler = new TransformFailureHandler(
+            MockTransformAuditor.createMockAuditor(),
+            context,
+            randomAlphaOfLength(10)
+        );
+
+        Exception earlierFailure = new Exception("earlier failure");
+        assertNoFailure(handler, earlierFailure, contextListener, settings, true);
+        assertEquals(1, context.getFailureCount());
+
+        for (int run = 1; run <= 5; run++) {
+            assertNoFailure(handler, new ShardRestoringException(randomAlphaOfLength(10), randomUUID()), contextListener, settings, false);
+            assertEquals(run, context.getRestoreWaitCount());
+            assertEquals(1, context.getFailureCount());
+            assertSame(earlierFailure, context.getLastFailure());
+        }
+
+        assertNoFailure(handler, new Exception("later failure"), contextListener, settings, true);
+        assertEquals(0, context.getRestoreWaitCount());
+        assertEquals(2, context.getFailureCount());
     }
 
     private void assertRetryIfUnattendedOtherwiseFail(Exception e) {
@@ -285,6 +367,33 @@ public class TransformFailureHandlerTests extends ESTestCase {
         assertNoFailure(handler, e, contextListener, settings, false);
         assertNoFailure(handler, e, contextListener, settings, false);
         assertEquals(expectWaitingForIndexToUnblock, context.isWaitingForIndexToUnblock());
+    }
+
+    /**
+     * Asserts that the failure is treated as a wait for a restore: retried for more runs than {@code num_failure_retries} allows without
+     * counting against it, recorded on the context for the transform's health, and not mistaken for a blocked destination index.
+     */
+    private void assertWaitsForRestore(Exception e) {
+        List.of(true, false).forEach((unattended) -> {
+            SettingsConfig settings = new SettingsConfig.Builder().setNumFailureRetries(2).setUnattended(unattended).build();
+            MockTransformContextListener contextListener = new MockTransformContextListener();
+            TransformContext context = new TransformContext(TransformTaskState.STARTED, "", 0, contextListener);
+            context.setPageSize(500);
+            TransformFailureHandler handler = new TransformFailureHandler(
+                MockTransformAuditor.createMockAuditor(),
+                context,
+                randomAlphaOfLength(10)
+            );
+
+            for (int run = 1; run <= 5; run++) {
+                assertNoFailure(handler, e, contextListener, settings, false);
+                assertEquals(run, context.getRestoreWaitCount());
+            }
+            assertEquals(0, context.getFailureCount());
+            assertNotNull(context.getLastRestoreWaitFailure());
+            assertNotNull(context.getRestoreWaitStartTime());
+            assertFalse(context.isWaitingForIndexToUnblock());
+        });
     }
 
     private void assertFailure(Exception e) {

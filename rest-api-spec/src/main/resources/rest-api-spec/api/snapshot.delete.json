@@ -1,7 +1,7 @@
 {
   "snapshot.delete": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-snapshot-delete",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-snapshot-delete",
       "description": "Delete snapshots"
     },
     "stability": "stable",

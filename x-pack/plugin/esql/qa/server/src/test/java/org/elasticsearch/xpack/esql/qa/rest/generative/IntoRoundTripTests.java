@@ -50,6 +50,10 @@ public class IntoRoundTripTests extends ESTestCase {
         return new QueryExecuted("FROM employees", 0, List.of(column("a", "integer")), result, null);
     }
 
+    private static CommandGenerator.CommandDescription where(String condition) {
+        return new CommandGenerator.CommandDescription("where", LimitGenerator.INSTANCE, " | where " + condition, Map.of());
+    }
+
     private static CommandGenerator.CommandDescription limit(int n) {
         return new CommandGenerator.CommandDescription("limit", LimitGenerator.INSTANCE, " | LIMIT " + n, Map.of());
     }
@@ -223,6 +227,16 @@ public class IntoRoundTripTests extends ESTestCase {
 
     public void testALimitAfterAResultThatTheImplicitLimitMayHaveCutClosesTheGate() {
         assertThat(IntoRoundTrip.updateDeterminismGate(true, limit(1774), result(1774), result(1000)), equalTo(false));
+    }
+
+    public void testANegatedFullTextFunctionClosesTheGate() {
+        assertThat(
+            IntoRoundTrip.updateDeterminismGate(true, where("NOT  match(agent, \"return\")"), result(3), result(30)),
+            equalTo(false)
+        );
+        assertThat(IntoRoundTrip.updateDeterminismGate(true, where("a > 1 AND  NOT qstr(\"x\")"), result(3), result(30)), equalTo(false));
+        assertThat(IntoRoundTrip.updateDeterminismGate(true, where("match(agent, \"return\")"), result(3), result(30)), equalTo(true));
+        assertThat(IntoRoundTrip.updateDeterminismGate(true, where("NOT matches > 1"), result(3), result(30)), equalTo(true));
     }
 
     public void testAClosedGateStaysClosed() {

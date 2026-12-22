@@ -228,6 +228,13 @@ final class IntoRoundTrip {
 
     private static final Pattern SAMPLES_OR_TRUNCATES = Pattern.compile("\\b(SAMPLE|LIMIT)\\b", Pattern.CASE_INSENSITIVE);
 
+    /**
+     * A negated full-text function. Over indices that do not all map its field, two runs of the same query can return different
+     * rows: {@code FROM unmapped_source_includes,unmap* | WHERE NOT MATCH(agent, "return")} mostly returns the rows of the indices
+     * without the field too, and once in a few hundred runs only the rows that have the field.
+     */
+    private static final Pattern NEGATED_FULL_TEXT = Pattern.compile("\\bNOT\\s+(MATCH|MATCH_PHRASE|MULTI_MATCH|QSTR|KQL|KNN)\\s*\\(");
+
     private final GenerativeRestTest test;
     private final int oneStepIn;
     private int targets = 0;
@@ -301,6 +308,7 @@ final class IntoRoundTrip {
                 || refResult.result().size() < prevRef.result().size());
         return currentGate
             && NONDETERMINISTIC_CALLS.stream().noneMatch(cmdText::contains)
+            && NEGATED_FULL_TEXT.matcher(cmdText).find() == false
             && NONDETERMINISTIC_COMMANDS.contains(commandName) == false
             && branchesSampleOrTruncate == false
             && branchesHoldNondeterministicCommand == false

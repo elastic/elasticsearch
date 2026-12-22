@@ -1,0 +1,12 @@
+area: "Authorization, ILM+SLM"
+breaking:
+  area: "Authorization, ILM+SLM"
+  details: Please describe the details of this change for the release notes. You can
+    use asciidoc.
+  impact: Please describe the impact of this change to users
+  notable: false
+  title: Require `create_index` on resize target index
+issues: []
+pr: 171378
+summary: Require `create_index` on resize target index
+type: "breaking, bug"

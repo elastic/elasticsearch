@@ -77,7 +77,8 @@ public class DeleteStreamResultsService {
      *                    has no stream task here is tombstoned, and so is one whose writer is not done when the wait for it gives up.
      *                    For a stream that nothing writes any more: its writer failed, or its node has left or restarted.
      * @param listener    gets {@link AcknowledgedResponse#TRUE}. It fails with a {@code 404} if the stream is not stored or has
-     *                    expired, and with a {@code 409} if it may still be written.
+     *                    expired, unless this delete cancelled its stream task: stopping the stream is then acknowledged. It fails
+     *                    with a {@code 409} if the stream may still be written.
      */
     public void delete(StreamId streamId, boolean forceDelete, ActionListener<AcknowledgedResponse> listener) {
         final String id = streamId.encoded();

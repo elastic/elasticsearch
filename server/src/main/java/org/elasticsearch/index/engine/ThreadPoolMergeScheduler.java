@@ -810,13 +810,11 @@ public class ThreadPoolMergeScheduler extends MergeScheduler implements Elastics
                 backlogged.add(mergeTask);
             }
         }
-        for (MergeTask mergeTask : backlogged) {
-            try {
-                abortMergeTask(mergeTask);
-            } catch (Exception e) {
-                assert false : e;
-                logger.warn("exception when aborting backlogged merge task", e);
-            }
+        try {
+            threadPoolMergeExecutorService.abortBackloggedMergeTasks(backlogged);
+        } catch (Exception e) {
+            assert false : e;
+            logger.warn("exception when aborting backlogged merge tasks", e);
         }
         try {
             threadPoolMergeExecutorService.abortQueuedMergeTasks(mergeTask -> mergeTask.owner == this);

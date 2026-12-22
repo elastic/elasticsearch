@@ -348,6 +348,11 @@ public class ThreadPoolMergeExecutorService implements Closeable {
                         // Will also block if there is insufficient budget (i.e. estimated available disk space
                         // for the smallest merge task to run to completion)
                         smallestMergeTaskWithReleasableBudget = queuedMergeTasks.take();
+                        if (smallestMergeTaskWithReleasableBudget == null) {
+                            // the merge task that this execution was submitted for was aborted without being taken, see
+                            // abortQueuedMergeTasks and abortBackloggedMergeTasks, so there is nothing left for it to run
+                            break;
+                        }
                     } catch (InterruptedException e) {
                         // An active worker thread has been interrupted while waiting for backlogged merges to be re-enqueued.
                         // In this case, we terminate the worker thread promptly and forget about the backlogged merges.
@@ -427,14 +432,27 @@ public class ThreadPoolMergeExecutorService implements Closeable {
         }
     }
 
-    /**
-     * Removes all {@link MergeTask} that match the predicate and aborts them.
-     * @param predicate             the predicate to filter merge tasks to be aborted
-     */
+    /// Removes all [MergeTask]s that match the predicate from the queue, and aborts them. The thread pool executions that were
+    /// submitted for the removed merge tasks are cancelled, so that they do not wait in the thread pool for other merge tasks.
+    ///
+    /// @param predicate the predicate to filter merge tasks to be aborted
     void abortQueuedMergeTasks(Predicate<MergeTask> predicate) {
         final var queuedMergesToAbort = new HashSet<MergeTask>();
-        if (queuedMergeTasks.drainMatchingElementsTo(predicate, queuedMergesToAbort) > 0) {
+        final int removed = queuedMergeTasks.drainMatchingElementsTo(predicate, queuedMergesToAbort);
+        if (removed > 0) {
+            queuedMergeTasks.cancelTakes(removed);
             abortMergeTasks(queuedMergesToAbort);
+        }
+    }
+
+    /// Aborts [MergeTask]s that were backlogged by their scheduler, and so are not in the queue. The thread pool executions that were
+    /// submitted for these merge tasks are cancelled, so that they do not wait in the thread pool for the tasks to be enqueued again.
+    ///
+    /// @param mergeTasks backlogged merge tasks, which must not be enqueued again
+    void abortBackloggedMergeTasks(Collection<MergeTask> mergeTasks) {
+        if (mergeTasks.isEmpty() == false) {
+            queuedMergeTasks.cancelTakes(mergeTasks.size());
+            abortMergeTasks(mergeTasks);
         }
     }
 
@@ -683,6 +701,8 @@ public class ThreadPoolMergeExecutorService implements Closeable {
         private final ReentrantLock lock;
         private final Condition elementAvailable;
         protected long availableBudget;
+        // the number of blocked or future take calls that return null instead of blocking, see cancelTakes
+        private int cancelledTakes;
 
         PriorityBlockingQueueWithBudget(ToLongFunction<? super E> budgetFunction, long initialAvailableBudget) {
             this.budgetFunction = budgetFunction;
@@ -708,6 +728,7 @@ public class ThreadPoolMergeExecutorService implements Closeable {
         /**
          * Dequeues the smallest element (according to the specified "budget" function) if its budget is below the available limit.
          * This method invocation blocks if the queue is empty or the element's budget is above the available limit.
+         * If a take has been cancelled by {@link #cancelTakes}, then this method returns null instead of blocking.
          */
         ElementWithReleasableBudget take() throws InterruptedException {
             final ReentrantLock lock = this.lock;
@@ -716,6 +737,10 @@ public class ThreadPoolMergeExecutorService implements Closeable {
                 Tuple<E, Long> head;
                 // blocks until the smallest budget element fits the currently available budget
                 while ((head = enqueuedByBudget.peek()) == null || head.v2() > availableBudget) {
+                    if (cancelledTakes > 0) {
+                        cancelledTakes--;
+                        return null;
+                    }
                     elementAvailable.await();
                 }
                 head = enqueuedByBudget.poll();
@@ -726,6 +751,7 @@ public class ThreadPoolMergeExecutorService implements Closeable {
             }
         }
 
+        /// Removes the elements that match the predicate from the queue and adds them to the collection.
         int drainMatchingElementsTo(Predicate<E> predicate, Collection<? super E> c) {
             int removed = 0;
             final ReentrantLock lock = this.lock;
@@ -740,6 +766,21 @@ public class ThreadPoolMergeExecutorService implements Closeable {
                     }
                 }
                 return removed;
+            } finally {
+                lock.unlock();
+            }
+        }
+
+        /// Cancels the given number of calls to [#take()]: instead of blocking until an element is available, each of them returns null.
+        /// Each call to `take()` expects to receive one element, so this must be called for each element that will never be taken,
+        /// such as one that was removed from the queue or will never be enqueued again.
+        void cancelTakes(int count) {
+            assert count > 0 : count;
+            final ReentrantLock lock = this.lock;
+            lock.lock();
+            try {
+                cancelledTakes += count;
+                elementAvailable.signalAll();
             } finally {
                 lock.unlock();
             }

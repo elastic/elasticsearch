@@ -678,6 +678,83 @@ public class ThreadPoolMergeExecutorServiceTests extends ESTestCase {
         );
     }
 
+    public void testAbortQueuedMergeTasks_leavesNoExecutionsBehindInThreadPool() throws Exception {
+        int mergeExecutorThreadCount = randomIntBetween(1, 3);
+        Settings settings = Settings.builder()
+            .put(ThreadPoolMergeScheduler.USE_THREAD_POOL_MERGE_SCHEDULER_SETTING.getKey(), true)
+            .put(EsExecutors.NODE_PROCESSORS_SETTING.getKey(), mergeExecutorThreadCount)
+            // disable fs available disk space feature for this test
+            .put(ThreadPoolMergeExecutorService.INDICES_MERGE_DISK_CHECK_INTERVAL_SETTING.getKey(), "0s")
+            .build();
+        nodeEnvironment = newNodeEnvironment(settings);
+        try (TestThreadPool testThreadPool = new TestThreadPool("test", settings)) {
+            ThreadPoolMergeExecutorService threadPoolMergeExecutorService = getThreadPoolMergeExecutorService(
+                testThreadPool,
+                settings,
+                nodeEnvironment
+            );
+            ThreadPoolExecutor threadPoolExecutor = (ThreadPoolExecutor) testThreadPool.executor(ThreadPool.Names.MERGE);
+
+            // occupy every merge thread
+            CountDownLatch runningMergeTasksStarted = new CountDownLatch(mergeExecutorThreadCount);
+            CountDownLatch releaseRunningMergeTasks = new CountDownLatch(1);
+            for (int i = 0; i < mergeExecutorThreadCount; i++) {
+                MergeTask runningMergeTask = mock(MergeTask.class);
+                when(runningMergeTask.schedule()).thenReturn(RUN);
+                doAnswer(invocation -> {
+                    runningMergeTasksStarted.countDown();
+                    safeAwait(releaseRunningMergeTasks);
+                    return null;
+                }).when(runningMergeTask).run();
+                threadPoolMergeExecutorService.submitMergeTask(runningMergeTask);
+            }
+            safeAwait(runningMergeTasksStarted);
+
+            // queue merge tasks behind them, and abort them
+            Set<MergeTask> queuedMergeTasks = ConcurrentCollections.newConcurrentSet();
+            int queuedMergeTasksCount = randomIntBetween(1, 5);
+            for (int i = 0; i < queuedMergeTasksCount; i++) {
+                MergeTask queuedMergeTask = mock(MergeTask.class);
+                when(queuedMergeTask.schedule()).thenReturn(RUN);
+                queuedMergeTasks.add(queuedMergeTask);
+                threadPoolMergeExecutorService.submitMergeTask(queuedMergeTask);
+            }
+            assertThat(threadPoolMergeExecutorService.getMergeTasksQueueLength(), equalTo(queuedMergeTasksCount));
+            threadPoolMergeExecutorService.abortQueuedMergeTasks(queuedMergeTasks::contains);
+            assertThat(threadPoolMergeExecutorService.getMergeTasksQueueLength(), equalTo(0));
+            for (MergeTask queuedMergeTask : queuedMergeTasks) {
+                verify(queuedMergeTask, times(1)).abort();
+            }
+
+            // once the merge threads are free, there is no execution left in the thread pool, waiting for a merge task that is gone
+            releaseRunningMergeTasks.countDown();
+            assertBusy(() -> {
+                assertThat(threadPoolExecutor.getActiveCount(), is(0));
+                assertThat(threadPoolExecutor.getQueue().size(), is(0));
+                assertTrue(threadPoolMergeExecutorService.allDone());
+            });
+
+            // and merge tasks that are submitted afterwards still run
+            CountDownLatch laterMergeTaskRan = new CountDownLatch(1);
+            MergeTask laterMergeTask = mock(MergeTask.class);
+            when(laterMergeTask.schedule()).thenReturn(RUN);
+            doAnswer(invocation -> {
+                laterMergeTaskRan.countDown();
+                return null;
+            }).when(laterMergeTask).run();
+            threadPoolMergeExecutorService.submitMergeTask(laterMergeTask);
+            safeAwait(laterMergeTaskRan);
+            assertBusy(() -> {
+                assertThat(threadPoolExecutor.getActiveCount(), is(0));
+                assertThat(threadPoolExecutor.getQueue().size(), is(0));
+            });
+        }
+        assertWarnings(
+            "[indices.merge.scheduler.use_thread_pool] setting was deprecated in Elasticsearch and will be removed in a future release. "
+                + "See the breaking changes documentation for the next major version."
+        );
+    }
+
     public void testBackloggedMergeTasksExecuteExactlyOnce() throws Exception {
         int mergeExecutorThreadCount = randomIntBetween(1, 3);
         Settings settings = Settings.builder()

@@ -21,7 +21,7 @@ import org.elasticsearch.xcontent.XContentString;
 final class EscfStringColumn extends AbstractVarColumn {
 
     EscfStringColumn(int docCount, FixedBitSet validity, BytesReference data, IntsRef offsets) {
-        super(docCount, validity, data, offsets);
+        super(docCount, validity, data, offsets, SourceValueType.STRING);
     }
 
     @Override

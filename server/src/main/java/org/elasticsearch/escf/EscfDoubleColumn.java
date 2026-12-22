@@ -33,7 +33,7 @@ final class EscfDoubleColumn extends AbstractFixed64Column {
     }
 
     EscfDoubleColumn(int docCount, FixedBitSet validity, BytesReference data, @Nullable EscfStringColumn lexicalForms) {
-        super(docCount, validity, data);
+        super(docCount, validity, data, SourceValueType.DOUBLE);
         assert lexicalForms == null || lexicalForms.docCount() == docCount
             : "lexical forms have " + (lexicalForms == null ? 0 : lexicalForms.docCount()) + " rows, column has " + docCount;
         this.lexicalForms = lexicalForms;
@@ -75,6 +75,73 @@ final class EscfDoubleColumn extends AbstractFixed64Column {
 
     private boolean hasLexicalForm(int row) {
         return lexicalForms != null && lexicalForms.valueLength(row) > 0;
+    }
+
+    @Override
+    public EscfColumnCursor cursor() {
+        return new DoubleCursor(this);
+    }
+
+    /**
+     * The cursor of a DOUBLE column. The stored spellings are a column of their own, row for row with the values, so a cursor over
+     * them walks along with this one; it is only moved when a spelling is read.
+     */
+    static final class DoubleCursor extends Fixed64Cursor {
+
+        @Nullable
+        private final AbstractVarColumn.VarCursor lexicalForms;
+
+        DoubleCursor(EscfDoubleColumn column) {
+            super(column);
+            this.lexicalForms = column.lexicalForms == null ? null : new AbstractVarColumn.VarCursor(column.lexicalForms);
+        }
+
+        private DoubleCursor(DoubleCursor other) {
+            super(other);
+            this.lexicalForms = other.lexicalForms == null ? null : other.lexicalForms.copy();
+        }
+
+        @Override
+        public DoubleCursor copy() {
+            return new DoubleCursor(this);
+        }
+
+        @Override
+        public double doubleValue() {
+            return Double.longBitsToDouble(rawLong());
+        }
+
+        @Override
+        public float floatValue() {
+            return (float) doubleValue();
+        }
+
+        @Override
+        public Text stringValue() {
+            final EscfColumnCursor spelling = lexicalForm();
+            return spelling == null ? new Text(Double.toString(doubleValue())) : spelling.stringValue();
+        }
+
+        /**
+         * The stored spelling of the current value, or {@code null} when its canonical rendering is its spelling. As with
+         * {@link #binaryValue(BytesRef)}, the returned ref may be {@code scratch} itself, and the bytes it points to must not be
+         * modified but stay valid as long as the column does.
+         */
+        @Nullable
+        BytesRef lexicalFormBytes(BytesRef scratch) {
+            final EscfColumnCursor spelling = lexicalForm();
+            return spelling == null ? null : spelling.binaryValue(scratch);
+        }
+
+        @Nullable
+        private EscfColumnCursor lexicalForm() {
+            final int row = current();
+            if (lexicalForms == null) {
+                return null;
+            }
+            lexicalForms.advanceTo(row);
+            return lexicalForms.valueLength() > 0 ? lexicalForms : null;
+        }
     }
 
     @Override

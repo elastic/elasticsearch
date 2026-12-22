@@ -9,11 +9,14 @@ package org.elasticsearch.xpack.esql.datasources;
 
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.node.DiscoveryNodeUtils;
+import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 
+import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -259,6 +262,56 @@ public class RendezvousSplitAssignerTests extends ESTestCase {
             Collections.shuffle(shuffled, rng);
             Map<String, List<ExternalSplit>> next = RendezvousSplitAssigner.assign(splits, shuffled, true);
             assertEquals("shuffled node list must yield identical map keys and entries", baseline, next);
+        }
+    }
+
+    public void testPreferredNodeIndexMatchesPreferredNodeId() {
+        Random rng = random();
+        assertEquals(-1, RendezvousSplitAssigner.preferredNodeIndex(fileSplit("s3://bucket/a.parquet", 0L, 100L), new long[0]));
+        ExternalSplit nonFile = new ExternalSplit() {
+            @Override
+            public String sourceType() {
+                return "other";
+            }
+
+            @Override
+            public String getWriteableName() {
+                return "other";
+            }
+
+            @Override
+            public void writeTo(StreamOutput out) throws IOException {
+                throw new UnsupportedOperationException();
+            }
+        };
+        assertEquals(-1, RendezvousSplitAssigner.preferredNodeIndex(nonFile, new long[] { RendezvousSplitAssigner.nodeHash("node-0") }));
+        assertFalse(RendezvousSplitAssigner.isPreferredOwner(nonFile, 0, new long[] { RendezvousSplitAssigner.nodeHash("node-0") }));
+        assertFalse(RendezvousSplitAssigner.isPreferredOwner(nonFile, -1, new long[] { RendezvousSplitAssigner.nodeHash("node-0") }));
+
+        for (int trial = 0; trial < 20; trial++) {
+            int nodeCount = 1 + rng.nextInt(7);
+            List<String> nodeIds = new ArrayList<>(nodeCount);
+            for (int i = 0; i < nodeCount; i++) {
+                nodeIds.add("node-" + trial + "-" + i);
+            }
+            String[] sortedIds = nodeIds.toArray(String[]::new);
+            Arrays.sort(sortedIds);
+            long[] sortedHashes = new long[sortedIds.length];
+            for (int i = 0; i < sortedIds.length; i++) {
+                sortedHashes[i] = RendezvousSplitAssigner.nodeHash(sortedIds[i]);
+            }
+            Collections.shuffle(nodeIds, rng);
+
+            for (int s = 0; s < 32; s++) {
+                FileSplit split = fileSplit("s3://bucket/eq/t" + trial + "-f" + s + ".parquet", rng.nextInt(4) * 64L * 1024 * 1024, 1024L);
+                String expected = RendezvousSplitAssigner.preferredNodeId(split, nodeIds);
+                int idx = RendezvousSplitAssigner.preferredNodeIndex(split, sortedHashes);
+                assertTrue("expected valid owner index, got " + idx, idx >= 0 && idx < sortedIds.length);
+                assertEquals(expected, sortedIds[idx]);
+                for (int i = 0; i < sortedIds.length; i++) {
+                    assertEquals(i == idx, RendezvousSplitAssigner.isPreferredOwner(split, i, sortedHashes));
+                }
+            }
         }
     }
 

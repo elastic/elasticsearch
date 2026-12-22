@@ -110,11 +110,11 @@ import static org.hamcrest.Matchers.notNullValue;
 
 public class SearchCommitPrefetcherIT extends AbstractStatelessPluginIntegTestCase {
 
-    private static volatile boolean captureFills = false;
+    private static volatile boolean captureFetches = false;
 
     @After
-    public void resetCaptureFills() {
-        captureFills = false;
+    public void resetCaptureFetches() {
+        captureFetches = false;
     }
 
     @Override
@@ -839,7 +839,7 @@ public class SearchCommitPrefetcherIT extends AbstractStatelessPluginIntegTestCa
             .put(SHARED_CACHE_REGION_SIZE_SETTING.getKey(), ByteSizeValue.ofMb(1))
             .put(SHARED_CACHE_RANGE_SIZE_SETTING.getKey(), ByteSizeValue.ofMb(1))
             .build();
-        captureFills = true;
+        captureFetches = true;
         var indexNode = startMasterAndIndexNode(nodeSettings);
         var searchNode = startSearchNode(nodeSettings);
 
@@ -921,7 +921,7 @@ public class SearchCommitPrefetcherIT extends AbstractStatelessPluginIntegTestCa
         // notification evicts the region, then the second one can fetch the region again, overcounting the bytes fetched.
         LongSupplier excessBytes = () -> cacheService.bytesWritten.values()
             .stream()
-            .flatMap(bytesPerFill -> bytesPerFill.stream().skip(1))
+            .flatMap(bytesPerFetch -> bytesPerFetch.stream().skip(1))
             .mapToLong(Long::longValue)
             .sum();
         assertBusy(() -> {
@@ -1128,7 +1128,7 @@ public class SearchCommitPrefetcherIT extends AbstractStatelessPluginIntegTestCa
     }
 
     static final class CapturingCacheService extends StatelessSharedBlobCacheService {
-        // For each blob, the bytes written by each fill
+        // For each blob, the bytes written by each fetch
         final Map<String, List<Long>> bytesWritten = new ConcurrentHashMap<>();
 
         CapturingCacheService(
@@ -1156,7 +1156,7 @@ public class SearchCommitPrefetcherIT extends AbstractStatelessPluginIntegTestCa
             boolean awaitPendingFill,
             ActionListener<Boolean> listener
         ) {
-            final var bytesWrittenByThisFill = new AtomicLong();
+            final var bytesWrittenByThisFetch = new AtomicLong();
             super.fetchRange(cacheKey, region, range, blobLength, new RangeMissingHandler() {
                 @Override
                 public SourceInputStreamFactory sharedInputStreamFactory(List<SparseFileTracker.Gap> gaps) {
@@ -1174,13 +1174,13 @@ public class SearchCommitPrefetcherIT extends AbstractStatelessPluginIntegTestCa
                     ActionListener<Void> completionListener
                 ) throws IOException {
                     writer.fillCacheRange(channel, channelPos, streamFactory, relativePos, length, written -> {
-                        bytesWrittenByThisFill.addAndGet(written);
+                        bytesWrittenByThisFetch.addAndGet(written);
                         progressUpdater.accept(written);
                     }, completionListener);
                 }
             }, fetchExecutor, force, timestampMillis, awaitPendingFill, ActionListener.runBefore(listener, () -> {
-                if (bytesWrittenByThisFill.get() > 0) {
-                    bytesWritten.computeIfAbsent(cacheKey.fileName(), k -> new CopyOnWriteArrayList<>()).add(bytesWrittenByThisFill.get());
+                if (bytesWrittenByThisFetch.get() > 0) {
+                    bytesWritten.computeIfAbsent(cacheKey.fileName(), k -> new CopyOnWriteArrayList<>()).add(bytesWrittenByThisFetch.get());
                 }
             }));
         }
@@ -1202,7 +1202,7 @@ public class SearchCommitPrefetcherIT extends AbstractStatelessPluginIntegTestCa
             IndicesService indicesService,
             PluggableDirectoryMetricsHolder<BlobStoreCacheDirectoryMetrics> metricHolder
         ) {
-            if (captureFills == true) {
+            if (captureFetches) {
                 return new CapturingCacheService(
                     nodeEnvironment,
                     settings,

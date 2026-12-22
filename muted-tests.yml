@@ -304,11 +304,6 @@ tests:
   - :x-pack:plugin:stateless:internalClusterTest
   method: testShardFilesNotDeletedOnStateNotRecoveredDedicatedMaster
   issue: https://github.com/elastic/elasticsearch/issues/164248
-- class: org.elasticsearch.xpack.esql.heap_attack.HeapAttackSubqueryIT
-  tasks:
-  - :test:external-modules:test-esql-heap-attack:javaRestTest
-  method: testGiantTextFieldInSubqueryIntermediateResultsWithSort
-  issue: https://github.com/elastic/elasticsearch/issues/164383
 - class: org.elasticsearch.xpack.esql.qa.mixed.MixedClusterEsqlCurrentCoordinatorSpecK8sTimeseriesIncreaseIT
   tasks:
   - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.6.0#csvSpecTestsCurrentCoordinator
@@ -516,10 +511,9 @@ tests:
 - class: org.elasticsearch.index.mapper.coveringarray.SourceRoundTripCoveringArrayTests
   method: "testSourceRoundTrip {*source_mode=synthetic,type=text,*subobject_dynamic=true,*field.on_failure=ignore,*index.on_failure=fail*}"
   issue: https://github.com/elastic/elasticsearch/issues/167980
-# No issue on the entry below: the batch path for long fields stored as ColumNAR columns is tracked separately.
 - class: org.elasticsearch.index.mapper.coveringarray.BatchPathParityCoveringArrayTests
   method: "testBatchPathParitySingle {*type=long,*index.binary_numeric_doc_values=true*}"
-  issue: ""
+  issue: https://github.com/elastic/elasticsearch/issues/170939
 - class: org.elasticsearch.xpack.slm.SnapshotLifecycleRestIT
   tasks:
   - :x-pack:plugin:slm:javaRestTest
@@ -580,61 +574,16 @@ tests:
   - :server:test
   method: testDuel
   issue: https://github.com/elastic/elasticsearch/issues/170981
-- class: org.elasticsearch.backwards.MixedClusterClientYamlTestSuiteIT
-  tasks:
-  - :qa:mixed-cluster:v9.6.1#yamlRestTest
-  method: test {yaml=search.vectors/280_vectordb_columnar_index_mode/Create vectordb_columnar index with dynamic text and vector fields}
-  issue: https://github.com/elastic/elasticsearch/issues/171045
 - class: org.elasticsearch.reindex.management.ReindexListRelocationIT
   tasks:
   - :modules:reindex-management:internalClusterTest
   method: testListReindexShowsOriginalIdentityAfterRelocation
   issue: https://github.com/elastic/elasticsearch/issues/171199
-- class: org.elasticsearch.xpack.esql.CsvFillNullIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: test {csv-spec:exemplars.exemplarsWithTimeseries}
-  issue: https://github.com/elastic/elasticsearch/issues/171245
 - class: org.elasticsearch.search.basic.SearchWithRandomIOExceptionsIT
   tasks:
   - :server:internalClusterTest
   method: testRandomDirectoryIOExceptions
   issue: https://github.com/elastic/elasticsearch/issues/171247
-- class: org.elasticsearch.xpack.esql.CsvFillNullIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: test {csv-spec:exemplars.dimensionFilter}
-  issue: https://github.com/elastic/elasticsearch/issues/171259
-- class: org.elasticsearch.xpack.esql.CsvFillNullIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: test {csv-spec:exemplars.dimensionFilterOnUnmappedField}
-  issue: https://github.com/elastic/elasticsearch/issues/171242
-- class: org.elasticsearch.xpack.esql.CsvFillNullIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: test {csv-spec:exemplars.exemplarsWithoutExemplarDataStream}
-  issue: https://github.com/elastic/elasticsearch/issues/171265
-- class: org.elasticsearch.xpack.esql.CsvFillNullIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: test {csv-spec:exemplars.metricNotNullCheckOnOtherMetricSelectsNothing}
-  issue: https://github.com/elastic/elasticsearch/issues/171267
-- class: org.elasticsearch.xpack.esql.CsvFillNullIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: test {csv-spec:exemplars.metricsWithoutExemplarDataStreamWildcard}
-  issue: https://github.com/elastic/elasticsearch/issues/171272
-- class: org.elasticsearch.xpack.esql.CsvFillNullIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: test {csv-spec:exemplars.mixedIndexPattern}
-  issue: https://github.com/elastic/elasticsearch/issues/171233
-- class: org.elasticsearch.xpack.esql.CsvFillNullIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: test {csv-spec:exemplars.exemplarsLimit}
-  issue: https://github.com/elastic/elasticsearch/issues/171282
 - class: org.elasticsearch.xpack.esql.action.IntoTypesIT
   tasks:
   - :x-pack:plugin:esql:internalClusterTest
@@ -643,45 +592,15 @@ tests:
 - class: org.elasticsearch.xpack.esql.CsvFillNullIT
   tasks:
   - :x-pack:plugin:esql:internalClusterTest
-  method: test {csv-spec:exemplars.filterOnEvalIsNotApplied}
-  issue: https://github.com/elastic/elasticsearch/issues/171296
-- class: org.elasticsearch.xpack.esql.CsvFillNullIT
+  method: test {csv-spec:exemplars.metricOnlyInDataStreamWithoutExemplars}
+  issue: https://github.com/elastic/elasticsearch/issues/171355
+- class: org.elasticsearch.xpack.esql.action.ExternalPagedReducerMultiNodeIT
   tasks:
   - :x-pack:plugin:esql:internalClusterTest
-  method: test {csv-spec:exemplars.dimensionFilterInDataStreamWithExemplars}
-  issue: https://github.com/elastic/elasticsearch/issues/171300
-- class: org.elasticsearch.xpack.esql.CsvFillNullIT
+  method: testFirstPageReservationReleasedOnCancelBeforeInitialHandoff
+  issue: https://github.com/elastic/elasticsearch/issues/171379
+- class: org.elasticsearch.xpack.esql.datasources.FileSplitProviderPagedListingTests
   tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: test {csv-spec:exemplars.aggregateFilters}
-  issue: https://github.com/elastic/elasticsearch/issues/171303
-- class: org.elasticsearch.xpack.esql.CsvFillNullIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: test {csv-spec:exemplars.onlyMetricsOfDataStreamWithoutExemplars}
-  issue: https://github.com/elastic/elasticsearch/issues/171249
-- class: org.elasticsearch.xpack.esql.CsvFillNullIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: test {csv-spec:exemplars.metricReferencedByFullFieldName}
-  issue: https://github.com/elastic/elasticsearch/issues/171306
-- class: org.elasticsearch.xpack.esql.CsvFillNullIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: test {csv-spec:exemplars.dimensionFilterByAlias}
-  issue: https://github.com/elastic/elasticsearch/issues/171308
-- class: org.elasticsearch.xpack.esql.CsvFillNullIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: test {csv-spec:exemplars.metricNotNullCheckFilterIsApplied}
-  issue: https://github.com/elastic/elasticsearch/issues/171263
-- class: org.elasticsearch.xpack.esql.CsvFillNullIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: test {csv-spec:exemplars.exponentialHistogramMetric}
-  issue: https://github.com/elastic/elasticsearch/issues/171334
-- class: org.elasticsearch.xpack.esql.CsvFillNullIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: test {csv-spec:exemplars.exemplarsWithoutTimeseriesExplicitly}
-  issue: https://github.com/elastic/elasticsearch/issues/171337
+  - :x-pack:plugin:esql:test
+  method: testMultiPagePrefixReleasesPagerAfterFinalCachedSliceSoLiveTailFits
+  issue: https://github.com/elastic/elasticsearch/issues/171390

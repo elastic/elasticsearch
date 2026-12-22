@@ -263,6 +263,9 @@ public class TransportValidateQueryAction extends TransportBroadcastAction<
             request.sliceRouting()
         );
         try (SearchContext searchContext = searchService.createSearchContext(shardSearchLocalRequest, SearchService.NO_TIMEOUT)) {
+            if (request.rewrite() == false) {
+                searchContext.getSearchExecutionContext().setValidatingWithoutRewrite();
+            }
             ParsedQuery parsedQuery = searchContext.getSearchExecutionContext().toQuery(request.query());
             searchContext.parsedQuery(parsedQuery);
             searchContext.preProcess();

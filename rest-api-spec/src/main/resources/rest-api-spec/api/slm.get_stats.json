@@ -1,7 +1,7 @@
 {
   "slm.get_stats": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-slm-get-stats",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-slm-get-stats",
       "description": "Get snapshot lifecycle management statistics"
     },
     "stability": "stable",

@@ -9,6 +9,7 @@ package org.elasticsearch.compute.operator;
 
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.Rounding;
+import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.compute.aggregation.AggregatorMode;
 import org.elasticsearch.compute.aggregation.DimensionValuesByteRefGroupingAggregatorFunction;
 import org.elasticsearch.compute.aggregation.GroupingAggregator;
@@ -1279,6 +1280,32 @@ public class TimeSeriesAggregationOperatorTests extends ComputeTestCase {
     private static void addTsidRows(List<List<Object>> rows, String tsid, int groupCount) {
         for (int i = 0; i < groupCount; i++) {
             rows.add(List.of(tsid, (long) i, 1));
+        }
+    }
+
+    public void testSpawnedWorkerDisablesPeriodicEmit() {
+        BlockFactory bf = blockFactory();
+        DriverContext ctx = new DriverContext(bf.bigArrays(), bf, null);
+        var groupSpecs = List.of(new BlockHash.GroupSpec(0, ElementType.BYTES_REF), new BlockHash.GroupSpec(1, ElementType.LONG));
+        var aggs = List.of(new ValuesLongAggregatorFunctionSupplier().groupingAggregatorFactory(AggregatorMode.SINGLE, List.of(2)));
+        var parallelConfig = new HashAggregationOperator.ParallelConfig(EsExecutors.DIRECT_EXECUTOR_SERVICE, 2, 2, 1024, 1024L * 1024L);
+        try (
+            TimeSeriesAggregationOperator op = new TimeSeriesAggregationOperator(
+                null,
+                null,
+                AggregatorMode.SINGLE,
+                aggs,
+                dc -> BlockHash.build(groupSpecs, dc.blockFactory(), 128, false),
+                128,
+                1,
+                parallelConfig,
+                ctx
+            )
+        ) {
+            assertTrue("main SINGLE time-series operator keeps periodic emit enabled", op.canEmitCurrentBatchPeriodically());
+            try (HashAggregationOperator worker = op.spawnWorker()) {
+                assertFalse("spawned parallel worker must disable periodic emit", worker.canEmitCurrentBatchPeriodically());
+            }
         }
     }
 

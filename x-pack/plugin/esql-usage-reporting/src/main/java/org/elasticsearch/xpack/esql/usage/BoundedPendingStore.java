@@ -160,6 +160,6 @@ public final class BoundedPendingStore implements PendingStore {
 
     /** The deployment of a record; a loss line without it cannot be assessed per customer. */
     private static String deploymentOf(UsageRecord record) {
-        return record.source() == null ? "unknown" : record.source().deploymentId();
+        return record.source() == null ? "unknown" : record.source().logLabel();
     }
 }

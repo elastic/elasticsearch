@@ -16,6 +16,6 @@ public class ESCborFactoryBuilder extends CBORFactoryBuilder {
 
     @Override
     public CBORFactory build() {
-        return new ESCborFactory();
+        return new ESCborFactory(this);
     }
 }

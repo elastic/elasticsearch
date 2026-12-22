@@ -105,7 +105,9 @@ command as described above, the command uses the default size and the query retu
 ### Partial results
 
 The command honors the enclosing {{esql}} query's
-[`allow_partial_results`](/reference/query-languages/esql/esql-rest.md) setting. When partial results are not
+[`allow_partial_results`]({{es-apis}}operation/operation-esql-query) request parameter.
+When the query does not set it, [`esql.query.allow_partial_results`](/reference/elasticsearch/configuration-reference/esql-settings.md#esql-query-allow-partial-results) supplies the default.
+When partial results are not
 allowed, a shard failure fails the query. When they are allowed and a shard fails, an event or `sample` query
 returns the events or samples it could, and a `sequence` query follows the coordinating cluster's
 `xpack.eql.default_allow_partial_sequence_results` setting, also when the index pattern targets a remote cluster.

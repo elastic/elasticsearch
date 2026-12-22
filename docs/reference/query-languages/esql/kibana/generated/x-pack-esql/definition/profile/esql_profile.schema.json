@@ -157,6 +157,47 @@
         "split_discovery_probes" : {
           "type" : "integer"
         },
+        "external_listing_mode" : {
+          "enum" : [
+            "eager",
+            "paged_local",
+            "paged_broker"
+          ]
+        },
+        "external_listing_refill_pages" : {
+          "type" : "integer"
+        },
+        "external_listing_empty_waits" : {
+          "type" : "integer"
+        },
+        "cost" : {
+          "type" : "object",
+          "properties" : {
+            "fqs" : {
+              "type" : "number"
+            },
+            "cpu_nanos" : {
+              "type" : "integer"
+            },
+            "read_cpu_nanos" : {
+              "type" : "integer"
+            },
+            "planning_cpu_nanos" : {
+              "type" : "integer"
+            },
+            "split_discovery_cpu_nanos" : {
+              "type" : "integer"
+            }
+          },
+          "required" : [
+            "fqs",
+            "cpu_nanos",
+            "read_cpu_nanos",
+            "planning_cpu_nanos",
+            "split_discovery_cpu_nanos"
+          ],
+          "additionalProperties" : false
+        },
         "drivers" : {
           "type" : "array",
           "items" : {
@@ -676,6 +717,82 @@
       },
       "required" : [
         "bytes_read"
+      ],
+      "additionalProperties" : false
+    },
+    "OperatorStatus_eql_source" : {
+      "type" : "object",
+      "properties" : {
+        "mode" : {
+          "enum" : [
+            "event",
+            "sequence",
+            "sample"
+          ]
+        },
+        "indices" : {
+          "type" : "array",
+          "items" : {
+            "type" : "string"
+          }
+        },
+        "size" : {
+          "type" : "integer"
+        },
+        "field_caps_reused" : {
+          "type" : "boolean"
+        },
+        "search" : {
+          "type" : "object",
+          "properties" : {
+            "matches" : {
+              "type" : "integer"
+            },
+            "took_millis" : {
+              "type" : "integer"
+            },
+            "took_time" : {
+              "type" : "string"
+            },
+            "timed_out" : {
+              "type" : "boolean"
+            },
+            "shard_failures" : {
+              "type" : "integer"
+            }
+          },
+          "required" : [
+            "matches",
+            "took_millis",
+            "timed_out",
+            "shard_failures"
+          ],
+          "additionalProperties" : false
+        },
+        "process_nanos" : {
+          "type" : "integer"
+        },
+        "process_time" : {
+          "type" : "string"
+        },
+        "pages_emitted" : {
+          "type" : "integer"
+        },
+        "rows_emitted" : {
+          "type" : "integer"
+        },
+        "failure" : {
+          "type" : "string"
+        }
+      },
+      "required" : [
+        "mode",
+        "indices",
+        "size",
+        "field_caps_reused",
+        "process_nanos",
+        "pages_emitted",
+        "rows_emitted"
       ],
       "additionalProperties" : false
     },
@@ -1725,6 +1842,9 @@
                   "$ref" : "#/definitions/OperatorStatus_enrich_query_source"
                 },
                 {
+                  "$ref" : "#/definitions/OperatorStatus_eql_source"
+                },
+                {
                   "$ref" : "#/definitions/OperatorStatus_exchange_sink"
                 },
                 {
@@ -1946,6 +2066,9 @@
         "row_groups_dictionary_filter_skipped" : {
           "type" : "integer"
         },
+        "row_groups_bloom_filter_skipped" : {
+          "type" : "integer"
+        },
         "page_index_used" : {
           "type" : "boolean"
         },
@@ -1996,6 +2119,7 @@
         "row_groups_total",
         "row_groups_kept",
         "row_groups_dictionary_filter_skipped",
+        "row_groups_bloom_filter_skipped",
         "page_index_used",
         "rows_in_kept_row_groups",
         "rows_after_page_index",

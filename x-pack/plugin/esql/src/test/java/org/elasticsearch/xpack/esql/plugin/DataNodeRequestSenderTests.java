@@ -12,7 +12,10 @@ import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.NoShardAvailableActionException;
 import org.elasticsearch.action.OriginalIndices;
+import org.elasticsearch.action.search.SearchContextIdForNode;
 import org.elasticsearch.action.search.SearchRequest;
+import org.elasticsearch.action.search.SearchShardsGroup;
+import org.elasticsearch.action.search.SearchShardsResponse;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.cluster.ClusterName;
@@ -57,6 +60,7 @@ import org.elasticsearch.node.NodeClosedException;
 import org.elasticsearch.node.ResponseCollectorService;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.search.internal.AliasFilter;
+import org.elasticsearch.search.internal.ShardSearchContextId;
 import org.elasticsearch.search.scheduling.SearchLoadMetrics;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.Task;
@@ -425,6 +429,56 @@ public class DataNodeRequestSenderTests extends ComputeTestCase {
         assertThat(sent.size(), equalTo(2));
     }
 
+    /**
+     * A request that failed adds its peak memory to the query, but not its documents: its shard is retried on another node, which
+     * counts them.
+     */
+    public void testFailedRequestAddsOnlyItsPeakMemory() {
+        var targetShards = List.of(targetShard(shard1, node1, node2));
+        var threadContext = threadPool.getThreadContext();
+        var response = safeGet(sendRequests(false, -1, targetShards, (node, shardIds, aliasFilters, listener) -> {
+            if (Objects.equals(node1, node)) {
+                runWithDelay(() -> {
+                    ActionListener<DataNodeComputeResponse> failing = DataNodeComputeHandler.reportingFailedPeakMemory(
+                        threadContext,
+                        listener,
+                        ActionListener.wrap(listener::onResponse, e -> listener.onFailure(e, false))
+                    );
+                    FailedComputeUsageHeader.write(threadContext, usage(3, 100));
+                    failing.onFailure(new RuntimeException("test request level non fatal failure"));
+                    assertThat("the usage doesn't reach the client", threadContext.getResponseHeaders(), anEmptyMap());
+                });
+            } else {
+                runWithDelay(() -> listener.onResponse(new DataNodeComputeResponse(usage(5, 10), Map.of())));
+            }
+        }));
+        assertThat(response.successfulShards, equalTo(1));
+        assertThat(response.getCompletionInfo().documentsFound(), equalTo(5L));
+        assertThat(response.getCompletionInfo().peakMemoryBytes(), equalTo(100L));
+    }
+
+    private static DriverCompletionInfo usage(long documentsFound, long peakMemoryBytes) {
+        return new DriverCompletionInfo(
+            documentsFound,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            SearchLoadMetrics.EMPTY,
+            peakMemoryBytes,
+            List.of(),
+            List.of(),
+            Map.of(),
+            false,
+            false,
+            Set.of()
+        );
+    }
+
     public void testNonFatalFailedOnAllNodes() {
         var targetShards = List.of(targetShard(shard1, node1, node2));
         var sent = ConcurrentCollections.<NodeRequest>newQueue();
@@ -465,6 +519,7 @@ public class DataNodeRequestSenderTests extends ComputeTestCase {
             cpuNanos,
             0,
             SearchLoadMetrics.EMPTY,
+            0L,
             List.of(),
             List.of(),
             Map.of(),
@@ -648,6 +703,163 @@ public class DataNodeRequestSenderTests extends ComputeTestCase {
         }));
         assertThat(take(sent, 1), contains(nodeRequest(node1, shard1)));
         assertThat(take(sent, 1), anyOf(contains(nodeRequest(node2, shard2)), contains(nodeRequest(warmNode2, shard2))));
+    }
+
+    /**
+     * With a snapshot, each shard is read from its reader on the node that holds it, and a shard it has no reader for is skipped.
+     */
+    public void testSnapshotTargetsTheReaders() {
+        publish(Map.of(shard1.shardId(), List.of(started(node1, "a1"), started(node2, "a2"))));
+        ShardSearchContextId readerId = new ShardSearchContextId("session", 1);
+        DataNodeRequestSender sender = setup(List.of(), (node, shards, aliasFilters, listener) -> {}).snapshot(
+            new SnapshotReaders(Map.of(shard1.shardId(), new SearchContextIdForNode(null, node2.getId(), readerId)))
+        ).build();
+        SearchShardsResponse response = new SearchShardsResponse(
+            List.of(
+                new SearchShardsGroup(shard1.shardId(), List.of(node1.getId(), node2.getId()), false, SplitShardCountSummary.UNSET),
+                new SearchShardsGroup(shard2.shardId(), List.of(node1.getId()), false, SplitShardCountSummary.UNSET)
+            ),
+            0,
+            List.of(node1, node2),
+            Map.of()
+        );
+        var targets = sender.targetShards(Set.of("index"), response);
+        assertThat(targets.totalShards(), equalTo(2));
+        assertThat(targets.skippedShards(), equalTo(1));
+        assertThat(targets.shards().keySet(), equalTo(Set.of(shard1.shardId())));
+        assertThat(targets.getShard(shard1.shardId()).remainingNodes(), equalTo(List.of(node2)));
+        assertThat(targets.getShard(shard1.shardId()).readerId(), equalTo(readerId));
+    }
+
+    /**
+     * A shard of an index deleted since the snapshot was taken, which search_shards no longer lists, fails rather than vanishes.
+     */
+    public void testSnapshotShardOfADeletedIndexFails() {
+        publish(Map.of(shard1.shardId(), List.of(started(node1, "a1"))));
+        ShardId deleted = new ShardId("deleted", "deleted-uuid", 0);
+        DataNodeRequestSender sender = setup(List.of(), (node, shards, aliasFilters, listener) -> {}).snapshot(
+            new SnapshotReaders(
+                Map.of(
+                    shard1.shardId(),
+                    new SearchContextIdForNode(null, node1.getId(), new ShardSearchContextId("session", 1)),
+                    deleted,
+                    new SearchContextIdForNode(null, node1.getId(), new ShardSearchContextId("session", 2))
+                )
+            )
+        ).build();
+        SearchShardsResponse response = new SearchShardsResponse(
+            List.of(new SearchShardsGroup(shard1.shardId(), List.of(node1.getId()), false, SplitShardCountSummary.UNSET)),
+            0,
+            List.of(node1),
+            Map.of()
+        );
+        var targets = sender.targetShards(Set.of("index", "deleted"), response);
+        assertThat(targets.totalShards(), equalTo(2));
+        assertThat(targets.skippedShards(), equalTo(0));
+        assertThat(targets.getShard(deleted).remainingNodes(), empty());
+    }
+
+    /**
+     * A snapshot's shard is not read on another copy than the one holding its reader: that copy would read another version.
+     */
+    public void testSnapshotShardIsNotReadOnAnotherCopy() {
+        ShardSearchContextId readerId = new ShardSearchContextId("session", 1);
+        var sent = ConcurrentCollections.<NodeRequest>newQueue();
+        var response = safeGet(setup(List.of(targetShard(shard1, readerId, node1)), (node, shards, aliasFilters, listener) -> {
+            sent.add(new NodeRequest(node, shards, aliasFilters));
+            runWithDelay(() -> listener.onResponse(shardNotFound(shards.toArray(DataNodeRequest.Shard[]::new))));
+        }).snapshot(new SnapshotReaders(Map.of(shard1.shardId(), new SearchContextIdForNode(null, node1.getId(), readerId))))
+            .allowPartialResults(true)
+            .resolver(shardIds -> Map.of(shard1.shardId(), List.of(node2)))
+            .routingWaitTimeout(TimeValue.ZERO)
+            .start());
+        assertThat(response.failedShards, equalTo(1));
+        assertThat(sent.size(), equalTo(1));
+        NodeRequest request = sent.remove();
+        assertThat(request.node(), equalTo(node1));
+        assertThat(request.shards().getFirst().readerId(), equalTo(readerId));
+    }
+
+    /**
+     * A snapshot's shard whose reader any copy can reopen is retried on another copy, as a search on a point in time is.
+     */
+    public void testReproducibleSnapshotShardIsReadOnAnotherCopy() {
+        ShardSearchContextId readerId = new ShardSearchContextId("session", 1, "commit");
+        var response = safeGet(
+            setup(
+                List.of(targetShard(shard1, readerId, node1)),
+                (node, shards, aliasFilters, listener) -> runWithDelay(
+                    () -> listener.onResponse(
+                        node.equals(node2)
+                            ? new DataNodeComputeResponse(DriverCompletionInfo.EMPTY, Map.of())
+                            : shardNotFound(shards.toArray(DataNodeRequest.Shard[]::new))
+                    )
+                )
+            ).snapshot(new SnapshotReaders(Map.of(shard1.shardId(), new SearchContextIdForNode(null, node1.getId(), readerId))))
+                .resolver(shardIds -> Map.of(shard1.shardId(), List.of(node2)))
+                .routingWaitTimeout(TimeValue.ZERO)
+                .start()
+        );
+        assertThat(response.successfulShards, equalTo(1));
+        assertThat(response.failedShards, equalTo(0));
+    }
+
+    /**
+     * Under the default routing wait, a snapshot's shard whose reader only its holder can read fails as soon as the holder
+     * refuses the request or can't be reached. No other copy can read that version, so there is nothing to wait for, and
+     * the started copy that the routing offers on another node is not asked.
+     */
+    public void testWritableSnapshotShardFailsWithoutWaitingForRouting() {
+        RecordedMetrics recorded = new RecordedMetrics();
+        ShardSearchContextId readerId = new ShardSearchContextId("session", 1);
+        Exception unavailable = randomNodeUnavailableFailure(node1);
+        var sent = ConcurrentCollections.<NodeRequest>newQueue();
+        var future = setup(List.of(targetShard(shard1, readerId, node1)), (node, shards, aliasFilters, listener) -> {
+            sent.add(new NodeRequest(node, shards, aliasFilters));
+            runWithDelay(() -> listener.onFailure(unavailable, false));
+        }).snapshot(new SnapshotReaders(Map.of(shard1.shardId(), new SearchContextIdForNode(null, node1.getId(), readerId))))
+            .allowPartialResults(true)
+            .resolver(shardIds -> Map.of(shard1.shardId(), List.of(node2)))
+            .routingWaitTimeout(DEFAULT_ROUTING_WAIT_TIMEOUT)
+            .metrics(recorded)
+            .start();
+        // well before the routing wait would end
+        var response = future.actionGet(10, TimeUnit.SECONDS);
+        assertThat(response.failedShards, equalTo(1));
+        assertThat(response.failures.get(0).getCause(), instanceOf(reportedAs(unavailable)));
+        assertThat(recorded.routingWaits(), equalTo(0L));
+        assertThat(sent.stream().map(NodeRequest::node).toList(), equalTo(List.of(node1)));
+        assertThat(sent.remove().shards().getFirst().readerId(), equalTo(readerId));
+    }
+
+    /**
+     * Under the default routing wait, a snapshot's shard whose reader any copy can reopen is read on the started copy that
+     * the routing offers once its holder refuses the request or can't be reached. That copy reopens the same reader.
+     */
+    public void testReproducibleSnapshotShardIsReadOnAnotherCopyWhenItsHolderFails() {
+        RecordedMetrics recorded = new RecordedMetrics();
+        ShardSearchContextId readerId = new ShardSearchContextId("session", 1, "commit");
+        Exception unavailable = randomNodeUnavailableFailure(node1);
+        var sent = ConcurrentCollections.<NodeRequest>newQueue();
+        var response = safeGet(setup(List.of(targetShard(shard1, readerId, node1)), (node, shards, aliasFilters, listener) -> {
+            sent.add(new NodeRequest(node, shards, aliasFilters));
+            if (node.equals(node1)) {
+                runWithDelay(() -> listener.onFailure(unavailable, false));
+            } else {
+                runWithDelay(() -> listener.onResponse(ok()));
+            }
+        }).snapshot(new SnapshotReaders(Map.of(shard1.shardId(), new SearchContextIdForNode(null, node1.getId(), readerId))))
+            .resolver(shardIds -> Map.of(shard1.shardId(), List.of(node2)))
+            .routingWaitTimeout(DEFAULT_ROUTING_WAIT_TIMEOUT)
+            .metrics(recorded)
+            .start());
+        assertThat(response.successfulShards, equalTo(1));
+        assertThat(response.failedShards, equalTo(0));
+        assertThat(recorded.routingWaits(), equalTo(0L));
+        assertThat(sent.stream().map(NodeRequest::node).toList(), equalTo(List.of(node1, node2)));
+        for (NodeRequest request : sent) {
+            assertThat(request.shards().getFirst().readerId(), equalTo(readerId));
+        }
     }
 
     public void testRetryMovedShard() {
@@ -3799,6 +4011,20 @@ public class DataNodeRequestSenderTests extends ComputeTestCase {
         return new DataNodeComputeResponse(DriverCompletionInfo.EMPTY, failures);
     }
 
+    static DataNodeRequestSender.TargetShard targetShard(
+        DataNodeRequest.Shard shard,
+        ShardSearchContextId readerId,
+        DiscoveryNode... nodes
+    ) {
+        return new DataNodeRequestSender.TargetShard(
+            shard.shardId(),
+            new ArrayList<>(Arrays.asList(nodes)),
+            null,
+            shard.splitShardCountSummary(),
+            readerId
+        );
+    }
+
     static DataNodeRequestSender.TargetShard targetShard(DataNodeRequest.Shard shard, DiscoveryNode... nodes) {
         return new DataNodeRequestSender.TargetShard(
             shard.shardId(),
@@ -3940,6 +4166,7 @@ public class DataNodeRequestSenderTests extends ComputeTestCase {
         private final Sender sender;
         private CancellableTask task = newTask();
         private SliceSelection slices = SliceSelection.UNSPECIFIED;
+        private SnapshotReaders snapshot = null;
         private boolean allowPartialResults = false;
         private int concurrentRequests = -1;
         private int attempts = DEFAULT_RESOLUTION_ATTEMPTS;
@@ -3961,6 +4188,12 @@ public class DataNodeRequestSenderTests extends ComputeTestCase {
 
         SenderSetup task(CancellableTask task) {
             this.task = task;
+            return this;
+        }
+
+        /** The readers of the query's snapshot on the cluster. */
+        SenderSetup snapshot(SnapshotReaders snapshot) {
+            this.snapshot = snapshot;
             return this;
         }
 
@@ -4076,6 +4309,7 @@ public class DataNodeRequestSenderTests extends ComputeTestCase {
                 new OriginalIndices(new String[0], SearchRequest.DEFAULT_INDICES_OPTIONS),
                 null,
                 slices,
+                snapshot,
                 "",
                 allowPartialResults,
                 concurrentRequests,

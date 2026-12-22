@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.tree;
 
 import com.carrotsearch.randomizedtesting.annotations.ParametersFactory;
 
+import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.Build;
 import org.elasticsearch.cluster.metadata.DatasetFieldMapping;
 import org.elasticsearch.cluster.metadata.DatasetMapping;
@@ -29,6 +30,7 @@ import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.TermQueryBuilder;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.core.enrich.EnrichPolicy;
+import org.elasticsearch.xpack.esql.analysis.ColumnDescription;
 import org.elasticsearch.xpack.esql.core.capabilities.UnresolvedException;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeMap;
@@ -48,9 +50,11 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.tree.SourceTests;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
+import org.elasticsearch.xpack.esql.core.type.NestedEsField;
 import org.elasticsearch.xpack.esql.datasources.DeclaredReadSpec;
 import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
 import org.elasticsearch.xpack.esql.datasources.SchemaReconciliation;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.enrich.MatchConfig;
@@ -67,9 +71,11 @@ import org.elasticsearch.xpack.esql.expression.promql.function.PromqlFunctionDef
 import org.elasticsearch.xpack.esql.index.EsIndex;
 import org.elasticsearch.xpack.esql.index.IndexProperties;
 import org.elasticsearch.xpack.esql.into.IntoOptions;
+import org.elasticsearch.xpack.esql.plan.PruningConditions;
 import org.elasticsearch.xpack.esql.plan.logical.BranchIdentity;
 import org.elasticsearch.xpack.esql.plan.logical.BranchPlan;
 import org.elasticsearch.xpack.esql.plan.logical.CompoundOutputEval;
+import org.elasticsearch.xpack.esql.plan.logical.Dedup;
 import org.elasticsearch.xpack.esql.plan.logical.Dissect;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Fork;
@@ -529,6 +535,9 @@ public class EsqlNodeSubclassTests<T extends B, B extends Node<B>> extends NodeS
         } else if (argClass == Grok.Parser.class) {
             // Grok.Parser is a record / final, cannot be mocked
             return Grok.pattern(Source.EMPTY, randomGrokPattern());
+        } else if (argClass == ColumnDescription.class) {
+            // ColumnDescription is a record, cannot be mocked
+            return new ColumnDescription(null, null, randomAlphaOfLength(5), null, List.of(), null, null, List.of(), List.of(), null);
         } else if (argClass == IntoOptions.class) {
             return randomIntoOptions();
         } else if (argClass == FileList.class) {
@@ -552,6 +561,13 @@ public class EsqlNodeSubclassTests<T extends B, B extends Node<B>> extends NodeS
                 Map.of(randomAlphaOfLength(4), randomAlphaOfLength(5)),
                 Map.of(randomAlphaOfLength(4), "yyyy-MM-dd"),
                 Set.of(randomAlphaOfLength(4), randomAlphaOfLength(5))
+            );
+        } else if (argClass == PruningConditions.class) {
+            return PruningConditions.of(
+                List.of(
+                    new Literal(Source.EMPTY, randomBoolean(), DataType.BOOLEAN),
+                    new Literal(Source.EMPTY, new BytesRef(randomAlphaOfLength(4)), DataType.KEYWORD)
+                )
             );
         } else if (argClass == MatchConfig.class) {
             // MatchConfig is final, cannot be mocked
@@ -667,6 +683,18 @@ public class EsqlNodeSubclassTests<T extends B, B extends Node<B>> extends NodeS
         }
         if (argClass == EsField.class) {
             return randomEsField(4);
+        }
+        if (argClass == NestedEsField.class) {
+            return new NestedEsField(
+                new EsField(randomAlphaOfLength(5), DataType.NESTED, Map.of(), false, EsField.TimeSeriesFieldType.NONE),
+                Map.of(
+                    randomAlphaOfLength(5),
+                    new EsField(randomAlphaOfLength(5), DataType.KEYWORD, Map.of(), true, EsField.TimeSeriesFieldType.NONE)
+                )
+            );
+        }
+        if (argClass == DatasetField.class) {
+            return DatasetField.list(randomAlphaOfLength(5), randomBoolean(), DatasetField.value("e", randomFrom(DataType.types()), true));
         }
         if (argClass == EsIndex.class) {
             return randomEsIndex();
@@ -895,7 +923,10 @@ public class EsqlNodeSubclassTests<T extends B, B extends Node<B>> extends NodeS
                 args[i] = nodeCtorArgs[i] == nodeCtorArgs[changedArgOffset] ? changedArgValue : nodeCtorArgs[i];
             }
 
-            T reflectionTransformed = ctor.newInstance(args);
+            T reflectionTransformed = node instanceof Dedup && changedArgValue instanceof LogicalPlan newChild
+                // DEDUP's keys are the columns of its child, so replacing the child derives them again.
+                ? subclass.cast(new Dedup(node.source(), newChild))
+                : ctor.newInstance(args);
             assertEquals(reflectionTransformed, transformed);
         }
     }

@@ -15,20 +15,20 @@ import org.elasticsearch.cluster.metadata.Dataset;
 import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolution;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSource;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSourceMetadata;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 
 import java.util.EnumSet;
 import java.util.List;
 import java.util.Map;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.externalResolutionFor;
-import static org.elasticsearch.xpack.esql.EsqlTestUtils.referenceAttribute;
 
 /**
  * Plan snapshots for {@code _class} and {@code _name}: what the rule that answers them actually leaves in a plan.
@@ -206,10 +206,10 @@ public class RelationClassGoldenTests extends GoldenTestCase {
     }
 
     private static ExternalSourceMetadata schemaFor(String resource) {
-        List<Attribute> schema = List.of(
-            referenceAttribute("emp_no", DataType.INTEGER),
-            referenceAttribute("salary", DataType.INTEGER),
-            referenceAttribute("dept", DataType.INTEGER)
+        List<DatasetField> schema = List.of(
+            datasetColumn("emp_no", DataType.INTEGER, false),
+            datasetColumn("salary", DataType.INTEGER, false),
+            datasetColumn("dept", DataType.INTEGER, false)
         );
         return new ExternalSourceMetadata() {
             @Override
@@ -218,7 +218,7 @@ public class RelationClassGoldenTests extends GoldenTestCase {
             }
 
             @Override
-            public List<Attribute> schema() {
+            public List<DatasetField> schema() {
                 return schema;
             }
 

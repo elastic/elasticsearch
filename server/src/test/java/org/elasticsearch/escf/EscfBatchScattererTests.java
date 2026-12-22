@@ -16,6 +16,7 @@ import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.recycler.Recycler;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.MockPageCacheRecycler;
+import org.elasticsearch.common.util.PageCacheRecycler;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.sourcebatch.SourceRowToXContent;
 import org.elasticsearch.test.ESTestCase;
@@ -26,9 +27,13 @@ import org.elasticsearch.xcontent.json.JsonXContent;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Supplier;
+
+import static org.hamcrest.Matchers.greaterThan;
 
 public class EscfBatchScattererTests extends ESTestCase {
 
@@ -222,18 +227,46 @@ public class EscfBatchScattererTests extends ESTestCase {
         }
     }
 
+    /** Stored spellings of floating-point values survive the scatter for dense, columnar-array and union columns. */
     public void testLexicalForms() throws IOException {
-        List<BytesReference> docs = List.of(json("{\"d\":-1.90}"), json("{\"d\":3.14}"), json("{\"d\":7.50}"), json("{\"u\":null}"));
+        List<BytesReference> docs = List.of(
+            json("{\"d\":-1.90,\"a\":[12.40,1.90],\"u\":7.50}"),
+            json("{\"d\":3.14,\"a\":[2.5,0.10],\"u\":\"x\"}"),
+            json("{\"d\":7.50,\"a\":[3.25],\"u\":[0.5,1.0e2]}"),
+            json("{\"u\":null}")
+        );
         try (EscfBatch source = encode(docs)) {
             assertEquals(EscfColumnKind.DOUBLE, columnKind(source, "d"));
+            assertEquals(EscfColumnKind.ARRAY, columnKind(source, "a"));
+            assertEquals(EscfColumnKind.UNION, columnKind(source, "u"));
             int[] selectors = { 0, 1, 0, 1 };
             EscfBatch[] parts = scatter(source, selectors, 2);
             try {
                 assertRoundTripRows(source, selectors, parts);
                 assertEquals(List.of("-1.90", "7.50"), spellings(parts[0], "d"));
                 assertEquals(List.of("3.14"), spellings(parts[1], "d"));
+                // 3.25 has no stored spelling and follows two elements that have one
+                assertEquals(List.of("12.40", "1.90", "3.25"), spellings(parts[0], "a"));
+                // 2.5 has no stored spelling and comes before the first element that has one
+                assertEquals(List.of("2.5", "0.10"), spellings(parts[1], "a"));
+                assertEquals(List.of("7.50", "0.5", "1.0e2"), spellings(parts[0], "u"));
+                assertEquals(Arrays.asList("x", null), spellings(parts[1], "u"));
             } finally {
                 closeAll(parts);
+            }
+
+            // A slice that starts at the second document: its first array element is the third element of the child.
+            EscfBatch slice = (EscfBatch) source.slice(1, 4);
+            int[] sliceSelectors = { 1, 0, 1 };
+            EscfBatch[] sliceParts = scatter(slice, sliceSelectors, 2);
+            try {
+                assertRoundTripRows(slice, sliceSelectors, sliceParts);
+                assertEquals(List.of("7.50"), spellings(sliceParts[0], "d"));
+                assertEquals(List.of("3.14"), spellings(sliceParts[1], "d"));
+                assertEquals(List.of("3.25"), spellings(sliceParts[0], "a"));
+                assertEquals(List.of("2.5", "0.10"), spellings(sliceParts[1], "a"));
+            } finally {
+                closeAll(sliceParts);
             }
         }
     }
@@ -614,6 +647,135 @@ public class EscfBatchScattererTests extends ESTestCase {
             int[] selectors = { 0, 1, 0, 1 };
             assertRoundTrip(source, selectors, 2);
         }
+    }
+
+    /**
+     * A slice that starts past the first document scatters the same rows as the source, for every column kind: the slice's columns
+     * start mid-window, and its array columns start mid-child, as {@code sliceInternal} keeps the child unsliced.
+     */
+    public void testSlicedSource() throws IOException {
+        List<BytesReference> docs = randomDocs(randomIntBetween(10, 200));
+        try (EscfBatch source = encode(docs, Set.of("fa"))) {
+            assertEveryKind(source);
+            int from = randomIntBetween(1, docs.size() - 2);
+            int to = randomIntBetween(from + 1, docs.size());
+            EscfBatch slice = (EscfBatch) source.slice(from, to);
+            int partitionCount = randomIntBetween(1, 4);
+            assertRoundTrip(slice, randomSelectors(slice.docCount(), partitionCount), partitionCount);
+        }
+    }
+
+    /**
+     * Every column's payload, array children included, spans several recycler pages, so values straddle page boundaries; both the
+     * source and a slice of it scatter the same rows.
+     */
+    public void testPayloadsSpanPages() throws IOException {
+        List<BytesReference> docs = randomDocs(8000);
+        try (EscfBatch source = encode(docs, Set.of("fa"))) {
+            assertEveryKind(source);
+            for (int c = 0; c < source.columnCount(); c++) {
+                EscfColumn column = source.column(c);
+                EscfColumn payloadColumn = column instanceof EscfArrayColumn array ? array.child() : column;
+                if (payloadColumn.kind() != EscfColumnKind.BOOL) {
+                    assertThat(
+                        source.schema().getFullPath(c),
+                        payloadColumn.payload().length(),
+                        greaterThan(2 * PageCacheRecycler.BYTE_PAGE_SIZE)
+                    );
+                }
+            }
+            int partitionCount = randomIntBetween(2, 4);
+            assertRoundTrip(source, randomSelectors(source.docCount(), partitionCount), partitionCount);
+
+            int from = randomIntBetween(1, docs.size() / 2);
+            EscfBatch slice = (EscfBatch) source.slice(from, docs.size());
+            assertRoundTrip(slice, randomSelectors(slice.docCount(), partitionCount), partitionCount);
+        }
+    }
+
+    /**
+     * Documents with a field of every column kind, each absent from about a third of the documents: {@code l} long, {@code d}
+     * double with some stored spellings, {@code b} bool, {@code s} string, {@code u} union, and arrays of up to four longs
+     * ({@code la}), doubles ({@code da}), float-exact values for a FLOAT child ({@code fa}) and strings ({@code sa}).
+     */
+    private static List<BytesReference> randomDocs(int count) {
+        List<BytesReference> docs = new ArrayList<>(count);
+        for (int doc = 0; doc < count; doc++) {
+            StringBuilder json = new StringBuilder("{");
+            for (String field : List.of("l", "d", "b", "s", "u", "la", "da", "fa", "sa")) {
+                // the first document holds every field, with a null for the union and a non-empty array for each array field, so
+                // that every column settles on its kind however few documents there are
+                boolean first = doc == 0;
+                if (first == false && randomIntBetween(0, 2) == 0) {
+                    continue;
+                }
+                if (json.length() > 1) {
+                    json.append(',');
+                }
+                json.append('"').append(field).append("\":");
+                switch (field) {
+                    case "l" -> json.append(randomLong());
+                    case "d" -> json.append(randomAmount());
+                    case "b" -> json.append(randomBoolean());
+                    case "s" -> json.append('"').append(randomAlphaOfLengthBetween(5, 20)).append('"');
+                    case "u" -> json.append(first ? "null" : switch (randomIntBetween(0, 3)) {
+                        case 0 -> Long.toString(randomLong());
+                        case 1, 2 -> '"' + randomAlphaOfLengthBetween(5, 20) + '"';
+                        default -> randomBoolean() ? "null" : Boolean.toString(randomBoolean());
+                    });
+                    case "la" -> appendArray(json, first, () -> Long.toString(randomLong()));
+                    case "da" -> appendArray(json, first, EscfBatchScattererTests::randomAmount);
+                    // quarters are exact in a float
+                    case "fa" -> appendArray(json, first, () -> Double.toString(randomIntBetween(-100_000, 100_000) / 4.0));
+                    case "sa" -> appendArray(json, first, () -> '"' + randomAlphaOfLengthBetween(5, 20) + '"');
+                    default -> throw new AssertionError("unknown field [" + field + "]");
+                }
+            }
+            docs.add(json(json.append('}').toString()));
+        }
+        return docs;
+    }
+
+    /** An amount with two decimals; one in ten ends in a zero, which the encoder stores the spelling of. */
+    private static String randomAmount() {
+        int cents = randomIntBetween(0, 99_999);
+        return cents / 100 + "." + cents % 100 / 10 + cents % 10;
+    }
+
+    private static void appendArray(StringBuilder json, boolean nonEmpty, Supplier<String> element) {
+        json.append('[');
+        int length = randomIntBetween(nonEmpty ? 1 : 0, 4);
+        for (int e = 0; e < length; e++) {
+            if (e > 0) {
+                json.append(',');
+            }
+            json.append(element.get());
+        }
+        json.append(']');
+    }
+
+    /** Asserts that {@code batch} has the columns of {@link #randomDocs}, each of the kind it is meant to exercise. */
+    private static void assertEveryKind(EscfBatch batch) {
+        assertEquals(EscfColumnKind.LONG, columnKind(batch, "l"));
+        assertEquals(EscfColumnKind.DOUBLE, columnKind(batch, "d"));
+        assertEquals(EscfColumnKind.BOOL, columnKind(batch, "b"));
+        assertEquals(EscfColumnKind.STRING, columnKind(batch, "s"));
+        assertEquals(EscfColumnKind.UNION, columnKind(batch, "u"));
+        for (String path : List.of("la", "da", "fa", "sa")) {
+            assertEquals(path, EscfColumnKind.ARRAY, columnKind(batch, path));
+        }
+        assertEquals(EscfColumnKind.LONG, column(batch, "la").leafValueKind());
+        assertEquals(EscfColumnKind.DOUBLE, column(batch, "da").leafValueKind());
+        assertEquals(EscfColumnKind.FLOAT, column(batch, "fa").leafValueKind());
+        assertEquals(EscfColumnKind.STRING, column(batch, "sa").leafValueKind());
+    }
+
+    private static int[] randomSelectors(int docCount, int partitionCount) {
+        int[] selectors = new int[docCount];
+        for (int row = 0; row < docCount; row++) {
+            selectors[row] = randomIntBetween(0, partitionCount - 1);
+        }
+        return selectors;
     }
 
     /**

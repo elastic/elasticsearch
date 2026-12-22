@@ -153,6 +153,7 @@ public class SearchExecutionContext extends QueryRewriteContext {
     private QueryBuilder aliasFilter;
     private SliceSelection sliceSelection = SliceSelection.UNSPECIFIED;
     private boolean rewriteToNamedQueries = false;
+    private boolean validatingWithoutRewrite;
 
     private final Integer requestSize;
     private final MapperMetrics mapperMetrics;
@@ -259,6 +260,7 @@ public class SearchExecutionContext extends QueryRewriteContext {
         );
         this.sliceSelection = source.sliceSelection;
         this.fieldVisibilityPredicate = source.fieldVisibilityPredicate;
+        this.validatingWithoutRewrite = source.validatingWithoutRewrite;
     }
 
     private SearchExecutionContext(
@@ -488,6 +490,18 @@ public class SearchExecutionContext extends QueryRewriteContext {
         return mapperService.isMetadataField(field);
     }
 
+    /**
+     * Whether {@code type} is a runtime field type of {@code field}, one the search request defines or the mapping defines in its
+     * {@code runtime} section. A runtime field is defined at the root, so it has no nested parent whatever its name suggests.
+     * The type is compared as well as the name because a request runtime field can share its name with a mapped field.
+     */
+    public boolean isRuntimeField(String field, @Nullable MappedFieldType type) {
+        if (type == null) {
+            return false;
+        }
+        return runtimeMappings.get(field) == type || (mappingLookup.isRuntimeField(field) && mappingLookup.getFieldType(field) == type);
+    }
+
     public boolean isMultiField(String field) {
         if (runtimeMappings.containsKey(field)) {
             return false;
@@ -656,12 +670,12 @@ public class SearchExecutionContext extends QueryRewriteContext {
     }
 
     // Package-private for testing.
-    void accountScriptFieldMemory(long bytes, String field, LeafReaderContext ctx) {
+    void accountScriptFieldMemory(LeafReaderContext ctx, long bytes, String label) {
         if (searcher instanceof ContextIndexSearcher contextIndexSearcher
             && ContextIndexSearcher.circuitBreakerOrNull(contextIndexSearcher) != null) {
-            contextIndexSearcher.chargeLeaf(ctx, bytes, "script_doc_values:" + field);
-        } else {
-            addCircuitBreakerMemory(bytes, "script_doc_values:" + field);
+            contextIndexSearcher.chargeLeaf(ctx, bytes, label);
+        } else if (bytes > 0) {
+            addCircuitBreakerMemory(bytes, label);
         }
     }
 
@@ -809,6 +823,19 @@ public class SearchExecutionContext extends QueryRewriteContext {
     @Override
     public final SearchExecutionContext convertToSearchExecutionContext() {
         return this;
+    }
+
+    /** Marks a validation context whose explanation exposes the query before Lucene rewrites it. */
+    public void setValidatingWithoutRewrite() {
+        validatingWithoutRewrite = true;
+    }
+
+    /**
+     * Whether the validate query API can return this query's string representation without a rewrite.
+     * In this case query builders must avoid exposing shard statistics that can include hidden documents.
+     */
+    public boolean isValidatingWithoutRewrite() {
+        return validatingWithoutRewrite;
     }
 
     /** Return the current {@link IndexReader}, or {@code null} if no index reader is available,

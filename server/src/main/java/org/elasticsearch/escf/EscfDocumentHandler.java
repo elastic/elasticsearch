@@ -207,7 +207,8 @@ final class EscfDocumentHandler implements JsonDocumentHandler {
 
     @Override
     public void rawStringField(String fieldName, Utf8Value value) {
-        assert EscfColumnBuilder.StringPadding.BYTES > 0 : "raw string values need padding past each string they are copied into";
+        assert value.needsDestinationPadding() == false || EscfColumnBuilder.StringPadding.BYTES > 0
+            : "raw string values need padding past each string they are copied into";
         if (kvDepth > 0) {
             kvWriter.writeStringField(fieldName, value);
             return;
@@ -257,10 +258,12 @@ final class EscfDocumentHandler implements JsonDocumentHandler {
     @Override
     public void doubleField(String fieldName, double value, boolean fitsFloat, byte[] srcBuf, int srcOff, int srcLen) {
         if (kvDepth > 0) {
-            if (fitsFloat) {
+            // A FLOAT value has no room for a spelling, so a number that has one is written as a double
+            XContentString.UTF8Bytes lexicalForm = lexicalForm(value, srcBuf, srcOff, srcLen);
+            if (fitsFloat && lexicalForm == null) {
                 kvWriter.writeFloatField(fieldName, (float) value);
             } else {
-                kvWriter.writeDoubleField(fieldName, value);
+                kvWriter.writeDoubleField(fieldName, value, lexicalForm);
             }
             return;
         }
@@ -270,6 +273,26 @@ final class EscfDocumentHandler implements JsonDocumentHandler {
             sink.onTextPrimitive(colIdx, backend.columnPath(colIdx), type, new XContentString.UTF8Bytes(srcBuf, srcOff, srcLen));
         } else if (firePathSink) {
             sink.onDoublePrimitive(colIdx, backend.columnPath(colIdx), type, value);
+        }
+    }
+
+    /**
+     * As {@link #doubleField(String, double, boolean, byte[], int, int)}, for a value that has no token because it was
+     * not parsed, and so is spelled as {@code Double.toString} renders it. Not for raw text mode, which passes the token on.
+     */
+    void doubleField(String fieldName, double value, boolean fitsFloat) {
+        assert rawTextMode == false : "raw text mode needs the text of the value";
+        if (kvDepth > 0) {
+            if (fitsFloat) {
+                kvWriter.writeFloatField(fieldName, (float) value);
+            } else {
+                kvWriter.writeDoubleField(fieldName, value);
+            }
+            return;
+        }
+        int colIdx = row.doubleField(fieldName, value);
+        if (firePathSink) {
+            sink.onDoublePrimitive(colIdx, backend.columnPath(colIdx), fitsFloat ? SourceValueType.FLOAT : SourceValueType.DOUBLE, value);
         }
     }
 
@@ -333,7 +356,8 @@ final class EscfDocumentHandler implements JsonDocumentHandler {
 
     @Override
     public void rawArrayElemString(Utf8Value value) {
-        assert EscfColumnBuilder.StringPadding.BYTES > 0 : "raw string values need padding past each string they are copied into";
+        assert value.needsDestinationPadding() == false || EscfColumnBuilder.StringPadding.BYTES > 0
+            : "raw string values need padding past each string they are copied into";
         ensureArrayCapacity();
         elemTypes[elemCount] = RAW_STRING_ELEMENT;
         elemVar[elemCount] = value;
@@ -406,7 +430,20 @@ final class EscfDocumentHandler implements JsonDocumentHandler {
     }
 
     @Override
-    public void arrayElemDouble(double value, boolean fitsFloat) {
+    public void arrayElemDouble(double value, boolean fitsFloat, byte[] srcBuf, int srcOff, int srcLen) {
+        doubleElement(value, fitsFloat, srcBuf, srcOff, srcLen);
+    }
+
+    /**
+     * As {@link #arrayElemDouble(double, boolean, byte[], int, int)}, for a value that has no token because it was not
+     * parsed, and so is spelled as {@code Double.toString} renders it, which is the spelling that is not stored.
+     */
+    void arrayElemDouble(double value, boolean fitsFloat) {
+        doubleElement(value, fitsFloat, null, 0, 0);
+    }
+
+    /** Adds a float or double element, with the text of its token or, for a value that has none, with a null {@code srcBuf}. */
+    private void doubleElement(double value, boolean fitsFloat, @Nullable byte[] srcBuf, int srcOff, int srcLen) {
         ensureArrayCapacity();
         if (inFloatElementsArray()) {
             if (FloatNarrowing.isFloatMidpoint(value)) {
@@ -419,13 +456,17 @@ final class EscfDocumentHandler implements JsonDocumentHandler {
             addFloatElement((float) value);
             return;
         }
-        if (fitsFloat) {
+        // Park the spelling in elemVar. A top-level array hands it on beside its bytes; a nested or key-value array is packed
+        // inline and keeps it in the element (see packAccumulatedElements).
+        XContentString.UTF8Bytes lexicalForm = srcBuf == null ? null : lexicalForm(value, srcBuf, srcOff, srcLen);
+        if (fitsFloat && lexicalForm == null) {
             elemTypes[elemCount] = SourceValueType.FLOAT;
             elemNumeric[elemCount] = Float.floatToRawIntBits((float) value);
         } else {
             elemTypes[elemCount] = SourceValueType.DOUBLE;
             elemNumeric[elemCount] = Double.doubleToRawLongBits(value);
         }
+        elemVar[elemCount] = lexicalForm;
         elemCount++;
     }
 
@@ -591,7 +632,17 @@ final class EscfDocumentHandler implements JsonDocumentHandler {
             return;
         }
         materializeRawElements();
-        PackedArray packed = SourceBatchEncodeHelper.packAccumulatedElements(elemTypes, elemNumeric, elemVar, elemCount, forceUnion);
+        // A FLOAT here is a double that fits a float, so it can be widened next to doubles (see packAccumulatedElements)
+        // Only the top-level array hands its spellings on beside its bytes; a nested one is inline and keeps them in its elements.
+        PackedArray packed = SourceBatchEncodeHelper.packAccumulatedElements(
+            elemTypes,
+            elemNumeric,
+            elemVar,
+            elemCount,
+            forceUnion,
+            true,
+            arrayDepth > 1
+        );
         elemLevel.finish(elemCount);
 
         arrayDepth--;
@@ -606,7 +657,7 @@ final class EscfDocumentHandler implements JsonDocumentHandler {
         } else {
             int colIdx = floatElements && floatArrayColumns
                 ? row.floatArrayField(arrayFieldName, packed.arrayType(), packed.packed())
-                : row.arrayField(arrayFieldName, packed.arrayType(), packed.packed());
+                : row.arrayField(arrayFieldName, packed.arrayType(), packed.packed(), packed.lexicalForms());
             floatElements = false;
             if (firePathSink) {
                 sink.onArrayLeaf(colIdx, backend.columnPath(colIdx));
@@ -655,7 +706,17 @@ final class EscfDocumentHandler implements JsonDocumentHandler {
 
     private void writeKvEndArray() {
         materializeRawElements();
-        PackedArray packed = SourceBatchEncodeHelper.packAccumulatedElements(elemTypes, elemNumeric, elemVar, elemCount, forceUnion);
+        // A FLOAT here is a double that fits a float, so it can be widened next to doubles (see packAccumulatedElements)
+        // An array inside an object is inline and keeps its spellings in its elements.
+        PackedArray packed = SourceBatchEncodeHelper.packAccumulatedElements(
+            elemTypes,
+            elemNumeric,
+            elemVar,
+            elemCount,
+            forceUnion,
+            true,
+            true
+        );
         elemLevel.finish(elemCount);
 
         arrayDepth--;

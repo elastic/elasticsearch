@@ -37,9 +37,11 @@ import org.apache.lucene.search.Query;
 import org.apache.lucene.search.TermInSetQuery;
 import org.apache.lucene.search.TermQuery;
 import org.apache.lucene.search.WildcardQuery;
+import org.apache.lucene.util.Accountable;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.BytesRefBuilder;
 import org.apache.lucene.util.IntsRef;
+import org.apache.lucene.util.RamUsageEstimator;
 import org.apache.lucene.util.automaton.Automata;
 import org.apache.lucene.util.automaton.Automaton;
 import org.apache.lucene.util.automaton.CharacterRunAutomaton;
@@ -47,6 +49,7 @@ import org.apache.lucene.util.automaton.FiniteStringsIterator;
 import org.apache.lucene.util.automaton.Operations;
 import org.apache.lucene.util.automaton.RegExp;
 import org.elasticsearch.ElasticsearchParseException;
+import org.elasticsearch.common.breaker.ChildMemoryCircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.geo.ShapeRelation;
 import org.elasticsearch.common.lucene.BytesRefs;
@@ -101,6 +104,7 @@ import org.elasticsearch.index.mapper.blockloader.docvalues.BytesRefsFromBinaryM
 import org.elasticsearch.index.mapper.blockloader.docvalues.BytesRefsFromCustomBinaryBlockLoader;
 import org.elasticsearch.index.query.SearchExecutionContext;
 import org.elasticsearch.lucene.search.FuzzyQueries;
+import org.elasticsearch.lucene.search.cost.TermsQueryCostEstimator;
 import org.elasticsearch.search.aggregations.support.CoreValuesSourceType;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentParser;
@@ -416,7 +420,7 @@ public class WildcardFieldMapper extends FieldMapper {
             BooleanQuery.Builder rewritten = new BooleanQuery.Builder();
             Integer numClauses = getApproxWildCardQuery(wildcardPattern, rewritten, ngrams);
             if (numClauses == null) {
-                // We have no concrete characters and we're not a pure length query e.g. ???
+                // We have no concrete characters and no length requirement, e.g. * or **, so every value matches
                 return new FieldExistsQuery(name());
             }
             if (numClauses > 0) {
@@ -452,7 +456,7 @@ public class WildcardFieldMapper extends FieldMapper {
             Set<QueryNgram> tokens = new LinkedHashSet<>();
             boolean matchAll = breakIntoTokens(wildcardPattern, tokens, ngrams::addTokens);
             if (matchAll) {
-                // We have no concrete characters and we're not a pure length query e.g. ???
+                // We have no concrete characters and no length requirement, e.g. * or **, so every value matches
                 return null;
             }
             int clauseCount = 0;
@@ -491,7 +495,6 @@ public class WildcardFieldMapper extends FieldMapper {
             String ngramIndexPattern = addLineEndChars(wildcardPattern);
             StringBuilder sequence = new StringBuilder();
             int numWildcardChars = 0;
-            int numWildcardStrings = 0;
             for (int i = 0; i < ngramIndexPattern.length();) {
                 final int c = ngramIndexPattern.codePointAt(i);
                 int length = Character.charCount(c);
@@ -501,7 +504,6 @@ public class WildcardFieldMapper extends FieldMapper {
                             tokenizer.accept(tokens, sequence.toString());
                             sequence = new StringBuilder();
                         }
-                        numWildcardStrings++;
                         break;
                     case WildcardQuery.WILDCARD_CHAR:
                         if (sequence.length() > 0) {
@@ -530,7 +532,9 @@ public class WildcardFieldMapper extends FieldMapper {
             if (sequence.length() > 0) {
                 tokenizer.accept(tokens, sequence.toString());
             }
-            return tokens.isEmpty() && (numWildcardChars == 0 || numWildcardStrings > 0);
+            // Only a pattern with no concrete characters and no ? matches every value. Each ? needs a character, so a pattern
+            // such as ??* still has a minimum length, which only the check against the stored value can enforce.
+            return tokens.isEmpty() && numWildcardChars == 0;
         }
 
         @Override
@@ -1309,25 +1313,28 @@ public class WildcardFieldMapper extends FieldMapper {
         @Override
         public Query termQuery(Object value, SearchExecutionContext context) {
             String searchTerm = BytesRefs.toString(value);
+            // Unlike the terms of a terms query, this copy is the query's own, so no one else has charged for it.
+            final BytesRef term = new BytesRef(searchTerm);
+            if (context != null) {
+                context.addCircuitBreakerMemory(
+                    RamUsageEstimator.shallowSizeOf(term) + RamUsageEstimator.sizeOf(term.bytes),
+                    ChildMemoryCircuitBreaker.CATEGORY_TERMS
+                );
+            }
             BooleanQuery.Builder rewritten = new BooleanQuery.Builder();
             Integer numClauses = getApproxWildCardQuery(escapeWildcardSyntax(searchTerm), rewritten, caseSensitiveNgrams);
             if (numClauses != null && numClauses > 0) {
                 Query approxQuery = rewritten.build();
-                return BinaryDvConfirmedQuery.fromTerms(approxQuery, name(), arrayOrderBinaryDocValues, new BytesRef(searchTerm));
+                return BinaryDvConfirmedQuery.fromTerms(approxQuery, name(), arrayOrderBinaryDocValues, term);
             } else {
-                return BinaryDvConfirmedQuery.fromTerms(
-                    Queries.ALL_DOCS_INSTANCE,
-                    name(),
-                    arrayOrderBinaryDocValues,
-                    new BytesRef(searchTerm)
-                );
+                return BinaryDvConfirmedQuery.fromTerms(Queries.ALL_DOCS_INSTANCE, name(), arrayOrderBinaryDocValues, term);
             }
         }
 
         @Override
         public Query termsQuery(Collection<?> values, @Nullable SearchExecutionContext context) {
             final BytesRef[] terms = buildTerms(values);
-            final Query aproxQuery;
+            final Query approxQuery;
             if (terms.length < WILDCARD_TERMS_EXPANSION_LIMIT) {
                 // If there are few terms, we can approximate each term using a BooleanQuery.
                 final BooleanQuery.Builder builder = new BooleanQuery.Builder();
@@ -1342,7 +1349,7 @@ public class WildcardFieldMapper extends FieldMapper {
                         builder.add(rewritten.build(), Occur.SHOULD);
                     }
                 }
-                aproxQuery = builder.build();
+                approxQuery = builder.build();
             } else {
                 // If there are too many terms, we cannot rewrite approximate into a BooleanQuery as it will use too much memory.
                 // Instead, we generate a TermInSetQuery. In order to match the necessary documents we need to add at least one token
@@ -1360,9 +1367,27 @@ public class WildcardFieldMapper extends FieldMapper {
                     }
                     tokens.clear();
                 }
-                aproxQuery = new TermInSetQuery(name(), tokenList);
+                final TermInSetQuery tokensQuery = new TermInSetQuery(name(), tokenList);
+                if (context != null) {
+                    context.addCircuitBreakerMemory(
+                        new TermsQueryCostEstimator(tokensQuery.ramBytesUsed()).estimate(),
+                        ChildMemoryCircuitBreaker.CATEGORY_TERMS
+                    );
+                    context.markQueryMemoryPreCharged(tokensQuery);
+                }
+                approxQuery = tokensQuery;
             }
-            return BinaryDvConfirmedQuery.fromTerms(new ConstantScoreQuery(aproxQuery), name(), arrayOrderBinaryDocValues, terms);
+            final Query confirmed = BinaryDvConfirmedQuery.fromTerms(
+                new ConstantScoreQuery(approxQuery),
+                name(),
+                arrayOrderBinaryDocValues,
+                terms
+            );
+            if (context != null && confirmed instanceof Accountable accountable) {
+                context.addCircuitBreakerMemory(accountable.ramBytesUsed(), ChildMemoryCircuitBreaker.CATEGORY_TERMS);
+                context.markQueryMemoryPreCharged(confirmed);
+            }
+            return confirmed;
         }
 
         private static BytesRef getMiddleToken(Set<String> tokens) {

@@ -14,8 +14,9 @@ package org.elasticsearch.xpack.esql.plan.logical;
  * {@link InlineStats} is doc-preserving because it joins aggregate values back onto the input rows. {@link Aggregate}
  * is not because each output row summarizes multiple documents. {@code IN} / {@code NOT IN} subquery joins are
  * doc-preserving through their left side only: the subquery decides which rows survive but contributes none.
- * Commands that synthesize rows or combine inputs, such as {@code FUSE}, {@code FORK}, {@code LOOKUP JOIN}, and
- * {@code FROM} subqueries, are deliberately excluded.
+ * Commands that synthesize rows or combine inputs, such as {@code FORK}, {@code LOOKUP JOIN}, and {@code FROM} subqueries,
+ * are deliberately excluded. So is the aggregation of {@code FUSE}, which merges the rows of a document. The
+ * {@code FuseScoreEval} below it only scores each row again, so it is doc-preserving.
  * Consumers should follow {@link #preservingInput()} instead of maintaining their own command allowlist.
  */
 public interface DocPreserving {

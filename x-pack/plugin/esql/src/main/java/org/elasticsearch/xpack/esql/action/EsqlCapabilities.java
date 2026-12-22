@@ -12,7 +12,6 @@ import org.elasticsearch.common.util.FeatureFlag;
 import org.elasticsearch.compute.lucene.query.LuceneQueryEvaluator;
 import org.elasticsearch.compute.lucene.read.ValuesSourceReaderOperator;
 import org.elasticsearch.features.NodeFeature;
-import org.elasticsearch.index.SliceIndexing;
 import org.elasticsearch.index.mapper.flattened.FlattenedFieldMapper;
 import org.elasticsearch.rest.action.admin.cluster.RestNodesCapabilitiesAction;
 import org.elasticsearch.xpack.esql.expression.function.EsqlFunctionRegistry;
@@ -20,7 +19,6 @@ import org.elasticsearch.xpack.esql.expression.function.FunctionDefinition;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.ReplaceStatsFilteredOrNullAggWithEval;
 import org.elasticsearch.xpack.esql.plan.logical.promql.PromqlCommand;
 import org.elasticsearch.xpack.esql.plugin.EsqlFeatures;
-import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.elasticsearch.xpack.esql.plugin.EsqlPlugin;
 
 import java.util.HashSet;
@@ -616,6 +614,12 @@ public class EsqlCapabilities {
          * there, or {@code keyword} if none does.
          */
         FLATTENED_KEYS(EsqlPlugin.FLATTENED_KEYS_FEATURE_FLAG),
+
+        /**
+         * A name under a {@code flattened} column that is not a column is read from the value of the most specific such column in
+         * scope, also after a {@code RENAME}, a {@code LOOKUP JOIN}, an {@code ENRICH} or a {@code STATS}.
+         */
+        FLATTENED_KEY_READS(EsqlPlugin.FLATTENED_KEYS_FEATURE_FLAG),
 
         /**
          * The root of a {@code flattened} field has no value that {@code ignore_above} left out, as a {@code keyword} field.
@@ -1248,6 +1252,26 @@ public class EsqlCapabilities {
         INNER_JOIN_ON_SUBQUERY(JOIN_ON_SUBQUERY.isEnabled()),
 
         /**
+         * {@code LEFT OUTER JOIN} and {@code INNER JOIN} on a subquery with remote clusters or linked projects on either side. A
+         * join whose left side reads a remote index runs on the coordinator.
+         */
+        JOIN_ON_SUBQUERY_REMOTE(JOIN_ON_SUBQUERY.isEnabled()),
+
+        /**
+         * The short forms of a JOIN on a subquery: {@code LEFT JOIN} for {@code LEFT OUTER JOIN}, {@code JOIN} for {@code INNER JOIN},
+         * and a bare name for a subquery that only reads it, as in {@code FROM a | JOIN b ON key} for
+         * {@code FROM a | INNER JOIN (FROM b) ON key}. The name can be an index, view, dataset or named subquery, as in {@code FROM}.
+         */
+        JOIN_ON_SUBQUERY_SHORT_FORMS(JOIN_ON_SUBQUERY.isEnabled()),
+
+        /**
+         * A {@code JOIN} on a subquery under every {@code unmapped_fields} mode. The subquery is a scope of its own: a name after the
+         * join that neither side outputs is nullified or loaded on the left side only, a name inside the subquery follows the mode
+         * there, and under {@code LOAD_ALL} the {@code _unmapped_fields} column comes from the left side only.
+         */
+        JOIN_ON_SUBQUERY_UNMAPPED_FIELDS(JOIN_ON_SUBQUERY.isEnabled()),
+
+        /**
          * LOOKUP JOIN with TEXT fields on the right (right side of the join) (#119473)
          */
         LOOKUP_JOIN_TEXT(JOIN_LOOKUP_V12.isEnabled()),
@@ -1463,6 +1487,12 @@ public class EsqlCapabilities {
          * Support for the {@code exemplars} query setting.
          */
         EXEMPLARS_SETTING_RELEASE,
+
+        /**
+         * An exemplars query returns the document of an exemplar in the {@code exemplar_source} column, and no longer in
+         * {@code _source}.
+         */
+        EXEMPLARS_EXEMPLAR_SOURCE_COLUMN,
 
         /**
          * Are the {@code documents_found} and {@code values_loaded} fields available
@@ -3857,6 +3887,13 @@ public class EsqlCapabilities {
         OPTIONAL_FIELDS_FORK_DROP_MATERIALIZES_SIBLINGS,
 
         /**
+         * {@code FORK} unmapped-field alignment skips the right side of an {@code IndependentSubqueryJoin}, so unmapped fields mentioned
+         * or dropped only inside an IN subquery (or a {@code JOIN} on a subquery) do not leak into the {@code FORK} output or into
+         * sibling branches.
+         */
+        OPTIONAL_FIELDS_FORK_SKIP_SUBQUERY_SCOPE,
+
+        /**
          * _source and synthetic source with LOAD_ALL
          * Also, proper column ordering after loading all unmapped fields. This covers KEEP, DROP and EVAL generated columns.
          * See https://github.com/elastic/elasticsearch/issues/156381 and https://github.com/elastic/elasticsearch/issues/156433
@@ -4282,13 +4319,13 @@ public class EsqlCapabilities {
          * Enables {@code FROM index METADATA _slice}, {@code KEEP _slice}, and pushable
          * {@code WHERE _slice ==} / {@code LIKE} / {@code RLIKE} filters.
          */
-        METADATA_SLICE(SliceIndexing.SLICE_FEATURE_FLAG),
+        METADATA_SLICE,
 
         /**
          * A source reads the slices selected by a {@code _slice == <literal>} or {@code _slice IN (<literals>)} condition that
          * filters it before any {@code LIMIT} or {@code STATS}. A knn function fails on a slice-enabled index without one.
          */
-        SLICE_SELECTION_FROM_FILTER(SliceIndexing.SLICE_FEATURE_FLAG),
+        SLICE_SELECTION_FROM_FILTER,
 
         /**
          * Support for the {@code _class} and {@code _name} metadata fields: {@code _class} is the kind
@@ -4676,6 +4713,22 @@ public class EsqlCapabilities {
         FILLNULL_ALL_COLUMNS_SKIPS_UNDERSCORE_COLUMNS(FILLNULL.isEnabled()),
 
         /**
+         * {@code FILLNULL ... ON *} lists an unsupported column, such as one with conflicting types across the queried indices or
+         * subqueries, in its warning about the columns it left unchanged. One that is always null, such as a field of a type ES|QL
+         * does not support, is still skipped without a warning.
+         * See <a href="https://github.com/elastic/elasticsearch/issues/167575">#167575</a>.
+         */
+        FILLNULL_REPORTS_UNSUPPORTED_COLUMNS(FILLNULL.isEnabled()),
+
+        /**
+         * {@code FILLNULL DEFAULT} only advises "provide an explicit value" for a column a value could still fill ({@code datetime},
+         * {@code date_nanos}, {@code ip}, {@code version}). A column no value can fill - an unsupported or {@code null}-typed column,
+         * a spatial type, a range, a histogram, a counter or {@code aggregate_metric_double} - is reported in a separate warning
+         * without that advice. See <a href="https://github.com/elastic/elasticsearch/issues/170261">#170261</a>.
+         */
+        FILLNULL_DEFAULT_ADVICE_ONLY_WHEN_FILLABLE(FILLNULL.isEnabled()),
+
+        /**
          * {@link org.elasticsearch.xpack.esql.session.IndexResolver} applies {@code -nested} on the
          * field-caps request, so the coordinator never plans nested subfields. Shard extraction
          * and {@code SearchContextStats} treat those fields as absent (constant nulls) instead of
@@ -4994,6 +5047,13 @@ public class EsqlCapabilities {
         DEDUP_IGNORES_SYNTHETIC_UNION_CONVERSIONS,
 
         /**
+         * {@code DEDUP} rejects a union-type column, one with different types across the indices or subqueries it reads, with the
+         * error {@code LIMIT 1 BY} gives for that column. Older nodes left such columns out of the comparison and silently collapsed
+         * rows that differed only in them.
+         */
+        DEDUP_REJECTS_UNION_TYPE_COLUMNS,
+
+        /**
          * Warning, emitted before optimization, when an explicit NULL literal is misused: either the
          * expression always evaluates to NULL, or a NULL in an IN list never matches.
          */
@@ -5139,6 +5199,12 @@ public class EsqlCapabilities {
         DESCRIBE_INTERVAL,
 
         /**
+         * With approximation on, {@code DESCRIBE} reports the columns that approximation adds, with {@code origin: approximation}
+         * and the {@code approximation.type} and {@code approximation.column} columns.
+         */
+        DESCRIBE_APPROXIMATION_COLUMNS,
+
+        /**
          * Fixes a bug in the planner where {@code TS} queries failed with an {@link IllegalStateException} when an aggregation
          * with a filter combined several aggregate functions, such as {@code max(...) - min(...) WHERE ...}.
          */
@@ -5200,13 +5266,45 @@ public class EsqlCapabilities {
 
         /**
          * {@code NESTED_EXPAND} turns one parent row into one row per object of a mapped nested field.
-         * Snapshot-only until the command is advertised.
+         * Follows {@link EsqlPlugin#NESTED_FEATURE_FLAG}. Later nested capabilities follow this one.
          */
-        NESTED_EXPAND(Build.current().isSnapshot()),
+        NESTED_EXPAND(EsqlPlugin.NESTED_FEATURE_FLAG),
+
+        /**
+         * The parent of a nested object is a column of an internal nested type in a query that uses {@code NESTED_EXPAND} or
+         * {@code NESTED_ANY}. Reading it as a value is an error, and the result shows it as an unsupported column of nulls.
+         */
+        NESTED_COLLECTION_COLUMN(NESTED_EXPAND.isEnabled()),
+
+        /**
+         * {@code NESTED_EXPAND} and {@code NESTED_ANY} read an index's nested collection through its column under any name: an
+         * {@code EVAL} copy, a {@code RENAME} or a {@code KEEP} of it. Inside {@code NESTED_ANY} a name under the collection is a
+         * field of its nested objects, whatever other columns are called.
+         */
+        NESTED_COLLECTION_REFERENCE(NESTED_EXPAND.isEnabled()),
+
+        /**
+         * A full-text function over a child of {@code NESTED_EXPAND} searches, and scores, the child documents with the mapping of the
+         * field, as it does inside {@code NESTED_ANY}. Nodes without this reject it, so a mixed cluster must not run tests of the
+         * new behavior.
+         */
+        NESTED_EXPAND_CHILD_SEARCH(EsqlPlugin.NESTED_FEATURE_FLAG),
+
+        /**
+         * {@code NESTED_EXPAND} repeats a runtime field named under its nested path on each child row, and {@code NESTED_ANY}
+         * rejects it.
+         */
+        NESTED_RUNTIME_FIELDS(NESTED_EXPAND.isEnabled()),
+
+        /**
+         * A runtime field named under a nested path is a column of the parent documents, rather than hidden with the nested object's
+         * children.
+         */
+        RUNTIME_FIELDS_UNDER_NESTED_PATH,
 
         /**
          * Streaming execution on {@code POST /_query/stream}: the response streams a columns line, one line
-         * per row and a last line (with {@code complete} and {@code next_offset}) as NDJSON as rows are produced.
+         * per row and a last line (with {@code complete}) as NDJSON as rows are produced.
          * Replaces {@link #STREAMING}: streaming no longer runs on {@code POST /_query}.
          * Also covers the body fields {@code max_rows} and {@code max_bytes}, which end the response early, and
          * {@code store}, of which only {@code none} is accepted.
@@ -5268,9 +5366,9 @@ public class EsqlCapabilities {
         /**
          * The fetch phase for {@code TopN}: with the {@code fetch_phase} pragma or the {@code esql.query.fetch_phase.enabled}
          * setting, a query loads the columns it only needs after its {@code TopN} for the rows that survive it. The setting
-         * is on by default in builds with the feature flag.
+         * is on by default.
          */
-        FETCH_PHASE(EsqlFlags.FETCH_PHASE_FEATURE_FLAG),
+        FETCH_PHASE,
 
         /**
          * A time-series {@code STATS} grouped by the same dimension twice (e.g. {@code BY cluster, c2 = cluster}) reads
@@ -5290,10 +5388,19 @@ public class EsqlCapabilities {
         OPTIONAL_FIELDS_FIX_STATS_GROUPING_ALIAS_OF_UNMAPPED_FIELD,
 
         /**
-         * The ES|QL "Any" controls: the {@code param_any_value} query setting, and the query parameters holding its value, which stand
-         * for "no filter on this". Snapshot-only for now: remove the snapshot check when the feature is released.
+         * An {@code INLINE STATS} grouping with the name of a column that its definition reads, as in
+         * {@code INLINE STATS ... BY x = LENGTH(x)}, reads that column in the whole command. The grouping was resolved a second time
+         * against its own output, which failed when the grouping has another type than the column. And under
+         * {@code unmapped_fields="load"}, {@code "load_all"} and {@code "nullify"}, an unmapped field that such a grouping reads is
+         * loaded or nullified instead of failing with "Unknown column", as for {@code STATS}.
          */
-        PARAM_ANY_VALUE(Build.current().isSnapshot()),
+        INLINE_STATS_FIX_GROUPING_NAMED_LIKE_A_COLUMN_IT_READS,
+
+        /**
+         * The ES|QL "Any" controls: the {@code param_any_value} query setting, and the query parameters holding its value, which stand
+         * for "no filter on this".
+         */
+        PARAM_ANY_VALUE,
 
         /**
          * The type conflict error reports the right number of indices for each type when {@code unmapped_fields="load"} is set and the
@@ -5333,6 +5440,14 @@ public class EsqlCapabilities {
          * The usage information for ESQL has a {@code source_commands} section.
          */
         USAGE_SOURCE_COMMANDS,
+
+        /**
+         * The usage information for ESQL breaks {@code FILLNULL} down into {@code fillnull.*} counters: the target form
+         * ({@code target.all_columns}, {@code target.pattern}, {@code target.names}), the fill value
+         * ({@code value.default}, {@code value.null}, {@code value.literal}), and {@code rejected} for queries the
+         * {@code esql.query.max_fillnull_fields} cap turns away.
+         */
+        USAGE_CONTAINS_FILLNULL_DETAIL,
 
         /**
          * The usage information for ESQL reports the size of the files found by external-source listing as
@@ -5380,6 +5495,84 @@ public class EsqlCapabilities {
          * Query approximation for time-series queries ({@code TS ... | STATS ...}), by sampling whole time series.
          */
         APPROXIMATION_TIME_SERIES(Build.current().isSnapshot()),
+
+        /**
+         * Stops folding a constant collected below a LEFT hash join or a union into the plan above it, where the column takes
+         * other values: a PromQL {@code vector(1) or x} filtered on {@code result == 1.0} kept every series of {@code x}.
+         */
+        FIX_FOLDING_AT_LEFT_JOIN_AND_UNION,
+
+        /**
+         * {@code DESCRIBE} describes a dataset column like an index field: a {@code METADATA} column, such as
+         * {@code _file.path}, reads no field, and a column's role follows from its type.
+         */
+        DESCRIBE_DATASET_FIELD_SEMANTICS,
+
+        /**
+         * A {@code _tsid} loaded with {@code METADATA _tsid} can only be returned. Passing it to a function or operator, such as
+         * {@code COUNT_DISTINCT(_tsid)}, or grouping a {@code STATS} by it fails verification. Before, some of these uses worked and
+         * others failed to plan, for example {@code VALUES(_tsid)} with "illegal data type [_tsid]".
+         */
+        TSID_ONLY_RETURNED,
+
+        /**
+         * A scored {@code AND} or {@code OR} adds nothing for a side that has no score for a row, such as a runtime
+         * {@code KNN} on a vector whose dimensions differ from the query vector's, instead of failing the query.
+         */
+        FIX_SCORE_AND_OR_NULL_SIDE,
+
+        /**
+         * Merge branch null-fills preserve counter types so {@code FORK} branches lacking a counter column align with the merge output.
+         */
+        FORK_COUNTER_NULL_FILL,
+
+        /**
+         * The usage information for ESQL has a {@code direct_clients} section. It does not count queries sent by Kibana.
+         */
+        USAGE_DIRECT_CLIENTS,
+
+        /**
+         * A filter on {@code METADATA _score} ({@code ==}, {@code !=} or {@code IN}) was pushed to Lucene as a query on a
+         * nonexistent {@code _score} field, so the pushed query never reflected the actual scores. A sort on a metadata
+         * field other than {@code _score}, next to a pushable {@code EVAL} alias such as {@code ST_DISTANCE}, was pushed as a
+         * score sort, which could drop rows when combined with a {@code LIMIT}.
+         * See <a href="https://github.com/elastic/elasticsearch/issues/160616">#160616</a>.
+         */
+        FIX_SCORE_FILTER_PUSHDOWN,
+
+        /**
+         * CHANGE_POINT uses the input grouping column even when an output alias shadows it.
+         * See <a href="https://github.com/elastic/elasticsearch/issues/148617">#148617</a>.
+         */
+        FIX_CHANGE_POINT_GROUPING_SHADOW,
+
+        /**
+         * {@code FROM} over an index whose mapping has no fields no longer fails on the data node with
+         * "optimized incorrectly due to missing references [{@code <no-fields>}]".
+         * See https://github.com/elastic/elasticsearch/issues/111545.
+         */
+        NO_FIELDS_ON_DATA_NODE,
+
+        /**
+         * A scored {@code AND} adds the score of its searches only for the rows where it is true, so a false or null
+         * {@code AND} no longer adds a score to a row that an enclosing {@code OR} keeps through its other side.
+         */
+        FIX_SCORE_AND_OR_FALSE_SIDE,
+
+        /**
+         * The {@code <no-fields>} placeholder column is dropped from the result when the query produces other columns,
+         * e.g. {@code FROM <index without fields> | EVAL k = 1}.
+         * See https://github.com/elastic/elasticsearch/pull/162662.
+         */
+        DROP_NO_FIELDS_WITH_OTHER_COLUMNS,
+
+        /**
+         * A full-text function over a child of {@code NESTED_ANY} or {@code NESTED_EXPAND} is refused where a shard holds the child
+         * as another type than its column, such as a {@code long} child that a shard holds as a key of a {@code flattened} field.
+         * {@code NESTED_EXPAND} searches a key of a {@code keyword} column, which it refused before. Nodes without this behave
+         * differently, so a mixed cluster must not run tests of the new behavior.
+         */
+        NESTED_SEARCHES_CHILD_OF_COLUMN_TYPE(NESTED_EXPAND.isEnabled()),
 
         // Last capability should still have a comma for fewer merge conflicts when adding new ones :)
         // This comment prevents the semicolon from being on the previous capability when Spotless formats the file.

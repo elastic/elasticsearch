@@ -24,6 +24,7 @@ import org.elasticsearch.action.search.SearchCaptureContext;
 import org.elasticsearch.action.search.SearchLogProducer;
 import org.elasticsearch.action.search.SearchPhaseExecutionException;
 import org.elasticsearch.action.search.SearchResponse;
+import org.elasticsearch.action.search.SearchType;
 import org.elasticsearch.action.search.TransportClosePointInTimeAction;
 import org.elasticsearch.action.search.TransportOpenPointInTimeAction;
 import org.elasticsearch.action.search.TransportSearchAction;
@@ -53,6 +54,7 @@ import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.script.Script;
 import org.elasticsearch.script.ScriptType;
 import org.elasticsearch.search.builder.PointInTimeBuilder;
+import org.elasticsearch.tasks.Task;
 import org.elasticsearch.test.AbstractSearchCancellationTestCase;
 import org.elasticsearch.test.ActivityLoggingUtils;
 import org.elasticsearch.test.ESIntegTestCase;
@@ -70,12 +72,21 @@ import java.util.Map;
 import static org.elasticsearch.action.search.SearchLogProducer.QUERY_FIELD_SEARCH_HITS;
 import static org.elasticsearch.action.search.SearchLogProducer.QUERY_FIELD_SEARCH_HITS_GTE;
 import static org.elasticsearch.common.logging.activity.ActivityLogProducer.EVENT_OUTCOME_FIELD;
+import static org.elasticsearch.common.logging.activity.ActivityLogProducer.KIBANA_ID_FIELD;
+import static org.elasticsearch.common.logging.activity.ActivityLogProducer.KIBANA_LEAF_ID_FIELD;
+import static org.elasticsearch.common.logging.activity.ActivityLogProducer.KIBANA_LEAF_NAME_FIELD;
+import static org.elasticsearch.common.logging.activity.ActivityLogProducer.KIBANA_LEAF_TYPE_FIELD;
+import static org.elasticsearch.common.logging.activity.ActivityLogProducer.KIBANA_NAME_FIELD;
+import static org.elasticsearch.common.logging.activity.ActivityLogProducer.KIBANA_OBJECT_ID_FIELD;
+import static org.elasticsearch.common.logging.activity.ActivityLogProducer.KIBANA_OBJECT_TYPE_FIELD;
+import static org.elasticsearch.common.logging.activity.ActivityLogProducer.KIBANA_TYPE_FIELD;
 import static org.elasticsearch.common.logging.activity.QueryLogging.ES_QUERY_FIELDS_PREFIX;
 import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_INDICES;
 import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_IS_SYSTEM;
 import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_QUERY;
 import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_RESOURCES_CPU;
 import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_RESOURCES_LOAD;
+import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_RESOURCES_PEAK_MEMORY;
 import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_RESOURCES_WAIT;
 import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_RESULT_COUNT;
 import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_SHARDS;
@@ -184,6 +195,8 @@ public class SearchLoggingIT extends AbstractSearchCancellationTestCase {
                 lessThanOrEqualTo(Long.valueOf(message.get(QUERY_FIELD_RESOURCES_LOAD)))
             );
             assertThat(Long.valueOf(message.get(QUERY_FIELD_RESOURCES_WAIT)), greaterThanOrEqualTo(0L));
+            // and the memory the shards held for it
+            assertThat(Long.valueOf(message.get(QUERY_FIELD_RESOURCES_PEAK_MEMORY)), greaterThan(0L));
             assertThat(Integer.valueOf(message.get(QUERY_FIELD_SHARDS + "successful")), greaterThanOrEqualTo(1));
             assertThat(Integer.valueOf(message.getOrDefault(QUERY_FIELD_SHARDS + "skipped", "0")), greaterThanOrEqualTo(0));
             assertThat(message.getOrDefault(QUERY_FIELD_SHARDS + "failed", "0"), equalTo("0"));
@@ -239,6 +252,25 @@ public class SearchLoggingIT extends AbstractSearchCancellationTestCase {
         assertThat(Integer.valueOf(message.get(QUERY_FIELD_SHARDS + "failed")), greaterThan(0));
     }
 
+    public void testKibanaContext() {
+        setupIndex();
+
+        client().filterWithHeader(Map.of(Task.X_OPAQUE_ID_HTTP_HEADER, "req;kibana:dashboard:dashboards:d;control:optionsList:c"))
+            .prepareSearch(INDEX_NAME)
+            .setQuery(matchQuery("field1", "quick"))
+            .get()
+            .decRef();
+        Map<String, String> message = getMessageData(appender.getLastEventAndReset());
+        assertThat(message.get(KIBANA_TYPE_FIELD), equalTo("dashboard"));
+        assertThat(message.get(KIBANA_NAME_FIELD), equalTo("dashboards"));
+        assertThat(message.get(KIBANA_ID_FIELD), equalTo("d"));
+        assertThat(message.get(KIBANA_LEAF_TYPE_FIELD), equalTo("control"));
+        assertThat(message.get(KIBANA_LEAF_NAME_FIELD), equalTo("optionsList"));
+        assertThat(message.get(KIBANA_LEAF_ID_FIELD), equalTo("c"));
+        assertThat(message.get(KIBANA_OBJECT_TYPE_FIELD), equalTo("dashboard"));
+        assertThat(message.get(KIBANA_OBJECT_ID_FIELD), equalTo("d"));
+    }
+
     public void testIndicesFieldIsArray() {
         setupIndex();
 
@@ -266,16 +298,39 @@ public class SearchLoggingIT extends AbstractSearchCancellationTestCase {
             prepareIndex(INDEX_NAME).setId("2").setSource("field1", "quick lazy huge brown fox", "field2", "quick lazy huge brown fox")
         );
 
-        assertFailures(
-            prepareSearch(INDEX_NAME).setQuery(matchPhraseQuery("field1", "quick brown").slop(0)),
-            RestStatus.BAD_REQUEST,
-            containsString("field:[field1] was indexed without position data; cannot run PhraseQuery")
-        );
-        var event = appender.getLastEventAndReset();
-        Map<String, String> message = getMessageData(event);
-        assertMessageFailure(message, SearchCaptureContext.TYPE, "quick brown", SearchPhaseExecutionException.class, "all shards failed");
-        assertThat(message.get(QUERY_FIELD_RESULT_COUNT), equalTo("0"));
-        assertThat(message.get(QUERY_FIELD_INDICES), equalTo(INDEX_NAME));
+        boolean batched = randomBoolean();
+        updateClusterSettings(Settings.builder().put(SearchService.BATCHED_QUERY_PHASE.getKey(), batched));
+        try {
+            for (SearchType searchType : List.of(SearchType.QUERY_THEN_FETCH, SearchType.DFS_QUERY_THEN_FETCH)) {
+                assertFailures(
+                    // fails on the shards, in the query or the dfs phase, not in can_match
+                    prepareSearch(INDEX_NAME).setQuery(matchPhraseQuery("field1", "quick brown").slop(0))
+                        .setSearchType(searchType)
+                        .setPreFilterShardSize(Integer.MAX_VALUE),
+                    RestStatus.BAD_REQUEST,
+                    containsString("field:[field1] was indexed without position data; cannot run PhraseQuery")
+                );
+                var event = appender.getLastEventAndReset();
+                Map<String, String> message = getMessageData(event);
+                assertMessageFailure(
+                    message,
+                    SearchCaptureContext.TYPE,
+                    "quick brown",
+                    SearchPhaseExecutionException.class,
+                    "all shards failed"
+                );
+                assertThat(message.get(QUERY_FIELD_RESULT_COUNT), equalTo("0"));
+                assertThat(message.get(QUERY_FIELD_INDICES), equalTo(INDEX_NAME));
+                // the shards that failed still report their load
+                assertThat(searchType.toString(), Long.valueOf(message.get(QUERY_FIELD_RESOURCES_LOAD)), greaterThan(0L));
+                assertThat(
+                    Long.valueOf(message.get(QUERY_FIELD_RESOURCES_CPU)),
+                    lessThanOrEqualTo(Long.valueOf(message.get(QUERY_FIELD_RESOURCES_LOAD)))
+                );
+            }
+        } finally {
+            updateClusterSettings(Settings.builder().putNull(SearchService.BATCHED_QUERY_PHASE.getKey()));
+        }
     }
 
     public void testUnknownIndexFailureLog() {

@@ -63,6 +63,16 @@ public interface SubPlanJoin {
     }
 
     /**
+     * Whether the session also checks the size of the copied blocks, not only the result pages, against
+     * {@code esql.intermediate_local_relation_max_size}. Copying expands compact blocks (ordinals, constants), so the relation
+     * sent to the data nodes can be larger than the pages. {@link InlineJoin} sends its result without this check, to keep the
+     * limit INLINE STATS had before its result was sendable.
+     */
+    default boolean checksCopiedResultSize() {
+        return false;
+    }
+
+    /**
      * Builds the plan to run from the right side this join had before a {@link SubPlanHolder} took its place.
      * <p>
      * The result may contain holders, of the right side and of whatever else the sub-plan is built from. They are the sub-plans this

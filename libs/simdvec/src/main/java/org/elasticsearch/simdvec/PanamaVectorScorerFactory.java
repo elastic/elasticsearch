@@ -24,15 +24,12 @@ import org.elasticsearch.lucene.store.MemorySegmentAccessInputAccess;
 import org.elasticsearch.simdvec.internal.MemorySegmentES92PanamaInt7VectorsScorer;
 import org.elasticsearch.simdvec.internal.PanamaFlatVectorScorer;
 import org.elasticsearch.simdvec.internal.vectorization.AshFastScanScorer;
-import org.elasticsearch.simdvec.internal.vectorization.BBQDotProduct;
+import org.elasticsearch.simdvec.internal.vectorization.D4Q8PackedScorer;
 import org.elasticsearch.simdvec.internal.vectorization.DefaultES93BinaryQuantizedVectorScorer;
-import org.elasticsearch.simdvec.internal.vectorization.ESNextAshBBQVectorsScorer;
 import org.elasticsearch.simdvec.internal.vectorization.MemorySegmentES91OSQVectorsScorer;
 import org.elasticsearch.simdvec.internal.vectorization.MemorySegmentES940OSQVectorsScorer;
-import org.elasticsearch.simdvec.internal.vectorization.MemorySegmentESNextAshVectorsScorer;
 import org.elasticsearch.simdvec.internal.vectorization.OnHeapES91OSQVectorsScorer;
 import org.elasticsearch.simdvec.internal.vectorization.PanamaAshSphericalScalarQuantizer;
-import org.elasticsearch.simdvec.internal.vectorization.PanamaBBQDotProduct;
 import org.elasticsearch.simdvec.internal.vectorization.PanamaOptimizedScalarQuantization;
 import org.elasticsearch.simdvec.internal.vectorization.PanamaVectorConstants;
 
@@ -97,35 +94,13 @@ final class PanamaVectorScorerFactory implements VectorScorerFactory {
     }
 
     @Override
-    public AshScorer<float[]> newESNextAshFloatVectorsScorer(IndexInput input, int nDims, int bitsPerDim) throws IOException {
-        if (PanamaVectorConstants.ENABLE_INTEGER_VECTORS) {
-            IndexInput unwrappedInput = FilterIndexInput.unwrapOnlyTest(input);
-            unwrappedInput = MemorySegmentAccessInputAccess.unwrap(unwrappedInput);
-            if (IndexInputUtils.canUseSegmentSlices(unwrappedInput)) {
-                return MemorySegmentESNextAshVectorsScorer.createFloat(unwrappedInput, nDims, bitsPerDim);
-            }
-        }
-        return ESNextAshVectorsScorer.createFloat(input, nDims, bitsPerDim);
-    }
-
-    @Override
-    public AshScorer<ScoringQuery> newESNextAshIntegerVectorsScorer(IndexInput input, int nDims, int bitsPerDim, int queryBitsPerDim)
-        throws IOException {
-        if (PanamaVectorConstants.ENABLE_INTEGER_VECTORS) {
-            IndexInput unwrappedInput = FilterIndexInput.unwrapOnlyTest(input);
-            unwrappedInput = MemorySegmentAccessInputAccess.unwrap(unwrappedInput);
-            if (IndexInputUtils.canUseSegmentSlices(unwrappedInput)) {
-                return new ESNextAshBBQVectorsScorer(
-                    PanamaBBQDotProduct.create(unwrappedInput, nDims, new BBQEncoding(bitsPerDim, queryBitsPerDim))
-                );
-            }
-        }
-        return new ESNextAshBBQVectorsScorer(BBQDotProduct.create(input, nDims, new BBQEncoding(bitsPerDim, queryBitsPerDim)));
-    }
-
-    @Override
     public AshBlockScorer newAshFastScanScorer(IndexInput input, int nDims, int bitsPerDim) {
         return new AshFastScanScorer(input, nDims, bitsPerDim);
+    }
+
+    @Override
+    public AshBlockScorer newAshD4Q8Scorer(IndexInput input, int nDims) {
+        return new D4Q8PackedScorer(input, nDims);
     }
 
     @Override

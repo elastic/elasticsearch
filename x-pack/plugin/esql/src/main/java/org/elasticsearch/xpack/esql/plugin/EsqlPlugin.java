@@ -662,6 +662,7 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
             cacheService::isEnabled,
             services.nodeEnvironment()
         );
+        cacheService.attachDiskByteCache(dataSourceModule.diskByteCache(), maxDiscoveredFiles::get);
 
         EsqlFunctionRegistry functionRegistry = new EsqlFunctionRegistry();
         EsqlParser parser = new EsqlParser(new EsqlConfig(functionRegistry));

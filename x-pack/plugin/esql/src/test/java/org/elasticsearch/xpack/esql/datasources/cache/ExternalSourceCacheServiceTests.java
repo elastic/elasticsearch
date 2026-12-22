@@ -32,6 +32,7 @@ import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.SplitStats;
 import org.elasticsearch.xpack.esql.datasources.StorageEntry;
 import org.elasticsearch.xpack.esql.datasources.WarningSinks;
+import org.elasticsearch.xpack.esql.datasources.glob.CompactListingCodec;
 import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
 import org.elasticsearch.xpack.esql.datasources.spi.Configured;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
@@ -39,6 +40,10 @@ import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 
 import java.io.IOException;
+import java.nio.channels.FileChannel;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -6587,6 +6592,499 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
             });
             assertTrue(predicateRan.get());
             assertNull("entry whose inherited deadline elapsed during listingStore.get must miss", result);
+        }
+    }
+
+    // === Wave-3 PR4: SSD listing spill ===
+
+    private static DiskSlabByteCache newTestDiskCache(Path dir, AtomicLong clockNanos) throws IOException {
+        DiskSlabByteCache.Layout layout = new DiskSlabByteCache.Layout(1024L * 1024L, 2, 1024L * 1024L, 2, 1024, 512);
+        return new DiskSlabByteCache(
+            dir,
+            layout,
+            512L * 1024L,
+            4L * 1024L * 1024L,
+            64,
+            DiskSlabByteCache.DataAdmission.ALWAYS,
+            16,
+            32L * 1024L * 1024L,
+            TimeUnit.SECONDS.toNanos(1),
+            clockNanos::get,
+            Files::deleteIfExists,
+            path -> FileChannel.open(
+                path,
+                StandardOpenOption.CREATE,
+                StandardOpenOption.TRUNCATE_EXISTING,
+                StandardOpenOption.READ,
+                StandardOpenOption.WRITE
+            )
+        );
+    }
+
+    private static FileList makeCompactListing(String prefix, int fileCount) {
+        String pattern = "s3://bucket/" + prefix + "/*.parquet";
+        List<StorageEntry> entries = new ArrayList<>(fileCount);
+        for (int i = 0; i < fileCount; i++) {
+            entries.add(
+                new StorageEntry(
+                    StoragePath.of("s3://bucket/" + prefix + "/p=" + (i % 4) + "/part-" + i + ".parquet"),
+                    100L + i,
+                    Instant.ofEpochMilli(1_700_000_000L + i),
+                    String.format(java.util.Locale.ROOT, "%032x", i)
+                )
+            );
+        }
+        return GlobExpander.compactedListingOf(entries, pattern, HIVE_ON);
+    }
+
+    public void testSsdSpillOversizeBypassesHeapAndHitsSyncAndAsync() throws Exception {
+        AtomicLong clockNanos = new AtomicLong(0L);
+        Settings tinyHeap = Settings.builder()
+            .put("esql.external.cache.enabled", true)
+            .put("esql.external.cache.size", "64kb")
+            .put("esql.external.cache.listing.ttl", "60s")
+            .build();
+        try (
+            DiskSlabByteCache disk = newTestDiskCache(createTempDir(), clockNanos);
+            ExternalSourceCacheService service = new ExternalSourceCacheService(tinyHeap, clockNanos::get, true)
+        ) {
+            service.attachDiskByteCache(disk, () -> 10_000);
+            FileList large = makeCompactListing("oversize", 400);
+            assertTrue(large.estimatedBytes() > service.listingMaxEntryBytes());
+            ListingCacheKey key = ListingCacheKey.build("s3", "bucket", "/oversize/*.parquet", "ep1", "", Map.of(), "unbounded");
+
+            AtomicInteger originCalls = new AtomicInteger();
+            FileList cold = service.getOrComputeListing(key, k -> {
+                originCalls.incrementAndGet();
+                return large;
+            });
+            assertEquals(1, originCalls.get());
+            assertEquals(400, cold.fileCount());
+            assertNull("oversize listing must bypass heap", service.getListingIfPresent(key));
+            disk.awaitPendingWritesForTests(5_000);
+            assertEquals(1, disk.indexSize());
+
+            // Sync hit from SSD without invoking origin loader
+            FileList syncHit = service.getOrComputeListing(key, k -> {
+                originCalls.incrementAndGet();
+                return large;
+            });
+            assertEquals(1, originCalls.get());
+            assertEquals(400, syncHit.fileCount());
+            assertNull("oversize SSD hit must not be stuffed into heap", service.getListingIfPresent(key));
+
+            // Concurrent async callers coalesce onto one leader SSD decode (zero origin calls)
+            PlainActionFuture<FileList> f1 = new PlainActionFuture<>();
+            PlainActionFuture<FileList> f2 = new PlainActionFuture<>();
+            long hitsBefore = disk.hits();
+            service.getOrComputeListingAsync(key, l -> {
+                originCalls.incrementAndGet();
+                l.onResponse(large);
+            }, f1);
+            service.getOrComputeListingAsync(key, l -> {
+                originCalls.incrementAndGet();
+                l.onResponse(large);
+            }, f2);
+            assertEquals(400, f1.get(5, TimeUnit.SECONDS).fileCount());
+            assertEquals(400, f2.get(5, TimeUnit.SECONDS).fileCount());
+            assertEquals(1, originCalls.get());
+            assertEquals(hitsBefore + 1L, disk.hits());
+
+            // Cache-only lookup must stay heap-only (zero SSD reads)
+            long hitsAfter = disk.hits();
+            assertNull(service.getListingIfPresent(key));
+            assertNull(service.getListingIfMatching(key, fl -> true));
+            assertEquals(hitsAfter, disk.hits());
+        }
+    }
+
+    public void testSsdSpillOnHeapEvictionAndZeroIoOnHeapHit() throws Exception {
+        AtomicLong clockNanos = new AtomicLong(0L);
+        Settings smallHeap = Settings.builder()
+            .put("esql.external.cache.enabled", true)
+            .put("esql.external.cache.size", "64kb")
+            .put("esql.external.cache.listing.ttl", "60s")
+            .build();
+        try (
+            DiskSlabByteCache disk = newTestDiskCache(createTempDir(), clockNanos);
+            ExternalSourceCacheService service = new ExternalSourceCacheService(smallHeap, clockNanos::get, true)
+        ) {
+            service.attachDiskByteCache(disk, () -> 10_000);
+            List<ListingCacheKey> keys = new ArrayList<>();
+            int perListing = 80;
+            FileList sample = makeCompactListing("evict-0", perListing);
+            assertTrue(sample.estimatedBytes() <= service.listingMaxEntryBytes());
+
+            // Insert enough entries to force capacity eviction from heap to SSD
+            int count = 6;
+            for (int i = 0; i < count; i++) {
+                ListingCacheKey k = ListingCacheKey.build("s3", "bucket", "/evict-" + i + "/*.parquet", "ep1", "", Map.of(), "unbounded");
+                keys.add(k);
+                FileList fl = makeCompactListing("evict-" + i, perListing);
+                service.getOrComputeListing(k, x -> fl);
+            }
+            disk.awaitPendingWritesForTests(5_000);
+            assertTrue("expected at least one evicted entry spilled to SSD", disk.indexSize() >= 1);
+
+            // Heap-hot last key performs zero SSD I/O
+            ListingCacheKey hotKey = keys.get(count - 1);
+            assertNotNull(service.getListingIfPresent(hotKey));
+            long hitsBefore = disk.hits();
+            long missesBefore = disk.misses();
+            FileList hot = service.getOrComputeListing(hotKey, x -> { throw new AssertionError("should hit heap"); });
+            assertEquals(perListing, hot.fileCount());
+            assertEquals(hitsBefore, disk.hits());
+            assertEquals(missesBefore, disk.misses());
+
+            // Evicted key served from SSD without invoking origin loader
+            ListingCacheKey evictedKey = null;
+            for (ListingCacheKey k : keys) {
+                if (service.getListingIfPresent(k) == null) {
+                    evictedKey = k;
+                    break;
+                }
+            }
+            assertNotNull(evictedKey);
+            AtomicInteger loaderCalls = new AtomicInteger();
+            FileList restored = service.getOrComputeListing(evictedKey, x -> {
+                loaderCalls.incrementAndGet();
+                return makeCompactListing("fallback", perListing);
+            });
+            assertEquals(0, loaderCalls.get());
+            assertEquals(perListing, restored.fileCount());
+        }
+    }
+
+    public void testPrefixWritesZeroSpillAndEofPromotionCarriesOriginalDeadline() throws Exception {
+        AtomicLong clockNanos = new AtomicLong(0L);
+        Settings tinyHeap = Settings.builder()
+            .put("esql.external.cache.enabled", true)
+            .put("esql.external.cache.size", "64kb")
+            .put("esql.external.cache.listing.ttl", "10s")
+            .build();
+        try (
+            DiskSlabByteCache disk = newTestDiskCache(createTempDir(), clockNanos);
+            ExternalSourceCacheService service = new ExternalSourceCacheService(tinyHeap, clockNanos::get, true)
+        ) {
+            service.attachDiskByteCache(disk, () -> 10_000);
+            String pattern = "s3://bucket/promo/*.parquet";
+            ListingCacheKey key = ListingCacheKey.build("s3", "bucket", "/promo/*.parquet", "ep1", "", Map.of(), "unbounded");
+            List<StorageEntry> p1 = new ArrayList<>();
+            List<StorageEntry> p2 = new ArrayList<>();
+            for (int i = 0; i < 10; i++) {
+                p1.add(new StorageEntry(StoragePath.of("s3://bucket/promo/p=1/a-" + i + ".parquet"), 10, Instant.EPOCH));
+            }
+            for (int i = 0; i < 390; i++) {
+                p2.add(new StorageEntry(StoragePath.of("s3://bucket/promo/p=2/b-" + i + ".parquet"), 10, Instant.EPOCH));
+            }
+            long gen = service.captureListingGeneration(key);
+            long chain = service.publishPrefixListingIfLonger(key, p1, "t1", 10, gen);
+            assertTrue(chain > 0);
+            disk.awaitPendingWritesForTests(5_000);
+            assertEquals("prefix write must never spill to SSD", 0L, disk.writes());
+
+            // Advance clock 5s, promote oversize prefix -> deadline remains t=10s (not t=15s!)
+            clockNanos.set(TimeUnit.SECONDS.toNanos(5));
+            boolean promoted = service.promotePrefixToCompleteListing(
+                key,
+                "t1",
+                p2,
+                chain,
+                400L,
+                10_000,
+                10_000,
+                entries -> GlobExpander.compactedListingOf(entries, pattern, HIVE_ON)
+            );
+            assertTrue(promoted);
+            assertNull("promoted oversize entry must retire exact prefix from heap", service.getPrefixListingIfPresent(key));
+            disk.awaitPendingWritesForTests(5_000);
+            assertEquals(1, disk.indexSize());
+
+            // Still valid at t=9s
+            clockNanos.set(TimeUnit.SECONDS.toNanos(9));
+            AtomicInteger loaderCalls = new AtomicInteger();
+            FileList hit = service.getOrComputeListing(key, k -> {
+                loaderCalls.incrementAndGet();
+                return makeCompactListing("reload", 1);
+            });
+            assertEquals(0, loaderCalls.get());
+            assertEquals(400, hit.fileCount());
+
+            // Expired at t=10s (original deadline, NOT renewed on read or promotion!)
+            clockNanos.set(TimeUnit.SECONDS.toNanos(10));
+            FileList reloaded = service.getOrComputeListing(key, k -> {
+                loaderCalls.incrementAndGet();
+                return makeCompactListing("reload", 1);
+            });
+            assertEquals(1, loaderCalls.get());
+            assertEquals(1, reloaded.fileCount());
+        }
+    }
+
+    public void testSsdDecodeFailureAndBudgetRefusalFallBackOnce() throws Exception {
+        AtomicLong clockNanos = new AtomicLong(0L);
+        Settings tinyHeap = Settings.builder()
+            .put("esql.external.cache.enabled", true)
+            .put("esql.external.cache.size", "64kb")
+            .put("esql.external.cache.listing.ttl", "60s")
+            .build();
+        try (
+            DiskSlabByteCache disk = newTestDiskCache(createTempDir(), clockNanos);
+            ExternalSourceCacheService service = new ExternalSourceCacheService(tinyHeap, clockNanos::get, true)
+        ) {
+            service.attachDiskByteCache(disk, () -> 10_000);
+            service.setListingDecodeBudgetForTests(new CompactListingCodec.DecodeBudget(16L));
+            ListingCacheKey key = ListingCacheKey.build("s3", "bucket", "/budget-miss/*.parquet", "ep1", "", Map.of(), "unbounded");
+            FileList large = makeCompactListing("budget-miss", 400);
+            AtomicInteger calls = new AtomicInteger();
+            service.getOrComputeListing(key, k -> {
+                calls.incrementAndGet();
+                return large;
+            });
+            disk.awaitPendingWritesForTests(5_000);
+            assertEquals(1, disk.indexSize());
+
+            // Decode budget refuses -> fails open to origin loader once
+            FileList fallback = service.getOrComputeListing(key, k -> {
+                calls.incrementAndGet();
+                return large;
+            });
+            assertEquals(2, calls.get());
+            assertEquals(400, fallback.fileCount());
+        }
+    }
+
+    public void testSsdInvalidationFencesHandoffAndScopesNamespace() throws Exception {
+        AtomicLong clockNanos = new AtomicLong(0L);
+        Settings tinyHeap = Settings.builder()
+            .put("esql.external.cache.enabled", true)
+            .put("esql.external.cache.size", "64kb")
+            .put("esql.external.cache.listing.ttl", "60s")
+            .build();
+        try (
+            DiskSlabByteCache disk = newTestDiskCache(createTempDir(), clockNanos);
+            ExternalSourceCacheService service = new ExternalSourceCacheService(tinyHeap, clockNanos::get, true)
+        ) {
+            service.attachDiskByteCache(disk, () -> 10_000);
+            ListingCacheKey k1 = ListingCacheKey.build("s3", "bucket", "/ds/*.parquet", "ep1", "credA", Map.of(), "f1");
+            ListingCacheKey k1Alias = ListingCacheKey.build("s3", "bucket", "/ds/*.parquet", "ep1", "credB", Map.of(), "f2");
+            ListingCacheKey kOther = ListingCacheKey.build("s3", "bucket", "/ds/*.parquet", "ep2", "credA", Map.of(), "f1");
+
+            FileList fl1 = makeCompactListing("ds-a", 400);
+            FileList fl2 = makeCompactListing("ds-b", 400);
+            service.getOrComputeListing(k1, k -> fl1);
+            service.getOrComputeListing(k1Alias, k -> fl1);
+            service.getOrComputeListing(kOther, k -> fl2);
+            disk.awaitPendingWritesForTests(5_000);
+
+            // Place a non-listing sentinel key in the same shared ring
+            String footerKey = "unrelated-footer-sentinel";
+            assertTrue(disk.offerMetadataAsync(footerKey, new byte[] { 1, 2, 3 }, TimeUnit.SECONDS.toNanos(60), null, null));
+            disk.awaitPendingWritesForTests(5_000);
+            assertEquals(4, disk.indexSize());
+
+            // Dataset-wide invalidation removes k1 + k1Alias, keeps kOther and footer sentinel
+            service.invalidateListings(List.of(k1));
+            assertNull(disk.tryAcquireMetadataRead(ExternalSourceCacheService.listingDiskKeyForTests(k1)));
+            assertNull(disk.tryAcquireMetadataRead(ExternalSourceCacheService.listingDiskKeyForTests(k1Alias)));
+            try (
+                DiskSlabByteCache.ReadLease otherLease = disk.tryAcquireMetadataRead(
+                    ExternalSourceCacheService.listingDiskKeyForTests(kOther)
+                )
+            ) {
+                assertNotNull(otherLease);
+            }
+            try (DiskSlabByteCache.ReadLease footerLease = disk.tryAcquireMetadataRead(footerKey)) {
+                assertNotNull(footerLease);
+            }
+
+            // Latched invalidate between SSD decode and handoff must prevent both delivery and re-admission (async rail)
+            FileList flFreshAsync = makeCompactListing("ds-b-fresh-async", 405);
+            AtomicBoolean latchRan = new AtomicBoolean();
+            service.setBeforeSsdDecodeHandoffForTests(() -> {
+                if (latchRan.compareAndSet(false, true)) {
+                    service.invalidateListings(List.of(kOther));
+                }
+            });
+            PlainActionFuture<FileList> raced = new PlainActionFuture<>();
+            service.getOrComputeListingAsync(kOther, l -> l.onResponse(flFreshAsync), raced);
+            assertEquals(405, raced.get(5, TimeUnit.SECONDS).fileCount());
+            assertTrue(latchRan.get());
+            assertNull(service.getListingIfPresent(kOther));
+            assertNull(disk.tryAcquireMetadataRead(ExternalSourceCacheService.listingDiskKeyForTests(kOther)));
+
+            // Repopulate SSD for sync rail race check with a distinct origin result
+            service.setBeforeSsdDecodeHandoffForTests(null);
+            service.getOrComputeListing(kOther, k -> fl2);
+            disk.awaitPendingWritesForTests(5_000);
+            FileList flFreshSync = makeCompactListing("ds-b-fresh-sync", 407);
+            AtomicBoolean syncLatchRan = new AtomicBoolean();
+            service.setBeforeSsdDecodeHandoffForTests(() -> {
+                if (syncLatchRan.compareAndSet(false, true)) {
+                    service.invalidateListings(List.of(kOther));
+                }
+            });
+            FileList syncRaced = service.getOrComputeListing(kOther, k -> flFreshSync);
+            service.setBeforeSsdDecodeHandoffForTests(null);
+            assertEquals(407, syncRaced.fileCount());
+            assertTrue(syncLatchRan.get());
+            assertNull(service.getListingIfPresent(kOther));
+            assertNull(disk.tryAcquireMetadataRead(ExternalSourceCacheService.listingDiskKeyForTests(kOther)));
+
+            // clearAll drops all listings but preserves unrelated footer sentinel in the shared ring
+            service.clearAll();
+            try (DiskSlabByteCache.ReadLease footerLease = disk.tryAcquireMetadataRead(footerKey)) {
+                assertNotNull("clearAll must be namespace-scoped", footerLease);
+            }
+        }
+    }
+
+    public void testSsdExpiryDuringDecodeAndRealSlabReplacementCrcAndShutdown() throws Exception {
+        AtomicLong clockNanos = new AtomicLong(0L);
+        Settings tinyHeap = Settings.builder()
+            .put("esql.external.cache.enabled", true)
+            .put("esql.external.cache.size", "64kb")
+            .put("esql.external.cache.listing.ttl", "10s")
+            .build();
+        Path dir = createTempDir();
+        try (
+            DiskSlabByteCache disk = newTestDiskCache(dir, clockNanos);
+            ExternalSourceCacheService service = new ExternalSourceCacheService(tinyHeap, clockNanos::get, true)
+        ) {
+            service.attachDiskByteCache(disk, () -> 10_000);
+            ListingCacheKey key = ListingCacheKey.build("s3", "bucket", "/expire-decode/*.parquet", "ep1", "", Map.of(), "unbounded");
+            FileList fl1 = makeCompactListing("exp-a", 400);
+            FileList fl2 = makeCompactListing("exp-b", 401);
+            AtomicInteger calls = new AtomicInteger();
+            service.getOrComputeListing(key, k -> {
+                calls.incrementAndGet();
+                return fl1;
+            });
+            disk.awaitPendingWritesForTests(5_000);
+
+            // Advance clock past TTL during decode -> must fall back once to origin loader
+            service.setBeforeSsdDecodeHandoffForTests(() -> clockNanos.set(TimeUnit.SECONDS.toNanos(10)));
+            FileList reloaded = service.getOrComputeListing(key, k -> {
+                calls.incrementAndGet();
+                return fl2;
+            });
+            service.setBeforeSsdDecodeHandoffForTests(null);
+            assertEquals(2, calls.get());
+            assertEquals(401, reloaded.fileCount());
+            disk.awaitPendingWritesForTests(5_000);
+
+            // Stale older ticket must NOT overwrite newer slot (replacement fencing)
+            Object diskKey = ExternalSourceCacheService.listingDiskKeyForTests(key);
+            int len = CompactListingCodec.computeEncodedLength(fl1);
+            boolean queued = disk.offerStreamingAsync(
+                diskKey,
+                len,
+                fl1.estimatedBytes(),
+                true,
+                TimeUnit.SECONDS.toNanos(30),
+                1L, // strictly lower than newer ticket assigned above
+                null,
+                sink -> CompactListingCodec.writeTo(fl1, sink::write)
+            );
+            assertTrue(queued);
+            disk.awaitPendingWritesForTests(5_000);
+            FileList stillNew = service.getOrComputeListing(key, k -> { throw new AssertionError("expected newer SSD entry"); });
+            assertEquals(401, stillNew.fileCount());
+
+            // Corrupt slab file bytes on disk -> CRC mismatch fails closed, releases lease, falls back once
+            Path slabFile = dir.resolve("meta-slab-1.bin");
+            if (Files.exists(slabFile) == false) {
+                try (var stream = Files.list(dir)) {
+                    slabFile = stream.filter(p -> p.getFileName().toString().startsWith("meta-slab-")).findFirst().orElseThrow();
+                }
+            }
+            int fl1Len = CompactListingCodec.computeEncodedLength(fl1);
+            byte[] rawSlab = Files.readAllBytes(slabFile);
+            rawSlab[fl1Len + 16] = (byte) (rawSlab[fl1Len + 16] ^ 0xFF);
+            Files.write(slabFile, rawSlab);
+            FileList afterCorrupt = service.getOrComputeListing(key, k -> {
+                calls.incrementAndGet();
+                return fl1;
+            });
+            assertEquals(3, calls.get());
+            assertEquals(400, afterCorrupt.fileCount());
+            assertTrue(disk.corruptOrIoErrors() >= 1L);
+            disk.awaitPendingWritesForTests(5_000);
+        }
+
+        // Real default-layout smoke test + clean disable/shutdown
+        Settings realSettings = Settings.builder()
+            .put("esql.external.cache.enabled", true)
+            .put("esql.external.cache.size", "64kb")
+            .put("esql.external.cache.listing.ttl", "60s")
+            .build();
+        try (
+            DiskSlabByteCache realDisk = new DiskSlabByteCache(createTempDir(), 32L * 1024L * 1024L);
+            ExternalSourceCacheService service = new ExternalSourceCacheService(realSettings)
+        ) {
+            service.attachDiskByteCache(realDisk, () -> 10_000);
+            ListingCacheKey key = ListingCacheKey.build("s3", "bucket", "/smoke/*.parquet", "ep1", "", Map.of(), "unbounded");
+            FileList fl = makeCompactListing("smoke", 400);
+            service.getOrComputeListing(key, k -> fl);
+            realDisk.awaitPendingWritesForTests(5_000);
+            assertEquals(1, realDisk.indexSize());
+            service.setEnabled(false);
+            assertEquals(0, realDisk.indexSize());
+        }
+    }
+
+    /**
+     * P2-2 (PR4): a queued SSD listing read must abort cleanly on {@link DiskSlabByteCache#close()},
+     * releasing its {@link DiskSlabByteCache.ReadLease} and completing the in-flight future rather than stranding.
+     */
+    public void testQueuedSsdReadAbortedCleanlyOnClose() throws Exception {
+        AtomicLong clockNanos = new AtomicLong(0L);
+        Settings tinyHeap = Settings.builder()
+            .put("esql.external.cache.enabled", true)
+            .put("esql.external.cache.size", "64kb")
+            .put("esql.external.cache.listing.ttl", "60s")
+            .build();
+        int readThreads;
+        CountDownLatch releaseBlockers = new CountDownLatch(1);
+        try (
+            DiskSlabByteCache disk = newTestDiskCache(createTempDir(), clockNanos);
+            ExternalSourceCacheService service = new ExternalSourceCacheService(tinyHeap, clockNanos::get, true)
+        ) {
+            service.attachDiskByteCache(disk, () -> 10_000);
+            ListingCacheKey key = ListingCacheKey.build("s3", "bucket", "/close-queued/*.parquet", "ep1", "", Map.of(), "unbounded");
+            FileList fl = makeCompactListing("close-queued", 400);
+            service.getOrComputeListing(key, k -> fl);
+            disk.awaitPendingWritesForTests(5_000);
+            assertEquals(1, disk.indexSize());
+
+            readThreads = disk.readThreadsForTests();
+            CountDownLatch allBlocked = new CountDownLatch(readThreads);
+            for (int i = 0; i < readThreads; i++) {
+                disk.submitRead(new DiskSlabByteCache.ReadTask() {
+                    @Override
+                    public void run() {
+                        allBlocked.countDown();
+                        try {
+                            releaseBlockers.await(10, TimeUnit.SECONDS);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
+
+                    @Override
+                    public void abort() {}
+                });
+            }
+            assertTrue(allBlocked.await(5, TimeUnit.SECONDS));
+
+            PlainActionFuture<FileList> queuedRead = new PlainActionFuture<>();
+            service.getOrComputeListingAsync(key, l -> { throw new AssertionError("must not fall back on close"); }, queuedRead);
+            disk.close();
+
+            ExecutionException ex = expectThrows(ExecutionException.class, () -> queuedRead.get(5, TimeUnit.SECONDS));
+            assertTrue("expected IOException on close, got: " + ex.getCause(), ex.getCause() instanceof IOException);
+        } finally {
+            releaseBlockers.countDown();
         }
     }
 }

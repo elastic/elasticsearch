@@ -1,7 +1,7 @@
 {
   "indices.clear_cache": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-clear-cache",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-clear-cache",
       "description": "Clear the cache"
     },
     "stability": "stable",

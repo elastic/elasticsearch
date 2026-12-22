@@ -38,6 +38,7 @@ import org.elasticsearch.xpack.core.security.user.InternalUsers;
 import org.elasticsearch.xpack.ml.annotations.AnnotationPersister;
 import org.elasticsearch.xpack.ml.datafeed.delayeddatacheck.DelayedDataDetector;
 import org.elasticsearch.xpack.ml.datafeed.delayeddatacheck.DelayedDataDetectorFactory.BucketWithMissingData;
+import org.elasticsearch.xpack.ml.datafeed.delayeddatacheck.QueryDelayMeasurement;
 import org.elasticsearch.xpack.ml.datafeed.delayeddatacheck.QueryDelayRecommender;
 import org.elasticsearch.xpack.ml.datafeed.delayeddatacheck.QueryDelayRecommender.Recommendation;
 import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractor;
@@ -93,6 +94,10 @@ class DatafeedJob {
     private final DatafeedTimingStatsReporter timingStatsReporter;
     private final Supplier<Long> currentTimeSupplier;
     private final DelayedDataDetector delayedDataDetector;
+    // Null when the delayed data check is disabled and for long bucket spans, which recommend the strict bound only.
+    @Nullable
+    private final QueryDelayMeasurement queryDelayMeasurement;
+    private final QueryDelayRecommender queryDelayRecommender = new QueryDelayRecommender();
     private final Integer maxEmptySearches;
     private final Integer maxConsecutiveExtractionFailures;
     private final long delayedDataCheckFreq;
@@ -114,6 +119,13 @@ class DatafeedJob {
     // Re-audit persistent truncation at most once per day so operators are reminded without flooding the audit log.
     private volatile long lastIncompleteChunkAuditMs = NO_INCOMPLETE_CHUNK_AUDIT;
     private volatile long consecutiveDelayedDataBuckets;
+    // The last missing data that a check found and its strict bound, for the warning at the end of a measurement.
+    private volatile long missingDocumentCount;
+    private volatile String latestBucketWithMissingData;
+    @Nullable
+    private volatile Recommendation strictBound;
+    @Nullable
+    private volatile Recommendation measuredQueryDelay;
     private volatile SearchInterval searchInterval;
     @Nullable
     private volatile DataExtractor activeDataExtractor;
@@ -133,6 +145,7 @@ class DatafeedJob {
         AnnotationPersister annotationPersister,
         Supplier<Long> currentTimeSupplier,
         DelayedDataDetector delayedDataDetector,
+        @Nullable QueryDelayMeasurement queryDelayMeasurement,
         Integer maxEmptySearches,
         Integer maxConsecutiveExtractionFailures,
         long latestFinalBucketEndTimeMs,
@@ -158,6 +171,7 @@ class DatafeedJob {
         this.annotationPersister = annotationPersister;
         this.currentTimeSupplier = currentTimeSupplier;
         this.delayedDataDetector = delayedDataDetector;
+        this.queryDelayMeasurement = queryDelayMeasurement;
         this.maxEmptySearches = maxEmptySearches;
         this.maxConsecutiveExtractionFailures = maxConsecutiveExtractionFailures;
         this.latestFinalBucketEndTimeMs = latestFinalBucketEndTimeMs;
@@ -183,6 +197,7 @@ class DatafeedJob {
         isIsolated = true;
         timingStatsReporter.disallowPersisting();
         cancelActiveExtractor();
+        stopQueryDelayMeasurement();
     }
 
     boolean isIsolated() {
@@ -303,6 +318,8 @@ class DatafeedJob {
         request.setRefreshRequired(false);
         request.setCalcInterim(true);
         request.setAdvanceTime(String.valueOf(end));
+        // Before the search, so that the read time is close to the chunk ages that the reads stand for.
+        measureQueryDelay();
         // A record posted after a long gap makes autodetect write the gap's empty buckets too, so skip before extracting.
         skipLongEmptyGapBefore(start);
         run(start, end, request);
@@ -408,20 +425,28 @@ class DatafeedJob {
                 // Get the end of the last bucket and make it milliseconds
                 Date endTime = new Date((lastBucket.getEpoch() + lastBucket.getBucketSpan()) * 1000);
 
-                Recommendation recommendation = QueryDelayRecommender.recommend(
+                long checkTimeMs = lastDataCheckTimeMs;
+                Recommendation checkStrictBound = QueryDelayRecommender.recommend(
                     missingDataBuckets,
                     queryDelayMs,
                     delayedDataDetector.getWindow(),
-                    delayedDataCheckInterval()
+                    delayedDataCheckInterval(),
+                    Math.max(0, bucketSpanMs - frequencyMs)
                 );
-                // The value is not in the message yet. The current schedule reads a bucket too seldom to measure the delay closely.
-                LOGGER.debug("[{}] delayed data check recommends query_delay [{}]", jobId, recommendation);
-                String msg = QueryDelayRecommender.message(
-                    totalRecordsMissing,
-                    XContentElasticsearchExtension.DEFAULT_FORMATTER.format(lastBucket.getTimestamp().toInstant()),
-                    null,
-                    queryDelayMs
+                if (checkStrictBound != null) {
+                    strictBound = checkStrictBound;
+                }
+                missingDocumentCount = totalRecordsMissing;
+                latestBucketWithMissingData = XContentElasticsearchExtension.DEFAULT_FORMATTER.format(
+                    lastBucket.getTimestamp().toInstant()
                 );
+                // A rise starts a measurement. Its warning waits for the measured value.
+                boolean measuring = queryDelayMeasurement != null
+                    && checkStrictBound != null
+                    && (queryDelayMeasurement.isRunning()
+                        || queryDelayMeasurement.startIfDue(checkTimeMs, checkStrictBound.queryDelayMs(), delayedDataCheckInterval()));
+                Recommendation recommendation = queryDelayMeasurement == null ? strictBound : measuredQueryDelay;
+                String msg = QueryDelayRecommender.message(totalRecordsMissing, latestBucketWithMissingData, recommendation, queryDelayMs);
 
                 Annotation annotation = createDelayedDataAnnotation(missingDataBuckets.get(0).getBucket().getTimestamp(), endTime, msg);
 
@@ -448,11 +473,8 @@ class DatafeedJob {
                 } else {
                     consecutiveDelayedDataBuckets = 0;
                 }
-                // to prevent audit log spam on many consecutive buckets missing data, we should throttle writing the messages
-                if (shouldWriteDelayedDataAudit()) {
-                    // Creating a warning in addition to updating/creating our annotation. This allows the issue to be plainly visible
-                    // in the job list page.
-                    auditor.warning(jobId, msg);
+                if (measuring == false) {
+                    warnAboutMissingData(recommendation, msg, checkTimeMs);
                 }
 
                 if (lastDataCheckAnnotationWithId == null) {
@@ -464,6 +486,62 @@ class DatafeedJob {
                 }
             }
         }
+    }
+
+    /**
+     * Writes the missing data warning, in addition to the annotation, so that the job list shows it. A warning with a value is written
+     * again only when the value steps up. A warning without a value is throttled over consecutive buckets.
+     */
+    private void warnAboutMissingData(@Nullable Recommendation recommendation, String msg, long nowMs) {
+        if (recommendation == null ? shouldWriteDelayedDataAudit() : queryDelayRecommender.isStepUp(recommendation, nowMs)) {
+            auditor.warning(jobId, msg);
+            queryDelayRecommender.warned(recommendation, nowMs);
+        }
+    }
+
+    private void measureQueryDelay() {
+        if (queryDelayMeasurement == null || isRunning() == false || isIsolated) {
+            return;
+        }
+        long nowMs = currentTimeSupplier.get();
+        queryDelayMeasurement.readYoungChunks(nowMs);
+        queryDelayMeasurement.finishIfDone(nowMs).ifPresent(result -> reportMeasuredQueryDelay(result, nowMs));
+    }
+
+    private void reportMeasuredQueryDelay(QueryDelayMeasurement.Result result, long nowMs) {
+        Recommendation recommendation = QueryDelayRecommender.fromMeasurement(
+            result,
+            strictBound,
+            queryDelayMs,
+            delayedDataDetector.getWindow(),
+            delayedDataCheckInterval()
+        );
+        LOGGER.debug("[{}] query_delay measurement [{}] recommends [{}]", jobId, result, recommendation);
+        // A measurement starts only at a check with a strict bound.
+        assert recommendation != null : "no recommendation after a query_delay measurement";
+        measuredQueryDelay = recommendation;
+        String msg = QueryDelayRecommender.message(missingDocumentCount, latestBucketWithMissingData, recommendation, queryDelayMs);
+        if (lastDataCheckAnnotationWithId != null) {
+            Annotation withValue = new Annotation.Builder(lastDataCheckAnnotationWithId.v2()).setAnnotation(msg).build();
+            lastDataCheckAnnotationWithId = annotationPersister.persistAnnotation(
+                lastDataCheckAnnotationWithId.v1(),
+                updateAnnotation(withValue)
+            );
+        }
+        warnAboutMissingData(recommendation, msg, nowMs);
+    }
+
+    /** Returns the documents a clean run sent or had in scope, or {@code null} if a part of the run was not counted. */
+    @Nullable
+    private static Long searchedDocumentCount(Map<Long, DataExtractor.DocCounts> searchCounts) {
+        long count = 0;
+        for (DataExtractor.DocCounts counts : searchCounts.values()) {
+            if (counts.incomplete()) {
+                return null;
+            }
+            count += Math.max(counts.inScope(), counts.sent());
+        }
+        return count;
     }
 
     private boolean shouldWriteDelayedDataAudit() {
@@ -528,8 +606,16 @@ class DatafeedJob {
         boolean stopped = running.compareAndSet(true, false);
         if (stopped) {
             cancelActiveExtractor();
+            stopQueryDelayMeasurement();
         }
         return stopped;
+    }
+
+    // Frees the node permit, so that other datafeeds on the node can measure.
+    private void stopQueryDelayMeasurement() {
+        if (queryDelayMeasurement != null) {
+            queryDelayMeasurement.stop();
+        }
     }
 
     public boolean isRunning() {
@@ -710,6 +796,9 @@ class DatafeedJob {
             }
             if (dataExtractor.isCancelled() == false) {
                 delayedDataDetector.recordSearchRun(start, searchCounts);
+                if (queryDelayMeasurement != null) {
+                    queryDelayMeasurement.recordSearchRun(start, end, searchedDocumentCount(searchCounts));
+                }
             }
 
             // If the datafeed was stopped, then it is possible that by the time

@@ -56,8 +56,10 @@ import org.elasticsearch.xpack.core.ml.utils.ExceptionsHelper;
 import org.elasticsearch.xpack.core.ml.utils.Intervals;
 import org.elasticsearch.xpack.core.security.user.InternalUsers;
 import org.elasticsearch.xpack.ml.annotations.AnnotationPersister;
+import org.elasticsearch.xpack.ml.datafeed.delayeddatacheck.BucketEventCounter;
 import org.elasticsearch.xpack.ml.datafeed.delayeddatacheck.DelayedDataDetector;
 import org.elasticsearch.xpack.ml.datafeed.delayeddatacheck.DelayedDataDetectorFactory.BucketWithMissingData;
+import org.elasticsearch.xpack.ml.datafeed.delayeddatacheck.QueryDelayMeasurement;
 import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractor;
 import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractorFactory;
 import org.elasticsearch.xpack.ml.datafeed.extractor.esql.EsqlDataExtractor;
@@ -79,10 +81,13 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Date;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongUnaryOperator;
 import java.util.function.Supplier;
 
@@ -131,6 +136,7 @@ public class DatafeedJobTests extends ESTestCase {
     private Client client;
     private ResultsPersisterService resultsPersisterService;
     private DelayedDataDetector delayedDataDetector;
+    private QueryDelayMeasurement queryDelayMeasurement;
     private DataDescription.Builder dataDescription;
     private ActionFuture<PostDataAction.Response> postDataFuture;
     private ActionFuture<FlushJobAction.Response> flushJobFuture;
@@ -523,7 +529,80 @@ public class DatafeedJobTests extends ESTestCase {
         verify(client, atMost(2)).index(any());
     }
 
-    public void testRealtimeRunShouldNotPrintTheRecommendedQueryDelayYet() throws Exception {
+    public void testStrictBoundShouldBeInTheWarningAndRewarnOnlyOnAStepUpWithoutMeasurement() throws Exception {
+        // Frequency equal to the bucket span: the first chunk of a bucket is searched at the bucket end.
+        bucketSpanMs = 100;
+        Bucket bucket = stubFlushAndBucket();
+        currentTime = DELAYED_DATA_FREQ_HALF;
+        DatafeedJob datafeedJob = createDatafeedJob(100, 1000, 1000, -1, false, DELAYED_DATA_FREQ);
+
+        runDelayedDataCheck(datafeedJob, bucket, 1, MINUTE_MS * 4);
+        runDelayedDataCheck(datafeedJob, bucket, 2, MINUTE_MS * 4 + 30_000);
+        runDelayedDataCheck(datafeedJob, bucket, 3, MINUTE_MS * 8);
+
+        verify(auditor).warning(jobId, missingDataWithValue(1, "5m"));
+        verify(auditor).warning(jobId, missingDataWithValue(3, "10m"));
+        verify(auditor, times(2)).warning(eq(jobId), anyString());
+    }
+
+    public void testRiseShouldDeferTheWarningUntilTheMeasurementGivesAValue() throws Exception {
+        Map<Long, Long> chunkCounts = new HashMap<>();
+        Semaphore permits = new Semaphore(2);
+        long t0 = 100 * MINUTE_MS;
+        DatafeedJob datafeedJob = startMeasuringDatafeed(chunkCounts, permits, t0);
+        assertThat(permits.availablePermits(), equalTo(1));
+
+        // The chunk [t0 - 2m, t0 - 1m) was searched before the measurement started. Its baseline read is at age 2m.
+        chunkCounts.put(t0 - 2 * MINUTE_MS, 5L);
+        runRealtimeAt(datafeedJob, t0 + MINUTE_MS + 100);
+        // The next read is at age 3m. It sees what query_delay = 3m would see.
+        chunkCounts.put(t0 - 2 * MINUTE_MS, 7L);
+        runRealtimeAt(datafeedJob, t0 + 2 * MINUTE_MS + 100);
+        verify(auditor, never()).warning(anyString(), anyString());
+
+        runRealtimeAt(datafeedJob, t0 + 30 * MINUTE_MS + 100);
+
+        verify(auditor).warning(jobId, missingDataWithValue(10, "3m"));
+        verify(auditor, times(1)).warning(eq(jobId), anyString());
+        assertThat(permits.availablePermits(), equalTo(2));
+    }
+
+    public void testStopShouldReleaseTheMeasurementPermit() throws Exception {
+        Semaphore permits = new Semaphore(2);
+        DatafeedJob datafeedJob = startMeasuringDatafeed(new HashMap<>(), permits, 100 * MINUTE_MS);
+
+        datafeedJob.stop();
+
+        assertThat(permits.availablePermits(), equalTo(2));
+    }
+
+    /** Runs a realtime run with a check that finds a late bucket, so that a measurement starts. Chunks are 1 minute. */
+    private DatafeedJob startMeasuringDatafeed(Map<Long, Long> chunkCounts, Semaphore permits, long t0) throws Exception {
+        bucketSpanMs = 15 * MINUTE_MS;
+        queryDelayMeasurement = new QueryDelayMeasurement(
+            MINUTE_MS,
+            (start, end) -> new BucketEventCounter.BucketEventCounts(Map.copyOf(chunkCounts), true),
+            permits
+        );
+        when(delayedDataDetector.getWindow()).thenReturn(2 * HOUR_MS);
+        Bucket bucket = stubFlushAndBucket();
+        // 4m after the bucket end plus the 14m lead of the first chunk gives a strict bound of 20m.
+        when(delayedDataDetector.detectMissingData(2000)).thenReturn(
+            List.of(BucketWithMissingData.fromMissingAndBucket(10, bucket, 4 * MINUTE_MS))
+        );
+        AtomicLong runEndMs = new AtomicLong();
+        when(dataExtractorFactory.newExtractor(anyLong(), anyLong())).thenAnswer(invocation -> {
+            runEndMs.set(invocation.getArgument(1));
+            return dataExtractor;
+        });
+        when(dataExtractor.getEndTime()).thenAnswer(invocation -> runEndMs.get());
+        DatafeedJob datafeedJob = createDatafeedJob(MINUTE_MS, 1000, 1000, -1, false, 15 * MINUTE_MS);
+        runRealtimeAt(datafeedJob, t0 + 100);
+        verify(auditor, never()).warning(anyString(), anyString());
+        return datafeedJob;
+    }
+
+    private Bucket stubFlushAndBucket() {
         flushJobResponse = new FlushJobAction.Response(true, Instant.ofEpochMilli(2000));
         when(flushJobFuture.actionGet()).thenReturn(flushJobResponse);
         when(client.execute(same(FlushJobAction.INSTANCE), flushJobRequests.capture())).thenReturn(flushJobFuture);
@@ -531,20 +610,29 @@ public class DatafeedJobTests extends ESTestCase {
         when(bucket.getTimestamp()).thenReturn(new Date(2000));
         when(bucket.getEpoch()).thenReturn(2L);
         when(bucket.getBucketSpan()).thenReturn(4L);
-        currentTime = DELAYED_DATA_FREQ_HALF;
-        DatafeedJob datafeedJob = createDatafeedJob(100, 1000, 1000, -1, false, DELAYED_DATA_FREQ);
+        return bucket;
+    }
 
-        // The consecutive bucket throttle writes the first three checks. A higher value does not write the fourth.
-        for (int missing = 1; missing <= 4; missing++) {
-            runDelayedDataCheck(datafeedJob, bucket, missing, MINUTE_MS * 4 * missing);
-        }
-
-        verify(auditor).warning(
-            jobId,
-            "Datafeed has missed 3 documents due to ingest latency, latest bucket with missing data is [1970-01-01T00:00:02.000Z]. "
-                + "Find the cause of the delay or increase query_delay (currently [1s])."
+    private void runRealtimeAt(DatafeedJob datafeedJob, long timeMs) throws Exception {
+        currentTime = timeMs;
+        when(dataExtractor.hasNext()).thenReturn(true).thenReturn(false);
+        when(dataExtractor.next()).thenReturn(
+            new DataExtractor.DataResult(
+                new SearchInterval(1000L, 2000L),
+                Optional.of(new ByteArrayInputStream("content".getBytes(StandardCharsets.UTF_8))),
+                List.of()
+            )
         );
-        verify(auditor, times(3)).warning(eq(jobId), anyString());
+        datafeedJob.runRealtime();
+    }
+
+    private static String missingDataWithValue(long missing, String queryDelay) {
+        return "Datafeed has missed "
+            + missing
+            + " documents due to ingest latency, latest bucket with missing data is [1970-01-01T00:00:02.000Z]. "
+            + "Set query_delay to at least ["
+            + queryDelay
+            + "] (currently [1s]) or find the cause of the delay.";
     }
 
     private void runDelayedDataCheck(DatafeedJob datafeedJob, Bucket bucket, long missing, long observedDelayMs) throws Exception {
@@ -2195,6 +2283,7 @@ public class DatafeedJobTests extends ESTestCase {
             new AnnotationPersister(resultsPersisterService),
             currentTimeSupplier,
             delayedDataDetector,
+            queryDelayMeasurement,
             null,
             maxConsecutiveExtractionFailures,
             -1,
@@ -2317,6 +2406,7 @@ public class DatafeedJobTests extends ESTestCase {
             new AnnotationPersister(resultsPersisterService),
             currentTimeSupplier,
             delayedDataDetector,
+            queryDelayMeasurement,
             null,
             null,
             latestFinalBucketEndTimeMs,

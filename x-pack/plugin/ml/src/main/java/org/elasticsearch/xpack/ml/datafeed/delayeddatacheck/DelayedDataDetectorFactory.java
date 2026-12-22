@@ -18,6 +18,7 @@ import org.elasticsearch.xpack.core.ml.job.results.Bucket;
 import org.elasticsearch.xpack.ml.datafeed.extractor.esql.EsqlBucketEventCounter;
 
 import java.util.Objects;
+import java.util.concurrent.Semaphore;
 
 /**
  * Builds the appropriate {@link DelayedDataDetector} implementation, with the appropriate settings, given the parameters.
@@ -27,6 +28,7 @@ public class DelayedDataDetectorFactory {
     // There are eight 15min buckets in a two hour span, so matching that number as the fallback for very long buckets
     private static final int DEFAULT_NUMBER_OF_BUCKETS_TO_SPAN = 8;
     private static final long DEFAULT_CHECK_WINDOW_MS = 7_200_000L; // 2 hours in Milliseconds
+    private static final long MAX_MEASURED_BUCKET_SPAN_MS = TimeValue.timeValueHours(1).millis();
 
     /**
      * This will build the appropriate detector given the parameters.
@@ -52,34 +54,68 @@ public class DelayedDataDetectorFactory {
                 datafeedConfig.getDelayedDataCheckConfig().getCheckWindow()
             );
             long bucketSpan = job.getAnalysisConfig().getBucketSpan() == null ? 0 : job.getAnalysisConfig().getBucketSpan().millis();
-            if (datafeedConfig.getEsqlQuery() != null) {
-                // An ES|QL datafeed has no indices or DSL query, so the DSL detector would fail on it.
-                BucketEventCounter esqlCounter = new EsqlBucketEventCounter(
-                    job.getId(),
-                    bucketSpan,
-                    job.getDataDescription().getTimeField(),
-                    job.getAnalysisConfig().getSummaryCountFieldName(),
-                    datafeedConfig.getEsqlQuery(),
-                    datafeedConfig.getHeaders(),
-                    datafeedConfig.getProjectRouting(),
-                    client
-                );
-                return new DatafeedDelayedDataDetector(bucketSpan, window, job.getId(), client, esqlCounter);
-            }
-            BucketEventCounter searchCounter = new SearchBucketEventCounter(
-                job.getId(),
-                bucketSpan,
-                job.getDataDescription().getTimeField(),
-                datafeedConfig.getParsedQuery(xContentRegistry),
-                datafeedConfig.getIndices().toArray(new String[0]),
-                datafeedConfig.getIndicesOptions(),
-                datafeedConfig.getRuntimeMappings(),
-                client
-            );
-            return new DatafeedDelayedDataDetector(bucketSpan, window, job.getId(), client, searchCounter);
+            BucketEventCounter counter = buildCounter(job, datafeedConfig, bucketSpan, client, xContentRegistry);
+            return new DatafeedDelayedDataDetector(bucketSpan, window, job.getId(), client, counter);
         } else {
             return new NullDelayedDataDetector();
         }
+    }
+
+    /**
+     * Builds the measurement of the query delay that the missing data warning recommends. Returns {@code null} when the delayed data
+     * check is disabled, and for bucket spans of 1 hour or more, which use the strict bound of the check only.
+     * @param nodePermits the measurements that can run at the same time on this node
+     */
+    @Nullable
+    public static QueryDelayMeasurement buildQueryDelayMeasurement(
+        Job job,
+        DatafeedConfig datafeedConfig,
+        long frequencyMs,
+        Client client,
+        NamedXContentRegistry xContentRegistry,
+        Semaphore nodePermits
+    ) {
+        TimeValue bucketSpan = job.getAnalysisConfig().getBucketSpan();
+        if (datafeedConfig.getDelayedDataCheckConfig().isEnabled() == false
+            || bucketSpan == null
+            || bucketSpan.millis() >= MAX_MEASURED_BUCKET_SPAN_MS) {
+            return null;
+        }
+        // The counter buckets by frequency, so that each young read counts the chunks of separate realtime searches.
+        BucketEventCounter chunkCounter = buildCounter(job, datafeedConfig, frequencyMs, client, xContentRegistry);
+        return new QueryDelayMeasurement(frequencyMs, chunkCounter, nodePermits);
+    }
+
+    private static BucketEventCounter buildCounter(
+        Job job,
+        DatafeedConfig datafeedConfig,
+        long spanMs,
+        Client client,
+        NamedXContentRegistry xContentRegistry
+    ) {
+        if (datafeedConfig.getEsqlQuery() != null) {
+            // An ES|QL datafeed has no indices or DSL query, so the DSL counter would fail on it.
+            return new EsqlBucketEventCounter(
+                job.getId(),
+                spanMs,
+                job.getDataDescription().getTimeField(),
+                job.getAnalysisConfig().getSummaryCountFieldName(),
+                datafeedConfig.getEsqlQuery(),
+                datafeedConfig.getHeaders(),
+                datafeedConfig.getProjectRouting(),
+                client
+            );
+        }
+        return new SearchBucketEventCounter(
+            job.getId(),
+            spanMs,
+            job.getDataDescription().getTimeField(),
+            datafeedConfig.getParsedQuery(xContentRegistry),
+            datafeedConfig.getIndices().toArray(new String[0]),
+            datafeedConfig.getIndicesOptions(),
+            datafeedConfig.getRuntimeMappings(),
+            client
+        );
     }
 
     private static long validateAndCalculateWindowLength(TimeValue bucketSpan, TimeValue currentWindow) {

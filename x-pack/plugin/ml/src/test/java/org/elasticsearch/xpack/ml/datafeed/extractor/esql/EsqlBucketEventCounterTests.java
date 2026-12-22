@@ -8,6 +8,7 @@ package org.elasticsearch.xpack.ml.datafeed.extractor.esql;
 
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.index.query.BoolQueryBuilder;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.RangeQueryBuilder;
 import org.elasticsearch.test.ESTestCase;
@@ -17,6 +18,7 @@ import org.elasticsearch.xpack.core.esql.action.EsqlClusterInfo;
 import org.elasticsearch.xpack.core.esql.action.EsqlQueryRequestBuilder.EsqlQueryParam;
 import org.elasticsearch.xpack.core.esql.action.EsqlQueryResponse;
 import org.elasticsearch.xpack.core.esql.action.EsqlResponse;
+import org.elasticsearch.xpack.core.ml.datafeed.SearchInterval;
 import org.elasticsearch.xpack.ml.datafeed.delayeddatacheck.BucketEventCounter;
 
 import java.util.ArrayList;
@@ -109,6 +111,29 @@ public class EsqlBucketEventCounterTests extends ESTestCase {
                     new EsqlQueryParam("countField", COUNT_FIELD, IDENTIFIER),
                     new EsqlQueryParam("timeField", TIME_FIELD, IDENTIFIER),
                     new EsqlQueryParam("bucketSpan", BUCKET_SPAN_MS, VALUE)
+                )
+            )
+        );
+    }
+
+    public void testRangesShouldBeReadExactlyInOneQuery() {
+        List<QueryBuilder> filters = new ArrayList<>();
+        EsqlBucketEventCounter counter = newCounter((query, timeFilter, queryParams) -> {
+            filters.add(timeFilter);
+            return responseWithRows(List.of());
+        });
+
+        counter.countBucketEvents(List.of(new SearchInterval(START_MS, START_MS + 1000), new SearchInterval(END_MS - 1000, END_MS)));
+
+        assertThat(filters.size(), equalTo(1));
+        BoolQueryBuilder bool = (BoolQueryBuilder) filters.get(0);
+        assertThat(bool.minimumShouldMatch(), equalTo("1"));
+        assertThat(
+            bool.should(),
+            equalTo(
+                List.of(
+                    new RangeQueryBuilder(TIME_FIELD).gte(START_MS).lt(START_MS + 1000).format("epoch_millis"),
+                    new RangeQueryBuilder(TIME_FIELD).gte(END_MS - 1000).lt(END_MS).format("epoch_millis")
                 )
             )
         );

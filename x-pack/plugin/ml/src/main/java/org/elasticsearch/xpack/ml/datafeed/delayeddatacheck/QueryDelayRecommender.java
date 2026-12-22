@@ -18,9 +18,10 @@ import java.util.Objects;
  * Recommends a {@code query_delay} from the delays that the delayed data check observed, and decides when a higher
  * recommendation must be written to the audit log again.
  * <p>
- * The recommendation is the largest delay from a bucket end to the check that last saw the bucket's count rise. The check that
+ * The strict bound is the largest delay from a bucket end to the check that last saw the bucket's count rise. The check that
  * sees a rise is the first time the late documents are known to be searchable, so this value is always enough for the documents
- * seen so far. The current check time is not used: it grows at every check for the same loss.
+ * seen so far. The current check time is not used: it grows at every check for the same loss. A {@link QueryDelayMeasurement}
+ * gives a closer value.
  */
 public class QueryDelayRecommender {
 
@@ -61,14 +62,16 @@ public class QueryDelayRecommender {
     private long lastWarnedTimeMs;
 
     /**
-     * Returns the recommendation for the given buckets with missing data, or {@code null} if no bucket has an observed delay.
+     * Returns the strict bound for the given buckets with missing data, or {@code null} if no bucket has an observed delay.
+     * @param firstChunkLeadMs how long before the bucket end the datafeed searches the first chunk of a bucket
      */
     @Nullable
     public static Recommendation recommend(
         List<BucketWithMissingData> missingData,
         long queryDelayMs,
         long windowMs,
-        long checkIntervalMs
+        long checkIntervalMs,
+        long firstChunkLeadMs
     ) {
         long maxDelayMs = missingData.stream()
             // A gap that is not late does not say anything about the delay.
@@ -81,10 +84,33 @@ public class QueryDelayRecommender {
         if (maxDelayMs < 0) {
             return null;
         }
-        if (maxDelayMs >= windowMs - checkIntervalMs) {
+        // A rise in a bucket can come from its first chunk, which the datafeed searched before the bucket end.
+        return recommend(maxDelayMs + firstChunkLeadMs, queryDelayMs, windowMs, checkIntervalMs);
+    }
+
+    /**
+     * Returns the value of a measurement. Without a measured rise, or with a rise at the end of the young range, the measured delay
+     * can be too short, so the strict bound applies.
+     */
+    @Nullable
+    public static Recommendation fromMeasurement(
+        QueryDelayMeasurement.Result measured,
+        @Nullable Recommendation strictBound,
+        long queryDelayMs,
+        long windowMs,
+        long checkIntervalMs
+    ) {
+        if (measured.riseAgeMs().isEmpty() || measured.reachedYoungRangeEnd()) {
+            return strictBound;
+        }
+        return recommend(measured.riseAgeMs().getAsLong(), queryDelayMs, windowMs, checkIntervalMs);
+    }
+
+    private static Recommendation recommend(long delayMs, long queryDelayMs, long windowMs, long checkIntervalMs) {
+        if (delayMs >= windowMs - checkIntervalMs) {
             return new Recommendation(windowMs, true);
         }
-        return new Recommendation(snapUp(Math.max(maxDelayMs, queryDelayMs + MINUTE_MS)), false);
+        return new Recommendation(snapUp(Math.max(delayMs, queryDelayMs + MINUTE_MS)), false);
     }
 
     /**

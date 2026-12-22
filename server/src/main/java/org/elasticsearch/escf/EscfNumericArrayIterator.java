@@ -25,23 +25,19 @@ import java.util.function.Function;
  */
 public abstract sealed class EscfNumericArrayIterator permits EscfLongArrayIterator, EscfDoubleArrayIterator {
 
-    private final EscfColumn column;
-    private final PresentDocIterator presentRows;
+    private final EscfColumnCursor rows;
     private final Function<String, ? extends RuntimeException> onUnsupported;
-    private int row = -1;
     ArrayReader elements;
 
     EscfNumericArrayIterator(EscfColumn column, Function<String, ? extends RuntimeException> onUnsupported) {
-        this.column = column;
-        this.presentRows = column.presentDocs();
+        this.rows = column.cursor();
         this.onUnsupported = onUnsupported;
         switch (column.kind()) {
             case EscfColumnKind.ARRAY, EscfColumnKind.UNION -> {
             }
             case EscfColumnKind.LONG, EscfColumnKind.DOUBLE, EscfColumnKind.BOOL, EscfColumnKind.STRING, EscfColumnKind.BINARY -> {
-                final int first = column.presentDocs().nextDoc();
-                if (first != DocIdSetIterator.NO_MORE_DOCS) {
-                    throw onUnsupported.apply(notAnArray(first, column.getTypeByte(first)));
+                if (rows.nextPresent()) {
+                    throw onUnsupported.apply(notAnArray(rows.row(), rows.typeByte()));
                 }
             }
             default -> throw new IllegalStateException("unknown ESCF column kind [" + EscfColumnKind.name(column.kind()) + "]");
@@ -54,33 +50,25 @@ public abstract sealed class EscfNumericArrayIterator permits EscfLongArrayItera
      * an error depends on the rest of the document; an explicit {@code null} fails, being no {@code START_ARRAY}.
      */
     public final int nextRow() {
-        if (row != DocIdSetIterator.NO_MORE_DOCS) {
-            row = presentRows.nextDoc();
-            if (row != DocIdSetIterator.NO_MORE_DOCS) {
-                startRow(row);
-            }
+        if (rows.nextPresent() == false) {
+            return DocIdSetIterator.NO_MORE_DOCS;
         }
-        return row;
+        final byte type = rows.typeByte();
+        if (type != SourceValueType.FIXED_ARRAY && type != SourceValueType.UNION_ARRAY) {
+            throw unsupported(notAnArray(rows.row(), type));
+        }
+        elements = rows.arrayValue();
+        return rows.row();
     }
 
     /** The document {@link #nextRow()} last returned, including one it then failed on. */
     // visible for testing
     final int row() {
-        return row;
+        return rows.endReached() ? DocIdSetIterator.NO_MORE_DOCS : rows.row();
     }
 
     /** Advances to and converts the next element of the current row. Returns {@code false} once the row is exhausted. */
     public abstract boolean nextArrayEntry();
-
-    private void startRow(int row) {
-        if (column.kind() == EscfColumnKind.UNION) {
-            final byte type = column.getTypeByte(row);
-            if (type != SourceValueType.FIXED_ARRAY && type != SourceValueType.UNION_ARRAY) {
-                throw unsupported(notAnArray(row, type));
-            }
-        }
-        elements = column.getArrayValue(row);
-    }
 
     final RuntimeException unsupported(String message) {
         return onUnsupported.apply(message);

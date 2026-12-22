@@ -384,7 +384,7 @@ public class ExternalSourceSettingsTests extends ESTestCase {
 
     public void testSettingsListNotEmpty() {
         assertFalse(ExternalSourceSettings.settings().isEmpty());
-        assertEquals(25, ExternalSourceSettings.settings().size());
+        assertEquals(26, ExternalSourceSettings.settings().size());
         assertTrue(ExternalSourceSettings.settings().contains(ExternalSourceSettings.MAX_CONCURRENT_REQUESTS));
         assertTrue(ExternalSourceSettings.settings().contains(ExternalSourceSettings.WORKER_READY_TIMEOUT));
         assertEquals(TimeValue.timeValueSeconds(10), ExternalSourceSettings.WORKER_READY_TIMEOUT.get(Settings.EMPTY));
@@ -408,6 +408,9 @@ public class ExternalSourceSettingsTests extends ESTestCase {
         assertTrue(ExternalSourceSettings.settings().contains(ExternalSourceSettings.ADMISSION_DATA_NODE_TIMEOUT));
         assertEquals(TimeValue.timeValueSeconds(60), ExternalSourceSettings.ADMISSION_DATA_NODE_TIMEOUT.get(Settings.EMPTY));
         assertTrue(ExternalSourceSettings.ADMISSION_DATA_NODE_TIMEOUT.isDynamic());
+        assertTrue(ExternalSourceSettings.settings().contains(ExternalSourceSettings.DISTRIBUTION_AFFINITY_ENABLED));
+        assertFalse(ExternalSourceSettings.DISTRIBUTION_AFFINITY_ENABLED.get(Settings.EMPTY));
+        assertTrue(ExternalSourceSettings.DISTRIBUTION_AFFINITY_ENABLED.isDynamic());
         // Registered rather than merely declared: an unregistered key fails a node that carries it in its config.
         assertTrue(ExternalSourceSettings.settings().contains(ExternalSourceSettings.ALLOWED_ENDPOINT_HOSTS));
     }

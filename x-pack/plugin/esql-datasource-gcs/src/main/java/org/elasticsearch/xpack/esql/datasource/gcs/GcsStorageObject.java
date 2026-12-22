@@ -22,6 +22,7 @@ import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.tasks.TaskCancelledException;
+import org.elasticsearch.xpack.esql.datasources.StorageRequestGate;
 import org.elasticsearch.xpack.esql.datasources.StorageRetryCancellation;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractMeteredStorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectBufferFactory;
@@ -579,8 +580,10 @@ public final class GcsStorageObject extends AbstractMeteredStorageObject {
         if (cachedGeneration.get() != null && cachedLength != null) {
             return;
         }
-        try {
+        try (StorageRequestGate.PhysicalRequest ignored = StorageRequestGate.enterPhysicalRequest()) {
             observeBlobGeneration(storage.get(BlobId.of(bucket, objectName)));
+        } catch (TaskCancelledException e) {
+            throw e;
         } catch (StorageException e) {
             if (e.getCode() != 403) {
                 throw e;
@@ -632,7 +635,10 @@ public final class GcsStorageObject extends AbstractMeteredStorageObject {
 
     private void fetchMetadata() throws IOException {
         try {
-            Blob blob = storage.get(BlobId.of(bucket, objectName));
+            Blob blob;
+            try (StorageRequestGate.PhysicalRequest ignored = StorageRequestGate.enterPhysicalRequest()) {
+                blob = storage.get(BlobId.of(bucket, objectName));
+            }
             ExternalPlanningIo.addMetadataGet(0);
             if (blob != null) {
                 cachedExists = true;
@@ -650,6 +656,8 @@ public final class GcsStorageObject extends AbstractMeteredStorageObject {
             } else {
                 setNotFound();
             }
+        } catch (TaskCancelledException e) {
+            throw e;
         } catch (StorageException e) {
             ExternalPlanningIo.addMetadataGet(0);
             if (e.getCode() == 404) {
@@ -667,12 +675,17 @@ public final class GcsStorageObject extends AbstractMeteredStorageObject {
         boolean objectExists;
         // Unpinned by construction: this path is already the 403-metadata fallback, so going through
         // openReader() would only spend another storage.get() that answers the same 403.
-        try (ReadChannel reader = storage.reader(BlobId.of(bucket, objectName))) {
+        try (
+            StorageRequestGate.PhysicalRequest ignored = StorageRequestGate.enterPhysicalRequest();
+            ReadChannel reader = storage.reader(BlobId.of(bucket, objectName))
+        ) {
             reader.limit(1);
             try (InputStream is = Channels.newInputStream(reader)) {
                 objectExists = is.read() >= 0;
             }
             ExternalPlanningIo.addMetadataGet(objectExists ? 1 : 0);
+        } catch (TaskCancelledException e) {
+            throw e;
         } catch (Exception e) {
             ExternalPlanningIo.addMetadataGet(0);
             if (e instanceof StorageException se && se.getCode() == 404) {

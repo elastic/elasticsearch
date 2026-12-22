@@ -28,7 +28,6 @@ import java.util.Map;
 import java.util.function.UnaryOperator;
 
 import static org.hamcrest.CoreMatchers.equalTo;
-import static org.hamcrest.CoreMatchers.sameInstance;
 
 public class RoutingAllocationTests extends ESTestCase {
 
@@ -96,27 +95,33 @@ public class RoutingAllocationTests extends ESTestCase {
         );
     }
 
-    /** Replacing ClusterInfo does not replace a per-replica share that was already stored. */
-    public void testSimulatedClusterInfoLeavesCachedPerReplicaDemand() {
+    /** The resolver is bound to the original ClusterInfo, so a replacement must not change either demand source. */
+    public void testSimulatedClusterInfoMustNotChangeSourceMetrics() {
         final IndexMetadata index = indexWithReplicas(randomIntBetween(1, 3), 2);
         final ShardId shardId = new ShardId(index.getIndex(), 0);
-        final SearchCopyDemand original = new SearchCopyDemand(10d, 4d);
+        final var nodeAndShard = new ClusterInfo.NodeAndShard(randomIdentifier(), shardId);
+        final SearchCopyDemand perShardDemand = new SearchCopyDemand(10d, 4d);
+        final SearchCopyDemand copyDemand = new SearchCopyDemand(3d, 1d);
         final RoutingAllocation allocation = TestRoutingAllocationFactory.forClusterState(clusterState(index))
-            .clusterInfo(clusterInfo(Map.of(shardId, original)))
+            .clusterInfo(clusterInfo(Map.of(shardId, perShardDemand), Map.of(nodeAndShard, copyDemand)))
             .build()
             .mutableCloneForSimulation();
 
-        final SearchCopyDemand share = allocation.searchCopyDemandResolver().perReplicaDemand(shardId);
-        assertThat(share, equalTo(new SearchCopyDemand(5d, 2d)));
+        // identical source metrics are accepted
+        allocation.setSimulatedClusterInfo(clusterInfo(Map.of(shardId, perShardDemand), Map.of(nodeAndShard, copyDemand)));
 
-        final SearchCopyDemand replacement = randomValueOtherThan(
-            original,
+        final SearchCopyDemand different = randomValueOtherThanMany(
+            demand -> demand.equals(perShardDemand) || demand.equals(copyDemand),
             () -> new SearchCopyDemand(randomDoubleBetween(0d, 1_000d, true), randomDoubleBetween(0d, 1_000d, true))
         );
-        allocation.setSimulatedClusterInfo(clusterInfo(Map.of(shardId, replacement)));
-
-        assertThat(allocation.clusterInfo().getPerShardDemands().get(shardId), equalTo(replacement));
-        assertThat(allocation.searchCopyDemandResolver().perReplicaDemand(shardId), sameInstance(share));
+        expectThrows(
+            AssertionError.class,
+            () -> allocation.setSimulatedClusterInfo(clusterInfo(Map.of(shardId, different), Map.of(nodeAndShard, copyDemand)))
+        );
+        expectThrows(
+            AssertionError.class,
+            () -> allocation.setSimulatedClusterInfo(clusterInfo(Map.of(shardId, perShardDemand), Map.of(nodeAndShard, different)))
+        );
     }
 
     public void testDecisionPopulatesLabelForInterestingDecisionsWhenNotDebugging() {
@@ -202,12 +207,11 @@ public class RoutingAllocationTests extends ESTestCase {
         return ClusterState.builder(ClusterName.DEFAULT).metadata(Metadata.builder().put(index, false)).build();
     }
 
-    private static RoutingAllocation allocation(IndexMetadata index, Map<ShardId, SearchCopyDemand> perShardDemands) {
-        return TestRoutingAllocationFactory.forClusterState(clusterState(index)).clusterInfo(clusterInfo(perShardDemands)).build();
-    }
-
     /** Disk totals, free bytes, and a shard size are present and unused by the assertions. */
-    private static ClusterInfo clusterInfo(Map<ShardId, SearchCopyDemand> perShardDemands) {
+    private static ClusterInfo clusterInfo(
+        Map<ShardId, SearchCopyDemand> perShardDemands,
+        Map<ClusterInfo.NodeAndShard, SearchCopyDemand> searchCopyDemands
+    ) {
         final String nodeId = randomIdentifier();
         final long totalBytes = randomLongBetween(1L, 1_000_000_000L);
         final long freeBytes = randomLongBetween(0L, totalBytes);
@@ -217,6 +221,7 @@ public class RoutingAllocationTests extends ESTestCase {
             .mostAvailableSpaceUsage(Map.of(nodeId, diskUsage))
             .shardSizes(Map.of(randomIdentifier(), randomLongBetween(0L, totalBytes)))
             .perShardDemands(perShardDemands)
+            .searchCopyDemands(searchCopyDemands)
             .build();
     }
 }

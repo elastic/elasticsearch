@@ -48,11 +48,13 @@ public final class SearchCopyDemandResolver {
     }
 
     /**
-     * Whether {@code searchCopyDemands} equals the measured demands this resolver was constructed with. Used to assert that a
-     * replacement {@link ClusterInfo} does not change the measured demands this resolver relies on.
+     * Whether {@code searchCopyDemands} and {@code perShardDemands} equal the demands this resolver was
+     * constructed with. Used to assert that a replacement {@link ClusterInfo} does not change the source metrics
+     * this resolver relies on.
      */
-    public boolean searchCopyDemandsAreUnchanged(Map<ClusterInfo.NodeAndShard, SearchCopyDemand> searchCopyDemands) {
-        return clusterInfo.getSearchCopyDemands().equals(searchCopyDemands);
+    public boolean sourceMetricsAreUnchanged(ClusterInfo newClusterInfo) {
+        return clusterInfo.getSearchCopyDemands().equals(newClusterInfo.getSearchCopyDemands())
+            && clusterInfo.getPerShardDemands().equals(newClusterInfo.getPerShardDemands());
     }
 
     /**

@@ -11,7 +11,6 @@ import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.mapper.IdFieldMapper;
-import org.elasticsearch.transport.RemoteClusterAware;
 import org.elasticsearch.xpack.esql.capabilities.PostAnalysisPlanVerificationAware;
 import org.elasticsearch.xpack.esql.capabilities.PostAnalysisVerificationAware;
 import org.elasticsearch.xpack.esql.capabilities.TelemetryAware;
@@ -63,8 +62,6 @@ public class Into extends UnaryPlan
 
     /** {@code NULL} is an all-null {@code _id} column, which leaves every id to the destination. */
     private static final Set<DataType> ID_TYPES = Set.of(DataType.KEYWORD, DataType.TEXT, DataType.NULL);
-
-    private static final Set<String> LOCAL_ONLY = Set.of(RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY);
 
     private final String destination;
     private final IntoOptions options;
@@ -176,7 +173,7 @@ public class Into extends UnaryPlan
      * receives the rows of every cluster.
      */
     public static boolean readsRemoteCluster(LogicalPlan plan) {
-        return plan.anyMatch(p -> p instanceof EsRelation relation && LOCAL_ONLY.containsAll(relation.originalIndices().keySet()) == false);
+        return plan.anyMatch(p -> p instanceof EsRelation relation && relation.hasRemoteIndices());
     }
 
     @Override

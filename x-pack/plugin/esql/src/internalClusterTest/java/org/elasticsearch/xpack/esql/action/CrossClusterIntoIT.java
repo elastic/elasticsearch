@@ -71,6 +71,18 @@ public class CrossClusterIntoIT extends AbstractCrossClusterTestCase {
         );
     }
 
+    /** A remote pattern that matches no index leaves a query that reads the local cluster only, which writes its rows. */
+    public void testRemotePatternThatMatchesNothing() throws Exception {
+        assumeTrue("INTO writes through batch indexing", BatchIndexingEnabled.FEATURE_FLAG.isEnabled());
+        setupClusters(2);
+
+        assertInto("FROM logs-*," + REMOTE_CLUSTER_1 + ":nomatch* | KEEP tag, v", "dest-nomatch", 10, List.of(List.of("local", 10L)));
+        assertThat(
+            client(REMOTE_CLUSTER_1).admin().indices().prepareGetIndex(TEST_REQUEST_TIMEOUT).get().getIndices(),
+            arrayContaining(REMOTE_INDEX)
+        );
+    }
+
     /** The rows are on the coordinator already when the query aggregates or limits them. */
     public void testRemoteSourceBelowAPipelineBreaker() throws Exception {
         assumeTrue("INTO writes through batch indexing", BatchIndexingEnabled.FEATURE_FLAG.isEnabled());

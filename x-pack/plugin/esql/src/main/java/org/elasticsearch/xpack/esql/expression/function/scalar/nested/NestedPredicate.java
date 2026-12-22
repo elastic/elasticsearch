@@ -23,6 +23,7 @@ import org.elasticsearch.index.mapper.AbstractScriptFieldType;
 import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
@@ -74,6 +75,15 @@ public final class NestedPredicate extends AbstractNestedPredicate {
      */
     @Nullable
     private final QueryBuilder queryBuilder;
+    /**
+     * The collection column whose value holds the nested objects when they are not child documents of the rows the plan reads, as
+     * after a {@code FORK} or a subquery, or {@code null} when they are read through the row's {@code _doc}. Nothing reads a value
+     * yet: analysis reads each branch's own documents instead, see
+     * {@link org.elasticsearch.xpack.esql.analysis.rules.ReadNestedInBranches}. It is not a child of this expression, so rewrites of
+     * the body leave it alone, but {@link #references()} names it.
+     */
+    @Nullable
+    private final Attribute container;
 
     public NestedPredicate(
         Source source,
@@ -84,8 +94,22 @@ public final class NestedPredicate extends AbstractNestedPredicate {
         @Nullable QueryBuilder queryBuilder,
         Configuration configuration
     ) {
+        this(source, path, body, inputs, relativePaths, queryBuilder, null, configuration);
+    }
+
+    public NestedPredicate(
+        Source source,
+        String path,
+        Expression body,
+        List<Attribute> inputs,
+        List<String> relativePaths,
+        @Nullable QueryBuilder queryBuilder,
+        @Nullable Attribute container,
+        Configuration configuration
+    ) {
         super(source, path, body, inputs, relativePaths, configuration);
         this.queryBuilder = queryBuilder;
+        this.container = container;
     }
 
     private NestedPredicate(StreamInput in) throws IOException {
@@ -109,6 +133,7 @@ public final class NestedPredicate extends AbstractNestedPredicate {
     @Override
     public void writeTo(StreamOutput out) throws IOException {
         checkVersion(out);
+        assert container == null : "NESTED_ANY over the container [" + container + "] must be read in the branches before it is sent";
         source().writeTo(out);
         out.writeString(path());
         out.writeNamedWriteable(body());
@@ -126,8 +151,14 @@ public final class NestedPredicate extends AbstractNestedPredicate {
         return queryBuilder;
     }
 
+    /** The column whose value holds the nested objects, or {@code null} when they are read through the row's {@code _doc}. */
+    @Nullable
+    public Attribute container() {
+        return container;
+    }
+
     public NestedPredicate withQueryBuilder(QueryBuilder queryBuilder) {
-        return new NestedPredicate(source(), path(), body(), inputs(), relativePaths(), queryBuilder, configuration());
+        return new NestedPredicate(source(), path(), body(), inputs(), relativePaths(), queryBuilder, container, configuration());
     }
 
     /**
@@ -172,22 +203,50 @@ public final class NestedPredicate extends AbstractNestedPredicate {
 
     @Override
     protected NodeInfo<NestedPredicate> info() {
-        return NodeInfo.create(this, NestedPredicate::new, path(), body(), inputs(), relativePaths(), queryBuilder, configuration());
+        return NodeInfo.create(
+            this,
+            NestedPredicate::new,
+            path(),
+            body(),
+            inputs(),
+            relativePaths(),
+            queryBuilder,
+            container,
+            configuration()
+        );
     }
 
     @Override
     public NestedPredicate replaceChildren(List<Expression> newChildren) {
-        return new NestedPredicate(source(), path(), newChildren.getFirst(), inputs(), relativePaths(), queryBuilder, configuration());
+        return new NestedPredicate(
+            source(),
+            path(),
+            newChildren.getFirst(),
+            inputs(),
+            relativePaths(),
+            queryBuilder,
+            container,
+            configuration()
+        );
+    }
+
+    /** Unlike the inputs, the container is a column of the parent row. */
+    @Override
+    public AttributeSet references() {
+        AttributeSet read = super.references();
+        return container == null ? read : read.combine(AttributeSet.of(container));
     }
 
     @Override
     public boolean equals(Object obj) {
-        return super.equals(obj) && Objects.equals(queryBuilder, ((NestedPredicate) obj).queryBuilder);
+        return super.equals(obj)
+            && Objects.equals(queryBuilder, ((NestedPredicate) obj).queryBuilder)
+            && Objects.equals(container, ((NestedPredicate) obj).container);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(super.hashCode(), queryBuilder);
+        return Objects.hash(super.hashCode(), queryBuilder, container);
     }
 
     @Override

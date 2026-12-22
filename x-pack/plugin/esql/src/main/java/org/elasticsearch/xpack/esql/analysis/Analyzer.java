@@ -2187,15 +2187,16 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
         }
 
         /**
-         * Binds the expansion of an index's collection. Above a merge, the command is bound to the merged column and then reads each
-         * branch's own collection there, bound to that branch's column in turn, see {@link ReadNestedInBranches}.
+         * Binds the expansion of an index's collection. Above a merge, the rows have no documents of their own, so the command is
+         * bound to the merged column as its container, and then reads each branch's own collection there, bound to that branch's
+         * column in turn, see {@link ReadNestedInBranches}.
          */
         private static LogicalPlan expandIndexCollection(NestedExpand expand, Attribute column, IndexNestedAttribute collection) {
             NestedExpand bound = bindIndexExpansion(expand, collection);
             if (NestedRowChecks.mergeBelow(expand.child()) == null) {
                 return bound;
             }
-            return ReadNestedInBranches.expand(expand, bound, column, (branch, branchColumn) -> {
+            return ReadNestedInBranches.expand(expand, bound.withContainer(column), (branch, branchColumn) -> {
                 // A value of the collection's name is a type conflict of the merged column, which the merge reports
                 if (CollectionColumnBoundary.namesACollection(branchColumn) == false) {
                     return branch;

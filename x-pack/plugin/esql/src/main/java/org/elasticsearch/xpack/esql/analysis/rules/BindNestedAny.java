@@ -226,29 +226,53 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
                 return p;
             }
             LogicalPlan input = p.children().getFirst();
-            return p.transformExpressionsOnlyUp(NestedAny.class, any -> {
-                // An index's collection is found through its column, which a node without the nested type gives as unsupported.
-                // That type is newer than the predicate, so this also covers the nodes that cannot run it.
-                if (context.minimumVersion().supports(DataType.DataTypesTransportVersions.ESQL_NESTED_DATA_TYPE) == false
-                    && readsDataset(any, input) == false
-                    && CollectionColumnBoundary.mapsACollection(input)) {
-                    throw error(any, "NESTED_ANY requires all nodes to support the nested type");
+            if (p instanceof Eval eval) {
+                Map<String, Attribute> assigned = new HashMap<>();
+                List<Alias> fields = new ArrayList<>(eval.fields().size());
+                for (Alias field : eval.fields()) {
+                    fields.add((Alias) field.transformUp(NestedAny.class, any -> bind(any, input, assigned, context)));
+                    assigned.put(field.name(), copiedCollection(field.child(), assigned));
                 }
-                if (context.minimumVersion().supports(NestedPredicate.VERSION) == false) {
-                    throw error(any, "NESTED_ANY requires all nodes to support nested predicates");
-                }
-                if (context.minimumVersion().supports(NestedPredicate.FULL_TEXT) == false
-                    && any.body().anyMatch(FullTextFunction.class::isInstance)) {
-                    throw error(any, "NESTED_ANY requires all nodes to support full-text functions in its predicate");
-                }
-                // An aggregate drops the nested documents before the fields can be bound, so report that first.
-                LogicalPlan aggregate = NestedRowChecks.aggregateBelow(input);
-                if (aggregate != null) {
-                    throw error(any, "NESTED_ANY reads each row's nested documents, so it cannot follow [" + aggregate.sourceText() + "]");
-                }
-                return any.resolved() ? bind(any, input, context.configuration()) : any;
-            });
+                return new Eval(eval.source(), eval.child(), fields);
+            }
+            return p.transformExpressionsOnlyUp(NestedAny.class, any -> bind(any, input, Map.of(), context));
         });
+    }
+
+    /**
+     * @param assigned the names earlier assignments of the same {@code EVAL} define, each with the collection column it copies, or
+     *                 {@code null} for any other value, as {@link #scope} saw them
+     */
+    private static Expression bind(NestedAny any, LogicalPlan input, Map<String, Attribute> assigned, AnalyzerContext context) {
+        // An index's collection is found through its column, which a node without the nested type gives as unsupported.
+        // That type is newer than the predicate, so this also covers the nodes that cannot run it.
+        if (context.minimumVersion().supports(DataType.DataTypesTransportVersions.ESQL_NESTED_DATA_TYPE) == false
+            && readsDataset(any, input) == false
+            && CollectionColumnBoundary.mapsACollection(input)) {
+            throw error(any, "NESTED_ANY requires all nodes to support the nested type");
+        }
+        if (context.minimumVersion().supports(NestedPredicate.VERSION) == false) {
+            throw error(any, "NESTED_ANY requires all nodes to support nested predicates");
+        }
+        if (context.minimumVersion().supports(NestedPredicate.FULL_TEXT) == false
+            && any.body().anyMatch(FullTextFunction.class::isInstance)) {
+            throw error(any, "NESTED_ANY requires all nodes to support full-text functions in its predicate");
+        }
+        // An aggregate drops the nested documents before the fields can be bound, so report that first.
+        LogicalPlan aggregate = NestedRowChecks.aggregateBelow(input);
+        if (aggregate != null) {
+            throw error(any, "NESTED_ANY reads each row's nested documents, so it cannot follow [" + aggregate.sourceText() + "]");
+        }
+        return any.resolved() ? bind(any, input, assigned, context.configuration()) : any;
+    }
+
+    /** The collection column an assignment of {@code value} copies, or {@code null} if it copies none. */
+    @Nullable
+    private static Attribute copiedCollection(Expression value, Map<String, Attribute> assigned) {
+        if (value instanceof Attribute column && CollectionColumnBoundary.namesACollection(column)) {
+            return assigned.containsKey(column.name()) ? assigned.get(column.name()) : column;
+        }
+        return null;
     }
 
     private static NestedAny find(LogicalPlan plan) {
@@ -264,7 +288,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
      * TODO: One path. The two still bind apart, see {@link #bindDataset} and {@link #checkSearchesChildren}, and
      * elastic/esql-planning#3239.
      */
-    private static Expression bind(NestedAny nested, LogicalPlan input, Configuration configuration) {
+    private static Expression bind(NestedAny nested, LogicalPlan input, Map<String, Attribute> assigned, Configuration configuration) {
         Expression body = nested.body();
         if (readsDataset(nested, input)) {
             return bindDataset(nested, input, configuration);
@@ -278,8 +302,50 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
         rejectRuntimeFields(nested, reads, schema);
         Inputs inputs = inputs(nested, reads, schema);
         checkSearchesChildren(nested, body);
+        Attribute container = NestedRowChecks.mergeBelow(input) == null ? null : container(nested, reads, input, assigned);
         Expression bound = body.transformUp(Attribute.class, attribute -> inputs.replacement().getOrDefault(attribute.id(), attribute));
-        return new NestedPredicate(nested.source(), reads.path(), bound, inputs.channels(), inputs.relativePaths(), null, configuration);
+        return new NestedPredicate(
+            nested.source(),
+            reads.path(),
+            bound,
+            inputs.channels(),
+            inputs.relativePaths(),
+            null,
+            container,
+            configuration
+        );
+    }
+
+    /**
+     * The collection column the predicate reads, which holds the nested objects of rows that have no documents of their own, as those
+     * of a merge: the collection argument, or else the column whose field {@link #scope} bound each name to. A predicate over the
+     * merged rows reads one column, whatever the branches make of it.
+     */
+    private static Attribute container(NestedAny nested, Reads reads, LogicalPlan input, Map<String, Attribute> assigned) {
+        String argumentName = nested.collection() instanceof Attribute named ? named.name() : null;
+        Attribute argument = argumentName == null ? null
+            : assigned.containsKey(argumentName) ? assigned.get(argumentName)
+            : (Attribute) nested.collection();
+        Attribute container = argument;
+        for (Attribute child : reads.children().values()) {
+            String name = child.name();
+            Attribute column = argument != null && name.startsWith(argumentName + ".") ? argument : null;
+            for (int end = name.lastIndexOf('.'); column == null && end > 0; end = name.lastIndexOf('.', end - 1)) {
+                column = collectionColumn(name.substring(0, end), input.output(), assigned);
+            }
+            if (container != null && column != null && container.id().equals(column.id()) == false) {
+                throw error(
+                    nested,
+                    "NESTED_ANY after a FORK or a subquery reads one collection column, not ["
+                        + container.name()
+                        + "] and ["
+                        + column.name()
+                        + "]"
+                );
+            }
+            container = container == null ? column : container;
+        }
+        return container;
     }
 
     /**

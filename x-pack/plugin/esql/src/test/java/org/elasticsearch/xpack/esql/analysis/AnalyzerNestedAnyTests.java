@@ -134,7 +134,7 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
         assertThat(found, hasSize(2));
         nestedAnalyzer().error(
             "FROM ne, (FROM ne_orders) | WHERE NESTED_ANY(items.sku == \"a\")",
-            containsString("Unknown column [items.sku]")
+            containsString("Unknown column [items]")
         );
     }
 

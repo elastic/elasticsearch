@@ -43,6 +43,14 @@ public final class NestedExpand extends AbstractNestedExpand {
     private final NamedExpression target;
     @Nullable
     private final String path;
+    /**
+     * The collection column whose value holds the nested objects when they are not child documents of the rows the plan reads, as
+     * after a {@code FORK} or a subquery, or {@code null} when they are read through the row's {@code _doc}. Nothing reads a value
+     * yet: analysis expands each branch's own documents instead, see
+     * {@link org.elasticsearch.xpack.esql.analysis.rules.ReadNestedInBranches}.
+     */
+    @Nullable
+    private final Attribute container;
 
     /** The parsed, unbound command. */
     public NestedExpand(Source source, LogicalPlan child, NamedExpression target) {
@@ -57,9 +65,22 @@ public final class NestedExpand extends AbstractNestedExpand {
         List<Attribute> expanded,
         List<String> paths
     ) {
+        this(source, child, target, path, expanded, paths, null);
+    }
+
+    public NestedExpand(
+        Source source,
+        LogicalPlan child,
+        @Nullable NamedExpression target,
+        @Nullable String path,
+        List<Attribute> expanded,
+        List<String> paths,
+        @Nullable Attribute container
+    ) {
         super(source, child, expanded, paths);
         this.target = target;
         this.path = path;
+        this.container = container;
     }
 
     private NestedExpand(StreamInput in) throws IOException {
@@ -86,6 +107,7 @@ public final class NestedExpand extends AbstractNestedExpand {
         if (bound() == false) {
             throw new IllegalStateException("NESTED_EXPAND must be bound before serialization");
         }
+        assert container == null : "NESTED_EXPAND of the container [" + container + "] must be read in the branches before it is sent";
         Source.EMPTY.writeTo(out);
         out.writeNamedWriteable(child());
         out.writeString(path);
@@ -112,9 +134,19 @@ public final class NestedExpand extends AbstractNestedExpand {
         return path;
     }
 
+    /** The column whose value holds the nested objects, or {@code null} when they are read through the row's {@code _doc}. */
+    @Nullable
+    public Attribute container() {
+        return container;
+    }
+
     @Override
     public NestedExpand with(List<Attribute> newExpanded, List<String> newPaths) {
-        return new NestedExpand(source(), child(), target, path, newExpanded, newPaths);
+        return new NestedExpand(source(), child(), target, path, newExpanded, newPaths, container);
+    }
+
+    public NestedExpand withContainer(@Nullable Attribute newContainer) {
+        return new NestedExpand(source(), child(), target, path, expanded, paths, newContainer);
     }
 
     @Override
@@ -124,7 +156,7 @@ public final class NestedExpand extends AbstractNestedExpand {
 
     @Override
     protected AttributeSet computeReferences() {
-        return docAttributes(child().output());
+        return container != null ? AttributeSet.of(container) : docAttributes(child().output());
     }
 
     /**
@@ -159,17 +191,17 @@ public final class NestedExpand extends AbstractNestedExpand {
 
     @Override
     public NestedExpand replaceChild(LogicalPlan newChild) {
-        return new NestedExpand(source(), newChild, target, path, expanded, paths);
+        return new NestedExpand(source(), newChild, target, path, expanded, paths, container);
     }
 
     @Override
     protected NodeInfo<NestedExpand> info() {
-        return NodeInfo.create(this, NestedExpand::new, child(), target, path, expanded, paths);
+        return NodeInfo.create(this, NestedExpand::new, child(), target, path, expanded, paths, container);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(super.hashCode(), target, path);
+        return Objects.hash(super.hashCode(), target, path, container);
     }
 
     @Override
@@ -178,6 +210,6 @@ public final class NestedExpand extends AbstractNestedExpand {
             return false;
         }
         NestedExpand other = (NestedExpand) obj;
-        return Objects.equals(target, other.target) && Objects.equals(path, other.path);
+        return Objects.equals(target, other.target) && Objects.equals(path, other.path) && Objects.equals(container, other.container);
     }
 }

@@ -16,6 +16,7 @@ import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.expression.function.scalar.approximate.Random;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
@@ -26,6 +27,7 @@ import org.junit.Before;
 import java.util.ArrayList;
 import java.util.List;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_PARSER;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.withDefaultLimitWarning;
 import static org.elasticsearch.xpack.esql.analysis.AnalyzerNestedExpandTests.field;
 import static org.elasticsearch.xpack.esql.analysis.AnalyzerNestedExpandTests.index;
@@ -526,6 +528,49 @@ public class AnalyzerNestedMergePlanTests extends AnalyzerTestCase {
         assertThat(types, containsInAnyOrder(DataType.LONG, DataType.INTEGER));
     }
 
+    public void testEachBranchReadsTheCollectionItsOwnColumnIs() {
+        for (String query : List.of(
+            "FROM (FROM ne_two_qty | EVAL o = items), (FROM ne_two_qty | EVAL o = events) | WHERE NESTED_ANY(o.qty > 1) | KEEP id",
+            "FROM (FROM ne_two_qty | EVAL o = items), (FROM ne_two_qty | EVAL o = events) | EVAL h = NESTED_ANY(o.qty > 1) | KEEP id, h"
+        )) {
+            List<String> paths = predicates(withTwoCollectionsOfOneShape().statement(query)).stream().map(NestedPredicate::path).toList();
+            assertThat(query, paths, containsInAnyOrder("items", "events"));
+        }
+    }
+
+    /**
+     * An expansion makes a row for each nested object of the row it reads, so moving it below an {@code EVAL} would compute the
+     * {@code EVAL} once per nested object rather than once per row. No function a query can name gives a different value on each
+     * evaluation, so the test puts the internal {@link Random} in the {@code EVAL} of a parsed query.
+     */
+    public void testAnExpansionIsNotMovedBelowAValueThatDiffersOnEachEvaluation() {
+        LogicalPlan parsed = TEST_PARSER.parseQuery(
+            "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | EVAL r = 10 | NESTED_EXPAND items | KEEP id, r, items.sku"
+        );
+        LogicalPlan random = parsed.transformUp(
+            Eval.class,
+            eval -> eval.fields().getFirst().name().equals("r")
+                ? eval.transformExpressionsOnlyUp(Literal.class, bound -> new Random(bound.source(), bound))
+                : eval
+        );
+        VerificationException e = expectThrows(VerificationException.class, () -> nestedAnalyzer().buildAnalyzer().analyze(random));
+        assertThat(e.getMessage(), containsString("NESTED_EXPAND cannot follow [EVAL r = 10] after a FORK or a subquery"));
+    }
+
+    public void testACallAfterAMergeReadsOneCollectionColumn() {
+        withTwoCollectionsOfOneShape().error(
+            "FROM (FROM ne_two_qty | EVAL o = items), (FROM ne_two_qty | EVAL o = events) | WHERE NESTED_ANY(o.qty > 1 AND items.qty > 2)",
+            containsString("NESTED_ANY after a FORK or a subquery reads one collection column, not [o] and [items]")
+        );
+    }
+
+    public void testABranchWithoutTheCollectionIsAnErrorAlsoForACallThatReadsNoField() {
+        nestedAnalyzer().error(
+            "FROM (FROM ne | KEEP id, items), (FROM ne | KEEP id) | WHERE NESTED_ANY(items, true) | KEEP id",
+            containsString("Unknown column [items]")
+        );
+    }
+
     public void testABranchWithoutAFieldThatNestedAnyReadsIsAnError() {
         withColumnOnlyInOneBranch().error(
             "FROM (FROM ne), (FROM ne_x) | WHERE NESTED_ANY(items.sku == \"a\") | KEEP id",
@@ -605,6 +650,24 @@ public class AnalyzerNestedMergePlanTests extends AnalyzerTestCase {
                     field("items.qty", "long"),
                     field("items.attrs", "object"),
                     field("items.attrs.color", "keyword")
+                )
+            )
+        );
+    }
+
+    private TestAnalyzer withTwoCollectionsOfOneShape() {
+        return nestedAnalyzer().addIndex(
+            "ne_two_qty",
+            resolution(
+                "ne_two_qty",
+                index(
+                    "ne_two_qty",
+                    IndexMode.STANDARD,
+                    field("id", "keyword"),
+                    field("items", "nested"),
+                    field("items.qty", "long"),
+                    field("events", "nested"),
+                    field("events.qty", "long")
                 )
             )
         );

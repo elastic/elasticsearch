@@ -16,8 +16,8 @@ import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.IndexNestedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
+import org.elasticsearch.xpack.esql.core.expression.NonDeterministic;
 import org.elasticsearch.xpack.esql.core.expression.UnsupportedAttribute;
-import org.elasticsearch.xpack.esql.core.type.NestedEsField;
 import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
 import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
@@ -41,20 +41,25 @@ import java.util.Set;
 
 /**
  * The rows a {@code FORK} or a subquery merges come from its branches, each reading its own indices, so a merged row has no nested
- * documents of its own. {@code NESTED_EXPAND} and {@code NESTED_ANY} bind above the merge, to the merged collection column, and the
- * read they bound then moves into every branch, where it reads the nested documents of that branch's rows. Both act on one row at a
- * time, so reading in the branches gives the rows that reading the merged rows would. Only {@code WHERE} and {@code EVAL} commands
- * may lie between the command and the merge: they keep each row with its documents.
+ * documents of its own. {@code NESTED_EXPAND} and {@code NESTED_ANY} bind above the merge to the merged collection column, their
+ * {@code container}: the column the query names, whose value would hold the nested objects. Nothing reads that value yet, so the read
+ * moves into every branch, where it reads the nested documents of that branch's rows. Both act on one row at a time, so reading in
+ * the branches gives the rows that reading the merged rows would. Only {@code WHERE} and {@code EVAL} commands may lie between the
+ * command and the merge: they keep each row with its documents.
  * <ul>
  *     <li>A {@code NESTED_EXPAND} moves whole, below the commands in between, and its columns keep the place they have without a
- *     merge.</li>
+ *     merge. It does not move below a value that can differ on each evaluation, which it would compute once per nested object.</li>
  *     <li>A conjunct of a {@code WHERE} that reads nothing but nested documents moves whole.</li>
  *     <li>Any other call of {@code NESTED_ANY} is computed in the branches as a helper column, which the command reads where the call
  *     was. The command stays after the merge, so a column that some branches lack is still null for them, and an {@code EVAL} keeps
  *     the order of its columns. A helper column is synthetic, so it is left out of the result like any other.</li>
  * </ul>
- * In each branch the read is bound again, to the collection of that branch's own indices: the fields it reads may have other types
- * there, and a branch that lacks one of them cannot read it.
+ * In each branch the read is bound again, to the branch's column that the merge made the container of: the column of that name,
+ * whichever collection of the branch's indices it is. The fields the read loads may have other types there, and a branch that lacks
+ * the column, or one of the fields, cannot read it.
+ * <p>
+ * TODO: Once a merge carries the value of its collection columns, a read of a container can run where it is, and moving it into
+ * the branches is an optimization rather than the only way to run it.
  */
 public final class ReadNestedInBranches extends Rule<LogicalPlan, LogicalPlan> {
     private static final String HELPER_PREFIX = "$$nested_any_";
@@ -71,17 +76,23 @@ public final class ReadNestedInBranches extends Rule<LogicalPlan, LogicalPlan> {
     public LogicalPlan apply(LogicalPlan plan) {
         return plan.transformUp(
             UnaryPlan.class,
-            command -> (command instanceof Filter || command instanceof Eval) && NestedPredicate.usedBy(command)
+            command -> (command instanceof Filter || command instanceof Eval) && readsAContainer(command)
                 ? readInBranches(command)
                 : command
         );
     }
 
+    private static boolean readsAContainer(UnaryPlan command) {
+        boolean[] found = { false };
+        command.forEachExpression(NestedPredicate.class, predicate -> found[0] |= predicate.container() != null);
+        return found[0];
+    }
+
     /**
-     * {@code bound}, the expansion of {@code expand} bound to the merged {@code column}, moved into every branch of the merge, where
-     * {@code inBranch} binds it to the branch's column of the same name.
+     * {@code bound}, the expansion of {@code expand} bound to its container, the merged collection column, moved into every branch of
+     * the merge, where {@code inBranch} binds it to the branch's column of the same name.
      */
-    public static LogicalPlan expand(NestedExpand expand, NestedExpand bound, Attribute column, BranchExpansion inBranch) {
+    public static LogicalPlan expand(NestedExpand expand, NestedExpand bound, BranchExpansion inBranch) {
         List<UnaryPlan> between = new ArrayList<>();
         LogicalPlan below = bound.child();
         while (below instanceof Filter || below instanceof Eval) {
@@ -89,7 +100,7 @@ public final class ReadNestedInBranches extends Rule<LogicalPlan, LogicalPlan> {
             below = ((UnaryPlan) below).child();
         }
         MergePlan merge = below instanceof MergePlan m ? m : null;
-        Attribute merged = merge == null ? null : mergedColumn(column, between, merge);
+        Attribute merged = merge == null ? null : mergedColumn(bound.container(), between, merge);
         if (merged == null || definesAnExpandedColumn(between, bound)) {
             String name = expand.target().name();
             throw error(
@@ -99,6 +110,16 @@ public final class ReadNestedInBranches extends Rule<LogicalPlan, LogicalPlan> {
                     + "]; "
                     + String.format(Locale.ROOT, FOLLOW_THE_MERGE, "NESTED_EXPAND")
             );
+        }
+        for (UnaryPlan command : between) {
+            if (command.expressions().stream().anyMatch(expression -> expression.anyMatch(NonDeterministic.class::isInstance))) {
+                throw error(
+                    expand.target(),
+                    "NESTED_EXPAND cannot follow ["
+                        + command.sourceText()
+                        + "] after a FORK or a subquery: it computes a value that can differ on each evaluation"
+                );
+            }
         }
         List<LogicalPlan> branches = new ArrayList<>(merge.children().size());
         for (LogicalPlan branch : merge.children()) {
@@ -193,10 +214,7 @@ public final class ReadNestedInBranches extends Rule<LogicalPlan, LogicalPlan> {
         return column;
     }
 
-    /**
-     * {@code command} with the calls of {@code NESTED_ANY} it makes above a merge computed in the merge's branches. A command whose
-     * rows do not come from a merge is returned as it is.
-     */
+    /** {@code command} with the calls of {@code NESTED_ANY} over a merge's column computed in the merge's branches. */
     private static LogicalPlan readInBranches(UnaryPlan command) {
         List<UnaryPlan> between = new ArrayList<>();
         LogicalPlan below = command.child();
@@ -204,24 +222,27 @@ public final class ReadNestedInBranches extends Rule<LogicalPlan, LogicalPlan> {
             between.add((UnaryPlan) below);
             below = ((UnaryPlan) below).child();
         }
-        if (below instanceof MergePlan == false) {
-            if (NestedRowChecks.mergeBelow(below) != null) {
-                NestedPredicate[] call = new NestedPredicate[1];
-                command.forEachExpression(NestedPredicate.class, predicate -> call[0] = call[0] == null ? predicate : call[0]);
+        Map<NameId, Attribute> merged = new HashMap<>();
+        MergePlan merge = below instanceof MergePlan m ? m : null;
+        command.forEachExpression(NestedPredicate.class, predicate -> {
+            Attribute container = predicate.container();
+            Attribute column = merge == null || container == null ? null : mergedColumn(container, between, merge);
+            if (container != null && column == null) {
                 throw error(
-                    call[0],
-                    "NESTED_ANY cannot read [" + call[0].path() + "] here; " + String.format(Locale.ROOT, FOLLOW_THE_MERGE, "NESTED_ANY")
+                    predicate,
+                    "NESTED_ANY cannot read [" + predicate.path() + "] here; " + String.format(Locale.ROOT, FOLLOW_THE_MERGE, "NESTED_ANY")
                 );
             }
-            return command;
-        }
-        MergePlan merge = (MergePlan) below;
+            if (column != null) {
+                merged.put(container.id(), column);
+            }
+        });
         List<Expression> moved = new ArrayList<>();
         List<Alias> helpers = new ArrayList<>();
         UnaryPlan rest = withHelpers(command, moved, helpers);
         List<LogicalPlan> branches = new ArrayList<>(merge.children().size());
         for (LogicalPlan branch : merge.children()) {
-            branches.add(readIn(branch, command, moved, helpers));
+            branches.add(readIn(branch, command, moved, helpers, merged));
         }
         List<Attribute> output = new ArrayList<>(merge.output());
         helpers.forEach(helper -> output.add(helper.toAttribute()));
@@ -241,7 +262,7 @@ public final class ReadNestedInBranches extends Rule<LogicalPlan, LogicalPlan> {
         if (command instanceof Filter filter) {
             List<Expression> kept = new ArrayList<>();
             for (Expression conjunct : Predicates.splitAnd(filter.condition())) {
-                if (conjunct.anyMatch(NestedPredicate.class::isInstance) && conjunct.references().isEmpty()) {
+                if (readsOnlyContainers(conjunct)) {
                     moved.add(conjunct);
                 } else {
                     kept.add(helperColumns(conjunct, helpers));
@@ -254,8 +275,22 @@ public final class ReadNestedInBranches extends Rule<LogicalPlan, LogicalPlan> {
         return new Eval(eval.source(), eval.child(), fields);
     }
 
+    /** Whether {@code conjunct} reads a container, and no column of the merged rows but the containers. */
+    private static boolean readsOnlyContainers(Expression conjunct) {
+        Set<NameId> containers = new HashSet<>();
+        conjunct.forEachDown(NestedPredicate.class, predicate -> {
+            if (predicate.container() != null) {
+                containers.add(predicate.container().id());
+            }
+        });
+        return containers.isEmpty() == false && conjunct.references().stream().allMatch(column -> containers.contains(column.id()));
+    }
+
     private static Expression helperColumns(Expression expression, List<Alias> helpers) {
         return expression.transformUp(NestedPredicate.class, predicate -> {
+            if (predicate.container() == null) {
+                return predicate;
+            }
             NameId id = new NameId();
             Alias helper = new Alias(predicate.source(), HELPER_PREFIX + id, predicate, id, true);
             helpers.add(helper);
@@ -263,66 +298,101 @@ public final class ReadNestedInBranches extends Rule<LogicalPlan, LogicalPlan> {
         });
     }
 
-    /** The calls of {@code command} read on the rows of one branch, which may be a merge in turn. */
-    private static LogicalPlan readIn(LogicalPlan rows, UnaryPlan command, List<Expression> moved, List<Alias> helpers) {
-        Map<String, NestedEsField> collections = collectionsOf(rows);
+    /**
+     * The calls of {@code command} read on the rows of one branch, which may be a merge in turn.
+     *
+     * @param merged the column of the merge that each container is, by the container's id
+     */
+    private static LogicalPlan readIn(
+        LogicalPlan rows,
+        UnaryPlan command,
+        List<Expression> moved,
+        List<Alias> helpers,
+        Map<NameId, Attribute> merged
+    ) {
         LogicalPlan plan = rows;
         if (moved.isEmpty() == false) {
-            List<Expression> conjuncts = moved.stream().map(conjunct -> bindIn(conjunct, collections)).toList();
-            plan = readInBranches(new Filter(command.source(), plan, Predicates.combineAnd(conjuncts)));
+            List<Expression> conjuncts = moved.stream().map(conjunct -> bindIn(conjunct, rows, merged)).toList();
+            plan = readInBranchesIfNeeded(new Filter(command.source(), plan, Predicates.combineAnd(conjuncts)));
         }
         if (helpers.isEmpty() == false) {
             List<Alias> fields = helpers.stream()
-                .map(helper -> new Alias(helper.source(), helper.name(), bindIn(helper.child(), collections), null, true))
+                .map(helper -> new Alias(helper.source(), helper.name(), bindIn(helper.child(), rows, merged), null, true))
                 .toList();
-            plan = readInBranches(new Eval(command.source(), plan, fields));
+            plan = readInBranchesIfNeeded(new Eval(command.source(), plan, fields));
         }
         return plan;
     }
 
+    private static LogicalPlan readInBranchesIfNeeded(UnaryPlan command) {
+        return readsAContainer(command) ? readInBranches(command) : command;
+    }
+
+    /** {@code expression} with each call of {@code NESTED_ANY} over a container bound to the branch's column, see {@link #bindIn}. */
+    private static Expression bindIn(Expression expression, LogicalPlan branch, Map<NameId, Attribute> merged) {
+        return expression.transformUp(
+            NestedPredicate.class,
+            predicate -> predicate.container() == null ? predicate : bindIn(predicate, branch, merged.get(predicate.container().id()))
+        );
+    }
+
     /**
-     * The fields of the collection columns of {@code plan} whose nested documents are those of its rows, by their path in the index.
-     * A copy of a collection keeps the field of the parent, so either describes the collection.
+     * {@code predicate} reading the collection that {@code branch}'s column of the name of {@code merged}, the container's column of
+     * the merge, is. If the branch's rows come from a merge too, that column is its container, which the branch's merge reads in turn.
      */
-    private static Map<String, NestedEsField> collectionsOf(LogicalPlan plan) {
-        Map<String, NestedEsField> collections = new HashMap<>();
-        for (Attribute column : plan.output()) {
-            IndexNestedAttribute collection = NestedRowChecks.collectionOfTheRows(plan, column);
-            if (collection != null) {
-                collections.putIfAbsent(collection.fieldPath(), collection.field());
-            }
+    private static NestedPredicate bindIn(NestedPredicate predicate, LogicalPlan branch, Attribute merged) {
+        String name = predicate.container().name();
+        Attribute column = columnOf(branch, merged.name());
+        if (column == null) {
+            throw error(predicate, "Unknown column [" + name + "]");
         }
-        return collections;
-    }
-
-    /**
-     * {@code expression} with each call of {@code NESTED_ANY} reading the fields of the nested objects as the branch's
-     * {@code collections} describe them.
-     */
-    private static Expression bindIn(Expression expression, Map<String, NestedEsField> collections) {
-        return expression.transformUp(NestedPredicate.class, predicate -> bindIn(predicate, collections));
-    }
-
-    private static NestedPredicate bindIn(NestedPredicate predicate, Map<String, NestedEsField> collections) {
-        NestedEsField collection = collections.get(predicate.path());
+        if (NestedRowChecks.mergeBelow(branch) != null) {
+            return new NestedPredicate(
+                predicate.source(),
+                predicate.path(),
+                predicate.body(),
+                predicate.inputs(),
+                predicate.relativePaths(),
+                null,
+                column,
+                predicate.configuration()
+            );
+        }
+        IndexNestedAttribute collection = NestedRowChecks.collectionOfTheRows(branch, column);
+        if (collection == null) {
+            throw error(predicate, "Unknown column [" + name + "]");
+        }
+        String path = collection.fieldPath();
         List<Attribute> inputs = new ArrayList<>(predicate.inputs().size());
         Map<NameId, Attribute> replaced = new HashMap<>();
         for (int i = 0; i < predicate.inputs().size(); i++) {
             Attribute input = predicate.inputs().get(i);
             String relative = predicate.relativePaths().get(i);
-            String mapped = predicate.path() + "." + relative;
-            NestedScopeField scope = collection == null ? null : collection.scopeOf(relative);
+            NestedScopeField scope = collection.field().scopeOf(relative);
             if (scope == null) {
-                throw error(predicate, "Unknown column [" + input.name() + "]");
+                throw error(predicate, "Unknown column [" + name + "." + relative + "]");
             }
+            String mapped = path + "." + relative;
             if (scope.conflict() != null) {
                 throw error(predicate, "NESTED_ANY cannot read [" + mapped + "]: " + scope.conflict());
             }
             Attribute inBranch = input;
-            if (input instanceof FieldAttribute field
-                && field.field() instanceof UnionTypeEsField == false
-                && field.field().equals(scope.leaf()) == false) {
-                FieldAttribute child = new FieldAttribute(field.source(), field.parentName(), null, field.name(), scope.leaf());
+            if (input instanceof FieldAttribute field && field.field() instanceof UnionTypeEsField) {
+                if (path.equals(predicate.path()) == false) {
+                    throw error(
+                        predicate,
+                        "NESTED_ANY cannot convert [" + name + "." + relative + "]: it is a field of a different collection in each branch"
+                    );
+                }
+            } else {
+                NestedScopeField read = (NestedScopeField) scope.withWidenedSmallNumeric();
+                FieldAttribute child = new FieldAttribute(
+                    input.source(),
+                    mapped.substring(0, mapped.lastIndexOf('.')),
+                    null,
+                    mapped,
+                    read.leaf()
+                );
                 if (child.hasTypeConflicts()) {
                     throw error(predicate, ((UnsupportedAttribute) child.flagTypeConflicts()).unresolvedMessage());
                 }
@@ -331,17 +401,15 @@ public final class ReadNestedInBranches extends Rule<LogicalPlan, LogicalPlan> {
             }
             inputs.add(inBranch);
         }
-        if (replaced.isEmpty()) {
-            return predicate;
-        }
         Expression body = predicate.body().transformUp(Attribute.class, attribute -> replaced.getOrDefault(attribute.id(), attribute));
         return new NestedPredicate(
             predicate.source(),
-            predicate.path(),
+            path,
             body,
             inputs,
             predicate.relativePaths(),
-            predicate.queryBuilder(),
+            null,
+            null,
             predicate.configuration()
         );
     }

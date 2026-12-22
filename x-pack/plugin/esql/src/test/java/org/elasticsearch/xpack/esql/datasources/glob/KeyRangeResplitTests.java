@@ -580,7 +580,10 @@ public class KeyRangeResplitTests extends ESTestCase {
             provider.put(String.format(Locale.ROOT, "data/part-%06d.parquet", i), 16L);
         }
         int concurrency = 2;
+        Object rangeLock = new Object();
         Set<String> distinctStarts = ConcurrentHashMap.newKeySet();
+        List<String[]> initialRanges = new ArrayList<>();
+        Set<String> resplitStarts = ConcurrentHashMap.newKeySet();
         StorageProvider spy = new DelegatingStorageProvider() {
             @Override
             protected StorageProvider delegate() {
@@ -598,7 +601,28 @@ public class KeyRangeResplitTests extends ESTestCase {
                 @Nullable String token
             ) throws IOException {
                 if (maxKeys != 1) {
-                    distinctStarts.add(startAfter);
+                    if (token == null) {
+                        synchronized (rangeLock) {
+                            if (distinctStarts.add(startAfter)) {
+                                // Initial Slot.Range roots tile (lastWarmKey, null) with disjoint intervals;
+                                // trySplitLiveSlice only runs after a parent has read >= 2 pages, so every
+                                // dynamic resplit starts strictly inside an already-seen initial root.
+                                boolean isResplit = false;
+                                for (String[] root : initialRanges) {
+                                    if (Utf8KeyOrder.compare(startAfter, root[0]) > 0
+                                        && (root[1] == null || Utf8KeyOrder.compare(startAfter, root[1]) < 0)) {
+                                        isResplit = true;
+                                        break;
+                                    }
+                                }
+                                if (isResplit) {
+                                    resplitStarts.add(startAfter);
+                                } else {
+                                    initialRanges.add(new String[] { startAfter, endInclusive });
+                                }
+                            }
+                        }
+                    }
                     Thread.yield();
                 }
                 return provider.listObjectsRangePage(dir, namePrefix, recursive, startAfter, endInclusive, maxKeys, token);
@@ -612,7 +636,10 @@ public class KeyRangeResplitTests extends ESTestCase {
         FileList serial = runSerial(pattern, provider);
         FileList parallel = runAsync(pattern, spy, concurrency, concurrency);
         assertExactFileListParity(serial, parallel);
-        assertThat(distinctStarts.size(), lessThanOrEqualTo(4 * concurrency));
+        // keyRangeExpandAsync creates at most 2 * concurrency initial range roots, and
+        // fanOutAsync caps dynamically split slices separately at 4 * concurrency.
+        assertThat("initial range roots must not exceed 2 * concurrency", initialRanges.size(), lessThanOrEqualTo(2 * concurrency));
+        assertThat("dynamic resplit slices must not exceed 4 * concurrency", resplitStarts.size(), lessThanOrEqualTo(4 * concurrency));
     }
 
     public void testFlatNonRecursiveGlobResplitsAndMatchesSerial() throws Exception {

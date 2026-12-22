@@ -127,21 +127,21 @@ public class InternalDistributionArchiveSetupPlugin implements Plugin<Project> {
         // CopySpec does not make it easy to create an empty directory so we
         // create the directory that we want, and then point CopySpec to its
         // parent to copy to the root of the distribution
-        File logsDir = new File(project.getBuildDir(), "logs-hack/logs");
-        project.getExtensions().getExtraProperties().set("logsDir", new File(project.getBuildDir(), "logs-hack/logs"));
+        File logsDir = project.getLayout().getBuildDirectory().dir("logs-hack/logs").get().getAsFile();
+        project.getExtensions().getExtraProperties().set("logsDir", logsDir);
         project.getTasks().register("createLogsDir", EmptyDirTask.class, t -> {
             t.setDir(logsDir);
             t.setDirMode(0755);
         });
 
-        File pluginsDir = new File(project.getBuildDir(), "plugins-hack/plugins");
+        File pluginsDir = project.getLayout().getBuildDirectory().dir("plugins-hack/plugins").get().getAsFile();
         project.getExtensions().getExtraProperties().set("pluginsDir", pluginsDir);
         project.getTasks().register("createPluginsDir", EmptyDirTask.class, t -> {
             t.setDir(pluginsDir);
             t.setDirMode(0755);
         });
 
-        File jvmOptionsDir = new File(project.getBuildDir(), "jvm-options-hack/jvm.options.d");
+        File jvmOptionsDir = project.getLayout().getBuildDirectory().dir("jvm-options-hack/jvm.options.d").get().getAsFile();
         project.getExtensions().getExtraProperties().set("jvmOptionsDir", jvmOptionsDir);
         project.getTasks().register("createJvmOptionsDir", EmptyDirTask.class, t -> {
             t.setDir(jvmOptionsDir);

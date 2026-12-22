@@ -9,7 +9,6 @@ package org.elasticsearch.xpack.esql.action;
 
 import org.elasticsearch.common.collect.Iterators;
 import org.elasticsearch.compute.data.Page;
-import org.elasticsearch.compute.operator.StreamFooter;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.xpack.core.esql.action.EsqlStreamResponseListener;
@@ -67,9 +66,9 @@ public final class EsqlStreamListenerAdapter implements EsqlStreamListener {
     }
 
     @Override
-    public void onError(@Nullable StreamFooter footer, Throwable throwable) {
+    public void onError(@Nullable StreamFooter footer, Exception e) {
         if (started) {
-            delegate.onFailure(toFooter(footer), throwable instanceof Exception e ? e : new RuntimeException(throwable));
+            delegate.onFailure(toFooter(footer), e);
         }
     }
 

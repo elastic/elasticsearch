@@ -373,6 +373,8 @@ public class CompactListingCodecTests extends ESTestCase {
 
     public void testTightDecodeBudgetRejectsShortStringsAndNumericCellsAndReleases() throws Exception {
         String base = "s3://bucket/data/";
+        String pattern = base + "*.parquet";
+        String ext = ".parquet";
         String[] tokens = { "part-0.parquet" };
         short[] pathTokens = { 0 };
         int[] pathStarts = { 0, 1 };
@@ -398,8 +400,8 @@ public class CompactListingCodecTests extends ESTestCase {
             sizes,
             mtimes,
             null,
-            ".parquet",
-            base + "*.parquet",
+            ext,
+            pattern,
             pm,
             1,
             null,
@@ -407,14 +409,91 @@ public class CompactListingCodecTests extends ESTestCase {
         );
         byte[] encoded = encodeWithScratch(list, 32);
 
-        // Budget large enough for raw UTF-16 bytes + 4 bytes/cell, but smaller than object/string reserves.
-        long oldUnderestimate = 256L;
-        expectDecodeFailure(encoded, 10, new CompactListingCodec.DecodeBudget(oldUnderestimate));
+        // Allow header strings, both column maps + columnNames[], column/type strings, valuesByColumn,
+        // and the string cell, stopping specifically at the first boxed numeric cell (Integer: 16B).
+        long exactBeforeNumericBox = stringReserve(base)
+            + stringReserve(pattern)
+            + stringReserve(ext)
+            + (192L + 4L * 200L)
+            + stringReserve("s")
+            + stringReserve(DataType.KEYWORD.typeName())
+            + stringReserve("i")
+            + stringReserve(DataType.INTEGER.typeName())
+            + stringReserve("l")
+            + stringReserve(DataType.LONG.typeName())
+            + stringReserve("d")
+            + stringReserve(DataType.DOUBLE.typeName())
+            + (16L + 4L * 24L + 4L * 8L)
+            + stringReserve("abcdefgh");
+        CompactListingCodec.DecodeBudget numericBudget = new CompactListingCodec.DecodeBudget(exactBeforeNumericBox);
+        IOException numericEx = expectThrows(IOException.class, () -> decodeWithTinyChunks(encoded, 10, numericBudget, 32, 7));
+        assertTrue(
+            "expected refusal on Integer box (16B), got: " + numericEx.getMessage(),
+            numericEx.getMessage().contains("requested [16] bytes")
+        );
+        assertEquals(0L, numericBudget.inProgressBytes());
 
         CompactListingCodec.DecodeBudget generous = new CompactListingCodec.DecodeBudget(DEFAULT_BUDGET);
         FileList decoded = decodeWithTinyChunks(encoded, 10, generous, 32, 7);
         assertListingEquals(list, decoded);
         assertEquals(0L, generous.inProgressBytes());
+    }
+
+    public void testDecodeBudgetCoversWidePartitionSchemaMapsAndColumnNames() throws Exception {
+        int colCount = 64;
+        String base = "s3://bucket/data/";
+        String pattern = base + "*.parquet";
+        String ext = ".parquet";
+        String[] tokens = { "part-0.parquet" };
+        short[] pathTokens = { 0 };
+        int[] pathStarts = { 0, 1 };
+        long[] sizes = { 10L };
+        long[] mtimes = { 1_700_000_000L };
+        LinkedHashMap<String, DataType> cols = new LinkedHashMap<>();
+        Object[][] values = new Object[colCount][1];
+        for (int c = 0; c < colCount; c++) {
+            cols.put("c" + c, DataType.KEYWORD);
+            values[c][0] = null;
+        }
+        PartitionMetadata pm = PartitionMetadata.fromColumnar(cols, values, 1, 1, null, 4);
+        DictionaryFileList list = new DictionaryFileList(
+            base,
+            tokens,
+            pathTokens,
+            pathStarts,
+            sizes,
+            mtimes,
+            null,
+            ext,
+            pattern,
+            pm,
+            1,
+            null,
+            List.of()
+        );
+        byte[] encoded = encodeWithScratch(list, 32);
+
+        // Allow header strings plus the old single-map 64 B/column estimate, proving refusal occurs
+        // on the wide-schema reserve covering both LinkedHashMaps, wrapper, and columnNames[].
+        long headerReserve = stringReserve(base) + stringReserve(pattern) + stringReserve(ext);
+        long oldSingleMapBudget = headerReserve + 16L + colCount * 64L;
+        long expectedWideMapReserve = 192L + colCount * 200L;
+        CompactListingCodec.DecodeBudget wideBudget = new CompactListingCodec.DecodeBudget(oldSingleMapBudget);
+        IOException wideEx = expectThrows(IOException.class, () -> decodeWithTinyChunks(encoded, 10, wideBudget, 32, 7));
+        assertTrue(
+            "expected refusal on wide partition map reserve (" + expectedWideMapReserve + "B), got: " + wideEx.getMessage(),
+            wideEx.getMessage().contains("requested [" + expectedWideMapReserve + "] bytes")
+        );
+        assertEquals(0L, wideBudget.inProgressBytes());
+
+        CompactListingCodec.DecodeBudget generous = new CompactListingCodec.DecodeBudget(DEFAULT_BUDGET);
+        FileList decoded = decodeWithTinyChunks(encoded, 10, generous, 32, 7);
+        assertListingEquals(list, decoded);
+        assertEquals(0L, generous.inProgressBytes());
+    }
+
+    private static long stringReserve(String s) {
+        return s.isEmpty() ? 0L : 56L + s.length() * 4L;
     }
 
     private static byte[] encodeWithScratch(FileList list, int scratchBytes) throws IOException {

@@ -691,7 +691,11 @@ public final class CompactListingCodec {
             throw new IOException("invalid hasFileToRow flag [" + hasFileToRow + "]");
         }
         LinkedHashMap<String, DataType> columns = new LinkedHashMap<>();
-        in.reserveArray(colCount, 64L);
+        if (colCount > 0) {
+            // Two LinkedHashMaps (parse + PartitionMetadata defensive copy, with resize table overhead)
+            // plus unmodifiable wrapper and columnNames String[].
+            in.reserveBytes(checkedAdd(192L, checkedMul(colCount, 200L)));
+        }
         for (int c = 0; c < colCount; c++) {
             String name = in.readRequiredString();
             String typeName = in.readRequiredString();

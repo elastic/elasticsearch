@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.datasources;
 
+import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.core.IOUtils;
@@ -349,12 +350,55 @@ public final class DataSourceModule implements Closeable {
             splitDiscoveryExecutor,
             listingService,
             externalSourceCacheEnabled,
+            nodeEnvironment,
+            null
+        );
+    }
+
+    public DataSourceModule(
+        List<DataSourcePlugin> dataSourcePlugins,
+        DataSourceCapabilities capabilities,
+        Settings settings,
+        BlockFactory blockFactory,
+        ExecutorService executor,
+        DataSourceCredentials credentials,
+        BooleanSupplier managedIdentityEnabled,
+        BooleanSupplier federatedIdentityEnabled,
+        @Nullable ThreadPool threadPool,
+        @Nullable Environment environment,
+        @Nullable ResourceWatcherService resourceWatcherService,
+        @Nullable MeterRegistry meterRegistry,
+        LocalFileAccess localFileAccess,
+        @Nullable ExecutorService splitDiscoveryExecutor,
+        @Nullable DatasetListingService listingService,
+        BooleanSupplier externalSourceCacheEnabled,
+        @Nullable NodeEnvironment nodeEnvironment,
+        @Nullable ClusterSettings clusterSettings
+    ) {
+        this(
+            dataSourcePlugins,
+            capabilities,
+            settings,
+            blockFactory,
+            executor,
+            credentials,
+            managedIdentityEnabled,
+            federatedIdentityEnabled,
+            threadPool,
+            environment,
+            resourceWatcherService,
+            meterRegistry,
+            localFileAccess,
+            splitDiscoveryExecutor,
+            listingService,
+            externalSourceCacheEnabled,
             nodeEnvironment != null && nodeEnvironment.hasNodeFile() && nodeEnvironment.dataPaths().length > 0
                 ? nodeEnvironment.dataPaths()[0].path.resolve(DiskSlabByteCache.DIR_NAME)
                 : null,
             nodeEnvironment != null && nodeEnvironment.hasNodeFile() && nodeEnvironment.dataPaths().length > 0
                 ? nodeEnvironment.dataPaths()[0].fileStore
-                : null
+                : null,
+            clusterSettings
         );
     }
 
@@ -377,6 +421,50 @@ public final class DataSourceModule implements Closeable {
         BooleanSupplier externalSourceCacheEnabled,
         @Nullable Path diskCacheDir,
         @Nullable FileStore diskCacheFileStore
+    ) {
+        this(
+            dataSourcePlugins,
+            capabilities,
+            settings,
+            blockFactory,
+            executor,
+            credentials,
+            managedIdentityEnabled,
+            federatedIdentityEnabled,
+            threadPool,
+            environment,
+            resourceWatcherService,
+            meterRegistry,
+            localFileAccess,
+            splitDiscoveryExecutor,
+            listingService,
+            externalSourceCacheEnabled,
+            diskCacheDir,
+            diskCacheFileStore,
+            null
+        );
+    }
+
+    DataSourceModule(
+        List<DataSourcePlugin> dataSourcePlugins,
+        DataSourceCapabilities capabilities,
+        Settings settings,
+        BlockFactory blockFactory,
+        ExecutorService executor,
+        DataSourceCredentials credentials,
+        BooleanSupplier managedIdentityEnabled,
+        BooleanSupplier federatedIdentityEnabled,
+        @Nullable ThreadPool threadPool,
+        @Nullable Environment environment,
+        @Nullable ResourceWatcherService resourceWatcherService,
+        @Nullable MeterRegistry meterRegistry,
+        LocalFileAccess localFileAccess,
+        @Nullable ExecutorService splitDiscoveryExecutor,
+        @Nullable DatasetListingService listingService,
+        BooleanSupplier externalSourceCacheEnabled,
+        @Nullable Path diskCacheDir,
+        @Nullable FileStore diskCacheFileStore,
+        @Nullable ClusterSettings clusterSettings
     ) {
         this.capabilities = capabilities;
         this.credentials = credentials;
@@ -414,7 +502,9 @@ public final class DataSourceModule implements Closeable {
                     diskCacheFileStore,
                     diskCacheMaxSize,
                     diskCacheRangeReads,
-                    diskCacheAdmission
+                    diskCacheAdmission,
+                    effectiveSettings,
+                    clusterSettings
                 );
                 if (createdDiskCache != null) {
                     logger.info(

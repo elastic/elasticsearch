@@ -9,13 +9,18 @@ package org.elasticsearch.xpack.esql.datasources.cache;
 
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.datasources.StorageRetryCancellation;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectBufferFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectReadBuffer;
+import org.elasticsearch.xpack.esql.datasources.spi.ExternalPlanningIo;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
+import org.elasticsearch.xpack.esql.datasources.spi.RowGroupIo;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageIdentity;
+import org.elasticsearch.xpack.esql.datasources.spi.StorageIoAffinity;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 
@@ -374,6 +379,241 @@ public class CachingStorageObjectTests extends ESTestCase {
             assertArrayEquals(payload, footerCache.get(key));
             assertEquals(0L, footerCache.weightBytes());
             assertEquals(0, footerCache.entryCountForTests());
+        }
+    }
+
+    /**
+     * P2 (#171435): buffer allocation on the disk reader thread must run under the issuing
+     * {@link StorageIoAffinity.Scope}, and closing the buffer under a different scope must still
+     * release from the issuing lease.
+     */
+    public void testAffinityPreservedAcrossWorkerAllocationAndCrossScopeClose() throws Exception {
+        Path dir = createTempDir("caching-affinity");
+        byte[] content = randomByteArrayOfLength(4096);
+        StorageIdentity id = StorageIdentity.unique();
+        FakeStorageObject delegate = new FakeStorageObject(id, StoragePath.of("s3://bucket/aff.parquet"), content, "v1", content.length, 0);
+        try (DiskSlabByteCache cache = newAlwaysAdmitCache(dir, 16 * 1024)) {
+            CachingStorageObject cached = new CachingStorageObject(delegate, cache);
+            assertArrayEquals(Arrays.copyOfRange(content, 0, 512), readAsync(cached, 0, 512, Runnable::run));
+            cache.awaitPendingWritesForTests(5000);
+
+            RowGroupIo leaseA = new RowGroupIo();
+            RowGroupIo leaseB = new RowGroupIo();
+            AtomicReference<RowGroupIo> seenOnAlloc = new AtomicReference<>();
+            AtomicReference<DirectReadBuffer> capturedBuf = new AtomicReference<>();
+            CountDownLatch done = new CountDownLatch(1);
+            AtomicReference<Exception> failure = new AtomicReference<>();
+            DirectBufferFactory factory = len -> {
+                StorageIoAffinity.Scope scope = StorageIoAffinity.current();
+                RowGroupIo owner = scope == null ? null : scope.lease();
+                seenOnAlloc.set(owner);
+                if (owner != null) {
+                    owner.addUntracked(len);
+                }
+                return new DirectReadBuffer(ByteBuffer.allocate(len), () -> {
+                    if (owner != null) {
+                        owner.releaseUntracked(len);
+                    }
+                });
+            };
+            try (StorageIoAffinity.Scope ignored = StorageIoAffinity.open(leaseA, true)) {
+                cached.startReadBytesAsync(0, 512, factory, Runnable::run, ActionListener.wrap(buf -> {
+                    capturedBuf.set(buf);
+                    done.countDown();
+                }, e -> {
+                    failure.set(e);
+                    done.countDown();
+                }));
+            }
+            assertTrue(done.await(5, TimeUnit.SECONDS));
+            assertNull(failure.get());
+            assertSame(leaseA, seenOnAlloc.get());
+            assertEquals(512L, leaseA.untracked());
+            assertEquals(0L, leaseB.untracked());
+
+            try (StorageIoAffinity.Scope ignored = StorageIoAffinity.open(leaseB, true)) {
+                capturedBuf.get().close();
+            }
+            assertEquals(0L, leaseA.untracked());
+            assertEquals(0L, leaseB.untracked());
+        }
+    }
+
+    /**
+     * P2 (#171435): hit callback, abort on close, and miss/corrupt fallback initiated from the
+     * disk reader thread must all run with the issuing {@link ThreadContext}, cancellation signal,
+     * planning I/O tracker, and row-group affinity restored.
+     */
+    public void testContextRestoredForHitCallbackAbortAndFallback() throws Exception {
+        Path dir = createTempDir("caching-context");
+        byte[] content = randomByteArrayOfLength(2048);
+        StorageIdentity id = StorageIdentity.unique();
+        ThreadContext threadContext = new ThreadContext(Settings.EMPTY);
+        ExternalPlanningIo io = new ExternalPlanningIo();
+        RowGroupIo lease = new RowGroupIo();
+        AtomicReference<String> seenHeader = new AtomicReference<>();
+        AtomicReference<ExternalPlanningIo> seenIo = new AtomicReference<>();
+        AtomicReference<RowGroupIo> seenLease = new AtomicReference<>();
+        AtomicReference<Boolean> seenCancel = new AtomicReference<>();
+        FakeStorageObject delegate = new FakeStorageObject(id, StoragePath.of("s3://bucket/ctx.parquet"), content, "v1", content.length, 0) {
+            @Override
+            public Releasable startReadBytesAsync(
+                long position,
+                long length,
+                DirectBufferFactory factory,
+                Executor executor,
+                ActionListener<DirectReadBuffer> listener
+            ) {
+                seenHeader.set(threadContext.getHeader("x-query-id"));
+                seenIo.set(ExternalPlanningIo.current());
+                StorageIoAffinity.Scope scope = StorageIoAffinity.current();
+                seenLease.set(scope == null ? null : scope.lease());
+                seenCancel.set(StorageRetryCancellation.current() != null);
+                return super.startReadBytesAsync(position, length, factory, executor, listener);
+            }
+        };
+        try (DiskSlabByteCache cache = newAlwaysAdmitCache(dir, 16 * 1024)) {
+            CachingStorageObject cached = new CachingStorageObject(delegate, cache, threadContext);
+            // Warm cache entry
+            assertArrayEquals(Arrays.copyOfRange(content, 0, 512), readAsync(cached, 0, 512, Runnable::run));
+            cache.awaitPendingWritesForTests(5000);
+
+            // (1) Hit callback sees issuing context
+            CountDownLatch hitLatch = new CountDownLatch(1);
+            AtomicReference<Exception> hitFailure = new AtomicReference<>();
+            try (
+                ThreadContext.StoredContext ignoredTc = threadContext.stashContext();
+                Releasable ignoredIo = ExternalPlanningIo.activate(io);
+                StorageIoAffinity.Scope ignoredAff = StorageIoAffinity.open(lease, true)
+            ) {
+                threadContext.putHeader("x-query-id", "q-hit");
+                StorageRetryCancellation.runWithCancellation(() -> false, () -> cached.startReadBytesAsync(
+                    0,
+                    512,
+                    HEAP_FACTORY,
+                    Runnable::run,
+                    ActionListener.wrap(buf -> {
+                        try {
+                            seenHeader.set(threadContext.getHeader("x-query-id"));
+                            seenIo.set(ExternalPlanningIo.current());
+                            StorageIoAffinity.Scope s = StorageIoAffinity.current();
+                            seenLease.set(s == null ? null : s.lease());
+                            seenCancel.set(StorageRetryCancellation.current() != null);
+                        } finally {
+                            buf.close();
+                            hitLatch.countDown();
+                        }
+                    }, e -> {
+                        hitFailure.set(e);
+                        hitLatch.countDown();
+                    })
+                ));
+            }
+            assertTrue(hitLatch.await(5, TimeUnit.SECONDS));
+            assertNull(hitFailure.get());
+            assertEquals("q-hit", seenHeader.get());
+            assertSame(io, seenIo.get());
+            assertSame(lease, seenLease.get());
+            assertEquals(Boolean.TRUE, seenCancel.get());
+
+            // (2) Corrupt slab -> fallback initiation sees issuing context
+            try (FileChannel ch = FileChannel.open(dir.resolve("data-slab-0.bin"), StandardOpenOption.READ, StandardOpenOption.WRITE)) {
+                ByteBuffer one = ByteBuffer.allocate(1);
+                ch.read(one, 32);
+                one.flip();
+                one.put(0, (byte) (one.get(0) ^ 0xFF));
+                ch.write(one, 32);
+            }
+            seenHeader.set(null);
+            seenIo.set(null);
+            seenLease.set(null);
+            seenCancel.set(null);
+            CountDownLatch fbLatch = new CountDownLatch(1);
+            try (
+                ThreadContext.StoredContext ignoredTc = threadContext.stashContext();
+                Releasable ignoredIo = ExternalPlanningIo.activate(io);
+                StorageIoAffinity.Scope ignoredAff = StorageIoAffinity.open(lease, true)
+            ) {
+                threadContext.putHeader("x-query-id", "q-fallback");
+                StorageRetryCancellation.runWithCancellation(() -> false, () -> cached.startReadBytesAsync(
+                    0,
+                    512,
+                    HEAP_FACTORY,
+                    Runnable::run,
+                    ActionListener.wrap(buf -> {
+                        buf.close();
+                        fbLatch.countDown();
+                    }, e -> fbLatch.countDown())
+                ));
+            }
+            assertTrue(fbLatch.await(5, TimeUnit.SECONDS));
+            assertEquals("q-fallback", seenHeader.get());
+            assertSame(io, seenIo.get());
+            assertSame(lease, seenLease.get());
+            assertEquals(Boolean.TRUE, seenCancel.get());
+
+            // (3) Abort on close sees issuing context
+            assertArrayEquals(Arrays.copyOfRange(content, 512, 1024), readAsync(cached, 512, 512, Runnable::run));
+            cache.awaitPendingWritesForTests(5000);
+            int readers = cache.readThreadsForTests();
+            CountDownLatch blocked = new CountDownLatch(readers);
+            CountDownLatch release = new CountDownLatch(1);
+            for (int i = 0; i < readers; i++) {
+                cache.submitRead(new DiskSlabByteCache.ReadTask() {
+                    @Override
+                    public void run() {
+                        blocked.countDown();
+                        try {
+                            release.await(10, TimeUnit.SECONDS);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
+
+                    @Override
+                    public void abort() {}
+                });
+            }
+            assertTrue(blocked.await(5, TimeUnit.SECONDS));
+            seenHeader.set(null);
+            seenIo.set(null);
+            seenLease.set(null);
+            seenCancel.set(null);
+            CountDownLatch abortLatch = new CountDownLatch(1);
+            try (
+                ThreadContext.StoredContext ignoredTc = threadContext.stashContext();
+                Releasable ignoredIo = ExternalPlanningIo.activate(io);
+                StorageIoAffinity.Scope ignoredAff = StorageIoAffinity.open(lease, true)
+            ) {
+                threadContext.putHeader("x-query-id", "q-abort");
+                StorageRetryCancellation.runWithCancellation(() -> false, () -> cached.startReadBytesAsync(
+                    512,
+                    512,
+                    HEAP_FACTORY,
+                    Runnable::run,
+                    ActionListener.wrap(buf -> {
+                        buf.close();
+                        abortLatch.countDown();
+                    }, e -> {
+                        seenHeader.set(threadContext.getHeader("x-query-id"));
+                        seenIo.set(ExternalPlanningIo.current());
+                        StorageIoAffinity.Scope s = StorageIoAffinity.current();
+                        seenLease.set(s == null ? null : s.lease());
+                        seenCancel.set(StorageRetryCancellation.current() != null);
+                        abortLatch.countDown();
+                    })
+                ));
+            }
+            try {
+                cache.close();
+                assertTrue(abortLatch.await(5, TimeUnit.SECONDS));
+                assertEquals("q-abort", seenHeader.get());
+                assertSame(io, seenIo.get());
+                assertSame(lease, seenLease.get());
+                assertEquals(Boolean.TRUE, seenCancel.get());
+            } finally {
+                release.countDown();
+            }
         }
     }
 

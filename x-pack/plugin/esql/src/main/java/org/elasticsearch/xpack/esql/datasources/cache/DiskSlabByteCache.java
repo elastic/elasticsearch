@@ -7,9 +7,13 @@
 
 package org.elasticsearch.xpack.esql.datasources.cache;
 
+import org.elasticsearch.cluster.routing.allocation.DiskThresholdSettings;
 import org.elasticsearch.common.cache.CacheLoader;
 import org.elasticsearch.common.io.Channels;
+import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.unit.ByteSizeValue;
+import org.elasticsearch.common.unit.RelativeByteSizeValue;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.Nullable;
@@ -378,6 +382,20 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
     @FunctionalInterface
     interface SlabChannelFactory {
         FileChannel open(Path path) throws IOException;
+    }
+
+    /** Runtime disk-space and effective node-watermark headroom probe gating new slab creation. */
+    @FunctionalInterface
+    interface DiskSpaceProbe {
+        long usableBytes() throws IOException;
+
+        default long totalBytes() throws IOException {
+            return 0L;
+        }
+
+        default long requiredHeadroomBytes(long totalBytes) {
+            return Math.max(MIN_DISK_HEADROOM_BYTES, totalBytes / 10L);
+        }
     }
 
     /**
@@ -780,6 +798,8 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
     private final long pressureWindowNanos;
     private final LongSupplier nanoClock;
     private final SlabChannelFactory channelFactory;
+    @Nullable
+    private final DiskSpaceProbe diskSpaceProbe;
     private volatile SlabDeleter slabDeleter;
 
     private final ConcurrentHashMap<Object, SlabSlot> index = new ConcurrentHashMap<>();
@@ -835,17 +855,32 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
         boolean rangeReadsEnabled,
         DataAdmission dataAdmission
     ) throws IOException {
+        return openFromDataPath(cacheDir, fileStore, configuredMaxBytes, rangeReadsEnabled, dataAdmission, Settings.EMPTY, null);
+    }
+
+    @Nullable
+    public static DiskSlabByteCache openFromDataPath(
+        Path cacheDir,
+        @Nullable FileStore fileStore,
+        long configuredMaxBytes,
+        boolean rangeReadsEnabled,
+        DataAdmission dataAdmission,
+        Settings settings,
+        @Nullable ClusterSettings clusterSettings
+    ) throws IOException {
         Objects.requireNonNull(cacheDir, "cacheDir must not be null");
         if (configuredMaxBytes <= 0) {
             return null;
         }
         Files.createDirectories(cacheDir);
         wipeExistingSlabs(cacheDir, Files::deleteIfExists);
+        DiskSpaceProbe probe = fileStore == null ? null : fileStoreProbe(fileStore, settings, clusterSettings);
         long effectiveMaxBytes = configuredMaxBytes;
-        if (fileStore != null) {
-            long totalSpace = fileStore.getTotalSpace();
-            long usableSpace = fileStore.getUsableSpace();
-            effectiveMaxBytes = computeEffectiveMaxBytes(configuredMaxBytes, totalSpace, usableSpace);
+        if (probe != null) {
+            long totalSpace = probe.totalBytes();
+            long usableSpace = probe.usableBytes();
+            long headroom = probe.requiredHeadroomBytes(totalSpace);
+            effectiveMaxBytes = computeEffectiveMaxBytes(configuredMaxBytes, totalSpace, usableSpace, headroom);
         }
         if (effectiveMaxBytes < MIN_EFFECTIVE_MAX_BYTES) {
             logger.warn(
@@ -856,14 +891,78 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
             );
             return null;
         }
-        return new DiskSlabByteCache(cacheDir, effectiveMaxBytes, rangeReadsEnabled, dataAdmission);
+        return new DiskSlabByteCache(
+            cacheDir,
+            computeLayout(positive(effectiveMaxBytes, "effectiveMaxBytes"), rangeReadsEnabled),
+            DEFAULT_MAX_ENTRY_BYTES,
+            DEFAULT_MAX_PENDING_WRITE_BYTES,
+            DEFAULT_QUEUE_CAPACITY,
+            dataAdmission,
+            DEFAULT_MAX_PENDING_STREAMING_PRODUCERS,
+            DEFAULT_MAX_PENDING_STREAMING_HEAP_BYTES,
+            DEFAULT_PRESSURE_WINDOW_NANOS,
+            System::nanoTime,
+            Files::deleteIfExists,
+            DiskSlabByteCache::openDefaultChannel,
+            probe
+        );
+    }
+
+    static DiskSpaceProbe fileStoreProbe(FileStore fileStore, Settings settings, @Nullable ClusterSettings clusterSettings) {
+        Settings effectiveSettings = settings != null ? settings : Settings.EMPTY;
+        return new DiskSpaceProbe() {
+            @Override
+            public long usableBytes() throws IOException {
+                return fileStore.getUsableSpace();
+            }
+
+            @Override
+            public long totalBytes() throws IOException {
+                return fileStore.getTotalSpace();
+            }
+
+            @Override
+            public long requiredHeadroomBytes(long totalBytes) {
+                long floor = Math.max(MIN_DISK_HEADROOM_BYTES, totalBytes / 10L);
+                if (totalBytes <= 0L) {
+                    return floor;
+                }
+                boolean enabled = clusterSettings != null
+                    ? clusterSettings.get(DiskThresholdSettings.CLUSTER_ROUTING_ALLOCATION_DISK_THRESHOLD_ENABLED_SETTING)
+                    : DiskThresholdSettings.CLUSTER_ROUTING_ALLOCATION_DISK_THRESHOLD_ENABLED_SETTING.get(effectiveSettings);
+                if (enabled == false) {
+                    return floor;
+                }
+                ByteSizeValue total = ByteSizeValue.ofBytes(totalBytes);
+                long watermarkFreeBytes;
+                if (clusterSettings != null) {
+                    watermarkFreeBytes = DiskThresholdSettings.getFreeBytesThresholdLowStage(total, clusterSettings).getBytes();
+                } else {
+                    RelativeByteSizeValue low = DiskThresholdSettings.CLUSTER_ROUTING_ALLOCATION_LOW_DISK_WATERMARK_SETTING.get(
+                        effectiveSettings
+                    );
+                    ByteSizeValue maxHeadroom = DiskThresholdSettings.CLUSTER_ROUTING_ALLOCATION_LOW_DISK_MAX_HEADROOM_SETTING.get(
+                        effectiveSettings
+                    );
+                    watermarkFreeBytes = low.isAbsolute()
+                        ? low.getAbsolute().getBytes()
+                        : ByteSizeValue.subtract(total, low.calculateValue(total, maxHeadroom)).getBytes();
+                }
+                return Math.max(floor, watermarkFreeBytes);
+            }
+        };
     }
 
     static long computeEffectiveMaxBytes(long configuredMaxBytes, long totalSpace, long usableSpace) {
+        long headroom = Math.max(MIN_DISK_HEADROOM_BYTES, totalSpace / 10L);
+        return computeEffectiveMaxBytes(configuredMaxBytes, totalSpace, usableSpace, headroom);
+    }
+
+    static long computeEffectiveMaxBytes(long configuredMaxBytes, long totalSpace, long usableSpace, long headroomBytes) {
         if (configuredMaxBytes <= 0L) {
             return 0L;
         }
-        long headroom = Math.max(MIN_DISK_HEADROOM_BYTES, totalSpace / 10L);
+        long headroom = Math.max(0L, headroomBytes);
         long available = usableSpace > headroom ? usableSpace - headroom : 0L;
         return Math.min(configuredMaxBytes, available);
     }
@@ -926,12 +1025,45 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
         SlabDeleter slabDeleter,
         SlabChannelFactory channelFactory
     ) throws IOException {
+        this(
+            cacheDir,
+            layout,
+            maxEntryBytes,
+            maxPendingWriteBytes,
+            queueCapacity,
+            dataAdmission,
+            maxPendingStreamingProducers,
+            maxPendingStreamingHeapBytes,
+            pressureWindowNanos,
+            nanoClock,
+            slabDeleter,
+            channelFactory,
+            null
+        );
+    }
+
+    DiskSlabByteCache(
+        Path cacheDir,
+        Layout layout,
+        long maxEntryBytes,
+        long maxPendingWriteBytes,
+        int queueCapacity,
+        DataAdmission dataAdmission,
+        int maxPendingStreamingProducers,
+        long maxPendingStreamingHeapBytes,
+        long pressureWindowNanos,
+        LongSupplier nanoClock,
+        SlabDeleter slabDeleter,
+        SlabChannelFactory channelFactory,
+        @Nullable DiskSpaceProbe diskSpaceProbe
+    ) throws IOException {
         this.cacheDir = Objects.requireNonNull(cacheDir, "cacheDir must not be null");
         Objects.requireNonNull(layout, "layout must not be null");
         this.dataAdmission = Objects.requireNonNull(dataAdmission, "dataAdmission must not be null");
         this.nanoClock = Objects.requireNonNull(nanoClock, "nanoClock must not be null");
         this.slabDeleter = Objects.requireNonNull(slabDeleter, "slabDeleter must not be null");
         this.channelFactory = Objects.requireNonNull(channelFactory, "channelFactory must not be null");
+        this.diskSpaceProbe = diskSpaceProbe;
         positive(maxEntryBytes, "maxEntryBytes");
         positive(maxPendingWriteBytes, "maxPendingWriteBytes");
         if (queueCapacity <= 0) {
@@ -2105,6 +2237,10 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
                 return null;
             }
         }
+        if (hasHeadroomForNewSlab(ring.slabSizeBytes) == false) {
+            recordPressureEvent();
+            return null;
+        }
         try {
             return openNewSlab(ring);
         } catch (IOException e) {
@@ -2112,6 +2248,31 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
             recordPressureEvent();
             logger.warn(() -> "failed to open new disk cache slab in [" + cacheDir + "] for ring [" + ring.kind + "]", e);
             return null;
+        }
+    }
+
+    private boolean hasHeadroomForNewSlab(long slabSizeBytes) {
+        if (diskSpaceProbe == null) {
+            return true;
+        }
+        try {
+            long total = diskSpaceProbe.totalBytes();
+            long usable = diskSpaceProbe.usableBytes();
+            long headroom = diskSpaceProbe.requiredHeadroomBytes(total);
+            if (usable < headroom || usable - headroom < slabSizeBytes) {
+                logger.debug(
+                    "skipping ES|QL disk cache slab allocation of [{}] bytes: usable [{}], headroom [{}], total [{}]",
+                    slabSizeBytes,
+                    usable,
+                    headroom,
+                    total
+                );
+                return false;
+            }
+            return true;
+        } catch (IOException e) {
+            logger.debug("failed to query disk headroom for ES|QL disk cache; skipping slab allocation", e);
+            return false;
         }
     }
 

@@ -480,7 +480,7 @@ public class StorageProviderRegistry implements Closeable {
             : new ConcurrencyLimitedStorageProvider(provider, limiterForScheme(scheme));
         StorageProvider retryable = new RetryableStorageProvider(bounded, retryScheduler, this::retryPolicyForScope, threadContext);
         if (diskCache != null && diskCacheRangeReadsEnabled && "file".equals(scheme) == false) {
-            return new CachingStorageProvider(retryable, diskCache);
+            return new CachingStorageProvider(retryable, diskCache, threadContext);
         }
         return retryable;
     }

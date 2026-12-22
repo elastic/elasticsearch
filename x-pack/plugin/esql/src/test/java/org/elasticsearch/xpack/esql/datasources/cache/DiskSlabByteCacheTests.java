@@ -1022,6 +1022,68 @@ public class DiskSlabByteCacheTests extends ESTestCase {
         }
     }
 
+    /**
+     * P2 (#171435): runtime disk headroom gating must stop new slab allocation once usable space
+     * drops below the effective low watermark headroom without failing callers, while preserving
+     * already-indexed slabs.
+     */
+    public void testRuntimeHeadroomGateStopsNewSlabGrowthWithoutFailingQueries() throws Exception {
+        Path dir = createTempDir("disk-slab-headroom");
+        Layout layout = new Layout(4096, 4, 0, 0, 64, 16);
+        long total = 100L * 1024L * 1024L * 1024L;
+        long requiredHeadroom = 15L * 1024L * 1024L * 1024L;
+        AtomicLong usable = new AtomicLong(50L * 1024L * 1024L * 1024L);
+        DiskSlabByteCache.DiskSpaceProbe probe = new DiskSlabByteCache.DiskSpaceProbe() {
+            @Override
+            public long usableBytes() {
+                return usable.get();
+            }
+
+            @Override
+            public long totalBytes() {
+                return total;
+            }
+
+            @Override
+            public long requiredHeadroomBytes(long totalBytes) {
+                return requiredHeadroom;
+            }
+        };
+        try (
+            DiskSlabByteCache cache = new DiskSlabByteCache(
+                dir,
+                layout,
+                2048,
+                64 * 1024,
+                64,
+                DataAdmission.ALWAYS,
+                16,
+                32L * 1024L * 1024L,
+                TimeUnit.SECONDS.toNanos(1),
+                System::nanoTime,
+                Files::deleteIfExists,
+                DiskSlabByteCacheTests::openDefault,
+                probe
+            )
+        ) {
+            byte[] first = randomByteArrayOfLength(1024);
+            assertTrue(cache.offerMetadataAsync("first", first, 0L, null, null));
+            cache.awaitPendingWritesForTests(5000);
+            assertArrayEquals(first, cache.getMetadata("first"));
+
+            // Simulate index growth pushing usable space to the effective watermark headroom.
+            usable.set(requiredHeadroom);
+            for (int i = 0; i < 8; i++) {
+                cache.offerMetadataAsync("grow-" + i, randomByteArrayOfLength(1024), 0L, null, null);
+            }
+            cache.awaitPendingWritesForTests(5000);
+            assertFalse("slab 1 must not open when usable space is at headroom", Files.exists(dir.resolve("meta-slab-1.bin")));
+            assertTrue("pressure event must be recorded when headroom blocks slab growth", cache.isUnderWritePressure());
+            assertTrue("refused writes must count as drops", cache.drops() > 0L);
+            assertArrayEquals("existing slab 0 entry must stay readable", first, cache.getMetadata("first"));
+        }
+    }
+
     public void testDataAdmissionSettingParsing() {
         assertEquals(DataAdmission.SECOND_TOUCH, DataAdmission.parse("second_touch"));
         assertEquals(DataAdmission.ALWAYS, DataAdmission.parse("always"));

@@ -1071,6 +1071,38 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
         );
     }
 
+    /** Returns a copy with both {@code listingContinuation} and {@code pagedListing} cleared. */
+    public ExternalSourceExec withoutPagedListing() {
+        if (listingContinuation == null && pagedListing == false) {
+            return this;
+        }
+        return new ExternalSourceExec(
+            source(),
+            sourcePath,
+            sourceType,
+            attributes,
+            config,
+            sourceMetadata,
+            pushedFilter,
+            pushedExpressions,
+            pushedLimit,
+            pushedTopN,
+            estimatedRowSize,
+            fileList,
+            schemaMap,
+            unifiedSchema,
+            splits,
+            datasetName,
+            deferredExtraction,
+            declaredReadSpec,
+            matchInitialPage,
+            null,
+            false,
+            pruningConditions,
+            expandedColumns
+        );
+    }
+
     public ExternalSourceExec withPushedFilter(Object newFilter) {
         return new ExternalSourceExec(
             source(),

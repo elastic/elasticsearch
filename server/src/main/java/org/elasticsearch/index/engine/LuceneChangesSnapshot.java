@@ -25,6 +25,7 @@ import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.fieldvisitor.FieldsVisitor;
 import org.elasticsearch.index.mapper.IdFieldMapper;
 import org.elasticsearch.index.mapper.MapperService;
+import org.elasticsearch.index.mapper.MappingLookup;
 import org.elasticsearch.index.mapper.RoutingFieldMapper;
 import org.elasticsearch.index.mapper.SourceFieldMapper;
 import org.elasticsearch.index.mapper.SourceLoader;
@@ -58,6 +59,7 @@ public final class LuceneChangesSnapshot extends SearchBasedChangesSnapshot {
     private int storedFieldsReaderOrd = -1;
     private StoredFieldsReader storedFieldsReader = null;
     private final SyntheticVectorsLoader syntheticVectorPatchLoader;
+    private final MappingLookup mappingLookup;
     private SyntheticVectorsLoader.Leaf syntheticVectorPatchLoaderLeaf;
 
     private final DocValuesOrdinalToRoutingLookup ordinalToRoutingLookup;
@@ -99,7 +101,8 @@ public final class LuceneChangesSnapshot extends SearchBasedChangesSnapshot {
         this.lastSeenSeqNo = fromSeqNo - 1;
         final SeqNoBatchCollector.SeqNoBatch window = nextWindow();
         this.maxDocIndex = window.size();
-        this.syntheticVectorPatchLoader = mapperService.mappingLookup().syntheticVectorsLoader(null);
+        this.mappingLookup = mapperService.mappingLookup();
+        this.syntheticVectorPatchLoader = mappingLookup.syntheticVectorsLoader(null);
         RoutingFieldMapper routingMapper = (RoutingFieldMapper) mapperService.mappingLookup().getMapper(RoutingFieldMapper.NAME);
         boolean routingStoredAsDocValues = routingMapper != null && routingMapper.docValues();
         this.ordinalToRoutingLookup = routingStoredAsDocValues ? new DocValuesOrdinalToRoutingLookup() : null;
@@ -330,7 +333,12 @@ public final class LuceneChangesSnapshot extends SearchBasedChangesSnapshot {
             }
         }
         final BytesReference source = fields.source() != null && fields.source().length() > 0
-            ? addSyntheticFields(Source.fromBytes(fields.source()), segmentDocID).internalSourceRef()
+            ? addSyntheticFields(
+                Source.fromBytes(fields.source()),
+                segmentDocID,
+                // _recovery_source is the unfiltered original, so it keeps the key order that a filtered _source can lose
+                parallelArray.hasRecoverySource[docIndex] == false && mappingLookup.storesSourceWithoutKeyOrder()
+            ).internalSourceRef()
             : fields.source();
 
         String routing;
@@ -403,6 +411,13 @@ public final class LuceneChangesSnapshot extends SearchBasedChangesSnapshot {
 
     @Override
     protected Source addSyntheticFields(Source source, int segmentDocID) throws IOException {
+        return addSyntheticFields(source, segmentDocID, mappingLookup.storesSourceWithoutKeyOrder());
+    }
+
+    /**
+     * @param sourceIsFiltered whether {@code source} lost the order of its keys as it was filtered by the mapping when indexed
+     */
+    private Source addSyntheticFields(Source source, int segmentDocID, boolean sourceIsFiltered) throws IOException {
         if (syntheticVectorPatchLoaderLeaf == null) {
             return super.addSyntheticFields(source, segmentDocID);
         }
@@ -411,7 +426,7 @@ public final class LuceneChangesSnapshot extends SearchBasedChangesSnapshot {
         if (patches.size() == 0) {
             return super.addSyntheticFields(source, segmentDocID);
         }
-        var newSource = SourceLoader.applySyntheticVectors(source, patches);
+        var newSource = SourceLoader.applySyntheticVectors(source, patches, sourceIsFiltered);
         return super.addSyntheticFields(newSource, segmentDocID);
     }
 

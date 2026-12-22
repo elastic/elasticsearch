@@ -28,6 +28,7 @@ import org.elasticsearch.xpack.esql.datasources.PartitionFilterHintExtractor.Ope
 import org.elasticsearch.xpack.esql.datasources.PartitionFilterHintExtractor.PartitionFilterHint;
 import org.elasticsearch.xpack.esql.datasources.PartitionSpec;
 import org.elasticsearch.xpack.esql.datasources.StorageEntry;
+import org.elasticsearch.xpack.esql.datasources.TemplatePartitionDetector;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalUnavailableException;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageChildren;
@@ -43,6 +44,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
@@ -2282,5 +2284,86 @@ public class PartitionPruningWalkTests extends ESTestCase {
             "@timestamp",
             new EsField("@timestamp", DataType.DATETIME, Map.of(), false, EsField.TimeSeriesFieldType.NONE)
         );
+    }
+
+    public void testCompositeFolderRangePruningStrayBadAndInferenceAnchorParent() throws Exception {
+        List<StorageEntry> tree = List.of(
+            ListingWalkHarness.entry("s3://bucket/logs/dt=2026-08-28/a.parquet"),
+            ListingWalkHarness.entry("s3://bucket/logs/dt=2026-08-29/b.parquet"),
+            ListingWalkHarness.entry("s3://bucket/logs/dt=2026-08-30/c.parquet"),
+            ListingWalkHarness.entry("s3://bucket/logs/dt=bad/d.parquet"),
+            ListingWalkHarness.entry("s3://bucket/logs/_temporary/e.parquet")
+        );
+        ListingWalkHarness provider = new ListingWalkHarness(tree);
+        PartitionSpec spec = PartitionSpec.parse("year(@timestamp), month(@timestamp), day(@timestamp)");
+        FolderRangePredicate pred = folderRange(
+            List.of(window(Instant.parse("2026-08-29T00:00:00Z"), Instant.parse("2026-08-30T00:00:00Z"))),
+            spec
+        );
+        PartitionPruningWalk.WalkResult result = tryWalk(
+            provider,
+            "s3://bucket/logs/dt=*/*.parquet",
+            List.of(),
+            pred,
+            () -> false,
+            Integer.MAX_VALUE,
+            Integer.MAX_VALUE,
+            PartitionPruningWalk.DEFAULT_MAX_DIRECTORY_LISTINGS,
+            Integer.MAX_VALUE,
+            "dt={year}-{month}-{day}",
+            Map.of()
+        );
+        assertNotNull(result);
+        // dt=2026-08-28 and dt=2026-08-30 are pruned; dt=2026-08-29 matches; dt=bad is kept as safe superset;
+        // _temporary does not match dt=* and is skipped.
+        assertEquals(Set.of("s3://bucket/logs/dt=2026-08-29/b.parquet", "s3://bucket/logs/dt=bad/d.parquet"), Set.copyOf(pathsOf(result)));
+
+        // inferenceAnchorParent ignores dt=* prefix splice and anchors at the non-wildcard spliced level.
+        var layout = TemplatePartitionDetector.walkLayout(
+            StoragePath.of("s3://bucket/data/"),
+            "us-east-1/dt=*/*.parquet",
+            "{region}/dt={year}-{month}-{day}"
+        );
+        StoragePath anchor = GlobExpander.inferenceAnchorParent(
+            "s3://bucket/data/*/*/*.parquet",
+            "s3://bucket/data/us-east-1/dt=*/*.parquet",
+            layout
+        );
+        assertEquals(StoragePath.of("s3://bucket/data/"), anchor);
+    }
+
+    public void testCompositeCanSkipDeclaredPeeksRequiresAllCompositeColumns() throws Exception {
+        List<StorageEntry> tree = List.of(
+            ListingWalkHarness.entry("s3://bucket/logs/eu/dt=2026-08-bad/a.parquet"),
+            ListingWalkHarness.entry("s3://bucket/logs/us/dt=2026-08-29/b.parquet")
+        );
+        String glob = "s3://bucket/logs/*/*/*.parquet";
+        String template = "{region}/dt={year}-{month}-{day}";
+        List<PartitionFilterHint> hints = List.of(
+            new PartitionFilterHint("region", Operator.EQUALS, List.of("us")),
+            new PartitionFilterHint("year", Operator.EQUALS, List.of(2026))
+        );
+
+        // Missing 'day' in declaredTypes -> cannot skip peeks on pruned 'eu' (root + us + peek(eu) = 3)
+        ListingWalkHarness partialProvider = new ListingWalkHarness(tree);
+        tryWalk(
+            partialProvider,
+            glob,
+            hints,
+            template,
+            Map.of("region", DataType.KEYWORD, "year", DataType.INTEGER, "month", DataType.INTEGER)
+        );
+        assertEquals(3, partialProvider.listChildrenRequests());
+
+        // All composite columns declared -> skips peek into pruned 'eu' (root + us = 2)
+        ListingWalkHarness fullProvider = new ListingWalkHarness(tree);
+        tryWalk(
+            fullProvider,
+            glob,
+            hints,
+            template,
+            Map.of("region", DataType.KEYWORD, "year", DataType.INTEGER, "month", DataType.INTEGER, "day", DataType.INTEGER)
+        );
+        assertEquals(2, fullProvider.listChildrenRequests());
     }
 }

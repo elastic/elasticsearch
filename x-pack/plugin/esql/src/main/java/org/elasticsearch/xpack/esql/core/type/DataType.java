@@ -462,9 +462,9 @@ public enum DataType implements Writeable {
         builder().typeName("_tsmd").estimatedSize(1024).underConstruction(TransportVersion.fromName("tsmd_data_type"))
     ),
     /**
-     * The parent of a mapped {@code nested} object, as a column. It stands for the nested documents of a row and holds no value, so
-     * {@code NESTED_EXPAND} and {@code NESTED_ANY} read the collection through it and nothing else may read it. It never reaches a
-     * response. Where a plan still carries it to execution, it is a column of nulls.
+     * The parent of a mapped {@code nested} object, as a column. It stands for the nested documents of a row and holds no value yet,
+     * so {@code NESTED_EXPAND} and {@code NESTED_ANY} read the collection through it and nothing else may read it. It is a column of
+     * nulls in execution, and the result shows it as an {@link #UNSUPPORTED} one.
      */
     NESTED(
         builder().esType("nested")
@@ -988,10 +988,10 @@ public enum DataType implements Writeable {
     }
 
     /**
-     * The name we give to types on the response.
+     * The name we give to types on the response. A {@link #NESTED} column holds no value yet, so it is shown as unsupported.
      */
     public String outputType() {
-        return esType == null ? "unsupported" : esType;
+        return esType == null || this == NESTED ? "unsupported" : esType;
     }
 
     /**

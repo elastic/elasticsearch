@@ -613,9 +613,11 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
         ActionListener<SearchRequest> rewriteListener = listenerWithRewriteFailures.delegateFailureAndWrap((delegate, rewritten) -> {
             // Each request that carries the rewritten query to another node holds a copy of the values that its lookups resolved, and
             // the copy is gone once the request is sent. So the search charges its requests while it sends them, and the reservation
-            // keeps only the values themselves charged until the search responds.
+            // keeps only the values themselves charged until the search responds. A search that expands the collapsed hits of such a
+            // search carries the same values, and its request is marked so that it charges them in the same way, see
+            // SearchRequest#setChargeQueryRequestsWhileSent.
             final LookupReservation lookups = rewriteContext.lookupReservation();
-            if (lookups != null && lookups.chargeCopiesWhenSent()) {
+            if ((lookups != null && lookups.chargeCopiesWhenSent()) || original.chargeQueryRequestsWhileSent()) {
                 task.setChargeQueryRequestsWhileSent();
             }
             // Semantic query builders now hold inference results, before shard rewrites turn them into native vector queries.

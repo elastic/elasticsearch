@@ -45,6 +45,7 @@ import org.elasticsearch.indices.breaker.HierarchyCircuitBreakerService;
 import org.elasticsearch.plugins.ActionPlugin;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.rest.RestStatus;
+import org.elasticsearch.search.collapse.CollapseBuilder;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.tasks.TaskInfo;
@@ -65,6 +66,7 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
@@ -82,6 +84,7 @@ import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.notNullValue;
+import static org.hamcrest.Matchers.nullValue;
 
 /**
  * The documents that the terms lookups of a search name are fetched a few at a time, and the values read from them are charged to the
@@ -352,6 +355,17 @@ public class TermsLookupReservationIT extends ESIntegTestCase {
             );
         }
         assertBusy(() -> assertThat(breaker.getUsed(), equalTo(atRest)));
+    }
+
+    /**
+     * A search that collapses its hits runs one more search for the inner hits of each hit. The query of those searches holds the values
+     * that the lookups of the first search resolved, so they charge their requests while they are sent, as the first search does. Without
+     * lookups, none of these requests is charged.
+     */
+    public void testInnerHitsSearchesChargeTheirRequestsWhileSent() throws Exception {
+        startCluster();
+        assertThat(breakersOfQueryRequests(lookups(1)), everyItem(notNullValue()));
+        assertThat(breakersOfQueryRequests(QueryBuilders.termQuery("id", "id-0")), everyItem(nullValue()));
     }
 
     /**
@@ -674,6 +688,44 @@ public class TermsLookupReservationIT extends ESIntegTestCase {
         };
         transport.addMessageListener(listener);
         return () -> transport.removeMessageListener(listener);
+    }
+
+    /**
+     * Runs a search of {@code query} that collapses its hits and expands them with inner hits. Returns, for each request that carries the
+     * query, the breaker that the coordinating node charged it to while sending it, or {@code null} if it charged nothing. There is one
+     * such request for the search, and one for the search of its inner hits.
+     */
+    private List<CircuitBreaker> breakersOfQueryRequests(QueryBuilder query) throws Exception {
+        List<CircuitBreaker> breakers = new CopyOnWriteArrayList<>();
+        MockTransportService transport = MockTransportService.getInstance(coordinatingNode);
+        TransportMessageListener listener = new TransportMessageListener() {
+            @Override
+            public void onRequestSent(
+                DiscoveryNode node,
+                long requestId,
+                String action,
+                TransportRequest request,
+                TransportRequestOptions finalOptions,
+                int networkMessageSize
+            ) {
+                if (QUERY_ACTIONS.contains(action)) {
+                    breakers.add(finalOptions.circuitBreaker());
+                }
+            }
+        };
+        transport.addMessageListener(listener);
+        try {
+            assertHitCount(
+                client(coordinatingNode).prepareSearch(INDEX)
+                    .setQuery(query)
+                    .setCollapse(new CollapseBuilder("id").setInnerHits(new InnerHitBuilder().setName("same_id"))),
+                1L
+            );
+            assertBusy(() -> assertThat("the search and the search of its inner hits", breakers, hasSize(2)));
+        } finally {
+            transport.removeMessageListener(listener);
+        }
+        return breakers;
     }
 
     /**

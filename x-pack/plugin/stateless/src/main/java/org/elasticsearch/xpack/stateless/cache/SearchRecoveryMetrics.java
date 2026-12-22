@@ -12,16 +12,17 @@ import org.elasticsearch.telemetry.metric.MeterRegistry;
 
 import java.util.Map;
 
-/// Metrics describing how a search shard recovery relates to the cache warming it triggers. Both histograms are broken down by the
-/// [SearchRecoveryMetricAttributes], so that they break down the same way:
-///
-/// - [#WAIT_DURATION_METRIC]: how long the recovery waited for warming before it resumed, which is zero if it did not wait. The wait
-///   ends with a [SearchRecoveryWaitOutcome];
-/// - [#WARM_DURATION_METRIC]: how long warming took, irrespective of whether the recovery resumed earlier.
+/// Metrics describing how a search shard recovery relates to the cache warming it triggers.
 public record SearchRecoveryMetrics(DoubleHistogram waitDurationHistogram, DoubleHistogram warmDurationHistogram) {
 
-    public static final String WAIT_DURATION_METRIC = "es.blob_cache_warming.search_recovery.wait_for_resume_duration.histogram";
-    public static final String WARM_DURATION_METRIC = "es.blob_cache_warming.search_recovery.warm_duration.histogram";
+    private static final String METRIC_PREFIX = "es.blob_cache_warming.search_recovery.";
+
+    /// How long the recovery waited for warming before it resumed, which is zero if it did not wait. The wait ends with a
+    /// [SearchRecoveryWaitOutcome].
+    public static final String WAIT_DURATION_METRIC = METRIC_PREFIX + "wait_for_resume_duration.histogram";
+
+    /// How long warming took, irrespective of whether the recovery resumed earlier.
+    public static final String WARM_DURATION_METRIC = METRIC_PREFIX + "warm_duration.histogram";
 
     public static SearchRecoveryMetrics register(MeterRegistry registry) {
         // these use a "double" histogram with the "second" time unit (rather than a "long" histogram with a "millisecond" time unit),

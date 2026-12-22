@@ -48,6 +48,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.KeyRangeUnsupportedException
 import org.elasticsearch.xpack.esql.datasources.spi.StorageChildren;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageProvider;
+import org.elasticsearch.xpack.esql.datasources.spi.Utf8KeyOrder;
 
 import java.io.FileNotFoundException;
 import java.io.IOException;
@@ -55,9 +56,12 @@ import java.io.UncheckedIOException;
 import java.nio.file.NoSuchFileException;
 import java.time.Instant;
 import java.time.format.DateTimeParseException;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.BitSet;
 import java.util.Collections;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -4093,6 +4097,10 @@ public final class GlobExpander {
         // Fan-out is only beneficial when: unbounded, concurrency available, and the provider guarantees key order
         // (so concatenating per-prefix results reproduces the flat listing's ordering without a sort).
         boolean fanOutEligible = concurrency > 1 && extents.boundsFileSet() == false && provider.listsInKeyOrder();
+        // Key-range splitting also applies to bounded listings with _file.* hints (checked below once fileHints
+        // are resolved), so highly selective filters like _file.name == "missing" do not walk the entire bucket
+        // serially after warm-start fails to fill the sample bound.
+        boolean keyRangeEligible = keyRangeConcurrency > 1 && provider.listsInKeyOrder() && provider.supportsKeyRangeListing();
 
         String effectivePattern = allowRewrite ? effectivePattern(pattern, hints, partitionConfig) : pattern;
         StoragePath storagePath;
@@ -4170,7 +4178,7 @@ public final class GlobExpander {
             }
         }
 
-        if (fanOutEligible == false) {
+        if (fanOutEligible == false && keyRangeEligible == false) {
             ActionListener.completeWith(
                 listener,
                 () -> doExpandGlob(
@@ -4262,7 +4270,7 @@ public final class GlobExpander {
             folderRange
         ) != PartitionValueFilter.NONE;
         try {
-            if (valueFilterActive == false && recursive) {
+            if (fanOutEligible && valueFilterActive == false && recursive) {
                 slots = buildSlots(provider, prefix, matcher, FAN_OUT_SLOT_BUDGET, sharedListedCount);
             }
         } catch (IOException e) {
@@ -4299,17 +4307,17 @@ public final class GlobExpander {
                 partitionConfig,
                 fileOrder,
                 concurrency,
+                keyRangeConcurrency,
                 memory,
                 isCancelled,
                 captureListingContext(fanOutExecutor),
                 listener,
                 sharedListedCount,
-                new AtomicInteger()
+                new AtomicInteger(),
+                Integer.MAX_VALUE
             );
-        } else if (keyRangeConcurrency > 1
-            && extents.boundsFileSet() == false
-            && provider.listsInKeyOrder()
-            && provider.supportsKeyRangeListing()
+        } else if (keyRangeEligible
+            && (extents.boundsFileSet() == false || (fileHints.isEmpty() == false && extents.maxFiles() < maxDiscoveredFiles))
             && valueFilterActive == false) {
                 // Async-only key-range rail: all synchronous entry points stay serial so esql_external_io
                 // threads never join their own fan-out and InFlightCache keeps sync/async flights isolated.
@@ -4608,6 +4616,10 @@ public final class GlobExpander {
      * request-breaker rules of the flat drain.
      */
     private static final class SlotAccumulator {
+        static final int ACCEPT_CONTINUE = 0;
+        static final int ACCEPT_SLICE_CAP = 1;
+        static final int ACCEPT_OBSOLETE = 2;
+
         private final String rootPrefixStr;
         private final GlobMatcher matcher;
         private final ExclusionConfig.NameFilter nameFilter;
@@ -4615,12 +4627,23 @@ public final class GlobExpander {
         private final FolderPostFilter postFilter;
         private final int maxDiscoveredFiles;
         private final int maxListedObjects;
+        private final int maxSliceKept;
         private final AtomicInteger sharedListedCount;
         private final AtomicInteger sharedKeptCount;
+        @Nullable
+        private final AtomicInteger sliceListed;
+        @Nullable
+        private final AtomicInteger sliceKept;
+        @Nullable
+        private final AtomicInteger sliceTargetKept;
         private final PlanningMemory memory;
 
         private final List<StorageEntry> localMatched = new ArrayList<>();
         private int reserved;
+        private int localListed;
+        private int localKept;
+        @Nullable
+        private int[] listedAtKept;
         private StorageEntry fileHintAnchor;
         private int excludedCount;
         private int globKeptCount;
@@ -4639,6 +4662,40 @@ public final class GlobExpander {
             AtomicInteger sharedKeptCount,
             PlanningMemory memory
         ) {
+            this(
+                rootPrefixStr,
+                matcher,
+                nameFilter,
+                fileHints,
+                postFilter,
+                maxDiscoveredFiles,
+                maxListedObjects,
+                Integer.MAX_VALUE,
+                sharedListedCount,
+                sharedKeptCount,
+                null,
+                null,
+                null,
+                memory
+            );
+        }
+
+        SlotAccumulator(
+            String rootPrefixStr,
+            GlobMatcher matcher,
+            ExclusionConfig.NameFilter nameFilter,
+            FileMetadataFilter fileHints,
+            FolderPostFilter postFilter,
+            int maxDiscoveredFiles,
+            int maxListedObjects,
+            int maxSliceKept,
+            AtomicInteger sharedListedCount,
+            AtomicInteger sharedKeptCount,
+            @Nullable AtomicInteger sliceListed,
+            @Nullable AtomicInteger sliceKept,
+            @Nullable AtomicInteger sliceTargetKept,
+            PlanningMemory memory
+        ) {
             this.rootPrefixStr = rootPrefixStr;
             this.matcher = matcher;
             this.nameFilter = nameFilter;
@@ -4646,13 +4703,46 @@ public final class GlobExpander {
             this.postFilter = postFilter;
             this.maxDiscoveredFiles = maxDiscoveredFiles;
             this.maxListedObjects = maxListedObjects;
+            this.maxSliceKept = maxSliceKept;
             this.sharedListedCount = sharedListedCount;
             this.sharedKeptCount = sharedKeptCount;
+            this.sliceListed = sliceListed;
+            this.sliceKept = sliceKept;
+            this.sliceTargetKept = sliceTargetKept;
             this.memory = memory;
+            this.listedAtKept = maxSliceKept < Integer.MAX_VALUE ? new int[Math.min(maxSliceKept + 1, 256)] : null;
+        }
+
+        private void recordListedAtKept(int keptIndex, int listedCount) {
+            if (listedAtKept == null) {
+                return;
+            }
+            if (keptIndex >= listedAtKept.length) {
+                int newLen = (int) Math.min((long) maxSliceKept + 1L, Math.max((long) keptIndex + 1L, (long) listedAtKept.length * 2L));
+                listedAtKept = Arrays.copyOf(listedAtKept, newLen);
+            }
+            listedAtKept[keptIndex] = listedCount;
+        }
+
+        int localListed() {
+            return localListed;
+        }
+
+        int localKept() {
+            return localKept;
+        }
+
+        @Nullable
+        int[] listedAtKept() {
+            return listedAtKept == null ? null : Arrays.copyOf(listedAtKept, Math.min(localKept + 1, listedAtKept.length));
         }
 
         void accept(StorageEntry entry) {
             checkListedObjectsLimit(sharedListedCount.incrementAndGet(), maxListedObjects);
+            localListed++;
+            if (sliceListed != null) {
+                sliceListed.set(localListed);
+            }
             String entryPath = entry.path().toString();
             String relativePath = entryPath.startsWith(rootPrefixStr)
                 ? entryPath.substring(rootPrefixStr.length())
@@ -4671,6 +4761,11 @@ public final class GlobExpander {
                         reserved = reserveRetained(memory, localMatched.size(), reserved, false);
                         if (postFilter.dropsAlone(entry) == false) {
                             checkDiscoveredFilesLimit(sharedKeptCount.incrementAndGet(), maxDiscoveredFiles);
+                            localKept++;
+                            recordListedAtKept(localKept, localListed);
+                            if (sliceKept != null) {
+                                sliceKept.set(localKept);
+                            }
                         }
                     } else {
                         fileHintAnchor = fileHintAnchor != null ? fileHintAnchor : entry;
@@ -4692,6 +4787,22 @@ public final class GlobExpander {
                 }
                 accept(entry);
             }
+        }
+
+        int acceptAllBounded(List<StorageEntry> entries, BooleanSupplier isCancelled, BooleanSupplier isObsolete) {
+            for (StorageEntry entry : entries) {
+                if (isObsolete.getAsBoolean()) {
+                    return ACCEPT_OBSOLETE;
+                }
+                if (isCancelled.getAsBoolean()) {
+                    throw new TaskCancelledException("listing cancelled");
+                }
+                accept(entry);
+                if (localKept >= maxSliceKept || (sliceTargetKept != null && localKept >= sliceTargetKept.get())) {
+                    return ACCEPT_SLICE_CAP;
+                }
+            }
+            return ACCEPT_CONTINUE;
         }
 
         SlotResult finish(BooleanSupplier isCancelled) {
@@ -4802,18 +4913,6 @@ public final class GlobExpander {
     }
 
     /**
-     * Async-only coordinator for key-range listing:
-     * <ol>
-     *   <li>Reads up to 2 serial pages via {@code listObjectsPage}; if exhausted, finishes with 0 extra requests.</li>
-     *   <li>Finds the global split position via bounded stride-refined {@code MaxKeys=1} probes.</li>
-     *   <li>Runs 1 parallel upper-anchor round ({@code <= 16} probes) at that split position.</li>
-     *   <li>Builds contiguous mixed-radix {@link Slot.Range} slices plus an unbounded tail and drains them
-     *       through {@link #fanOutAsync}.</li>
-     * </ol>
-     * Any {@link KeyRangeUnsupportedException} during probes or slices triggers a sticky serial fallback from
-     * the warm-start continuation token with zero duplicate or missed keys.
-     */
-    /**
      * Tracks bytes reserved against {@code delegate} during a speculative parallel attempt so a
      * retry fallback can reuse those already-reserved bytes instead of double-charging the breaker.
      */
@@ -4856,6 +4955,36 @@ public final class GlobExpander {
         }
     }
 
+    /**
+     * Tracks page-scoped reservations for a single speculative bounded slice so bytes can be
+     * refunded immediately if an earlier key-ordered prefix satisfies {@code maxFiles + 1}.
+     */
+    private static final class SlicePlanningMemory implements PlanningMemory, Releasable {
+        private final PlanningMemory delegate;
+        private final List<Releasable> leases = new ArrayList<>();
+        private final AtomicBoolean closed = new AtomicBoolean();
+
+        SlicePlanningMemory(PlanningMemory delegate) {
+            this.delegate = delegate;
+        }
+
+        @Override
+        public void reserve(long bytes) {
+            if (bytes <= 0) {
+                return;
+            }
+            leases.add(delegate.reservePage(bytes));
+        }
+
+        @Override
+        public void close() {
+            if (closed.compareAndSet(false, true)) {
+                Releasables.closeWhileHandlingException(leases.toArray(Releasable[]::new));
+                leases.clear();
+            }
+        }
+    }
+
     /** Context shared across warm-start, probes, range fan-out, and sticky serial fallback. */
     private record KeyRangeRequest(
         String pattern,
@@ -4881,6 +5010,7 @@ public final class GlobExpander {
         String warmNextToken,
         int warmListedBaseline,
         int warmKeptBaseline,
+        int maxFiles,
         ActionListener<FileList> listener
     ) {
         void fallbackToSerial(PlanningMemory fallbackMemory) {
@@ -4948,6 +5078,18 @@ public final class GlobExpander {
         return mergeSlotResults(leadingResult, list);
     }
 
+    /**
+     * Async-only coordinator for key-range listing:
+     * <ol>
+     *   <li>Reads up to 2 serial pages via {@code listObjectsPage}; if exhausted, finishes with 0 extra requests.</li>
+     *   <li>Finds the global split position via bounded stride-refined {@code MaxKeys=1} probes.</li>
+     *   <li>Runs 1 parallel upper-anchor round ({@code <= 16} probes) at that split position.</li>
+     *   <li>Builds contiguous mixed-radix {@link Slot.Range} slices plus an unbounded tail and drains them
+     *       through {@link #fanOutAsync}.</li>
+     * </ol>
+     * Any {@link KeyRangeUnsupportedException} during probes or slices triggers a sticky serial fallback from
+     * the warm-start continuation token with zero duplicate or missed keys.
+     */
     private static void keyRangeExpandAsync(
         String pattern,
         String glob,
@@ -5007,15 +5149,41 @@ public final class GlobExpander {
                 );
                 return;
             }
+            boolean bounded = extents.boundsFileSet();
+            int maxFiles = extents.maxFiles();
+            // For bounded _file.* scans, finishListing always truncates to maxFiles (< maxDiscoveredFiles);
+            // avoid spuriously tripping maxDiscoveredFiles during parallel slice drains while keeping
+            // maxListedObjects and planning memory reservations enforced on every entry.
+            int drainMaxDiscovered = bounded ? Integer.MAX_VALUE : maxDiscoveredFiles;
+
             List<StorageEntry> warmEntries = new ArrayList<>(page1.entries());
             String warmNextToken = page1.nextToken();
-            if (warmNextToken != null && isCancelled.getAsBoolean() == false) {
+            AtomicInteger warmListedCount = new AtomicInteger();
+            AtomicInteger warmKeptCount = new AtomicInteger();
+            SlotAccumulator warmAcc = new SlotAccumulator(
+                rootPrefixStr,
+                matcher,
+                nameFilter,
+                fileHints,
+                postFilter,
+                drainMaxDiscovered,
+                maxListedObjects,
+                warmListedCount,
+                warmKeptCount,
+                memory
+            );
+            warmAcc.acceptAll(page1.entries(), isCancelled);
+
+            boolean warmSatisfiedBound = bounded && warmKeptCount.get() > maxFiles;
+            if (warmNextToken != null && warmSatisfiedBound == false && isCancelled.getAsBoolean() == false) {
                 StorageProvider.ListingPage page2 = provider.listObjectsPage(prefix, namePrefix, recursive, warmNextToken);
                 if (page2 == null) {
                     throw new IllegalStateException("Provider returned null for listObjectsPage with non-null continuation token");
                 }
                 warmEntries.addAll(page2.entries());
+                warmAcc.acceptAll(page2.entries(), isCancelled);
                 warmNextToken = page2.nextToken();
+                warmSatisfiedBound = bounded && warmKeptCount.get() > maxFiles;
             }
             if (isCancelled.getAsBoolean()) {
                 listener.onFailure(new TaskCancelledException("listing cancelled"));
@@ -5025,25 +5193,10 @@ public final class GlobExpander {
                 observer.observeWarmStartEntries(prefix, warmEntries);
             }
 
-            AtomicInteger warmListedCount = new AtomicInteger();
-            AtomicInteger warmKeptCount = new AtomicInteger();
-            SlotAccumulator warmAcc = new SlotAccumulator(
-                rootPrefixStr,
-                matcher,
-                nameFilter,
-                fileHints,
-                postFilter,
-                maxDiscoveredFiles,
-                maxListedObjects,
-                warmListedCount,
-                warmKeptCount,
-                memory
-            );
-            warmAcc.acceptAll(warmEntries, isCancelled);
             SlotResult warmResult = warmAcc.finish(isCancelled);
 
-            if (warmNextToken == null) {
-                // Dataset fit in <= 2 warm-start pages: finish immediately with 0 extra requests.
+            if (warmNextToken == null || warmSatisfiedBound) {
+                // Dataset fit in <= 2 warm-start pages (or bounded sample already exceeded): finish with 0 extra requests.
                 listener.onResponse(
                     finishFromSlotResult(
                         pattern,
@@ -5056,7 +5209,9 @@ public final class GlobExpander {
                         maxDiscoveredFiles,
                         fileOrder,
                         memory,
-                        isCancelled
+                        isCancelled,
+                        warmNextToken != null && warmSatisfiedBound,
+                        maxFiles
                     )
                 );
                 return;
@@ -5075,7 +5230,7 @@ public final class GlobExpander {
                 postFilter,
                 hints,
                 partitionConfig,
-                maxDiscoveredFiles,
+                drainMaxDiscovered,
                 maxListedObjects,
                 recursive,
                 fileOrder,
@@ -5086,6 +5241,7 @@ public final class GlobExpander {
                 warmNextToken,
                 warmListedCount.get(),
                 warmKeptCount.get(),
+                maxFiles,
                 listener
             );
 
@@ -5200,11 +5356,12 @@ public final class GlobExpander {
                                 warmResult,
                                 hints,
                                 fileHints,
-                                maxDiscoveredFiles,
+                                drainMaxDiscovered,
                                 maxListedObjects,
                                 recursive,
                                 partitionConfig,
                                 fileOrder,
+                                keyRangeConcurrency,
                                 keyRangeConcurrency,
                                 attemptMemory,
                                 isCancelled,
@@ -5214,7 +5371,8 @@ public final class GlobExpander {
                                     fanOutFailure -> req.onKeyRangeUnsupported(fanOutFailure, attemptMemory)
                                 ),
                                 new AtomicInteger(req.warmListedBaseline()),
-                                new AtomicInteger(req.warmKeptBaseline())
+                                new AtomicInteger(req.warmKeptBaseline()),
+                                maxFiles
                             );
                         }, anchorFailure -> req.onKeyRangeUnsupported(anchorFailure, null))
                     );
@@ -5464,6 +5622,8 @@ public final class GlobExpander {
                 fallbackMemory
             );
             String token = req.warmNextToken();
+            boolean bounded = req.maxFiles() < Integer.MAX_VALUE;
+            boolean drainTruncated = false;
             while (token != null) {
                 if (req.isCancelled().getAsBoolean()) {
                     throw new TaskCancelledException("listing cancelled");
@@ -5474,6 +5634,10 @@ public final class GlobExpander {
                 }
                 tailAcc.acceptAll(page.entries(), req.isCancelled());
                 token = page.nextToken();
+                if (bounded && sharedKept.get() > req.maxFiles()) {
+                    drainTruncated = token != null;
+                    break;
+                }
             }
             SlotResult merged = req.warmResult().merge(tailAcc.finish(req.isCancelled()));
             req.listener()
@@ -5489,7 +5653,9 @@ public final class GlobExpander {
                         req.maxDiscoveredFiles(),
                         req.fileOrder(),
                         fallbackMemory,
-                        req.isCancelled()
+                        req.isCancelled(),
+                        drainTruncated,
+                        req.maxFiles()
                     )
                 );
         });
@@ -5506,7 +5672,9 @@ public final class GlobExpander {
         int maxDiscoveredFiles,
         FileOrderConfig fileOrder,
         PlanningMemory memory,
-        BooleanSupplier isCancelled
+        BooleanSupplier isCancelled,
+        boolean drainTruncated,
+        int maxFiles
     ) throws IOException {
         return finishListing(
             pattern,
@@ -5521,7 +5689,7 @@ public final class GlobExpander {
             merged.globKeptCount(),
             merged.excludedExample(),
             merged.excludedExampleEntry(),
-            false,
+            drainTruncated,
             merged.matched().size(),
             hints,
             partitionConfig,
@@ -5530,7 +5698,7 @@ public final class GlobExpander {
             memory,
             isCancelled,
             null,
-            Integer.MAX_VALUE
+            maxFiles
         );
     }
 
@@ -5558,12 +5726,9 @@ public final class GlobExpander {
     /**
      * Async parallel fan-out over the given {@code slots}. {@link Slot.File} slots are processed inline
      * (no I/O); {@link Slot.Folder} and {@link Slot.Range} slots are drained on {@code fanOutExecutor}
-     * so up to {@code concurrency} drains run at the same time. Slot results are collected into an
-     * {@link AtomicReferenceArray} and merged in slot order on completion, which reproduces the flat
-     * listing's key order for providers where {@link StorageProvider#listsInKeyOrder()} is true.
-     *
-     * <p>{@link ThrottledIterator} limits the number of in-flight drains. A failure in any slot is captured
-     * atomically; remaining slots that have not started are skipped.
+     * so up to {@code concurrency} drains run at the same time. When {@code keyRangeConcurrency > 1}
+     * and the provider supports key-range listing, idle capacity re-splits truncated slices and promotes
+     * oversized {@link Slot.Folder} drains under the single shared {@code concurrency} budget.
      */
     private static void fanOutAsync(
         String pattern,
@@ -5582,13 +5747,97 @@ public final class GlobExpander {
         PartitionConfig partitionConfig,
         FileOrderConfig fileOrder,
         int concurrency,
+        int keyRangeConcurrency,
         PlanningMemory memory,
         BooleanSupplier isCancelled,
         Executor fanOutExecutor,
         ActionListener<FileList> listener,
         AtomicInteger sharedListedCount,
-        AtomicInteger sharedKeptCount
+        AtomicInteger sharedKeptCount,
+        int maxFiles
     ) {
+        boolean hasRangeSlot = false;
+        for (Slot slot : slots) {
+            if (slot instanceof Slot.Range) {
+                hasRangeSlot = true;
+                break;
+            }
+        }
+        boolean enableResplit = keyRangeConcurrency > 1 && provider.listsInKeyOrder() && provider.supportsKeyRangeListing();
+        if (enableResplit || hasRangeSlot) {
+            // Range rail uses keyRangeConcurrency; folder rail keeps full caller concurrency so
+            // Hive layouts without giant leaves are never narrowed to the key-range cap.
+            int effectiveConcurrency = hasRangeSlot ? Math.max(1, keyRangeConcurrency) : Math.max(1, concurrency);
+            final boolean isFolderRail = hasRangeSlot == false;
+            final int listedBaseline = sharedListedCount.get();
+            final int keptBaseline = sharedKeptCount.get();
+            final CreditPlanningMemory attemptMemory = isFolderRail ? new CreditPlanningMemory(memory) : null;
+            runResplittableFanOutAsync(
+                pattern,
+                glob,
+                rootPrefixStr,
+                provider,
+                matcher,
+                nameFilter,
+                slots,
+                leadingResult,
+                hints,
+                fileHints,
+                maxDiscoveredFiles,
+                maxListedObjects,
+                recursive,
+                partitionConfig,
+                fileOrder,
+                effectiveConcurrency,
+                enableResplit,
+                attemptMemory != null ? attemptMemory : memory,
+                isCancelled,
+                fanOutExecutor,
+                isFolderRail ? ActionListener.wrap(listener::onResponse, failure -> {
+                    if (failure instanceof KeyRangeUnsupportedException) {
+                        logger.debug(
+                            "Giant-leaf range split unsupported for [{}]; retrying folder fan-out without splitting",
+                            ExternalFailures.redactHttpUrl(pattern),
+                            failure
+                        );
+                        attemptMemory.creditReservedForFallback();
+                        fanOutAsync(
+                            pattern,
+                            glob,
+                            rootPrefixStr,
+                            provider,
+                            matcher,
+                            nameFilter,
+                            slots,
+                            leadingResult,
+                            hints,
+                            fileHints,
+                            maxDiscoveredFiles,
+                            maxListedObjects,
+                            recursive,
+                            partitionConfig,
+                            fileOrder,
+                            concurrency,
+                            0,
+                            attemptMemory,
+                            isCancelled,
+                            fanOutExecutor,
+                            listener,
+                            new AtomicInteger(listedBaseline),
+                            new AtomicInteger(keptBaseline),
+                            maxFiles
+                        );
+                    } else {
+                        listener.onFailure(failure);
+                    }
+                }) : listener,
+                sharedListedCount,
+                sharedKeptCount,
+                maxFiles
+            );
+            return;
+        }
+
         int size = slots.size();
         AtomicReferenceArray<SlotResult> results = new AtomicReferenceArray<>(size);
         AtomicReference<Exception> failure = new AtomicReference<>();
@@ -5771,7 +6020,9 @@ public final class GlobExpander {
                         maxDiscoveredFiles,
                         fileOrder,
                         memory,
-                        isCancelled
+                        isCancelled,
+                        false,
+                        maxFiles
                     )
                 );
             } catch (Exception finishFailure) {
@@ -5782,6 +6033,650 @@ public final class GlobExpander {
                 logger.debug("Additional failure during fan-out drain (suppressed by first failure)", e);
             }
         });
+    }
+
+    /**
+     * Mutable state for one contiguous listing slice inside {@link #runResplittableFanOutAsync}.
+     * Lock ordering is strictly {@code schedLock -> slice.lock}; neither lock is held during I/O.
+     * {@link #originalHi} is immutable so continuation tokens always match their originating tuple,
+     * while {@link #hi} shrinks monotonically under {@link #lock} whenever an idle worker splits
+     * {@code (committedCur, hi]} at {@code mid}.
+     */
+    private static final class RangeSlice {
+        final Object lock = new Object();
+        final StoragePath dir;
+        final String namePrefix;
+        final String startAfter;
+        @Nullable
+        final String originalHi;
+        final boolean isFolderPage;
+        final int prefixLen;
+        @Nullable
+        String firstKey;
+        @Nullable
+        String hi;
+        @Nullable
+        String committedCur;
+        @Nullable
+        String nextToken;
+        int pagesRead;
+        boolean done;
+        @Nullable
+        RangeSlice nextSibling;
+        @Nullable
+        SlotResult result;
+        final AtomicBoolean obsolete = new AtomicBoolean();
+        final AtomicInteger liveListed = new AtomicInteger();
+        final AtomicInteger liveKept = new AtomicInteger();
+        final AtomicInteger targetKept;
+        int listedCount;
+        int keptCount;
+        @Nullable
+        int[] listedAtKept;
+        @Nullable
+        SlicePlanningMemory sliceMemory;
+
+        RangeSlice(
+            StoragePath dir,
+            String namePrefix,
+            String startAfter,
+            @Nullable String originalHi,
+            boolean isFolderPage,
+            int prefixLen,
+            int maxSliceKept
+        ) {
+            this.dir = dir;
+            this.namePrefix = namePrefix;
+            this.startAfter = startAfter;
+            this.originalHi = originalHi;
+            this.hi = originalHi;
+            this.isFolderPage = isFolderPage;
+            this.prefixLen = prefixLen;
+            this.targetKept = new AtomicInteger(maxSliceKept);
+        }
+
+        void releaseMemory() {
+            SlicePlanningMemory mem = sliceMemory;
+            if (mem != null) {
+                mem.close();
+            }
+        }
+    }
+
+    /**
+     * Executes mixed {@link Slot.File}, {@link Slot.Folder}, and {@link Slot.Range} slots under a
+     * single shared {@code maxActive} concurrency budget with bounded idle re-splitting (at most
+     * {@code 4 * maxActive} I/O slices) and giant-leaf folder promotion.
+     */
+    private static void runResplittableFanOutAsync(
+        String pattern,
+        String glob,
+        String rootPrefixStr,
+        StorageProvider provider,
+        GlobMatcher matcher,
+        ExclusionConfig.NameFilter nameFilter,
+        List<Slot> slots,
+        @Nullable SlotResult leadingResult,
+        @Nullable List<PartitionFilterHint> hints,
+        FileMetadataFilter fileHints,
+        int maxDiscoveredFiles,
+        int maxListedObjects,
+        boolean recursive,
+        PartitionConfig partitionConfig,
+        FileOrderConfig fileOrder,
+        int effectiveConcurrency,
+        boolean allowResplit,
+        PlanningMemory memory,
+        BooleanSupplier isCancelled,
+        Executor fanOutExecutor,
+        ActionListener<FileList> listener,
+        AtomicInteger sharedListedCount,
+        AtomicInteger sharedKeptCount,
+        int maxFiles
+    ) {
+        int maxActive = Math.max(1, effectiveConcurrency);
+        // Cap only dynamically split slices so large folder layouts never starve giant-leaf promotion.
+        int maxSplitSlices = 4 * maxActive;
+        boolean bounded = maxFiles < Integer.MAX_VALUE;
+        int maxSliceKept = bounded ? maxFiles + 1 : Integer.MAX_VALUE;
+        int leadingListed = bounded ? sharedListedCount.get() : 0;
+        int leadingKept = bounded ? sharedKeptCount.get() : 0;
+        FolderPostFilter postFilter = FolderPostFilter.forGlob(glob, hints, partitionConfig);
+        AtomicReference<Exception> failure = new AtomicReference<>();
+        Object schedLock = new Object();
+        Deque<RangeSlice> readyQueue = new ArrayDeque<>();
+        List<RangeSlice> liveSlices = new ArrayList<>();
+        List<RangeSlice> roots = new ArrayList<>(slots.size());
+        int[] state = new int[3]; // [0]=activeWorkers, [1]=splitSlicesCreated, [2]=inFlightTasks
+        boolean[] completed = new boolean[1];
+        boolean[] prefixSatisfied = new boolean[1];
+
+        for (Slot slot : slots) {
+            switch (slot) {
+                case Slot.File(StorageEntry entry) -> {
+                    RangeSlice fileSlice = new RangeSlice(StoragePath.of(rootPrefixStr), "", "", null, false, 0, maxSliceKept);
+                    fileSlice.done = true;
+                    try {
+                        SlotResult fileResult = processFileEntry(
+                            entry,
+                            rootPrefixStr,
+                            matcher,
+                            nameFilter,
+                            fileHints,
+                            postFilter,
+                            maxDiscoveredFiles,
+                            sharedKeptCount
+                        );
+                        reserveRetained(memory, fileResult.matched().size(), 0, true);
+                        fileSlice.result = fileResult;
+                        fileSlice.listedCount = 1;
+                        fileSlice.keptCount = fileResult.matched().size();
+                    } catch (Exception e) {
+                        failure.compareAndSet(null, e);
+                    }
+                    roots.add(fileSlice);
+                }
+                case Slot.Folder(StoragePath prefix, String namePrefix) -> {
+                    int prefixLen = KeyRangeSplitter.listingKeyPrefix(prefix, namePrefix).length();
+                    RangeSlice folderSlice = new RangeSlice(prefix, namePrefix, "", null, true, prefixLen, maxSliceKept);
+                    roots.add(folderSlice);
+                    readyQueue.addLast(folderSlice);
+                }
+                case Slot.Range(StoragePath prefix, String namePrefix, String startAfter, String endInclusive) -> {
+                    int prefixLen = KeyRangeSplitter.listingKeyPrefix(prefix, namePrefix).length();
+                    RangeSlice rangeSlice = new RangeSlice(prefix, namePrefix, startAfter, endInclusive, false, prefixLen, maxSliceKept);
+                    roots.add(rangeSlice);
+                    readyQueue.addLast(rangeSlice);
+                }
+            }
+        }
+
+        // Must be called while holding schedLock. For bounded _file.* scans, marks slices past the
+        // first key-ordered prefix holding > maxFiles kept entries obsolete and enforces
+        // maxListedObjects against the contiguous needed prefix only.
+        Runnable refreshBoundedPrefixLocked = bounded ? () -> {
+            int prefixKept = leadingKept;
+            int prefixListed = leadingListed;
+            boolean contiguous = true;
+            boolean markObsolete = false;
+            for (RangeSlice root : roots) {
+                for (RangeSlice cur = root; cur != null; cur = cur.nextSibling) {
+                    if (markObsolete) {
+                        cur.obsolete.set(true);
+                        continue;
+                    }
+                    if (cur.obsolete.get()) {
+                        markObsolete = true;
+                        continue;
+                    }
+                    boolean hasResult;
+                    int curKept;
+                    int curListed;
+                    int[] curListedAtKept;
+                    synchronized (cur.lock) {
+                        hasResult = cur.result != null;
+                        curKept = hasResult ? cur.keptCount : cur.liveKept.get();
+                        curListed = hasResult ? cur.listedCount : cur.liveListed.get();
+                        curListedAtKept = hasResult ? cur.listedAtKept : null;
+                    }
+                    int remaining = (maxFiles + 1) - prefixKept;
+                    if (contiguous && hasResult == false && remaining > 0) {
+                        int prevTarget = cur.targetKept.get();
+                        if (remaining < prevTarget) {
+                            cur.targetKept.compareAndSet(prevTarget, remaining);
+                        }
+                    }
+                    if (prefixKept + curKept > maxFiles) {
+                        if (contiguous && hasResult) {
+                            int listedAtMatch = curListedAtKept != null && remaining >= 0 && remaining < curListedAtKept.length
+                                ? curListedAtKept[remaining]
+                                : curListed;
+                            int exactListed = prefixListed + listedAtMatch;
+                            if (exactListed > maxListedObjects) {
+                                failure.compareAndSet(null, new ListedObjectsLimitException(exactListed, maxListedObjects));
+                                markObsolete = true;
+                                continue;
+                            }
+                        }
+                        prefixSatisfied[0] = true;
+                        markObsolete = true;
+                        continue;
+                    }
+                    prefixKept += curKept;
+                    if (contiguous) {
+                        prefixListed += curListed;
+                        if (prefixListed > maxListedObjects) {
+                            failure.compareAndSet(null, new ListedObjectsLimitException(prefixListed, maxListedObjects));
+                            markObsolete = true;
+                            continue;
+                        }
+                        if (hasResult == false) {
+                            contiguous = false;
+                        }
+                    }
+                }
+            }
+            if (markObsolete) {
+                readyQueue.removeIf(s -> s.obsolete.get());
+            }
+        } : () -> {};
+
+        Runnable finishCallback = () -> {
+            Exception e = failure.get();
+            if (e != null) {
+                if (bounded) {
+                    for (RangeSlice root : roots) {
+                        for (RangeSlice cur = root; cur != null; cur = cur.nextSibling) {
+                            cur.releaseMemory();
+                        }
+                    }
+                }
+                listener.onFailure(e);
+                return;
+            }
+            List<SlotResult> sliceResults = new ArrayList<>(roots.size());
+            int prefixKept = leadingKept;
+            boolean drainTruncated = false;
+            boolean pastCutoff = false;
+            for (RangeSlice root : roots) {
+                for (RangeSlice cur = root; cur != null; cur = cur.nextSibling) {
+                    if (bounded && pastCutoff) {
+                        cur.releaseMemory();
+                        continue;
+                    }
+                    if (cur.result == null) {
+                        if (bounded) {
+                            for (RangeSlice r : roots) {
+                                for (RangeSlice c = r; c != null; c = c.nextSibling) {
+                                    c.releaseMemory();
+                                }
+                            }
+                        }
+                        listener.onFailure(
+                            isCancelled.getAsBoolean()
+                                ? new TaskCancelledException("listing cancelled")
+                                : new IllegalStateException("listing of [" + pattern + "] ended without a slice result")
+                        );
+                        return;
+                    }
+                    sliceResults.add(cur.result);
+                    if (bounded) {
+                        prefixKept += cur.keptCount;
+                        if (prefixKept > maxFiles) {
+                            drainTruncated = true;
+                            pastCutoff = true;
+                        }
+                    }
+                }
+            }
+            SlotResult merged = mergeSlotResults(leadingResult, sliceResults);
+            try {
+                listener.onResponse(
+                    finishFromSlotResult(
+                        pattern,
+                        rootPrefixStr,
+                        glob,
+                        merged,
+                        fileHints,
+                        hints,
+                        partitionConfig,
+                        maxDiscoveredFiles,
+                        fileOrder,
+                        memory,
+                        isCancelled,
+                        drainTruncated,
+                        maxFiles
+                    )
+                );
+            } catch (Exception finishFailure) {
+                listener.onFailure(finishFailure);
+            }
+        };
+
+        if (failure.get() != null || readyQueue.isEmpty()) {
+            finishCallback.run();
+            return;
+        }
+
+        Runnable[] dispatchHolder = new Runnable[1];
+        dispatchHolder[0] = () -> {
+            List<RangeSlice> toSubmit = new ArrayList<>();
+            boolean shouldFinish = false;
+            synchronized (schedLock) {
+                if (bounded) {
+                    refreshBoundedPrefixLocked.run();
+                }
+                while (state[0] < maxActive && failure.get() == null && isCancelled.getAsBoolean() == false) {
+                    RangeSlice next = readyQueue.pollFirst();
+                    while (next != null && next.obsolete.get()) {
+                        next = readyQueue.pollFirst();
+                    }
+                    if (next == null && allowResplit && prefixSatisfied[0] == false && state[1] < maxSplitSlices) {
+                        next = trySplitLiveSlice(liveSlices, maxSliceKept);
+                        if (next != null) {
+                            state[1]++;
+                        }
+                    }
+                    if (next == null) {
+                        break;
+                    }
+                    liveSlices.add(next);
+                    state[0]++;
+                    state[2]++;
+                    toSubmit.add(next);
+                }
+                if (state[2] == 0 && completed[0] == false) {
+                    completed[0] = true;
+                    shouldFinish = true;
+                }
+            }
+            if (shouldFinish) {
+                finishCallback.run();
+                return;
+            }
+            for (RangeSlice slice : toSubmit) {
+                SlicePlanningMemory sliceMemory = bounded ? new SlicePlanningMemory(memory) : null;
+                slice.sliceMemory = sliceMemory;
+                Runnable worker = () -> {
+                    try {
+                        if (bounded && slice.obsolete.get()) {
+                            slice.releaseMemory();
+                            return;
+                        }
+                        if (failure.get() == null && isCancelled.getAsBoolean() == false) {
+                            drainResplittableSlice(
+                                slice,
+                                rootPrefixStr,
+                                provider,
+                                matcher,
+                                nameFilter,
+                                fileHints,
+                                postFilter,
+                                maxDiscoveredFiles,
+                                bounded ? Integer.MAX_VALUE : maxListedObjects,
+                                maxSliceKept,
+                                bounded,
+                                recursive,
+                                sharedListedCount,
+                                sharedKeptCount,
+                                sliceMemory != null ? sliceMemory : memory,
+                                () -> isCancelled.getAsBoolean() || failure.get() != null,
+                                dispatchHolder[0]
+                            );
+                        } else if (bounded == false || slice.obsolete.get() == false) {
+                            failure.compareAndSet(null, new TaskCancelledException("listing cancelled"));
+                        }
+                    } catch (Exception e) {
+                        if (bounded && slice.obsolete.get()) {
+                            slice.releaseMemory();
+                        } else {
+                            failure.compareAndSet(null, e);
+                        }
+                    } finally {
+                        if (bounded && slice.obsolete.get()) {
+                            slice.releaseMemory();
+                        }
+                        boolean fireFinish;
+                        synchronized (schedLock) {
+                            liveSlices.remove(slice);
+                            state[0]--;
+                            state[2]--;
+                            if (bounded) {
+                                refreshBoundedPrefixLocked.run();
+                            }
+                            fireFinish = false;
+                        }
+                        PlanningCpuTracker.checkpointCurrentThread();
+                        dispatchHolder[0].run();
+                        synchronized (schedLock) {
+                            if (state[2] == 0 && completed[0] == false) {
+                                completed[0] = true;
+                                fireFinish = true;
+                            }
+                        }
+                        if (fireFinish) {
+                            finishCallback.run();
+                        }
+                    }
+                };
+                try {
+                    PlanningCpuTracker.checkpointCurrentThread();
+                    fanOutExecutor.execute(worker);
+                } catch (Exception submitEx) {
+                    slice.releaseMemory();
+                    if (bounded == false || slice.obsolete.get() == false) {
+                        failure.compareAndSet(null, submitEx);
+                    }
+                    boolean fireFinish = false;
+                    synchronized (schedLock) {
+                        liveSlices.remove(slice);
+                        state[0]--;
+                        state[2]--;
+                        if (state[2] == 0 && completed[0] == false) {
+                            completed[0] = true;
+                            fireFinish = true;
+                        }
+                    }
+                    if (fireFinish) {
+                        finishCallback.run();
+                    }
+                }
+            }
+        };
+
+        PlanningCpuTracker.checkpointCurrentThread();
+        dispatchHolder[0].run();
+    }
+
+    /** Must be called while holding {@code schedLock}; acquires each {@code slice.lock} individually. */
+    @Nullable
+    private static RangeSlice trySplitLiveSlice(List<RangeSlice> liveSlices, int maxSliceKept) {
+        RangeSlice bestSlice = null;
+        int bestPages = -1;
+        for (RangeSlice slice : liveSlices) {
+            if (slice.obsolete.get()) {
+                continue;
+            }
+            synchronized (slice.lock) {
+                if (slice.done || slice.pagesRead < 2 || slice.committedCur == null || slice.nextToken == null) {
+                    continue;
+                }
+                if (slice.pagesRead <= bestPages) {
+                    continue;
+                }
+                String startForMid = slice.isFolderPage ? (slice.firstKey != null ? slice.firstKey : "") : slice.startAfter;
+                String mid = KeyRangeSplitter.midpointBetween(slice.committedCur, slice.hi, startForMid, slice.prefixLen);
+                if (mid == null) {
+                    continue;
+                }
+                bestSlice = slice;
+                bestPages = slice.pagesRead;
+            }
+        }
+        if (bestSlice == null) {
+            return null;
+        }
+        synchronized (bestSlice.lock) {
+            if (bestSlice.done || bestSlice.obsolete.get() || bestSlice.committedCur == null || bestSlice.nextToken == null) {
+                return null;
+            }
+            String startForMid = bestSlice.isFolderPage ? (bestSlice.firstKey != null ? bestSlice.firstKey : "") : bestSlice.startAfter;
+            String mid = KeyRangeSplitter.midpointBetween(bestSlice.committedCur, bestSlice.hi, startForMid, bestSlice.prefixLen);
+            if (mid == null) {
+                return null;
+            }
+            RangeSlice child = new RangeSlice(
+                bestSlice.dir,
+                bestSlice.namePrefix,
+                mid,
+                bestSlice.hi,
+                false,
+                bestSlice.prefixLen,
+                maxSliceKept
+            );
+            child.nextSibling = bestSlice.nextSibling;
+            bestSlice.hi = mid;
+            bestSlice.nextSibling = child;
+            return child;
+        }
+    }
+
+    private static void drainResplittableSlice(
+        RangeSlice slice,
+        String rootPrefixStr,
+        StorageProvider provider,
+        GlobMatcher matcher,
+        ExclusionConfig.NameFilter nameFilter,
+        FileMetadataFilter fileHints,
+        FolderPostFilter postFilter,
+        int maxDiscoveredFiles,
+        int maxListedObjects,
+        int maxSliceKept,
+        boolean bounded,
+        boolean recursive,
+        AtomicInteger sharedListedCount,
+        AtomicInteger sharedKeptCount,
+        PlanningMemory memory,
+        BooleanSupplier isCancelled,
+        Runnable onProgress
+    ) throws IOException {
+        SlotAccumulator accumulator = new SlotAccumulator(
+            rootPrefixStr,
+            matcher,
+            nameFilter,
+            fileHints,
+            postFilter,
+            maxDiscoveredFiles,
+            maxListedObjects,
+            maxSliceKept,
+            sharedListedCount,
+            sharedKeptCount,
+            bounded ? slice.liveListed : null,
+            bounded ? slice.liveKept : null,
+            bounded ? slice.targetKept : null,
+            memory
+        );
+        String token = null;
+        while (isCancelled.getAsBoolean() == false) {
+            if (bounded && slice.obsolete.get()) {
+                slice.releaseMemory();
+                return;
+            }
+            StorageProvider.ListingPage page;
+            if (slice.isFolderPage) {
+                page = provider.listObjectsPage(slice.dir, slice.namePrefix, recursive, token);
+                if (page == null) {
+                    if (token != null) {
+                        throw new IllegalStateException("Provider returned null for listObjectsPage with non-null continuation token");
+                    }
+                    // Provider does not support paging: fall back to full folder stream (only possible on page 1).
+                    SlotResult fallback = drainFolderSlot(
+                        slice.dir,
+                        slice.namePrefix,
+                        rootPrefixStr,
+                        provider,
+                        matcher,
+                        nameFilter,
+                        fileHints,
+                        postFilter,
+                        maxDiscoveredFiles,
+                        maxListedObjects,
+                        recursive,
+                        sharedListedCount,
+                        sharedKeptCount,
+                        memory,
+                        isCancelled
+                    );
+                    synchronized (slice.lock) {
+                        slice.nextToken = null;
+                        slice.done = true;
+                        slice.result = fallback;
+                    }
+                    return;
+                }
+            } else {
+                page = provider.listObjectsRangePage(slice.dir, slice.namePrefix, recursive, slice.startAfter, slice.originalHi, 0, token);
+                if (page == null) {
+                    throw new KeyRangeUnsupportedException("Provider returned null for listObjectsRangePage");
+                }
+            }
+
+            List<StorageEntry> rawEntries = page.entries();
+            List<StorageEntry> keptEntries;
+            boolean done;
+            int pagesNow;
+            synchronized (slice.lock) {
+                String currentHi = slice.hi;
+                if (currentHi == null) {
+                    keptEntries = rawEntries;
+                } else {
+                    keptEntries = new ArrayList<>(rawEntries.size());
+                    for (StorageEntry entry : rawEntries) {
+                        if (Utf8KeyOrder.compare(KeyRangeSplitter.rawKey(entry.path()), currentHi) > 0) {
+                            break;
+                        }
+                        keptEntries.add(entry);
+                    }
+                }
+                boolean trimmed = keptEntries.size() < rawEntries.size();
+                if (keptEntries.isEmpty() == false) {
+                    if (slice.firstKey == null) {
+                        slice.firstKey = KeyRangeSplitter.rawKey(keptEntries.get(0).path());
+                    }
+                    slice.committedCur = KeyRangeSplitter.rawKey(keptEntries.get(keptEntries.size() - 1).path());
+                }
+                slice.pagesRead++;
+                pagesNow = slice.pagesRead;
+                String next = trimmed ? null : page.nextToken();
+                slice.nextToken = next;
+                slice.done = next == null;
+                token = next;
+                done = slice.done;
+            }
+
+            boolean hitSliceCap = false;
+            if (bounded) {
+                int acceptOutcome = accumulator.acceptAllBounded(keptEntries, isCancelled, slice.obsolete::get);
+                if (acceptOutcome == SlotAccumulator.ACCEPT_OBSOLETE) {
+                    slice.releaseMemory();
+                    return;
+                }
+                hitSliceCap = acceptOutcome == SlotAccumulator.ACCEPT_SLICE_CAP;
+                if (hitSliceCap) {
+                    synchronized (slice.lock) {
+                        slice.nextToken = null;
+                        slice.done = true;
+                    }
+                    done = true;
+                }
+            } else {
+                accumulator.acceptAll(keptEntries, isCancelled);
+            }
+            if (done) {
+                SlotResult result = accumulator.finish(isCancelled);
+                int listed = accumulator.localListed();
+                int kept = accumulator.localKept();
+                int[] listedAt = bounded ? accumulator.listedAtKept() : null;
+                synchronized (slice.lock) {
+                    slice.listedCount = listed;
+                    slice.keptCount = kept;
+                    slice.listedAtKept = listedAt;
+                    slice.result = result;
+                }
+                if (bounded) {
+                    onProgress.run();
+                }
+                return;
+            }
+            if (bounded || pagesNow >= 2) {
+                onProgress.run();
+            }
+        }
+        if (bounded && slice.obsolete.get()) {
+            slice.releaseMemory();
+            return;
+        }
+        throw new TaskCancelledException("listing cancelled");
     }
 
     /**

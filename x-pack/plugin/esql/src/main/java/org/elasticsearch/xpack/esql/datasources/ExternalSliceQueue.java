@@ -140,6 +140,8 @@ public final class ExternalSliceQueue {
     private final int lowWater;
     /** Coalesce refill pages to this floor. Zero means leave listing order (paged LIMIT). */
     private final int coalesceFloor;
+    /** Sorted candidate node IDs for affinity-bucketed refill coalescing; empty disables bucketing. */
+    private volatile List<String> affinityNodeIds = List.of();
     private final Set<PageLease> pageLeases;
     private int residentFiles;
     private volatile boolean strictResidency;
@@ -1012,6 +1014,25 @@ public final class ExternalSliceQueue {
 
     public int coalesceFloor() {
         return coalesceFloor;
+    }
+
+    /**
+     * Sets the candidate node IDs used to bucket coalesced refill pages by HRW preferred owner.
+     * Stored as a sorted immutable copy; passing null or an empty list disables affinity bucketing.
+     */
+    public void setAffinityNodeIds(@Nullable List<String> nodeIds) {
+        if (nodeIds == null || nodeIds.isEmpty()) {
+            this.affinityNodeIds = List.of();
+            return;
+        }
+        String[] sorted = nodeIds.toArray(String[]::new);
+        Arrays.sort(sorted);
+        this.affinityNodeIds = List.of(sorted);
+    }
+
+    /** Returns the sorted candidate node IDs for affinity-bucketed refill coalescing. */
+    public List<String> affinityNodeIds() {
+        return affinityNodeIds;
     }
 
     /**
@@ -2132,6 +2153,7 @@ public final class ExternalSliceQueue {
     }
 
     private ClassifiedPage classifyPage(List<ExternalSplit> splits, int pageFiles, boolean allowCoalesce) {
+        List<String> affinityIds = this.affinityNodeIds;
         if (statsAccumulator != null) {
             List<ExternalSplit> unservable = new ArrayList<>();
             for (ExternalSplit split : splits) {
@@ -2139,20 +2161,22 @@ public final class ExternalSliceQueue {
                     unservable.add(split);
                 }
             }
-            List<ExternalSplit> queueSplits = coalesceForQueue(unservable, coalesceFloor);
+            List<ExternalSplit> queueSplits = coalesceForQueue(unservable, coalesceFloor, affinityIds);
             return new ClassifiedPage(queueSplits, fileCount(unservable));
         }
-        List<ExternalSplit> queueSplits = allowCoalesce && hasCoalesced(splits) == false ? coalesceForQueue(splits, coalesceFloor) : splits;
+        List<ExternalSplit> queueSplits = allowCoalesce && hasCoalesced(splits) == false
+            ? coalesceForQueue(splits, coalesceFloor, affinityIds)
+            : splits;
         return new ClassifiedPage(queueSplits, pageFiles);
     }
 
     private record ClassifiedPage(List<ExternalSplit> queueSplits, int residentFiles) {}
 
-    private static List<ExternalSplit> coalesceForQueue(List<ExternalSplit> splits, int floor) {
+    private static List<ExternalSplit> coalesceForQueue(List<ExternalSplit> splits, int floor, List<String> affinityNodeIds) {
         if (floor < 1 || SplitCoalescer.shouldCoalesce(splits.size()) == false) {
             return splits;
         }
-        return SplitCoalescer.coalesce(splits, floor);
+        return SplitCoalescer.coalesce(splits, floor, affinityNodeIds);
     }
 
     private static boolean hasCoalesced(List<ExternalSplit> splits) {

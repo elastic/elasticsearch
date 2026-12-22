@@ -64,6 +64,10 @@ final class ExternalSplitBroker implements Releasable {
         for (int i = 0; i < sortedIds.length; i++) {
             this.candidateNodeHashes[i] = RendezvousSplitAssigner.nodeHash(sortedIds[i]);
         }
+        if (affinityEnabled) {
+            // Keep refill-page coalescing aligned with the broker's HRW owner set.
+            this.queue.setAffinityNodeIds(List.of(this.candidateNodeIds));
+        }
     }
 
     ExternalSliceQueue queue() {

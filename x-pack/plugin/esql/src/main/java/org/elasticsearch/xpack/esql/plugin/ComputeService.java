@@ -2893,6 +2893,9 @@ public class ComputeService {
             coordinatorQueue = new ExternalSliceQueue(List.of(), queueContinuation, coalesceFloor, coalesceFloor);
             coordinatorQueue.setCancelled(isCancelled);
             coordinatorQueue.enableStrictResidency();
+            if (affinityEnabled) {
+                coordinatorQueue.setAffinityNodeIds(new ArrayList<>(distributionPlan.nodeAssignments().keySet()));
+            }
             if (operatorFactoryRegistry != null) {
                 operatorFactoryRegistry.wirePagedRefill(listingSource.sourceType(), coordinatorQueue);
             }

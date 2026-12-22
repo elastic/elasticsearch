@@ -12,6 +12,7 @@ package org.elasticsearch.repositories.azure;
 import org.elasticsearch.test.ESTestCase;
 
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 
 import static org.hamcrest.Matchers.containsString;
@@ -65,6 +66,22 @@ public class Crc64InputStreamTests extends ESTestCase {
         expectThrows(IOException.class, stream::read);
         expectThrows(IOException.class, () -> stream.read(new byte[1], 0, 1));
         expectThrows(IOException.class, stream::reset);
+    }
+
+    public void testBulkReadsAreHashed() throws IOException {
+        // readAllBytes and transferTo come from InputStream and read through read(byte[], int, int), so the bytes are hashed. If a
+        // JDK ever sent them straight to the wrapped stream, the bytes would skip the CRC and this test would fail.
+        final byte[] bytes = randomByteArrayOfLength(between(1, 1 << 16));
+
+        final Crc64InputStream readAll = new Crc64InputStream(new ByteArrayInputStream(bytes), bytes.length);
+        assertArrayEquals(bytes, readAll.readAllBytes());
+        assertThat(readAll.finish(), equalTo(Crc64.update(0L, bytes, 0, bytes.length)));
+
+        final Crc64InputStream transfer = new Crc64InputStream(new ByteArrayInputStream(bytes), bytes.length);
+        final ByteArrayOutputStream out = new ByteArrayOutputStream();
+        assertThat(transfer.transferTo(out), equalTo((long) bytes.length));
+        assertArrayEquals(bytes, out.toByteArray());
+        assertThat(transfer.finish(), equalTo(Crc64.update(0L, bytes, 0, bytes.length)));
     }
 
     public void testSkipIsNotSupported() {

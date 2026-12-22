@@ -276,6 +276,7 @@ import static org.hamcrest.Matchers.arrayContaining;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
+import static org.hamcrest.Matchers.endsWith;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
@@ -2526,28 +2527,21 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
     }
 
     public void testPlanHashJoinManyToOne() throws IOException {
-        // LEFT hash-join emits the lookup ordinal and loads values; FilterExec drops misses (null ordinal);
-        // the final Project drops the ordinal.
+        // INNER hash-join emits the lookup ordinal, dropping misses, and loads values; the final Project drops the ordinal.
         assertThat(
             planHashJoinFactories(false),
-            contains(
-                RowInTableLookupOperator.Factory.class,
-                ColumnLoadOperator.Factory.class,
-                FilterOperator.FilterOperatorFactory.class,
-                ProjectOperator.ProjectOperatorFactory.class
-            )
+            contains(RowInTableLookupOperator.Factory.class, ColumnLoadOperator.Factory.class, ProjectOperator.ProjectOperatorFactory.class)
         );
     }
 
     public void testPlanHashJoinOneToOneHasDistinctByGuard() throws IOException {
-        // unique=true adds an OrdinalIntKeyFactory guard after the filter, keyed on the lookup ordinal
+        // unique=true adds an OrdinalIntKeyFactory guard after the join, keyed on the lookup ordinal
         // (unique per build row), independent of the join key types and count.
         assertThat(
             planHashJoinFactories(true),
             contains(
                 RowInTableLookupOperator.Factory.class,
                 ColumnLoadOperator.Factory.class,
-                FilterOperator.FilterOperatorFactory.class,
                 DistinctByOperator.OrdinalIntKeyFactory.class,
                 ProjectOperator.ProjectOperatorFactory.class
             )
@@ -2563,7 +2557,7 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
     }
 
     public void testHashJoinManyToOneGathersAndDropsMisses() throws IOException {
-        // group_left: many probe rows per build row; the miss (99) is dropped by the inner-join filter.
+        // group_left: many probe rows per build row; the inner join drops the miss (99) when it looks it up.
         List<Page> results = runHashJoin(
             hashJoinExec(false, new long[] { 10, 20, 10, 99, 30 }, new long[] { 10, 20, 30 }, new long[] { 100, 200, 300 })
         );
@@ -2724,6 +2718,27 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
     }
 
     /**
+     * An INNER join drops a probe row that matches nothing when it looks it up, so no operator expands it, loads its build values
+     * or filters it out later.
+     */
+    public void testRepeatedKeyInnerHashJoinDropsMissesInTheLookup() throws IOException {
+        HashJoin join = repeatedKeyHashJoin(JoinTypes.INNER, longs(1), longs(10), longs(1, 1), longs(100, 101));
+        var factories = planHashJoin(mapHashJoin(join)).driverFactories.get(0)
+            .driverSupplier()
+            .physicalOperation().intermediateOperatorFactories;
+        assertThat(
+            factories.stream().map(Object::getClass).toList(),
+            contains(
+                RowInTableLookupOperator.Factory.class,
+                MvExpandOperator.Factory.class,
+                ColumnLoadOperator.Factory.class,
+                ProjectOperator.ProjectOperatorFactory.class
+            )
+        );
+        assertThat(factories.getFirst().describe(), endsWith(", dropMisses=true]"));
+    }
+
+    /**
      * A probe row comes out once for each build row with its key. LEFT also keeps a probe row that matches nothing, with null
      * build values, and INNER drops it.
      */
@@ -2789,6 +2804,32 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
             rows.stream().map(row -> row.subList(1, 3)).toList(),
             equalTo(List.of(Arrays.asList(10L, null), List.of(20L, 100L), List.of(30L, 300L)))
         );
+        assertThat(
+            driverContext.warnings(),
+            contains(
+                "Line 1:1: evaluation of [join] failed, treating result as null. Only first 20 failures recorded.",
+                "Line 1:1: java.lang.IllegalArgumentException: JOIN encountered multi-value"
+            )
+        );
+    }
+
+    /**
+     * An INNER join drops a probe row with a multivalued key, which matches nothing, and still warns, as LEFT does.
+     */
+    public void testRepeatedKeyInnerHashJoinMultivaluedKeyMatchesNothing() throws IOException {
+        HashJoin join = repeatedKeyHashJoin(
+            JoinTypes.INNER,
+            longColumn(List.of(1L, 3L), 1L, 3L),
+            longs(10, 20, 30),
+            longColumn(1L, List.of(1L, 3L), 3L),
+            longs(100, 200, 300)
+        );
+        var blockFactory = TestBlockFactory.getNonBreakingInstance();
+        DriverContext driverContext = new DriverContext(blockFactory.bigArrays(), blockFactory, null);
+        List<List<Long>> rows = longRows(
+            runPlanned(planHashJoin(mapHashJoin(join)).driverFactories.get(0).driverSupplier().physicalOperation(), driverContext)
+        );
+        assertThat(rows, equalTo(List.of(List.of(1L, 20L, 100L), List.of(3L, 30L, 300L))));
         assertThat(
             driverContext.warnings(),
             contains(
@@ -2882,7 +2923,7 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
 
     /**
      * Builds the physical plan shape Mapper produces for HashJoin:
-     * LEFT HashJoin(lookup ordinal as added field) -> Filter(ordinal IS NOT NULL) -> [DistinctBy(ordinal) when unique] -> Project.
+     * INNER HashJoin(lookup ordinal as added field) -> [DistinctBy(ordinal) when unique] -> Project.
      */
     private PhysicalPlan hashJoinExec(boolean unique, long[] probeKeys, long[] buildKeys, long[] buildValues) {
         return hashJoinExec(unique, List.of(probeKeys), List.of(buildKeys), List.of(buildValues));

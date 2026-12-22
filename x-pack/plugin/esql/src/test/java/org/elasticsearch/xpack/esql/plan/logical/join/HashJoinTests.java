@@ -218,6 +218,7 @@ public class HashJoinTests extends ESTestCase {
             List.of(leftKey),
             List.of(rightKey),
             List.of(rightVal),
+            JoinTypes.LEFT,
             true
         );
         assertThat(hashJoinExec.output(), equalTo(hashJoin.output()));

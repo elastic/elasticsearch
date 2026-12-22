@@ -34,6 +34,8 @@ import org.elasticsearch.indices.breaker.CircuitBreakerService;
 import org.elasticsearch.indices.breaker.CircuitBreakerStats;
 import org.hamcrest.Matcher;
 
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.atomic.AtomicReference;
@@ -114,7 +116,9 @@ public class RowInTableLookupOperatorTests extends OperatorTestCase {
 
     @Override
     protected Matcher<String> expectedDescriptionOfSimple() {
-        return matchesRegex("RowInTableLookup\\[keys=\\[\\{name=foo, type=LONG, positions=4, size=\\d+b}], mapping=\\[0]]");
+        return matchesRegex(
+            "RowInTableLookup\\[keys=\\[\\{name=foo, type=LONG, positions=4, size=\\d+b}], mapping=\\[0], dropMisses=false]"
+        );
     }
 
     @Override
@@ -143,6 +147,134 @@ public class RowInTableLookupOperatorTests extends OperatorTestCase {
             )
         );
         assertSimpleOutput(runner.deepCopy(), results, 1, 2);
+    }
+
+    /**
+     * With {@code dropMisses}, a probe row that matches nothing isn't in the output, and a probe row keeps every build row it
+     * matches.
+     */
+    public void testDropMissesKeepsOnlyMatches() {
+        BlockFactory blockFactory = blockFactory();
+        DriverContext context = new DriverContext(blockFactory.bigArrays(), blockFactory, null);
+        try (LongBlock key = blockFactory.newLongArrayVector(new long[] { 7, 9, 7 }, 3).asBlock()) {
+            var factory = new RowInTableLookupOperator.Factory(
+                new RowInTableLookupOperator.Key[] { new RowInTableLookupOperator.Key("foo", key) },
+                new int[] { 0 },
+                true,
+                true,
+                new TestWarningsSource("join")
+            );
+            try (Operator operator = factory.get(context)) {
+                operator.addInput(new Page(blockFactory.newLongArrayVector(new long[] { 7, 3, 9, 4 }, 4).asBlock()));
+                try (Page output = operator.getOutput()) {
+                    assertThat(output.getPositionCount(), equalTo(2));
+                    LongBlock probe = output.getBlock(0);
+                    IntBlock matches = output.getBlock(1);
+                    assertThat(toJavaObject(probe, 0), equalTo(7L));
+                    assertThat(toJavaObject(matches, 0), equalTo(List.of(0, 2)));
+                    assertThat(toJavaObject(probe, 1), equalTo(9L));
+                    assertThat(toJavaObject(matches, 1), equalTo(1));
+                }
+                assertNull(operator.getOutput());
+            }
+        }
+    }
+
+    /**
+     * A page in which nothing matches gives no output, rather than an empty page, and the operator takes the next page.
+     */
+    public void testDropMissesSkipsPageWithoutMatches() {
+        BlockFactory blockFactory = blockFactory();
+        DriverContext context = new DriverContext(blockFactory.bigArrays(), blockFactory, null);
+        try (LongBlock key = blockFactory.newLongArrayVector(new long[] { 7, 9 }, 2).asBlock()) {
+            var factory = new RowInTableLookupOperator.Factory(
+                new RowInTableLookupOperator.Key[] { new RowInTableLookupOperator.Key("foo", key) },
+                new int[] { 0 },
+                false,
+                true,
+                null
+            );
+            try (Operator operator = factory.get(context)) {
+                operator.addInput(new Page(blockFactory.newLongArrayVector(new long[] { 3, 4 }, 2).asBlock()));
+                assertNull(operator.getOutput());
+                assertTrue(operator.needsInput());
+
+                operator.addInput(new Page(blockFactory.newLongArrayVector(new long[] { 9 }, 1).asBlock()));
+                try (Page output = operator.getOutput()) {
+                    assertThat(output.getPositionCount(), equalTo(1));
+                    assertThat(toJavaObject(output.getBlock(0), 0), equalTo(9L));
+                    assertThat(toJavaObject(output.getBlock(1), 0), equalTo(1));
+                }
+            }
+        }
+    }
+
+    /**
+     * A page in which every row matches comes out without a copy: the output reuses the probe page's blocks.
+     */
+    public void testDropMissesPassesThroughPageWhereEveryRowMatches() {
+        BlockFactory blockFactory = blockFactory();
+        DriverContext context = new DriverContext(blockFactory.bigArrays(), blockFactory, null);
+        try (LongBlock key = blockFactory.newLongArrayVector(new long[] { 7, 9, 7 }, 3).asBlock()) {
+            var factory = new RowInTableLookupOperator.Factory(
+                new RowInTableLookupOperator.Key[] { new RowInTableLookupOperator.Key("foo", key) },
+                new int[] { 0 },
+                true,
+                true,
+                new TestWarningsSource("join")
+            );
+            try (Operator operator = factory.get(context)) {
+                LongBlock probe = blockFactory.newLongArrayVector(new long[] { 9, 7 }, 2).asBlock();
+                operator.addInput(new Page(probe));
+                try (Page output = operator.getOutput()) {
+                    assertThat(output.getBlock(0), sameInstance(probe));
+                    IntBlock matches = output.getBlock(1);
+                    assertThat(toJavaObject(matches, 0), equalTo(1));
+                    assertThat(toJavaObject(matches, 1), equalTo(List.of(0, 2)));
+                }
+            }
+        }
+    }
+
+    /**
+     * A probe row with more matches than fit in one block of row indices splits the page. With {@code dropMisses}, each part
+     * keeps its matches, and a part that is all misses is skipped.
+     */
+    public void testDropMissesAcrossSplitPages() {
+        BlockFactory blockFactory = blockFactory();
+        DriverContext context = new DriverContext(blockFactory.bigArrays(), blockFactory, null);
+        // More row indices than fit in BlockFactory.DEFAULT_MAX_BLOCK_PRIMITIVE_ARRAY_SIZE (131,072 ints).
+        int repeats = 140_000;
+        long[] keys = new long[repeats];
+        Arrays.fill(keys, 1);
+        try (LongBlock key = blockFactory.newLongArrayVector(keys, repeats).asBlock()) {
+            var factory = new RowInTableLookupOperator.Factory(
+                new RowInTableLookupOperator.Key[] { new RowInTableLookupOperator.Key("foo", key) },
+                new int[] { 0 },
+                true,
+                true,
+                new TestWarningsSource("join")
+            );
+            try (Operator operator = factory.get(context)) {
+                // The lookup splits after row 0 and after row 2, so the last part holds only the miss in row 3.
+                operator.addInput(new Page(blockFactory.newLongArrayVector(new long[] { 1, 2, 1, 3 }, 4).asBlock()));
+                List<Integer> probeRowMatches = new ArrayList<>();
+                Page output;
+                while ((output = operator.getOutput()) != null) {
+                    try {
+                        IntBlock matches = output.getBlock(1);
+                        for (int p = 0; p < output.getPositionCount(); p++) {
+                            assertThat(toJavaObject(output.getBlock(0), p), equalTo(1L));
+                            probeRowMatches.add(matches.getValueCount(p));
+                        }
+                    } finally {
+                        output.releaseBlocks();
+                    }
+                }
+                assertThat(probeRowMatches, equalTo(List.of(repeats, repeats)));
+                assertTrue(operator.needsInput());
+            }
+        }
     }
 
     /**

@@ -972,12 +972,10 @@ public class LocalExecutionPlanner {
                 inferenceService,
                 inferenceId,
                 decision.inputFields().stream().map(Alias::name).toList(),
-                decision.inputFields().stream().map(Alias::dataType).toList(),
                 inputEvaluators,
                 decision.questions(),
                 decision.outputColumns(),
                 decision.timeout(),
-                QuerySettings.TIME_ZONE.get(configuration.resolvedSettings()),
                 decision.source(),
                 true
             ),

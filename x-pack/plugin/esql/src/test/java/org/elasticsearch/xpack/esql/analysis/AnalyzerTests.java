@@ -5346,20 +5346,23 @@ public class AnalyzerTests extends AnalyzerTestCase {
 
         Decision decision = as(as(plan, Limit.class).child(), Decision.class);
         assertThat(decision.inferenceId(), equalTo(string("decision-inference-id")));
-        assertThat(decision.inputFields().stream().map(f -> f.child().dataType()).toList(), contains(DataType.TEXT, DataType.INTEGER));
+        assertThat(decision.inputFields().stream().map(f -> f.child().dataType()).toList(), contains(DataType.TEXT, DataType.KEYWORD));
         List<String> output = Expressions.names(decision.output());
         assertThat(output.subList(output.size() - 3, output.size()), contains("fiction", "era", "era_confidence"));
     }
 
-    public void testResolveDecisionSingleNonStringInputIsConvertedToString() {
+    public void testResolveDecisionNonStringInputsAreConvertedToString() {
         assumeTrue("DECISION command required", EsqlCapabilities.Cap.DECISION_COMMAND.isEnabled());
-        LogicalPlan plan = decisionBooks().query("""
-            FROM books
-            | DECISION recent = PREDICATE("Is this recent?") ON year WITH { "inference_id" : "decision-inference-id" }
-            """);
+        for (String inputs : List.of("year", "title, year")) {
+            LogicalPlan plan = decisionBooks().query(
+                "FROM books | DECISION recent = PREDICATE(\"Is this recent?\") ON "
+                    + inputs
+                    + " WITH { \"inference_id\" : \"decision-inference-id\" }"
+            );
 
-        Decision decision = as(as(plan, Limit.class).child(), Decision.class);
-        as(decision.inputFields().getFirst().child(), ToString.class);
+            Decision decision = as(as(plan, Limit.class).child(), Decision.class);
+            as(decision.inputFields().getLast().child(), ToString.class);
+        }
     }
 
     public void testResolveDecisionInvalidTaskType() {

@@ -31,7 +31,6 @@ import org.elasticsearch.xpack.esql.plan.logical.inference.Decision;
 import org.hamcrest.Matcher;
 import org.junit.Before;
 
-import java.time.ZoneOffset;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -87,12 +86,10 @@ public class DecisionOperatorTests extends InferenceOperatorTestCase<DecisionRes
             service,
             SIMPLE_INFERENCE_ID,
             channels.stream().map(c -> "f" + c).toList(),
-            channels.stream().map(c -> DataType.KEYWORD).toList(),
             channels.stream().map(this::evaluatorFactory).toList(),
             QUESTIONS,
             columns(),
             null,
-            ZoneOffset.UTC,
             new Source(1, 1, "DECISION"),
             true
         );

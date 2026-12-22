@@ -18,12 +18,10 @@ import org.elasticsearch.xpack.core.inference.action.BaseInferenceActionRequest;
 import org.elasticsearch.xpack.core.inference.action.DecisionAction;
 import org.elasticsearch.xpack.core.inference.action.InferenceAction;
 import org.elasticsearch.xpack.esql.core.tree.Source;
-import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.inference.InferenceOperator;
 import org.elasticsearch.xpack.esql.inference.InferenceService;
 import org.elasticsearch.xpack.esql.plan.logical.inference.Decision;
 
-import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -71,12 +69,10 @@ public class DecisionOperator extends InferenceOperator {
         InferenceService inferenceService,
         String inferenceId,
         List<String> inputNames,
-        List<DataType> inputTypes,
         List<ExpressionEvaluator.Factory> inputEvaluatorFactories,
         DecisionQuestions questions,
         List<Decision.OutputColumn> columns,
         TimeValue timeout,
-        ZoneId zoneId,
         Source source,
         boolean tolerateFailures
     ) implements OperatorFactory {
@@ -98,7 +94,7 @@ public class DecisionOperator extends InferenceOperator {
                 Operator operator = new DecisionOperator(
                     driverContext,
                     inferenceService,
-                    new DecisionRequestIterator.Factory(inferenceId, taskSettings, timeout, inputNames, inputTypes, evaluators, zoneId),
+                    new DecisionRequestIterator.Factory(inferenceId, taskSettings, timeout, inputNames, evaluators),
                     columns,
                     source,
                     tolerateFailures

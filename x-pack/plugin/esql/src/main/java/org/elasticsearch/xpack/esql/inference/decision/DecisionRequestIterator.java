@@ -7,11 +7,9 @@
 
 package org.elasticsearch.xpack.esql.inference.decision;
 
-import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.xcontent.XContentHelper;
-import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.expression.ExpressionEvaluator;
@@ -21,22 +19,17 @@ import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.inference.DecisionQuestions;
 import org.elasticsearch.inference.DecisionRequest;
 import org.elasticsearch.inference.InferenceStringGroup;
-import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xcontent.json.JsonXContent;
 import org.elasticsearch.xpack.core.inference.InferenceContext;
 import org.elasticsearch.xpack.core.inference.action.DecisionAction;
-import org.elasticsearch.xpack.esql.action.ColumnInfoImpl;
-import org.elasticsearch.xpack.esql.action.PositionToXContent;
-import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.inference.InferenceOperator.BulkInferenceRequestItem;
 import org.elasticsearch.xpack.esql.inference.InferenceOperator.BulkInferenceRequestItemIterator;
 import org.elasticsearch.xpack.esql.inference.InputTextReader;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
-import java.time.ZoneId;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
@@ -147,43 +140,37 @@ class DecisionRequestIterator implements BulkInferenceRequestItemIterator {
 
     static class JsonInputReader implements InputReader {
         private final List<String> names;
-        private final Block[] blocks;
-        private final PositionToXContent[] writers;
+        private final InputTextReader[] readers;
+        private final int positionCount;
 
-        JsonInputReader(List<String> names, List<DataType> types, Block[] blocks, ZoneId zoneId) {
-            assert names.size() == blocks.length && types.size() == blocks.length;
+        JsonInputReader(List<String> names, BytesRefBlock[] blocks) {
+            assert names.size() == blocks.length;
             this.names = names;
-            this.blocks = blocks;
-            this.writers = new PositionToXContent[blocks.length];
+            this.readers = new InputTextReader[blocks.length];
             for (int i = 0; i < blocks.length; i++) {
-                writers[i] = PositionToXContent.positionToXContent(
-                    new ColumnInfoImpl(names.get(i), types.get(i), null),
-                    blocks[i],
-                    zoneId,
-                    new BytesRef()
-                );
+                readers[i] = new InputTextReader(blocks[i]);
             }
+            this.positionCount = blocks[0].getPositionCount();
         }
 
         @Override
         public int positionCount() {
-            return blocks[0].getPositionCount();
+            return positionCount;
         }
 
         @Override
         public String read(int position) {
             boolean allNull = true;
-            for (Block block : blocks) {
-                allNull &= block.isNull(position);
+            for (InputTextReader reader : readers) {
+                allNull &= reader.isNull(position);
             }
             if (allNull) {
                 return null;
             }
             try (XContentBuilder builder = JsonXContent.contentBuilder()) {
                 builder.startObject();
-                for (int i = 0; i < blocks.length; i++) {
-                    builder.field(names.get(i));
-                    writers[i].positionToXContent(builder, ToXContent.EMPTY_PARAMS, position);
+                for (int i = 0; i < readers.length; i++) {
+                    builder.field(names.get(i), readers[i].readText(position));
                 }
                 builder.endObject();
                 return Strings.toString(builder);
@@ -194,11 +181,7 @@ class DecisionRequestIterator implements BulkInferenceRequestItemIterator {
 
         @Override
         public void close() {
-            // may be released on another thread than the driver's
-            for (Block block : blocks) {
-                block.allowPassingToDifferentDriver();
-            }
-            Releasables.closeExpectNoException(blocks);
+            Releasables.closeExpectNoException(readers);
         }
     }
 
@@ -207,9 +190,7 @@ class DecisionRequestIterator implements BulkInferenceRequestItemIterator {
         Map<String, Object> taskSettings,
         TimeValue timeout,
         List<String> inputNames,
-        List<DataType> inputTypes,
-        List<ExpressionEvaluator> inputEvaluators,
-        ZoneId zoneId
+        List<ExpressionEvaluator> inputEvaluators
     ) implements BulkInferenceRequestItemIterator.Factory {
 
         @Override
@@ -221,13 +202,13 @@ class DecisionRequestIterator implements BulkInferenceRequestItemIterator {
             if (inputEvaluators.size() == 1) {
                 return new TextInputReader((BytesRefBlock) inputEvaluators.getFirst().eval(page));
             }
-            Block[] blocks = new Block[inputEvaluators.size()];
+            BytesRefBlock[] blocks = new BytesRefBlock[inputEvaluators.size()];
             boolean success = false;
             try {
                 for (int i = 0; i < blocks.length; i++) {
-                    blocks[i] = inputEvaluators.get(i).eval(page);
+                    blocks[i] = (BytesRefBlock) inputEvaluators.get(i).eval(page);
                 }
-                InputReader reader = new JsonInputReader(inputNames, inputTypes, blocks, zoneId);
+                InputReader reader = new JsonInputReader(inputNames, blocks);
                 success = true;
                 return reader;
             } finally {

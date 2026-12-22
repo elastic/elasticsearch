@@ -3392,21 +3392,20 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             };
         }
 
-        /** A single input is sent as text, so a non-string one is converted to a string. */
+        /** The inputs are sent as text, so a non-string one is converted to a string. */
         private LogicalPlan resolveDecision(
             Decision decision,
             List<Attribute> childrenOutput,
             AnalyzerContext context,
             boolean readChildren
         ) {
-            boolean single = decision.inputFields().size() == 1;
             List<Alias> newFields = new ArrayList<>(decision.inputFields().size());
             for (Alias field : decision.inputFields()) {
                 Alias resolved = (Alias) field.transformUp(
                     UnresolvedAttribute.class,
                     ua -> orChildRead(resolveAttribute(ua, childrenOutput), ua, childrenOutput, readChildren)
                 );
-                if (single && resolved.resolved() && DataType.isString(resolved.dataType()) == false) {
+                if (resolved.resolved() && DataType.isString(resolved.dataType()) == false) {
                     resolved = resolved.replaceChild(new ToString(resolved.child().source(), resolved.child(), context.configuration()));
                 }
                 newFields.add(resolved);

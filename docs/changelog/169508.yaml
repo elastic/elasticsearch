@@ -1,0 +1,5 @@
+area: Analysis
+issues: []
+pr: 169508
+summary: Validate content of files read by analysis
+type: bug

@@ -168,10 +168,11 @@ public class EsqlCCSUtils {
         for (Map.Entry<String, FieldCapabilitiesFailure> entry : unavailable.entrySet()) {
             String clusterAlias = entry.getKey();
             boolean skipUnavailable = execInfo.shouldSkipOnFailure(clusterAlias);
-            RemoteTransportException e = new RemoteTransportException(
-                Strings.format("Remote cluster [%s] (with setting skip_unavailable=%s) is not available", clusterAlias, skipUnavailable),
-                entry.getValue().getException()
-            );
+            // A query that writes with INTO skips no cluster, so the setting of the cluster does not say why it fails.
+            String message = execInfo.writesInto()
+                ? Strings.format("Remote cluster [%s] is not available, and INTO does not skip a remote cluster", clusterAlias)
+                : Strings.format("Remote cluster [%s] (with setting skip_unavailable=%s) is not available", clusterAlias, skipUnavailable);
+            RemoteTransportException e = new RemoteTransportException(message, entry.getValue().getException());
             if (skipUnavailable) {
                 markClusterWithFinalStateAndNoShards(execInfo, clusterAlias, EsqlExecutionInfo.Cluster.Status.SKIPPED, e);
             } else {

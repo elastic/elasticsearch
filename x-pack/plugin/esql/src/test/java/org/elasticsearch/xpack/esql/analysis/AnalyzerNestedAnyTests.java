@@ -8,7 +8,6 @@
 package org.elasticsearch.xpack.esql.analysis;
 
 import org.elasticsearch.TransportVersion;
-import org.elasticsearch.action.fieldcaps.FieldCapabilities;
 import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.esql.TestAnalyzer;
 import org.elasticsearch.xpack.esql.VersionMode;
@@ -47,7 +46,6 @@ import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.not;
-import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.startsWith;
 
 /**
@@ -193,14 +191,14 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
     }
 
     public void testMatchOnAKeywordChildSearchesTheChildField() {
-        NestedPredicate predicate = predicate(fullTextAnalyzer().query("FROM ne | WHERE NESTED_ANY(MATCH(items.sku, \"a\"))"));
+        NestedPredicate predicate = predicate(nestedAnalyzer().query("FROM ne | WHERE NESTED_ANY(MATCH(items.sku, \"a\"))"));
         Match match = as(predicate.body(), Match.class);
         assertThat(predicate.inputs(), contains(match.field()));
         assertThat(match.isRuntimeSearch(), is(false));
     }
 
     public void testMatchOnATextChildKeepsItsMapping() {
-        NestedPredicate predicate = predicate(fullTextAnalyzer().query("FROM ne_text | WHERE NESTED_ANY(MATCH(items.note, \"a\"))"));
+        NestedPredicate predicate = predicate(nestedAnalyzer().query("FROM ne_text | WHERE NESTED_ANY(MATCH(items.note, \"a\"))"));
         Match match = as(predicate.body(), Match.class);
         assertThat(predicate.inputs(), contains(match.field()));
         assertThat(as(as(match.field(), FieldAttribute.class).field(), TextEsField.class).analyzerName(), equalTo("standard"));
@@ -208,23 +206,21 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
     }
 
     public void testMatchPhraseOnATextChildSearchesTheChildField() {
-        NestedPredicate predicate = predicate(
-            fullTextAnalyzer().query("FROM ne_text | WHERE NESTED_ANY(MATCH_PHRASE(items.note, \"a b\"))")
-        );
+        NestedPredicate predicate = predicate(nestedAnalyzer().query("FROM ne_text | WHERE NESTED_ANY(MATCH_PHRASE(items.note, \"a b\"))"));
         MatchPhrase match = as(predicate.body(), MatchPhrase.class);
         assertThat(predicate.inputs(), contains(match.field()));
         assertThat(match.isRuntimeSearch(), is(false));
     }
 
     public void testMatchOperatorOnATextChildSearchesTheChildField() {
-        NestedPredicate predicate = predicate(fullTextAnalyzer().query("FROM ne_text | WHERE NESTED_ANY(items.note : \"a\")"));
+        NestedPredicate predicate = predicate(nestedAnalyzer().query("FROM ne_text | WHERE NESTED_ANY(items.note : \"a\")"));
         MatchOperator match = as(predicate.body(), MatchOperator.class);
         assertThat(predicate.inputs(), contains(match.field()));
         assertThat(match.isRuntimeSearch(), is(false));
     }
 
     public void testFullTextFunctionIsAcceptedBesideAndInsideBooleanOperators() {
-        LogicalPlan plan = fullTextAnalyzer().query(
+        LogicalPlan plan = nestedAnalyzer().query(
             "FROM ne_text | WHERE NESTED_ANY((MATCH(items.note, \"a\") OR NOT MATCH(items.note, \"b\")) AND items.note IS NOT NULL)"
         );
         List<Match> matches = new ArrayList<>();
@@ -240,19 +236,19 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
             "FROM ne_text | WHERE NESTED_ANY(CASE(MATCH(items.note, \"a\"), true, false))",
             "FROM ne_text | MV_EXPAND id | WHERE NESTED_ANY(MATCH(items.note, \"a\"))"
         )) {
-            assertThat(query, predicate(fullTextAnalyzer().query(query)).body().anyMatch(Match.class::isInstance), is(true));
+            assertThat(query, predicate(nestedAnalyzer().query(query)).body().anyMatch(Match.class::isInstance), is(true));
         }
     }
 
     public void testFullTextFunctionOutsideTheBodyIsStillCheckedInWhere() {
-        fullTextAnalyzer().error(
+        nestedAnalyzer().error(
             "FROM ne_text | WHERE COALESCE(MATCH(id, \"a\"), false) AND NESTED_ANY(MATCH(items.note, \"a\"))",
             containsString("[MATCH] function can't be used with COALESCE")
         );
     }
 
     public void testFullTextFunctionIsAcceptedInEval() {
-        LogicalPlan plan = fullTextAnalyzer().query("FROM ne_text | EVAL hit = NESTED_ANY(MATCH(items.note, \"a\")) | KEEP id, hit");
+        LogicalPlan plan = nestedAnalyzer().query("FROM ne_text | EVAL hit = NESTED_ANY(MATCH(items.note, \"a\")) | KEEP id, hit");
         assertThat(as(body(plan), Match.class).isRuntimeSearch(), is(false));
         assertThat(types(plan.output()), contains(DataType.KEYWORD, DataType.BOOLEAN));
     }
@@ -263,41 +259,41 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
             "FROM ne_text | WHERE NESTED_ANY(MATCH(items.gapped, \"a\"))",
             "FROM ne | WHERE NESTED_ANY(MATCH(items.qty, 1))"
         )) {
-            Match match = as(body(fullTextAnalyzer().query(query)), Match.class);
+            Match match = as(body(nestedAnalyzer().query(query)), Match.class);
             assertThat(query, match.isRuntimeSearch(), is(false));
         }
     }
 
     public void testFullTextFunctionOnAnExpressionOverAChildIsRejected() {
-        fullTextAnalyzer().error(
+        nestedAnalyzer().error(
             "FROM ne | WHERE NESTED_ANY(MATCH(TO_UPPER(items.sku), \"A\"))",
             containsString("NESTED_ANY can only search a field of the nested objects with [MATCH], not [TO_UPPER(items.sku)]")
         );
     }
 
     public void testQueryStringInTheBodyIsRejected() {
-        fullTextAnalyzer().error(
+        nestedAnalyzer().error(
             "FROM ne | WHERE NESTED_ANY(QSTR(\"items.sku:a\"))",
             containsString("NESTED_ANY allows MATCH, MATCH_PHRASE and the : operator as its only full-text functions")
         );
     }
 
     public void testKqlInTheBodyIsRejected() {
-        fullTextAnalyzer().error(
+        nestedAnalyzer().error(
             "FROM ne | WHERE NESTED_ANY(KQL(\"items.sku:a\"))",
             containsString("NESTED_ANY allows MATCH, MATCH_PHRASE and the : operator as its only full-text functions")
         );
     }
 
     public void testFullTextFunctionOnAParentFieldInTheBodyIsRejected() {
-        fullTextAnalyzer().error(
+        nestedAnalyzer().error(
             "FROM ne | WHERE NESTED_ANY(items.sku == \"a\" AND MATCH(id, \"1\"))",
             containsString("Field [id] is outside the nested scope")
         );
     }
 
     public void testFullTextFunctionOutsideTheBodyStillSearchesTheParentField() {
-        LogicalPlan plan = fullTextAnalyzer().query("FROM ne | WHERE MATCH(id, \"1\") AND NESTED_ANY(MATCH(items.sku, \"a\"))");
+        LogicalPlan plan = nestedAnalyzer().query("FROM ne | WHERE MATCH(id, \"1\") AND NESTED_ANY(MATCH(items.sku, \"a\"))");
         List<Match> matches = new ArrayList<>();
         plan.forEachExpressionDown(Match.class, matches::add);
         assertThat(matches.stream().map(match -> match.field().sourceText()).toList(), contains("id", "items.sku"));
@@ -429,24 +425,24 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
         assertThat(predicate.inputs(), hasSize(1));
     }
 
-    public void testEvalColumnNamedLikeAChildReplacesIt() {
-        nestedAnalyzer().error(
-            "FROM ne | EVAL items.sku = \"z\" | WHERE NESTED_ANY(items.sku == \"z\")",
-            containsString("NESTED_ANY cannot use [items.sku]: a column of that name replaces it here")
+    public void testEvalColumnNamedLikeAChildDoesNotReplaceIt() {
+        assertThat(
+            predicate(nestedAnalyzer().statement("FROM ne | EVAL items.sku = \"z\" | WHERE NESTED_ANY(items.sku == \"z\")")).path(),
+            equalTo("items")
         );
     }
 
-    public void testRenamedColumnNamedLikeAChildReplacesIt() {
-        nestedAnalyzer().error(
-            "FROM ne | RENAME id AS items.sku | WHERE NESTED_ANY(items.sku == \"a\")",
-            containsString("NESTED_ANY cannot use [items.sku]: a column of that name replaces it here")
+    public void testRenamedColumnNamedLikeAChildDoesNotReplaceIt() {
+        assertThat(
+            predicate(nestedAnalyzer().statement("FROM ne | RENAME id AS items.sku | WHERE NESTED_ANY(items.sku == \"a\")")).path(),
+            equalTo("items")
         );
     }
 
-    public void testEvalColumnNamedLikeAChildInTheEvalForm() {
-        nestedAnalyzer().error(
-            "FROM ne | EVAL items.qty = 1 | EVAL h = NESTED_ANY(items.qty > 0)",
-            containsString("NESTED_ANY cannot use [items.qty]: a column of that name replaces it here")
+    public void testEvalColumnNamedLikeAChildDoesNotReplaceItInTheEvalForm() {
+        assertThat(
+            predicate(nestedAnalyzer().statement("FROM ne | EVAL items.qty = 1 | EVAL h = NESTED_ANY(items.qty > 0) | KEEP id, h")).path(),
+            equalTo("items")
         );
     }
 
@@ -508,10 +504,11 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
         );
     }
 
-    public void testAssignmentEarlierInTheSameEvalReplacesTheChild() {
-        nestedAnalyzer().error(
-            "FROM ne | EVAL items.sku = \"z\", h = NESTED_ANY(items.sku == \"z\") | KEEP id, h",
-            containsString("NESTED_ANY cannot use [items.sku]: a column of that name replaces it here")
+    public void testAssignmentEarlierInTheSameEvalDoesNotReplaceTheChild() {
+        assertThat(
+            predicate(nestedAnalyzer().statement("FROM ne | EVAL items.sku = \"z\", h = NESTED_ANY(items.sku == \"z\") | KEEP id, h"))
+                .path(),
+            equalTo("items")
         );
     }
 
@@ -519,6 +516,21 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
         nestedAnalyzer().error(
             "FROM ne | EVAL items = 1, h = NESTED_ANY(items, true) | KEEP id, h",
             containsString("NESTED_ANY cannot use [items]: a column of that name replaces it here")
+        );
+    }
+
+    /** The copy is resolved before the unknown name in the body is reported, and still is the collection. */
+    public void testUnknownChildThroughACopyEarlierInTheSameEval() {
+        nestedAnalyzer().error(
+            "FROM ne | EVAL items = items, h = NESTED_ANY(items, items.nope > 1) | KEEP id, h",
+            containsString("Unknown column [items.nope]")
+        );
+    }
+
+    public void testCollectionWithADottedNameReadAsAValueIsRejected() {
+        nestedAnalyzer().error(
+            "FROM ne | EVAL items.sku = items | WHERE NESTED_ANY(items.sku, items.sku IS NOT NULL)",
+            containsString("NESTED_ANY requires a predicate over nested fields, not [items.sku]")
         );
     }
 
@@ -612,15 +624,6 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
         );
     }
 
-    public void testFullTextFunctionOnANodeThatOnlySupportsNestedPredicatesIsRejected() {
-        TransportVersion version = TransportVersionUtils.getPreviousVersion(NestedPredicate.FULL_TEXT);
-        nestedAnalyzer(version).error(
-            "FROM ne_text | WHERE NESTED_ANY(MATCH(items.note, \"a\"))",
-            containsString("NESTED_ANY requires all nodes to support full-text functions in its predicate")
-        );
-        assertThat(predicate(nestedAnalyzer(version).query("FROM ne | WHERE NESTED_ANY(items.sku == \"a\")")), notNullValue());
-    }
-
     public void testRuntimeFieldUnderThePathIsOutsideTheNestedScope() {
         nestedAnalyzer().error(
             "FROM ne_rt | WHERE NESTED_ANY(items.calc == 1)",
@@ -682,12 +685,13 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
         assertThat(disjunctions, is(empty()));
     }
 
-    public void testChildNameLoadedFromTheParentStillReplacesTheChild() {
+    public void testChildNameLoadedFromTheParentDoesNotReplaceTheChildInsideNestedAny() {
         for (String mode : List.of("load", "load_all")) {
-            nestedAnalyzer().statementError(
-                "SET unmapped_fields=\"" + mode + "\"; FROM ne | EVAL e = items.sku | WHERE NESTED_ANY(items.sku == \"a\") | KEEP id",
-                containsString("NESTED_ANY cannot use [items.sku]: a column of that name replaces it here")
+            LogicalPlan plan = nestedAnalyzer().statement(
+                "SET unmapped_fields=\"" + mode + "\"; FROM ne | EVAL e = items.sku | WHERE NESTED_ANY(items.sku == \"a\") | KEEP id"
             );
+            assertThat(mode, predicate(plan).path(), equalTo("items"));
+            assertThat(mode, predicate(plan).relativePaths(), equalTo(List.of("sku")));
         }
     }
 
@@ -698,10 +702,10 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
         assertThat(predicate(plan).relativePaths(), equalTo(List.of("sku")));
     }
 
-    public void testEvalStillReplacesANameThatIsAlsoARuntimeField() {
+    public void testAMemberThatIsARuntimeFieldInSomeIndicesIsRejectedWhateverTheColumnsAreCalled() {
         nestedAnalyzer().error(
             "FROM ne_rt_mix | EVAL items.calc = 1 | WHERE NESTED_ANY(items.calc == 1)",
-            containsString("NESTED_ANY cannot use [items.calc]: a column of that name replaces it here")
+            containsString("NESTED_ANY cannot read [items.calc]: it is a runtime field in some indices")
         );
     }
 
@@ -719,18 +723,11 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
         );
     }
 
-    public void testOlderNodeIsRejected() {
-        nestedAnalyzer(TransportVersionUtils.randomVersionNotSupporting(NestedPredicate.VERSION)).error(
+    public void testNodeWithoutTheNestedTypeIsRejected() {
+        nestedAnalyzer(TransportVersionUtils.randomVersionNotSupporting(DataType.DataTypesTransportVersions.ESQL_NESTED_DATA_TYPE)).error(
             "FROM ne | WHERE NESTED_ANY(items.sku == \"a\")",
-            containsString("NESTED_ANY requires all nodes to support nested predicates")
+            containsString("NESTED_ANY requires all nodes to support the nested type")
         );
-    }
-
-    public void testNodeThatDoesNotReportRuntimeFieldsStillRunsNestedAny() {
-        TransportVersion beforeRuntimeFields = TransportVersionUtils.getPreviousVersion(FieldCapabilities.FIELD_CAPS_RUNTIME_FIELD);
-        assumeTrue("nested predicates are older than runtime fields in field caps", beforeRuntimeFields.supports(NestedPredicate.VERSION));
-        LogicalPlan plan = nestedAnalyzer(beforeRuntimeFields).query("FROM ne | WHERE NESTED_ANY(items.sku == \"a\") | KEEP id");
-        assertThat(predicate(plan).path(), equalTo("items"));
     }
 
     public void testUndeclaredNameInsideTheBodyIsNotInScope() {
@@ -784,11 +781,7 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
     }
 
     private TestAnalyzer nestedAnalyzer() {
-        return nestedAnalyzer(minimumVersionAtLeast(NestedPredicate.VERSION));
-    }
-
-    private TestAnalyzer fullTextAnalyzer() {
-        return nestedAnalyzer(minimumVersionAtLeast(NestedPredicate.FULL_TEXT));
+        return nestedAnalyzer(minimumVersionAtLeast(DataType.DataTypesTransportVersions.ESQL_NESTED_DATA_TYPE));
     }
 
     private static TestAnalyzer nestedAnalyzer(TransportVersion minimumVersion) {

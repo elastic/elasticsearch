@@ -34,6 +34,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.regex.Matcher;
@@ -909,19 +910,40 @@ public abstract class CrossIndexModeGenerativeRestRunner extends GenerativeRestT
     /**
      * Canonical form of a {@code flattened} value: keys sorted, and every array sorted and
      * deduplicated, as flattened leaves are keywords (see {@link #SORTED_SET_BACKED_TYPES}). An array
-     * with one distinct value collapses to that value.
+     * with one distinct value collapses to that value. Nulls are dropped, as standard mode drops them
+     * from arrays; a key left without any value is dropped too.
      */
-    @SuppressWarnings("unchecked")
     static String canonicalFlattened(Object val) {
+        String canonical = canonicalFlattenedOrNull(val);
+        return canonical == null ? canonicalValue(null) : canonical;
+    }
+
+    /** Returns {@code null} when {@code val} holds no non-null value. */
+    @SuppressWarnings("unchecked")
+    private static String canonicalFlattenedOrNull(Object val) {
+        if (val == null) {
+            return null;
+        }
         if (val instanceof Map<?, ?> map) {
             Map<String, String> sorted = new TreeMap<>();
             for (Map.Entry<String, Object> e : ((Map<String, Object>) map).entrySet()) {
-                sorted.put(e.getKey(), canonicalFlattened(e.getValue()));
+                String canonical = canonicalFlattenedOrNull(e.getValue());
+                if (canonical != null) {
+                    sorted.put(e.getKey(), canonical);
+                }
             }
             return sorted.toString();
         }
         if (val instanceof List<?> list) {
-            List<String> distinct = list.stream().map(CrossIndexModeGenerativeRestRunner::canonicalFlattened).sorted().distinct().toList();
+            List<String> distinct = list.stream()
+                .map(CrossIndexModeGenerativeRestRunner::canonicalFlattenedOrNull)
+                .filter(Objects::nonNull)
+                .sorted()
+                .distinct()
+                .toList();
+            if (distinct.isEmpty()) {
+                return null;
+            }
             // Standard mode emits a scalar when one distinct value remains; columnar keeps the duplicate slots.
             return distinct.size() == 1 ? distinct.get(0) : distinct.toString();
         }

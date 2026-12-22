@@ -13,6 +13,8 @@ import org.elasticsearch.xcontent.json.JsonXContent;
 import org.elasticsearch.xpack.esql.generator.Column;
 
 import java.io.IOException;
+import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -155,9 +157,24 @@ public class CrossIndexModeGenerativeRestRunnerTests extends ESTestCase {
     // toCanonical — point and flattened columns are compared, not skipped
     // -----------------------------------------------------------------------
 
-    public void testGeoPointColumnCompared() {
-        List<Column> schema = List.of(new Column("loc", "geo_point", List.of()));
-        assertNotEquals(toCanonical(List.of(List.of("POINT (1.0 2.0)")), schema), toCanonical(List.of(List.of("POINT (1.0 3.0)")), schema));
+    public void testPointColumnsCompared() {
+        for (String type : List.of("geo_point", "cartesian_point")) {
+            List<Column> schema = List.of(new Column("loc", type, List.of()));
+            List<List<String>> ref = toCanonicalCells(List.of(List.of("POINT (1.0 2.0)")), schema);
+            List<List<String>> cand = toCanonicalCells(List.of(List.of("POINT (1.0 3.0)")), schema);
+            assertNotEquals(ref, cand);
+            assertFalse(type, rowsMatchWithinRoundingTolerance(ref, cand, schema));
+        }
+    }
+
+    public void testPointColumnsOnRoundingBoundaryMatch() {
+        for (String type : List.of("geo_point", "cartesian_point")) {
+            List<Column> schema = List.of(new Column("loc", type, List.of()));
+            List<List<String>> ref = toCanonicalCells(List.of(List.of("POINT (-99.8825 16.8636)")), schema);
+            List<List<String>> cand = toCanonicalCells(List.of(List.of("POINT (-99.88250002 16.86360001)")), schema);
+            assertNotEquals("precondition: exact canonical forms differ for " + type, ref, cand);
+            assertTrue(type, rowsMatchWithinRoundingTolerance(ref, cand, schema));
+        }
     }
 
     public void testFlattenedArrayOrderAndDuplicatesAbsorbed() {
@@ -171,6 +188,25 @@ public class CrossIndexModeGenerativeRestRunnerTests extends ESTestCase {
         List<Column> schema = List.of(new Column("f", "flattened", List.of()));
         List<List<Object>> standard = List.of(List.of(Map.of("k", "a")));
         List<List<Object>> columnar = List.of(List.of(Map.of("k", List.of("a", "a"))));
+        assertEquals(toCanonical(standard, schema), toCanonical(columnar, schema));
+    }
+
+    public void testFlattenedNullsInArraysDropped() {
+        List<Column> schema = List.of(new Column("f", "flattened", List.of()));
+        Map<String, Object> withNull = new HashMap<>();
+        withNull.put("k", Arrays.asList("a", null));
+        List<List<Object>> columnar = List.of(List.of(withNull));
+        List<List<Object>> standard = List.of(List.of(Map.of("k", "a")));
+        assertEquals(toCanonical(standard, schema), toCanonical(columnar, schema));
+    }
+
+    public void testFlattenedAllNullArrayDropsKey() {
+        List<Column> schema = List.of(new Column("f", "flattened", List.of()));
+        Map<String, Object> withNulls = new HashMap<>();
+        withNulls.put("k", Arrays.asList(null, null));
+        withNulls.put("other", "x");
+        List<List<Object>> columnar = List.of(List.of(withNulls));
+        List<List<Object>> standard = List.of(List.of(Map.of("other", "x")));
         assertEquals(toCanonical(standard, schema), toCanonical(columnar, schema));
     }
 

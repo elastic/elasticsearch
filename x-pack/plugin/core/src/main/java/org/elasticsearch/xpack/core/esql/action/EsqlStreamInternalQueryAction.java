@@ -18,7 +18,9 @@ import org.elasticsearch.action.ActionType;
  *   <li>Otherwise {@link EsqlStreamInternalQueryRequest#streamListener()} gets the header, the pages and the end of the stream.
  *       The {@code ActionListener} completes after the stream ends: after {@link EsqlStreamResponseListener#onComplete},
  *       {@link EsqlStreamResponseListener#onFailure} or {@link EsqlStreamResponseListener.Stream#cancel()}.
- *       The query releases its resources only then.</li>
+ *       The query releases its resources only then.
+ *       After {@link EsqlStreamResponseListener.Stream#cancel()}, the task of this action is not marked as cancelled.
+ *       It ends when the stream ends.</li>
  * </ul>
  */
 public class EsqlStreamInternalQueryAction extends ActionType<ActionResponse.Empty> {

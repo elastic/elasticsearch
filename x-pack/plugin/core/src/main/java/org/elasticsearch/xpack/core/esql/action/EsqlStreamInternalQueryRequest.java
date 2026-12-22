@@ -18,6 +18,7 @@ import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.xpack.core.esql.action.EsqlQueryRequestBuilder.EsqlQueryParam;
+import org.elasticsearch.xpack.core.esql.action.EsqlQueryRequestBuilder.ExecutionMetadata;
 
 import java.io.IOException;
 import java.time.ZoneId;
@@ -31,6 +32,9 @@ public final class EsqlStreamInternalQueryRequest extends ActionRequest implemen
     private final QueryBuilder filter;
     private final List<EsqlQueryParam> params;
     private final ZoneId timeZone;
+    private final boolean allowPartialResults;
+    private final ExecutionMetadata executionMetadata;
+    private final String projectRouting;
     private final EsqlStreamResponseListener streamListener;
 
     public EsqlStreamInternalQueryRequest(
@@ -38,12 +42,18 @@ public final class EsqlStreamInternalQueryRequest extends ActionRequest implemen
         @Nullable QueryBuilder filter,
         List<EsqlQueryParam> params,
         @Nullable ZoneId timeZone,
+        boolean allowPartialResults,
+        ExecutionMetadata executionMetadata,
+        @Nullable String projectRouting,
         EsqlStreamResponseListener streamListener
     ) {
         this.query = Objects.requireNonNull(query, "query");
         this.filter = filter;
         this.params = Objects.requireNonNull(params, "params");
         this.timeZone = timeZone;
+        this.allowPartialResults = allowPartialResults;
+        this.executionMetadata = Objects.requireNonNull(executionMetadata, "executionMetadata");
+        this.projectRouting = projectRouting;
         this.streamListener = Objects.requireNonNull(streamListener, "streamListener");
     }
 
@@ -63,6 +73,19 @@ public final class EsqlStreamInternalQueryRequest extends ActionRequest implemen
     @Nullable
     public ZoneId timeZone() {
         return timeZone;
+    }
+
+    public boolean allowPartialResults() {
+        return allowPartialResults;
+    }
+
+    public ExecutionMetadata executionMetadata() {
+        return executionMetadata;
+    }
+
+    @Nullable
+    public String projectRouting() {
+        return projectRouting;
     }
 
     public EsqlStreamResponseListener streamListener() {

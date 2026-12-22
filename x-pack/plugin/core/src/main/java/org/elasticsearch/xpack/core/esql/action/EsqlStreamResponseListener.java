@@ -39,11 +39,12 @@ public interface EsqlStreamResponseListener {
     /**
      * Called one time, after the last page. This call also needs demand.
      * Thus the listener must request pages until it gets this call or {@link #onFailure}.
+     * This method must not throw an exception. The stream is complete, so {@link Stream#fail} has no effect here.
      */
     void onComplete(Footer footer);
 
     /**
-     * Called one time when the stream fails after {@link #onStarted}.
+     * Called one time when the stream fails after {@link #onStarted}. This method must not throw an exception.
      *
      * @param footer the summary of the query until the failure, or {@code null} if there is none
      */

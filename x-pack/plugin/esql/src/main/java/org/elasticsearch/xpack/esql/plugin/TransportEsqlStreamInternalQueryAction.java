@@ -16,6 +16,7 @@ import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.injection.guice.Inject;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.transport.TransportService;
+import org.elasticsearch.xpack.core.esql.action.EsqlQueryRequestBuilder.ExecutionMetadata;
 import org.elasticsearch.xpack.core.esql.action.EsqlStreamInternalQueryAction;
 import org.elasticsearch.xpack.core.esql.action.EsqlStreamInternalQueryRequest;
 import org.elasticsearch.xpack.esql.action.EsqlQueryRequest;
@@ -44,6 +45,12 @@ public class TransportEsqlStreamInternalQueryAction extends TransportAction<Esql
         esqlRequest.params(EsqlQueryRequestBuilder.toQueryParams(request.params()));
         if (request.timeZone() != null) {
             esqlRequest.set(QuerySettings.TIME_ZONE, request.timeZone());
+        }
+        esqlRequest.allowPartialResults(request.allowPartialResults());
+        esqlRequest.includeCCSMetadata(request.executionMetadata() == ExecutionMetadata.CCS_ONLY ? Boolean.TRUE : null);
+        esqlRequest.includeExecutionMetadata(request.executionMetadata() == ExecutionMetadata.ALWAYS ? Boolean.TRUE : null);
+        if (request.projectRouting() != null) {
+            esqlRequest.set(QuerySettings.PROJECT_ROUTING, request.projectRouting());
         }
         EsqlStreamQueryRequest streamRequest = new EsqlStreamQueryRequest(
             esqlRequest,

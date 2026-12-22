@@ -19,10 +19,15 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 
+/**
+ * Lets an {@link EsqlStreamResponseListener} from x-pack core read an ES|QL stream.
+ * It converts the pages to values, so plugins that cannot depend on ES|QL can read them.
+ */
 public final class EsqlStreamListenerAdapter implements EsqlStreamListener {
 
     private final EsqlStreamResponseListener delegate;
     private volatile boolean started;
+    private volatile EsqlStreamSubscription subscription;
     private volatile List<DataType> dataTypes;
     private volatile ZoneId zoneId;
 
@@ -32,6 +37,7 @@ public final class EsqlStreamListenerAdapter implements EsqlStreamListener {
 
     @Override
     public void onStart(StreamHeader header, EsqlStreamSubscription subscription) {
+        this.subscription = subscription;
         dataTypes = header.columns().stream().map(ColumnInfoImpl::type).toList();
         zoneId = header.zoneId();
         started = true;
@@ -57,6 +63,8 @@ public final class EsqlStreamListenerAdapter implements EsqlStreamListener {
     public void onNext(StreamedQueryStats stats, Page page) {
         try (PageReader reader = new PageReader(dataTypes, zoneId, page)) {
             delegate.onPage(reader);
+        } catch (Exception e) {
+            subscription.fail(e);
         }
     }
 

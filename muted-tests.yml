@@ -574,3 +574,8 @@ tests:
   - :x-pack:plugin:esql:compute:test
   method: testBytesRefPromotionClosesOriginBeforeWorkersConsume
   issue: https://github.com/elastic/elasticsearch/issues/171366
+- class: org.elasticsearch.index.reindex.ReindexClientYamlTestSuiteIT
+  tasks:
+  - :modules:reindex:yamlRestCompatTest
+  method: test {yaml=reindex/40_versioning/Scripted deletes honor external versioning}
+  issue: https://github.com/elastic/elasticsearch/issues/171469

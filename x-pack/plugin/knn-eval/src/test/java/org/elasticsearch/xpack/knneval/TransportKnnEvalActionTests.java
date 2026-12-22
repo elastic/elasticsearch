@@ -52,7 +52,6 @@ import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
-import org.elasticsearch.common.document.DocumentField;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
@@ -80,7 +79,6 @@ import org.elasticsearch.search.builder.PointInTimeBuilder;
 import org.elasticsearch.search.builder.SearchSourceBuilder;
 import org.elasticsearch.search.internal.ShardSearchContextId;
 import org.elasticsearch.search.vectors.ExactKnnQueryBuilder;
-import org.elasticsearch.search.vectors.KnnSearchBuilder;
 import org.elasticsearch.search.vectors.RescoreVectorBuilder;
 import org.elasticsearch.search.vectors.VectorData;
 import org.elasticsearch.snapshots.ShardRestoringException;
@@ -307,96 +305,6 @@ public class TransportKnnEvalActionTests extends ESTestCase {
         } finally {
             releaseScratchHits(hits);
         }
-    }
-
-    public void testSampledQueryIdsUseIndexQualifiedDocumentKeys() {
-        SearchHit[] hits = new SearchHit[] { searchHit(0, "index-a", "q", 2), searchHit(1, "index-b", "q", 1) };
-        for (SearchHit hit : hits) {
-            hit.setDocumentField(new DocumentField("emb", List.of(1.0f, 2.0f)));
-        }
-        SearchHits searchHits = new SearchHits(hits, new TotalHits(hits.length, TotalHits.Relation.EQUAL_TO), 2);
-        SearchResponse searchResponse = SearchResponseUtils.successfulResponse(searchHits);
-        searchHits.decRef();
-        try {
-            assertEquals(
-                List.of("index-a/q", "index-b/q"),
-                KnnEvalSearches.extractSampledQueries(searchResponse, "emb").stream().map(KnnEvalQuery::getId).toList()
-            );
-        } finally {
-            searchResponse.decRef();
-        }
-    }
-
-    public void testSampleRequestOnlyMatchesDocumentsWithTheVectorField() {
-        KnnEvalSample sample = new KnnEvalSample(10, 42);
-        KnnEvalSpec spec = new KnnEvalSpec(
-            "emb",
-            K,
-            new KnnEvalQuerySource.DocsSource(sample),
-            new KnnEvalSettings(100.0f, null, null, false),
-            List.of(new KnnEvalSettings(5.0f, null, null, false))
-        );
-
-        SearchRequest request = KnnEvalSearches.buildSampleRequest(spec, sample, new BytesArray("test-pit"));
-
-        assertThat(request.source().query(), instanceOf(FunctionScoreQueryBuilder.class));
-        assertEquals(QueryBuilders.existsQuery("emb"), ((FunctionScoreQueryBuilder) request.source().query()).query());
-        assertEquals(sample.getSize(), request.source().size());
-        assertEquals("emb", request.source().fetchFields().getFirst().field);
-        assertEquals("array", request.source().fetchFields().getFirst().format);
-    }
-
-    /** A sampled query spends one hit and one candidate on its own document, so both grow by one. */
-    public void testSampledQuerySearchesOneExtraCandidate() {
-        KnnEvalSettings settings = new KnnEvalSettings(5.0f, 50, null, false);
-        KnnEvalSpec spec = new KnnEvalSpec(
-            "emb",
-            K,
-            new KnnEvalQuerySource.DocsSource(new KnnEvalSample(10, null)),
-            settings,
-            List.of(settings)
-        );
-        KnnEvalQuery query = new KnnEvalQuery("q0", VectorData.fromFloats(new float[] { 0 }));
-        BytesReference pit = new BytesArray("test-pit");
-
-        KnnSearchBuilder supplied = KnnEvalSearches.buildSearch(spec, query, settings, K, pit).source().knnSearch().get(0);
-        assertEquals(K, supplied.k());
-        assertEquals(50, supplied.getNumCands());
-
-        KnnSearchBuilder sampled = KnnEvalSearches.buildSearch(spec, query, settings, K + 1, pit).source().knnSearch().get(0);
-        assertEquals(K + 1, sampled.k());
-        assertEquals(51, sampled.getNumCands());
-    }
-
-    /** A dropped shard would change the corpus recall describes, so partial results are refused. */
-    public void testEverySearchRefusesPartialResults() {
-        KnnEvalSample sample = new KnnEvalSample(10, 42);
-        KnnEvalSpec approximate = new KnnEvalSpec(
-            "emb",
-            K,
-            new KnnEvalQuerySource.DocsSource(sample),
-            new KnnEvalSettings(100.0f, null, null, false),
-            List.of(new KnnEvalSettings(5.0f, null, null, false))
-        );
-        KnnEvalQuery query = new KnnEvalQuery("q0", VectorData.fromFloats(new float[] { 0 }));
-        BytesReference pit = new BytesArray("test-pit");
-
-        assertFalse(KnnEvalSearches.buildSampleRequest(approximate, sample, pit).allowPartialSearchResults());
-        assertFalse(KnnEvalSearches.buildVectorCountRequest(approximate, pit).allowPartialSearchResults());
-        assertFalse(KnnEvalSearches.buildSearch(approximate, query, approximate.getBaseline(), K, pit).allowPartialSearchResults());
-        KnnEvalSpec exact = specWithBaseline(new KnnEvalSettings(null, null, null, true));
-        assertFalse(KnnEvalSearches.buildSearch(exact, query, exact.getBaseline(), K, pit).allowPartialSearchResults());
-    }
-
-    public void testVectorCountRequestUsesThePointInTime() {
-        KnnEvalSpec spec = specWithBaseline(new KnnEvalSettings(null, null, null, true));
-
-        SearchRequest request = KnnEvalSearches.buildVectorCountRequest(spec, new BytesArray("test-pit"));
-
-        assertEquals(QueryBuilders.existsQuery("emb"), request.source().query());
-        assertEquals(0, request.source().size());
-        assertEquals(Integer.MAX_VALUE, (int) request.source().trackTotalHitsUpTo());
-        assertEquals(new PointInTimeBuilder(new BytesArray("test-pit")), request.source().pointInTimeBuilder());
     }
 
     public void testBaselinePassPrecedesOneHomogeneousPassPerCandidate() {

@@ -10,8 +10,13 @@ package org.elasticsearch.xpack.knneval;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
+import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.index.query.QueryBuilder;
+import org.elasticsearch.index.query.QueryBuilders;
+import org.elasticsearch.search.SearchModule;
 import org.elasticsearch.search.vectors.VectorData;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xcontent.NamedXContentRegistry;
 import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentFactory;
@@ -30,7 +35,14 @@ import static org.hamcrest.Matchers.instanceOf;
 
 public class KnnEvalSpecTests extends ESTestCase {
 
-    static final NamedWriteableRegistry NAMED_WRITEABLE_REGISTRY = new NamedWriteableRegistry(List.of());
+    static final NamedWriteableRegistry NAMED_WRITEABLE_REGISTRY = new NamedWriteableRegistry(
+        new SearchModule(Settings.EMPTY, List.of()).getNamedWriteables()
+    );
+
+    @Override
+    protected NamedXContentRegistry xContentRegistry() {
+        return new NamedXContentRegistry(new SearchModule(Settings.EMPTY, List.of()).getNamedXContents());
+    }
 
     static KnnEvalSettings createTestSettings() {
         return new KnnEvalSettings(
@@ -84,7 +96,8 @@ public class KnnEvalSpecTests extends ESTestCase {
         KnnEvalSettings baseline = randomBoolean() ? new KnnEvalSettings(null, null, null, true) : createTestSettings();
         // exact requires the opt-in; non-exact may carry it
         boolean allowExactBaseline = baseline.isExact() || randomBoolean();
-        return new KnnEvalSpec(randomAlphaOfLengthBetween(1, 10), k, querySource, baseline, candidates, allowExactBaseline);
+        QueryBuilder filter = randomBoolean() ? null : QueryBuilders.termQuery(randomAlphaOfLength(5), randomAlphaOfLength(5));
+        return new KnnEvalSpec(randomAlphaOfLengthBetween(1, 10), k, querySource, baseline, candidates, allowExactBaseline, filter);
     }
 
     public void testXContentRoundtrip() throws IOException {
@@ -106,7 +119,7 @@ public class KnnEvalSpecTests extends ESTestCase {
         assertEquals(original.hashCode(), deserialized.hashCode());
     }
 
-    public void testEqualsAndHash() throws IOException {
+    public void testEqualsAndHash() {
         checkEqualsAndHashCode(createTestItem(), KnnEvalSpecTests::copy, KnnEvalSpecTests::mutateTestItem);
     }
 
@@ -121,8 +134,9 @@ public class KnnEvalSpecTests extends ESTestCase {
         KnnEvalSettings baseline = original.getBaseline();
         List<KnnEvalSettings> candidates = new ArrayList<>(original.getKnnSettings());
         boolean allowExactBaseline = original.isAllowExactBaseline();
+        QueryBuilder filter = original.getFilter();
 
-        switch (randomIntBetween(0, 4)) {
+        switch (randomIntBetween(0, 5)) {
             case 0 -> field = field + "_mutated";
             case 1 -> k = k + 1;
             case 2 -> {
@@ -151,9 +165,10 @@ public class KnnEvalSpecTests extends ESTestCase {
                     allowExactBaseline = allowExactBaseline == false;
                 }
             }
+            case 5 -> filter = filter == null ? QueryBuilders.termQuery("mutated", "value") : null;
             default -> throw new AssertionError("unreachable");
         }
-        return new KnnEvalSpec(field, k, querySource, baseline, candidates, allowExactBaseline);
+        return new KnnEvalSpec(field, k, querySource, baseline, candidates, allowExactBaseline, filter);
     }
 
     public void testExactBaselineRequiresOptIn() {
@@ -187,6 +202,23 @@ public class KnnEvalSpecTests extends ESTestCase {
             // the parser wraps the constructor's exception
             assertThat(e.getCause(), instanceOf(IllegalArgumentException.class));
             assertThat(e.getCause().getMessage(), containsString("[allow_exact_baseline]"));
+        }
+    }
+
+    public void testFilterIsParsed() throws IOException {
+        String body = """
+            {"field": "emb", "k": 10, "query_source": {"from": "docs", "size": 10},
+             "filter": {"term": {"tenant": "acme"}}, "knn_settings": [{"visit_percentage": 5}]}""";
+        try (XContentParser parser = createParser(JsonXContent.jsonXContent, body)) {
+            assertEquals(QueryBuilders.termQuery("tenant", "acme"), KnnEvalSpec.parse(parser).getFilter());
+        }
+    }
+
+    public void testFilterIsOptional() throws IOException {
+        String body = """
+            {"field": "emb", "k": 10, "query_source": {"from": "docs", "size": 10}, "knn_settings": [{"visit_percentage": 5}]}""";
+        try (XContentParser parser = createParser(JsonXContent.jsonXContent, body)) {
+            assertNull(KnnEvalSpec.parse(parser).getFilter());
         }
     }
 

@@ -43,9 +43,7 @@ final class KnnEvalSearches {
             // a seeded random_score needs a field; _seq_no is unique per shard document
             randomScore.seed(sample.getSeed()).setField(SeqNoFieldMapper.NAME);
         }
-        SearchSourceBuilder source = new SearchSourceBuilder().query(
-            QueryBuilders.functionScoreQuery(QueryBuilders.existsQuery(spec.getField()), randomScore)
-        )
+        SearchSourceBuilder source = new SearchSourceBuilder().query(QueryBuilders.functionScoreQuery(vectorDocsQuery(spec), randomScore))
             .size(sample.getSize())
             .fetchSource(false)
             .fetchField(new FieldAndFormat(spec.getField(), "array", null))
@@ -53,8 +51,14 @@ final class KnnEvalSearches {
         return searchRequest(source);
     }
 
+    /** The documents a search can return: those with a vector, within the filter if there is one. */
+    private static QueryBuilder vectorDocsQuery(KnnEvalSpec spec) {
+        QueryBuilder exists = QueryBuilders.existsQuery(spec.getField());
+        return spec.getFilter() == null ? exists : QueryBuilders.boolQuery().filter(exists).filter(spec.getFilter());
+    }
+
     static SearchRequest buildVectorCountRequest(KnnEvalSpec spec, BytesReference pointInTimeId) {
-        SearchSourceBuilder source = new SearchSourceBuilder().query(QueryBuilders.existsQuery(spec.getField()))
+        SearchSourceBuilder source = new SearchSourceBuilder().query(vectorDocsQuery(spec))
             .size(0)
             .trackTotalHits(true)
             .fetchSource(false)
@@ -140,6 +144,9 @@ final class KnnEvalSearches {
             .rescoreVectorBuilder(
                 knnSettings.getRescoreOversample() == null ? null : new RescoreVectorBuilder(knnSettings.getRescoreOversample())
             );
+        if (spec.getFilter() != null) {
+            knnSearch.addFilterQueries(List.of(spec.getFilter()));
+        }
         // knn section, not the knn query: only the dfs path records vector_operations_count, hence profile(true)
         // build(size) applies the query form's 1.5 * k num_candidates default
         SearchSourceBuilder source = new SearchSourceBuilder().knnSearch(List.of(knnSearch.build(searchSize)))
@@ -157,6 +164,8 @@ final class KnnEvalSearches {
 
     /** Brute-force full-precision query, even if the mapping disables rescoring. */
     private static QueryBuilder exactQuery(KnnEvalSpec spec, KnnEvalQuery query) {
-        return new ExactKnnQueryBuilder(query.getQueryVector(), spec.getField(), null, EXACT_SCORING_OVERSAMPLE);
+        QueryBuilder exact = new ExactKnnQueryBuilder(query.getQueryVector(), spec.getField(), null, EXACT_SCORING_OVERSAMPLE);
+        // the filter only restricts the documents scored, so scores stay the exact similarity
+        return spec.getFilter() == null ? exact : QueryBuilders.boolQuery().must(exact).filter(spec.getFilter());
     }
 }

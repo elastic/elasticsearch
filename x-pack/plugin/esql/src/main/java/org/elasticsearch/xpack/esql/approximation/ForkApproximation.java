@@ -49,7 +49,7 @@ public final class ForkApproximation implements ApproximationDriver {
         branches = new ArrayList<>();
         for (LogicalPlan child : mergePlans.getFirst().children()) {
             ApproximationVerifier.QueryProperties branchProperties = queryProperties.forkBranchProperties().get(branches.size());
-            branches.add(branchProperties != null ? new Approximation(child, branchProperties, settings) : null);
+            branches.add(branchProperties != null ? new Approximation(child, branchProperties, settings, true) : null);
         }
         sourceCountDone = false;
     }
@@ -105,8 +105,8 @@ public final class ForkApproximation implements ApproximationDriver {
         return substitution;
     }
 
-    private static UnaryOperator<LogicalPlan> andThenSubstitute(UnaryOperator<LogicalPlan> first, double sampleProbability, int branch) {
-        return plan -> SampleProbability.substituteInForkBranch(first.apply(plan), sampleProbability, branch);
+    private UnaryOperator<LogicalPlan> andThenSubstitute(UnaryOperator<LogicalPlan> first, double sampleProbability, int branch) {
+        return plan -> branches.get(branch).substitute(first.apply(plan), sampleProbability);
     }
 
     /**

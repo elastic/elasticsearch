@@ -20,6 +20,7 @@ import org.elasticsearch.xpack.esql.expression.function.scalar.approximate.Confi
 import org.elasticsearch.xpack.esql.expression.function.scalar.conditional.Case;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.MergePlan;
 import org.elasticsearch.xpack.esql.plan.logical.SampledAggregate;
 import org.elasticsearch.xpack.esql.plan.logical.SampledTimeSeriesAggregate;
 import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesAggregate;
@@ -58,7 +59,7 @@ public class SampleProbabilityTests extends ApproximationTestCase {
         assertThat(confidenceIntervals, greaterThan(0));
         double probability = randomDoubleBetween(1e-6, 1.0, true);
 
-        plan = SampleProbability.substitute(plan, probability);
+        plan = SampleProbability.substitute(plan, sampleProbability(plan), probability, false);
 
         assertThat(count(plan, SampleProbability.PlaceHolder.class), equalTo(0));
         assertThat(plan, hasPlan(SampledAggregate.class, withProbability(probability), withAggs(Sum.class)));
@@ -76,7 +77,7 @@ public class SampleProbabilityTests extends ApproximationTestCase {
         assertThat(confidenceIntervals, greaterThan(0));
         assertThat(bucketColumns(plan), not(empty()));
 
-        plan = SampleProbability.substitute(plan, 1.0);
+        plan = SampleProbability.substitute(plan, sampleProbability(plan), 1.0, false);
 
         assertThat(count(plan, SampleProbability.PlaceHolder.class), equalTo(0));
         assertThat(plan, not(hasPlan(SampledAggregate.class)));
@@ -95,7 +96,7 @@ public class SampleProbabilityTests extends ApproximationTestCase {
         LogicalPlan plan = approximationPlan("TS k8s | STATS SUM(RATE(network.total_bytes_in))");
         assertThat(plan, hasPlan(SampledTimeSeriesAggregate.class));
 
-        plan = SampleProbability.substitute(plan, 1.0);
+        plan = SampleProbability.substitute(plan, sampleProbability(plan), 1.0, false);
 
         assertThat(count(plan, SampleProbability.PlaceHolder.class), equalTo(0));
         assertThat(plan, not(hasPlan(SampledTimeSeriesAggregate.class)));
@@ -103,8 +104,12 @@ public class SampleProbabilityTests extends ApproximationTestCase {
         assertThat(count(plan, ConfidenceInterval.class), equalTo(0));
     }
 
+    private static Expression sampleProbability(LogicalPlan plan) {
+        return plan.collect(SampledAggregate.class).getFirst().sampleProbability();
+    }
+
     /**
-     * Each fork branch gets its own probability, and only the given branch is substituted. A branch without sampling
+     * Each fork branch gets its own probability, and only the given placeholder is substituted. A branch without sampling
      * becomes exact, and a branch with sampling stays approximate.
      */
     public void testSubstituteInForkBranch() {
@@ -113,15 +118,16 @@ public class SampleProbabilityTests extends ApproximationTestCase {
             "FROM test | FORK (WHERE emp_no > 42 | STATS SUM(emp_no)) (WHERE emp_no <= 42 | STATS STD_DEV(emp_no))"
         );
         double probability = randomDoubleBetween(1e-6, 1.0, true);
+        List<LogicalPlan> placeHolderBranches = plan.collect(MergePlan.class).getFirst().children();
 
-        plan = SampleProbability.substituteInForkBranch(plan, 1.0, 0);
+        plan = SampleProbability.substitute(plan, sampleProbability(placeHolderBranches.get(0)), 1.0, true);
 
         assertThat(plan, hasPlan(Aggregate.class, withAggs(Sum.class)));
         assertThat(plan, not(hasPlan(SampledAggregate.class, withAggs(Sum.class))));
         assertThat(plan, hasPlan(SampledAggregate.class, withAggs(StdDev.class)));
         assertThat(count(plan, SampleProbability.PlaceHolder.class), greaterThan(0));
 
-        plan = SampleProbability.substituteInForkBranch(plan, probability, 1);
+        plan = SampleProbability.substitute(plan, sampleProbability(placeHolderBranches.get(1)), probability, true);
 
         assertThat(count(plan, SampleProbability.PlaceHolder.class), equalTo(0));
         assertThat(plan, hasPlan(Aggregate.class, withAggs(Sum.class)));

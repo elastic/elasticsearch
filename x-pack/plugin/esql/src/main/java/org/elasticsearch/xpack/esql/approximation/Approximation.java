@@ -129,6 +129,7 @@ public class Approximation implements ApproximationDriver {
 
     private final LogicalPlan logicalPlan;
     private final ApproximationVerifier.QueryProperties queryProperties;
+    private final boolean isForkBranch;
     private final int sampleRowCount;
     private final double maxSampleProbability;
 
@@ -137,8 +138,14 @@ public class Approximation implements ApproximationDriver {
     private final SetOnce<Long> sourceRowCount;
     private final SetOnce<Double> minSampleProbability;
 
-    Approximation(LogicalPlan logicalPlan, ApproximationVerifier.QueryProperties queryProperties, ApproximationSettings settings) {
+    Approximation(
+        LogicalPlan logicalPlan,
+        ApproximationVerifier.QueryProperties queryProperties,
+        ApproximationSettings settings,
+        boolean isForkBranch
+    ) {
         this.queryProperties = queryProperties;
+        this.isForkBranch = isForkBranch;
 
         // The right side of an INLINE STATS join aggregates the left side, and runs as a subplan.
         // That subplan is the plan to count the rows of.
@@ -195,7 +202,21 @@ public class Approximation implements ApproximationDriver {
         if (p == null) {
             return UnaryOperator.identity();
         }
-        return plan -> SampleProbability.substitute(plan, p);
+        return plan -> substitute(plan, p);
+    }
+
+    /**
+     * Replaces sample probability placeholders in the given plan by the sample probability.
+     * <p>
+     * Only the placeholders of the approximation driven by this instance are replaced.
+     * Without a FORK, that's the full query, and with a FORK that's one branch of it
+     * (leaving the placeholders of the other branches untouched).
+     */
+    LogicalPlan substitute(LogicalPlan plan, double sampleProbability) {
+        for (SampledAggregate aggregate : logicalPlan.collect(SampledAggregate.class)) {
+            plan = SampleProbability.substitute(plan, aggregate.sampleProbability(), sampleProbability, isForkBranch);
+        }
+        return plan;
     }
 
     /**

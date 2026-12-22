@@ -31,7 +31,7 @@ public interface ApproximationDriver {
             TransportVersion.current()
         );
         if (queryProperties.forkBranchProperties() == null) {
-            return new Approximation(logicalPlan, queryProperties, settings);
+            return new Approximation(logicalPlan, queryProperties, settings, false);
         } else {
             return new ForkApproximation(logicalPlan, queryProperties, settings);
         }

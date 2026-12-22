@@ -171,7 +171,9 @@ public class Into extends UnaryPlan
         return leaf instanceof Row || leaf instanceof ShowInfo
         // Analysis generates it, for example when a PROMQL expression is constant, so it is not a source the user named.
             || leaf instanceof LocalRelation
-            || (leaf instanceof EsRelation relation && LOCAL_ONLY.containsAll(relation.originalIndices().keySet()));
+            || (leaf instanceof EsRelation relation && LOCAL_ONLY.containsAll(relation.originalIndices().keySet()))
+            // A dataset. Its fragment runs on nodes of this cluster, which write to the destination as they do for an index.
+            || leaf instanceof ExternalRelation;
     }
 
     @Override

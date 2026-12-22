@@ -8,12 +8,14 @@
 package org.elasticsearch.xpack.esql.plugin;
 
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
+import org.elasticsearch.xpack.esql.plan.logical.Into;
 import org.elasticsearch.xpack.esql.plan.logical.LimitBy;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.TopN;
 import org.elasticsearch.xpack.esql.plan.logical.TopNBy;
 import org.elasticsearch.xpack.esql.plan.physical.AggregateExec;
 import org.elasticsearch.xpack.esql.plan.physical.FragmentExec;
+import org.elasticsearch.xpack.esql.plan.physical.IntoExec;
 import org.elasticsearch.xpack.esql.plan.physical.LimitByExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 import org.elasticsearch.xpack.esql.plan.physical.TopNByExec;
@@ -33,7 +35,8 @@ public interface ExternalDistributionStrategy {
      * Whether the plan contains an operator that cannot simply be replicated across parallel scan drivers, because
      * each driver would run it over its own slice of the input and emit its own result: an aggregation would produce
      * one row per driver instead of one merged row, and a {@code TopN} / {@code TopNBy} / {@code LimitBy} its own
-     * slice per driver. Such a plan needs a gather boundary above the scan.
+     * slice per driver. So would an {@code INTO}, whose drivers each write their slice and report it in a row of statistics
+     * that one driver has to merge. Such a plan needs a gather boundary above the scan.
      *
      * <p>Looks at both physical nodes and the logical plan inside a {@link FragmentExec}: a UNION leaf still holds
      * a pushed-down aggregation as a logical {@link Aggregate} in the fragment, and collapsing that leaf's exchange
@@ -68,7 +71,11 @@ public interface ExternalDistributionStrategy {
     }
 
     private static boolean isPerDriverUnsafePhysical(PhysicalPlan node) {
-        return node instanceof AggregateExec || node instanceof TopNExec || node instanceof TopNByExec || node instanceof LimitByExec;
+        return node instanceof AggregateExec
+            || node instanceof TopNExec
+            || node instanceof TopNByExec
+            || node instanceof LimitByExec
+            || node instanceof IntoExec;
     }
 
     private static boolean fragmentHoldsPerDriverUnsafeLogical(FragmentExec fragment) {
@@ -76,6 +83,10 @@ public interface ExternalDistributionStrategy {
     }
 
     private static boolean isPerDriverUnsafeLogical(LogicalPlan node) {
-        return node instanceof Aggregate || node instanceof TopN || node instanceof TopNBy || node instanceof LimitBy;
+        return node instanceof Aggregate
+            || node instanceof TopN
+            || node instanceof TopNBy
+            || node instanceof LimitBy
+            || node instanceof Into;
     }
 }

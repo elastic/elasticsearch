@@ -157,7 +157,7 @@ public class IntoAnalysisTests extends AnalyzerTestCase {
             .error("FROM remote:employees | DESCRIBE | INTO dst", containsString(error));
     }
 
-    public void testExternalSourceIsRejected() {
+    public void testExternalSourceIsAnEligibleSource() {
         Attribute year = new ReferenceAttribute(Source.EMPTY, "year", DataType.INTEGER);
         List<Attribute> output = List.of(year);
         String location = "s3://bucket/data.parquet";
@@ -165,7 +165,7 @@ public class IntoAnalysisTests extends AnalyzerTestCase {
         var external = new ExternalRelation(Source.EMPTY, location, metadata, output, FileList.UNRESOLVED, Map.of());
         Failures failures = new Failures();
         new Into(Source.EMPTY, external, "dst", IntoOptions.DEFAULT).postAnalysisVerification(failures);
-        assertThat(failures.failures().stream().map(Failure::message).toList(), equalTo(List.of(Into.UNSUPPORTED_SOURCE)));
+        assertThat(failures.failures().stream().map(Failure::message).toList(), equalTo(List.of()));
     }
 
     public void testPromqlThatBecomesALocalRelationIsAnEligibleSource() {

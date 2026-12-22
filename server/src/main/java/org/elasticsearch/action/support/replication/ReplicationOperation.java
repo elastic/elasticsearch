@@ -19,7 +19,7 @@ import org.elasticsearch.action.support.ActiveShardCount;
 import org.elasticsearch.action.support.RefCountingListener;
 import org.elasticsearch.action.support.RetryableAction;
 import org.elasticsearch.action.support.TransportActions;
-import org.elasticsearch.action.support.replication.PendingReplicationActions.PrimaryClosedException;
+import org.elasticsearch.action.support.replication.PendingReplicationActions.ReplicationCancelledByPrimaryCloseException;
 import org.elasticsearch.cluster.action.shard.NoLongerPrimaryShardException;
 import org.elasticsearch.cluster.routing.IndexShardRoutingTable;
 import org.elasticsearch.cluster.routing.ShardRouting;
@@ -316,9 +316,9 @@ public class ReplicationOperation<
                         ),
                         replicaException
                     );
-                    // Closing the primary cancels in-flight replica requests, which isn't the replica's fault, so retry rather than mark it
-                    // stale.
-                    if (replicaException instanceof PrimaryClosedException) {
+                    // Closing the primary cancels in-flight replica requests, which isn't the replica's fault, so the operation retries on
+                    // the primary rather than marking the replica stale.
+                    if (replicaException instanceof ReplicationCancelledByPrimaryCloseException) {
                         replicationPendingActionListener.onFailure(
                             new RetryOnPrimaryException(
                                 shard.shardId(),

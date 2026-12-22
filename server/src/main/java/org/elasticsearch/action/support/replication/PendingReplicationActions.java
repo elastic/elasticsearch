@@ -42,19 +42,22 @@ public class PendingReplicationActions implements Consumer<ReplicationGroup>, Re
         Set<RetryableAction<?>> ongoingActionsOnNode = onGoingReplicationActions.get(allocationId);
         if (ongoingActionsOnNode != null) {
             ongoingActionsOnNode.add(replicationAction);
-            // close() can snapshot the actions before this add and clear the map after the re-check, so also check primaryClosed.
-            // Cancelling twice is harmless.
             if (primaryClosed || onGoingReplicationActions.containsKey(allocationId) == false) {
-                replicationAction.cancel(untrackedReplicaFailure());
+                replicationAction.cancel(cancellationFailure());
             }
         } else {
-            replicationAction.cancel(untrackedReplicaFailure());
+            replicationAction.cancel(cancellationFailure());
         }
     }
 
-    private Exception untrackedReplicaFailure() {
+    /**
+     * Returns the failure for a replica request that can no longer be served, which is a
+     * {@link ReplicationCancelledByPrimaryCloseException} once the primary has closed, and otherwise an {@link IndexShardClosedException}
+     * because the replica left the replication group or the shard closed.
+     */
+    private Exception cancellationFailure() {
         if (primaryClosed) {
-            return new PrimaryClosedException(shardId);
+            return new ReplicationCancelledByPrimaryCloseException(shardId);
         }
         return new IndexShardClosedException(
             shardId,
@@ -88,7 +91,6 @@ public class PendingReplicationActions implements Consumer<ReplicationGroup>, Re
 
     // Visible for testing
     synchronized void acceptNewTrackedAllocationIds(Set<String> trackedAllocationIds) {
-        // Re-creating entries after close() cleared the map would leave later requests registered but never cancelled.
         if (primaryClosed) {
             return;
         }
@@ -107,12 +109,11 @@ public class PendingReplicationActions implements Consumer<ReplicationGroup>, Re
 
     @Override
     public synchronized void close() {
-        // Set before the map is cleared, so an addPendingAction that finds its entry gone also sees the close.
         primaryClosed = true;
         final List<RetryableAction<?>> toCancel = onGoingReplicationActions.values().stream().flatMap(Collection::stream).toList();
         onGoingReplicationActions.clear();
 
-        cancelActions(toCancel, () -> new PrimaryClosedException(shardId));
+        cancelActions(toCancel, () -> new ReplicationCancelledByPrimaryCloseException(shardId));
     }
 
     private void cancelActions(List<RetryableAction<?>> toCancel, Supplier<Exception> cancellation) {
@@ -122,12 +123,12 @@ public class PendingReplicationActions implements Consumer<ReplicationGroup>, Re
     }
 
     /**
-     * Created only when {@link #close()} cancels a replica request, and read by {@code ReplicationOperation}. It is deliberately not an
-     * {@code ElasticsearchException}, so it needs no registration.
+     * Fails a replica request that's cancelled because the primary shard closed, so {@code ReplicationOperation} can retry on the primary
+     * instead of failing the replica.
      */
-    static final class PrimaryClosedException extends Exception {
-        PrimaryClosedException(ShardId shardId) {
-            super("Primary closed [" + shardId + "]");
+    static final class ReplicationCancelledByPrimaryCloseException extends Exception {
+        ReplicationCancelledByPrimaryCloseException(ShardId shardId) {
+            super("Replication cancelled because the primary closed [" + shardId + "]");
         }
     }
 }

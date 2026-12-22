@@ -11,8 +11,12 @@ import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xcontent.json.JsonXContent;
 import org.elasticsearch.xpack.esql.generator.Column;
+import org.elasticsearch.xpack.esql.generator.QueryExecuted;
+import org.elasticsearch.xpack.esql.generator.command.CommandGenerator.CommandDescription;
 
 import java.io.IOException;
+import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -25,6 +29,7 @@ import static org.elasticsearch.xpack.esql.qa.rest.generative.CrossIndexModeGene
 import static org.elasticsearch.xpack.esql.qa.rest.generative.CrossIndexModeGenerativeRestRunner.rowsMatchWithinRoundingTolerance;
 import static org.elasticsearch.xpack.esql.qa.rest.generative.CrossIndexModeGenerativeRestRunner.toCanonical;
 import static org.elasticsearch.xpack.esql.qa.rest.generative.CrossIndexModeGenerativeRestRunner.toCanonicalCells;
+import static org.elasticsearch.xpack.esql.qa.rest.generative.CrossIndexModeGenerativeRestRunner.updateDeterminismGate;
 import static org.elasticsearch.xpack.esql.qa.rest.generative.CrossIndexModeGenerativeRestRunner.withoutMappingParams;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
@@ -152,15 +157,67 @@ public class CrossIndexModeGenerativeRestRunnerTests extends ESTestCase {
     }
 
     // -----------------------------------------------------------------------
-    // toCanonical — SKIP_VALUE_COLUMN_TYPES placeholder
+    // toCanonical — point and flattened columns are compared, not skipped
     // -----------------------------------------------------------------------
 
-    /** geo_point columns are replaced by "~" regardless of value. */
-    public void testGeoPointColumnSkipped() {
-        List<Column> schema = List.of(new Column("loc", "geo_point", List.of()));
-        List<List<Object>> rows = List.of(List.of("POINT (1.0 2.0)"));
-        List<String> canon = toCanonical(rows, schema);
-        assertEquals(List.of("~"), canon);
+    public void testPointColumnsCompared() {
+        for (String type : List.of("geo_point", "cartesian_point")) {
+            List<Column> schema = List.of(new Column("loc", type, List.of()));
+            List<List<String>> ref = toCanonicalCells(List.of(List.of("POINT (1.0 2.0)")), schema);
+            List<List<String>> cand = toCanonicalCells(List.of(List.of("POINT (1.0 3.0)")), schema);
+            assertNotEquals(ref, cand);
+            assertFalse(type, rowsMatchWithinRoundingTolerance(ref, cand, schema));
+        }
+    }
+
+    public void testPointColumnsOnRoundingBoundaryMatch() {
+        for (String type : List.of("geo_point", "cartesian_point")) {
+            List<Column> schema = List.of(new Column("loc", type, List.of()));
+            List<List<String>> ref = toCanonicalCells(List.of(List.of("POINT (-99.8825 16.8636)")), schema);
+            List<List<String>> cand = toCanonicalCells(List.of(List.of("POINT (-99.88250002 16.86360001)")), schema);
+            assertNotEquals("precondition: exact canonical forms differ for " + type, ref, cand);
+            assertTrue(type, rowsMatchWithinRoundingTolerance(ref, cand, schema));
+        }
+    }
+
+    public void testFlattenedArrayOrderAndDuplicatesAbsorbed() {
+        List<Column> schema = List.of(new Column("f", "flattened", List.of()));
+        List<List<Object>> standard = List.of(List.of(Map.of("host", Map.of("ip", List.of("a", "b")))));
+        List<List<Object>> columnar = List.of(List.of(Map.of("host", Map.of("ip", List.of("b", "a", "a")))));
+        assertEquals(toCanonical(standard, schema), toCanonical(columnar, schema));
+    }
+
+    public void testFlattenedScalarEqualsDuplicateArray() {
+        List<Column> schema = List.of(new Column("f", "flattened", List.of()));
+        List<List<Object>> standard = List.of(List.of(Map.of("k", "a")));
+        List<List<Object>> columnar = List.of(List.of(Map.of("k", List.of("a", "a"))));
+        assertEquals(toCanonical(standard, schema), toCanonical(columnar, schema));
+    }
+
+    public void testFlattenedNullsInArraysDropped() {
+        List<Column> schema = List.of(new Column("f", "flattened", List.of()));
+        Map<String, Object> withNull = new HashMap<>();
+        withNull.put("k", Arrays.asList("a", null));
+        List<List<Object>> columnar = List.of(List.of(withNull));
+        List<List<Object>> standard = List.of(List.of(Map.of("k", "a")));
+        assertEquals(toCanonical(standard, schema), toCanonical(columnar, schema));
+    }
+
+    public void testFlattenedAllNullArrayDropsKey() {
+        List<Column> schema = List.of(new Column("f", "flattened", List.of()));
+        Map<String, Object> withNulls = new HashMap<>();
+        withNulls.put("k", Arrays.asList(null, null));
+        withNulls.put("other", "x");
+        List<List<Object>> columnar = List.of(List.of(withNulls));
+        List<List<Object>> standard = List.of(List.of(Map.of("other", "x")));
+        assertEquals(toCanonical(standard, schema), toCanonical(columnar, schema));
+    }
+
+    public void testFlattenedDifferentValueDetected() {
+        List<Column> schema = List.of(new Column("f", "flattened", List.of()));
+        List<List<Object>> ref = List.of(List.of(Map.of("host", Map.of("ip", List.of("a", "b")))));
+        List<List<Object>> cand = List.of(List.of(Map.of("host", Map.of("ip", List.of("a", "c")))));
+        assertNotEquals(toCanonical(ref, schema), toCanonical(cand, schema));
     }
 
     // -----------------------------------------------------------------------
@@ -430,5 +487,56 @@ public class CrossIndexModeGenerativeRestRunnerTests extends ESTestCase {
                 )
             )
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // updateDeterminismGate — MV-order gates depend on multi-value input
+    // -----------------------------------------------------------------------
+
+    private static final List<List<Object>> SINGLE_VALUE_ROWS = List.of(List.of(1, "a"), List.of(2, "b"));
+    private static final List<List<Object>> MULTI_VALUE_ROWS = List.of(List.of(List.of(1, 2), "a"), List.of(3, "b"));
+
+    private static boolean gateStaysOpen(String commandName, String command, List<List<Object>> previousRows) {
+        QueryExecuted previous = new QueryExecuted("FROM idx", 0, List.of(), previousRows, null);
+        QueryExecuted current = new QueryExecuted("FROM idx" + command, 1, List.of(), previousRows, null);
+        CommandDescription description = new CommandDescription(commandName, null, command, Map.of());
+        return updateDeterminismGate(true, description, current, previous);
+    }
+
+    public void testMvFirstGateDependsOnMultiValueInput() {
+        assertTrue(gateStaysOpen("eval", " | EVAL x = MV_FIRST(a)", SINGLE_VALUE_ROWS));
+        assertFalse(gateStaysOpen("eval", " | EVAL x = MV_FIRST(a)", MULTI_VALUE_ROWS));
+    }
+
+    public void testLeastGateDependsOnMultiValueInput() {
+        assertTrue(gateStaysOpen("eval", " | EVAL x = LEAST(a, b)", SINGLE_VALUE_ROWS));
+        assertFalse(gateStaysOpen("eval", " | EVAL x = LEAST(a, b)", MULTI_VALUE_ROWS));
+    }
+
+    public void testDedupGateDependsOnMultiValueInput() {
+        assertTrue(gateStaysOpen("dedup", " | DEDUP a", SINGLE_VALUE_ROWS));
+        assertFalse(gateStaysOpen("dedup", " | DEDUP a", MULTI_VALUE_ROWS));
+    }
+
+    public void testFlattenedArrayCountsAsMultiValueInput() {
+        List<List<Object>> flattenedWithArray = List.of(List.of(Map.of("ip", List.of("b", "a"))));
+        List<List<Object>> flattenedScalar = List.of(List.of(Map.of("ip", "a")));
+        assertFalse(gateStaysOpen("dedup", " | DEDUP f", flattenedWithArray));
+        assertTrue(gateStaysOpen("dedup", " | DEDUP f", flattenedScalar));
+    }
+
+    public void testMissingPreviousResultCountsAsMultiValueInput() {
+        CommandDescription description = new CommandDescription("eval", null, " | EVAL x = MV_FIRST(a)", Map.of());
+        QueryExecuted current = new QueryExecuted("FROM idx", 0, List.of(), SINGLE_VALUE_ROWS, null);
+        assertFalse(updateDeterminismGate(true, description, current, null));
+    }
+
+    public void testValuesWithMvFunctionClosesGateOnSingleValueInput() {
+        assertFalse(gateStaysOpen("stats", " | STATS x = MV_FIRST(VALUES(a))", SINGLE_VALUE_ROWS));
+    }
+
+    public void testFirstAggregateClosesGateOnSingleValueInput() {
+        assertFalse(gateStaysOpen("stats", " | STATS f = first(a, ts)", SINGLE_VALUE_ROWS));
+        assertFalse(gateStaysOpen("stats", " | STATS f = first(mv_first(a), ts)", SINGLE_VALUE_ROWS));
     }
 }

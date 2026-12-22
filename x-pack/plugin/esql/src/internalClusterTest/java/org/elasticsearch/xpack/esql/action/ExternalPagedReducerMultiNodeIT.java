@@ -7,7 +7,6 @@
 
 package org.elasticsearch.xpack.esql.action;
 
-import org.elasticsearch.Build;
 import org.elasticsearch.ElasticsearchTimeoutException;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.TransportVersion;
@@ -39,6 +38,7 @@ import org.elasticsearch.transport.TransportRequestOptions;
 import org.elasticsearch.transport.TransportResponse;
 import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.xpack.esql.datasource.csv.CsvDataSourcePlugin;
+import org.elasticsearch.xpack.esql.datasource.parquet.ParquetDataSourcePlugin;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceSettings;
 import org.elasticsearch.xpack.esql.plugin.ComputeService;
 import org.elasticsearch.xpack.esql.plugin.NextExternalSplitsRequest;
@@ -87,7 +87,7 @@ public class ExternalPagedReducerMultiNodeIT extends AbstractExternalDataSourceI
 
     @Override
     protected Collection<Class<? extends Plugin>> formatPlugins() {
-        return List.of(CsvDataSourcePlugin.class);
+        return List.of(CsvDataSourcePlugin.class, ParquetDataSourcePlugin.class);
     }
 
     @Override
@@ -125,7 +125,6 @@ public class ExternalPagedReducerMultiNodeIT extends AbstractExternalDataSourceI
     }
 
     public void testThreeNodePullWhilePageTwoParked() throws Exception {
-        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
         String dataset = registerCsvDataset("pull_parked", FILES, ROWS_PER_FILE, 3);
         String coordinator = coordinatorNode();
 
@@ -157,6 +156,8 @@ public class ExternalPagedReducerMultiNodeIT extends AbstractExternalDataSourceI
                 pagedRows = getValuesList(response);
                 assertThat(CountingStorageProvider.listingPages(), greaterThan(1L));
                 profile = response.getExecutionInfo().queryProfile();
+                assertEquals(EsqlQueryProfile.ExternalListingMode.PAGED_BROKER, profile.externalListingMode());
+                assertThat(profile.externalListingRefillPages(), greaterThan(0));
                 Set<String> workerNodes = externalScanNodeNames(response);
                 assertThat("all 3 data nodes should participate in multi-node paged STATS", workerNodes.size(), equalTo(3));
             }
@@ -172,6 +173,9 @@ public class ExternalPagedReducerMultiNodeIT extends AbstractExternalDataSourceI
         try (EsqlQueryResponse eager = queryWithProfile(coordinator, q, eagerPragmas())) {
             assertThat(pagedRows, equalTo(getValuesList(eager)));
             EsqlQueryProfile eagerProfile = eager.getExecutionInfo().queryProfile();
+            assertEquals(EsqlQueryProfile.ExternalListingMode.EAGER, eagerProfile.externalListingMode());
+            assertEquals(0, eagerProfile.externalListingRefillPages());
+            assertEquals(0, eagerProfile.externalListingEmptyWaits());
             assertThat(profile.filesScanned(), equalTo(eagerProfile.filesScanned()));
             assertThat(profile.splitsScanned(), equalTo(eagerProfile.splitsScanned()));
             assertThat(profile.bytesPlanned(), equalTo(eagerProfile.bytesPlanned()));
@@ -179,7 +183,6 @@ public class ExternalPagedReducerMultiNodeIT extends AbstractExternalDataSourceI
     }
 
     public void testHighCardinalityStatsBySinglePartialFlushPerWorker() throws Exception {
-        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
         String dataset = registerCsvDataset("high_card_stats_by", FILES, 10, 50);
         String coordinator = coordinatorNode();
 
@@ -201,7 +204,6 @@ public class ExternalPagedReducerMultiNodeIT extends AbstractExternalDataSourceI
     }
 
     public void testLimitByMultiNodeEqualsEager() throws Exception {
-        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
         String dataset = registerCsvDataset("limit_by_multi", FILES, ROWS_PER_FILE, 3);
         String coordinator = coordinatorNode();
 
@@ -227,7 +229,6 @@ public class ExternalPagedReducerMultiNodeIT extends AbstractExternalDataSourceI
      * 3 data nodes and matches eager results with zero leaked breaker bytes.
      */
     public void testExceedingMaxDiscoveredFilesFailsEagerAndSucceedsMultiNodePaged() throws Exception {
-        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
         int totalFiles = 12;
         String dataset = registerCsvDataset("max_discovered_multi", totalFiles, ROWS_PER_FILE, 3);
         String coordinator = coordinatorNode();
@@ -276,7 +277,6 @@ public class ExternalPagedReducerMultiNodeIT extends AbstractExternalDataSourceI
      * finish with exact parity against eager discovery and zero leaked breaker bytes.
      */
     public void testRecursiveGlobMultiNodePagedRespectsMaxDiscoveredFiles() throws Exception {
-        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
         String dataset = registerRecursiveCsvDataset("recursive_max_discovered_multi", 4, 3, ROWS_PER_FILE, 3);
         String coordinator = coordinatorNode();
         awaitRequestBreakerZero(coordinator);
@@ -326,7 +326,6 @@ public class ExternalPagedReducerMultiNodeIT extends AbstractExternalDataSourceI
      * RPCs immediately with {@link TaskCancelledException}, closes the broker, and leaks zero tasks or breaker bytes.
      */
     public void testCancelMidPullDoesNotLeak() throws Exception {
-        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
         String dataset = registerCsvDataset("cancel_mid_pull", FILES, ROWS_PER_FILE, 3);
         String coordinator = coordinatorNode();
         awaitRequestBreakerZero(coordinator);
@@ -425,7 +424,6 @@ public class ExternalPagedReducerMultiNodeIT extends AbstractExternalDataSourceI
      * fails only that pull RPC immediately while Page 2 LIST and the real query complete cleanly.
      */
     public void testCancelSingleParkedPullTaskLeavesSharedRefillAlive() throws Exception {
-        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
         String dataset = registerCsvDataset("cancel_single_pull", FILES, ROWS_PER_FILE, 3);
         String coordinator = coordinatorNode();
         String worker = pickNonCoordinatorNonMaster(internalCluster().getNodeNames(), coordinator);
@@ -523,23 +521,317 @@ public class ExternalPagedReducerMultiNodeIT extends AbstractExternalDataSourceI
         }
     }
 
-    public void testTopNStaysEagerOnMultiNode() throws Exception {
-        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
-        String dataset = registerCsvDataset("topn_eager_multi", FILES, ROWS_PER_FILE, 3);
+    public void testTopNMultiNodeEqualsEager() throws Exception {
+        String dataset = registerCsvDataset("topn_paged_multi", FILES, ROWS_PER_FILE, 3);
         String coordinator = coordinatorNode();
+        awaitRequestBreakerZero(coordinator);
 
-        String q = "FROM " + dataset + " | SORT id | LIMIT 5";
-        CountingStorageProvider.reset();
-        CountingStorageProvider.listPageSize(PAGE_SIZE);
-        List<List<Object>> topNRows;
-        try (EsqlQueryResponse response = queryWithProfile(coordinator, q, pagedReducers(1))) {
-            topNRows = getValuesList(response);
-            assertThat("multi-node TopN must stay eager (0 listObjectsPage calls)", CountingStorageProvider.listingPages(), equalTo(0L));
-            assertThat("cold eager TopN must still list via listObjects", CountingStorageProvider.listingPasses(), greaterThan(0L));
+        List<String> queries = List.of(
+            "FROM " + dataset + " | SORT id | LIMIT 5",
+            "FROM " + dataset + " | SORT id DESC | LIMIT 5",
+            "FROM " + dataset + " | SORT id | LIMIT 100",
+            "FROM " + dataset + " | WHERE id < 0 | SORT id | LIMIT 5",
+            // Ties on grp broken deterministically by secondary sort key id DESC.
+            "FROM " + dataset + " | SORT grp, id DESC | LIMIT 7"
+        );
+        for (int i = 0; i < queries.size(); i++) {
+            String q = queries.get(i);
+            CountingStorageProvider.reset();
+            CountingStorageProvider.listPageSize(PAGE_SIZE);
+            List<List<Object>> pagedRows;
+            try (EsqlQueryResponse response = queryWithProfile(coordinator, q, pagedReducers(1))) {
+                pagedRows = getValuesList(response);
+                if (i == 0) {
+                    assertThat(
+                        "cold multi-node TopN must page listings for [" + q + "]",
+                        CountingStorageProvider.listingPages(),
+                        equalTo((long) FILES / PAGE_SIZE)
+                    );
+                } else {
+                    assertThat(
+                        "warm repeat TopN must pay 0 LIST passes for [" + q + "]",
+                        CountingStorageProvider.listingPasses(),
+                        equalTo(0L)
+                    );
+                    assertThat(
+                        "warm repeat TopN must pay 0 LIST pages for [" + q + "]",
+                        CountingStorageProvider.listingPages(),
+                        equalTo(0L)
+                    );
+                }
+                assertThat(
+                    "all 3 data nodes should participate in multi-node paged TopN for [" + q + "]",
+                    externalScanNodeNames(response).size(),
+                    equalTo(3)
+                );
+            }
+            awaitRequestBreakerZero(coordinator);
+
+            try (EsqlQueryResponse eager = query(coordinator, q, eagerPragmas())) {
+                assertThat("TopN parity failed for [" + q + "]", pagedRows, equalTo(getValuesList(eager)));
+            }
         }
 
-        try (EsqlQueryResponse eager = query(coordinator, q, eagerPragmas())) {
-            assertThat(topNRows, equalTo(getValuesList(eager)));
+        // Bounded residency: 12 files / pageSize=2 passes with max_discovered_files=4 while eager fails.
+        String capDataset = registerCsvDataset("topn_max_discovered_multi", 12, ROWS_PER_FILE, 3);
+        String capQuery = "FROM " + capDataset + " | SORT id DESC | LIMIT 5";
+        client().admin()
+            .cluster()
+            .prepareUpdateSettings(TEST_REQUEST_TIMEOUT, TEST_REQUEST_TIMEOUT)
+            .setTransientSettings(Settings.builder().put(ExternalSourceSettings.MAX_DISCOVERED_FILES.getKey(), 4))
+            .get();
+
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(2);
+        Exception eagerFailure = expectThrows(Exception.class, () -> {
+            try (var ignored = query(coordinator, capQuery, eagerPragmas())) {
+                fail("eager discovery of 12 files must exceed max_discovered_files=4");
+            }
+        });
+        assertThat(ExceptionsHelper.unwrapCause(eagerFailure).getMessage(), containsString("esql.external.max_discovered_files"));
+
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(2);
+        List<List<Object>> capPagedRows;
+        try (EsqlQueryResponse response = queryWithProfile(coordinator, capQuery, pagedReducers(1))) {
+            capPagedRows = getValuesList(response);
+            assertThat(CountingStorageProvider.listingPages(), equalTo(6L));
+            assertThat(externalScanNodeNames(response).size(), equalTo(3));
+        }
+        awaitRequestBreakerZero(coordinator);
+
+        client().admin()
+            .cluster()
+            .prepareUpdateSettings(TEST_REQUEST_TIMEOUT, TEST_REQUEST_TIMEOUT)
+            .setTransientSettings(Settings.builder().putNull(ExternalSourceSettings.MAX_DISCOVERED_FILES.getKey()))
+            .get();
+        try (EsqlQueryResponse eager = query(coordinator, capQuery, eagerPragmas())) {
+            assertThat(capPagedRows, equalTo(getValuesList(eager)));
+        }
+    }
+
+    public void testParquetTopNMultiNodeColdAndWarmEqualsEager() throws Exception {
+        String dataset = registerParquetWideDataset("topn_pq_multi", FILES, ROWS_PER_FILE, 3);
+        String coordinator = coordinatorNode();
+        awaitRequestBreakerZero(coordinator);
+
+        // Exercises single-key NumericTopN + deferred field extraction (>= 3 non-sort columns),
+        // multi-key ties with secondary sort, LIMIT > rows, and empty result on cold + warm listings.
+        List<String> queries = List.of(
+            "FROM " + dataset + " | SORT id DESC | LIMIT 5",
+            "FROM " + dataset + " | SORT val ASC, id DESC | LIMIT 7",
+            "FROM " + dataset + " | SORT id | LIMIT 100",
+            "FROM " + dataset + " | WHERE id < 0 | SORT id | LIMIT 5"
+        );
+        for (int i = 0; i < queries.size(); i++) {
+            String q = queries.get(i);
+            CountingStorageProvider.reset();
+            CountingStorageProvider.listPageSize(PAGE_SIZE);
+            List<List<Object>> coldPagedRows;
+            try (EsqlQueryResponse response = queryWithProfile(coordinator, q, pagedReducers(1))) {
+                coldPagedRows = getValuesList(response);
+                if (i == 0) {
+                    assertThat(
+                        "cold multi-node Parquet TopN must page listings",
+                        CountingStorageProvider.listingPages(),
+                        equalTo((long) FILES / PAGE_SIZE)
+                    );
+                } else {
+                    assertThat("warm repeat Parquet TopN must pay 0 LIST passes", CountingStorageProvider.listingPasses(), equalTo(0L));
+                    assertThat("warm repeat Parquet TopN must pay 0 LIST pages", CountingStorageProvider.listingPages(), equalTo(0L));
+                }
+                if (q.contains("WHERE id < 0") == false) {
+                    assertThat(externalScanNodeNames(response).size(), equalTo(3));
+                }
+            }
+            awaitRequestBreakerZero(coordinator);
+
+            try (EsqlQueryResponse eager = query(coordinator, q, eagerPragmas())) {
+                assertThat("Parquet TopN parity failed for [" + q + "]", coldPagedRows, equalTo(getValuesList(eager)));
+            }
+        }
+    }
+
+    public void testTopNByMultiNodeEqualsEager() throws Exception {
+        String csvDataset = registerCsvDataset("topn_by_csv_multi", FILES, ROWS_PER_FILE, 3);
+        String pqDataset = registerParquetWideDataset("topn_by_pq_multi", FILES, ROWS_PER_FILE, 3);
+        String coordinator = coordinatorNode();
+        awaitRequestBreakerZero(coordinator);
+
+        for (String[] spec : List.of(
+            new String[] { csvDataset, "FROM " + csvDataset + " | SORT grp, id DESC | LIMIT 2 BY grp | SORT grp, id DESC", "cold" },
+            new String[] { csvDataset, "FROM " + csvDataset + " | WHERE id < 0 | SORT id | LIMIT 2 BY grp", "warm" },
+            new String[] { pqDataset, "FROM " + pqDataset + " | SORT val, id DESC | LIMIT 2 BY val | SORT val, id DESC", "cold" },
+            new String[] { pqDataset, "FROM " + pqDataset + " | SORT val, id | LIMIT 100 BY val | SORT val, id", "warm" }
+        )) {
+            String q = spec[1];
+            boolean expectCold = "cold".equals(spec[2]);
+            CountingStorageProvider.reset();
+            CountingStorageProvider.listPageSize(PAGE_SIZE);
+            List<List<Object>> pagedRows;
+            try (EsqlQueryResponse response = queryWithProfile(coordinator, q, pagedReducers(1))) {
+                pagedRows = getValuesList(response);
+                if (expectCold) {
+                    assertThat(CountingStorageProvider.listingPages(), equalTo((long) FILES / PAGE_SIZE));
+                } else {
+                    assertThat(CountingStorageProvider.listingPasses(), equalTo(0L));
+                    assertThat(CountingStorageProvider.listingPages(), equalTo(0L));
+                }
+                assertThat(externalScanNodeNames(response).size(), equalTo(3));
+            }
+            awaitRequestBreakerZero(coordinator);
+
+            try (EsqlQueryResponse eager = query(coordinator, q, eagerPragmas())) {
+                assertThat("TopNBy parity failed for [" + q + "]", pagedRows, equalTo(getValuesList(eager)));
+            }
+        }
+    }
+
+    public void testTopNCancelMidPullDoesNotLeak() throws Exception {
+        String dataset = registerCsvDataset("topn_cancel_mid_pull", FILES, ROWS_PER_FILE, 3);
+        String coordinator = coordinatorNode();
+        awaitRequestBreakerZero(coordinator);
+
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(PAGE_SIZE);
+        CountingStorageProvider.holdOnResume();
+
+        CountDownLatch parkedPullArrived = new CountDownLatch(1);
+        CountDownLatch parkedPullCancelled = new CountDownLatch(1);
+        MockTransportService coordinatorTransport = MockTransportService.getInstance(coordinator);
+        coordinatorTransport.addRequestHandlingBehavior(
+            ComputeService.NEXT_EXTERNAL_SPLITS_ACTION_NAME,
+            (handler, request, channel, task) -> {
+                if (CountingStorageProvider.resumeArrived().getCount() == 0) {
+                    AtomicBoolean responded = new AtomicBoolean();
+                    handler.messageReceived(request, new TransportChannel() {
+                        @Override
+                        public String getProfileName() {
+                            return channel.getProfileName();
+                        }
+
+                        @Override
+                        public TransportVersion getVersion() {
+                            return channel.getVersion();
+                        }
+
+                        @Override
+                        public void sendResponse(TransportResponse response) {
+                            responded.set(true);
+                            channel.sendResponse(response);
+                        }
+
+                        @Override
+                        public void sendResponse(TransportResponse response, CircuitBreaker breaker) {
+                            responded.set(true);
+                            channel.sendResponse(response, breaker);
+                        }
+
+                        @Override
+                        public void sendResponse(Exception exception) {
+                            responded.set(true);
+                            if (ExceptionsHelper.unwrap(exception, TaskCancelledException.class) != null) {
+                                parkedPullCancelled.countDown();
+                            }
+                            channel.sendResponse(exception);
+                        }
+                    }, task);
+                    if (responded.get() == false) {
+                        parkedPullArrived.countDown();
+                    }
+                    return;
+                }
+                handler.messageReceived(request, channel, task);
+            }
+        );
+
+        String marker = "multi_node_topn_cancel_" + System.nanoTime();
+        String q = "// " + marker + "\nFROM " + dataset + " | SORT id DESC | LIMIT 5";
+        EsqlQueryRequest request = syncEsqlQueryRequest(q);
+        request.pragmas(pagedReducers(1)).acceptedPragmaRisks(true);
+        CleanupQueryFuture future = executeTrackedQuery(coordinator, request);
+        try {
+            assertTrue(CountingStorageProvider.resumeArrived().await(30, TimeUnit.SECONDS));
+            assertTrue("a pull RPC must park on the broker while Page 2 LIST is held", parkedPullArrived.await(30, TimeUnit.SECONDS));
+            cancelQuery(coordinator, marker);
+            assertTrue(
+                "parked NextExternalSplitsRequest must cancel before Page 2 LIST is released",
+                parkedPullCancelled.await(30, TimeUnit.SECONDS)
+            );
+            CountingStorageProvider.resumeRelease().countDown();
+            Exception thrown = expectThrows(Exception.class, () -> {
+                try (var ignored = future.awaitResponse(60, TimeUnit.SECONDS)) {
+                    fail("cancel must fail the multi-node TopN query parked on refill");
+                }
+            });
+            assertThat(ExceptionsHelper.unwrap(thrown, TaskCancelledException.class), notNullValue());
+            assertBusy(() -> {
+                long leftover = internalCluster().getInstance(TransportService.class, coordinator)
+                    .getTaskManager()
+                    .getCancellableTasks()
+                    .values()
+                    .stream()
+                    .filter(EsqlQueryTask.class::isInstance)
+                    .count();
+                assertThat("cancelled multi-node TopN refill must not leak query task", leftover, equalTo(0L));
+            });
+            awaitRequestBreakerZero(coordinator);
+        } finally {
+            settleCancelled(future, CountingStorageProvider.resumeRelease());
+        }
+    }
+
+    public void testTopNWorkerStopMidScanFailsCleanlyWithoutSilentLoss() throws Exception {
+        String dataset = registerCsvDataset("topn_worker_stop_fail", FILES, ROWS_PER_FILE, 3);
+        String coordinator = coordinatorNode();
+        String victim = pickNonCoordinatorNonMaster(internalCluster().getNodeNames(), coordinator);
+        awaitRequestBreakerZero(coordinator);
+
+        String q = "FROM " + dataset + " | WHERE id >= 0 | SORT id DESC | LIMIT 5";
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(PAGE_SIZE);
+
+        PullGate gate = gateVictimPullAndWatchOtherHops(coordinator, victim, null);
+        List<Runnable> deferredVictimExchanges = new ArrayList<>();
+        MockTransportService victimTransport = MockTransportService.getInstance(victim);
+        victimTransport.addRequestHandlingBehavior(ExchangeService.EXCHANGE_ACTION_NAME, (handler, request, channel, task) -> {
+            synchronized (deferredVictimExchanges) {
+                deferredVictimExchanges.add(() -> dispatchSafely(handler, request, channel, task));
+            }
+        });
+
+        EsqlQueryRequest request = syncEsqlQueryRequest(q);
+        request.pragmas(pagedReducers(1)).acceptedPragmaRisks(true);
+        CleanupQueryFuture future = executeTrackedQuery(coordinator, request);
+        try {
+            assertTrue("victim must have pulled splits from broker", gate.victimPullSeen().await(30, TimeUnit.SECONDS));
+            assertTrue("victim node must stop cleanly", internalCluster().stopNode(victim));
+            Exception failure = expectThrows(Exception.class, () -> {
+                try (var ignored = future.awaitResponse(60, TimeUnit.SECONDS)) {
+                    fail("stopping worker after pulling TopN splits must fail the query cleanly");
+                }
+            });
+            assertFalse("expected immediate worker failure, got timeout: " + failure, failure instanceof ElasticsearchTimeoutException);
+            for (String node : internalCluster().getNodeNames()) {
+                awaitRequestBreakerZero(node);
+            }
+            ensureExchangesAreReleased();
+        } catch (Throwable t) {
+            victimTransport.clearAllRules();
+            List<Runnable> toDrain;
+            synchronized (deferredVictimExchanges) {
+                toDrain = new ArrayList<>(deferredVictimExchanges);
+                deferredVictimExchanges.clear();
+            }
+            for (Runnable r : toDrain) {
+                r.run();
+            }
+            gate.releaseDeferred().run();
+            settleCancelled(future, gate.victimPullSeen());
+            throw t;
+        } finally {
+            gate.victimPullSeen().countDown();
+            gate.releaseDeferred().run();
         }
     }
 
@@ -548,7 +840,6 @@ public class ExternalPagedReducerMultiNodeIT extends AbstractExternalDataSourceI
      * split loss and no leak) rather than rerouting without a replay ledger.
      */
     public void testWorkerStopMidScanFailsCleanlyWithoutSilentLoss() throws Exception {
-        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
         String dataset = registerCsvDataset("worker_stop_fail", FILES, ROWS_PER_FILE, 3);
         String coordinator = coordinatorNode();
         String victim = pickNonCoordinatorNonMaster(internalCluster().getNodeNames(), coordinator);
@@ -603,7 +894,6 @@ public class ExternalPagedReducerMultiNodeIT extends AbstractExternalDataSourceI
     }
 
     public void testFailureAfterPageFetchedFailsQueryWithoutReroute() throws Exception {
-        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
         String dataset = registerCsvDataset("fail_after_page", 12, 20, 40);
         String coordinator = coordinatorNode();
         String victim = pickNonCoordinatorNonMaster(internalCluster().getNodeNames(), coordinator);
@@ -690,7 +980,6 @@ public class ExternalPagedReducerMultiNodeIT extends AbstractExternalDataSourceI
      * then releases it immediately without waiting for page-2 listing or query completion.
      */
     public void testFirstPageReservationRetainedUntilInitialSplitHandoff() throws Exception {
-        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
         String dataset = registerCsvDataset("page1_breaker_handoff", FILES, ROWS_PER_FILE, 3);
         String coordinator = coordinatorNode();
         String gatedWorker = pickNonCoordinatorNonMaster(internalCluster().getNodeNames(), coordinator);
@@ -779,7 +1068,20 @@ public class ExternalPagedReducerMultiNodeIT extends AbstractExternalDataSourceI
      * still releases the first-page breaker reservation and leaves every node's request breaker at zero.
      */
     public void testFirstPageReservationReleasedOnCancelBeforeInitialHandoff() throws Exception {
-        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
+        runFirstPageReservationReleasedOnCancelBeforeInitialHandoff(false);
+    }
+
+    /**
+     * Deterministic regression for #171379: an {@code openExchange} request arriving after the test's
+     * gate release must pass through immediately (never stranding in {@code deferredOpens}), so the
+     * cancelled query still fails promptly with {@link TaskCancelledException} while page-2 {@code LIST}
+     * stays parked.
+     */
+    public void testFirstPageReservationReleasedOnCancelWithLateExchangeOpen() throws Exception {
+        runFirstPageReservationReleasedOnCancelBeforeInitialHandoff(true);
+    }
+
+    private void runFirstPageReservationReleasedOnCancelBeforeInitialHandoff(boolean forceLateOpen) throws Exception {
         String dataset = registerCsvDataset("page1_breaker_cancel", FILES, ROWS_PER_FILE, 3);
         String coordinator = coordinatorNode();
         awaitRequestBreakerZero(coordinator);
@@ -789,21 +1091,86 @@ public class ExternalPagedReducerMultiNodeIT extends AbstractExternalDataSourceI
         CountingStorageProvider.holdOnResume();
 
         CountDownLatch anyOpenSeen = new CountDownLatch(1);
+        AtomicBoolean firstOpenTaken = new AtomicBoolean();
+        AtomicBoolean lateOpenHeld = new AtomicBoolean();
+        CountDownLatch lateOpenIntercepted = forceLateOpen ? new CountDownLatch(1) : null;
+        CountDownLatch lateOpenDelivered = forceLateOpen ? new CountDownLatch(1) : null;
+        AtomicReference<Runnable> heldLateOpen = new AtomicReference<>();
+        AtomicBoolean lateOpenPassThrough = new AtomicBoolean();
         List<Runnable> deferredOpens = new ArrayList<>();
+        boolean[] opensReleased = { false };
+
+        Runnable releaseDeferredOpens = () -> {
+            List<Runnable> toRun;
+            synchronized (deferredOpens) {
+                opensReleased[0] = true;
+                if (deferredOpens.isEmpty()) {
+                    return;
+                }
+                toRun = new ArrayList<>(deferredOpens);
+                deferredOpens.clear();
+            }
+            for (Runnable open : toRun) {
+                open.run();
+            }
+        };
+        Runnable releaseLateOpen = () -> {
+            Runnable late = heldLateOpen.getAndSet(null);
+            if (late != null) {
+                late.run();
+            }
+        };
+
         for (String node : internalCluster().getNodeNames()) {
             if (node.equals(coordinator)) {
                 continue;
             }
             MockTransportService workerTransport = MockTransportService.getInstance(node);
             workerTransport.addRequestHandlingBehavior(ExchangeService.OPEN_EXCHANGE_ACTION_NAME, (handler, request, channel, task) -> {
-                synchronized (deferredOpens) {
-                    deferredOpens.add(
-                        () -> workerTransport.getThreadPool()
-                            .executor(ThreadPool.Names.SEARCH)
-                            .execute(() -> dispatchSafely(handler, request, channel, task))
-                    );
+                boolean isDelayedOpen = firstOpenTaken.compareAndSet(false, true) == false
+                    && forceLateOpen
+                    && lateOpenHeld.compareAndSet(false, true);
+                Runnable dispatch = () -> workerTransport.getThreadPool().executor(ThreadPool.Names.SEARCH).execute(() -> {
+                    try {
+                        dispatchSafely(handler, request, channel, task);
+                    } finally {
+                        if (isDelayedOpen) {
+                            lateOpenDelivered.countDown();
+                        }
+                    }
+                });
+                Runnable enterGate = () -> {
+                    boolean passThrough;
+                    synchronized (deferredOpens) {
+                        passThrough = opensReleased[0];
+                        if (passThrough == false) {
+                            deferredOpens.add(dispatch);
+                        }
+                    }
+                    anyOpenSeen.countDown();
+                    if (isDelayedOpen) {
+                        lateOpenPassThrough.set(passThrough);
+                    }
+                    if (passThrough) {
+                        dispatch.run();
+                    }
+                };
+                if (isDelayedOpen) {
+                    // Capture under the gate lock only while unreleased; if already released, bypass capture outside the lock.
+                    boolean captured;
+                    synchronized (deferredOpens) {
+                        captured = opensReleased[0] == false;
+                        if (captured) {
+                            heldLateOpen.set(enterGate);
+                        }
+                    }
+                    lateOpenIntercepted.countDown();
+                    if (captured == false) {
+                        enterGate.run();
+                    }
+                } else {
+                    enterGate.run();
                 }
-                anyOpenSeen.countDown();
             });
         }
 
@@ -813,6 +1180,9 @@ public class ExternalPagedReducerMultiNodeIT extends AbstractExternalDataSourceI
         CleanupQueryFuture future = executeTrackedQuery(coordinator, request);
         try {
             assertTrue("worker open must arrive", anyOpenSeen.await(30, TimeUnit.SECONDS));
+            if (forceLateOpen) {
+                assertTrue("late openExchange must be intercepted before cancel", lateOpenIntercepted.await(30, TimeUnit.SECONDS));
+            }
             long heldBeforeCancel = requestBreakerUsed(coordinator);
             assertThat(
                 "coordinator request breaker must hold page-1 reservation before initial handoff",
@@ -830,11 +1200,9 @@ public class ExternalPagedReducerMultiNodeIT extends AbstractExternalDataSourceI
                 )
             );
 
-            synchronized (deferredOpens) {
-                for (Runnable open : deferredOpens) {
-                    open.run();
-                }
-                deferredOpens.clear();
+            releaseDeferredOpens.run();
+            if (forceLateOpen) {
+                releaseLateOpen.run();
             }
             Exception failure = expectThrows(Exception.class, () -> {
                 try (var ignored = future.awaitResponse(30, TimeUnit.SECONDS)) {
@@ -842,21 +1210,27 @@ public class ExternalPagedReducerMultiNodeIT extends AbstractExternalDataSourceI
                 }
             });
             assertThat(
-                "cancelled query must fail with TaskCancelledException, not timeout",
+                "cancelled query must fail with TaskCancelledException, not timeout; got "
+                    + failure.getClass().getName()
+                    + ": "
+                    + ExceptionsHelper.stackTrace(failure),
                 ExceptionsHelper.unwrap(failure, TaskCancelledException.class),
                 notNullValue()
             );
-        } finally {
-            synchronized (deferredOpens) {
-                for (Runnable open : deferredOpens) {
-                    open.run();
+            if (forceLateOpen) {
+                assertTrue("late openExchange must be delivered after release", lateOpenDelivered.await(30, TimeUnit.SECONDS));
+                assertTrue("late openExchange must pass through released gate", lateOpenPassThrough.get());
+                synchronized (deferredOpens) {
+                    assertTrue("deferredOpens must remain empty after release", deferredOpens.isEmpty());
                 }
-                deferredOpens.clear();
             }
+        } finally {
+            releaseDeferredOpens.run();
+            releaseLateOpen.run();
             if (CountingStorageProvider.resumeRelease() != null) {
                 CountingStorageProvider.resumeRelease().countDown();
             }
-            settleCancelled(future, anyOpenSeen, CountingStorageProvider.resumeRelease());
+            settleCancelled(future, anyOpenSeen, lateOpenIntercepted, CountingStorageProvider.resumeRelease());
         }
 
         for (String node : internalCluster().getNodeNames()) {
@@ -1176,5 +1550,30 @@ public class ExternalPagedReducerMultiNodeIT extends AbstractExternalDataSourceI
         }
         String glob = CountingStorageProvider.location(logs) + "/" + "**/*.csv";
         return registerDataset(name, glob, Map.of("format", "csv", "schema_resolution", "first_file_wins", "partition_sample_size", 1));
+    }
+
+    private String registerParquetWideDataset(String name, int fileCount, int rowsPerFile, int groups) throws IOException {
+        Path dir = createTempDir();
+        for (int f = 0; f < fileCount; f++) {
+            final int fileBase = f * rowsPerFile;
+            writeParquet(
+                dir.resolve(String.format(Locale.ROOT, "part-%04d.parquet", f)),
+                "message test { required int64 id; required int32 val; "
+                    + "required int64 p1; required int64 p2; required int64 p3; required int64 p4; }",
+                rowsPerFile,
+                1024 * 1024,
+                (g, i) -> {
+                    long id = (long) fileBase + i;
+                    g.add("id", id);
+                    g.add("val", (int) (id % groups));
+                    g.add("p1", id * 10L);
+                    g.add("p2", id * 20L);
+                    g.add("p3", id * 30L);
+                    g.add("p4", id * 40L);
+                }
+            );
+        }
+        String glob = CountingStorageProvider.location(dir) + "/*.parquet";
+        return registerDataset(name, glob, Map.of("format", "parquet", "schema_resolution", "first_file_wins", "partition_sample_size", 1));
     }
 }

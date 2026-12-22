@@ -599,7 +599,13 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
                 "time_zone": { "type": "keyword" },
                 "description": { "type": "keyword" },
                 "original_types": { "type": "keyword" },
-                "suggested_cast": { "type": "keyword" }
+                "suggested_cast": { "type": "keyword" },
+                "approximation": {
+                  "properties": {
+                    "type": { "type": "keyword" },
+                    "column": { "type": "keyword" }
+                  }
+                }
               }
             }
             """));
@@ -1271,6 +1277,8 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
     }
 
     private void assertRefreshFalseLeavesThreeRowsInvisibleUntilRefreshed(String producer) {
+        // A replica refreshes when its recovery ends, which shows the rows that were written to it while it was recovering
+        ensureGreen(DESTINATION);
         try (EsqlQueryResponse response = run(producer + " | INTO " + DESTINATION + " WITH {\"refresh\": false}")) {
             assertStats(response, IntoStats.builder().total(3).created(3).build());
         }

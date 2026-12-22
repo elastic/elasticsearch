@@ -747,7 +747,7 @@ public final class CsvAssert {
                 x -> EsqlDataTypeConverter.doubleRangeToString((DoubleRangeBlockBuilder.DoubleRange) x)
             );
             case INTEGER, LONG, DOUBLE, FLOAT, HALF_FLOAT, SCALED_FLOAT, KEYWORD, TEXT, SEMANTIC_TEXT, IP_RANGE, JSON, NULL, BOOLEAN,
-                DENSE_VECTOR, TDIGEST, UNSUPPORTED, FLATTENED, SOURCE -> expectedValue;
+                DENSE_VECTOR, TDIGEST, UNSUPPORTED, FLATTENED, SOURCE, NESTED -> expectedValue;
         };
     }
 
@@ -768,6 +768,18 @@ public final class CsvAssert {
                 String.class,
                 x -> DEFAULT_DATE_NANOS_FORMATTER.formatNanos(DEFAULT_DATE_NANOS_FORMATTER.parseNanos((String) x))
             );
+            case NESTED -> {
+                if (actualValue instanceof String json) {
+                    yield json;
+                }
+                // REST tests return the nested objects of a row as a list of maps, and the assertions are json arrays
+                try (XContentBuilder builder = XContentFactory.jsonBuilder()) {
+                    builder.value(actualValue);
+                    yield BytesReference.bytes(builder).utf8ToString();
+                } catch (IOException e) {
+                    throw new UncheckedIOException(e);
+                }
+            }
             case FLATTENED, SOURCE -> {
                 if (actualValue instanceof List<?> list) {
                     // REST tests return List<Map> for multi-value flattened (e.g. from mv_append)

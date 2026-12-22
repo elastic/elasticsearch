@@ -303,6 +303,16 @@ public class ArrowInteropIT extends ESRestTestCase {
         assertColumns("FROM arrow-interop METADATA _source | SORT i | KEEP fl, _source", "json");
     }
 
+    /**
+     * The parent of nested objects is a JSON array of the objects of the row, tagged with the {@code arrow.json} extension type. A query
+     * with {@code NESTED_ANY} discovers nested fields.
+     */
+    public void testNested() throws IOException {
+        assumeTrue("requires the nested type", returnsNestedObjects());
+        indexResources("arrow-interop-nested", "nested_mapping.json", "nested_bulk.ndjson");
+        assertColumns("FROM arrow-interop-nested | WHERE i > 0 OR NESTED_ANY(items.qty > 0) | SORT i | KEEP items", "nested");
+    }
+
     /** Ranges are structs with a {@code from} and a {@code to} field. */
     public void testRanges() throws IOException {
         assertColumns("FROM arrow-interop | SORT i | KEEP dr, dbr", "ranges");
@@ -565,6 +575,11 @@ public class ArrowInteropIT extends ESRestTestCase {
         .map(DataType::outputType)
         .collect(Collectors.toUnmodifiableSet());
 
+    /** Whether the cluster returns the nested objects of a nested parent, which it does only where the nested type is enabled. */
+    private static boolean returnsNestedObjects() throws IOException {
+        return clusterHasCapability("POST", "/_query", List.of(), List.of("nested_collection_value")).orElse(false);
+    }
+
     /** Every type that can be output is in the expectations of at least one scenario, which the clients must then decode. */
     public void testAllOutputTypesAreCovered() throws Exception {
         URL expectations = ArrowInteropIT.class.getResource("/arrow-interop/expected");
@@ -581,6 +596,9 @@ public class ArrowInteropIT extends ESRestTestCase {
 
         Set<String> missing = new TreeSet<>(ARROW_OUTPUT_TYPES);
         missing.removeAll(covered);
+        if (returnsNestedObjects() == false) {
+            missing.remove(DataType.NESTED.outputType());
+        }
         assertEquals("Types that no scenario has", Set.of(), missing);
         Set<String> unknown = new TreeSet<>(covered);
         unknown.removeAll(ARROW_OUTPUT_TYPES);
@@ -1110,10 +1128,13 @@ public class ArrowInteropIT extends ESRestTestCase {
         return copy;
     }
 
-    /** Parses a JSON object, and fails if anything follows it: a client parsing the whole cell would reject that. */
+    /**
+     * Parses a JSON object, or the array of a nested parent, and fails if anything follows it: a client parsing the whole cell would
+     * reject that.
+     */
     private static Object parseJsonUnchecked(String json) {
         try (XContentParser parser = JsonXContent.jsonXContent.createParser(XContentParserConfiguration.EMPTY, json)) {
-            Map<String, Object> result = parser.map();
+            Object result = parser.nextToken() == XContentParser.Token.START_ARRAY ? parser.list() : parser.map();
             assertNull("Unexpected content after the JSON object in " + json, parser.nextToken());
             return result;
         } catch (IOException e) {

@@ -52,6 +52,7 @@ import org.elasticsearch.ResourceNotFoundException;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.hash.MessageDigests;
+import org.elasticsearch.common.io.Streams;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.env.Environment;
 import org.elasticsearch.synonyms.PagedResult;
@@ -519,7 +520,9 @@ public class Analysis {
         }
         final Path path = env.configDir().resolve(filePath);
         try {
-            String content = Files.readString(path, StandardCharsets.UTF_8);
+            // Decoded while it is read, so a file that is not UTF-8 is refused at its first malformed byte however large it is.
+            // Files.readString would load all of it before decoding any of it.
+            String content = Streams.copyToString(Files.newBufferedReader(path, StandardCharsets.UTF_8));
             validateResourceContent(content, settingPrefix + "_path", path);
             return new StringReader(content);
         } catch (CharacterCodingException ex) {

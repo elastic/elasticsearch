@@ -105,6 +105,24 @@ public class AnalysisTests extends ESTestCase {
         );
     }
 
+    public void testReaderRejectsFalseEncodedFile() throws IOException {
+        Path tempDir = createTempDir();
+        Settings nodeSettings = Settings.builder().put(Environment.PATH_HOME_SETTING.getKey(), tempDir).build();
+        Environment env = TestEnvironment.newEnvironment(nodeSettings);
+        Path synonyms = env.configDir().resolve("synonyms.txt");
+        Files.createDirectories(synonyms.getParent());
+        Files.write(synonyms, new byte[] { (byte) 0xff, 0x00, 0x00, '\n' }); // some invalid UTF-8
+        IllegalArgumentException ex = expectThrows(
+            IllegalArgumentException.class,
+            () -> Analysis.getReaderFromFile(env, "synonyms.txt", "synonyms")
+        );
+        assertEquals(
+            "Unsupported character encoding detected while reading synonyms_path: " + synonyms + " files must be UTF-8 encoded",
+            ex.getMessage()
+        );
+        assertTrue(ex.getCause().toString(), ex.getCause() instanceof CharacterCodingException);
+    }
+
     public void testValidateResourceContentRejectsPemBlocks() {
         Path path = PathUtils.get("node.pem");
         for (String label : List.of("PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY", "ENCRYPTED PRIVATE KEY")) {

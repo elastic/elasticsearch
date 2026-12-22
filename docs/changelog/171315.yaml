@@ -1,5 +1,5 @@
 area: Machine Learning
 issues: []
 pr: 171315
-summary: Track per-bucket read history in the delayed data check and ignore partial reads
+summary: "Delayed data check keeps the latest bucket in the message, ignores partial reads for its history, and no longer accepts partial DSL results"
 type: enhancement

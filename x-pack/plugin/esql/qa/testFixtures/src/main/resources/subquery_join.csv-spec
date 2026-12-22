@@ -495,8 +495,8 @@ FROM employees
 | KEEP emp_no, country
 | SORT emp_no, country
 ;
-warningRegex:Line \d+:\d+: evaluation of \[country LIKE \\"United\*\\"\] failed, treating result as null. Only first 20 failures recorded.
-warningRegex:Line \d+:\d+: java.lang.IllegalArgumentException: single-value function encountered multi-value
+warningRegex:evaluation of \[country LIKE \\"United\*\\"\] failed, treating result as null. Only first 20 failures recorded.
+warningRegex:java.lang.IllegalArgumentException: single-value function encountered multi-value
 
 emp_no:integer | country:text
 10005          | United Kingdom

@@ -1926,14 +1926,12 @@ _sequence:long | _sequence_stage:integer | serial_event_id:long
 patternWithAnExcludedIndex
 required_capability: eql_command
 
-EQL eql_test,endgame-140,-endgame-140 "process where true" WITH {"event_category_field": "category", "size": 10}
-| KEEP name
-| SORT name
+EQL eql_test,endgame-140,-endgame-140 "any where true" WITH {"event_category_field": "category", "size": 200}
+| STATS events = COUNT(*), categorized = COUNT(category)
 ;
 
-name:keyword
-cmd.exe
-powershell.exe
+events:long | categorized:long
+4           | 4
 ;
 
 inlineStatsOverASizeLimitedResultSeesTheSameMatchesTwice

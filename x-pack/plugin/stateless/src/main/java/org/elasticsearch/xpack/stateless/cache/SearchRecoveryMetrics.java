@@ -15,7 +15,7 @@ import org.elasticsearch.telemetry.metric.MeterRegistry;
 import java.util.function.LongSupplier;
 
 /// Metrics describing how a search shard recovery relates to the cache warming it triggers.
-public record SearchRecoveryMetrics(DoubleHistogram waitDurationHistogram, DoubleHistogram warmDurationHistogram) {
+public class SearchRecoveryMetrics {
 
     private static final String METRIC_PREFIX = "es.blob_cache_warming.search_recovery.";
 
@@ -26,22 +26,23 @@ public record SearchRecoveryMetrics(DoubleHistogram waitDurationHistogram, Doubl
     /// How long warming took, irrespective of whether the recovery resumed earlier.
     public static final String WARM_DURATION_METRIC = METRIC_PREFIX + "warm_duration.histogram";
 
-    public static SearchRecoveryMetrics register(MeterRegistry registry) {
+    private final DoubleHistogram waitDurationHistogram;
+    private final DoubleHistogram warmDurationHistogram;
+
+    SearchRecoveryMetrics(MeterRegistry registry) {
         // these use a "double" histogram with the "second" time unit (rather than a "long" histogram with a "millisecond" time unit),
         // because the default bucket limits set by the APM agent for histograms are very low (max is 131072)
-        return new SearchRecoveryMetrics(
-            registry.registerDoubleHistogram(
-                WAIT_DURATION_METRIC,
-                "Time search shard recovery waited for blob cache warming before resuming, broken down by "
-                    + SearchRecoveryMetricAttributes.METRIC_ATTRIBUTES_DESCRIPTION,
-                "s"
-            ),
-            registry.registerDoubleHistogram(
-                WARM_DURATION_METRIC,
-                "Time taken for blob cache warming to complete during search shard recovery, broken down by "
-                    + SearchRecoveryMetricAttributes.METRIC_ATTRIBUTES_DESCRIPTION,
-                "s"
-            )
+        this.waitDurationHistogram = registry.registerDoubleHistogram(
+            WAIT_DURATION_METRIC,
+            "Time search shard recovery waited for blob cache warming before resuming, broken down by "
+                + SearchRecoveryMetricAttributes.METRIC_ATTRIBUTES_DESCRIPTION,
+            "s"
+        );
+        this.warmDurationHistogram = registry.registerDoubleHistogram(
+            WARM_DURATION_METRIC,
+            "Time taken for blob cache warming to complete during search shard recovery, broken down by "
+                + SearchRecoveryMetricAttributes.METRIC_ATTRIBUTES_DESCRIPTION,
+            "s"
         );
     }
 

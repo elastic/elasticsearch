@@ -101,7 +101,7 @@ public class SearchRecoveryWarmingWaitServiceTests extends ESTestCase {
         final var cacheService = mock(StatelessSharedBlobCacheService.class);
         return new SearchRecoveryWarmingWaitService(
             threadPool,
-            SearchRecoveryMetrics.register(meterRegistry),
+            new SearchRecoveryMetrics(meterRegistry),
             new SearchRecoveryTimeoutCalculationService(
                 cacheService,
                 threadPool,
@@ -155,7 +155,7 @@ public class SearchRecoveryWarmingWaitServiceTests extends ESTestCase {
         final var cacheService = mock(StatelessSharedBlobCacheService.class);
         return new SearchRecoveryWarmingWaitService(
             threadPool,
-            SearchRecoveryMetrics.register(meterRegistry),
+            new SearchRecoveryMetrics(meterRegistry),
             new SearchRecoveryTimeoutCalculationService(
                 cacheService,
                 threadPool,

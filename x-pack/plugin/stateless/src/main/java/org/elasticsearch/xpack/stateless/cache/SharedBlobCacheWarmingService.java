@@ -540,7 +540,7 @@ public class SharedBlobCacheWarmingService {
             .registerLongCounter(BLOB_CACHE_WARMING_PAGE_ALIGNED_BYTES_TOTAL_METRIC, "Total bytes warmed in cache", "bytes");
         this.idLookupPrewarmReqsTotalMetric = telemetryProvider.getMeterRegistry()
             .registerLongCounter(BLOB_CACHE_WARMING_ID_LOOKUP_PREWARM_REQS_TOTAL_METRIC, "Total id lookup prewarm requests", "unit");
-        this.searchRecoveryMetrics = SearchRecoveryMetrics.register(telemetryProvider.getMeterRegistry());
+        this.searchRecoveryMetrics = new SearchRecoveryMetrics(telemetryProvider.getMeterRegistry());
         this.recoveryWaitService = new SearchRecoveryWarmingWaitService(
             threadPool,
             searchRecoveryMetrics,

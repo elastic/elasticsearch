@@ -1,7 +1,7 @@
 {
   "inference.put_watsonx": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-inference-put-watsonx",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-inference-put-watsonx",
       "description": "Create a Watsonx inference endpoint"
     },
     "stability": "stable",

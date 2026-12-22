@@ -82,6 +82,11 @@ public final class QueryPragmas implements Writeable {
 
     public static final Setting<Boolean> NODE_LEVEL_REDUCTION = Setting.boolSetting("node_level_reduction", true);
 
+    /**
+     * Read the keyword fields of grouped {@code LAST} aggregations from the winning documents only, instead of from every row.
+     */
+    public static final Setting<Boolean> OPTIMIZE_LAST_AGGREGATIONS = Setting.boolSetting("optimize_last_aggregations", true);
+
     public static final Setting<Boolean> TIME_SERIES_SINGLE_PASS = Setting.boolSetting("time_series_single_pass", true);
 
     public static final Setting<Boolean> TIME_SERIES_REDUCE_PER_INDEX = Setting.boolSetting("time_series_reduce_per_index", false);
@@ -150,11 +155,11 @@ public final class QueryPragmas implements Writeable {
     public static final Setting<String> EXTERNAL_DISTRIBUTION = Setting.simpleString("external_distribution", "adaptive");
 
     /**
-     * Snapshot-only. When true, a reducing plan ({@code STATS}, {@code SORT}/{@code TopN},
-     * {@code LIMIT BY}) that is guaranteed to scan on the coordinator lists one page at a time
-     * instead of the whole glob. Default false; LIMIT-only paging does not need this.
+     * When true (default), a reducing plan ({@code STATS}, {@code SORT}/{@code TopN},
+     * {@code LIMIT BY}) that is eligible for paged listing lists one page at a time instead of
+     * the whole glob. Set to {@code false} to force eager full listing.
      */
-    public static final Setting<Boolean> EXTERNAL_PAGED_REDUCERS = Setting.boolSetting("external_paged_reducers", false);
+    public static final Setting<Boolean> EXTERNAL_PAGED_REDUCERS = Setting.boolSetting("external_paged_reducers", true);
 
     /**
      * Query-level override for the IN subquery hash join threshold.
@@ -313,6 +318,7 @@ public final class QueryPragmas implements Writeable {
         MAX_CONCURRENT_SHARDS_PER_NODE,
         UNAVAILABLE_SHARD_RESOLUTION_ATTEMPTS,
         NODE_LEVEL_REDUCTION,
+        OPTIMIZE_LAST_AGGREGATIONS,
         FOLD_LIMIT,
         FIELD_EXTRACT_PREFERENCE,
         ROUNDTO_PUSHDOWN_THRESHOLD,
@@ -469,6 +475,13 @@ public final class QueryPragmas implements Writeable {
     }
 
     /**
+     * Whether grouped {@code LAST} aggregations read keyword fields from the winning documents only.
+     */
+    public boolean optimizeLastAggregations() {
+        return OPTIMIZE_LAST_AGGREGATIONS.get(settings);
+    }
+
+    /**
      * Returns true if time-series single pass aggregation can be enabled when possible
      */
     public boolean timeSeriesSinglePass() {
@@ -531,11 +544,11 @@ public final class QueryPragmas implements Writeable {
     }
 
     /**
-     * Whether coordinator-only reducing plans should page the listing. Snapshot-only;
-     * always false in a release build even if the setting is present.
+     * Whether eligible reducing plans should page the listing. Enabled by default; set
+     * {@code external_paged_reducers} to {@code false} to force eager full listing.
      */
     public boolean externalPagedReducers() {
-        return Build.current().isSnapshot() && EXTERNAL_PAGED_REDUCERS.get(settings);
+        return EXTERNAL_PAGED_REDUCERS.get(settings);
     }
 
     /**

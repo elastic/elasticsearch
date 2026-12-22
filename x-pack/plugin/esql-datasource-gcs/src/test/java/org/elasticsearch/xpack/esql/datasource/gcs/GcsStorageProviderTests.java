@@ -262,7 +262,8 @@ public class GcsStorageProviderTests extends ESTestCase {
     @SuppressWarnings("unchecked")
     private GcsStorageProvider providerListing(List<Blob> blobs) {
         Page<Blob> page = mock(Page.class);
-        when(page.iterateAll()).thenReturn(blobs);
+        when(page.getValues()).thenReturn(blobs);
+        when(page.hasNextPage()).thenReturn(false);
         Storage storage = mock(Storage.class);
         when(storage.list(eq("bucket"), any(Storage.BlobListOption[].class))).thenReturn(page);
         return new GcsStorageProvider(storage);

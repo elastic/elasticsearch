@@ -11,6 +11,8 @@ import reactor.netty.resources.ConnectionProvider;
 
 import com.azure.core.credential.TokenCredential;
 import com.azure.core.http.netty.NettyAsyncHttpClientBuilder;
+import com.azure.core.http.rest.PagedIterable;
+import com.azure.core.http.rest.PagedResponse;
 import com.azure.identity.ClientAssertionCredentialBuilder;
 import com.azure.identity.ManagedIdentityCredentialBuilder;
 import com.azure.identity.WorkloadIdentityCredentialBuilder;
@@ -32,11 +34,13 @@ import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.Booleans;
 import org.elasticsearch.env.Environment;
+import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.workloadidentity.spi.WorkloadIdentityIssuerClient;
 import org.elasticsearch.workloadidentity.spi.WorkloadIdentityRegistry;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceSettings;
 import org.elasticsearch.xpack.esql.datasources.StorageEntry;
 import org.elasticsearch.xpack.esql.datasources.StorageIterator;
+import org.elasticsearch.xpack.esql.datasources.StorageRequestGate;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalPlanningIo;
 import org.elasticsearch.xpack.esql.datasources.spi.FileDataSourceConfiguration;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageChildren;
@@ -614,12 +618,13 @@ public final class AzureStorageProvider implements StorageProvider {
         ListBlobsOptions options = new ListBlobsOptions().setPrefix(parsed.blobName);
 
         try {
-            ExternalPlanningIo.addMetadataGet(0);
             return collectChildren(
                 containerClient.listBlobsByHierarchy("/", options, null),
                 blobPathPrefix(prefix, parsed.container),
                 limit
             );
+        } catch (TaskCancelledException e) {
+            throw e;
         } catch (Exception e) {
             throw new IOException("Failed to list children in the configured path" + credentialHint(), e);
         }
@@ -633,22 +638,59 @@ public final class AzureStorageProvider implements StorageProvider {
     static StorageChildren collectChildren(Iterable<BlobItem> items, String pathPrefix, int limit) {
         List<StorageEntry> files = new ArrayList<>();
         List<StoragePath> directories = new ArrayList<>();
+        if (items instanceof PagedIterable<BlobItem> paged) {
+            Iterator<PagedResponse<BlobItem>> pages = paged.iterableByPage().iterator();
+            while (true) {
+                PagedResponse<BlobItem> page;
+                try (StorageRequestGate.PhysicalRequest ignored = StorageRequestGate.enterPhysicalRequest()) {
+                    if (pages.hasNext() == false) {
+                        break;
+                    }
+                    ExternalPlanningIo.addMetadataGet(0);
+                    page = pages.next();
+                }
+                for (BlobItem item : page.getElements()) {
+                    if (appendChild(item, pathPrefix, limit, files, directories) == false) {
+                        return null;
+                    }
+                }
+                String token = page.getContinuationToken();
+                if (token == null || token.isEmpty()) {
+                    break;
+                }
+            }
+            return new StorageChildren(files, directories);
+        }
+        ExternalPlanningIo.addMetadataGet(0);
         for (BlobItem item : items) {
-            if (files.size() + directories.size() >= limit) {
+            if (appendChild(item, pathPrefix, limit, files, directories) == false) {
                 return null; // too wide to buffer; the caller falls back to listObjects, which pages lazily
-            }
-            String name = item.getName();
-            if (name == null) {
-                continue;
-            }
-            if (Boolean.TRUE.equals(item.isPrefix())) {
-                String dirName = name.endsWith(StoragePath.PATH_SEPARATOR) ? name.substring(0, name.length() - 1) : name;
-                directories.add(StoragePath.of(pathPrefix + dirName));
-            } else if (name.endsWith(StoragePath.PATH_SEPARATOR) == false) {
-                files.add(toStorageEntry(item, pathPrefix));
             }
         }
         return new StorageChildren(files, directories);
+    }
+
+    private static boolean appendChild(
+        BlobItem item,
+        String pathPrefix,
+        int limit,
+        List<StorageEntry> files,
+        List<StoragePath> directories
+    ) {
+        if (files.size() + directories.size() >= limit) {
+            return false; // too wide to buffer; the caller falls back to listObjects, which pages lazily
+        }
+        String name = item.getName();
+        if (name == null) {
+            return true;
+        }
+        if (Boolean.TRUE.equals(item.isPrefix())) {
+            String dirName = name.endsWith(StoragePath.PATH_SEPARATOR) ? name.substring(0, name.length() - 1) : name;
+            directories.add(StoragePath.of(pathPrefix + dirName));
+        } else if (name.endsWith(StoragePath.PATH_SEPARATOR) == false) {
+            files.add(toStorageEntry(item, pathPrefix));
+        }
+        return true;
     }
 
     /**
@@ -861,8 +903,10 @@ public final class AzureStorageProvider implements StorageProvider {
         private final StoragePath basePath;
         private final String container;
 
+        private Iterator<PagedResponse<BlobItem>> pages;
         private Iterator<BlobItem> iterator;
         private BlobItem current;
+        private boolean initialized;
 
         AzureStorageIterator(Iterable<BlobItem> blobItems, StoragePath basePath, String container) {
             this.blobItems = blobItems;
@@ -871,27 +915,62 @@ public final class AzureStorageProvider implements StorageProvider {
         }
 
         @Override
+        public boolean hasPendingLazyRequest() {
+            if (initialized == false) {
+                return true;
+            }
+            if (current != null) {
+                return false;
+            }
+            return pages != null && (iterator == null || iterator.hasNext() == false);
+        }
+
+        @Override
         public boolean hasNext() {
             try {
-                if (iterator == null) {
-                    ExternalPlanningIo.addMetadataGet(0);
-                    iterator = blobItems.iterator();
+                if (initialized == false) {
+                    if (blobItems instanceof PagedIterable<BlobItem> paged) {
+                        pages = paged.iterableByPage().iterator();
+                    } else {
+                        ExternalPlanningIo.addMetadataGet(0);
+                        iterator = blobItems.iterator();
+                    }
+                    initialized = true;
                 }
                 if (current != null) {
                     return true;
                 }
-                while (iterator.hasNext()) {
-                    BlobItem item = iterator.next();
-                    if (Boolean.TRUE.equals(item.isPrefix())) {
-                        continue;
+                while (true) {
+                    while (iterator != null && iterator.hasNext()) {
+                        BlobItem item = iterator.next();
+                        if (Boolean.TRUE.equals(item.isPrefix())) {
+                            continue;
+                        }
+                        String name = item.getName();
+                        if (name != null && name.endsWith(StoragePath.PATH_SEPARATOR) == false) {
+                            current = item;
+                            return true;
+                        }
                     }
-                    String name = item.getName();
-                    if (name != null && name.endsWith(StoragePath.PATH_SEPARATOR) == false) {
-                        current = item;
-                        return true;
+                    if (pages == null) {
+                        return false;
+                    }
+                    try (StorageRequestGate.PhysicalRequest ignored = StorageRequestGate.enterPhysicalRequest()) {
+                        if (pages.hasNext() == false) {
+                            pages = null;
+                            return false;
+                        }
+                        ExternalPlanningIo.addMetadataGet(0);
+                        PagedResponse<BlobItem> page = pages.next();
+                        iterator = page.getElements().iterator();
+                        String token = page.getContinuationToken();
+                        if (token == null || token.isEmpty()) {
+                            pages = null;
+                        }
                     }
                 }
-                return false;
+            } catch (TaskCancelledException e) {
+                throw e;
             } catch (Exception e) {
                 String msg = (e instanceof BlobStorageException bse && bse.getStatusCode() == 403)
                     ? "Access denied listing blobs in the configured container. "

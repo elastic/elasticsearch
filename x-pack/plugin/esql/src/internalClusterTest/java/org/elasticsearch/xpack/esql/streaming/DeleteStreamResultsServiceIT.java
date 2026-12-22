@@ -244,14 +244,14 @@ public class DeleteStreamResultsServiceIT extends AbstractEsqlIntegTestCase {
 
     // ---- the wait for the writer ----
 
-    public void testWaitGivesUpWithAConflictAndDeletesNothing() {
+    public void testWaitGivesUpWithARequestTimeoutAndDeletesNothing() {
         EsqlStreamQueryRequestTask task = registerStreamTask();
         String id = storeStream(task, 2, null);
         // The writer never finishes.
         startWriter(task);
         Exception e = deleteFailure(service(client(nodeName), SHORT_WAIT), task.streamId().encoded());
         ElasticsearchStatusException elasticsearchStatusException = as(e, ElasticsearchStatusException.class);
-        assertThat(elasticsearchStatusException.status(), is(RestStatus.CONFLICT));
+        assertThat(elasticsearchStatusException.status(), is(RestStatus.REQUEST_TIMEOUT));
         assertThat(task.isCancelled(), is(true));
         assertThat(metadata(id).status(), is(StreamMetadata.Status.RUNNING));
         assertThat(pageExists(id, 0), is(true));

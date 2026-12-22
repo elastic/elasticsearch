@@ -44,7 +44,7 @@ public class DeleteStreamResultsService {
 
     private static final Logger logger = LogManager.getLogger(DeleteStreamResultsService.class);
 
-    /** How long a delete waits for the writer before it fails with a {@code 409}. */
+    /** How long a delete waits for the writer before it fails with a {@code 408}. */
     static final TimeValue WRITER_TIMEOUT = TimeValue.timeValueSeconds(30);
 
     private final CancelStreamTaskService cancelService;
@@ -73,12 +73,14 @@ public class DeleteStreamResultsService {
      * Deletes the stream, after cancelling its stream task if it runs on this node.
      *
      * @param streamId    the stream to delete. Its task id names the node this must run on.
-     * @param forceDelete delete the stream whatever its status, instead of failing with a {@code 409}: a {@code RUNNING} stream that
-     *                    has no stream task here is tombstoned, and so is one whose writer is not done when the wait for it gives up.
-     *                    For a stream that nothing writes any more: its writer failed, or its node has left or restarted.
+     * @param forceDelete delete the stream whatever its status, instead of failing with a {@code 409} or a {@code 408}: a
+     *                    {@code RUNNING} stream that has no stream task here is tombstoned, and so is one whose writer is not done
+     *                    when the wait for it gives up. For a stream that nothing writes any more: its writer failed, or its node has
+     *                    left or restarted.
      * @param listener    gets {@link AcknowledgedResponse#TRUE}. It fails with a {@code 404} if the stream is not stored or has
      *                    expired, unless this delete cancelled its stream task and the writer is done: stopping the stream is then
-     *                    acknowledged. It fails with a {@code 409} if the stream may still be written.
+     *                    acknowledged. It fails with a {@code 409} if the stream is still {@code RUNNING} and has no stream task
+     *                    here, and with a {@code 408} if its writer is not done when the wait for it gives up.
      */
     public void delete(StreamId streamId, boolean forceDelete, ActionListener<AcknowledgedResponse> listener) {
         final String id = streamId.encoded();
@@ -104,7 +106,7 @@ public class DeleteStreamResultsService {
     }
 
     /**
-     * @param forceDelete go on when the wait gives up, instead of failing with a {@code 409}: the stream is then tombstoned, and what
+     * @param forceDelete go on when the wait gives up, instead of failing with a {@code 408}: the stream is then tombstoned, and what
      *                    its writer still stores is left for the reaper
      * @param listener    gets whether the writer is done, or was never started. It gets {@code false} when a forced delete gave up
      *                    waiting.
@@ -132,7 +134,7 @@ public class DeleteStreamResultsService {
                         l.onFailure(
                             new ElasticsearchStatusException(
                                 "stream [{}] is still being stored [{}] after its stream task ended, try again",
-                                RestStatus.CONFLICT,
+                                RestStatus.REQUEST_TIMEOUT,
                                 id,
                                 writerTimeout
                             )

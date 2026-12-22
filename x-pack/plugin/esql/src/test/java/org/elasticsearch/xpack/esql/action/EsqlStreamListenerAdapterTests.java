@@ -75,6 +75,17 @@ public class EsqlStreamListenerAdapterTests extends ESTestCase {
         assertThat(listener.names, equalTo(List.of(List.of("a", "b"))));
     }
 
+    public void testPageReportsWhetherTheQueryIsPartialSoFar() {
+        RecordingListener listener = new RecordingListener();
+        EsqlStreamListenerAdapter adapter = new EsqlStreamListenerAdapter(listener);
+
+        adapter.onStart(header(), new RecordingSubscription());
+        adapter.onNext(NO_STATS, page(new int[] { 1 }, "a"));
+        adapter.onNext(new StreamedQueryStats(true, 0L, List.of()), page(new int[] { 2 }, "b"));
+
+        assertThat(listener.isPartialSoFar, equalTo(List.of(false, true)));
+    }
+
     public void testPageCanOnlyBeReadInsideOnPage() {
         RecordingListener listener = new RecordingListener();
         List<EsqlStreamResponseListener.PageReader> readers = new ArrayList<>();
@@ -205,6 +216,7 @@ public class EsqlStreamListenerAdapterTests extends ESTestCase {
         private Stream stream;
         private final List<List<Object>> rows = new ArrayList<>();
         private final List<List<Object>> names = new ArrayList<>();
+        private final List<Boolean> isPartialSoFar = new ArrayList<>();
         private Footer completed;
         private Footer failureFooter;
         private Exception failure;
@@ -216,7 +228,8 @@ public class EsqlStreamListenerAdapterTests extends ESTestCase {
         }
 
         @Override
-        public void onPage(PageReader page) {
+        public void onPage(boolean isPartialSoFar, PageReader page) {
+            this.isPartialSoFar.add(isPartialSoFar);
             onPage.accept(page);
         }
 

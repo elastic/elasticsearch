@@ -145,7 +145,7 @@ public class EsqlStreamInternalQueryActionIT extends AbstractEsqlIntegTestCase {
         }
 
         @Override
-        public void onPage(PageReader page) {
+        public void onPage(boolean isPartialSoFar, PageReader page) {
             for (List<Object> row : page.rows()) {
                 values.add(row.getFirst());
             }

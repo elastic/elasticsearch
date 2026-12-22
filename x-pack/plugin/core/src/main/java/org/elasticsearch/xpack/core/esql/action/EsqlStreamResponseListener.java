@@ -33,8 +33,11 @@ public interface EsqlStreamResponseListener {
     /**
      * Called one time for each page that the listener requested.
      * The page is released when this method returns. Thus the listener must read it before it returns.
+     *
+     * @param isPartialSoFar {@code true} if the query has recorded a failure so far. A later page or the footer can still become
+     *                       partial, so only {@link Footer#isPartial()} is final.
      */
-    void onPage(PageReader page);
+    void onPage(boolean isPartialSoFar, PageReader page);
 
     /**
      * Called one time, after the last page. This call also needs demand.

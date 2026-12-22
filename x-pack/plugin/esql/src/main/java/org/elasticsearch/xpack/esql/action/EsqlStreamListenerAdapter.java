@@ -62,7 +62,7 @@ public final class EsqlStreamListenerAdapter implements EsqlStreamListener {
     @Override
     public void onNext(StreamedQueryStats stats, Page page) {
         try (PageReader reader = new PageReader(dataTypes, zoneId, page)) {
-            delegate.onPage(reader);
+            delegate.onPage(stats.isPartial(), reader);
         } catch (Exception e) {
             subscription.fail(e);
         }

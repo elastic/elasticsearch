@@ -80,6 +80,7 @@ import static org.elasticsearch.test.ESTestCase.randomValueOtherThan;
 import static org.elasticsearch.test.ESTestCase.randomValueOtherThanMany;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.empty;
+import static org.hamcrest.Matchers.hasItems;
 import static org.hamcrest.Matchers.hasKey;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.not;
@@ -130,7 +131,7 @@ public final class BlobStoreTestUtil {
                 ) {
                     repositoryData = RepositoryData.snapshotsFromXContent(parser, latestGen, false);
                 }
-                assertIndexUUIDs(repository, repositoryData);
+                assertIndexUUIDs(blobContainer, repositoryData);
                 assertSnapshotUUIDs(repository, repositoryData, new ActionListener<>() {
                     @Override
                     public void onResponse(AssertionError assertionError) {
@@ -199,9 +200,9 @@ public final class BlobStoreTestUtil {
         }
     }
 
-    private static void assertIndexUUIDs(BlobStoreRepository repository, RepositoryData repositoryData) throws IOException {
+    static void assertIndexUUIDs(BlobContainer repoRoot, RepositoryData repositoryData) throws IOException {
         final List<String> expectedIndexUUIDs = repositoryData.getIndices().values().stream().map(IndexId::getId).toList();
-        final BlobContainer indicesContainer = repository.blobContainer().children(randomPurpose()).get("indices");
+        final BlobContainer indicesContainer = repoRoot.children(randomPurpose()).get("indices");
         final List<String> foundIndexUUIDs;
         if (indicesContainer == null) {
             foundIndexUUIDs = Collections.emptyList();
@@ -215,21 +216,32 @@ public final class BlobStoreTestUtil {
         }
         assertThat(foundIndexUUIDs, containsInAnyOrder(expectedIndexUUIDs.toArray(Strings.EMPTY_ARRAY)));
         for (String indexId : foundIndexUUIDs) {
-            final Set<String> indexMetaGenerationsFound = indicesContainer.children(randomPurpose())
+            final Set<String> indexMetaBlobsFound = indicesContainer.children(randomPurpose())
                 .get(indexId)
                 .listBlobsByPrefix(randomPurpose(), BlobStoreRepository.METADATA_PREFIX)
+                .keySet();
+            final IndexId idx = repositoryData.getIndices().values().stream().filter(i -> i.getId().equals(indexId)).findFirst().get();
+            final String[] indexMetaBlobsExpected = repositoryData.getSnapshots(idx)
+                .stream()
+                .map(id -> Strings.format(METADATA_NAME_FORMAT, repositoryData.indexMetaDataGenerations().indexMetaBlobId(id, idx)))
+                .distinct()
+                .toArray(String[]::new);
+            // TODO: assert exact equality; requires cleanup functionality for index meta generations blobs
+            assertThat(indexMetaBlobsFound, hasItems(indexMetaBlobsExpected));
+        }
+    }
+
+    static void assertSnapshotRootBlobs(BlobContainer repoRoot, Collection<SnapshotId> snapshotIds) throws IOException {
+        for (String prefix : new String[] { BlobStoreRepository.SNAPSHOT_PREFIX, BlobStoreRepository.METADATA_PREFIX }) {
+            final Set<String> foundBlobs = repoRoot.listBlobs(randomPurpose())
                 .keySet()
                 .stream()
-                .map(p -> p.replace(BlobStoreRepository.METADATA_PREFIX, "").replace(METADATA_BLOB_NAME_SUFFIX, ""))
+                .filter(p -> p.startsWith(prefix))
                 .collect(Collectors.toSet());
-            final Set<String> indexMetaGenerationsExpected = new HashSet<>();
-            final IndexId idx = repositoryData.getIndices().values().stream().filter(i -> i.getId().equals(indexId)).findFirst().get();
-            for (SnapshotId snapshotId : repositoryData.getSnapshots(idx)) {
-                indexMetaGenerationsExpected.add(repositoryData.indexMetaDataGenerations().indexMetaBlobId(snapshotId, idx));
-            }
-            // TODO: assertEquals(indexMetaGenerationsExpected, indexMetaGenerationsFound); requires cleanup functionality for
-            // index meta generations blobs
-            assertTrue(indexMetaGenerationsFound.containsAll(indexMetaGenerationsExpected));
+            final String[] expectedBlobs = snapshotIds.stream()
+                .map(id -> prefix + id.getUUID() + METADATA_BLOB_NAME_SUFFIX)
+                .toArray(String[]::new);
+            assertThat(foundBlobs, containsInAnyOrder(expectedBlobs));
         }
     }
 
@@ -240,16 +252,7 @@ public final class BlobStoreTestUtil {
     ) throws IOException {
         final BlobContainer repoRoot = repository.blobContainer();
         final Collection<SnapshotId> snapshotIds = repositoryData.getSnapshotIds();
-        final List<String> expectedSnapshotUUIDs = snapshotIds.stream().map(SnapshotId::getUUID).toList();
-        for (String prefix : new String[] { BlobStoreRepository.SNAPSHOT_PREFIX, BlobStoreRepository.METADATA_PREFIX }) {
-            final Collection<String> foundSnapshotUUIDs = repoRoot.listBlobs(randomPurpose())
-                .keySet()
-                .stream()
-                .filter(p -> p.startsWith(prefix))
-                .map(p -> p.replace(prefix, "").replace(METADATA_BLOB_NAME_SUFFIX, ""))
-                .collect(Collectors.toSet());
-            assertThat(foundSnapshotUUIDs, containsInAnyOrder(expectedSnapshotUUIDs.toArray(Strings.EMPTY_ARRAY)));
-        }
+        assertSnapshotRootBlobs(repoRoot, snapshotIds);
 
         final BlobContainer indicesContainer = repository.getBlobContainer().children(randomPurpose()).get("indices");
         final Map<String, BlobContainer> indices;

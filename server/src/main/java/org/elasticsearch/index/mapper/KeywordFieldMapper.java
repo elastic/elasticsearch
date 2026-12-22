@@ -1672,15 +1672,6 @@ public final class KeywordFieldMapper extends FieldMapper {
     }
 
     @Override
-    public void recordEmptyArrayInOrder(LuceneDocument doc) {
-        if (fieldType().diskFormat() == KeywordFieldType.DocValuesDiskFormat.BINARY_COLUMNAR_PAYLOAD) {
-            ColumnarBinaryDocValuesField.recordEmptyArray(doc, fieldType().name(), payloadTypeWhenValueless);
-        } else {
-            super.recordEmptyArrayInOrder(doc);
-        }
-    }
-
-    @Override
     public String getOffsetFieldName() {
         return offsetsFieldName;
     }

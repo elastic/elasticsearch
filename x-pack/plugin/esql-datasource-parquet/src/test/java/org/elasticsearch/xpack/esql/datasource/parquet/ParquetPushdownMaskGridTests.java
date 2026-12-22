@@ -24,6 +24,8 @@ import org.elasticsearch.xpack.esql.core.expression.MapExpression;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.pushdown.PushdownLiteralConversion;
+import org.elasticsearch.xpack.esql.datasources.spi.FilterPushdownSupport;
 import org.elasticsearch.xpack.esql.evaluator.EvalMapper;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvCompare;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvContains;
@@ -105,13 +107,31 @@ public class ParquetPushdownMaskGridTests extends ESTestCase {
             bytes("b"),
             bytes("c"),
             bytes("d")
+        ),
+        new Fixture(
+            DataType.BOOLEAN,
+            new Object[] { Boolean.FALSE, Boolean.TRUE, Boolean.FALSE, Boolean.TRUE, null, Boolean.FALSE },
+            new Object[] { Boolean.TRUE, Boolean.FALSE, Boolean.TRUE, null, Boolean.FALSE, Boolean.TRUE },
+            Boolean.FALSE,
+            Boolean.TRUE,
+            Boolean.TRUE
+        ),
+        new Fixture(
+            DataType.DATE_NANOS,
+            new Object[] { 10_000_000L, 20_000_000L, 30_000_001L, 40_000_000L, 50_000_000L, null },
+            new Object[] { 20_000_000L, 20_000_000L, 40_000_000L, 40_000_000L, null, 30_000_001L },
+            20_000_000L,
+            30_000_001L,
+            40_000_000L
         )
     );
 
     public void testMaskNeverDropsARowTheFilterKeeps() {
         int checked = 0;
+        int exactChecked = 0;
         int unevaluable = 0;
         List<String> failures = new ArrayList<>();
+        ParquetFilterPushdownSupport pushdownSupport = new ParquetFilterPushdownSupport();
         for (Fixture fixture : FIXTURES) {
             Attribute x = new ReferenceAttribute(Source.EMPTY, "x", fixture.type());
             Attribute y = new ReferenceAttribute(Source.EMPTY, "y", fixture.type());
@@ -132,21 +152,29 @@ public class ParquetPushdownMaskGridTests extends ESTestCase {
                             continue;
                         }
                         checked++;
+                        boolean isYes = pushdownSupport.canPush(expr) == FilterPushdownSupport.Pushability.YES;
+                        Expression pushedExpr = isYes ? PushdownLiteralConversion.rewrite(expr) : expr;
+                        if (isYes) {
+                            exactChecked++;
+                        }
                         String cell = fixture.type() + " " + describe(expr);
                         WordMask mask;
                         try {
-                            mask = new ParquetPushedExpressions(List.of(expr)).evaluateFilter(
+                            mask = new ParquetPushedExpressions(List.of(pushedExpr)).evaluateFilter(
                                 blocks,
                                 fixture.rows().length,
                                 new WordMask()
                             );
-                        } catch (RuntimeException e) {
+                        } catch (RuntimeException | AssertionError e) {
                             failures.add(cell + " threw " + e);
                             continue;
                         }
                         for (int row = 0; row < truth.length; row++) {
-                            if (truth[row] && mask != null && mask.get(row) == false) {
+                            boolean survived = mask == null || mask.get(row);
+                            if (truth[row] && survived == false) {
                                 failures.add(cell + " dropped row " + row + " (" + fixture.rows()[row] + ")");
+                            } else if (isYes && truth[row] == false && survived) {
+                                failures.add(cell + " YES over-admitted row " + row + " (" + fixture.rows()[row] + ")");
                             }
                         }
                     }
@@ -157,10 +185,113 @@ public class ParquetPushdownMaskGridTests extends ESTestCase {
             }
         }
         assertTrue("the grid evaluated too few cells to mean anything: " + checked, checked > 500);
+        assertTrue("the grid checked too few YES exact cells: " + exactChecked, exactChecked > 30);
         // A cell the engine cannot evaluate proves nothing, so a grid that quietly stopped evaluating would still pass
         // the count above. Hold the skipped share down instead of letting it drift.
         assertThat("cells the engine could not evaluate", unevaluable, lessThan(checked / 2));
         assertTrue(failures.size() + " of " + checked + " cells failed:\n" + String.join("\n", failures), failures.isEmpty());
+    }
+
+    public void testDoubleInSpecialValuesAndMixedNumericInPreRewriteOracle() {
+        ParquetFilterPushdownSupport pushdownSupport = new ParquetFilterPushdownSupport();
+
+        // 1. Same-type DOUBLE IN with NaN, -0.0, +0.0, +Infinity, -Infinity against real ES|QL EvalMapper.
+        Object[] doubleRows = new Object[] { -0.0d, 0.0d, Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY, 20.0d, null };
+        Attribute dAttr = new ReferenceAttribute(Source.EMPTY, "d", DataType.DOUBLE);
+        try (Block dBlock = block(DataType.DOUBLE, doubleRows)) {
+            Page page = new Page(dBlock);
+            Layout layout = new Layout.Builder().append(List.of(dAttr)).build();
+            Map<String, Block> blocks = Map.of("d", dBlock);
+
+            List<Expression> doubleIns = List.of(
+                new In(Source.EMPTY, dAttr, List.of(lit(Double.NaN, DataType.DOUBLE))),
+                new In(Source.EMPTY, dAttr, List.of(lit(-0.0d, DataType.DOUBLE))),
+                new In(Source.EMPTY, dAttr, List.of(lit(0.0d, DataType.DOUBLE))),
+                new In(Source.EMPTY, dAttr, List.of(lit(Double.POSITIVE_INFINITY, DataType.DOUBLE))),
+                new In(Source.EMPTY, dAttr, List.of(lit(Double.NEGATIVE_INFINITY, DataType.DOUBLE))),
+                new In(
+                    Source.EMPTY,
+                    dAttr,
+                    List.of(
+                        lit(Double.NaN, DataType.DOUBLE),
+                        lit(-0.0d, DataType.DOUBLE),
+                        lit(0.0d, DataType.DOUBLE),
+                        lit(Double.POSITIVE_INFINITY, DataType.DOUBLE),
+                        lit(Double.NEGATIVE_INFINITY, DataType.DOUBLE)
+                    )
+                )
+            );
+            for (Expression in : doubleIns) {
+                for (Expression expr : List.of(in, new Not(Source.EMPTY, in))) {
+                    assertEquals(FilterPushdownSupport.Pushability.YES, pushdownSupport.canPush(expr));
+                    FilterPushdownSupport.PushdownResult push = pushdownSupport.pushFilters(List.of(expr));
+                    assertTrue(push.remainder().isEmpty());
+                    boolean[] truth = oracle(expr, page, layout);
+                    assertNotNull(truth);
+                    WordMask mask = ((ParquetPushedExpressions) push.pushedFilter()).evaluateFilter(
+                        blocks,
+                        doubleRows.length,
+                        new WordMask()
+                    );
+                    for (int row = 0; row < truth.length; row++) {
+                        boolean survived = mask == null || mask.get(row);
+                        assertEquals("DOUBLE IN YES parity mismatch for " + expr + " at row " + row, truth[row], survived);
+                    }
+                }
+            }
+            // Pin signed-zero and NaN semantics specifically against the real oracle.
+            assertArrayEquals(new boolean[] { false, false, true, false, false, false, false }, oracle(doubleIns.get(0), page, layout));
+            assertArrayEquals(new boolean[] { true, false, false, false, false, false, false }, oracle(doubleIns.get(1), page, layout));
+            assertArrayEquals(new boolean[] { false, true, false, false, false, false, false }, oracle(doubleIns.get(2), page, layout));
+        }
+
+        // 2. Mixed-numeric IN pre-rewrite pins: integer i=0 with i IN (-0.0, 2.0) and
+        // long l=9007199254740993L with l IN (9007199254740992L, 0.5).
+        Object[] intRows = new Object[] { 0, 1, 2, null };
+        Attribute iAttr = new ReferenceAttribute(Source.EMPTY, "i", DataType.INTEGER);
+        try (Block iBlock = block(DataType.INTEGER, intRows)) {
+            Page page = new Page(iBlock);
+            Layout layout = new Layout.Builder().append(List.of(iAttr)).build();
+            Expression intMixedIn = new In(Source.EMPTY, iAttr, List.of(lit(-0.0d, DataType.DOUBLE), lit(2.0d, DataType.DOUBLE)));
+            boolean[] truth = oracle(intMixedIn, page, layout);
+            assertArrayEquals(new boolean[] { false, false, true, false }, truth);
+            FilterPushdownSupport.PushdownResult push = pushdownSupport.pushFilters(List.of(intMixedIn));
+            assertFalse("i IN (-0.0, 2.0) must not push", push.hasPushedFilter());
+            assertEquals(List.of(intMixedIn), push.remainder());
+            assertArrayEquals(truth, oracle(push.remainder().getFirst(), page, layout));
+
+            Expression notIntMixedIn = new Not(Source.EMPTY, intMixedIn);
+            boolean[] notTruth = oracle(notIntMixedIn, page, layout);
+            assertArrayEquals(new boolean[] { true, true, false, false }, notTruth);
+            FilterPushdownSupport.PushdownResult notPush = pushdownSupport.pushFilters(List.of(notIntMixedIn));
+            assertFalse("NOT(i IN (-0.0, 2.0)) must not push", notPush.hasPushedFilter());
+            assertArrayEquals(notTruth, oracle(notPush.remainder().getFirst(), page, layout));
+        }
+
+        Object[] longRows = new Object[] { 9007199254740993L, 9007199254740992L, 0L, null };
+        Attribute lAttr = new ReferenceAttribute(Source.EMPTY, "l", DataType.LONG);
+        try (Block lBlock = block(DataType.LONG, longRows)) {
+            Page page = new Page(lBlock);
+            Layout layout = new Layout.Builder().append(List.of(lAttr)).build();
+            Expression longMixedIn = new In(
+                Source.EMPTY,
+                lAttr,
+                List.of(lit(9007199254740992L, DataType.LONG), lit(0.5d, DataType.DOUBLE))
+            );
+            boolean[] truth = oracle(longMixedIn, page, layout);
+            assertArrayEquals(new boolean[] { true, true, false, false }, truth);
+            FilterPushdownSupport.PushdownResult push = pushdownSupport.pushFilters(List.of(longMixedIn));
+            assertFalse("l IN (9007199254740992L, 0.5) must not push", push.hasPushedFilter());
+            assertEquals(List.of(longMixedIn), push.remainder());
+            assertArrayEquals(truth, oracle(push.remainder().getFirst(), page, layout));
+
+            Expression notLongMixedIn = new Not(Source.EMPTY, longMixedIn);
+            boolean[] notTruth = oracle(notLongMixedIn, page, layout);
+            assertArrayEquals(new boolean[] { false, false, true, false }, notTruth);
+            FilterPushdownSupport.PushdownResult notPush = pushdownSupport.pushFilters(List.of(notLongMixedIn));
+            assertFalse("NOT(l IN (9007199254740992L, 0.5)) must not push", notPush.hasPushedFilter());
+            assertArrayEquals(notTruth, oracle(notPush.remainder().getFirst(), page, layout));
+        }
     }
 
     private static List<Expression> leaves(Fixture f, Attribute x, Attribute y) {
@@ -201,16 +332,18 @@ public class ParquetPushdownMaskGridTests extends ESTestCase {
         // the scalar siblings, held to the same obligation
         leaves.add(new Equals(Source.EMPTY, x, mid, null));
         leaves.add(new NotEquals(Source.EMPTY, x, mid, null));
-        leaves.add(new GreaterThan(Source.EMPTY, x, mid, null));
-        leaves.add(new GreaterThanOrEqual(Source.EMPTY, x, mid, null));
-        leaves.add(new LessThan(Source.EMPTY, x, mid, null));
-        leaves.add(new LessThanOrEqual(Source.EMPTY, x, mid, null));
-        leaves.add(new In(Source.EMPTY, x, List.of(lo, hi)));
-        for (boolean includeLower : new boolean[] { true, false }) {
-            for (boolean includeUpper : new boolean[] { true, false }) {
-                leaves.add(new Range(Source.EMPTY, x, lo, includeLower, hi, includeUpper, null));
+        if (t != DataType.BOOLEAN) {
+            leaves.add(new GreaterThan(Source.EMPTY, x, mid, null));
+            leaves.add(new GreaterThanOrEqual(Source.EMPTY, x, mid, null));
+            leaves.add(new LessThan(Source.EMPTY, x, mid, null));
+            leaves.add(new LessThanOrEqual(Source.EMPTY, x, mid, null));
+            for (boolean includeLower : new boolean[] { true, false }) {
+                for (boolean includeUpper : new boolean[] { true, false }) {
+                    leaves.add(new Range(Source.EMPTY, x, lo, includeLower, hi, includeUpper, null));
+                }
             }
         }
+        leaves.add(new In(Source.EMPTY, x, List.of(lo, hi)));
         return leaves;
     }
 
@@ -221,6 +354,7 @@ public class ParquetPushdownMaskGridTests extends ESTestCase {
         return List.of(
             leaf,
             new Not(Source.EMPTY, leaf),
+            new And(Source.EMPTY, leaf, other),
             new And(Source.EMPTY, leaf, pushable),
             new Or(Source.EMPTY, leaf, other),
             new Or(Source.EMPTY, new And(Source.EMPTY, other, leaf), pushable),
@@ -248,13 +382,25 @@ public class ParquetPushdownMaskGridTests extends ESTestCase {
 
     private Block block(DataType type, Object[] values) {
         return switch (type) {
-            case LONG, DATETIME -> {
+            case LONG, DATETIME, DATE_NANOS -> {
                 try (var builder = blockFactory.newLongBlockBuilder(values.length)) {
                     for (Object v : values) {
                         if (v == null) {
                             builder.appendNull();
                         } else {
                             builder.appendLong((Long) v);
+                        }
+                    }
+                    yield builder.build();
+                }
+            }
+            case BOOLEAN -> {
+                try (var builder = blockFactory.newBooleanBlockBuilder(values.length)) {
+                    for (Object v : values) {
+                        if (v == null) {
+                            builder.appendNull();
+                        } else {
+                            builder.appendBoolean((Boolean) v);
                         }
                     }
                     yield builder.build();

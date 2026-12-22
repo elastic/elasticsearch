@@ -1,7 +1,7 @@
 {
   "indices.refresh": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-refresh",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-refresh",
       "description": "Refresh an index"
     },
     "stability": "stable",

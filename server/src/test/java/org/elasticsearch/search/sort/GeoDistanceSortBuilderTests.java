@@ -14,6 +14,7 @@ import org.apache.lucene.index.Term;
 import org.apache.lucene.search.SortField;
 import org.apache.lucene.search.TermQuery;
 import org.elasticsearch.ElasticsearchParseException;
+import org.elasticsearch.common.ParsingException;
 import org.elasticsearch.common.geo.GeoDistance;
 import org.elasticsearch.common.geo.GeoPoint;
 import org.elasticsearch.common.lucene.search.Queries;
@@ -206,6 +207,22 @@ public class GeoDistanceSortBuilderTests extends AbstractSortTestCase<GeoDistanc
                 () -> GeoDistanceSortBuilder.fromXContent(itemParser, "")
             );
             assertEquals("sort_mode [sum] isn't supported for sorting by geo distance", e.getMessage());
+        }
+    }
+
+    /**
+     * A value that is neither a known option nor a string comes before any field name has been seen, for example a
+     * boolean or a number where the points were expected. It must be rejected as bad input.
+     */
+    public void testNonStringValueBeforeFieldNameIsRejected() throws IOException {
+        for (String value : new String[] { "true", "5", "1.5" }) {
+            String json = "{ \"testname\" : " + value + ", \"order\" : \"asc\" }";
+            try (XContentParser itemParser = createParser(JsonXContent.jsonXContent, json)) {
+                itemParser.nextToken();
+
+                ParsingException e = expectThrows(ParsingException.class, () -> GeoDistanceSortBuilder.fromXContent(itemParser, ""));
+                assertEquals("[_geo_distance] does not support [testname]", e.getMessage());
+            }
         }
     }
 

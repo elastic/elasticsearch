@@ -181,11 +181,6 @@ public final class PushDownAndCombineLimits extends OptimizerRules.Parameterized
         }
     }
 
-    /**
-     * Determines if the provided {@link Alias} expression depends on document data by traversing its expression tree.
-     * Returns {@code true} if any child expression requires access to document-specific values, such as the {@link Score} function.
-     * This is used to prevent pushing down limits past operations that need to evaluate expressions using document data.
-     */
     private static boolean canPushThrough(UnaryPlan unary) {
         return unary instanceof Eval
             || unary instanceof Project
@@ -205,6 +200,11 @@ public final class PushDownAndCombineLimits extends OptimizerRules.Parameterized
         return false;
     }
 
+    /**
+     * Determines if the provided {@link Alias} expression depends on document data by traversing its expression tree.
+     * Returns {@code true} if any child expression requires access to document-specific values, such as the {@link Score} function.
+     * This is used to prevent pushing down limits past operations that need to evaluate expressions using document data.
+     */
     private boolean evalAliasNeedsData(Eval eval) {
         Holder<Boolean> needsData = new Holder<>(false);
         eval.forEachExpression(expr -> {

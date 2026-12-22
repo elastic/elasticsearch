@@ -6221,8 +6221,10 @@ public final class GlobExpander {
         int maxFiles
     ) {
         int maxActive = Math.max(1, effectiveConcurrency);
-        // Cap only dynamically split slices so large folder layouts never starve giant-leaf promotion.
-        int maxSplitSlices = 4 * maxActive;
+        // Cap total key-range slices (initial Slot.Range roots + dynamically split slices) at
+        // 4 * maxActive while keeping initial Slot.Folder roots exempt so large folder layouts
+        // never starve giant-leaf promotion.
+        int maxRangeSlices = 4 * maxActive;
         boolean bounded = maxFiles < Integer.MAX_VALUE;
         int maxSliceKept = bounded ? maxFiles : Integer.MAX_VALUE;
         int leadingListed = bounded ? sharedListedCount.get() : 0;
@@ -6233,7 +6235,7 @@ public final class GlobExpander {
         Deque<RangeSlice> readyQueue = new ArrayDeque<>();
         List<RangeSlice> liveSlices = new ArrayList<>();
         List<RangeSlice> roots = new ArrayList<>(slots.size());
-        int[] state = new int[3]; // [0]=activeWorkers, [1]=splitSlicesCreated, [2]=inFlightTasks
+        int[] state = new int[3]; // [0]=activeWorkers, [1]=rangeSlicesCreated, [2]=inFlightTasks
         boolean[] completed = new boolean[1];
         boolean[] prefixSatisfied = new boolean[1];
 
@@ -6273,6 +6275,7 @@ public final class GlobExpander {
                     RangeSlice rangeSlice = new RangeSlice(prefix, namePrefix, startAfter, endInclusive, false, prefixLen, maxSliceKept);
                     roots.add(rangeSlice);
                     readyQueue.addLast(rangeSlice);
+                    state[1]++;
                 }
             }
         }
@@ -6437,7 +6440,7 @@ public final class GlobExpander {
                     while (next != null && next.obsolete.get()) {
                         next = readyQueue.pollFirst();
                     }
-                    if (next == null && allowResplit && prefixSatisfied[0] == false && state[1] < maxSplitSlices) {
+                    if (next == null && allowResplit && prefixSatisfied[0] == false && state[1] < maxRangeSlices) {
                         next = trySplitLiveSlice(liveSlices, maxSliceKept);
                         if (next != null) {
                             state[1]++;

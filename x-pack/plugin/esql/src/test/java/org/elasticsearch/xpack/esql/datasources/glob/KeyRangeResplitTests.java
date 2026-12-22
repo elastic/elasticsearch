@@ -191,9 +191,9 @@ public class KeyRangeResplitTests extends ESTestCase {
         FileList serial = runSerial(pattern, provider);
         FileList parallel = runAsync(pattern, spy, 4, 4);
         assertExactFileListParity(serial, parallel);
-        // Initial Fix A emits at most 2 * 4 = 8 range slices; skew triggers idle re-split up to 4 * 4 extra slices.
+        // Initial Fix A emits at most 2 * 4 = 8 range slices; skew triggers idle re-split within the 4 * 4 total cap.
         assertThat(distinctSliceStarts.size(), greaterThan(2 * 4));
-        assertThat(distinctSliceStarts.size(), lessThanOrEqualTo(2 * 4 + 4 * 4));
+        assertThat(distinctSliceStarts.size(), lessThanOrEqualTo(4 * 4));
     }
 
     public void testConcurrentSplitTrimsParentPageAfterHiShrinks() throws Exception {
@@ -583,7 +583,6 @@ public class KeyRangeResplitTests extends ESTestCase {
         Object rangeLock = new Object();
         Set<String> distinctStarts = ConcurrentHashMap.newKeySet();
         List<String[]> initialRanges = new ArrayList<>();
-        Set<String> resplitStarts = ConcurrentHashMap.newKeySet();
         StorageProvider spy = new DelegatingStorageProvider() {
             @Override
             protected StorageProvider delegate() {
@@ -604,9 +603,6 @@ public class KeyRangeResplitTests extends ESTestCase {
                     if (token == null) {
                         synchronized (rangeLock) {
                             if (distinctStarts.add(startAfter)) {
-                                // Initial Slot.Range roots tile (lastWarmKey, null) with disjoint intervals;
-                                // trySplitLiveSlice only runs after a parent has read >= 2 pages, so every
-                                // dynamic resplit starts strictly inside an already-seen initial root.
                                 boolean isResplit = false;
                                 for (String[] root : initialRanges) {
                                     if (Utf8KeyOrder.compare(startAfter, root[0]) > 0
@@ -615,13 +611,13 @@ public class KeyRangeResplitTests extends ESTestCase {
                                         break;
                                     }
                                 }
-                                if (isResplit) {
-                                    resplitStarts.add(startAfter);
-                                } else {
+                                if (isResplit == false) {
                                     initialRanges.add(new String[] { startAfter, endInclusive });
                                 }
                             }
                         }
+                    } else {
+                        distinctStarts.add(startAfter);
                     }
                     Thread.yield();
                 }
@@ -636,10 +632,13 @@ public class KeyRangeResplitTests extends ESTestCase {
         FileList serial = runSerial(pattern, provider);
         FileList parallel = runAsync(pattern, spy, concurrency, concurrency);
         assertExactFileListParity(serial, parallel);
-        // keyRangeExpandAsync creates at most 2 * concurrency initial range roots, and
-        // fanOutAsync caps dynamically split slices separately at 4 * concurrency.
+        // Initial Slot.Range roots (<= 2 * concurrency) share the 4 * concurrency total cap with dynamic resplits.
         assertThat("initial range roots must not exceed 2 * concurrency", initialRanges.size(), lessThanOrEqualTo(2 * concurrency));
-        assertThat("dynamic resplit slices must not exceed 4 * concurrency", resplitStarts.size(), lessThanOrEqualTo(4 * concurrency));
+        assertThat(
+            "total range slices (initial + resplit) must not exceed 4 * concurrency",
+            distinctStarts.size(),
+            lessThanOrEqualTo(4 * concurrency)
+        );
     }
 
     public void testFlatNonRecursiveGlobResplitsAndMatchesSerial() throws Exception {

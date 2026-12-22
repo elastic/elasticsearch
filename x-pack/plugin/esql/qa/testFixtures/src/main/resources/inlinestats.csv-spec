@@ -6323,3 +6323,70 @@ FROM employees
 ca:long | cz:long | mm:integer
 232     | 100     | 74999
 ;
+
+// The grouping has the name of the column that it reads, and another type.
+groupingOfAnotherTypeThanTheColumnOfTheSameNameItReads
+required_capability: inline_stats_fix_grouping_named_like_a_column_it_reads
+
+FROM employees
+| WHERE emp_no <= 10005
+| INLINE STATS c = COUNT(*) BY first_name = LENGTH(first_name)
+| KEEP emp_no, first_name, c
+| SORT emp_no
+;
+
+emp_no:integer | first_name:integer | c:long
+10001          | 6                  | 1
+10002          | 7                  | 2
+10003          | 5                  | 1
+10004          | 9                  | 1
+10005          | 7                  | 2
+;
+
+// The grouping is computed once from the column of the same name: its definition is not applied to its own result.
+groupingThatAppendsToTheColumnOfTheSameNameItReads
+skip_flattened_rewrite: aggregate_reads_grouping_alias
+required_capability: inline_stats
+
+FROM employees
+| WHERE emp_no <= 10002
+| INLINE STATS c = COUNT(*), m = MAX(first_name) BY first_name = CONCAT(first_name, "!")
+| KEEP emp_no, first_name, c, m
+| SORT emp_no
+;
+
+emp_no:integer | first_name:keyword | c:long | m:keyword
+10001          | Georgi!            | 1      | Georgi!
+10002          | Bezalel!           | 1      | Bezalel!
+;
+
+// One grouping changes the type of the column of its name, and another grouping reads that column.
+groupingReadsTheColumnThatAnotherGroupingOfItsNameChangesTheTypeOf
+required_capability: inline_stats_fix_grouping_named_like_a_column_it_reads
+
+FROM employees
+| WHERE emp_no <= 10003
+| INLINE STATS c = COUNT(*) BY salary = salary::keyword, s2 = salary % 4
+| KEEP emp_no, salary, s2, c
+| SORT emp_no
+;
+
+emp_no:integer | salary:keyword | s2:integer | c:long
+10001          | 57305          | 1          | 1
+10002          | 56371          | 3          | 1
+10003          | 61805          | 1          | 1
+;
+
+// Nothing after the INLINE STATS refers to the grouping that has another type than the column of its name.
+groupingOfAnotherTypeThanTheColumnOfTheSameNameItReadsAtTheEnd
+required_capability: inline_stats_fix_grouping_named_like_a_column_it_reads
+
+FROM employees
+| WHERE emp_no == 10001
+| KEEP emp_no, first_name
+| INLINE STATS c = COUNT(*) BY first_name = LENGTH(first_name)
+;
+
+emp_no:integer | c:long | first_name:integer
+10001          | 1      | 6
+;

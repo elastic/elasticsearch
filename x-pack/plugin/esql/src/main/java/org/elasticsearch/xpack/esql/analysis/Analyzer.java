@@ -1363,6 +1363,13 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 inputAttributes.removeIf(a -> unresolvedGroupingNames.contains(a.name()));
                 List<Attribute> resolvedList = NamedExpressions.mergeOutputAttributes(resolvedGroupings, inputAttributes);
 
+                // By the id of the alias, which a grouping shares with its copy in the aggregates also while neither is resolved
+                Map<NameId, Alias> aliasedGroupingsById = new HashMap<>();
+                for (Expression grouping : newGroupings) {
+                    if (grouping instanceof Alias alias) {
+                        aliasedGroupingsById.put(alias.id(), alias);
+                    }
+                }
                 List<NamedExpression> newAggregates = new ArrayList<>(aggregates.size());
                 // If no groupings are resolved, skip the resolution of the references to groupings in the aggregates, resolve the
                 // aggregations that do not reference to groupings, so that the fields/attributes referenced by the aggregations can be
@@ -1370,6 +1377,15 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 int aggsIndexLimit = resolvedGroupings.isEmpty() ? aggregates.size() - groupings.size() : aggregates.size();
                 for (int i = 0; i < aggregates.size(); i++) {
                     NamedExpression maybeResolvedAgg = aggregates.get(i);
+                    // An INLINE STATS has each grouping with a name of its own in its aggregates a second time. That copy is the
+                    // grouping, so its names are those of the input and not those of the groupings.
+                    if (maybeResolvedAgg instanceof Alias copy && aliasedGroupingsById.get(copy.id()) instanceof Alias grouping) {
+                        if (grouping.equals(copy) == false) {
+                            changed.set(true);
+                        }
+                        newAggregates.add(grouping);
+                        continue;
+                    }
                     if (i < aggsIndexLimit) { // Skip resolving references to groupings in the aggs if no groupings are resolved yet.
                         maybeResolvedAgg = (NamedExpression) maybeResolvedAgg.transformUp(UnresolvedAttribute.class, ua -> {
                             Expression ne = ua;

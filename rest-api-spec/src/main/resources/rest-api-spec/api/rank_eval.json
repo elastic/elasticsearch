@@ -1,7 +1,7 @@
 {
   "rank_eval": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-rank-eval",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-rank-eval",
       "description": "Evaluate ranked search results"
     },
     "stability": "stable",

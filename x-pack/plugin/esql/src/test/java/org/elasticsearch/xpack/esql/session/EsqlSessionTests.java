@@ -7,7 +7,6 @@
 
 package org.elasticsearch.xpack.esql.session;
 
-import org.elasticsearch.Build;
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
@@ -1475,14 +1474,13 @@ public class EsqlSessionTests extends ESTestCase {
             List.of()
         );
 
-        assertFalse("default configuration disables external_paged_reducers", captureExternalResolve(plan, path).externalPagedReducers());
+        assertTrue("default configuration enables external_paged_reducers", captureExternalResolve(plan, path).externalPagedReducers());
 
-        QueryPragmas pagedPragmas = new QueryPragmas(Settings.builder().put(QueryPragmas.EXTERNAL_PAGED_REDUCERS.getKey(), true).build());
-        Configuration pagedCfg = EsqlTestUtils.configuration(pagedPragmas, "", TEST_PARSER.createStatement("FROM test"));
-        assertEquals(
-            "preAnalyzeExternalSources must forward pragmas().externalPagedReducers()",
-            Build.current().isSnapshot(),
-            captureExternalResolve(plan, path, null, pagedCfg).externalPagedReducers()
+        QueryPragmas eagerPragmas = new QueryPragmas(Settings.builder().put(QueryPragmas.EXTERNAL_PAGED_REDUCERS.getKey(), false).build());
+        Configuration eagerCfg = EsqlTestUtils.configuration(eagerPragmas, "", TEST_PARSER.createStatement("FROM test"));
+        assertFalse(
+            "preAnalyzeExternalSources must forward pragmas().externalPagedReducers()=false",
+            captureExternalResolve(plan, path, null, eagerCfg).externalPagedReducers()
         );
     }
 
@@ -2331,7 +2329,8 @@ public class EsqlSessionTests extends ESTestCase {
                     (indicesOptions, indexExpressions, returnLocalAll) -> Map.of(),
                     ProjectMetadata.builder(ProjectId.DEFAULT).build(),
                     PlannerSettings.DEFAULTS,
-                    services
+                    services,
+                    null
                 ) {
                     @Override
                     PlanningCpuTracker planningCpu() {

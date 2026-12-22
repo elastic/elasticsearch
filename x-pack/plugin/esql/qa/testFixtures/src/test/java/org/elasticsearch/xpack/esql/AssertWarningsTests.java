@@ -17,8 +17,8 @@ import static org.hamcrest.Matchers.containsString;
 public class AssertWarningsTests extends ESTestCase {
 
     /**
-     * The context is the whole query response. Rendering it for every allowed warning ran the generative tests out of heap
-     * (https://github.com/elastic/elasticsearch/issues/158881), so it may only be rendered for an unexpected warning.
+     * The context is the whole query response. Rendering it for every allowed warning ran the generative tests out of heap,
+     * so it may only be rendered for an unexpected warning.
      */
     public void testAllowedRegexesDoesNotRenderContextForAllowedWarnings() {
         Object context = new Object() {

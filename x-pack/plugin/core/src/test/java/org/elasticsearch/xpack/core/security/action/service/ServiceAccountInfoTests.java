@@ -650,7 +650,7 @@ public class ServiceAccountInfoTests extends AbstractWireSerializingTestCase<Ser
 
     /**
      * Profile uids are attached beside whichever authors the account has, as flat siblings of the author objects, and
-     * a uid for an author the account does not have is dropped.
+     * a uid for an author the account does not have is dropped. The rest of the account is kept as it was.
      */
     public void testProfileUidsAreReportedBesideTheAuthorsTheAccountHas() throws IOException {
         final ServiceAccountAuthor createdBy = new ServiceAccountAuthor("alice", null, null, "native1", "native", null);
@@ -658,10 +658,10 @@ public class ServiceAccountInfoTests extends AbstractWireSerializingTestCase<Ser
             "apps/worker",
             List.of(),
             true,
-            null,
-            null,
-            null,
-            null,
+            "Ships alerts",
+            "Alert Worker",
+            "AW",
+            "#E7664C",
             createdBy,
             Instant.ofEpochMilli(1_700_000_000_000L),
             null,
@@ -673,7 +673,12 @@ public class ServiceAccountInfoTests extends AbstractWireSerializingTestCase<Ser
         final ServiceAccountInfo.UserManaged resolved = created.withProfileUids("u_alice", "u_nobody");
         assertThat(resolved.createdByProfileUid(), equalTo("u_alice"));
         assertThat(resolved.updatedByProfileUid(), nullValue());
+        assertThat(resolved.description(), equalTo("Ships alerts"));
+        assertThat(resolved.fullName(), equalTo("Alert Worker"));
+        assertThat(resolved.initials(), equalTo("AW"));
+        assertThat(resolved.color(), equalTo("#E7664C"));
         final Map<String, Object> rendered = innerToMap(resolved);
+        assertThat(rendered.get("color"), equalTo("#E7664C"));
         assertThat(rendered.get("created_by_profile_uid"), equalTo("u_alice"));
         assertThat(rendered.get("created_by"), equalTo(Map.of("username", "alice", "realm", "native1", "realm_type", "native")));
         assertThat(rendered, not(hasKey("updated_by_profile_uid")));

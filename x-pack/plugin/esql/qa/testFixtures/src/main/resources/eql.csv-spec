@@ -1326,14 +1326,15 @@ c:long
 inlineStatsBySequenceAttachesTheMatchToEveryRow
 required_capability: eql_command
 required_capability: inline_stats
+required_capability: eql_command_underscore_join_keys
 
 EQL eql_test "sequence by pid [process where true] [network where true]" WITH {"event_category_field": "category", "size": 10}
 | INLINE STATS events = COUNT(*), started = MIN(@timestamp), ended = MAX(@timestamp) BY _sequence
-| KEEP join_keys, _sequence_stage, category, events, started, ended
-| SORT join_keys, _sequence_stage
+| KEEP _join_keys, _sequence_stage, category, events, started, ended
+| SORT _join_keys, _sequence_stage
 ;
 
-join_keys:keyword | _sequence_stage:integer | category:keyword | events:long | started:datetime         | ended:datetime
+_join_keys:keyword | _sequence_stage:integer | category:keyword | events:long | started:datetime         | ended:datetime
 100               | 0                       | process          | 2           | 2026-07-22T10:00:00.000Z | 2026-07-22T10:00:01.000Z
 100               | 1                       | network          | 2           | 2026-07-22T10:00:00.000Z | 2026-07-22T10:00:01.000Z
 200               | 0                       | process          | 2           | 2026-07-22T10:00:02.000Z | 2026-07-22T10:00:03.000Z
@@ -1359,29 +1360,31 @@ powershell.exe | 4           | 2
 inlineStatsByJoinKeysThenFilterOnTheAggregate
 required_capability: eql_command
 required_capability: inline_stats
+required_capability: eql_command_underscore_join_keys
 
 EQL eql_test "sequence by pid [process where true] [network where true]" WITH {"event_category_field": "category", "size": 10}
-| INLINE STATS ended = MAX(@timestamp) BY join_keys
+| INLINE STATS ended = MAX(@timestamp) BY _join_keys
 | WHERE @timestamp == ended
-| KEEP join_keys, _sequence_stage, category
-| SORT join_keys
+| KEEP _join_keys, _sequence_stage, category
+| SORT _join_keys
 ;
 
-join_keys:keyword | _sequence_stage:integer | category:keyword
+_join_keys:keyword | _sequence_stage:integer | category:keyword
 100               | 1                       | network
 200               | 1                       | network
 ;
 
 statsBySequenceRebuildsEachMatch
 required_capability: eql_command
+required_capability: eql_command_underscore_join_keys
 
 EQL eql_test "sequence by pid [process where true] [network where true]" WITH {"event_category_field": "category", "size": 10}
-| STATS stages = COUNT(*), started = MIN(@timestamp), ended = MAX(@timestamp), process = VALUES(name), categories = MV_SORT(VALUES(category)) BY _sequence, join_keys
-| KEEP join_keys, stages, started, ended, process, categories
-| SORT join_keys
+| STATS stages = COUNT(*), started = MIN(@timestamp), ended = MAX(@timestamp), process = VALUES(name), categories = MV_SORT(VALUES(category)) BY _sequence, _join_keys
+| KEEP _join_keys, stages, started, ended, process, categories
+| SORT _join_keys
 ;
 
-join_keys:keyword | stages:long | started:datetime         | ended:datetime           | process:keyword | categories:keyword
+_join_keys:keyword | stages:long | started:datetime         | ended:datetime           | process:keyword | categories:keyword
 100               | 2           | 2026-07-22T10:00:00.000Z | 2026-07-22T10:00:01.000Z | cmd.exe         | [network, process]
 200               | 2           | 2026-07-22T10:00:02.000Z | 2026-07-22T10:00:03.000Z | powershell.exe  | [network, process]
 ;
@@ -1431,10 +1434,11 @@ _sequence:long | _sequence_stage:integer | serial_event_id:long
 
 whereOnTheLastStageKeepsOneRowPerMatch
 required_capability: eql_command
+required_capability: eql_command_underscore_join_keys
 
 EQL eql_test "sequence by pid [process where true] [network where true]" WITH {"event_category_field": "category", "size": 10}
 | WHERE _sequence_stage == 1
-| EVAL key = TO_LONG(join_keys)
+| EVAL key = TO_LONG(_join_keys)
 | KEEP key, pid, category
 | SORT key
 ;
@@ -1446,9 +1450,10 @@ key:long | pid:long | category:keyword
 
 renameAndDropOfSyntheticColumns
 required_capability: eql_command
+required_capability: eql_command_underscore_join_keys
 
 EQL eql_test "sequence by pid [process where true] [network where true]" WITH {"event_category_field": "category", "size": 10}
-| RENAME _sequence_stage AS stage, join_keys AS key
+| RENAME _sequence_stage AS stage, _join_keys AS key
 | DROP _sequence
 | WHERE stage == 0
 | SORT key
@@ -1493,39 +1498,42 @@ EQL eql_test "any where true" WITH {"event_category_field": "category", "size": 
 fillNullOnTheJoinKeysOfASequenceWithoutKeys
 required_capability: eql_command
 required_capability: fillnull
+required_capability: eql_command_underscore_join_keys
 
 EQL eql_test "sequence [process where true] [network where true]" WITH {"event_category_field": "category", "size": 10}
-| FILLNULL "none" ON join_keys
-| STATS events = COUNT(*), sequences = COUNT_DISTINCT(_sequence) BY join_keys
+| FILLNULL "none" ON _join_keys
+| STATS events = COUNT(*), sequences = COUNT_DISTINCT(_sequence) BY _join_keys
 ;
 
-events:long | sequences:long | join_keys:keyword
+events:long | sequences:long | _join_keys:keyword
 4           | 2              | none
 ;
 
 compositeJoinKeysKeepTheirDeclaredOrder
 required_capability: eql_command
+required_capability: eql_command_underscore_join_keys
 
 EQL endgame-140 "sequence by user_name, user_domain [process where serial_event_id < 5] [process where serial_event_id < 5]" WITH {"tiebreaker_field": "serial_event_id", "size": 10}
-| KEEP _sequence, _sequence_stage, join_keys
+| KEEP _sequence, _sequence_stage, _join_keys
 | SORT _sequence, _sequence_stage
 | LIMIT 1
 ;
 
-_sequence:long | _sequence_stage:integer | join_keys:keyword
+_sequence:long | _sequence_stage:integer | _join_keys:keyword
 0              | 0                       | [SYSTEM, NT AUTHORITY]
 ;
 
 mvExpandOnCompositeJoinKeys
 required_capability: eql_command
+required_capability: eql_command_underscore_join_keys
 
 EQL endgame-140 "sequence by user_name, user_domain [process where serial_event_id < 5] [process where serial_event_id < 5]" WITH {"tiebreaker_field": "serial_event_id", "size": 10}
-| MV_EXPAND join_keys
-| STATS rows = COUNT(*), sequences = COUNT_DISTINCT(_sequence) BY join_keys
-| SORT join_keys
+| MV_EXPAND _join_keys
+| STATS rows = COUNT(*), sequences = COUNT_DISTINCT(_sequence) BY _join_keys
+| SORT _join_keys
 ;
 
-rows:long | sequences:long | join_keys:keyword
+rows:long | sequences:long | _join_keys:keyword
 4         | 2              | NT AUTHORITY
 4         | 2              | SYSTEM
 ;
@@ -1638,14 +1646,15 @@ emp_no:integer | height:double | height.float:double | height.half_float:double 
 
 sampleMatchesRebuiltBySequence
 required_capability: eql_command
+required_capability: eql_command_underscore_join_keys
 
 EQL eql_test "sample by pid [process where true] [network where true]" WITH {"event_category_field": "category", "size": 10}
-| STATS events = COUNT(*), categories = MV_SORT(VALUES(category)) BY _sequence, join_keys
-| KEEP join_keys, events, categories
-| SORT join_keys
+| STATS events = COUNT(*), categories = MV_SORT(VALUES(category)) BY _sequence, _join_keys
+| KEEP _join_keys, events, categories
+| SORT _join_keys
 ;
 
-join_keys:keyword | events:long | categories:keyword
+_join_keys:keyword | events:long | categories:keyword
 100               | 2           | [network, process]
 200               | 2           | [network, process]
 ;
@@ -1653,14 +1662,15 @@ join_keys:keyword | events:long | categories:keyword
 missingEventStageYieldsAPlaceholderRow
 required_capability: eql_command
 required_capability: eql_command_metadata
+required_capability: eql_command_underscore_join_keys
 
 EQL eql_test "sequence by pid with maxspan=10s [process where true] ![file where true] [network where true]" METADATA _id WITH {"event_category_field": "category", "size": 10}
 | EVAL missing = _id IS NULL
-| KEEP join_keys, _sequence_stage, category, @timestamp, missing
-| SORT join_keys, _sequence_stage
+| KEEP _join_keys, _sequence_stage, category, @timestamp, missing
+| SORT _join_keys, _sequence_stage
 ;
 
-join_keys:keyword | _sequence_stage:integer | category:keyword | @timestamp:datetime      | missing:boolean
+_join_keys:keyword | _sequence_stage:integer | category:keyword | @timestamp:datetime      | missing:boolean
 100               | 0                       | process          | 2026-07-22T10:00:00.000Z | false
 100               | 1                       | null             | null                     | true
 100               | 2                       | network          | 2026-07-22T10:00:01.000Z | false
@@ -1685,23 +1695,25 @@ rows:long | events:long | _sequence_stage:integer
 
 statsByCompositeJoinKeysGroupsByEachKey
 required_capability: eql_command
+required_capability: eql_command_underscore_join_keys
 
 EQL endgame-140 "sequence by user_name, user_domain [process where serial_event_id < 5] [process where serial_event_id < 5]" WITH {"tiebreaker_field": "serial_event_id", "size": 10}
-| STATS rows = COUNT(*) BY join_keys
-| SORT join_keys
+| STATS rows = COUNT(*) BY _join_keys
+| SORT _join_keys
 ;
 
-rows:long | join_keys:keyword
+rows:long | _join_keys:keyword
 4         | NT AUTHORITY
 4         | SYSTEM
 ;
 
 evalShadowingSyntheticColumnsBeforeStats
 required_capability: eql_command
+required_capability: eql_command_underscore_join_keys
 
 EQL eql_test "sequence by pid [process where true] [network where true]" WITH {"event_category_field": "category", "size": 10}
-| EVAL _sequence = _sequence + 10, join_keys = CONCAT("pid-", join_keys)
-| STATS low = MIN(_sequence), high = MAX(_sequence), keys = MV_SORT(VALUES(join_keys))
+| EVAL _sequence = _sequence + 10, _join_keys = CONCAT("pid-", _join_keys)
+| STATS low = MIN(_sequence), high = MAX(_sequence), keys = MV_SORT(VALUES(_join_keys))
 ;
 warningRegex:Column name \[_sequence\] starts with \[_\], which is reserved for internal columns
 
@@ -1832,14 +1844,15 @@ _sequence:long | serial_event_id:long | stages:long | first_event:long
 forkOverSequenceRows
 required_capability: eql_command
 required_capability: fork_v9
+required_capability: eql_command_underscore_join_keys
 
 EQL eql_test "sequence by pid [process where true] [network where true]" WITH {"event_category_field": "category", "size": 10}
-| FORK (WHERE _sequence_stage == 0 | KEEP join_keys, name) (STATS sequences = COUNT_DISTINCT(_sequence))
-| KEEP _fork, join_keys, name, sequences
-| SORT _fork, join_keys
+| FORK (WHERE _sequence_stage == 0 | KEEP _join_keys, name) (STATS sequences = COUNT_DISTINCT(_sequence))
+| KEEP _fork, _join_keys, name, sequences
+| SORT _fork, _join_keys
 ;
 
-_fork:keyword | join_keys:keyword | name:keyword   | sequences:long
+_fork:keyword | _join_keys:keyword | name:keyword   | sequences:long
 fork1         | 100               | cmd.exe        | null
 fork1         | 200               | powershell.exe | null
 fork2         | null              | null           | 2
@@ -1874,26 +1887,28 @@ rows:long | processes:long
 
 optionalJoinKeyRendersAsNullString
 required_capability: eql_command
+required_capability: eql_command_underscore_join_keys
 
 EQL endgame-140 "sequence by ?missing_key, user_name [process where serial_event_id < 5] [process where serial_event_id < 5]" WITH {"tiebreaker_field": "serial_event_id", "size": 10}
-| KEEP _sequence, _sequence_stage, join_keys
+| KEEP _sequence, _sequence_stage, _join_keys
 | SORT _sequence, _sequence_stage
 | LIMIT 1
 ;
 
-_sequence:long | _sequence_stage:integer | join_keys:keyword
+_sequence:long | _sequence_stage:integer | _join_keys:keyword
 0              | 0                       | [null, SYSTEM]
 ;
 
 sampleCompositeJoinKeys
 required_capability: eql_command
+required_capability: eql_command_underscore_join_keys
 
 EQL sample1,sample2,sample3 "sample by host [any where uptime > 0 and host == \"doom\" and (uptime > 15 or bool == true)] by os [any where port > 100 and ip == \"10.0.0.5\" or op_sys : \"REDHAT\"] by op_sys [any where bool == true] by os" WITH {"size": 10}
-| KEEP _sequence, join_keys
+| KEEP _sequence, _join_keys
 | LIMIT 1
 ;
 
-_sequence:long | join_keys:keyword
+_sequence:long | _join_keys:keyword
 0              | [doom, redhat]
 ;
 
@@ -2012,9 +2027,10 @@ client_ip:ip | count_env:integer | max_env:keyword
 inlineStatsByCompositeJoinKeysGivesEachRowAValuePerKey
 required_capability: eql_command
 required_capability: inline_stats
+required_capability: eql_command_underscore_join_keys
 
 EQL endgame-140 "sequence by user_name, user_domain [process where serial_event_id < 5] [process where serial_event_id < 5]" WITH {"tiebreaker_field": "serial_event_id", "size": 10}
-| INLINE STATS per_key = COUNT(*) BY join_keys
+| INLINE STATS per_key = COUNT(*) BY _join_keys
 | STATS rows = COUNT(*), values = COUNT(per_key), max_per_key = MAX(per_key)
 ;
 
@@ -2024,9 +2040,10 @@ rows:long | values:long | max_per_key:long
 
 mvFunctionsOnCompositeJoinKeysSeeTheDeclaredOrder
 required_capability: eql_command
+required_capability: eql_command_underscore_join_keys
 
 EQL endgame-140 "sequence by user_name, user_domain [process where serial_event_id < 5] [process where serial_event_id < 5]" WITH {"tiebreaker_field": "serial_event_id", "size": 10}
-| EVAL first_key = MV_FIRST(join_keys), last_key = MV_LAST(join_keys), lowest_key = MV_MIN(join_keys), keys = MV_COUNT(join_keys)
+| EVAL first_key = MV_FIRST(_join_keys), last_key = MV_LAST(_join_keys), lowest_key = MV_MIN(_join_keys), keys = MV_COUNT(_join_keys)
 | STATS rows = COUNT(*) BY first_key, last_key, lowest_key, keys
 ;
 
@@ -2054,15 +2071,16 @@ fork2         | 1              | 2
 inlineStatsByJoinKeysThenFilterOnTheGroupingKey
 required_capability: eql_command
 required_capability: inline_stats
+required_capability: eql_command_underscore_join_keys
 
 EQL eql_test "sequence by pid [process where true] [network where true]" WITH {"event_category_field": "category", "size": 10}
-| INLINE STATS stages = COUNT(*) BY join_keys
-| WHERE join_keys == "200"
-| KEEP join_keys, _sequence_stage, stages
+| INLINE STATS stages = COUNT(*) BY _join_keys
+| WHERE _join_keys == "200"
+| KEEP _join_keys, _sequence_stage, stages
 | SORT _sequence_stage
 ;
 
-join_keys:keyword | _sequence_stage:integer | stages:long
+_join_keys:keyword | _sequence_stage:integer | stages:long
 200               | 0                       | 2
 200               | 1                       | 2
 ;
@@ -2071,14 +2089,15 @@ inlineStatsInsideAForkBranchOverSequences
 required_capability: eql_command
 required_capability: inline_stats
 required_capability: fork_v9
+required_capability: eql_command_underscore_join_keys
 
 EQL eql_test "sequence by pid [process where true] [network where true]" WITH {"event_category_field": "category", "size": 10}
-| FORK (INLINE STATS stages = COUNT(*) BY _sequence | WHERE _sequence_stage == 0 | KEEP join_keys, stages) (STATS sequences = COUNT_DISTINCT(_sequence))
-| KEEP _fork, join_keys, stages, sequences
-| SORT _fork, join_keys
+| FORK (INLINE STATS stages = COUNT(*) BY _sequence | WHERE _sequence_stage == 0 | KEEP _join_keys, stages) (STATS sequences = COUNT_DISTINCT(_sequence))
+| KEEP _fork, _join_keys, stages, sequences
+| SORT _fork, _join_keys
 ;
 
-_fork:keyword | join_keys:keyword | stages:long | sequences:long
+_fork:keyword | _join_keys:keyword | stages:long | sequences:long
 fork1         | 100               | 2           | null
 fork1         | 200               | 2           | null
 fork2         | null              | null        | 2

@@ -9,9 +9,15 @@ package org.elasticsearch.xpack.stateless.cache;
 
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.PlainActionFuture;
+import org.elasticsearch.blobcache.BlobCacheMetrics;
+import org.elasticsearch.blobcache.common.ByteRange;
+import org.elasticsearch.blobcache.common.SparseFileTracker;
+import org.elasticsearch.blobcache.shared.SharedBytes;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.node.DiscoveryNodeRole;
+import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.CheckedSupplier;
+import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.blobstore.OperationPurpose;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
@@ -20,12 +26,15 @@ import org.elasticsearch.common.util.concurrent.ConcurrentCollections;
 import org.elasticsearch.core.CheckedRunnable;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.env.NodeEnvironment;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.query.MatchAllQueryBuilder;
 import org.elasticsearch.index.query.TermQueryBuilder;
 import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.index.shard.ShardId;
+import org.elasticsearch.index.store.PluggableDirectoryMetricsHolder;
 import org.elasticsearch.index.store.Store;
+import org.elasticsearch.indices.IndicesService;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.telemetry.TelemetryProvider;
 import org.elasticsearch.test.transport.MockTransportService;
@@ -51,26 +60,35 @@ import org.elasticsearch.xpack.stateless.commits.StatelessCommitService;
 import org.elasticsearch.xpack.stateless.commits.StatelessCompoundCommit;
 import org.elasticsearch.xpack.stateless.engine.SearchEngine;
 import org.elasticsearch.xpack.stateless.lucene.BlobStoreCacheDirectory;
+import org.elasticsearch.xpack.stateless.lucene.BlobStoreCacheDirectoryMetrics;
+import org.elasticsearch.xpack.stateless.lucene.FileCacheKey;
 import org.elasticsearch.xpack.stateless.lucene.IndexDirectory;
 import org.elasticsearch.xpack.stateless.lucene.SearchDirectory;
 import org.elasticsearch.xpack.stateless.objectstore.ObjectStoreService;
+import org.junit.After;
 
 import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.List;
 import java.util.Map;
 import java.util.NavigableMap;
 import java.util.Queue;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
+import java.util.function.IntConsumer;
+import java.util.function.LongSupplier;
 
 import static org.elasticsearch.blobcache.BlobCacheUtils.toPageAlignedSize;
 import static org.elasticsearch.blobcache.shared.SharedBlobCacheService.SHARED_CACHE_RANGE_SIZE_SETTING;
@@ -91,6 +109,15 @@ import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.notNullValue;
 
 public class SearchCommitPrefetcherIT extends AbstractStatelessPluginIntegTestCase {
+
+    /// Whether the nodes started by the test use a [CapturingCacheService]. It is read when a node's cache service is created, so a test
+    /// has to set it before starting its nodes.
+    private static volatile boolean captureFills = false;
+
+    @After
+    public void resetCaptureFills() {
+        captureFills = false;
+    }
 
     @Override
     protected boolean addMockFsRepository() {
@@ -814,8 +841,9 @@ public class SearchCommitPrefetcherIT extends AbstractStatelessPluginIntegTestCa
             .put(SHARED_CACHE_REGION_SIZE_SETTING.getKey(), ByteSizeValue.ofMb(1))
             .put(SHARED_CACHE_RANGE_SIZE_SETTING.getKey(), ByteSizeValue.ofMb(1))
             .build();
+        captureFills = true;
         var indexNode = startMasterAndIndexNode(nodeSettings);
-        startSearchNode(nodeSettings);
+        var searchNode = startSearchNode(nodeSettings);
 
         var indexName = randomIdentifier();
         createIndex(indexName, indexSettings(1, 1).put(IndexSettings.INDEX_REFRESH_INTERVAL_SETTING.getKey(), -1).build());
@@ -887,13 +915,28 @@ public class SearchCommitPrefetcherIT extends AbstractStatelessPluginIntegTestCa
         // the amount of data prefetched.
         allNewCommitNotificationsProcessedFuture.get(10, TimeUnit.SECONDS);
 
-        if (forcePrefetch) {
-            // Each commit sends two commit notifications, the second one after the upload. If the second one is delayed, and another commit
-            // notification evicts the region, then the second one can fetch the region again, overcounting the bytes fetched.
-            assertBusy(() -> assertThat(searchEngine.getTotalPrefetchedBytes(), is(greaterThanOrEqualTo(bccBlobsTotalSizeInBytes))));
-        } else {
-            assertBusy(() -> assertThat(searchEngine.getTotalPrefetchedBytes(), is(lessThan(bccBlobsTotalSizeInBytes))));
-        }
+        var cacheService = (CapturingCacheService) internalCluster().getInstance(
+            StatelessPlugin.SharedBlobCacheServiceSupplier.class,
+            searchNode
+        ).get();
+        // Each commit sends two commit notifications, the second one after the upload. If the second one is delayed, and another commit
+        // notification evicts the region, then the second one can fetch the region again, overcounting the bytes fetched.
+        LongSupplier excessBytes = () -> cacheService.bytesWritten.values()
+            .stream()
+            .flatMap(bytesPerFill -> bytesPerFill.stream().skip(1))
+            .mapToLong(Long::longValue)
+            .sum();
+        assertBusy(() -> {
+            long excess = excessBytes.getAsLong();
+            long totalPrefetched = searchEngine.getTotalPrefetchedBytes();
+            long bytesFetched = totalPrefetched - excess;
+            var msg = Strings.format("total prefetched=[%d], excess=[%d]", totalPrefetched, excess);
+            if (forcePrefetch) {
+                assertThat(msg, bytesFetched, is(equalTo(bccBlobsTotalSizeInBytes)));
+            } else {
+                assertThat(msg, bytesFetched, is(lessThan(bccBlobsTotalSizeInBytes)));
+            }
+        });
     }
 
     public void testUpdateDynamicSettings() throws Exception {
@@ -1086,10 +1129,101 @@ public class SearchCommitPrefetcherIT extends AbstractStatelessPluginIntegTestCa
         }
     }
 
+    static final class CapturingCacheService extends StatelessSharedBlobCacheService {
+        // For each blob, the bytes written by each fill
+        final Map<String, List<Long>> bytesWritten = new ConcurrentHashMap<>();
+
+        CapturingCacheService(
+            NodeEnvironment nodeEnvironment,
+            Settings settings,
+            ThreadPool threadPool,
+            BlobCacheMetrics blobCacheMetrics,
+            ClusterService clusterService,
+            IndicesService indicesService,
+            PluggableDirectoryMetricsHolder<BlobStoreCacheDirectoryMetrics> metricHolder
+        ) {
+            super(nodeEnvironment, settings, threadPool, blobCacheMetrics, clusterService, indicesService, metricHolder);
+        }
+
+        @Override
+        public void fetchRange(
+            FileCacheKey cacheKey,
+            int region,
+            ByteRange range,
+            long blobLength,
+            RangeMissingHandler writer,
+            Executor fetchExecutor,
+            boolean force,
+            long timestampMillis,
+            boolean awaitPendingFill,
+            ActionListener<Boolean> listener
+        ) {
+            final var bytesWrittenByThisFill = new AtomicLong();
+            super.fetchRange(cacheKey, region, range, blobLength, new RangeMissingHandler() {
+                @Override
+                public SourceInputStreamFactory sharedInputStreamFactory(List<SparseFileTracker.Gap> gaps) {
+                    return writer.sharedInputStreamFactory(gaps);
+                }
+
+                @Override
+                public void fillCacheRange(
+                    SharedBytes.IO channel,
+                    int channelPos,
+                    SourceInputStreamFactory streamFactory,
+                    int relativePos,
+                    int length,
+                    IntConsumer progressUpdater,
+                    ActionListener<Void> completionListener
+                ) throws IOException {
+                    writer.fillCacheRange(channel, channelPos, streamFactory, relativePos, length, written -> {
+                        bytesWrittenByThisFill.addAndGet(written);
+                        progressUpdater.accept(written);
+                    }, completionListener);
+                }
+            }, fetchExecutor, force, timestampMillis, awaitPendingFill, ActionListener.runBefore(listener, () -> {
+                if (bytesWrittenByThisFill.get() > 0) {
+                    bytesWritten.computeIfAbsent(cacheKey.fileName(), k -> new CopyOnWriteArrayList<>()).add(bytesWrittenByThisFill.get());
+                }
+            }));
+        }
+    }
+
     public static final class TestStatelessPluginNoRecoveryPrewarming extends TestUtils.StatelessPluginWithTrialLicense {
 
         public TestStatelessPluginNoRecoveryPrewarming(Settings settings) {
             super(settings);
+        }
+
+        @Override
+        protected StatelessSharedBlobCacheService createSharedBlobCacheService(
+            NodeEnvironment nodeEnvironment,
+            Settings settings,
+            ThreadPool threadPool,
+            BlobCacheMetrics blobCacheMetrics,
+            ClusterService clusterService,
+            IndicesService indicesService,
+            PluggableDirectoryMetricsHolder<BlobStoreCacheDirectoryMetrics> metricHolder
+        ) {
+            if (captureFills == true) {
+                return new CapturingCacheService(
+                    nodeEnvironment,
+                    settings,
+                    threadPool,
+                    blobCacheMetrics,
+                    clusterService,
+                    indicesService,
+                    metricHolder
+                );
+            }
+            return super.createSharedBlobCacheService(
+                nodeEnvironment,
+                settings,
+                threadPool,
+                blobCacheMetrics,
+                clusterService,
+                indicesService,
+                metricHolder
+            );
         }
 
         @Override

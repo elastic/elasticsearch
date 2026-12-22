@@ -888,6 +888,18 @@ public final class ExternalSourceSettings {
         Setting.Property.Dynamic
     );
 
+    /**
+     * Enables coordinator-independent bounded-load Rendezvous Hashing (HRW) soft-affinity routing
+     * for {@code adaptive} external split distribution and the paged-broker first page, plus
+     * affinity-bucketed coalescing. Dynamic so clusters can A/B toggle without restart.
+     */
+    public static final Setting<Boolean> DISTRIBUTION_AFFINITY_ENABLED = Setting.boolSetting(
+        "esql.external.distribution.affinity.enabled",
+        false,
+        Setting.Property.NodeScope,
+        Setting.Property.Dynamic
+    );
+
     public static List<Setting<?>> settings() {
         return List.of(
             MAX_CONCURRENT_REQUESTS,
@@ -906,6 +918,7 @@ public final class ExternalSourceSettings {
             ADMISSION_RESCUE_ENABLED,
             ADMISSION_DATA_NODE_ENABLED,
             ADMISSION_DATA_NODE_TIMEOUT,
+            DISTRIBUTION_AFFINITY_ENABLED,
             WORKLOAD_IDENTITY_ENABLED,
             WORKLOAD_IDENTITY_ENABLED_OLD,
             MANAGED_IDENTITY_ENABLED,

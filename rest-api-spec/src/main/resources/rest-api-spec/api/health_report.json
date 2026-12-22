@@ -1,7 +1,7 @@
 {
   "health_report": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-health-report",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-health-report",
       "description": "Get the cluster health"
     },
     "stability": "stable",

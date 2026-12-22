@@ -1751,3 +1751,198 @@ median:double | _approximation_confidence_interval(median):double | _approximati
 356.0         | [353.73, 358.79]                                  | true
 // end::approximationMapForDocs-result[]
 ;
+
+
+Approximation columns without rows
+required_capability: approximation_v7
+request_stored: skip
+
+SET approximation={"rows":10000}\;
+FROM many_numbers
+| STATS count=COUNT(), avg=AVG(sv), median=MEDIAN(sv) BY parity=sv % 2
+| EVAL twice=avg * 2, both=MV_APPEND(count, count)
+| LIMIT 0
+;
+
+count:long | avg:double | median:double | parity:integer | twice:double | both:long | _approximation_confidence_interval(count):long | _approximation_certified(count):boolean | _approximation_confidence_interval(avg):double | _approximation_certified(avg):boolean | _approximation_confidence_interval(median):double | _approximation_certified(median):boolean | _approximation_confidence_interval(twice):double | _approximation_certified(twice):boolean
+;
+
+
+Describe approximation columns
+required_capability: approximation_v7
+required_capability: describe_approximation_columns
+request_stored: skip
+
+SET approximation={"rows":10000}\;
+FROM many_numbers
+| STATS count=COUNT(), avg=AVG(sv), median=MEDIAN(sv) BY parity=sv % 2
+| EVAL twice=avg * 2, both=MV_APPEND(count, count)
+| DESCRIBE
+| KEEP name, type, origin, approximation.type, approximation.column
+;
+
+name:keyword                               | type:keyword | origin:keyword | approximation.type:keyword | approximation.column:keyword
+count                                      | long         | computed       | null                       | null
+avg                                        | double       | computed       | null                       | null
+median                                     | double       | computed       | null                       | null
+parity                                     | integer      | computed       | null                       | null
+twice                                      | double       | computed       | null                       | null
+both                                       | long         | computed       | null                       | null
+_approximation_confidence_interval(count)  | long         | approximation  | confidence_interval        | count
+_approximation_certified(count)            | boolean      | approximation  | certified                  | count
+_approximation_confidence_interval(avg)    | double       | approximation  | confidence_interval        | avg
+_approximation_certified(avg)              | boolean      | approximation  | certified                  | avg
+_approximation_confidence_interval(median) | double       | approximation  | confidence_interval        | median
+_approximation_certified(median)           | boolean      | approximation  | certified                  | median
+_approximation_confidence_interval(twice)  | double       | approximation  | confidence_interval        | twice
+_approximation_certified(twice)            | boolean      | approximation  | certified                  | twice
+;
+
+
+Describe a query that can't be approximated
+required_capability: approximation_v7
+required_capability: describe_approximation_columns
+request_stored: skip
+
+SET approximation={"rows":10000}\;
+FROM many_numbers
+| STATS max=MAX(sv)
+| DESCRIBE
+| KEEP name, origin
+;
+warning:line 3:13: approximation not supported: aggregation function [MAX(sv)] cannot be approximated
+
+name:keyword | origin:keyword
+max          | computed
+;
+
+Describe approximation columns after FILLNULL
+required_capability: approximation_v7
+required_capability: describe_approximation_columns
+request_stored: skip
+
+SET approximation={"rows":10000}\;
+FROM many_numbers
+| STATS count=COUNT() BY parity=sv % 2
+| FILLNULL 0 ON count
+| DESCRIBE
+| KEEP name, origin, approximation.column
+;
+
+name:keyword                              | origin:keyword | approximation.column:keyword
+count                                     | computed       | null
+parity                                    | computed       | null
+_approximation_confidence_interval(count) | approximation  | count
+_approximation_certified(count)           | approximation  | count
+;
+
+Approximation column shadows a column with its name
+required_capability: approximation_v7
+required_capability: describe_approximation_columns
+request_stored: skip
+
+SET approximation={"rows":10000}\;
+FROM many_numbers
+| STATS count=COUNT(), `_approximation_confidence_interval(count)`=COUNT(sv)
+| LIMIT 0
+;
+warning:Line 3:24: Column name [_approximation_confidence_interval(count)] starts with [_], which is reserved for internal columns
+
+count:long | _approximation_confidence_interval(count):long | _approximation_certified(count):boolean | _approximation_confidence_interval(_approximation_confidence_interval(count)):long | _approximation_certified(_approximation_confidence_interval(count)):boolean
+;
+
+Describe an approximation column that shadows a column
+required_capability: approximation_v7
+required_capability: describe_approximation_columns
+request_stored: skip
+
+SET approximation={"rows":10000}\;
+FROM many_numbers
+| STATS count=COUNT(), `_approximation_confidence_interval(count)`=COUNT(sv)
+| DESCRIBE
+| KEEP name, origin, approximation.column
+;
+warning:Line 3:24: Column name [_approximation_confidence_interval(count)] starts with [_], which is reserved for internal columns
+
+name:keyword                                                          | origin:keyword | approximation.column:keyword
+count                                                                 | computed       | null
+_approximation_confidence_interval(count)                             | approximation  | count
+_approximation_certified(count)                                       | approximation  | count
+_approximation_confidence_interval(_approximation_confidence_interval(count)) | approximation  | _approximation_confidence_interval(count)
+_approximation_certified(_approximation_confidence_interval(count))   | approximation  | _approximation_confidence_interval(count)
+;
+
+FORK with a DESCRIBE branch is approximated
+required_capability: approximation_v7
+required_capability: describe_approximation_columns
+request_stored: skip
+
+SET approximation={"rows":10000}\;
+FROM many_numbers
+| FORK (STATS count=COUNT()) (DESCRIBE | KEEP name)
+| SORT _fork, name
+;
+warning:line 2:1: approximation not supported: query must have [STATS] with aggregation function(s) that can be approximated
+
+count:long | _fork:keyword | name:keyword  | _approximation_confidence_interval(count):long | _approximation_certified(count):boolean
+245350     | fork1         | null          | [245350, 245350]                               | true
+null       | fork2         | @timestamp    | null                                           | null
+null       | fork2         | mv            | null                                           | null
+null       | fork2         | sv            | null                                           | null
+null       | fork2         | sv_and_one_mv | null                                           | null
+;
+
+DESCRIBE of FORK with a DESCRIBE branch
+required_capability: approximation_v7
+required_capability: describe_approximation_columns
+request_stored: skip
+
+SET approximation={"rows":10000}\;
+FROM many_numbers
+| FORK (STATS count=COUNT()) (DESCRIBE | KEEP name)
+| DESCRIBE
+| KEEP name, origin, approximation.type
+;
+warning:line 2:1: approximation not supported: query must have [STATS] with aggregation function(s) that can be approximated
+
+name:keyword                              | origin:keyword | approximation.type:keyword
+count                                     | computed       | null
+_fork                                     | computed       | null
+name                                      | computed       | null
+_approximation_confidence_interval(count) | approximation  | confidence_interval
+_approximation_certified(count)           | approximation  | certified
+;
+
+Query on a DESCRIBE is not approximated
+required_capability: approximation_v7
+required_capability: describe_approximation_columns
+request_stored: skip
+
+SET approximation={"rows":10000}\;
+FROM many_numbers
+| STATS count=COUNT()
+| DESCRIBE
+| STATS n=COUNT()
+;
+
+n:long
+3
+;
+
+DESCRIBE of a query on a DESCRIBE
+required_capability: approximation_v7
+required_capability: describe_approximation_columns
+request_stored: skip
+
+SET approximation={"rows":10000}\;
+FROM many_numbers
+| STATS count=COUNT()
+| DESCRIBE
+| STATS n=COUNT()
+| DESCRIBE
+| KEEP name, origin, approximation.type
+;
+
+name:keyword | origin:keyword | approximation.type:keyword
+n            | computed       | null
+;

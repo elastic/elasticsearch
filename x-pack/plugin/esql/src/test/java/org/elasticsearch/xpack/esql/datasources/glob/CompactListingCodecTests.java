@@ -389,8 +389,7 @@ public class CompactListingCodecTests extends ESTestCase {
             new Object[] { "abcdefgh" },
             new Object[] { Integer.valueOf(7) },
             new Object[] { Long.valueOf(99L) },
-            new Object[] { Double.valueOf(1.5d) }
-        };
+            new Object[] { Double.valueOf(1.5d) } };
         PartitionMetadata pm = PartitionMetadata.fromColumnar(cols, values, 1, 1, null, 4);
         DictionaryFileList list = new DictionaryFileList(
             base,
@@ -411,20 +410,12 @@ public class CompactListingCodecTests extends ESTestCase {
 
         // Allow header strings, both column maps + columnNames[], column/type strings, valuesByColumn,
         // and the string cell, stopping specifically at the first boxed numeric cell (Integer: 16B).
-        long exactBeforeNumericBox = stringReserve(base)
-            + stringReserve(pattern)
-            + stringReserve(ext)
-            + (192L + 4L * 200L)
-            + stringReserve("s")
-            + stringReserve(DataType.KEYWORD.typeName())
-            + stringReserve("i")
-            + stringReserve(DataType.INTEGER.typeName())
-            + stringReserve("l")
-            + stringReserve(DataType.LONG.typeName())
-            + stringReserve("d")
-            + stringReserve(DataType.DOUBLE.typeName())
-            + (16L + 4L * 24L + 4L * 8L)
-            + stringReserve("abcdefgh");
+        long exactBeforeNumericBox = stringReserve(base) + stringReserve(pattern) + stringReserve(ext) + (192L + 4L * 200L) + stringReserve(
+            "s"
+        ) + stringReserve(DataType.KEYWORD.typeName()) + stringReserve("i") + stringReserve(DataType.INTEGER.typeName()) + stringReserve(
+            "l"
+        ) + stringReserve(DataType.LONG.typeName()) + stringReserve("d") + stringReserve(DataType.DOUBLE.typeName()) + (16L + 4L * 24L + 4L
+            * 8L) + stringReserve("abcdefgh");
         CompactListingCodec.DecodeBudget numericBudget = new CompactListingCodec.DecodeBudget(exactBeforeNumericBox);
         IOException numericEx = expectThrows(IOException.class, () -> decodeWithTinyChunks(encoded, 10, numericBudget, 32, 7));
         assertTrue(

@@ -7271,15 +7271,25 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
         String pattern = "s3://bucket/pm-budget/" + "**" + "/*.parquet";
         List<StorageEntry> entries = new ArrayList<>(400);
         for (int i = 0; i < 400; i++) {
-            String path = "s3://bucket/pm-budget/c0=" + i
-                + "/c1=v" + (i % 7)
-                + "/c2=v" + (i % 5)
-                + "/c3=v" + (i % 3)
-                + "/c4=v" + (i % 11)
-                + "/c5=v" + (i % 13)
-                + "/c6=v" + (i % 17)
-                + "/c7=v" + (i % 19)
-                + "/part-" + i + ".parquet";
+            String path = "s3://bucket/pm-budget/c0="
+                + i
+                + "/c1=v"
+                + (i % 7)
+                + "/c2=v"
+                + (i % 5)
+                + "/c3=v"
+                + (i % 3)
+                + "/c4=v"
+                + (i % 11)
+                + "/c5=v"
+                + (i % 13)
+                + "/c6=v"
+                + (i % 17)
+                + "/c7=v"
+                + (i % 19)
+                + "/part-"
+                + i
+                + ".parquet";
             entries.add(new StorageEntry(StoragePath.of(path), 100L + i, Instant.ofEpochMilli(1_700_000_000L + i)));
         }
         FileList withMeta = GlobExpander.compactedListingOf(entries, pattern, HIVE_ON);

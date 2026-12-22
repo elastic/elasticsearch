@@ -77,6 +77,11 @@ public abstract class IVFVectorsWriter<CI> extends KnnVectorsWriter {
         return false;
     }
 
+    /** How {@link #buildAndWritePostingsLists} reads the merged raw vectors. */
+    protected DataAccessHint postingsVectorsAccess() {
+        return DataAccessHint.SEQUENTIAL;
+    }
+
     /**
      * @param shouldWriteDirectIoReads whether this codec version records the {@code on_disk_rescore} flag in the meta
      * @param shouldWriteOnDiskMerge whether this codec version records the {@code on_disk_merge} flag in the meta
@@ -864,13 +869,12 @@ public abstract class IVFVectorsWriter<CI> extends KnnVectorsWriter {
                     centroidOffset = ivfCentroids.alignFilePointer(Float.BYTES);
                     CI centroidIndex = writeCentroidIndex(centroidSupplier, assignments.assignments(), ivfCentroids);
 
-                    // write posting lists from the merged raw vectors, read cluster by cluster: at random, and a vector again
-                    // only for a second cluster it is assigned to, so through a mapping of their own
+                    // write posting lists from the merged raw vectors
                     postingListOffset = ivfClusters.alignFilePointer(Float.BYTES);
                     try (
                         IndexInput postingsVectors = mergeState.segmentInfo.dir.openInput(
                             tempRawVectorsFileName,
-                            rawVectorsContext(fieldInfo, DataAccessHint.RANDOM)
+                            rawVectorsContext(fieldInfo, postingsVectorsAccess())
                         )
                     ) {
                         final ClusteringVectorValues<?> postingsVectorValues = isByte

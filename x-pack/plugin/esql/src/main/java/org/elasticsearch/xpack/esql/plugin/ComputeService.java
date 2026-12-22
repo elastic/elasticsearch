@@ -2731,7 +2731,8 @@ public class ComputeService {
                     rootTask::isCancelled,
                     operatorFactoryRegistry,
                     externalSplitBrokerRegistry,
-                    splitBrokerRef
+                    splitBrokerRef,
+                    useSoftAffinity(configuration.pragmas(), distributionAffinityEnabled)
                 );
                 if (execInfo != null) {
                     execInfo.queryProfile().recordExternalListingMode(EsqlQueryProfile.ExternalListingMode.PAGED_BROKER);
@@ -2829,6 +2830,7 @@ public class ComputeService {
 
     record SplitBrokerSetup(DynamicSplitSourceRef splitSourceRef, @Nullable Releasable firstPageReservation) {}
 
+    /** Test-only convenience overload with affinity disabled. */
     static SplitBrokerSetup setupSplitBroker(
         String sessionId,
         String coordinatorNodeId,
@@ -2840,6 +2842,34 @@ public class ComputeService {
         @Nullable OperatorFactoryRegistry operatorFactoryRegistry,
         ExternalSplitBrokerRegistry registry,
         AtomicReference<ExternalSplitBroker> splitBrokerRef
+    ) {
+        return setupSplitBroker(
+            sessionId,
+            coordinatorNodeId,
+            dataNodePlan,
+            distributionPlan,
+            coalesceFloor,
+            batchSize,
+            isCancelled,
+            operatorFactoryRegistry,
+            registry,
+            splitBrokerRef,
+            false
+        );
+    }
+
+    static SplitBrokerSetup setupSplitBroker(
+        String sessionId,
+        String coordinatorNodeId,
+        ExchangeSinkExec dataNodePlan,
+        ExternalDistributionPlan distributionPlan,
+        int coalesceFloor,
+        int batchSize,
+        BooleanSupplier isCancelled,
+        @Nullable OperatorFactoryRegistry operatorFactoryRegistry,
+        ExternalSplitBrokerRegistry registry,
+        AtomicReference<ExternalSplitBroker> splitBrokerRef,
+        boolean affinityEnabled
     ) {
         List<ListingSource> sources = extractListingSources(dataNodePlan);
         if (sources.size() != 1) {
@@ -2868,7 +2898,13 @@ public class ComputeService {
             }
             dispatchedFirstPage = coordinatorQueue.holdDispatchedPage(initialSplits, firstPageReservation);
             firstPageReservation = null;
-            ExternalSplitBroker broker = new ExternalSplitBroker(coordinatorQueue, distributionPlan.nodeAssignments().size(), isCancelled);
+            ExternalSplitBroker broker = new ExternalSplitBroker(
+                coordinatorQueue,
+                distributionPlan.nodeAssignments().size(),
+                isCancelled,
+                new ArrayList<>(distributionPlan.nodeAssignments().keySet()),
+                affinityEnabled
+            );
             splitBrokerRef.set(broker);
             registry.register(sessionId, broker);
             coordinatorQueue.kickPrefetch();

@@ -41,6 +41,8 @@ import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.tasks.TaskManager;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
+import org.elasticsearch.xpack.esql.plan.logical.Fetch;
+import org.elasticsearch.xpack.esql.plan.logical.Fork;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.join.SubPlanJoin;
 import org.elasticsearch.xpack.esql.planner.PlannerUtils;
@@ -75,14 +77,27 @@ public final class QuerySnapshots {
     }
 
     /**
-     * Whether {@code plan} reads its indices through a snapshot: the build has {@link EsqlFlags#QUERY_SNAPSHOT_FEATURE_FLAG}, the plan
-     * runs in more than one execution, and every node of the query can read one.
+     * Whether {@code plan} reads its indices through a snapshot: it {@link #available can}, and it reads them more than
+     * once. A join that runs its sub plan first reads them in two executions. A fetch after the merge of a {@code FORK}
+     * reads again the documents that the branches, each an execution of its own, found.
      */
     public static boolean needed(LogicalPlan plan, TransportVersion minimumVersion) {
+        return available(plan, minimumVersion)
+            && plan.anyMatch(p -> p instanceof SubPlanJoin join && join.needsSubPlan() || fetchesTheRowsOfAFork(p));
+    }
+
+    /**
+     * Whether {@code plan} can read its indices through a snapshot: the build has {@link EsqlFlags#QUERY_SNAPSHOT_FEATURE_FLAG},
+     * every node of the query can read one, and the plan reads an index.
+     */
+    public static boolean available(LogicalPlan plan, TransportVersion minimumVersion) {
         return EsqlFlags.QUERY_SNAPSHOT_FEATURE_FLAG.isEnabled()
             && minimumVersion.supports(DataNodeRequest.ESQL_QUERY_SNAPSHOT)
-            && plan.anyMatch(p -> p instanceof SubPlanJoin join && join.needsSubPlan())
             && PlannerUtils.snapshotRelations(plan).isEmpty() == false;
+    }
+
+    private static boolean fetchesTheRowsOfAFork(LogicalPlan plan) {
+        return plan instanceof Fetch fetch && fetch.child().anyMatch(Fork.class::isInstance);
     }
 
     /**
@@ -167,7 +182,9 @@ public final class QuerySnapshots {
 
     /**
      * Opens the point in time as a child of the query's task, and renews it until it's closed. The caller closes it when the
-     * query ends. Otherwise it's closed when the task is cancelled, or at the first renewal after the task ends.
+     * query ends, also a cancelled one: its executions may read the readers until they stopped, and a reader that is gone
+     * would fail them with a missing context rather than the cancel. A snapshot that opens after the cancel is closed at once,
+     * since the caller never gets it. Otherwise it's closed at the first renewal after the task ends.
      */
     static void open(
         Client client,
@@ -186,7 +203,10 @@ public final class QuerySnapshots {
             listener.delegateFailureAndWrap((l, response) -> {
                 SearchContextId id = SearchContextId.decode(registry, response.getPointInTimeId());
                 QuerySnapshot snapshot = new QuerySnapshot(response.getPointInTimeId(), id.shards(), skippedClusters(response), owner);
-                task.addListener(() -> close(client, snapshot));
+                if (task.notifyIfCancelled(l)) {
+                    close(client, snapshot);
+                    return;
+                }
                 scheduleRenewal(
                     client,
                     taskManager,
@@ -195,9 +215,7 @@ public final class QuerySnapshots {
                     snapshot,
                     new RenewPointInTimeRequest(response.getPointInTimeId(), request.keepAlive())
                 );
-                if (task.notifyIfCancelled(l) == false) {
-                    l.onResponse(snapshot);
-                }
+                l.onResponse(snapshot);
             })
         );
     }
@@ -229,7 +247,8 @@ public final class QuerySnapshots {
 
     /**
      * Renews the point in time an interval after the previous renewal ended, so renewals don't pile up on a slow cluster. Once
-     * the query's task ended, it closes the snapshot instead.
+     * the query's task ended, it closes the snapshot instead. Once the task is cancelled, it stops: the query closes the snapshot
+     * when its executions stopped, and the readers of a cancelled query that never ends expire.
      */
     private static void scheduleRenewal(
         Client client,
@@ -247,6 +266,9 @@ public final class QuerySnapshots {
             }
             if (taskManager.getTask(task.getId()) != task) {
                 close(client, snapshot);
+                return;
+            }
+            if (task.isCancelled()) {
                 return;
             }
             ActionListener<RenewPointInTimeResponse> listener = ActionListener.runAfter(ActionListener.wrap(r -> {

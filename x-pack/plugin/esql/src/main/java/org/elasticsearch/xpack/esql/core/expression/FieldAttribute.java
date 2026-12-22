@@ -443,6 +443,12 @@ public sealed class FieldAttribute extends TypedAttribute permits TimeSeriesMeta
         return field.getTimeSeriesFieldType() == EsField.TimeSeriesFieldType.METRIC;
     }
 
+    /** The mapped parent of nested objects, also where a node does not know the nested type yet, see {@link EsField#isCollection}. */
+    @Override
+    public boolean isCollection() {
+        return field.isCollection();
+    }
+
     public EsField field() {
         return field;
     }

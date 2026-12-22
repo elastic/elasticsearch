@@ -30,6 +30,7 @@ import org.elasticsearch.xpack.esql.core.type.UnsupportedEsField;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.FullTextFunction;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.SingleFieldFullTextFunction;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.DatasetNestedPredicate;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedAny;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
@@ -50,8 +51,9 @@ import java.util.Set;
 import java.util.SortedMap;
 
 /**
- * Binds {@code NESTED_ANY} to the private nested schema and lowers it to a {@link NestedPredicate}. Name resolution ignores
- * that schema, so {@link #scope} runs while attributes are still unresolved and this rule runs after implicit casting.
+ * Binds {@code NESTED_ANY} and lowers it to a {@link NestedPredicate} over an index's private nested schema, or to a
+ * {@link DatasetNestedPredicate} over a dataset's list column. Name resolution ignores that schema, so {@link #scope} runs
+ * while attributes are still unresolved and this rule runs after implicit casting.
  */
 public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalPlan, AnalyzerContext> {
     /**
@@ -148,6 +150,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
         if (schema.paths().stream().anyMatch(path -> reads.path().startsWith(path + "."))) {
             throw error(nested, "NESTED_ANY supports one nesting level");
         }
+        requireTheCollectionColumn(nested, input, reads);
         rejectRuntimeFields(nested, reads, schema, input);
         Inputs inputs = inputs(nested, input, reads, schema);
         checkSearchesChildren(nested, body);
@@ -231,11 +234,11 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
 
     /**
      * Whether a column the query defined has this name. The column of a runtime field of the parent documents that shares the
-     * child's name is not one: it is beside the child, not a replacement of it.
+     * child's name is not one: it is beside the child, not a replacement of it. Nor is the column of the collection itself.
      */
     private static boolean queryColumnReplaces(List<Attribute> output, String name) {
         for (Attribute column : output) {
-            if (column.synthetic() || column.name().equals(name) == false) {
+            if (column.synthetic() || column.name().equals(name) == false || CollectionColumnBoundary.isMappedParent(column)) {
                 continue;
             }
             if (column instanceof FieldAttribute field
@@ -353,9 +356,27 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
         throw notACollection(nested);
     }
 
-    /** Whether a column of the query, not a private schema entry, has this name. */
+    /**
+     * The collection is still found by its mapped name, so its column must still be in the input under that name: a {@code RENAME} or
+     * a {@code DROP} of the column takes the collection away too. The error names what the call wrote: the collection, or else the
+     * first child it reads.
+     */
+    private static void requireTheCollectionColumn(NestedAny nested, LogicalPlan input, Reads reads) {
+        if (input.output().stream().anyMatch(a -> a.name().equals(reads.path()) && CollectionColumnBoundary.isMappedParent(a))) {
+            return;
+        }
+        String named = nested.collection() != null ? nested.collection().sourceText() : reads.children().values().iterator().next().name();
+        throw error(nested, "Unknown column [" + named + "]");
+    }
+
+    /** Whether a column of the query, not a private schema entry or the column of the collection itself, has this name. */
     private static boolean replacedByColumn(List<Attribute> output, String name) {
-        return output.stream().anyMatch(column -> column.synthetic() == false && column.name().equals(name));
+        return output.stream()
+            .anyMatch(
+                column -> column.synthetic() == false
+                    && column.name().equals(name)
+                    && CollectionColumnBoundary.isMappedParent(column) == false
+            );
     }
 
     private static Attribute nestedField(UnresolvedAttribute attribute, List<Attribute> output, Set<String> assigned, String named) {
@@ -516,8 +537,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
      * {@code ChildTypes} for the type of each name the predicate reads, so that the same binding also serves a column whose
      * children cannot be listed, as those of {@code flattened} and of a map are. The child fields are for
      * {@code NESTED_EXPAND}, which needs all of them. {@code ChildTypes} cannot yet tell a struct from a path that does not
-     * exist, nor say that a child is a list, a map, or a path two fields share, and this binding asks all three. The path of
-     * the predicate is then the column's field path, which for a list below an element is not the field's own name.
+     * exist, nor say that a child is a list, a map, or a path two fields share, and this binding asks all three.
      */
     private static Expression bindDataset(NestedAny nested, LogicalPlan input, Configuration configuration) {
         Expression body = nested.body();
@@ -544,9 +564,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
             String relative = attribute.name().substring(list.name().length() + 1);
             DatasetField read = datasetField(list, relative, nested);
             requireValue(nested, attribute.name(), read != null && read.kind() == DatasetField.Kind.VALUE);
-            Attribute channel = list.field().name().equals(list.name())
-                ? attribute
-                : attribute.withName(list.field().name() + "." + relative);
+            Attribute channel = list.fieldPath().equals(list.name()) ? attribute : attribute.withName(list.fieldPath() + "." + relative);
             channels.add(channel);
             channelsByName.put(attribute.name(), channel);
             relativePaths.add(relative);
@@ -559,7 +577,15 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
             );
         });
         Expression bound = body.transformUp(Attribute.class, attribute -> channelsByName.getOrDefault(attribute.name(), attribute));
-        return new NestedPredicate(nested.source(), column.field().name(), bound, channels, relativePaths, null, configuration);
+        return new DatasetNestedPredicate(
+            nested.source(),
+            column.fieldPath(),
+            bound,
+            channels,
+            relativePaths,
+            column.field().withChildFields(Set.copyOf(relativePaths)::contains),
+            configuration
+        );
     }
 
     /**

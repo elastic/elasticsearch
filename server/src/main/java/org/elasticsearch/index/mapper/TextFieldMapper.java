@@ -1146,7 +1146,7 @@ public final class TextFieldMapper extends FieldMapper {
 
             List<BytesRef> bytesRefs = values.stream().map(this::indexedValueForSearch).toList();
             if (usesBinaryDocValues) {
-                return binaryQueries().terms(name(), bytesRefs);
+                return chargeTermsQuery(binaryQueries().terms(name(), bytesRefs), context);
             } else {
                 return SortedSetDocValuesField.newSlowSetQuery(name(), bytesRefs);
             }
@@ -1178,7 +1178,7 @@ public final class TextFieldMapper extends FieldMapper {
             }
             failIfNotIndexedNorDocValuesFallback(context);
             if (usesBinaryDocValues) {
-                return binaryQueries().prefix(name(), value, caseInsensitive);
+                return chargePrefixQuery(binaryQueries().prefix(name(), value, caseInsensitive), context);
             }
             if (caseInsensitive == false) {
                 return new PrefixQuery(new Term(name(), value), MultiTermQuery.DOC_VALUES_REWRITE);
@@ -2075,15 +2075,6 @@ public final class TextFieldMapper extends FieldMapper {
     @Override
     public boolean storesArrayValuesInOrder() {
         return fieldType().usesArrayOrderBinaryDocValues() || fieldType().usesColumnarPayload();
-    }
-
-    @Override
-    public void recordEmptyArrayInOrder(LuceneDocument doc) {
-        if (fieldType().usesColumnarPayload()) {
-            ColumnarBinaryDocValuesField.recordEmptyArray(doc, fieldType().name(), payloadTypeWhenValueless);
-        } else {
-            super.recordEmptyArrayInOrder(doc);
-        }
     }
 
     @Override

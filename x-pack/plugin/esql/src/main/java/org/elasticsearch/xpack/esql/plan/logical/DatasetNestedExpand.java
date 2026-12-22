@@ -12,9 +12,10 @@ import org.elasticsearch.xpack.esql.capabilities.PostOptimizationVerificationAwa
 import org.elasticsearch.xpack.esql.common.Failures;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
-import org.elasticsearch.xpack.esql.core.expression.DatasetFieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.DatasetNestedAttribute;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.core.type.DataType;
 
 import java.util.List;
 import java.util.Objects;
@@ -23,15 +24,15 @@ import static org.elasticsearch.xpack.esql.common.Failure.fail;
 
 /**
  * {@code NESTED_EXPAND} of a dataset's list of structs, whose objects are the elements of a list in the parent row. It reads
- * that list's column and replaces it.
+ * that list's column.
  */
 public final class DatasetNestedExpand extends AbstractNestedExpand implements PostOptimizationVerificationAware {
-    private final DatasetFieldAttribute column;
+    private final DatasetNestedAttribute column;
 
     public DatasetNestedExpand(
         Source source,
         LogicalPlan child,
-        DatasetFieldAttribute column,
+        DatasetNestedAttribute column,
         List<Attribute> expanded,
         List<String> paths
     ) {
@@ -40,7 +41,7 @@ public final class DatasetNestedExpand extends AbstractNestedExpand implements P
     }
 
     /** The list whose elements become the rows. */
-    public DatasetFieldAttribute column() {
+    public DatasetNestedAttribute column() {
         return column;
     }
 
@@ -69,9 +70,13 @@ public final class DatasetNestedExpand extends AbstractNestedExpand implements P
         return column.references();
     }
 
+    /**
+     * A {@link DataType#NESTED} list stays a column, as an index's nested parent does, so the expansion adds its child columns
+     * beside it. Where a node does not know that type, the list is an unsupported column, which the child columns replace.
+     */
     @Override
     protected boolean replaces(Attribute attribute) {
-        return attribute.semanticEquals(column);
+        return column.dataType() != DataType.NESTED && attribute.semanticEquals(column);
     }
 
     /** No operator reads the elements of a list yet. */

@@ -1,0 +1,5 @@
+area: Engine
+issues: []
+pr: 170983
+summary: Enforce merge limits when expunging deletes in time-based merge policy
+type: bug

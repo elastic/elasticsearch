@@ -57,6 +57,7 @@ import org.elasticsearch.index.engine.DocIdSeqNoAndSource;
 import org.elasticsearch.index.engine.Engine;
 import org.elasticsearch.index.engine.VersionConflictEngineException;
 import org.elasticsearch.index.mapper.DocumentMapper;
+import org.elasticsearch.index.mapper.DocumentParsingException;
 import org.elasticsearch.index.mapper.MapperParsingException;
 import org.elasticsearch.index.mapper.MapperService;
 import org.elasticsearch.index.mapper.Mapping;
@@ -245,6 +246,42 @@ public class TransportShardBulkActionTests extends IndexShardTestCase {
 
         // Assert that the document count is still 1
         assertDocCount(shard, 1);
+        closeShards(shard);
+    }
+
+    public void testExecuteBulkIndexRequestRejectsUndetectableSource() throws Exception {
+        IndexShard shard = newShard(shardId, true, "n1", indexMetadata("""
+            {"properties": {"id": {"type": "keyword"}, "note": {"type": "keyword"}}}"""), null);
+        recoverShardFromStore(shard);
+
+        // a YAML body without a leading --- parses, but its bytes do not show that they are YAML, so it could not be read back
+        IndexRequest writeRequest = new IndexRequest("index").id("id")
+            .source("id: \"1\"\nnote: \"yaml without a leading marker\"\n", XContentType.YAML);
+        BulkItemRequest[] items = new BulkItemRequest[] { new BulkItemRequest(0, writeRequest) };
+        BulkShardRequest bulkShardRequest = new BulkShardRequest(shardId, SplitShardCountSummary.IRRELEVANT, RefreshPolicy.NONE, items);
+
+        BulkPrimaryExecutionContext context = new BulkPrimaryExecutionContext(bulkShardRequest, shard);
+        TransportShardBulkAction.executeBulkItemRequest(
+            context,
+            null,
+            threadPool::absoluteTimeInMillis,
+            new NoopMappingUpdatePerformer(),
+            (listener, mappingVersion) -> {},
+            ASSERTING_DONE_LISTENER,
+            DocumentParsingProvider.EMPTY_INSTANCE,
+            threadPool.executor(Names.WRITE)
+        );
+        assertFalse(context.hasMoreOperationsToExecute());
+
+        BulkItemResponse primaryResponse = bulkShardRequest.items()[0].getPrimaryResponse();
+        assertTrue(primaryResponse.isFailed());
+        assertThat(primaryResponse.getFailure().getStatus(), equalTo(RestStatus.BAD_REQUEST));
+        assertThat(primaryResponse.getFailure().getCause(), instanceOf(DocumentParsingException.class));
+        assertThat(primaryResponse.getFailure().getMessage(), containsString("[application/yaml] cannot be detected"));
+        assertDocCount(shard, 0);
+        try (Translog.Snapshot snapshot = getTranslog(shard).newSnapshot()) {
+            assertThat(snapshot.next(), nullValue());
+        }
         closeShards(shard);
     }
 
@@ -1484,6 +1521,37 @@ public class TransportShardBulkActionTests extends IndexShardTestCase {
             assertThat(items[i].getPrimaryResponse().isFailed(), equalTo(i == 3));
         }
         assertThat(shard.mapperService().fieldType("field_1").typeName(), equalTo("long"));
+        assertThat(shard.mapperService().fieldType("field_3"), nullValue());
+        assertThat(shard.mapperService().fieldType("field_4"), notNullValue());
+        assertDocCount(shard, items.length - 1);
+        closeShards(shard);
+    }
+
+    /**
+     * The look-ahead for dynamic mapping updates stops at a document that the primary rejects because its content type cannot be
+     * detected, so that the fields of the rejected document are not mapped.
+     */
+    public void testMappingUpdateLookAheadStopsAtUndetectableSource() throws Exception {
+        IndexShard shard = newStartedShard(
+            true,
+            Settings.builder().put(MapperService.INDEX_MAPPING_COMBINE_DYNAMIC_UPDATES_SETTING.getKey(), true).build()
+        );
+        BulkItemRequest[] items = new BulkItemRequest[] {
+            new BulkItemRequest(0, new IndexRequest("index").id("id_0").source(Requests.INDEX_CONTENT_TYPE, "field_0", 0)),
+            new BulkItemRequest(1, new IndexRequest("index").id("id_1").source(Requests.INDEX_CONTENT_TYPE, "field_1", 1)),
+            new BulkItemRequest(2, new IndexRequest("index").id("id_2").source(Requests.INDEX_CONTENT_TYPE, "field_2", 2)),
+            new BulkItemRequest(3, new IndexRequest("index").id("id_3").source("field_3: 3\n", XContentType.YAML)),
+            new BulkItemRequest(4, new IndexRequest("index").id("id_4").source(Requests.INDEX_CONTENT_TYPE, "field_4", 4)) };
+
+        List<CompressedXContent> updates = performOnPrimaryApplyingMappingUpdates(shard, items);
+
+        // field_0, then field_1 and field_2 together, then field_4
+        assertThat(updates.size(), equalTo(3));
+        for (int i = 0; i < items.length; i++) {
+            assertThat(items[i].getPrimaryResponse().isFailed(), equalTo(i == 3));
+        }
+        assertThat(items[3].getPrimaryResponse().getFailure().getCause(), instanceOf(DocumentParsingException.class));
+        assertThat(shard.mapperService().fieldType("field_2"), notNullValue());
         assertThat(shard.mapperService().fieldType("field_3"), nullValue());
         assertThat(shard.mapperService().fieldType("field_4"), notNullValue());
         assertDocCount(shard, items.length - 1);

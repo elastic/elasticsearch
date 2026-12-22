@@ -1,0 +1,300 @@
+// A name under a flattened column is resolved in the scope where it is written: a subquery of a join, of a FROM or of an IN, or a
+// branch of a FORK. It means the column of that name there, else it is read from the most specific flattened column in that scope,
+// and it adds no column to any other scope. See flattened-key-reads.csv-spec for the rule itself.
+//
+// The index resolver still gives every index of the query a keyword column for each name the query uses under a flattened field
+// of that index, wherever in the query the name is written. That column is in scope like any other column of the index, so it
+// shows up in scopes that never name it. The specs marked TODO pin that.
+//
+// The scenarios are those of Julian (julian-elastic) in elastic/elasticsearch#171102 and elastic/elasticsearch#171314, written for
+// elastic/elasticsearch#170923.
+//
+// [attributes] is flattened in [flattened_paths_mapped]. [flattened_paths_keyword] has a keyword [attributes.host] and no
+// [attributes].
+
+// TODO: the result should have no column [attributes.host]. Only the subquery names it, where it is the keyword of
+// [flattened_paths_keyword], and the subquery does not output it. The column in the result is the key of the left index.
+keyOnlyNamedInInnerJoinSubquery
+skip_flattened_rewrite: join_subquery_on_rejects_flattened
+required_capability: flattened_key_reads
+required_capability: join_on_subquery
+required_capability: inner_join_on_subquery
+
+FROM flattened_paths_mapped
+| WHERE id == "f2"
+| INNER JOIN (
+    FROM flattened_paths_keyword
+    | SORT attributes.host
+    | EVAL id = "f2", val = "ok"
+    | KEEP id, val
+    | LIMIT 100
+  ) ON id
+| KEEP id, attributes*, val
+;
+
+id:keyword | attributes:flattened | attributes.host:keyword | val:keyword
+f2         | "{""host"":""c""}"   | c                       | ok
+;
+
+// TODO: the result should have no column [attributes.host], as in the spec before it
+keyOnlyNamedInLeftJoinSubquery
+skip_flattened_rewrite: join_subquery_on_rejects_flattened
+required_capability: flattened_key_reads
+required_capability: join_on_subquery
+
+FROM flattened_paths_mapped
+| WHERE id == "f2"
+| LEFT OUTER JOIN (
+    FROM flattened_paths_keyword
+    | SORT attributes.host
+    | EVAL id = "f2", val = "ok"
+    | KEEP id, val
+    | LIMIT 100
+  ) ON id
+| KEEP id, attributes*, val
+;
+
+id:keyword | attributes:flattened | attributes.host:keyword | val:keyword
+f2         | "{""host"":""c""}"   | c                       | ok
+;
+
+// Both sides are the same index, which is resolved once.
+// TODO: the result should have no column [attributes.host]. The subquery reads the key and outputs it only as [host].
+keyOnlyNamedInSelfJoinSubquery
+skip_flattened_rewrite: join_subquery_on_rejects_flattened
+required_capability: flattened_key_reads
+required_capability: join_on_subquery
+
+FROM flattened_paths_mapped
+| LEFT OUTER JOIN (
+    FROM flattened_paths_mapped
+    | EVAL host = attributes.host
+    | KEEP id, host
+  ) ON id
+| KEEP id, attributes*, host
+| SORT id
+;
+
+id:keyword | attributes:flattened                   | attributes.host:keyword | host:keyword
+f1         | "{""env"":""prod"",""host"":""a""}"    | a                       | a
+f2         | "{""host"":""c""}"                     | c                       | c
+;
+
+// The subquery outputs the key, which is a column of its index because the query names it, and the join adds it to the left side
+keyKeptInAJoinSubqueryComesFromTheSubquery
+required_capability: flattened_key_reads
+required_capability: join_on_subquery
+
+ROW id = "f2"
+| LEFT OUTER JOIN (FROM flattened_paths_mapped | KEEP id, attributes.host) ON id
+| KEEP attributes.host
+;
+
+attributes.host:keyword
+c
+;
+
+// The left side drops everything but [id], so the key that the subquery outputs is the only column of that name
+keyKeptInAJoinSubqueryAfterTheLeftSideDroppedTheMap
+skip_flattened_rewrite: join_subquery_on_rejects_flattened
+required_capability: flattened_key_reads
+required_capability: join_on_subquery
+
+FROM flattened_paths_mapped
+| KEEP id
+| LEFT OUTER JOIN (FROM flattened_paths_mapped | KEEP id, attributes.env) ON id
+| KEEP id, attributes.env
+| SORT id
+;
+
+id:keyword | attributes.env:keyword
+f1         | prod
+f2         | null
+;
+
+// The key is a column of the index on both sides, because the query names it, and the join takes it as its key
+keyIsTheJoinKeyOnBothSides
+required_capability: flattened_key_reads
+required_capability: join_on_subquery
+required_capability: inner_join_on_subquery
+
+FROM flattened_paths_mapped
+| INNER JOIN (FROM flattened_paths_mapped | WHERE attributes.env == "prod" | KEEP attributes.host) ON attributes.host
+| KEEP id, attributes.host
+| SORT id
+;
+
+id:keyword | attributes.host:keyword
+f1         | a
+;
+
+// TODO: [attributes.host] should be [k], the keyword of the left index. The subquery does not name [attributes.host], so it
+// should output only the map [attributes] and leave the column of the left side alone. It outputs the key of its index as a
+// column, which replaces the column of the left side, and no row of the subquery matches [k1].
+leftColumnIsNotReplacedByAKeyOfTheJoinSubqueryFilteredBeforeTheJoin
+skip_flattened_rewrite: join_subquery_on_rejects_flattened
+required_capability: flattened_key_reads
+required_capability: join_on_subquery
+
+FROM flattened_paths_keyword
+| WHERE attributes.host == "k"
+| LEFT OUTER JOIN (FROM flattened_paths_mapped) ON id
+| KEEP id, attributes.host
+;
+
+id:keyword | attributes.host:keyword
+k1         | null
+;
+
+// TODO: [attributes.host] should be [k], as in the spec before it
+leftColumnIsNotReplacedByAKeyOfTheJoinSubquery
+skip_flattened_rewrite: join_subquery_on_rejects_flattened
+required_capability: flattened_key_reads
+required_capability: join_on_subquery
+
+FROM flattened_paths_keyword
+| LEFT OUTER JOIN (FROM flattened_paths_mapped) ON id
+| KEEP id, attributes.host
+;
+
+id:keyword | attributes.host:keyword
+k1         | null
+;
+
+// The left side reads the key and keeps only [id].
+// TODO: the result should have no column [attributes.host]. The subquery does not name it and should output only the map.
+keyDroppedBeforeAJoinDoesNotComeBackFromTheSubquery
+skip_flattened_rewrite: join_subquery_on_rejects_flattened
+required_capability: flattened_key_reads
+required_capability: join_on_subquery
+
+FROM flattened_paths_mapped
+| WHERE attributes.host == "a"
+| KEEP id
+| LEFT OUTER JOIN (FROM flattened_paths_mapped) ON id
+| KEEP id, attributes*
+;
+
+id:keyword | attributes:flattened                   | attributes.host:keyword
+f1         | "{""env"":""prod"",""host"":""a""}"    | a
+;
+
+// After the join [attributes] is the map of the subquery, which has no row for [f2], and a name under it is read from that map
+keyNamedAfterAJoinIsReadFromTheMapOfTheSubquery
+skip_flattened_rewrite: join_subquery_on_rejects_flattened
+required_capability: flattened_key_reads
+required_capability: join_on_subquery
+
+FROM flattened_paths_mapped
+| LEFT OUTER JOIN (FROM flattened_paths_mapped | WHERE id == "f1") ON id
+| EVAL host = attributes.host
+| KEEP id, host
+| SORT id
+;
+
+id:keyword | host:keyword
+f1         | a
+f2         | null
+;
+
+// The same with the name in a KEEP, which takes it because the index has a column for the key that the query names. The column
+// of the subquery replaces that of the left side, like the map.
+keyKeptAfterAJoinIsTheOneOfTheSubquery
+skip_flattened_rewrite: join_subquery_on_rejects_flattened
+required_capability: flattened_key_reads
+required_capability: join_on_subquery
+
+FROM flattened_paths_mapped
+| LEFT OUTER JOIN (FROM flattened_paths_mapped | WHERE id == "f1") ON id
+| KEEP id, attributes.host
+| SORT id
+;
+
+id:keyword | attributes.host:keyword
+f1         | a
+f2         | null
+;
+
+// TODO: the result should have no column [attributes.host]. Only the subquery names it, where it is the keyword of
+// [flattened_paths_keyword], and the subquery does not output it. The column in the result is the key of the main index.
+keyOnlyNamedInAFromSubquery
+required_capability: flattened_key_reads
+required_capability: subquery_in_from_command
+
+FROM flattened_paths_mapped, (
+    FROM flattened_paths_keyword
+    | SORT attributes.host
+    | KEEP id
+  )
+| KEEP id, attributes*
+| SORT id
+;
+
+id:keyword | attributes:flattened                   | attributes.host:keyword
+f1         | "{""env"":""prod"",""host"":""a""}"    | a
+f2         | "{""host"":""c""}"                     | c
+k1         | null                                   | null
+;
+
+// TODO: the result should have no column [attributes.host]. The first branch reads the key and keeps only [id], and the second
+// one does not name it.
+keyOnlyNamedInOneForkBranch
+required_capability: flattened_key_reads
+required_capability: fork_v9
+
+FROM flattened_paths_mapped
+| FORK (WHERE attributes.host == "a" | KEEP id) (KEEP id, attributes*)
+| KEEP _fork, id, attributes*
+| SORT _fork, id
+;
+
+_fork:keyword | id:keyword | attributes:flattened                   | attributes.host:keyword
+fork1         | f1         | null                                   | null
+fork2         | f1         | "{""env"":""prod"",""host"":""a""}"    | a
+fork2         | f2         | "{""host"":""c""}"                     | c
+;
+
+// TODO: the result should have no column [attributes.host]. Only the subquery of the IN names it.
+keyOnlyNamedInAnInSubquery
+required_capability: flattened_key_reads
+required_capability: where_in_subquery_without_view
+
+FROM flattened_paths_mapped
+| WHERE id IN (FROM flattened_paths_mapped | WHERE attributes.host == "c" | KEEP id)
+| KEEP id, attributes*
+;
+
+id:keyword | attributes:flattened | attributes.host:keyword
+f2         | "{""host"":""c""}"   | c
+;
+
+// TODO: the result should have no column [attributes.host]. Only the subquery of the IN names it, where it is the keyword of
+// [flattened_paths_keyword].
+keyOnlyNamedInAnInSubqueryOnAnotherIndex
+required_capability: flattened_key_reads
+required_capability: where_in_subquery_without_view
+
+FROM flattened_paths_mapped
+| WHERE id NOT IN (FROM flattened_paths_keyword | WHERE attributes.host == "k" | KEEP id)
+| KEEP id, attributes*
+| SORT id
+;
+
+id:keyword | attributes:flattened                   | attributes.host:keyword
+f1         | "{""env"":""prod"",""host"":""a""}"    | a
+f2         | "{""host"":""c""}"                     | c
+;
+
+// The key is a column of the index on both sides of the IN, because the query names it
+keyOnBothSidesOfAnInSubquery
+required_capability: flattened_key_reads
+required_capability: where_in_subquery_without_view
+
+FROM flattened_paths_mapped
+| WHERE attributes.host IN (FROM flattened_paths_mapped | WHERE attributes.env == "prod" | KEEP attributes.host)
+| KEEP id, attributes.host
+;
+
+id:keyword | attributes.host:keyword
+f1         | a
+;

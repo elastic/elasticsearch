@@ -79,11 +79,11 @@ steps:
         agents:
           provider: gcp
           image: family/elasticsearch-ubuntu-2404
-          machineType: ${GCP_SPOT_MACHINE_FAMILY?}-standard-16
-          diskType: hyperdisk-balanced
+          machineType: ${GCP_SPOT_16_MACHINE_TYPE?}
+          diskType: ${GCP_SPOT_16_DISK_TYPE?}
           buildDirectory: /dev/shm/bk
           preemptible: true
-          spotZones: '${GCP_SPOT_ZONES?}'
+          spotZones: '${GCP_SPOT_16_ZONES?}'
         matrix:
           setup:
             PART: ["1", "2", "3", "4", "5", "6"]

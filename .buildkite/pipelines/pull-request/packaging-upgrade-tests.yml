@@ -16,10 +16,10 @@ steps:
         agents:
           provider: gcp
           image: family/elasticsearch-{{matrix.image}}
-          machineType: ${GCP_SPOT_MACHINE_FAMILY?}-standard-8
-          diskType: hyperdisk-balanced
+          machineType: ${GCP_SPOT_8_MACHINE_TYPE?}
+          diskType: ${GCP_SPOT_8_DISK_TYPE?}
           buildDirectory: /dev/shm/bk
           preemptible: true
-          spotZones: '${GCP_SPOT_ZONES?}'
+          spotZones: '${GCP_SPOT_8_ZONES?}'
         env:
           BWC_VERSION: $BWC_VERSION

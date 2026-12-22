@@ -6,10 +6,10 @@ steps:
     agents:
       provider: gcp
       image: family/elasticsearch-ubuntu-2404
-      machineType: ${GCP_SPOT_MACHINE_FAMILY?}-standard-16
+      machineType: ${GCP_SPOT_16_MACHINE_TYPE?}
       preemptible: true
-      spotZones: "${GCP_SPOT_ZONES?}"
-      diskType: hyperdisk-balanced
+      spotZones: "${GCP_SPOT_16_ZONES?}"
+      diskType: ${GCP_SPOT_16_DISK_TYPE?}
       buildDirectory: /dev/shm/bk
     retry:
       manual:
@@ -49,10 +49,10 @@ steps:
     agents:
       provider: gcp
       image: family/elasticsearch-ubuntu-2404
-      machineType: ${GCP_SPOT_MACHINE_FAMILY?}-highmem-16
+      machineType: ${GCP_SPOT_32_MACHINE_TYPE?}
       preemptible: true
-      spotZones: "${GCP_SPOT_ZONES?}"
-      diskType: hyperdisk-balanced
+      spotZones: "${GCP_SPOT_32_ZONES?}"
+      diskType: ${GCP_SPOT_32_DISK_TYPE?}
       buildDirectory: /dev/shm/bk
     retry:
       manual:
@@ -76,10 +76,10 @@ steps:
     agents:
       provider: gcp
       image: family/elasticsearch-ubuntu-2404
-      machineType: ${GCP_SPOT_MACHINE_FAMILY?}-highmem-16
+      machineType: ${GCP_SPOT_32_MACHINE_TYPE?}
       preemptible: true
-      spotZones: "${GCP_SPOT_ZONES?}"
-      diskType: hyperdisk-balanced
+      spotZones: "${GCP_SPOT_32_ZONES?}"
+      diskType: ${GCP_SPOT_32_DISK_TYPE?}
       buildDirectory: /dev/shm/bk
     retry:
       manual:
@@ -103,10 +103,10 @@ steps:
     agents:
       provider: gcp
       image: family/elasticsearch-ubuntu-2404
-      machineType: ${GCP_SPOT_MACHINE_FAMILY?}-highmem-16
+      machineType: ${GCP_SPOT_32_MACHINE_TYPE?}
       preemptible: true
-      spotZones: "${GCP_SPOT_ZONES?}"
-      diskType: hyperdisk-balanced
+      spotZones: "${GCP_SPOT_32_ZONES?}"
+      diskType: ${GCP_SPOT_32_DISK_TYPE?}
       buildDirectory: /dev/shm/bk
     retry:
       manual:
@@ -130,10 +130,10 @@ steps:
     agents:
       provider: gcp
       image: family/elasticsearch-ubuntu-2404
-      machineType: ${GCP_SPOT_MACHINE_FAMILY?}-highmem-16
+      machineType: ${GCP_SPOT_32_MACHINE_TYPE?}
       preemptible: true
-      spotZones: "${GCP_SPOT_ZONES?}"
-      diskType: hyperdisk-balanced
+      spotZones: "${GCP_SPOT_32_ZONES?}"
+      diskType: ${GCP_SPOT_32_DISK_TYPE?}
       buildDirectory: /dev/shm/bk
     retry:
       manual:
@@ -157,10 +157,10 @@ steps:
     agents:
       provider: gcp
       image: family/elasticsearch-ubuntu-2404
-      machineType: ${GCP_SPOT_MACHINE_FAMILY?}-highmem-16
+      machineType: ${GCP_SPOT_32_MACHINE_TYPE?}
       preemptible: true
-      spotZones: "${GCP_SPOT_ZONES?}"
-      diskType: hyperdisk-balanced
+      spotZones: "${GCP_SPOT_32_ZONES?}"
+      diskType: ${GCP_SPOT_32_DISK_TYPE?}
       buildDirectory: /dev/shm/bk
     retry:
       manual:
@@ -184,10 +184,10 @@ steps:
     agents:
       provider: gcp
       image: family/elasticsearch-ubuntu-2404
-      machineType: ${GCP_SPOT_MACHINE_FAMILY?}-highmem-16
+      machineType: ${GCP_SPOT_32_MACHINE_TYPE?}
       preemptible: true
-      spotZones: "${GCP_SPOT_ZONES?}"
-      diskType: hyperdisk-balanced
+      spotZones: "${GCP_SPOT_32_ZONES?}"
+      diskType: ${GCP_SPOT_32_DISK_TYPE?}
       buildDirectory: /dev/shm/bk
     retry:
       manual:
@@ -211,10 +211,10 @@ steps:
     agents:
       provider: gcp
       image: family/elasticsearch-ubuntu-2404
-      machineType: ${GCP_SPOT_MACHINE_FAMILY?}-highmem-16
+      machineType: ${GCP_SPOT_32_MACHINE_TYPE?}
       preemptible: true
-      spotZones: "${GCP_SPOT_ZONES?}"
-      diskType: hyperdisk-balanced
+      spotZones: "${GCP_SPOT_32_ZONES?}"
+      diskType: ${GCP_SPOT_32_DISK_TYPE?}
       buildDirectory: /dev/shm/bk
     retry:
       manual:
@@ -238,10 +238,10 @@ steps:
     agents:
       provider: gcp
       image: family/elasticsearch-ubuntu-2404
-      machineType: ${GCP_SPOT_MACHINE_FAMILY?}-highmem-16
+      machineType: ${GCP_SPOT_32_MACHINE_TYPE?}
       preemptible: true
-      spotZones: "${GCP_SPOT_ZONES?}"
-      diskType: hyperdisk-balanced
+      spotZones: "${GCP_SPOT_32_ZONES?}"
+      diskType: ${GCP_SPOT_32_DISK_TYPE?}
       buildDirectory: /dev/shm/bk
     retry:
       manual:
@@ -265,10 +265,10 @@ steps:
     agents:
       provider: gcp
       image: family/elasticsearch-ubuntu-2404
-      machineType: ${GCP_SPOT_MACHINE_FAMILY?}-highmem-16
+      machineType: ${GCP_SPOT_32_MACHINE_TYPE?}
       preemptible: true
-      spotZones: "${GCP_SPOT_ZONES?}"
-      diskType: hyperdisk-balanced
+      spotZones: "${GCP_SPOT_32_ZONES?}"
+      diskType: ${GCP_SPOT_32_DISK_TYPE?}
       buildDirectory: /dev/shm/bk
     retry:
       manual:
@@ -292,10 +292,10 @@ steps:
     agents:
       provider: gcp
       image: family/elasticsearch-ubuntu-2404
-      machineType: ${GCP_SPOT_MACHINE_FAMILY?}-highmem-16
+      machineType: ${GCP_SPOT_32_MACHINE_TYPE?}
       preemptible: true
-      spotZones: "${GCP_SPOT_ZONES?}"
-      diskType: hyperdisk-balanced
+      spotZones: "${GCP_SPOT_32_ZONES?}"
+      diskType: ${GCP_SPOT_32_DISK_TYPE?}
       buildDirectory: /dev/shm/bk
     retry:
       manual:
@@ -326,10 +326,10 @@ steps:
         agents:
           provider: gcp
           image: family/elasticsearch-ubuntu-2404
-          machineType: ${GCP_SPOT_MACHINE_FAMILY?}-standard-16
+          machineType: ${GCP_SPOT_16_MACHINE_TYPE?}
           preemptible: true
-          spotZones: "${GCP_SPOT_ZONES?}"
-          diskType: hyperdisk-balanced
+          spotZones: "${GCP_SPOT_16_ZONES?}"
+          diskType: ${GCP_SPOT_16_DISK_TYPE?}
           buildDirectory: /dev/shm/bk
         env:
           BWC_VERSION: "{{matrix.BWC_VERSION}}"

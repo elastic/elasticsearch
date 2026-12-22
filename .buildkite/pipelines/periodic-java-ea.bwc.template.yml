@@ -4,11 +4,11 @@
         agents:
           provider: gcp
           image: family/elasticsearch-ubuntu-2404
-          machineType: \${GCP_SPOT_MACHINE_FAMILY?}-standard-32
-          diskType: hyperdisk-balanced
+          machineType: \${GCP_SPOT_32_MACHINE_TYPE?}
+          diskType: \${GCP_SPOT_32_DISK_TYPE?}
           buildDirectory: /dev/shm/bk
           preemptible: true
-          spotZones: '\${GCP_SPOT_ZONES?}'
+          spotZones: '\${GCP_SPOT_32_ZONES?}'
         env:
           BWC_VERSION: $BWC_VERSION
         retry:

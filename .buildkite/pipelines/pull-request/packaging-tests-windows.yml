@@ -17,10 +17,10 @@ steps:
         agents:
           provider: gcp
           image: family/elasticsearch-{{matrix.image}}
-          machineType: ${GCP_SPOT_MACHINE_FAMILY?}-standard-16
-          diskType: hyperdisk-balanced
+          machineType: ${GCP_SPOT_16_MACHINE_TYPE?}
+          diskType: ${GCP_SPOT_16_DISK_TYPE?}
           diskSizeGb: 350
           preemptible: true
-          spotZones: '${GCP_SPOT_ZONES?}'
+          spotZones: '${GCP_SPOT_16_ZONES?}'
         env:
           PACKAGING_TASK: "{{matrix.PACKAGING_TASK}}"

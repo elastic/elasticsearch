@@ -1,0 +1,5 @@
+area: Search
+issues: []
+pr: 171474
+summary: Fix NPE on null `per_field_analyzer` value
+type: bug

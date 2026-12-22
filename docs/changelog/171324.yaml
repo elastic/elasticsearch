@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 171324
+summary: Use simdjson for UTF-8 validation
+type: enhancement

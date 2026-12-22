@@ -1,0 +1,5 @@
+area: Authorization
+issues: []
+pr: 171087
+summary: Let the AlertZero Rule Tuning role read the concrete security alerts index
+type: bug

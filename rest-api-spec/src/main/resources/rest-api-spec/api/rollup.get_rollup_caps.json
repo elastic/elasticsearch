@@ -1,7 +1,7 @@
 {
   "rollup.get_rollup_caps": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-rollup-get-rollup-caps",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-rollup-get-rollup-caps",
       "description": "Get the rollup job capabilities"
     },
     "stability": "experimental",

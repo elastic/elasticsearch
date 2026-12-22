@@ -184,9 +184,10 @@ public final class NumberColumnTransform {
             final long min = integerMinForType(type);
             final long max = integerMaxForType(type);
             final long[] scratch = new long[1];
+            final BytesRef bytesScratch = new BytesRef();
             final EscfColumnCursor rows = source.cursor();
             while (rows.nextPresent()) {
-                convertRow(builder, rows, type, coerce, nullReplacement, min, max, scratch);
+                convertRow(builder, rows, type, coerce, nullReplacement, min, max, scratch, bytesScratch);
             }
             return builder.finish(source.docCount());
         }
@@ -204,7 +205,8 @@ public final class NumberColumnTransform {
         Long nullReplacement,
         long min,
         long max,
-        long[] scratch
+        long[] scratch,
+        BytesRef bytesScratch
     ) {
         final int doc = rows.row();
         final byte rowType = rows.typeByte();
@@ -220,7 +222,7 @@ public final class NumberColumnTransform {
             case SourceValueType.STRING -> {
                 // Checked for each row, so that with coerce=false every string is malformed rather than only the first.
                 AbstractXContentParser.checkCoerceString(coerce, classForType(type));
-                BytesRef value = rows.binaryValue(new BytesRef());
+                BytesRef value = rows.binaryValue(bytesScratch);
                 if (coerce && value.length == 0) {
                     if (nullReplacement != null) {
                         builder.setLong(doc, nullReplacement);
@@ -707,6 +709,7 @@ public final class NumberColumnTransform {
             final long min = integerMinForType(type);
             final long max = integerMaxForType(type);
             final long[] scratch = new long[1];
+            final BytesRef bytesScratch = new BytesRef();
             final boolean skipOnly = malformed.isSkipOnly();
             final IntArrayList known = malformed.docs();
             int nextKnown = 0;
@@ -722,7 +725,7 @@ public final class NumberColumnTransform {
                     }
                 }
                 try {
-                    convertRow(builder, rows, type, coerce, nullReplacement, min, max, scratch);
+                    convertRow(builder, rows, type, coerce, nullReplacement, min, max, scratch, bytesScratch);
                 } catch (IllegalArgumentException e) {
                     if (skipOnly) {
                         throw e;

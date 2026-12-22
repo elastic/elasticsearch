@@ -16,6 +16,7 @@ import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
+import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.util.CollectionUtils;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.FullTextFunction;
@@ -37,13 +38,16 @@ import org.elasticsearch.xpack.esql.plan.logical.inference.InferencePlan;
 import org.elasticsearch.xpack.esql.plan.logical.join.IndependentSubqueryJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.InlineJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.Join;
+import org.elasticsearch.xpack.esql.plan.logical.join.JoinConfig;
 import org.elasticsearch.xpack.esql.plan.logical.join.JoinTypes;
 import org.elasticsearch.xpack.esql.plan.logical.join.SubqueryJoin;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 import org.elasticsearch.xpack.esql.rule.ParameterizedRule;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.function.Function;
 import java.util.function.Predicate;
 
@@ -54,7 +58,8 @@ import java.util.function.Predicate;
  * When pushing down past nodes, only conditions that do not depend on fields created by those nodes are pushed down; if the condition
  * consists of {@code AND}s, we split out the parts that do not depend on the previous node.
  * For joins, it splits the filter condition into parts that can be applied to the left or right side of the join and only pushes down
- * the left hand side filters to the left child.
+ * the left hand side filters to the left child. For a {@code JOIN} on a subquery, the right hand side filters move into the subquery
+ * when the join is, or can become, an {@code INNER} join.
  *
  * Also combines adjacent filters using a logical {@code AND}.
  */
@@ -265,6 +270,15 @@ public final class PushDownAndCombineFilters extends OptimizerRules.Parameterize
                 scoped = new ScopedFilter(scoped.commonFilters, List.of(), scoped.rightFilters);
                 optimizationApplied = true;
             }
+            // A SubqueryJoin moves its right scoped filters into the subquery instead of copying them (see pushIntoSubquery).
+            if (join instanceof SubqueryJoin subqueryJoin) {
+                SubqueryJoin pushed = pushIntoSubquery(subqueryJoin, scoped.rightFilters, foldCtx);
+                if (pushed != null) {
+                    join = pushed;
+                    scoped = new ScopedFilter(scoped.commonFilters, List.of(), keptAboveSubqueryJoin(scoped.rightFilters));
+                    optimizationApplied = true;
+                }
+            }
             // push the right scoped filter down to the right child
             // We check if each AND component of the filter is already part of the right side filter before we add it
             // In the future, this optimization can apply to other types of joins as well such as InlineJoin
@@ -334,6 +348,56 @@ public final class PushDownAndCombineFilters extends OptimizerRules.Parameterize
         }
         // ignore the rest of the join
         return plan;
+    }
+
+    /**
+     * Moves the filters on subquery columns into the subquery of {@code join}, or returns {@code null} if they stay above it.
+     * <p>
+     * They move only if the join is, or can become, an {@code INNER} join. Each row of an {@code INNER} join carries the values of the
+     * subquery row it matched, so a filter on those values gives the same rows inside the subquery as above the join, and the subquery
+     * then builds a smaller table and the join emits fewer rows. A {@code LEFT OUTER} join becomes an {@code INNER} join when one of
+     * the filters rejects the left rows that matched nothing, which have {@code null} in every subquery column (see
+     * {@link #isRightPushableFilter}). Otherwise the filters stay above the join to keep those rows, and none is copied into the
+     * subquery: the subquery's own rules move a copy below its projections, so the next pass wouldn't find it and would push it again.
+     * <p>
+     * Full-text functions stay above the join. They only reach a subquery column through a conversion that searches the converted
+     * values row by row, which inside the subquery could become a Lucene query on the original field.
+     */
+    private static SubqueryJoin pushIntoSubquery(SubqueryJoin join, List<Expression> rightFilters, FoldContext foldCtx) {
+        List<Expression> pushable = rightFilters.stream().filter(f -> keptAboveSubqueryJoin(f) == false).toList();
+        if (pushable.isEmpty()) {
+            return null;
+        }
+        JoinConfig config = join.config();
+        if (config.type() != JoinTypes.INNER && pushable.stream().noneMatch(f -> isRightPushableFilter(f, foldCtx))) {
+            return null;
+        }
+        // The session runs the subquery on its own, as the build side of the HashJoin that replaces this join, so unlike for the other
+        // joins, a filter on a LocalRelation needs no special case.
+        LogicalPlan right = join.right();
+        Filter subqueryFilter = new Filter(right.source(), right, Predicates.combineAnd(rebindToOutput(pushable, right.output())));
+        JoinConfig inner = new JoinConfig(JoinTypes.INNER, config.leftFields(), config.rightFields(), config.joinOnConditions());
+        return join.withConfig(inner).replaceChildren(join.left(), subqueryFilter);
+    }
+
+    private static List<Expression> keptAboveSubqueryJoin(List<Expression> rightFilters) {
+        return rightFilters.stream().filter(PushDownAndCombineFilters::keptAboveSubqueryJoin).toList();
+    }
+
+    private static boolean keptAboveSubqueryJoin(Expression rightFilter) {
+        return rightFilter.anyMatch(FullTextFunction.class::isInstance);
+    }
+
+    /**
+     * Above a {@link SubqueryJoin}, the subquery's columns are {@link Join#makeReference references}. Inside the subquery, the filter
+     * reads the subquery's own attributes, so that a filter on a field can still be pushed down to Lucene.
+     */
+    private static List<Expression> rebindToOutput(List<Expression> filters, List<Attribute> output) {
+        Map<NameId, Attribute> byId = new HashMap<>();
+        for (Attribute attribute : output) {
+            byId.put(attribute.id(), attribute);
+        }
+        return filters.stream().map(f -> f.transformUp(Attribute.class, a -> byId.getOrDefault(a.id(), a))).toList();
     }
 
     /**

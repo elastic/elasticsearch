@@ -9,6 +9,8 @@
 
 package org.elasticsearch.index.codec.tsdb.pipeline;
 
+import org.elasticsearch.core.Booleans;
+
 /**
  * A {@link PipelineConfigResolver} that returns a per-field pipeline:
  *
@@ -43,6 +45,15 @@ package org.elasticsearch.index.codec.tsdb.pipeline;
  * ALP-double-gauge, and ALP-double-counter variants, so the per-field write path reuses a
  * single instance instead of rebuilding the same builder chain on every call. Unknown
  * block sizes (e.g. those used by unit tests) fall back to a fresh build.
+ *
+ * <p><b>Experimental, for benchmarking only.</b> By default (opt out with the JVM option
+ * {@code -Des.tsdb.numeric.byte_aligned_zstd.enabled=false}) the resolver keeps the same stage
+ * routing but replaces the terminal {@code bitPack} with {@code byteAlignedZstd} and ignores the index
+ * block size in favour of {@code es.tsdb.numeric.byte_aligned_zstd.block_size} (default
+ * {@code 2048}, a power of two of at least {@code 128}), so zstd sees enough values per block
+ * to find matches. {@code es.tsdb.numeric.byte_aligned_zstd.level} sets the zstd level
+ * (default {@code 19}). Segments written either way stay readable either way, because the
+ * decoder is rebuilt from the persisted {@link PipelineDescriptor}.
  */
 public final class StaticPipelineConfigResolver implements PipelineConfigResolver {
 
@@ -53,6 +64,20 @@ public final class StaticPipelineConfigResolver implements PipelineConfigResolve
     // sort. Kept local to avoid pulling cluster.metadata into the codec package.
     private static final String TIMESTAMP_FIELD_NAME = "@timestamp";
 
+    static final String BYTE_ALIGNED_ZSTD_ENABLED_PROPERTY = "es.tsdb.numeric.byte_aligned_zstd.enabled";
+    static final String BYTE_ALIGNED_ZSTD_BLOCK_SIZE_PROPERTY = "es.tsdb.numeric.byte_aligned_zstd.block_size";
+    static final String BYTE_ALIGNED_ZSTD_LEVEL_PROPERTY = "es.tsdb.numeric.byte_aligned_zstd.level";
+
+    private static final boolean BYTE_ALIGNED_ZSTD_ENABLED = Booleans.parseBoolean(
+        System.getProperty(BYTE_ALIGNED_ZSTD_ENABLED_PROPERTY, "true")
+    );
+    private static final int BYTE_ALIGNED_ZSTD_BLOCK_SIZE = parseBlockSize(
+        System.getProperty(BYTE_ALIGNED_ZSTD_BLOCK_SIZE_PROPERTY, "2048")
+    );
+    private static final int BYTE_ALIGNED_ZSTD_LEVEL = Integer.parseInt(
+        System.getProperty(BYTE_ALIGNED_ZSTD_LEVEL_PROPERTY, Integer.toString(StageSpec.ByteAlignedZstdPayload.DEFAULT_LEVEL))
+    );
+
     private static final PipelineConfig BLOCK_128 = build(128);
     private static final PipelineConfig BLOCK_512 = build(512);
     private static final PipelineConfig SPLIT_DELTA_BLOCK_128 = buildSplitDelta(128);
@@ -62,10 +87,33 @@ public final class StaticPipelineConfigResolver implements PipelineConfigResolve
     private static final PipelineConfig ALP_DOUBLE_COUNTER_BLOCK_128 = buildAlpDoubleCounter(128);
     private static final PipelineConfig ALP_DOUBLE_COUNTER_BLOCK_512 = buildAlpDoubleCounter(512);
 
+    private static final PipelineConfig ZSTD_BASELINE = buildByteAlignedZstd(BYTE_ALIGNED_ZSTD_BLOCK_SIZE, BYTE_ALIGNED_ZSTD_LEVEL);
+    private static final PipelineConfig ZSTD_SPLIT_DELTA = buildByteAlignedZstdSplitDelta(
+        BYTE_ALIGNED_ZSTD_BLOCK_SIZE,
+        BYTE_ALIGNED_ZSTD_LEVEL
+    );
+    private static final PipelineConfig ZSTD_ALP_DOUBLE_GAUGE = buildByteAlignedZstdAlpDoubleGauge(
+        BYTE_ALIGNED_ZSTD_BLOCK_SIZE,
+        BYTE_ALIGNED_ZSTD_LEVEL
+    );
+    private static final PipelineConfig ZSTD_ALP_DOUBLE_COUNTER = buildByteAlignedZstdAlpDoubleCounter(
+        BYTE_ALIGNED_ZSTD_BLOCK_SIZE,
+        BYTE_ALIGNED_ZSTD_LEVEL
+    );
+
     private StaticPipelineConfigResolver() {}
 
     @Override
     public PipelineConfig resolve(final FieldContext context) {
+        return BYTE_ALIGNED_ZSTD_ENABLED ? resolveByteAlignedZstd(context) : resolveBitPack(context);
+    }
+
+    /**
+     * The production routing with the {@code bitPack} payload at the context's block size,
+     * regardless of the experimental zstd switch. Public so tests outside this package can
+     * check the routing while the switch is on by default.
+     */
+    public static PipelineConfig resolveBitPack(final FieldContext context) {
         if (useSplitDelta(context)) {
             return splitDeltaConfig(context.blockSize());
         }
@@ -76,6 +124,23 @@ public final class StaticPipelineConfigResolver implements PipelineConfigResolve
             return alpDoubleGaugeConfig(context.blockSize());
         }
         return baselineConfig(context.blockSize());
+    }
+
+    /**
+     * Same routing as {@link #resolveBitPack} with the experimental zstd payload and block size.
+     * Package-private so tests can exercise it without setting the JVM system property.
+     */
+    static PipelineConfig resolveByteAlignedZstd(final FieldContext context) {
+        if (useSplitDelta(context)) {
+            return ZSTD_SPLIT_DELTA;
+        }
+        if (useAlpDoubleCounter(context)) {
+            return ZSTD_ALP_DOUBLE_COUNTER;
+        }
+        if (useAlpDoubleGauge(context)) {
+            return ZSTD_ALP_DOUBLE_GAUGE;
+        }
+        return ZSTD_BASELINE;
     }
 
     private static boolean useSplitDelta(final FieldContext context) {
@@ -147,6 +212,38 @@ public final class StaticPipelineConfigResolver implements PipelineConfigResolve
 
     private static PipelineConfig buildAlpDoubleCounter(final int blockSize) {
         return PipelineConfig.forDoubles(blockSize).alpDoubleStage().splitDelta(splitDeltaKMax(blockSize)).delta().offset().gcd().bitPack();
+    }
+
+    static PipelineConfig buildByteAlignedZstd(final int blockSize, final int level) {
+        return PipelineConfig.forLongs(blockSize).delta().offset().gcd().byteAlignedZstd(level);
+    }
+
+    static PipelineConfig buildByteAlignedZstdSplitDelta(final int blockSize, final int level) {
+        return PipelineConfig.forLongs(blockSize).splitDelta().delta().offset().gcd().byteAlignedZstd(level);
+    }
+
+    static PipelineConfig buildByteAlignedZstdAlpDoubleGauge(final int blockSize, final int level) {
+        return PipelineConfig.forDoubles(blockSize).alpDoubleStage().delta().offset().gcd().byteAlignedZstd(level);
+    }
+
+    static PipelineConfig buildByteAlignedZstdAlpDoubleCounter(final int blockSize, final int level) {
+        return PipelineConfig.forDoubles(blockSize)
+            .alpDoubleStage()
+            .splitDelta(splitDeltaKMax(blockSize))
+            .delta()
+            .offset()
+            .gcd()
+            .byteAlignedZstd(level);
+    }
+
+    private static int parseBlockSize(final String value) {
+        final int blockSize = Integer.parseInt(value);
+        if (blockSize < 128 || (blockSize & (blockSize - 1)) != 0) {
+            throw new IllegalArgumentException(
+                "[" + BYTE_ALIGNED_ZSTD_BLOCK_SIZE_PROPERTY + "] must be a power of two of at least 128, got [" + value + "]"
+            );
+        }
+        return blockSize;
     }
 
     private static int splitDeltaKMax(final int blockSize) {

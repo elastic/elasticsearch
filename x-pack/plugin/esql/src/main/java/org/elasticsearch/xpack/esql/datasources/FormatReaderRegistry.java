@@ -551,6 +551,14 @@ public class FormatReaderRegistry implements Closeable {
     }
 
     /**
+     * Returns {@code true} if the bound {@link ExternalByteCache} is currently under asynchronous
+     * write pressure (e.g., SSD write queue saturation or recent pinned-wrap drops / write errors).
+     */
+    public boolean isExternalByteCacheUnderWritePressure() {
+        return externalByteCache != null && externalByteCache.isUnderWritePressure();
+    }
+
+    /**
      * Closes each prototype this registry has materialized. Unaccessed formats are left uncreated.
      * Called from {@link DataSourceModule#close()} at node shutdown.
      */

@@ -12,6 +12,8 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.xpack.esql.datasources.cache.CachingStorageProvider;
+import org.elasticsearch.xpack.esql.datasources.cache.DiskSlabByteCache;
 import org.elasticsearch.xpack.esql.datasources.cache.StorageProviderCache;
 import org.elasticsearch.xpack.esql.datasources.spi.AdmissionTracker;
 import org.elasticsearch.xpack.esql.datasources.spi.Configured;
@@ -104,6 +106,9 @@ public class StorageProviderRegistry implements Closeable {
      */
     private final LocalFileAccess localFileAccess;
     private final AdmissionTracker admissionTracker;
+    @Nullable
+    private final DiskSlabByteCache diskCache;
+    private final boolean diskCacheRangeReadsEnabled;
 
     public StorageProviderRegistry(Settings settings) {
         this(settings, null);
@@ -170,6 +175,20 @@ public class StorageProviderRegistry implements Closeable {
         AdmissionTracker admissionTracker,
         @Nullable ThreadContext threadContext
     ) {
+        this(settings, credentials, managedIdentityEnabled, retryScheduler, localFileAccess, admissionTracker, threadContext, null, false);
+    }
+
+    StorageProviderRegistry(
+        Settings settings,
+        @Nullable DataSourceCredentials credentials,
+        BooleanSupplier managedIdentityEnabled,
+        RetryScheduler retryScheduler,
+        LocalFileAccess localFileAccess,
+        AdmissionTracker admissionTracker,
+        @Nullable ThreadContext threadContext,
+        @Nullable DiskSlabByteCache diskCache,
+        boolean diskCacheRangeReadsEnabled
+    ) {
         this.threadContext = threadContext;
         this.settings = settings != null ? settings : Settings.EMPTY;
         this.credentials = credentials;
@@ -179,6 +198,8 @@ public class StorageProviderRegistry implements Closeable {
         this.localFileAccess = localFileAccess != null ? localFileAccess : LocalFileAccess.UNRESTRICTED;
         this.concurrency = ExternalSourceSettings.blobStoreConcurrencyInfo(this.settings);
         this.admissionTracker = admissionTracker == null ? AdmissionTracker.NOOP : admissionTracker;
+        this.diskCache = diskCache;
+        this.diskCacheRangeReadsEnabled = diskCache != null && diskCacheRangeReadsEnabled;
     }
 
     public void registerFactory(String scheme, StorageProviderFactory factory) {
@@ -448,7 +469,8 @@ public class StorageProviderRegistry implements Closeable {
     }
 
     private StorageProvider wrapProvider(StorageProvider provider, String scheme) {
-        // Wrap order: caller -> Retryable(per-scope adaptive backoff) -> ConcurrencyLimited(per-scheme permits) -> raw.
+        // Wrap order: caller -> [Caching] -> Retryable(per-scope adaptive backoff) -> ConcurrencyLimited(per-scheme permits) -> raw.
+        // Caching sits outside retries and concurrency limiting so SSD hits bypass permits and retries.
         // The permit semaphore bounds in-flight reads per scheme; file:// is exempt (local reads are not rate-limited
         // and raise plain IOExceptions, never the throttling-typed ExternalUnavailableException the retry layer acts
         // on). The adaptive backoff is selected per throttle scope (per-bucket/account) at read time, so a hot bucket
@@ -456,7 +478,11 @@ public class StorageProviderRegistry implements Closeable {
         StorageProvider bounded = "file".equals(scheme)
             ? provider
             : new ConcurrencyLimitedStorageProvider(provider, limiterForScheme(scheme));
-        return new RetryableStorageProvider(bounded, retryScheduler, this::retryPolicyForScope, threadContext);
+        StorageProvider retryable = new RetryableStorageProvider(bounded, retryScheduler, this::retryPolicyForScope, threadContext);
+        if (diskCache != null && diskCacheRangeReadsEnabled && "file".equals(scheme) == false) {
+            return new CachingStorageProvider(retryable, diskCache);
+        }
+        return retryable;
     }
 
     /**

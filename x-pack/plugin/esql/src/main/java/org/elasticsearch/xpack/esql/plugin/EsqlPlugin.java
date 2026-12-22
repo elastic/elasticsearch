@@ -659,7 +659,8 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
             services.threadPool().executor(externalBlobStorePool()),
             listingService,
             // The live flag, not the yml value: setEnabled doubles as the cache's clear operation.
-            cacheService::isEnabled
+            cacheService::isEnabled,
+            services.nodeEnvironment()
         );
 
         EsqlFunctionRegistry functionRegistry = new EsqlFunctionRegistry();

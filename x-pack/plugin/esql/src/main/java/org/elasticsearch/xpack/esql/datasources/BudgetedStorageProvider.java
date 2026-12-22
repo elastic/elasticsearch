@@ -155,6 +155,24 @@ public final class BudgetedStorageProvider extends DelegatingStorageProvider {
     }
 
     @Override
+    @Nullable
+    public ListingPage listObjectsRangePage(
+        StoragePath dir,
+        String namePrefix,
+        boolean recursive,
+        String startAfter,
+        @Nullable String endInclusive,
+        int maxKeys,
+        @Nullable String token
+    ) throws IOException {
+        return runAttempt(
+            1,
+            () -> delegate.listObjectsRangePage(dir, namePrefix, recursive, startAfter, endInclusive, maxKeys, token),
+            true
+        );
+    }
+
+    @Override
     public StorageChildren listChildren(StoragePath prefix, int limit) throws IOException {
         return runAttempt(1, () -> delegate.listChildren(prefix, limit), false);
     }

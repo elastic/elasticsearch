@@ -62,6 +62,7 @@ public record InferenceSettings(
         Setting.Property.NodeScope
     );
 
+    /** Whether the {@code DECISION} command is available. A disabled command fails at parsing. */
     public static final Setting<Boolean> DECISION_ENABLED_SETTING = Setting.boolSetting(
         "esql.command.decision.enabled",
         true,
@@ -69,6 +70,11 @@ public record InferenceSettings(
         Setting.Property.NodeScope
     );
 
+    /**
+     * Maximum number of rows that reach {@code DECISION}, which sends one request per row. Rows past the limit are dropped
+     * without a warning, so a filter on a {@code DECISION} column only sees the first rows. A smaller {@code LIMIT} after the
+     * command wins.
+     */
     public static final Setting<Integer> DECISION_ROW_LIMIT_SETTING = Setting.intSetting(
         "esql.command.decision.limit",
         1000,

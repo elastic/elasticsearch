@@ -46,6 +46,7 @@ import org.elasticsearch.cluster.routing.RecoverySource.SnapshotRecoverySource;
 import org.elasticsearch.cluster.routing.ShardRouting;
 import org.elasticsearch.cluster.routing.allocation.decider.DiskThresholdDecider;
 import org.elasticsearch.common.UUIDs;
+import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.lucene.Lucene;
 import org.elasticsearch.common.lucene.index.ElasticsearchDirectoryReader;
@@ -104,6 +105,7 @@ import org.elasticsearch.index.get.GetStats;
 import org.elasticsearch.index.get.ShardGetService;
 import org.elasticsearch.index.mapper.DateFieldMapper;
 import org.elasticsearch.index.mapper.DocumentMapper;
+import org.elasticsearch.index.mapper.DocumentParsingException;
 import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.mapper.MapperMetrics;
 import org.elasticsearch.index.mapper.MapperService;
@@ -153,6 +155,8 @@ import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.search.internal.FieldUsageTrackingDirectoryReader;
 import org.elasticsearch.search.suggest.completion.CompletionStats;
 import org.elasticsearch.threadpool.ThreadPool;
+import org.elasticsearch.xcontent.XContentLocation;
+import org.elasticsearch.xcontent.XContentType;
 
 import java.io.Closeable;
 import java.io.IOException;
@@ -1017,6 +1021,25 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
         return index(engine, operation);
     }
 
+    /**
+     * Rejects a source whose first bytes do not show any content type, such as YAML without a leading {@code ---}. The content
+     * type is not stored, so reading the document back detects it from these bytes and would fail. Only the primary checks, so
+     * that a replica never fails an operation that its primary accepted.
+     */
+    public static void ensureSourceContentTypeIsDetectable(BytesReference source, XContentType xContentType) {
+        // guesses the type on purpose: readers of _source and of the translog guess it with this same method
+        @SuppressWarnings("deprecation")
+        XContentType detected = XContentHelper.xContentType(source);
+        if (detected == null) {
+            throw new DocumentParsingException(
+                XContentLocation.UNKNOWN,
+                "Failed to parse document: its content type ["
+                    + xContentType.canonical().mediaTypeWithoutParameters()
+                    + "] cannot be detected from its first bytes, so it could not be read back"
+            );
+        }
+    }
+
     private static final VarHandle FIELD_INFOS;
 
     static {
@@ -1062,6 +1085,10 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
             mapping = documentMapper.mapping();
         }
         ParsedDocument doc = documentMapper.parse(source);
+        if (origin == Engine.Operation.Origin.PRIMARY) {
+            // after parsing, so that a document that does not parse at all gets the parse error
+            ensureSourceContentTypeIsDetectable(source.source(), source.getXContentType());
+        }
         if (mapping != null) {
             // If we are indexing but there is no mapping we create one. This is to ensure that whenever at least a document is indexed
             // some mappings do exist. It covers for the case of indexing an empty doc (`{}`).

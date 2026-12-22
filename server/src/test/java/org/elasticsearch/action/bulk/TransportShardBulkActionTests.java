@@ -39,6 +39,7 @@ import org.elasticsearch.index.bulk.stats.ShardBulkStats;
 import org.elasticsearch.index.engine.Engine;
 import org.elasticsearch.index.engine.VersionConflictEngineException;
 import org.elasticsearch.index.mapper.DocumentMapper;
+import org.elasticsearch.index.mapper.DocumentParsingException;
 import org.elasticsearch.index.mapper.MapperService;
 import org.elasticsearch.index.mapper.Mapping;
 import org.elasticsearch.index.mapper.MappingLookup;
@@ -53,6 +54,7 @@ import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.threadpool.ThreadPool.Names;
+import org.elasticsearch.xcontent.XContentType;
 import org.mockito.MockingDetails;
 import org.mockito.Mockito;
 import org.mockito.stubbing.Stubbing;
@@ -195,6 +197,41 @@ public class TransportShardBulkActionTests extends IndexShardTestCase {
 
         // Assert that the document count is still 1
         assertDocCount(shard, 1);
+        closeShards(shard);
+    }
+
+    public void testExecuteBulkIndexRequestRejectsUndetectableSource() throws Exception {
+        IndexShard shard = newShard(shardId, true, "n1", indexMetadata("""
+            {"properties": {"id": {"type": "keyword"}, "note": {"type": "keyword"}}}"""), null);
+        recoverShardFromStore(shard);
+
+        // a YAML body without a leading --- parses, but its bytes do not show that they are YAML, so it could not be read back
+        IndexRequest writeRequest = new IndexRequest("index").id("id")
+            .source("id: \"1\"\nnote: \"yaml without a leading marker\"\n", XContentType.YAML);
+        BulkItemRequest[] items = new BulkItemRequest[] { new BulkItemRequest(0, writeRequest) };
+        BulkShardRequest bulkShardRequest = new BulkShardRequest(shardId, RefreshPolicy.NONE, items);
+
+        BulkPrimaryExecutionContext context = new BulkPrimaryExecutionContext(bulkShardRequest, shard);
+        TransportShardBulkAction.executeBulkItemRequest(
+            context,
+            null,
+            threadPool::absoluteTimeInMillis,
+            new NoopMappingUpdatePerformer(),
+            (listener, mappingVersion) -> {},
+            ASSERTING_DONE_LISTENER,
+            DocumentParsingProvider.EMPTY_INSTANCE
+        );
+        assertFalse(context.hasMoreOperationsToExecute());
+
+        BulkItemResponse primaryResponse = bulkShardRequest.items()[0].getPrimaryResponse();
+        assertTrue(primaryResponse.isFailed());
+        assertThat(primaryResponse.getFailure().getStatus(), equalTo(RestStatus.BAD_REQUEST));
+        assertThat(primaryResponse.getFailure().getCause(), instanceOf(DocumentParsingException.class));
+        assertThat(primaryResponse.getFailure().getMessage(), containsString("[application/yaml] cannot be detected"));
+        assertDocCount(shard, 0);
+        try (Translog.Snapshot snapshot = getTranslog(shard).newSnapshot()) {
+            assertThat(snapshot.next(), nullValue());
+        }
         closeShards(shard);
     }
 

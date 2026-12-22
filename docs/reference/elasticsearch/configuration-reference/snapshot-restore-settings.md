@@ -52,6 +52,8 @@ $$$slm-retention-schedule$$$
 `slm.retention_schedule`
 :   ([Dynamic](docs-content://deploy-manage/stack-settings.md#dynamic-cluster-setting), [cron scheduler value](docs-content://explore-analyze/alerts-cases/watcher/schedule-types.md#schedule-cron)) Controls when the [retention task](docs-content://deploy-manage/tools/snapshot-and-restore/create-snapshots.md#slm-retention-task) runs. Can be a periodic or absolute time schedule. Supports all values supported by the [cron scheduler](docs-content://explore-analyze/alerts-cases/watcher/schedule-types.md#schedule-cron). Defaults to daily at 1:30am UTC: `0 30 1 * * ?`.
 
+    {applies_to}`stack: ga 9.7+` If [`slm.retention_interval`](#slm-retention-interval) is set, it takes precedence over this setting.
+
 $$$slm-retention-interval$$$
 
 `slm.retention_interval`

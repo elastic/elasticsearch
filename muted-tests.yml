@@ -49,9 +49,6 @@ tests:
 #  - class: "org.elasticsearch.xpack.esql.**"
 #    method: "test {union_types.MultiIndexIpStringStatsInline *}"
 #    issue: "https://github.com/elastic/elasticsearch/..."
-- class: org.elasticsearch.xpack.stateless.objectstore.AzureMultiProjectObjectStoreIT
-  method: testObjectStoreSeparation
-  issue: https://github.com/elastic/elasticsearch-serverless/issues/6311
 - class: org.elasticsearch.xpack.stateless.cache.SearchCommitPrefetcherIT
   tasks:
   - :x-pack:plugin:stateless:internalClusterTest
@@ -354,11 +351,6 @@ tests:
   - :modules:repository-gcs:test
   method: testResumableWrite
   issue: https://github.com/elastic/elasticsearch/issues/156513
-- class: org.elasticsearch.datastreams.TSDBPassthroughIndexingIT
-  tasks:
-  - :modules:data-streams:internalClusterTest
-  method: testIndexingGettingAndSearching
-  issue: https://github.com/elastic/elasticsearch/issues/167611
 - class: org.elasticsearch.xpack.stateless.commits.UploadQueueControllerServiceIT
   tasks:
   - :x-pack:plugin:stateless:internalClusterTest
@@ -388,11 +380,6 @@ tests:
   - :modules:data-streams:internalClusterTest
   method: testDataStreamAndBackingIndicesAreRenamedUsingRegex
   issue: https://github.com/elastic/elasticsearch/issues/168546
-- class: org.elasticsearch.xpack.downsample.ILMDownsampleDisruptionIT
-  tasks:
-  - :x-pack:plugin:downsample:internalClusterTest
-  method: testILMDownsampleMasterFailover
-  issue: https://github.com/elastic/elasticsearch/issues/168697
 - class: org.elasticsearch.xpack.stateless.StatelessRealTimeGetIT
   tasks:
   - :x-pack:plugin:stateless:internalClusterTest

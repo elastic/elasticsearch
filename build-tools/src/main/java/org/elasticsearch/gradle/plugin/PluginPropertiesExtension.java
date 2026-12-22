@@ -18,8 +18,6 @@ import org.gradle.api.provider.ListProperty;
 import org.gradle.api.provider.Property;
 
 import java.io.File;
-import java.util.ArrayList;
-import java.util.List;
 
 /**
  * A container for plugin properties that will be written to the plugin descriptor, for easy

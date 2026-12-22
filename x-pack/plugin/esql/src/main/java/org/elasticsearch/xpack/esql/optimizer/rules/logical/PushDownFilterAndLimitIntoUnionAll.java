@@ -44,9 +44,6 @@ import static org.elasticsearch.xpack.esql.core.expression.Attribute.rawTemporar
  * below {@code Subquery}, so that the filters can be pushed down further to the data source when possible. Filters that cannot be pushed
  * down remain above the merge.
  *
- * <p>The rule also handles {@code Fork}, despite its name. It is renamed to {@code PushDownFilterAndLimitIntoMergePlan} in a
- * follow-up change, to keep this one reviewable as an edit of this file.
- *
  * <p>A {@code Fork} takes the filter only when at least one branch can accept a pipeline breaker, see
  * {@link PushDownUtils#shouldPushDownPipelineBreakerIntoMergeBranch}: an unbounded {@code SORT}, or a branch that has
  * an {@code EsRelation} and no pipeline breaker. That choice decides whether a full text function after the
@@ -56,13 +53,10 @@ import static org.elasticsearch.xpack.esql.core.expression.Attribute.rawTemporar
  * <p>Both operators push only when the filter's child is the merge, every branch is a {@code Project}, an
  * {@code EsRelation}, or an {@code ExternalRelation}, and every pushed conjunct resolves by name against every branch.
  * Otherwise, the original filter stays in place. An {@code AND} is split, so a conjunct that does not resolve stays
- * above the merge while the others are pushed. A filter left between a following {@code Limit} and the merge stops
- * {@code PushDownAndCombineLimits} from copying that limit into the branches.
+ * above the merge while the others are pushed.
  *
- * <p>Neither kind of branch has an implicit {@code Limit} of its own. Once this rule has removed the filter, the root
- * implicit {@code Limit} can be copied into the branches of a {@code Fork} by {@code PushDownAndCombineLimits}. The
- * copied {@code Limit} sits above the pushed filter, so it does not change the number of rows returned. Pushing below
- * {@code Subquery}, and bounding {@code Knn} and unbounded sorts with a {@code Limit}, apply to {@code UnionAll} only.
+ * <p>Pushing below {@code Subquery}, and bounding {@code Knn} and unbounded sorts with a {@code Limit}, apply to
+ * {@code UnionAll} only.
  *
  * In case there is mismatched data types on the same field across different branches, a {@code ConvertFunction} could
  * also be added in the optional {@code Eval}.
@@ -112,7 +106,7 @@ public class PushDownFilterAndLimitIntoUnionAll extends OptimizerRules.Parameter
 
     private static LogicalPlan maybePushDownPastMergePlan(Filter filter, MergePlan mergePlan) {
         // A FORK only takes the filter when at least one branch can then accept a pipeline breaker (a following SORT + LIMIT is pushed
-        // into it, see PushDownLimitAndOrderByIntoMergePlan). Otherwise, the filter must stay above the FORK, which decides the error
+        // into it, see PushDownLimitAndOrderByIntoMergePlan). Otherwise, the filter stays above the FORK, which decides the error
         // reported for a full text function searching the merged column.
         if (mergePlan instanceof Fork
             && mergePlan.children().stream().anyMatch(PushDownUtils::shouldPushDownPipelineBreakerIntoMergeBranch) == false) {
@@ -132,7 +126,7 @@ public class PushDownFilterAndLimitIntoUnionAll extends OptimizerRules.Parameter
         }
         // Push the filter down to each child of the merge.
         // Supported branch shapes:
-        // • Project (> Eval?) > {EsRelation | Subquery} — subquery-shape from FORK
+        // • Project over any plan — AlignMergeBranches puts one on top of a merge branch when its columns need aligning
         // • EsRelation or ExternalRelation — direct-leaf shape from heterogeneous FROM
         // If any branch has an unrecognised shape or cannot resolve the predicate, leave the filter
         // above the merge unchanged.

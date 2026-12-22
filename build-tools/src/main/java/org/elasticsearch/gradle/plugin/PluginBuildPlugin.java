@@ -67,14 +67,14 @@ public class PluginBuildPlugin implements Plugin<Project> {
                 task.getModuleName().set(moduleName);
             }
             var propertiesExtension = project.getExtensions().getByType(PluginPropertiesExtension.class);
-            task.getComponentName().set(providerFactory.provider(propertiesExtension::getName));
+            task.getComponentName().set(propertiesExtension.getName());
             task.getOutputFile().set(project.getLayout().getBuildDirectory().file("generated-build-info/plugin-test-build-info.json"));
         });
 
         project.getTasks().withType(ProcessResources.class).named("processResources").configure(task -> {
             task.into(
                 (Callable<String>) () -> "META-INF/es-plugins/"
-                    + project.getExtensions().getByType(PluginPropertiesExtension.class).getName()
+                    + project.getExtensions().getByType(PluginPropertiesExtension.class).getName().get()
                     + "/",
                 copy -> {
                     copy.from(project.getTasks().withType(GeneratePluginPropertiesTask.class).named("pluginProperties"));

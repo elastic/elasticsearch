@@ -267,7 +267,10 @@ maroon
 
 testKnnWithNonPushableDisjunctionsAndMinCandidates
 required_capability: knn_function_v5
+required_capability: fix_score_and_or_false_side
 
+// the branches match different rows, so each color is scored by the one branch it matches, as with a pushed down query:
+// a branch that is false for a color adds nothing to its score
 from colors metadata _score 
 | where (knn(rgb_vector, [128,128,0], {"min_candidates": 2}) and length(color) > 10) or (knn(rgb_vector, [128,0,128], {"min_candidates": 2}) and primary == true) 
 | sort _score desc, color asc
@@ -276,17 +279,17 @@ from colors metadata _score
 
 color:text   | primary:boolean
 gray          | true
-green         | true
+magenta       | true
+blue          | true
 red           | true
 black         | true
-magenta       | true
-yellow        | true
-blue          | true
+green         | true
 aqua marine   | false
-papaya whip   | false
 lemon chiffon | false
+papaya whip   | false
 white         | true
 cyan          | true
+yellow        | true
 ;
 
 testKnnWithStats

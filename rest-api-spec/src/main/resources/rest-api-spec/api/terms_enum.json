@@ -1,7 +1,7 @@
 {
   "terms_enum": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-terms-enum",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-terms-enum",
       "description": "Get terms in an index"
     },
     "stability": "stable",

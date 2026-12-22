@@ -27,6 +27,7 @@ import org.elasticsearch.index.mapper.Uid;
 import org.elasticsearch.index.store.Store;
 import org.elasticsearch.index.translog.SnapshotMatchers;
 import org.elasticsearch.index.translog.Translog;
+import org.elasticsearch.indices.recovery.RecoverySettings;
 import org.elasticsearch.xcontent.XContentFactory;
 import org.junit.Before;
 
@@ -102,7 +103,8 @@ public abstract class SearchBasedChangesSnapshotTests extends EngineTestCase {
                 true,
                 randomBoolean(),
                 randomBoolean(),
-                randomLongBetween(1, ByteSizeValue.ofMb(32).getBytes())
+                randomLongBetween(1, ByteSizeValue.ofMb(32).getBytes()),
+                RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes()
             )
         ) {
             IllegalStateException error = expectThrows(IllegalStateException.class, () -> drainAll(snapshot));
@@ -119,7 +121,8 @@ public abstract class SearchBasedChangesSnapshotTests extends EngineTestCase {
                 false,
                 randomBoolean(),
                 randomBoolean(),
-                randomLongBetween(1, ByteSizeValue.ofMb(32).getBytes())
+                randomLongBetween(1, ByteSizeValue.ofMb(32).getBytes()),
+                RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes()
             )
         ) {
             assertThat(snapshot, SnapshotMatchers.size(0));
@@ -267,7 +270,8 @@ public abstract class SearchBasedChangesSnapshotTests extends EngineTestCase {
                 randomBoolean(),
                 randomBoolean(),
                 randomBoolean(),
-                randomLongBetween(1, ByteSizeValue.ofMb(32).getBytes())
+                randomLongBetween(1, ByteSizeValue.ofMb(32).getBytes()),
+                RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes()
             )
         ) {
             assertThat(snapshot, SnapshotMatchers.containsSeqNoRange(fromSeqNo, toSeqNo));
@@ -397,7 +401,8 @@ public abstract class SearchBasedChangesSnapshotTests extends EngineTestCase {
                         true,
                         randomBoolean(),
                         randomBoolean(),
-                        randomLongBetween(1, ByteSizeValue.ofMb(32).getBytes())
+                        randomLongBetween(1, ByteSizeValue.ofMb(32).getBytes()),
+                        RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes()
                     )
                 ) {
                     translogHandler.run(follower, snapshot);
@@ -459,7 +464,8 @@ public abstract class SearchBasedChangesSnapshotTests extends EngineTestCase {
                 true,
                 randomBoolean(),
                 randomBoolean(),
-                randomLongBetween(1, ByteSizeValue.ofMb(32).getBytes())
+                randomLongBetween(1, ByteSizeValue.ofMb(32).getBytes()),
+                RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes()
             )
         ) {
             IllegalStateException error = expectThrows(IllegalStateException.class, () -> drainAll(snapshot));
@@ -489,7 +495,8 @@ public abstract class SearchBasedChangesSnapshotTests extends EngineTestCase {
                 false,
                 randomBoolean(),
                 randomBoolean(),
-                randomLongBetween(1, ByteSizeValue.ofMb(32).getBytes())
+                randomLongBetween(1, ByteSizeValue.ofMb(32).getBytes()),
+                RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes()
             )
         ) {
             List<Long> found = drainAll(snapshot).stream().map(Translog.Operation::seqNo).toList();
@@ -516,7 +523,8 @@ public abstract class SearchBasedChangesSnapshotTests extends EngineTestCase {
                 false,
                 randomBoolean(),
                 randomBoolean(),
-                randomLongBetween(1, ByteSizeValue.ofMb(32).getBytes())
+                randomLongBetween(1, ByteSizeValue.ofMb(32).getBytes()),
+                RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes()
             )
         ) {
             List<Long> found = drainAll(snapshot).stream().map(Translog.Operation::seqNo).toList();
@@ -566,7 +574,8 @@ public abstract class SearchBasedChangesSnapshotTests extends EngineTestCase {
                     false,
                     randomBoolean(),
                     false,
-                    randomLongBetween(1, ByteSizeValue.ofMb(32).getBytes())
+                    randomLongBetween(1, ByteSizeValue.ofMb(32).getBytes()),
+                    RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes()
                 )
             ) {
                 IllegalStateException error = expectThrows(IllegalStateException.class, snapshot::totalOperations);
@@ -585,7 +594,8 @@ public abstract class SearchBasedChangesSnapshotTests extends EngineTestCase {
                     false,
                     randomBoolean(),
                     true,
-                    randomLongBetween(1, ByteSizeValue.ofMb(32).getBytes())
+                    randomLongBetween(1, ByteSizeValue.ofMb(32).getBytes()),
+                    RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes()
                 )
             ) {
                 assertThat(snapshot.totalOperations(), equalTo(numOps));

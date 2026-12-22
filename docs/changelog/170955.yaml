@@ -1,0 +1,5 @@
+area: Infra/Logging
+issues: []
+pr: 170955
+summary: Report the cost of failed and cancelled searches in the query log
+type: enhancement

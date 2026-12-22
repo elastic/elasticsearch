@@ -122,7 +122,13 @@ public abstract class GenerativeRestTest extends ESRestTestCase implements Query
         GenerativeFeature.UNMAPPED_FIELDS_LOAD_ALL,
         Sets.union(
             UNMAPPED_FIELDS_LOAD_ERRORS,
-            Set.of("only supports the FROM, .* and subquery commands; \\[[^\\]]+\\] is not supported yet")
+            Set.of(
+                "only supports the FROM, .* and subquery commands; \\[[^\\]]+\\] is not supported yet",
+                // A wildcard DROP that matches the name "_unmapped_fields" (for example "*elds") keeps the column in the output, as
+                // DropGenerator expects, but hides that name from later commands, as it hides any unmapped name that it matches. The
+                // generator picks the column from the output, so a later command that names it fails with an unknown column.
+                "Unknown column \\[_unmapped_fields\\]"
+            )
         ),
         GenerativeFeature.PARQUET_DATASET,
         Set.of(
@@ -1871,7 +1877,7 @@ public abstract class GenerativeRestTest extends ESRestTestCase implements Query
     /**
      * Large datasets that the random queries shouldn't use, because they make the queries slow.
      */
-    private static final Set<String> EXCLUDED_DATASETS = Set.of("many_numbers", "many_series");
+    private static final Set<String> EXCLUDED_DATASETS = Set.of("few_series", "many_numbers", "many_series");
 
     protected List<String> availableIndices() throws IOException {
         List<String> indices = new ArrayList<>(

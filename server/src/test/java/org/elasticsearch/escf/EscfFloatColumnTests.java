@@ -38,10 +38,14 @@ public class EscfFloatColumnTests extends ESTestCase {
         }
         int from = between(0, values.length - 1);
         float[] read = new float[between(0, values.length - from)];
-        column.readFloats(from, read);
+        EscfFloatColumn.FloatCursor cursor = new EscfFloatColumn.FloatCursor(column);
+        assertTrue(cursor.advanceTo(from));
+        cursor.readFloats(read);
         for (int i = 0; i < read.length; i++) {
             assertEquals("element " + (from + i), Float.floatToRawIntBits(values[from + i]), Float.floatToRawIntBits(read[i]));
         }
+        assertEquals(from, cursor.row());
+        assertEquals(Float.floatToRawIntBits(values[from]), Float.floatToRawIntBits(cursor.floatValue()));
     }
 
     /** {@code forEachRawBits} passes every slot in order, however the bytes are split into chunks. */

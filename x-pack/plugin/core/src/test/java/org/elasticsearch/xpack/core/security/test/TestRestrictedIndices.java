@@ -153,6 +153,13 @@ public class TestRestrictedIndices {
         );
         features.add(
             new Feature(
+                "metering-usage-store-mock",
+                "fake on-prem usage store for restricted indices tests",
+                List.of(SystemIndexDescriptorUtils.createUnmanaged(".metering-usage*", "on-prem usage store"))
+            )
+        );
+        features.add(
+            new Feature(
                 "searchable-snapshots-mock",
                 "fake searchable snapshots for restricted indices tests",
                 List.of(SystemIndexDescriptorUtils.createUnmanaged(".snapshot-blob-cache*", "snapshot blob cache"))

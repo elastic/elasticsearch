@@ -124,14 +124,10 @@ public class SearchLoadConstraintDecider extends AllocationDecider {
         return allocation.searchCopyDemandResolver().resolve(nodeId, shardId);
     }
 
-    /** A search copy of this shard that is already started on the target. */
+    /** A search copy of this shard that is already started on the target. A node holds at most one copy of a shard. */
     private static boolean alreadyActiveOnTarget(RoutingNode node, ShardId shardId) {
-        for (ShardRouting shardRouting : node) {
-            if (shardRouting.shardId().equals(shardId) && shardRouting.active() && shardRouting.role() == ShardRouting.Role.SEARCH_ONLY) {
-                return true;
-            }
-        }
-        return false;
+        final ShardRouting existing = node.getByShardId(shardId);
+        return existing != null && existing.active() && existing.role() == ShardRouting.Role.SEARCH_ONLY;
     }
 
     /** A node with the search role. A routing node whose discovery node is missing is not one. */

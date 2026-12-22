@@ -10,11 +10,14 @@ package org.elasticsearch.xpack.esql.action;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionFuture;
 import org.elasticsearch.action.support.WriteRequest;
+import org.elasticsearch.cluster.metadata.View;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.index.mapper.DateFieldMapper;
 import org.elasticsearch.tasks.TaskInfo;
 import org.elasticsearch.xpack.esql.planner.PlannerSettings;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
+import org.elasticsearch.xpack.esql.view.DeleteViewAction;
+import org.elasticsearch.xpack.esql.view.PutViewAction;
 import org.junit.After;
 import org.junit.Before;
 
@@ -88,6 +91,32 @@ public class SubPlanResultLimitIT extends AbstractPausableIntegTestCase {
     public void testOversizedInlineStatsFailsWhileCollecting() {
         setLimitBelowOnePage();
         assertFailsWhileCollecting("FROM test | INLINE STATS c = COUNT(*) BY foo", "1:13", "INLINE STATS c = COUNT(*) BY foo");
+    }
+
+    /**
+     * When the sub-plan comes from a view, the message names the view, and the location and text come from the view's query
+     * rather than from the query that reads the view.
+     */
+    public void testOversizedInlineStatsInViewFailsWhileCollecting() {
+        assertAcked(
+            client().execute(
+                PutViewAction.INSTANCE,
+                new PutViewAction.Request(TEST_REQUEST_TIMEOUT, TEST_REQUEST_TIMEOUT, new View("inline_stats_view", """
+                    FROM test
+                    | INLINE STATS c = COUNT(*) BY foo"""))
+            )
+        );
+        try {
+            setLimitBelowOnePage();
+            assertFailsWhileCollecting("FROM inline_stats_view", "2:3 (in view [inline_stats_view])", "INLINE STATS c = COUNT(*) BY foo");
+        } finally {
+            assertAcked(
+                client().execute(
+                    DeleteViewAction.INSTANCE,
+                    new DeleteViewAction.Request(TEST_REQUEST_TIMEOUT, TEST_REQUEST_TIMEOUT, new String[] { "inline_stats_view" })
+                )
+            );
+        }
     }
 
     /**

@@ -54,7 +54,7 @@ public class DelayedDataDetectorFactory {
             long bucketSpan = job.getAnalysisConfig().getBucketSpan() == null ? 0 : job.getAnalysisConfig().getBucketSpan().millis();
             if (datafeedConfig.getEsqlQuery() != null) {
                 // An ES|QL datafeed has no indices or DSL query, so the DSL detector would fail on it.
-                BucketEventCounter esqlCounter = new EsqlBucketEventCounter(
+                EsqlBucketEventCounter esqlCounter = new EsqlBucketEventCounter(
                     job.getId(),
                     bucketSpan,
                     job.getDataDescription().getTimeField(),
@@ -64,7 +64,15 @@ public class DelayedDataDetectorFactory {
                     datafeedConfig.getProjectRouting(),
                     client
                 );
-                return new DatafeedDelayedDataDetector(bucketSpan, window, job.getId(), client, esqlCounter);
+                // The raw count pre-filter replays only the buckets whose source document count changed.
+                BucketEventCounter prefiltered = new PrefilteredBucketEventCounter(
+                    esqlCounter,
+                    bucketSpan,
+                    window,
+                    job.getId(),
+                    System::currentTimeMillis
+                );
+                return new DatafeedDelayedDataDetector(bucketSpan, window, job.getId(), client, prefiltered);
             }
             BucketEventCounter searchCounter = new SearchBucketEventCounter(
                 job.getId(),

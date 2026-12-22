@@ -204,6 +204,24 @@ public class LogicalPlanOptimizer extends ParameterizedRuleExecutor<LogicalPlan,
     }
 
     /**
+     * Runs only {@link #substitutions()} on {@code plan}. {@code DESCRIBE} uses it to list the columns that
+     * approximation adds.
+     */
+    public static LogicalPlan substitute(LogicalPlan plan, LogicalOptimizerContext optimizerContext) {
+        var executor = new ParameterizedRuleExecutor<LogicalPlan, LogicalOptimizerContext>(optimizerContext) {
+            @Override
+            protected List<Batch<LogicalPlan>> batches() {
+                return List.of(substitutions());
+            }
+
+            LogicalPlan run(LogicalPlan input) {
+                return execute(input);
+            }
+        };
+        return executor.run(plan);
+    }
+
+    /**
      * Runs {@link #postSubstitutionFilterPushdown()} once on a completed, substitution-affected plan
      * (with no remaining {@link SubPlanHolder} or {@link StubRelation} nodes), marks the rewritten tree
      * optimized, and verifies plan consistency plus output arity, ordered attribute IDs, and data types.

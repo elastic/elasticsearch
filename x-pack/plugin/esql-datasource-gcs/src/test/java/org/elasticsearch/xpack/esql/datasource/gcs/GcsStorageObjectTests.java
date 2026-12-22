@@ -55,6 +55,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 /**
@@ -950,6 +951,31 @@ public class GcsStorageObjectTests extends ESTestCase {
                 terminate(executor);
             }
         }
+    }
+
+    public void testCancelQueuedReadReleasesBufferBeforeNotifying() {
+        StoragePath path = StoragePath.of("gs://my-bucket/data/file.parquet");
+        var object = new GcsStorageObject(mockStorage, "my-bucket", "data/file.parquet", path);
+        var queued = new AtomicReference<Runnable>();
+        var released = new AtomicInteger();
+        var notified = new AtomicInteger();
+        Releasable cancel = object.startReadBytesAsync(
+            0,
+            10,
+            len -> new DirectReadBuffer(ByteBuffer.allocate(len), released::incrementAndGet),
+            queued::set,
+            ActionListener.wrap(buffer -> fail("cancelled read must not succeed"), e -> {
+                assertThat(e, instanceOf(TaskCancelledException.class));
+                assertEquals("failure listener can begin a replacement read", 1, released.get());
+                notified.incrementAndGet();
+            })
+        );
+        cancel.close();
+        assertEquals(1, notified.get());
+        queued.get().run();
+        assertEquals(1, released.get());
+        assertEquals(1, notified.get());
+        verifyNoInteractions(mockStorage);
     }
 
     public void testCancelClosesChannelWhenListenerThrows() throws Exception {

@@ -1019,7 +1019,7 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
     }
 
     /** Whether {@code plan} reads the source, rather than computing from constants alone. */
-    public static boolean hasSourceBackedExpression(LogicalPlan plan) {
+    private static boolean hasSourceBackedExpression(LogicalPlan plan) {
         return plan.anyMatch(p -> p instanceof Selector && (p instanceof LiteralSelector) == false);
     }
 
@@ -1163,9 +1163,14 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
         if (hasConcreteLabels(op.left()) && hasConcreteLabels(op.right())) {
             return false;
         }
-        Set<String> left = metricNames(op.left());
-        Set<String> right = metricNames(op.right());
-        return left.isEmpty() == false && right.isEmpty() == false && left.equals(right) == false && storesMetricName();
+        return readsDifferentMetrics(op.left(), op.right()) && storesMetricName();
+    }
+
+    /** Whether {@code left} and {@code right} both read metrics, and not the same ones. */
+    public static boolean readsDifferentMetrics(LogicalPlan left, LogicalPlan right) {
+        Set<String> leftNames = metricNames(left);
+        Set<String> rightNames = metricNames(right);
+        return leftNames.isEmpty() == false && rightNames.isEmpty() == false && leftNames.equals(rightNames) == false;
     }
 
     /** Whether the source stores the metric name as a {@code __name__} dimension, as Prometheus remote write does. */
@@ -1190,7 +1195,7 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
      * carry no data window and are excluded. More than one distinct value within a merged binary operator is
      * unsupported (see the verifier guard).
      */
-    public static Set<Duration> collectAllOffsetsForBranch(LogicalPlan plan) {
+    private static Set<Duration> collectAllOffsetsForBranch(LogicalPlan plan) {
         Set<Duration> offsets = new HashSet<>();
         for (Selector selector : plan.collect(Selector.class)) {
             if (selector instanceof LiteralSelector == false && selector.evaluation() != null) {

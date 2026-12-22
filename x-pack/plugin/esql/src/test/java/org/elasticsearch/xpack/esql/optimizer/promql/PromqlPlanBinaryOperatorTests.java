@@ -35,7 +35,6 @@ import org.elasticsearch.xpack.esql.expression.function.aggregate.Sum;
 import org.elasticsearch.xpack.esql.expression.function.scalar.conditional.Case;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToDouble;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nulls.Coalesce;
-import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.AbstractTimeSeriesMetadataFunction;
 import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.TimeSeriesMetadataFilter;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.arithmetic.Add;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.arithmetic.Div;
@@ -352,11 +351,11 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
             | SORT in_n_out""");
         assertThat(plan.output().stream().map(Attribute::name).toList(), equalTo(List.of("in_n_out", "step", "_timeseries")));
         if (containerFunctions()) {
-            // Different metrics need not share a series on any source, so they join on their labels without __name__.
+            // Different metrics need not share a series on any source, so they join on their labels without the metadata labels.
             List<HashJoin> joins = plan.collect(HashJoin.class);
             assertThat(joins, hasSize(1));
             for (LogicalPlan side : List.of(joins.getFirst().left(), joins.getFirst().right())) {
-                assertThat(labelsLeftOutOfSignature(side), equalTo(List.of(LabelMatcher.NAME)));
+                assertThat(labelsLeftOutOfSignature(side), equalTo(List.of(LabelMatcher.NAME, LabelMatcher.TYPE, LabelMatcher.UNIT)));
             }
             return;
         }
@@ -477,7 +476,7 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
     public void testBinaryScalarAndNestedAggregation() {
         String query = "PROMQL index=k8s step=1m result=(scalar(network.bytes_in) * 100 / count(count by (pod) (network.total_bytes_in)))";
         if (containerFunctions()) {
-            planPromql(query);
+            assertJoinsBound(query, planPromql(query), true);
             return;
         }
         VerificationException e = assertThrows(VerificationException.class, () -> planPromql(query));
@@ -575,7 +574,7 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
             List<Coalesce> reads = new ArrayList<>();
             plan.forEachExpressionDown(Coalesce.class, reads::add);
             assertThat(query, reads, hasSize(1));
-            assertThat(query, reads.getFirst().children().getFirst().semanticEquals(scalar), equalTo(true));
+            assertTrue(query, reads.getFirst().children().getFirst().semanticEquals(scalar));
             Literal missing = as(reads.getFirst().children().getLast(), Literal.class);
             assertThat(query, (Double) missing.value(), equalTo(Double.NaN));
         }
@@ -593,9 +592,9 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
         )) {
             for (boolean optimize : new boolean[] { false, true }) {
                 for (HashJoin join : planPromql("PROMQL index=k8s step=1m result=(" + query + ")", optimize).collect(HashJoin.class)) {
-                    assertThat(query, join.leftFields().stream().allMatch(Attribute::resolved), equalTo(true));
-                    assertThat(query, join.rightFields().stream().allMatch(Attribute::resolved), equalTo(true));
-                    assertThat(query, join.addedFields().stream().allMatch(Attribute::resolved), equalTo(true));
+                    assertTrue(query, join.leftFields().stream().allMatch(Attribute::resolved));
+                    assertTrue(query, join.rightFields().stream().allMatch(Attribute::resolved));
+                    assertTrue(query, join.addedFields().stream().allMatch(Attribute::resolved));
                 }
             }
         }
@@ -633,7 +632,7 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
                 plan.forEachExpressionDown(Coalesce.class, reads::add);
                 assertThat(query, reads, hasSize(2));
                 for (Coalesce read : reads) {
-                    assertThat(query, scalars.stream().anyMatch(read.children().getFirst()::semanticEquals), equalTo(true));
+                    assertTrue(query, scalars.stream().anyMatch(read.children().getFirst()::semanticEquals));
                 }
             }
         }
@@ -689,14 +688,8 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
         var optimized = logicalOptimizerWithLatestVersion.optimize(filtered);
         HashJoin join = optimized.collect(HashJoin.class).getFirst();
         assertThat(join.kind(), equalTo(HashJoin.Kind.PROMQL_MANY_TO_ONE_OUTER));
-        assertThat(
-            join.right().anyMatch(p -> p instanceof Filter filter && filter.condition().anyMatch(Coalesce.class::isInstance)),
-            equalTo(false)
-        );
-        assertThat(
-            optimized.anyMatch(p -> p instanceof Filter filter && filter.condition().anyMatch(Coalesce.class::isInstance)),
-            equalTo(true)
-        );
+        assertFalse(join.right().anyMatch(p -> p instanceof Filter filter && filter.condition().anyMatch(Coalesce.class::isInstance)));
+        assertTrue(optimized.anyMatch(p -> p instanceof Filter filter && filter.condition().anyMatch(Coalesce.class::isInstance)));
     }
 
     /**
@@ -717,9 +710,9 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
             assertThat(query, joins, hasSize(1));
             for (boolean optimize : new boolean[] { false, true }) {
                 for (HashJoin join : planPromql(promql, optimize).collect(HashJoin.class)) {
-                    assertThat(query, join.leftFields().stream().allMatch(Attribute::resolved), equalTo(true));
-                    assertThat(query, join.rightFields().stream().allMatch(Attribute::resolved), equalTo(true));
-                    assertThat(query, join.addedFields().stream().allMatch(Attribute::resolved), equalTo(true));
+                    assertTrue(query, join.leftFields().stream().allMatch(Attribute::resolved));
+                    assertTrue(query, join.rightFields().stream().allMatch(Attribute::resolved));
+                    assertTrue(query, join.addedFields().stream().allMatch(Attribute::resolved));
                 }
             }
         }
@@ -945,7 +938,6 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
         );
     }
 
-    /** Translates as a join of independent pipelines matched on time series metadata, which takes the time series metadata functions. */
     /**
      * Two aggregates grouping by time series metadata, as two {@code without} over the same labels, each define a container of
      * their own, which the plan of the other does not hold: they do not fold into one aggregate but pair on their labels.
@@ -1016,7 +1008,7 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
 
     /**
      * A query that reads a metric no index maps, or holds a constant vector, matches on time series metadata like any other: it
-     * plans its joins, and each binds its fields. Without the time series metadata functions it keeps the limits it has on main.
+     * plans its joins, and each binds its fields. Without the time series metadata functions it is rejected.
      */
     public void testQueryOverUnmappedMetricOrConstantVectorMatchesOnContainers() {
         assumeTrue("PromQL vector matching is required", EsqlCapabilities.Cap.PROMQL_VECTOR_MATCHING_V0.isEnabled());
@@ -1064,21 +1056,22 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
     private static void assertJoinsBound(String query, LogicalPlan plan, boolean planned) {
         List<HashJoin> joins = plan.collect(HashJoin.class);
         if (planned) {
-            assertThat(query, joins.isEmpty(), equalTo(false));
+            assertFalse(query, joins.isEmpty());
         }
         for (HashJoin join : joins) {
-            assertThat(query, join.leftFields().stream().allMatch(Attribute::resolved), equalTo(true));
-            assertThat(query, join.rightFields().stream().allMatch(Attribute::resolved), equalTo(true));
-            assertThat(query, join.addedFields().stream().allMatch(Attribute::resolved), equalTo(true));
+            assertTrue(query, join.leftFields().stream().allMatch(Attribute::resolved));
+            assertTrue(query, join.rightFields().stream().allMatch(Attribute::resolved));
+            assertTrue(query, join.addedFields().stream().allMatch(Attribute::resolved));
         }
     }
 
+    /** Translates as a join of independent pipelines matched on time series metadata, which takes the time series metadata functions. */
     public void testVectorMatchOpaqueWithoutOperand() {
         assumeTrue("PromQL vector matching is required", EsqlCapabilities.Cap.PROMQL_VECTOR_MATCHING_V0.isEnabled());
         String query = "PROMQL index=k8s step=5m result=(sum without (pod) (network.eth0.tx) "
             + "/ on (cluster) sum by (cluster) (network.eth0.rx))";
         if (containerFunctions()) {
-            planPromql(query);
+            assertJoinsBound(query, planPromql(query), true);
             return;
         }
         VerificationException e = assertThrows(VerificationException.class, () -> planPromql(query));
@@ -1090,7 +1083,7 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
         assumeTrue("PromQL vector matching is required", EsqlCapabilities.Cap.PROMQL_VECTOR_MATCHING_V0.isEnabled());
         String query = "PROMQL index=k8s step=5m result=(sum by (cluster) (network.eth0.tx) / on (cluster) network.eth0.rx)";
         if (containerFunctions()) {
-            planPromql(query);
+            assertJoinsBound(query, planPromql(query), true);
             return;
         }
         VerificationException e = assertThrows(VerificationException.class, () -> planPromql(query));
@@ -1103,7 +1096,7 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
         String query = "PROMQL index=k8s step=5m result=((sum by (cluster) (network.eth0.tx) "
             + "/ on (cluster) sum by (cluster) (network.eth0.rx)) + network.eth0.rx)";
         if (containerFunctions()) {
-            planPromql(query);
+            assertJoinsBound(query, planPromql(query), true);
             return;
         }
         VerificationException e = assertThrows(VerificationException.class, () -> planPromql(query));
@@ -1390,11 +1383,11 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
                 VerificationException e = expectThrows(VerificationException.class, () -> planPrometheusLayout(promql));
                 assertThat(promql, e.getMessage(), containsString("comparison operators with non-literal right-hand side"));
             } else {
-                // The operands join on their labels without __name__, as Prometheus' signatures do. An aggregate without
-                // grouping has no labels, the name included, so its signature leaves nothing out.
+                // The operands join on their labels without the metadata labels __name__, __type__ and __unit__, as
+                // Prometheus' signatures do. An aggregate without grouping has no labels, so its signature leaves nothing out.
                 List<HashJoin> joins = planPrometheusLayout(promql).collect(HashJoin.class);
                 assertThat(promql, joins, hasSize(1));
-                List<String> name = List.of(LabelMatcher.NAME);
+                List<String> name = List.of(LabelMatcher.NAME, LabelMatcher.TYPE, LabelMatcher.UNIT);
                 assertThat(
                     promql,
                     List.of(labelsLeftOutOfSignature(joins.getFirst().left()), labelsLeftOutOfSignature(joins.getFirst().right())),
@@ -1444,7 +1437,7 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
      * or the source's.
      */
     public void testStoredMetricNameDropFollowsTheMinimumVersion() {
-        TransportVersion old = TransportVersionUtils.getPreviousVersion(AbstractTimeSeriesMetadataFunction.ENABLE_TSMETADATA_FN);
+        TransportVersion old = TransportVersionUtils.getPreviousVersion(TimeSeriesMetadataFilter.TS_METADATA_LABEL_SET);
         for (TransportVersion version : List.of(old, TransportVersion.current())) {
             boolean drops = PromqlCommand.enableTsMetaFunctions(version);
             assertThat(leavesOutMetricName("abs(node_memory_MemTotal_bytes)", version), equalTo(drops));

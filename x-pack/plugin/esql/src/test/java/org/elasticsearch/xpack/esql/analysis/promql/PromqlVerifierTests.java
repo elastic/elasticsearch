@@ -29,7 +29,7 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.DateEsField;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.KeywordEsField;
-import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.AbstractTimeSeriesMetadataFunction;
+import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.TimeSeriesMetadataFilter;
 import org.elasticsearch.xpack.esql.index.EsIndex;
 import org.elasticsearch.xpack.esql.index.IndexProperties;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.promql.TranslatePromqlToEsqlPlan;
@@ -78,7 +78,7 @@ public class PromqlVerifierTests extends ESTestCase {
     private final TestAnalyzer mixedTsdb = analyzer().addIndex("test", "tsdb-mapping.json", IndexMode.TIME_SERIES)
         .stripErrorPrefix(true)
         .unmappedResolution(UnmappedResolution.NULLIFY)
-        .minimumTransportVersion(TransportVersionUtils.getPreviousVersion(AbstractTimeSeriesMetadataFunction.ENABLE_TSMETADATA_FN));
+        .minimumTransportVersion(TransportVersionUtils.getPreviousVersion(TimeSeriesMetadataFilter.TS_METADATA_LABEL_SET));
 
     public void testPredictLinearArguments() {
         tsdb.error(
@@ -700,7 +700,7 @@ public class PromqlVerifierTests extends ESTestCase {
         // Only where a node does not know the label container functions.
         TestAnalyzer nativeHistograms = analyzer().addIndex("exp_histo", "exp_histo_sample-mappings.json", IndexMode.TIME_SERIES)
             .stripErrorPrefix(true)
-            .minimumTransportVersion(TransportVersionUtils.getPreviousVersion(AbstractTimeSeriesMetadataFunction.ENABLE_TSMETADATA_FN));
+            .minimumTransportVersion(TransportVersionUtils.getPreviousVersion(TimeSeriesMetadataFilter.TS_METADATA_LABEL_SET));
         for (String rejected : List.of(
             "histogram_quantile(0.5, sum without (instance) (responseTime))",
             "histogram_fraction(0, 0.2, sum without (instance) (responseTime))"

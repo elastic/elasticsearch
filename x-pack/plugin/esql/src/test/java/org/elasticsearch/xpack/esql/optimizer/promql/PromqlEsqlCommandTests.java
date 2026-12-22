@@ -20,7 +20,7 @@ import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Rate;
-import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.AbstractTimeSeriesMetadataFunction;
+import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.TimeSeriesMetadataFilter;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.arithmetic.Add;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThanOrEqual;
 import org.elasticsearch.xpack.esql.parser.ParsingException;
@@ -84,7 +84,7 @@ public class PromqlEsqlCommandTests extends AbstractPromqlPlanOptimizerTests {
      */
     public void testOutputNameReservedForTheTranslation() {
         String query = "PROMQL index=k8s step=1h `$prom_sig`=(max(network.bytes_in))";
-        TransportVersion old = TransportVersionUtils.getPreviousVersion(AbstractTimeSeriesMetadataFunction.ENABLE_TSMETADATA_FN);
+        TransportVersion old = TransportVersionUtils.getPreviousVersion(TimeSeriesMetadataFilter.TS_METADATA_LABEL_SET);
         assertThat(tsAnalyzer().minimumTransportVersion(old).query(query).output().getFirst().name(), equalTo("$prom_sig"));
         TransportVersion current = TransportVersion.current();
         if (PromqlCommand.enableTsMetaFunctions(current)) {

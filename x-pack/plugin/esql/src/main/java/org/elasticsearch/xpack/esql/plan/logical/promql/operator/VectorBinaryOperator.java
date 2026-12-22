@@ -49,8 +49,6 @@ import org.elasticsearch.xpack.esql.plan.logical.promql.TranslationContext.Inter
 import org.elasticsearch.xpack.esql.plan.logical.promql.TranslationContext.IntermediateResult.Kind;
 import org.elasticsearch.xpack.esql.plan.logical.promql.TranslationSchema;
 import org.elasticsearch.xpack.esql.plan.logical.promql.selector.LabelMatcher;
-import org.elasticsearch.xpack.esql.plan.logical.promql.selector.LiteralSelector;
-import org.elasticsearch.xpack.esql.plan.logical.promql.selector.Selector;
 import org.elasticsearch.xpack.esql.session.Configuration;
 
 import java.io.IOException;
@@ -92,13 +90,7 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
      * The operands as the join sees them. A {@code group_right} probes the right operand, so the operator's value still
      * needs to know which side was the left one.
      */
-    private record Input(
-        IntermediateResult probe,
-        IntermediateResult build,
-        LogicalPlan probeOperand,
-        LogicalPlan buildOperand,
-        boolean swapped
-    ) {
+    private record Input(IntermediateResult probe, IntermediateResult build, LogicalPlan probeOperand, boolean swapped) {
         Expression leftValue() {
             return swapped ? build.value() : probe.value();
         }
@@ -108,7 +100,7 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         }
 
         Input withSides(IntermediateResult probe, IntermediateResult build) {
-            return new Input(probe, build, probeOperand, buildOperand, swapped);
+            return new Input(probe, build, probeOperand, swapped);
         }
     }
 
@@ -425,7 +417,8 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         if (enableTsMetaFunctions == false) {
             return false;
         }
-        return readsDifferentMetrics() && (hasTimeSeriesMetadata(left().output()) || hasTimeSeriesMetadata(right().output()))
+        return PromqlCommand.readsDifferentMetrics(left(), right())
+            && (hasTimeSeriesMetadata(left().output()) || hasTimeSeriesMetadata(right().output()))
             || PromqlCommand.sharesAggregate(this) == false
             || PromqlCommand.isConstantScalar(left()) == false
                 && PromqlCommand.isConstantScalar(right()) == false
@@ -443,22 +436,6 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
             return operator.joins();
         }
         return operand.children().stream().anyMatch(VectorBinaryOperator::joinsBelow);
-    }
-
-    private boolean readsDifferentMetrics() {
-        Set<String> leftNames = metricNames(left());
-        Set<String> rightNames = metricNames(right());
-        return leftNames.isEmpty() == false && rightNames.isEmpty() == false && leftNames.equals(rightNames) == false;
-    }
-
-    private static Set<String> metricNames(LogicalPlan plan) {
-        Set<String> names = new HashSet<>();
-        for (Selector selector : plan.collect(Selector.class)) {
-            if (selector instanceof LiteralSelector == false && selector.series() instanceof Attribute series) {
-                names.add(series.name());
-            }
-        }
-        return names;
     }
 
     /** Composes a binary operator as an expression over the operands' shared aggregate. */
@@ -682,7 +659,8 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
     }
 
     /**
-     * The labels the match compares, the join key. Prometheus leaves {@code __name__} out of a signature unless {@code on} lists it.
+     * The labels the match compares, the join key. Prometheus leaves the metadata labels {@code __name__}, {@code __type__} and
+     * {@code __unit__} out of a signature unless {@code on} lists them.
      * It is a label set: the sides may hold a label at different paths or with different types, as a column written back as text,
      * and Prometheus compares label values as strings.
      */
@@ -691,7 +669,7 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         boolean exclude = match.filter() != VectorMatch.Filter.ON;
         if (exclude) {
             var ignored = new TreeSet<>(labels);
-            ignored.add(LabelMatcher.NAME);
+            ignored.addAll(List.of(LabelMatcher.NAME, LabelMatcher.TYPE, LabelMatcher.UNIT));
             labels = ignored;
         }
         return new Alias(context.cmd().source(), TranslationContext.SIGNATURE, context.labelSet(metadata, labels.stream(), exclude));
@@ -982,7 +960,7 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         boolean swapped = match.grouping() == Joining.RIGHT || (enableTsMetaFunctions && returnsScalar(left()));
         IntermediateResult probe = swapped ? right : left;
         IntermediateResult build = reidentify(context, swapped ? left : right);
-        return new Input(probe, build, swapped ? right() : left(), swapped ? left() : right(), swapped);
+        return new Input(probe, build, swapped ? right() : left(), swapped);
     }
 
     private HashJoin.Kind joinKind() {

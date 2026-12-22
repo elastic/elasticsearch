@@ -17,7 +17,7 @@ import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.expression.Order;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.Concat;
-import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.AbstractTimeSeriesMetadataFunction;
+import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.TimeSeriesMetadataFilter;
 import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.arithmetic.Mul;
@@ -57,7 +57,7 @@ public class PromqlPlanSetOperatorTests extends AbstractPromqlPlanOptimizerTests
      */
     public void testUnionRejectsAnOperandOutputtingTheMetricName() {
         TransportVersion current = TransportVersion.current();
-        TransportVersion old = TransportVersionUtils.getPreviousVersion(AbstractTimeSeriesMetadataFunction.ENABLE_TSMETADATA_FN);
+        TransportVersion old = TransportVersionUtils.getPreviousVersion(TimeSeriesMetadataFilter.TS_METADATA_LABEL_SET);
         boolean enabled = PromqlCommand.enableTsMetaFunctions(current);
         assertThat(
             planPrometheusLayout("node_memory_MemTotal_bytes or abs(node_memory_MemTotal_bytes)", current).collect(TopNBy.class),
@@ -164,7 +164,7 @@ public class PromqlPlanSetOperatorTests extends AbstractPromqlPlanOptimizerTests
      */
     public void testUnionDedupsOnTheStepAndTheLabelsOverThePrometheusLayout() {
         TransportVersion current = TransportVersion.current();
-        TransportVersion old = TransportVersionUtils.getPreviousVersion(AbstractTimeSeriesMetadataFunction.ENABLE_TSMETADATA_FN);
+        TransportVersion old = TransportVersionUtils.getPreviousVersion(TimeSeriesMetadataFilter.TS_METADATA_LABEL_SET);
         String total = "node_memory_MemTotal_bytes";
         String available = "node_memory_MemAvailable_bytes";
         String series = PromqlCommand.enableTsMetaFunctions(current) ? "$prom_sig" : "_timeseries";
@@ -182,7 +182,7 @@ public class PromqlPlanSetOperatorTests extends AbstractPromqlPlanOptimizerTests
      * the label container functions a branch carrying time series metadata dedups on the step and its label set instead.
      */
     private void assertUnionKeys(String promql, String... keys) {
-        TransportVersion old = TransportVersionUtils.getPreviousVersion(AbstractTimeSeriesMetadataFunction.ENABLE_TSMETADATA_FN);
+        TransportVersion old = TransportVersionUtils.getPreviousVersion(TimeSeriesMetadataFilter.TS_METADATA_LABEL_SET);
         for (TransportVersion version : List.of(TransportVersion.current(), old)) {
             LogicalPlan plan = tsAnalyzer().minimumTransportVersion(version).query("PROMQL index=k8s step=1m v=(" + promql + ")");
             List<UnionAll> unions = plan.collect(UnionAll.class);

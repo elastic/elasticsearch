@@ -277,6 +277,11 @@ public class RowInTableLookupOperator extends AbstractPageMappingToIteratorOpera
     private final int[] blockMapping;
     private final boolean dropMisses;
     private final Warnings warnings;
+    /**
+     * Time spent finding the next page with a match, which {@link MatchesOnly} does in {@code hasNext()}, outside the time
+     * the base class measures in {@code next()}.
+     */
+    private long dropMissesNanos;
 
     /**
      * Takes ownership of one reference to {@code shared}.
@@ -334,7 +339,7 @@ public class RowInTableLookupOperator extends AbstractPageMappingToIteratorOpera
     /**
      * Keeps the rows of each page that matched something. Drops a page in which no row did, rather than emit an empty page.
      */
-    private static final class MatchesOnly implements ReleasableIterator<Page> {
+    private final class MatchesOnly implements ReleasableIterator<Page> {
         private final ReleasableIterator<Page> pages;
         private final int rowIndexChannel;
         private Page next;
@@ -346,8 +351,13 @@ public class RowInTableLookupOperator extends AbstractPageMappingToIteratorOpera
 
         @Override
         public boolean hasNext() {
-            while (next == null && pages.hasNext()) {
-                next = keepMatches(pages.next(), rowIndexChannel);
+            if (next == null && pages.hasNext()) {
+                // The lookup itself runs lazily in pages.next(), so time it here.
+                long start = System.nanoTime();
+                while (next == null && pages.hasNext()) {
+                    next = keepMatches(pages.next(), rowIndexChannel);
+                }
+                dropMissesNanos += System.nanoTime() - start;
             }
             return next != null;
         }
@@ -378,6 +388,11 @@ public class RowInTableLookupOperator extends AbstractPageMappingToIteratorOpera
             // Every row matched, so there's nothing to check row by row.
             return page;
         }
+        if (rowIndices.areAllValuesNull()) {
+            // Nothing matched, as with an empty build side.
+            page.releaseBlocks();
+            return null;
+        }
         int[] matches = new int[page.getPositionCount()];
         int matchCount = 0;
         for (int p = 0; p < page.getPositionCount(); p++) {
@@ -396,8 +411,27 @@ public class RowInTableLookupOperator extends AbstractPageMappingToIteratorOpera
     }
 
     @Override
+    protected AbstractPageMappingToIteratorOperator.Status status(
+        long processNanos,
+        int pagesReceived,
+        int pagesEmitted,
+        long rowsReceived,
+        long rowsEmitted
+    ) {
+        return super.status(processNanos + dropMissesNanos, pagesReceived, pagesEmitted, rowsReceived, rowsEmitted);
+    }
+
+    @Override
     public String toString() {
-        return "RowInTableLookup[" + shared.table + ", keys=" + keys + ", mapping=" + Arrays.toString(blockMapping) + "]";
+        return "RowInTableLookup["
+            + shared.table
+            + ", keys="
+            + keys
+            + ", mapping="
+            + Arrays.toString(blockMapping)
+            + ", dropMisses="
+            + dropMisses
+            + "]";
     }
 
     @Override

@@ -124,7 +124,8 @@ public class RowInTableLookupOperatorTests extends OperatorTestCase {
     @Override
     protected Matcher<String> expectedToStringOfSimple() {
         return matchesRegex(
-            "RowInTableLookup\\[PackedValuesBlockHash\\{groups=\\[0:LONG], entries=4, size=\\d+(\\.\\d*k)?b}, keys=\\[foo], mapping=\\[0]]"
+            "RowInTableLookup\\[PackedValuesBlockHash\\{groups=\\[0:LONG], entries=4, size=\\d+(\\.\\d*k)?b}, keys=\\[foo], mapping=\\[0], "
+                + "dropMisses=false]"
         );
     }
 
@@ -272,7 +273,57 @@ public class RowInTableLookupOperatorTests extends OperatorTestCase {
                     }
                 }
                 assertThat(probeRowMatches, equalTo(List.of(repeats, repeats)));
+                assertThat(((AbstractPageMappingToIteratorOperator.Status) operator.status()).pagesEmitted(), equalTo(2));
                 assertTrue(operator.needsInput());
+            }
+        }
+    }
+
+    /**
+     * An empty build side matches nothing, so with {@code dropMisses} a probe page gives no output.
+     */
+    public void testDropMissesWithEmptyTable() {
+        BlockFactory blockFactory = blockFactory();
+        DriverContext context = new DriverContext(blockFactory.bigArrays(), blockFactory, null);
+        try (LongBlock key = blockFactory.newLongArrayVector(new long[0], 0).asBlock()) {
+            var factory = new RowInTableLookupOperator.Factory(
+                new RowInTableLookupOperator.Key[] { new RowInTableLookupOperator.Key("foo", key) },
+                new int[] { 0 },
+                true,
+                true,
+                new TestWarningsSource("join")
+            );
+            try (Operator operator = factory.get(context)) {
+                operator.addInput(new Page(blockFactory.newLongArrayVector(new long[] { 7, 9 }, 2).asBlock()));
+                assertNull(operator.getOutput());
+                assertTrue(operator.needsInput());
+            }
+        }
+    }
+
+    /**
+     * With {@code dropMisses} the lookup runs while the operator looks for the next page with a match, not while it returns
+     * that page. Its time still counts in the status, even for a page in which nothing matched.
+     */
+    public void testDropMissesCountsLookupTime() {
+        BlockFactory blockFactory = blockFactory();
+        DriverContext context = new DriverContext(blockFactory.bigArrays(), blockFactory, null);
+        try (LongBlock key = blockFactory.newLongArrayVector(new long[] { 7, 9 }, 2).asBlock()) {
+            var factory = new RowInTableLookupOperator.Factory(
+                new RowInTableLookupOperator.Key[] { new RowInTableLookupOperator.Key("foo", key) },
+                new int[] { 0 },
+                true,
+                true,
+                new TestWarningsSource("join")
+            );
+            try (Operator operator = factory.get(context)) {
+                long[] probe = LongStream.range(1_000, 11_000).toArray();
+                operator.addInput(new Page(blockFactory.newLongArrayVector(probe, probe.length).asBlock()));
+                assertNull(operator.getOutput());
+                var status = (AbstractPageMappingToIteratorOperator.Status) operator.status();
+                assertThat(status.rowsReceived(), equalTo(10_000L));
+                assertThat(status.rowsEmitted(), equalTo(0L));
+                assertThat(status.processNanos(), greaterThan(0L));
             }
         }
     }

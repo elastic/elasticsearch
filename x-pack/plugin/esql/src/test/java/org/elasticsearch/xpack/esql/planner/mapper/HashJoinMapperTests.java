@@ -83,12 +83,12 @@ public class HashJoinMapperTests extends ESTestCase {
         assertThat(distinctBy.failOnDuplicate(), equalTo(true));
     }
 
-    public void testLeftJoinSkipsMarkerFilter() {
+    public void testLeftJoinKeepsMisses() {
         HashJoin hashJoin = hashJoin(HashJoin.Kind.ESQL_LEFT_OUTER_JOIN, new long[] { 10, 20 }, new long[] { 100, 200 });
         PhysicalPlan physical = new Mapper().map(new Versioned<>(hashJoin, TransportVersion.current()));
 
         ProjectExec project = as(physical, ProjectExec.class);
-        // Left-outer: HashJoinExec directly under Project - no IsNotNull(marker) filter.
+        // Left-outer: a LEFT HashJoinExec directly under Project, which keeps the probe rows that match nothing.
         HashJoinExec join = as(project.child(), HashJoinExec.class);
         assertThat(join.type(), sameInstance(JoinTypes.LEFT));
         assertThat(join.addedFields().stream().anyMatch(a -> a.name().startsWith(JOIN_MARKER_PREFIX)), equalTo(true));

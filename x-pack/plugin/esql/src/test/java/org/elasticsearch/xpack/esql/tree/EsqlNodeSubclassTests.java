@@ -104,6 +104,7 @@ import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
 import org.elasticsearch.xpack.esql.plan.physical.EsStatsQueryExec;
 import org.elasticsearch.xpack.esql.plan.physical.EsStatsQueryExec.Stat;
 import org.elasticsearch.xpack.esql.plan.physical.EsStatsQueryExec.StatsType;
+import org.elasticsearch.xpack.esql.plan.physical.HashJoinExec;
 import org.elasticsearch.xpack.esql.plan.physical.MergeExec;
 import org.elasticsearch.xpack.esql.plan.physical.OutputExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
@@ -427,10 +428,13 @@ public class EsqlNodeSubclassTests<T extends B, B extends Node<B>> extends NodeS
     /**
      * The {@link JoinType} a join plan node expects in its {@link JoinConfig}. SemiJoin/AntiJoin/MarkJoin
      * assert that their config carries the matching type, so the generic LEFT default we use elsewhere would
-     * trip those assertions when the node is rebuilt (e.g. via {@code replaceChildren}).
+     * trip those assertions when the node is rebuilt (e.g. via {@code replaceChildren}). {@link HashJoinExec} accepts only LEFT and
+     * INNER.
      */
     private static JoinType joinTypeFor(Class<? extends Node<?>> toBuildClass) {
-        if (toBuildClass == SemiJoin.class) {
+        if (toBuildClass == HashJoinExec.class) {
+            return randomFrom(JoinTypes.LEFT, JoinTypes.INNER);
+        } else if (toBuildClass == SemiJoin.class) {
             return JoinTypes.SEMI;
         } else if (toBuildClass == AntiJoin.class) {
             return JoinTypes.ANTI;

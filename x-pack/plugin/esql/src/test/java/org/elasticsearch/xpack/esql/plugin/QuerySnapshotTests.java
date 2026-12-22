@@ -87,6 +87,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.IntStream;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
@@ -610,20 +611,7 @@ public class QuerySnapshotTests extends ESTestCase {
         TimeValue first = TimeValue.timeValueSeconds(60);
         TimeValue cap = TimeValue.timeValueSeconds(30);
         BytesReference withoutTheRemote = new BytesArray("without the remote");
-        SearchResponse.Cluster refused = new SearchResponse.Cluster(
-            "cluster-a",
-            "idx",
-            true,
-            SearchResponse.Cluster.Status.SKIPPED,
-            1,
-            0,
-            0,
-            1,
-            List.of(new ShardSearchFailure(refusal(first, cap))),
-            TimeValue.ZERO,
-            false,
-            null
-        );
+        SearchResponse.Cluster refused = skippedCluster(refusal(first, cap));
         OpenAnswersClient client = new OpenAnswersClient(
             tasks,
             new OpenPointInTimeResponse(withoutTheRemote, 2, 1, 1, 0, new SearchResponse.Clusters(Map.of("cluster-a", refused))),
@@ -651,6 +639,79 @@ public class QuerySnapshotTests extends ESTestCase {
         assertThat(client.renewals.size(), equalTo(1));
         assertThat(client.renewals.getFirst().keepAlive(), equalTo(cap));
         QuerySnapshots.close(client, snapshot);
+    }
+
+    /**
+     * A cap of this cluster below the lowest keep-alive fails the query before it opens anything.
+     */
+    public void testCapOfThisClusterBelowTheMinimumFails() {
+        TimeValue cap = TimeValue.timeValueMillis(between(0, 999));
+        OpenAnswersClient client = new OpenAnswersClient(new DeterministicTaskQueue());
+
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            open(client, new OpenPointInTimeRequest("idx").keepAlive(cap))::actionGet
+        );
+        assertThat(e.getMessage(), containsString("at least [1s], but [search.max_keep_alive] is [" + cap + "]"));
+        assertThat(client.openKeepAlives, empty());
+    }
+
+    /**
+     * Without partial results, a remote cluster that caps keep-alives below the lowest one fails the query after one open.
+     */
+    public void testCapOfARemoteClusterBelowTheMinimumFails() {
+        TimeValue first = TimeValue.timeValueSeconds(60);
+        TimeValue cap = TimeValue.timeValueMillis(between(0, 999));
+        IllegalArgumentException refusal = refusal(first, cap);
+        OpenAnswersClient client = new OpenAnswersClient(new DeterministicTaskQueue(), openFailure(refusal));
+
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            open(client, new OpenPointInTimeRequest("cluster-a:idx").keepAlive(first))::actionGet
+        );
+        assertThat(e.getMessage(), containsString("at least [1s], but [search.max_keep_alive] is [" + cap + "]"));
+        assertThat(e.getCause(), sameInstance(refusal));
+        assertThat(client.openKeepAlives, equalTo(List.of(first)));
+    }
+
+    /**
+     * With partial results, a remote cluster that caps keep-alives below the lowest one also fails the query, rather than being
+     * skipped. The point in time that opened without it is closed.
+     */
+    public void testCapOfARemoteClusterBelowTheMinimumFailsWithPartialResults() {
+        TimeValue first = TimeValue.timeValueSeconds(60);
+        TimeValue cap = TimeValue.timeValueMillis(between(0, 999));
+        BytesReference withoutTheRemote = new BytesArray("without the remote");
+        OpenAnswersClient client = new OpenAnswersClient(
+            new DeterministicTaskQueue(),
+            new OpenPointInTimeResponse(
+                withoutTheRemote,
+                2,
+                1,
+                1,
+                0,
+                new SearchResponse.Clusters(Map.of("cluster-a", skippedCluster(refusal(first, cap))))
+            )
+        );
+
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            open(client, new OpenPointInTimeRequest("idx", "cluster-a:idx").keepAlive(first).allowPartialSearchResults(true))::actionGet
+        );
+        assertThat(e.getMessage(), containsString("at least [1s], but [search.max_keep_alive] is [" + cap + "]"));
+        assertThat(client.openKeepAlives, equalTo(List.of(first)));
+        assertThat(client.closes, equalTo(List.of(withoutTheRemote)));
+    }
+
+    /**
+     * Opens the snapshot of a query whose task runs.
+     */
+    private static PlainActionFuture<QuerySnapshot> open(OpenAnswersClient client, OpenPointInTimeRequest request) {
+        TaskManager taskManager = new TaskManager(Settings.EMPTY, client.threadPool(), Set.of());
+        CancellableTask task = (CancellableTask) taskManager.register("test", "test", new QueryRequest());
+        PlainActionFuture<QuerySnapshot> opened = new PlainActionFuture<>();
+        QuerySnapshots.open(client, new NamedWriteableRegistry(List.of()), taskManager, "node", task, request, opened);
+        return opened;
     }
 
     /**
@@ -720,6 +781,26 @@ public class QuerySnapshotTests extends ESTestCase {
                 + "). This limit can be set by changing the ["
                 + SearchService.MAX_KEEPALIVE_SETTING.getKey()
                 + "] cluster level setting."
+        );
+    }
+
+    /**
+     * How an open with partial results reports {@code cluster-a} when its only shard fails.
+     */
+    private static SearchResponse.Cluster skippedCluster(Exception shardFailure) {
+        return new SearchResponse.Cluster(
+            "cluster-a",
+            "idx",
+            true,
+            SearchResponse.Cluster.Status.SKIPPED,
+            1,
+            0,
+            0,
+            1,
+            List.of(new ShardSearchFailure(shardFailure)),
+            TimeValue.ZERO,
+            false,
+            null
         );
     }
 

@@ -74,6 +74,12 @@ public final class QuerySnapshots {
     static final TimeValue KEEP_ALIVE = TimeValue.timeValueMinutes(1);
 
     /**
+     * The lowest keep-alive a snapshot opens with. A query renews its readers every quarter of the keep-alive, so a lower one
+     * floods the clusters with renewals, and the readers expire when a renewal is a little late.
+     */
+    static final TimeValue MIN_KEEP_ALIVE = TimeValue.timeValueSeconds(1);
+
+    /**
      * The message of a shard that refuses a keep-alive above its {@link SearchService#MAX_KEEPALIVE_SETTING}, see
      * {@link #refusedCap}.
      */
@@ -222,7 +228,8 @@ public final class QuerySnapshots {
      * Opens the point in time as a child of the query's task, and renews it until it's closed. The caller closes it when the
      * query ends, also a cancelled one: its executions may read the readers until they stopped, and a reader that is gone
      * would fail them with a missing context rather than the cancel. A snapshot that opens after the cancel is closed at once,
-     * since the caller never gets it. Otherwise it's closed at the first renewal after the task ends.
+     * since the caller never gets it. Otherwise it's closed at the first renewal after the task ends. Fails if a cluster caps
+     * keep-alives below {@link #MIN_KEEP_ALIVE}.
      */
     static void open(
         Client client,
@@ -233,6 +240,10 @@ public final class QuerySnapshots {
         OpenPointInTimeRequest request,
         ActionListener<QuerySnapshot> listener
     ) {
+        if (request.keepAlive().compareTo(MIN_KEEP_ALIVE) < 0) {
+            listener.onFailure(capTooLow(request.keepAlive(), null, null));
+            return;
+        }
         Supplier<ThreadContext.StoredContext> owner = client.threadPool().getThreadContext().newRestorableContext(false);
         TaskId parent = new TaskId(localNodeId, task.getId());
         openWithinEveryCap(client, parent, owner, request, listener.delegateFailureAndWrap((l, response) -> {
@@ -260,6 +271,7 @@ public final class QuerySnapshots {
      * {@link SearchService#MAX_KEEPALIVE_SETTING} of its own cluster, and a remote cluster may cap it lower. One open may not
      * show the lowest cap: without partial results, the first shard that refuses cancels the others. Each open asks for a lower
      * keep-alive than the one before, so this ends. Lowers the keep-alive of {@code request}, which the renewals then use.
+     * A cap below {@link #MIN_KEEP_ALIVE} fails the open, also with partial results, rather than dropping the cluster's rows.
      */
     private static void openWithinEveryCap(
         Client client,
@@ -271,27 +283,27 @@ public final class QuerySnapshots {
         new ParentTaskAssigningClient(client, parent).execute(TransportOpenPointInTimeAction.TYPE, request, new ActionListener<>() {
             @Override
             public void onResponse(OpenPointInTimeResponse response) {
-                TimeValue cap = lowestRefusedCap(shardFailures(response), request.keepAlive());
-                if (cap == null) {
+                Refusal refusal = lowestRefusal(shardFailures(response), request.keepAlive());
+                if (refusal == null) {
                     listener.onResponse(response);
                     return;
                 }
                 // the shards that refused hold no reader, and reading without them would drop their rows
                 closePointInTime(client, owner, response.getPointInTimeId());
-                openAgain(client, parent, owner, request, cap, listener);
+                openAgain(client, parent, owner, request, refusal, listener);
             }
 
             @Override
             public void onFailure(Exception e) {
-                TimeValue cap = ExceptionsHelper.unwrap(e, SearchPhaseExecutionException.class) instanceof SearchPhaseExecutionException f
-                    ? lowestRefusedCap(f.shardFailures(), request.keepAlive())
+                Refusal refusal = ExceptionsHelper.unwrap(e, SearchPhaseExecutionException.class) instanceof SearchPhaseExecutionException f
+                    ? lowestRefusal(f.shardFailures(), request.keepAlive())
                     : null;
-                if (cap == null) {
+                if (refusal == null) {
                     listener.onFailure(e);
                     return;
                 }
                 // a failed open released the readers it opened
-                openAgain(client, parent, owner, request, cap, listener);
+                openAgain(client, parent, owner, request, refusal, listener);
             }
         });
     }
@@ -301,13 +313,36 @@ public final class QuerySnapshots {
         TaskId parent,
         Supplier<ThreadContext.StoredContext> owner,
         OpenPointInTimeRequest request,
-        TimeValue cap,
+        Refusal refusal,
         ActionListener<OpenPointInTimeResponse> listener
     ) {
+        TimeValue cap = refusal.cap();
+        if (cap.compareTo(MIN_KEEP_ALIVE) < 0) {
+            listener.onFailure(capTooLow(cap, refusal.failure().index(), refusal.failure().getCause()));
+            return;
+        }
         logger.debug("a shard refused the keep-alive [{}] of a query's snapshot, opening it again with [{}]", request.keepAlive(), cap);
         try (ThreadContext.StoredContext ignored = owner.get()) {
             openWithinEveryCap(client, parent, owner, request.keepAlive(cap), listener);
         }
+    }
+
+    /**
+     * @param index   an index of the cluster with the cap, qualified by that cluster, or {@code null} if it isn't known
+     * @param refusal how a shard refused the keep-alive, or {@code null} if the cap is the one of this cluster
+     */
+    private static IllegalArgumentException capTooLow(TimeValue cap, @Nullable String index, @Nullable Throwable refusal) {
+        return new IllegalArgumentException(
+            "The query reads its indices more than once, which needs a keep-alive of at least ["
+                + MIN_KEEP_ALIVE
+                + "], but ["
+                + SearchService.MAX_KEEPALIVE_SETTING.getKey()
+                + "] is ["
+                + cap
+                + "]"
+                + (index == null ? "" : " on the cluster of [" + index + "]"),
+            refusal
+        );
     }
 
     private static List<ShardSearchFailure> shardFailures(OpenPointInTimeResponse response) {
@@ -322,16 +357,20 @@ public final class QuerySnapshots {
     }
 
     /**
-     * The lowest cap below {@code keepAlive} that one of {@code failures} names because its shard refused {@code keepAlive},
-     * or {@code null} if none does. A cap below a millisecond lets no reader live, so it's left out.
+     * A shard that refused a keep-alive above {@code cap}.
+     */
+    private record Refusal(TimeValue cap, ShardSearchFailure failure) {}
+
+    /**
+     * The refusal of {@code keepAlive} in {@code failures} that names the lowest cap below it, or {@code null} if none does.
      */
     @Nullable
-    static TimeValue lowestRefusedCap(List<ShardSearchFailure> failures, TimeValue keepAlive) {
-        TimeValue lowest = null;
+    private static Refusal lowestRefusal(List<ShardSearchFailure> failures, TimeValue keepAlive) {
+        Refusal lowest = null;
         for (ShardSearchFailure failure : failures) {
             TimeValue cap = refusedCap(failure.getCause());
-            if (cap != null && cap.millis() > 0 && cap.compareTo(keepAlive) < 0 && (lowest == null || cap.compareTo(lowest) < 0)) {
-                lowest = cap;
+            if (cap != null && cap.compareTo(keepAlive) < 0 && (lowest == null || cap.compareTo(lowest.cap()) < 0)) {
+                lowest = new Refusal(cap, failure);
             }
         }
         return lowest;
@@ -382,7 +421,7 @@ public final class QuerySnapshots {
      * A quarter of the keep-alive. A renewal times out after half of that, so the readers survive one that fails.
      */
     static TimeValue renewalInterval(TimeValue keepAlive) {
-        return TimeValue.timeValueMillis(Math.max(1, keepAlive.millis() / 4));
+        return TimeValue.timeValueMillis(keepAlive.millis() / 4);
     }
 
     /**
@@ -418,7 +457,7 @@ public final class QuerySnapshots {
             }, e -> logger.debug("failed to renew the point in time of a query's snapshot", e)),
                 () -> scheduleRenewal(client, taskManager, task, parent, snapshot, request)
             );
-            TimeValue timeout = TimeValue.timeValueMillis(Math.max(1, interval.millis() / 2));
+            TimeValue timeout = TimeValue.timeValueMillis(interval.millis() / 2);
             try (ThreadContext.StoredContext ignored = snapshot.owner().get()) {
                 new ParentTaskAssigningClient(client, parent).execute(
                     TransportRenewPointInTimeAction.TYPE,

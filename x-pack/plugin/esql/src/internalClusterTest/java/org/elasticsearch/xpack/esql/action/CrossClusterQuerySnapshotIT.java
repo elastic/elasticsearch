@@ -195,6 +195,31 @@ public class CrossClusterQuerySnapshotIT extends AbstractCrossClusterTestCase {
     }
 
     /**
+     * A remote cluster that caps keep-alives too low to renew the snapshot in time fails the query, with and without partial
+     * results. The failure names the setting and the cluster.
+     */
+    public void testRemoteClusterWithATooLowMaxKeepAlive() {
+        setKeepAlives(REMOTE_CLUSTER_1, "5ms", "5ms");
+        try {
+            for (boolean allowPartialResults : new boolean[] { false, true }) {
+                EsqlQueryRequest request = EsqlQueryRequest.syncEsqlQueryRequest(
+                    "FROM " + INDEX + "," + REMOTE_CLUSTER_1 + ":" + INDEX + " | INLINE STATS c = COUNT(*) | STATS c = MAX(c)"
+                );
+                request.allowPartialResults(allowPartialResults);
+                Exception e = expectThrows(Exception.class, () -> runQuery(request).close());
+                assertThat(
+                    "allow_partial_results [" + allowPartialResults + "]",
+                    ExceptionsHelper.stackTrace(e),
+                    containsString("[search.max_keep_alive] is [5ms] on the cluster of [" + REMOTE_CLUSTER_1 + ":" + INDEX + "]")
+                );
+                assertNoSnapshotLeft();
+            }
+        } finally {
+            resetKeepAlives(REMOTE_CLUSTER_1);
+        }
+    }
+
+    /**
      * Runs an INLINE STATS on the local cluster and {@code remotes}, which reads them through a snapshot, with and without
      * partial results. Expects every row of every cluster and no snapshot left.
      */

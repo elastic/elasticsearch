@@ -32,6 +32,7 @@ plugins {
   id 'elasticsearch.java-toolchain'
   id 'elasticsearch.component-metadata-rules'
   id 'elasticsearch.project-build-dirs'
+  id 'elasticsearch.project-directories'
 }
 
 enableFeaturePreview "STABLE_CONFIGURATION_CACHE"

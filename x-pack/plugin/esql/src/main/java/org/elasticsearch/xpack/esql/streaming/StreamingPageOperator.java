@@ -5,7 +5,7 @@
  * 2.0.
  */
 
-package org.elasticsearch.compute.operator;
+package org.elasticsearch.xpack.esql.streaming;
 
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
@@ -14,6 +14,13 @@ import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.compute.operator.ClosableSink;
+import org.elasticsearch.compute.operator.DriverContext;
+import org.elasticsearch.compute.operator.DriverEarlyTerminationException;
+import org.elasticsearch.compute.operator.IsBlockedResult;
+import org.elasticsearch.compute.operator.Operator;
+import org.elasticsearch.compute.operator.ProfileSchema;
+import org.elasticsearch.compute.operator.SinkOperator;
 import org.elasticsearch.xcontent.XContentBuilder;
 
 import java.io.IOException;
@@ -26,7 +33,7 @@ import java.util.function.Function;
  * Backpressure is provided by {@link PageStreamPublisher#waitForWriting()}: the driver stalls
  * until the REST subscriber signals demand via {@code request(1)}.
  */
-public class StreamingPageOperator extends SinkOperator {
+public class StreamingPageOperator extends SinkOperator implements ClosableSink {
 
     public static final TransportVersion ESQL_STREAMING = TransportVersion.fromName("esql_streaming");
 
@@ -63,6 +70,7 @@ public class StreamingPageOperator extends SinkOperator {
         }
     }
 
+    @Override
     public void addCompletionListener(ActionListener<Void> listener) {
         stream.addCloseListener(listener);
     }

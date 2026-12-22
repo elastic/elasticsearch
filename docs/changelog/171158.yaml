@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 171158
+summary: Enable paged external reducers by default
+type: enhancement

@@ -13,6 +13,8 @@ configurations {
     attributes {
       attribute(Attribute.of('hdfs.major.version', Integer), 3)
     }
+    // the hdfs fixture jar already bundles commons-math3, which x-pack core now provides too
+    exclude group: 'org.apache.commons', module: 'commons-math3'
   }
 }
 

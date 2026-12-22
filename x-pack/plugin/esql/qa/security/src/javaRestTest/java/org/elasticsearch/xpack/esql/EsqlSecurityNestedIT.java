@@ -24,6 +24,7 @@ import org.elasticsearch.test.cluster.FeatureFlag;
 import org.elasticsearch.test.cluster.local.distribution.DistributionType;
 import org.elasticsearch.test.cluster.util.resource.Resource;
 import org.elasticsearch.test.rest.ESRestTestCase;
+import org.elasticsearch.test.rest.ObjectPath;
 import org.junit.Before;
 import org.junit.ClassRule;
 
@@ -34,8 +35,14 @@ import java.util.List;
 import java.util.Map;
 import java.util.TreeSet;
 
+import static org.hamcrest.Matchers.allOf;
+import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.everyItem;
+import static org.hamcrest.Matchers.hasItem;
+import static org.hamcrest.Matchers.not;
 
 /**
  * Field and document level security on nested fields: a role must see the same parents and children through {@code NESTED_EXPAND} and
@@ -124,22 +131,21 @@ public class EsqlSecurityNestedIT extends ESRestTestCase {
         );
         role(FLS_NOTE_ONLY, NAMES + ", \"field_security\": {\"grant\": [\"id\", \"items.note\"]}");
 
-        String properties = """
-            "id": {"type": "keyword"},
-            "org": {"type": "keyword"},
-            "items": {"type": "nested", "properties": {
-              "sku": {"type": "keyword"},
-              "qty": {"type": "long"},
-              "secret": {"type": "keyword"},
-              "note": {"type": "text"}
-            }}""";
-        createIndex(INDEX, properties, "{\"number_of_shards\": 1, \"number_of_replicas\": 0}");
-        createIndex(INDEX_GAP, properties, "{\"number_of_shards\": 1, \"number_of_replicas\": 0}");
-        createIndex(
-            INDEX_SYNTHETIC,
-            properties,
-            "{\"number_of_shards\": 1, \"number_of_replicas\": 0, \"index.mapping.source.mode\": \"synthetic\"}"
-        );
+        String mapping = """
+            "properties": {
+              "id": {"type": "keyword"},
+              "org": {"type": "keyword"},
+              "items": {"type": "nested", "properties": {
+                "sku": {"type": "keyword"},
+                "qty": {"type": "long"},
+                "secret": {"type": "keyword"},
+                "note": {"type": "text"}
+              }}
+            }""";
+        Settings oneShard = indexSettings(1, 0).build();
+        createIndex(INDEX, oneShard, mapping);
+        createIndex(INDEX_GAP, oneShard, mapping);
+        createIndex(INDEX_SYNTHETIC, Settings.builder().put(oneShard).put("index.mapping.source.mode", "synthetic").build(), mapping);
         Request bulk = new Request("POST", "/_bulk");
         bulk.addParameter("refresh", "true");
         bulk.setJsonEntity(bulkOf(INDEX) + bulkOf(INDEX_SYNTHETIC) + """
@@ -158,12 +164,6 @@ public class EsqlSecurityNestedIT extends ESRestTestCase {
                 "filter": {"nested": {"path": "items", "query": {"term": {"items.sku": "a"}}}}}}
             ]}""");
         client().performRequest(aliases);
-    }
-
-    private void createIndex(String index, String properties, String settings) throws IOException {
-        Request create = new Request("PUT", "/" + index);
-        create.setJsonEntity("{\"settings\": " + settings + ", \"mappings\": {\"properties\": {" + properties + "}}}");
-        client().performRequest(create);
     }
 
     private static String bulkOf(String index) {
@@ -201,8 +201,8 @@ public class EsqlSecurityNestedIT extends ESRestTestCase {
     }
 
     public void testExpandWithTheWholeNestedFieldHidden() throws IOException {
-        assertRejected(FLS_NO_NESTED, "FROM nested_sec | NESTED_EXPAND items | KEEP id", "items");
-        assertRejected(FLS_NO_NESTED, "FROM nested_sec | NESTED_EXPAND items | KEEP id, items.sku", "items");
+        assertRejected(FLS_NO_NESTED, "FROM nested_sec | NESTED_EXPAND items | KEEP id", "Unknown column [items]");
+        assertRejected(FLS_NO_NESTED, "FROM nested_sec | NESTED_EXPAND items | KEEP id, items.sku", "Unknown column [items]");
     }
 
     public void testExpandDoesNotLoadAHiddenChildFieldFromTheSource() throws IOException {
@@ -233,23 +233,33 @@ public class EsqlSecurityNestedIT extends ESRestTestCase {
                     )
                 )
             );
-            assertRejected(FLS_NO_NESTED, load, "NESTED_EXPAND requires a mapped nested field");
+            assertRejected(FLS_NO_NESTED, load, "NESTED_EXPAND requires a mapped nested field, not [items]");
+        }
+    }
+
+    public void testFromDoesNotLoadAHiddenChildFieldFromTheSource() throws IOException {
+        for (String index : List.of(INDEX, INDEX_SYNTHETIC)) {
+            String load = "SET unmapped_fields=\"load\"; FROM " + index + " | KEEP id, items.secret | SORT id";
+            List<List<Object>> noValues = List.of(row("1", null), row("2", null), row("3", null), row("4", null));
+            assertThat(rows(FLS_CHILD, load), equalTo(noValues));
+            assertThat(rows(FLS_EXCEPT, load), equalTo(noValues));
         }
     }
 
     public void testExpandReadsTheVisibleChildOfASourceBackedFieldWhenAnObjectBeforeItHasNoValue() throws IOException {
+        // No SORT: with only items.note visible, the row order is what shows that each value stayed on its own child
         String note = "FROM nested_sec_gap | NESTED_EXPAND items | KEEP id, items.note";
         assertThat(rows(ALL, note), equalTo(List.of(row("5", null), row("5", "hello"))));
         assertThat(rows(FLS_NOTE_ONLY, note), equalTo(List.of(row("5", null), row("5", "hello"))));
         assertThat(
-            rows(FLS_EXCEPT, "FROM nested_sec_gap | NESTED_EXPAND items | KEEP id, items.sku"),
+            rows(FLS_EXCEPT, "FROM nested_sec_gap | NESTED_EXPAND items | KEEP id, items.sku | SORT items.sku"),
             equalTo(List.of(row("5", "x"), row("5", "y")))
         );
     }
 
     public void testExpandAcrossIndicesDoesNotReadAFieldOnlyOneIndexHides() throws IOException {
-        String both =
-            "FROM nested_sec,nested_sec_gap | NESTED_EXPAND items | WHERE id == \"5\" | KEEP id, items.sku, items.secret, items.note";
+        String both = "FROM nested_sec,nested_sec_gap | NESTED_EXPAND items | WHERE id == \"5\""
+            + " | KEEP id, items.sku, items.secret, items.note | SORT items.sku";
         assertThat(rows(ALL, both), equalTo(List.of(row("5", "x", "s-x", null), row("5", "y", "s-y", "hello"))));
         assertThat(rows(FLS_PER_INDEX, both), equalTo(List.of(row("5", "x", null, null), row("5", "y", null, null))));
         assertThat(
@@ -268,10 +278,10 @@ public class EsqlSecurityNestedIT extends ESRestTestCase {
         String match = "FROM nested_sec,nested_sec_gap | WHERE NESTED_ANY(MATCH(items.note, \"hello\")) | KEEP id";
         assertThat(rows(ALL, match), equalTo(ids("5")));
         assertThat(rows(FLS_PER_INDEX, match), equalTo(ids()));
-        String unpushed =
-            "FROM nested_sec,nested_sec_gap | WHERE NESTED_ANY(items.secret == \"s-y\" AND LENGTH(items.secret) > 2) | KEEP id";
+        String unpushed = "FROM nested_sec,nested_sec_gap | WHERE NESTED_ANY(CONCAT(items.secret, \"\") == \"s-y\") | KEEP id";
         assertThat(rows(ALL, unpushed), equalTo(ids("5")));
         assertThat(rows(FLS_PER_INDEX, unpushed), equalTo(ids()));
+        assertNotPushed(FLS_PER_INDEX, unpushed);
     }
 
     public void testExpandAcrossIndicesAppliesTheDocumentSecurityOfEachIndex() throws IOException {
@@ -313,8 +323,8 @@ public class EsqlSecurityNestedIT extends ESRestTestCase {
         assertThat(rows(ALL, note), equalTo(expected));
         assertThat(rows(FLS_NOTE_ONLY, note), equalTo(expected));
         assertThat(
-            rows(FLS_CHILD, "FROM nested_sec_synth | NESTED_EXPAND items | KEEP id, items.sku | SORT id, items.sku").size(),
-            equalTo(6)
+            rows(FLS_CHILD, "FROM nested_sec_synth | NESTED_EXPAND items | KEEP id, items.sku | SORT id, items.sku"),
+            equalTo(List.of(row("1", "a"), row("1", "b"), row("2", "c"), row("3", null), row("4", "a"), row("4", "d")))
         );
     }
 
@@ -364,6 +374,13 @@ public class EsqlSecurityNestedIT extends ESRestTestCase {
         assertThat(rows(DLS_NESTED_CHILD, query), equalTo(ids("1", "4")));
         assertThat(rows(DLS_PLAIN_CHILD, query), equalTo(ids()));
         assertThat(rows(DLS_PARENT_FLS_CHILD, query), equalTo(ids("2", "4")));
+        for (String user : List.of(ALL, FLS_CHILD, DLS_PARENT)) {
+            assertThat(
+                user,
+                luceneQueries(user, query),
+                hasItem(allOf(containsString("ToParentBlockJoinQuery"), containsString("items.qty")))
+            );
+        }
     }
 
     public void testAnyOnAHiddenChildField() throws IOException {
@@ -371,25 +388,55 @@ public class EsqlSecurityNestedIT extends ESRestTestCase {
         assertThat(rows(ALL, secret), equalTo(ids("1")));
         assertRejected(FLS_CHILD, secret, "Unknown column [items.secret]");
         assertRejected(FLS_EXCEPT, secret, "Unknown column [items.secret]");
-        assertRejected(FLS_NO_NESTED, secret, "items.secret");
+        assertRejected(FLS_NO_NESTED, secret, "Unknown column [items.secret]");
         assertRejected(DLS_PARENT_FLS_CHILD, secret, "Unknown column [items.secret]");
         assertThat(rows(DLS_PARENT, secret), equalTo(ids("1")));
         assertThat(rows(DLS_NESTED_CHILD, secret), equalTo(ids("1")));
     }
 
-    public void testAnyWithAPredicateLuceneDoesNotPush() throws IOException {
+    public void testAnyWithAPredicateLucenePartlyRuns() throws IOException {
         String visible = "FROM nested_sec | WHERE NESTED_ANY(items.sku == \"a\" AND items.qty > LENGTH(items.sku)) | KEEP id";
         assertThat(rows(ALL, visible), equalTo(ids("4")));
         assertThat(rows(FLS_CHILD, visible), equalTo(ids("4")));
         assertThat(rows(DLS_PARENT, visible), equalTo(ids()));
         assertThat(rows(DLS_NESTED_CHILD, visible), equalTo(ids("4")));
         assertThat(rows(DLS_PARENT_FLS_CHILD, visible), equalTo(ids("4")));
+        for (String user : List.of(ALL, FLS_CHILD, DLS_PARENT)) {
+            List<String> queries = luceneQueries(user, visible);
+            assertThat(user, queries, hasItem(allOf(containsString("ToParentBlockJoinQuery"), containsString("items.sku:a"))));
+            assertThat(user, queries, everyItem(not(containsString("items.qty"))));
+        }
 
         String hidden = "FROM nested_sec | WHERE NESTED_ANY(items.secret == \"s-a2\" AND LENGTH(items.secret) > 2) | KEEP id";
         assertThat(rows(ALL, hidden), equalTo(ids("4")));
         assertRejected(FLS_CHILD, hidden, "Unknown column [items.secret]");
         assertRejected(FLS_EXCEPT, hidden, "Unknown column [items.secret]");
         assertThat(rows(DLS_PARENT, hidden), equalTo(ids()));
+    }
+
+    public void testAnyWithAPredicateLuceneCannotRun() throws IOException {
+        String visible = "FROM nested_sec | WHERE NESTED_ANY(CONCAT(items.sku, \"\") == \"a\" AND items.qty > LENGTH(items.sku)) | KEEP id";
+        assertThat(rows(ALL, visible), equalTo(ids("4")));
+        assertThat(rows(FLS_CHILD, visible), equalTo(ids("4")));
+        assertThat(rows(DLS_PARENT, visible), equalTo(ids()));
+        assertThat(rows(DLS_NESTED_CHILD, visible), equalTo(ids("4")));
+        assertThat(rows(DLS_PARENT_FLS_CHILD, visible), equalTo(ids("4")));
+        for (String user : List.of(ALL, FLS_CHILD, DLS_PARENT)) {
+            assertNotPushed(user, visible);
+        }
+
+        String hidden = "FROM nested_sec | WHERE NESTED_ANY(CONCAT(items.secret, \"\") == \"s-a2\") | KEEP id";
+        assertThat(rows(ALL, hidden), equalTo(ids("4")));
+        assertNotPushed(ALL, hidden);
+        assertRejected(FLS_CHILD, hidden, "Unknown column [items.secret]");
+        assertRejected(FLS_EXCEPT, hidden, "Unknown column [items.secret]");
+        assertThat(rows(DLS_PARENT, hidden), equalTo(ids()));
+    }
+
+    private void assertNotPushed(String user, String query) throws IOException {
+        List<String> queries = luceneQueries(user, query);
+        assertThat(user, queries, not(empty()));
+        assertThat(user, queries, everyItem(not(containsString("ToParentBlockJoinQuery"))));
     }
 
     public void testAnyOverAHiddenChildDoesNotTellWhichParentsHoldIt() throws IOException {
@@ -407,7 +454,7 @@ public class EsqlSecurityNestedIT extends ESRestTestCase {
         assertThat(rows(DLS_PLAIN_CHILD, match), equalTo(ids()));
         assertRejected(FLS_CHILD, match, "Unknown column [items.note]");
         assertRejected(FLS_EXCEPT, match, "Unknown column [items.note]");
-        assertRejected(FLS_NO_NESTED, match, "items.note");
+        assertRejected(FLS_NO_NESTED, match, "Unknown column [items.note]");
         assertRejected(DLS_PARENT_FLS_CHILD, match, "Unknown column [items.note]");
     }
 
@@ -446,6 +493,43 @@ public class EsqlSecurityNestedIT extends ESRestTestCase {
         }
     }
 
+    /**
+     * {@code NESTED_ANY} keeps the parents a {@code nested} query finds, and {@code NESTED_EXPAND} gives the children that query's
+     * inner hits return, for every role that can read {@code items.sku} and {@code items.qty} in at least one of the indices.
+     */
+    public void testSearchAndEsqlSeeTheSameNestedDocuments() throws IOException {
+        String indices = INDEX + "," + INDEX_GAP;
+        String any = "FROM " + indices + " METADATA _index, _id | WHERE NESTED_ANY(items.qty > 1) | KEEP _index, _id";
+        String expand = "FROM "
+            + indices
+            + " METADATA _index, _id | NESTED_EXPAND items | WHERE items.sku IS NOT NULL | KEEP _index, _id, items.sku";
+        for (String user : List.of(
+            ALL,
+            FLS_CHILD,
+            FLS_EXCEPT,
+            DLS_PARENT,
+            DLS_NESTED_CHILD,
+            DLS_PLAIN_CHILD,
+            DLS_PARENT_FLS_CHILD,
+            FLS_PER_INDEX,
+            DLS_PER_INDEX
+        )) {
+            List<List<Object>> parents = new ArrayList<>();
+            for (Map<String, Object> hit : nestedSearchHits(user, indices, "{\"range\": {\"items.qty\": {\"gt\": 1}}}")) {
+                parents.add(row(hit.get("_index"), hit.get("_id")));
+            }
+            assertThat(user, rows(user, any), containsInAnyOrder(parents.toArray()));
+
+            List<List<Object>> children = new ArrayList<>();
+            for (Map<String, Object> hit : nestedSearchHits(user, indices, "{\"match_all\": {}}")) {
+                for (Object sku : innerHitValues(hit, "items.sku")) {
+                    children.add(row(hit.get("_index"), hit.get("_id"), sku));
+                }
+            }
+            assertThat(user, rows(user, expand), containsInAnyOrder(children.toArray()));
+        }
+    }
+
     // ---- helpers ----
 
     private static final String EXPAND_ALL = "FROM nested_sec | NESTED_EXPAND items | KEEP id, items.sku, items.qty | SORT id, items.sku";
@@ -481,8 +565,12 @@ public class EsqlSecurityNestedIT extends ESRestTestCase {
     }
 
     private Response run(String user, String query) throws IOException {
+        return run(user, query, false);
+    }
+
+    private Response run(String user, String query, boolean profile) throws IOException {
         Request request = new Request("POST", "/_query");
-        request.setJsonEntity("{\"query\": \"" + query.replace("\\", "\\\\").replace("\"", "\\\"") + "\"}");
+        request.setJsonEntity("{\"query\": \"" + query.replace("\\", "\\\\").replace("\"", "\\\"") + "\", \"profile\": " + profile + "}");
         request.setOptions(
             RequestOptions.DEFAULT.toBuilder().addHeader("es-security-runas-user", user).setWarningsHandler(WarningsHandler.PERMISSIVE)
         );
@@ -492,6 +580,24 @@ public class EsqlSecurityNestedIT extends ESRestTestCase {
     @SuppressWarnings("unchecked")
     private List<List<Object>> rows(String user, String query) throws IOException {
         return (List<List<Object>>) entityAsMap(run(user, query)).get("values");
+    }
+
+    /**
+     * The Lucene queries the source operators ran for {@code query}, read from the profile.
+     */
+    @SuppressWarnings("unchecked")
+    private List<String> luceneQueries(String user, String query) throws IOException {
+        List<String> queries = new ArrayList<>();
+        Map<String, Object> profile = (Map<String, Object>) entityAsMap(run(user, query, true)).get("profile");
+        for (Map<String, Object> driver : (List<Map<String, Object>>) profile.get("drivers")) {
+            for (Map<String, Object> operator : (List<Map<String, Object>>) driver.get("operators")) {
+                Map<String, Object> status = (Map<String, Object>) operator.get("status");
+                if (status != null && status.get("processed_queries") instanceof List<?> processed) {
+                    queries.addAll((List<String>) processed);
+                }
+            }
+        }
+        return queries;
     }
 
     @SuppressWarnings("unchecked")
@@ -522,5 +628,30 @@ public class EsqlSecurityNestedIT extends ESRestTestCase {
             ids.add((String) hit.get("_id"));
         }
         return ids(ids.toArray(String[]::new));
+    }
+
+    /**
+     * The parents a {@code nested} query on {@code items} matches, each with the {@code items.sku} doc values of its matching children
+     * in its inner hits.
+     */
+    private List<Map<String, Object>> nestedSearchHits(String user, String indices, String childQuery) throws IOException {
+        Request request = new Request("POST", "/" + indices + "/_search");
+        request.addParameter("size", "100");
+        request.setJsonEntity("""
+            {"_source": false, "query": {"nested": {"path": "items", "query": %s,
+              "inner_hits": {"size": 100, "_source": false, "docvalue_fields": ["items.sku"]}}}}""".formatted(childQuery));
+        request.setOptions(RequestOptions.DEFAULT.toBuilder().addHeader("es-security-runas-user", user));
+        return ObjectPath.createFromResponse(client().performRequest(request)).evaluate("hits.hits");
+    }
+
+    @SuppressWarnings("unchecked")
+    private static List<Object> innerHitValues(Map<String, Object> hit, String field) throws IOException {
+        List<Object> values = new ArrayList<>();
+        List<Map<String, Object>> children = new ObjectPath(hit).evaluate("inner_hits.items.hits.hits");
+        for (Map<String, Object> child : children) {
+            Map<String, List<Object>> fields = (Map<String, List<Object>>) child.getOrDefault("fields", Map.of());
+            values.addAll(fields.getOrDefault(field, List.of()));
+        }
+        return values;
     }
 }

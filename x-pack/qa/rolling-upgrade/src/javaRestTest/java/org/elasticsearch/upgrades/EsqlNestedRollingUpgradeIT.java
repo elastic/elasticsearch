@@ -9,10 +9,12 @@ package org.elasticsearch.upgrades;
 
 import com.carrotsearch.randomizedtesting.annotations.Name;
 
+import org.apache.http.HttpHost;
 import org.apache.http.util.EntityUtils;
 import org.elasticsearch.client.Request;
 import org.elasticsearch.client.RequestOptions;
 import org.elasticsearch.client.ResponseException;
+import org.elasticsearch.client.RestClient;
 import org.elasticsearch.client.WarningsHandler;
 import org.elasticsearch.test.cluster.ElasticsearchCluster;
 import org.elasticsearch.test.cluster.FeatureFlag;
@@ -23,14 +25,13 @@ import java.io.IOException;
 import java.util.List;
 import java.util.Map;
 
-import static org.hamcrest.Matchers.anyOf;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 
 /**
  * {@code NESTED_EXPAND} and {@code NESTED_ANY} at every stage of a rolling upgrade, on an index with a {@code nested} field that the
- * old cluster created. While a node that cannot read the nested plans is in the cluster, a query that uses them is rejected, whichever
- * node coordinates it: an old coordinator does not know the syntax and an upgraded one sees the older nodes. It never runs on the
+ * old cluster created. While a node that cannot read the nested plans is in the cluster, a query that uses them is sent to every node
+ * and each rejects it: an old coordinator does not know the syntax and an upgraded one sees the older nodes. It never runs on the
  * nodes that could and returns fewer rows. Once every node is upgraded the same queries run on the index the old cluster created. A
  * query that does not use them answers the same throughout.
  * <p>
@@ -44,9 +45,11 @@ public class EsqlNestedRollingUpgradeIT extends AbstractXpackRollingUpgradeTestC
     private static final String PLAIN = "FROM " + INDEX + " | STATS c = COUNT(*)";
     private static final String EXPAND = "FROM " + INDEX + " | NESTED_EXPAND items | STATS c = COUNT(*)";
     private static final String ANY = "FROM " + INDEX + " | WHERE NESTED_ANY(items.qty > 1) | STATS c = COUNT(*)";
-    private static final String ANY_NOT_PUSHED = "FROM "
+    private static final String ANY_PARTLY_PUSHED = "FROM "
         + INDEX
         + " | WHERE NESTED_ANY(items.sku == \"a\" AND items.qty > LENGTH(items.sku)) | STATS c = COUNT(*)";
+    private static final String EXPAND_NEEDS_EVERY_NODE = "NESTED_EXPAND requires all nodes to support nested expansion";
+    private static final String ANY_NEEDS_EVERY_NODE = "NESTED_ANY requires all nodes to support nested predicates";
 
     @ClassRule
     public static ElasticsearchCluster cluster = buildCluster(builder -> builder.feature(FeatureFlag.ESQL_NESTED));
@@ -69,12 +72,26 @@ public class EsqlNestedRollingUpgradeIT extends AbstractXpackRollingUpgradeTestC
         if (everyNodeSupportsNested()) {
             assertThat(count(EXPAND), equalTo(2 * PARENTS));
             assertThat(count(ANY), equalTo(6));
-            assertThat(count(ANY_NOT_PUSHED), equalTo(6));
+            assertThat(count(ANY_PARTLY_PUSHED), equalTo(6));
         } else if (isOldClusterDetachedVersion() == false) {
-            assertRejected(EXPAND);
-            assertRejected(ANY);
-            assertRejected(ANY_NOT_PUSHED);
+            for (int node = 0; node < NODE_NUM; node++) {
+                try (RestClient coordinator = nodeClient(node)) {
+                    boolean upgraded = isUpgraded(coordinator);
+                    assertRejected(coordinator, EXPAND, upgraded ? EXPAND_NEEDS_EVERY_NODE : "mismatched input 'NESTED_EXPAND'");
+                    assertRejected(coordinator, ANY, upgraded ? ANY_NEEDS_EVERY_NODE : "Unknown column [items.qty]");
+                    assertRejected(coordinator, ANY_PARTLY_PUSHED, upgraded ? ANY_NEEDS_EVERY_NODE : "Unknown column [items.sku]");
+                }
+            }
         }
+    }
+
+    private RestClient nodeClient(int node) throws IOException {
+        return buildClient(restClientSettings(), new HttpHost[] { HttpHost.create(cluster.getHttpAddress(node)) });
+    }
+
+    private static boolean isUpgraded(RestClient node) throws IOException {
+        ObjectPath info = ObjectPath.createFromResponse(node.performRequest(new Request("GET", "/")));
+        return isOldClusterVersion(info.evaluate("version.number"), info.evaluate("version.build_hash")) == false;
     }
 
     private void createIndex() throws IOException {
@@ -120,13 +137,10 @@ public class EsqlNestedRollingUpgradeIT extends AbstractXpackRollingUpgradeTestC
         return ((Number) ((List<?>) values.get(0)).get(0)).intValue();
     }
 
-    private static void assertRejected(String query) throws IOException {
-        ResponseException e = expectThrows(ResponseException.class, () -> client().performRequest(queryRequest(query)));
-        assertThat(e.getResponse().getStatusLine().getStatusCode(), equalTo(400));
-        assertThat(
-            EntityUtils.toString(e.getResponse().getEntity()),
-            anyOf(containsString("verification_exception"), containsString("parsing_exception"))
-        );
+    private static void assertRejected(RestClient coordinator, String query, String message) throws IOException {
+        ResponseException e = expectThrows(ResponseException.class, () -> coordinator.performRequest(queryRequest(query)));
+        assertThat(query, e.getResponse().getStatusLine().getStatusCode(), equalTo(400));
+        assertThat(query, EntityUtils.toString(e.getResponse().getEntity()), containsString(message));
     }
 
     private static Request queryRequest(String query) {

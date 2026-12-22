@@ -142,8 +142,20 @@ public class NestedMultiIndexIT extends AbstractEsqlIntegTestCase {
         assertThat(e.getMessage(), containsString("Cannot use field [items.qty] due to ambiguities"));
     }
 
+    public void testAChildFieldMappedAsDifferentTypesCanBeCast() {
+        createMapped("mi_typed", """
+            {"properties": {"id": {"type": "keyword"}, "items": {"type": "nested", "properties": {"qty": {"type": "keyword"}}}}}""");
+        index("mi_typed", "t1", """
+            {"id": "t1", "items": [{"qty": "9"}]}""");
+        refresh("mi_typed");
+        assertRows(
+            "FROM mi_a,mi_typed | NESTED_EXPAND items | EVAL qty = items.qty::long | KEEP id, qty | SORT id, qty",
+            List.of(Arrays.asList("a1", 1L), Arrays.asList("a1", 2L), Arrays.asList("a2", null), Arrays.asList("t1", 9L))
+        );
+    }
+
     private void createMapped(String index, String mapping) {
-        Settings.Builder settings = Settings.builder().put("index.number_of_shards", randomIntBetween(1, 3));
+        Settings.Builder settings = Settings.builder().put("index.number_of_shards", randomIntBetween(2, 3));
         assertAcked(prepareCreate(index).setSettings(settings).setMapping(mapping));
     }
 

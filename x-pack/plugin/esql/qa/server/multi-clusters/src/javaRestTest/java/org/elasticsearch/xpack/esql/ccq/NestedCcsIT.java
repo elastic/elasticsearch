@@ -35,14 +35,13 @@ import java.util.Map;
 import static org.elasticsearch.xpack.esql.qa.rest.RestEsqlTestCase.hasCapabilities;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
-import static org.hamcrest.Matchers.not;
 
 /**
  * {@code NESTED_EXPAND} and {@code NESTED_ANY} across clusters. A query that reads a remote index runs only when every cluster it
  * touches can run the nested plan, and is otherwise rejected: it is never answered from the clusters that can run it alone, so a
  * remote that predates the feature, even one that {@code skip_unavailable} would let the query skip, cannot make the result silently
  * incomplete. Runs current-to-current on every build and in both BWC directions (see {@code build.gradle}); a coordinator that
- * predates the feature cannot parse the commands, so {@link #assumeCoordinatorSupportsNested()} skips the {@code oldToNew} run.
+ * predates the feature cannot parse the commands, so {@link #setUpIndices()} skips the {@code oldToNew} run.
  */
 @ThreadLeakFilters(filters = TestClustersThreadFilter.class)
 public class NestedCcsIT extends ESRestTestCase {
@@ -82,12 +81,8 @@ public class NestedCcsIT extends ESRestTestCase {
     }
 
     @Before
-    public void assumeCoordinatorSupportsNested() throws IOException {
-        assumeTrue("the coordinating cluster must support NESTED_EXPAND", supportsNested(client()));
-    }
-
-    @Before
     public void setUpIndices() throws IOException {
+        assumeTrue("the coordinating cluster must support NESTED_EXPAND", supportsNested(client()));
         createIndex(client(), LOCAL_INDEX, TWO_SHARDS, NESTED_MAPPING, null);
         indexDoc(client(), LOCAL_INDEX, "l1", """
             {"id": "l1", "items": [{"sku": "a", "qty": 1}, {"sku": "b", "qty": 2}]}""");
@@ -197,12 +192,19 @@ public class NestedCcsIT extends ESRestTestCase {
 
     private List<?> values(String query) throws IOException {
         Map<String, Object> result = RestEsqlTestCase.runEsqlSync(
-            new RestEsqlTestCase.RequestObjectBuilder().query(query),
+            new RestEsqlTestCase.RequestObjectBuilder().query(query).includeCCSMetadata(true),
             new AssertWarnings.NoWarnings(),
             null
         );
-        assertThat(result.get("is_partial"), not(equalTo(true)));
-        assertThat(result.containsKey("_clusters") ? ((Map<?, ?>) result.get("_clusters")).get("skipped") : 0, equalTo(0));
+        assertThat(result.get("is_partial"), equalTo(false));
+        if (query.contains("*:")) {
+            Map<?, ?> clusters = (Map<?, ?>) result.get("_clusters");
+            assertNotNull("a query that reads a remote reports its clusters", clusters);
+            assertThat(clusters.get("successful"), equalTo(clusters.get("total")));
+            assertThat(clusters.get("skipped"), equalTo(0));
+            assertThat(clusters.get("partial"), equalTo(0));
+            assertThat(clusters.get("failed"), equalTo(0));
+        }
         return (List<?>) result.get("values");
     }
 

@@ -8,12 +8,14 @@
 package org.elasticsearch.xpack.esql.datasources.cache;
 
 import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.xpack.esql.datasources.ResumeBypassingStorageObject;
+import org.elasticsearch.xpack.esql.datasources.StorageRetryCancellation;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectBufferFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectReadBuffer;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
@@ -32,6 +34,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 
 /**
@@ -47,15 +50,22 @@ public final class CachingStorageObject implements StorageObject, ResumeBypassin
 
     private final StorageObject delegate;
     private final DiskSlabByteCache cache;
+    @Nullable
+    private final ThreadContext threadContext;
 
     public CachingStorageObject(StorageObject delegate, DiskSlabByteCache cache) {
+        this(delegate, cache, null);
+    }
+
+    public CachingStorageObject(StorageObject delegate, DiskSlabByteCache cache, @Nullable ThreadContext threadContext) {
         this.delegate = Objects.requireNonNull(delegate, "delegate must not be null");
         this.cache = Objects.requireNonNull(cache, "cache must not be null");
+        this.threadContext = threadContext;
     }
 
     /** Returns a copy wrapping {@code wrapper.apply(delegate)} so inner decorators stay below this cache layer. */
     public CachingStorageObject wrappingDelegate(UnaryOperator<StorageObject> wrapper) {
-        return new CachingStorageObject(wrapper.apply(delegate), cache);
+        return new CachingStorageObject(wrapper.apply(delegate), cache, threadContext);
     }
 
     @Override
@@ -223,79 +233,83 @@ public final class CachingStorageObject implements StorageObject, ResumeBypassin
         AtomicBoolean cancelled = new AtomicBoolean();
         AtomicBoolean startedOrAborted = new AtomicBoolean();
         AtomicReference<Releasable> fallbackHandle = new AtomicReference<>(() -> {});
+        Supplier<ThreadContext.StoredContext> storedContext = threadContext == null ? null : threadContext.newRestorableContext(false);
+        StorageRetryCancellation.ContextSnapshot callerContext = StorageRetryCancellation.captureContext();
         DiskSlabByteCache.ReadTask task = new DiskSlabByteCache.ReadTask() {
             @Override
             public void run() {
                 if (startedOrAborted.compareAndSet(false, true) == false) {
                     return;
                 }
-                if (cancelled.get()) {
-                    listener.onFailure(new TaskCancelledException("disk cache read cancelled"));
-                    return;
-                }
-                DiskSlabByteCache.ReadLease lease = cache.tryAcquireRead(key);
-                if (lease == null) {
-                    startFallback();
-                    return;
-                }
-                final DirectReadBuffer drb;
-                try {
-                    drb = factory.allocateWritableWindow(key.length());
-                } catch (Exception e) {
-                    lease.close();
-                    listener.onFailure(e);
-                    return;
-                } catch (Error err) {
-                    lease.close();
-                    throw err;
-                }
-                boolean ok = false;
-                boolean drbClosed = false;
-                try {
-                    ok = cache.readInto(lease, drb.buffer());
-                } catch (Exception e) {
-                    logger.debug("disk cache readInto threw for key [{}]; failing open", key, e);
-                } catch (Error err) {
-                    try {
-                        drb.close();
-                        drbClosed = true;
-                    } catch (Throwable closeEx) {
-                        if (closeEx != err) {
-                            err.addSuppressed(closeEx);
-                        }
-                    }
-                    throw err;
-                } finally {
-                    lease.close();
-                }
-                if (ok == false) {
-                    if (drbClosed == false) {
-                        drb.close();
-                    }
+                runUnder(storedContext, callerContext, () -> {
                     if (cancelled.get()) {
                         listener.onFailure(new TaskCancelledException("disk cache read cancelled"));
                         return;
                     }
-                    startFallback();
-                    return;
-                }
-                boolean handedOff = false;
-                try {
-                    drb.buffer().position(0).limit(key.length());
-                    listener.onResponse(drb);
-                    handedOff = true;
-                } catch (Exception e) {
-                    if (handedOff == false) {
+                    DiskSlabByteCache.ReadLease lease = cache.tryAcquireRead(key);
+                    if (lease == null) {
+                        startFallback();
+                        return;
+                    }
+                    final DirectReadBuffer drb;
+                    try {
+                        drb = factory.allocateWritableWindow(key.length());
+                    } catch (Exception e) {
+                        lease.close();
+                        listener.onFailure(e);
+                        return;
+                    } catch (Error err) {
+                        lease.close();
+                        throw err;
+                    }
+                    boolean ok = false;
+                    boolean drbClosed = false;
+                    try {
+                        ok = cache.readInto(lease, drb.buffer());
+                    } catch (Exception e) {
+                        logger.debug("disk cache readInto threw for key [{}]; failing open", key, e);
+                    } catch (Error err) {
                         try {
                             drb.close();
-                        } catch (Exception closeEx) {
-                            if (closeEx != e) {
-                                e.addSuppressed(closeEx);
+                            drbClosed = true;
+                        } catch (Throwable closeEx) {
+                            if (closeEx != err) {
+                                err.addSuppressed(closeEx);
                             }
                         }
+                        throw err;
+                    } finally {
+                        lease.close();
                     }
-                    throw e;
-                }
+                    if (ok == false) {
+                        if (drbClosed == false) {
+                            drb.close();
+                        }
+                        if (cancelled.get()) {
+                            listener.onFailure(new TaskCancelledException("disk cache read cancelled"));
+                            return;
+                        }
+                        startFallback();
+                        return;
+                    }
+                    boolean handedOff = false;
+                    try {
+                        drb.buffer().position(0).limit(key.length());
+                        listener.onResponse(drb);
+                        handedOff = true;
+                    } catch (Exception e) {
+                        if (handedOff == false) {
+                            try {
+                                drb.close();
+                            } catch (Exception closeEx) {
+                                if (closeEx != e) {
+                                    e.addSuppressed(closeEx);
+                                }
+                            }
+                        }
+                        throw e;
+                    }
+                });
             }
 
             @Override
@@ -303,11 +317,13 @@ public final class CachingStorageObject implements StorageObject, ResumeBypassin
                 if (startedOrAborted.compareAndSet(false, true) == false) {
                     return;
                 }
-                if (cancelled.get()) {
-                    listener.onFailure(new TaskCancelledException("disk cache read cancelled"));
-                } else {
-                    listener.onFailure(new IOException("disk cache closed"));
-                }
+                runUnder(storedContext, callerContext, () -> {
+                    if (cancelled.get()) {
+                        listener.onFailure(new TaskCancelledException("disk cache read cancelled"));
+                    } else {
+                        listener.onFailure(new IOException("disk cache closed"));
+                    }
+                });
             }
 
             private void startFallback() {
@@ -338,6 +354,20 @@ public final class CachingStorageObject implements StorageObject, ResumeBypassin
             cancelled.set(true);
             fallbackHandle.get().close();
         };
+    }
+
+    private static void runUnder(
+        @Nullable Supplier<ThreadContext.StoredContext> storedContext,
+        StorageRetryCancellation.ContextSnapshot callerContext,
+        Runnable action
+    ) {
+        if (storedContext == null) {
+            callerContext.run(action);
+            return;
+        }
+        try (ThreadContext.StoredContext ignored = storedContext.get()) {
+            callerContext.run(action);
+        }
     }
 
     @Nullable

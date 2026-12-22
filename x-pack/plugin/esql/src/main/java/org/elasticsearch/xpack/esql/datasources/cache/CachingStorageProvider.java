@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.datasources.cache;
 
+import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.datasources.DelegatingStorageProvider;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
@@ -28,15 +29,22 @@ public final class CachingStorageProvider extends DelegatingStorageProvider {
 
     private final StorageProvider delegate;
     private final DiskSlabByteCache cache;
+    @Nullable
+    private final ThreadContext threadContext;
 
     public CachingStorageProvider(StorageProvider delegate, DiskSlabByteCache cache) {
+        this(delegate, cache, null);
+    }
+
+    public CachingStorageProvider(StorageProvider delegate, DiskSlabByteCache cache, @Nullable ThreadContext threadContext) {
         this.delegate = Objects.requireNonNull(delegate, "delegate must not be null");
         this.cache = Objects.requireNonNull(cache, "cache must not be null");
+        this.threadContext = threadContext;
     }
 
     /** Returns a copy wrapping {@code wrapper.apply(delegate)} so inner decorators stay below this cache layer. */
     public CachingStorageProvider wrappingDelegate(UnaryOperator<StorageProvider> wrapper) {
-        return new CachingStorageProvider(wrapper.apply(delegate), cache);
+        return new CachingStorageProvider(wrapper.apply(delegate), cache, threadContext);
     }
 
     @Override
@@ -46,22 +54,22 @@ public final class CachingStorageProvider extends DelegatingStorageProvider {
 
     @Override
     public StorageObject newObject(StoragePath path) {
-        return new CachingStorageObject(delegate.newObject(path), cache);
+        return new CachingStorageObject(delegate.newObject(path), cache, threadContext);
     }
 
     @Override
     public StorageObject newObject(StoragePath path, long length) {
-        return new CachingStorageObject(delegate.newObject(path, length), cache);
+        return new CachingStorageObject(delegate.newObject(path, length), cache, threadContext);
     }
 
     @Override
     public StorageObject newObject(StoragePath path, long length, Instant lastModified) {
-        return new CachingStorageObject(delegate.newObject(path, length, lastModified), cache);
+        return new CachingStorageObject(delegate.newObject(path, length, lastModified), cache, threadContext);
     }
 
     @Override
     public StorageObject newObject(StoragePath path, long length, @Nullable Instant lastModified, @Nullable String version) {
-        return new CachingStorageObject(delegate.newObject(path, length, lastModified, version), cache);
+        return new CachingStorageObject(delegate.newObject(path, length, lastModified, version), cache, threadContext);
     }
 
     @Override

@@ -5264,18 +5264,10 @@ public final class GlobExpander {
             String bound = KeyRangeSplitter.probeBoundAt(lastKey, j);
             Runnable probe = () -> {
                 try {
-                    if (failure.get() == null && isCancelled.getAsBoolean() == false) {
-                        StorageProvider.ListingPage page = provider.listObjectsRangePage(dir, namePrefix, recursive, bound, null, 1, null);
-                        if (page == null) {
-                            throw new KeyRangeUnsupportedException("Provider returned null for listObjectsRangePage");
-                        }
-                        if (page.entries().isEmpty() == false) {
-                            String witness = KeyRangeSplitter.rawKey(page.entries().get(0).path());
-                            hits[k] = witness;
-                            witnesses.add(witness);
-                        }
-                    } else {
-                        failure.compareAndSet(null, new TaskCancelledException("listing cancelled"));
+                    String witness = probeWitnessKey(provider, dir, namePrefix, recursive, bound, isCancelled, failure);
+                    if (witness != null) {
+                        hits[k] = witness;
+                        witnesses.add(witness);
                     }
                 } catch (Exception e) {
                     failure.compareAndSet(null, e);
@@ -5390,18 +5382,10 @@ public final class GlobExpander {
             String bound = prefixAtJ + anchorChars[k];
             Runnable probe = () -> {
                 try {
-                    if (failure.get() == null && isCancelled.getAsBoolean() == false) {
-                        StorageProvider.ListingPage page = provider.listObjectsRangePage(dir, namePrefix, recursive, bound, null, 1, null);
-                        if (page == null) {
-                            throw new KeyRangeUnsupportedException("Provider returned null for listObjectsRangePage");
-                        }
-                        if (page.entries().isEmpty() == false) {
-                            String witness = KeyRangeSplitter.rawKey(page.entries().get(0).path());
-                            hits[k] = witness;
-                            witnesses.add(witness);
-                        }
-                    } else {
-                        failure.compareAndSet(null, new TaskCancelledException("listing cancelled"));
+                    String witness = probeWitnessKey(provider, dir, namePrefix, recursive, bound, isCancelled, failure);
+                    if (witness != null) {
+                        hits[k] = witness;
+                        witnesses.add(witness);
                     }
                 } catch (Exception e) {
                     failure.compareAndSet(null, e);
@@ -5444,6 +5428,46 @@ public final class GlobExpander {
             }
             listener.onResponse(cMax);
         }, fanOutExecutor, e -> failure.compareAndSet(null, e));
+    }
+
+    /**
+     * Fetches the first key strictly after {@code bound} using {@code maxKeys=1}, following
+     * continuation tokens across empty pages (for example, GCS filtering out an object equal to
+     * its inclusive {@code startOffset}). Returns {@code null} when no key exists or aborted.
+     */
+    @Nullable
+    private static String probeWitnessKey(
+        StorageProvider provider,
+        StoragePath dir,
+        String namePrefix,
+        boolean recursive,
+        String bound,
+        BooleanSupplier isCancelled,
+        AtomicReference<Exception> failure
+    ) throws IOException {
+        String token = null;
+        while (true) {
+            if (failure.get() != null || isCancelled.getAsBoolean()) {
+                failure.compareAndSet(null, new TaskCancelledException("listing cancelled"));
+                return null;
+            }
+            StorageProvider.ListingPage page = provider.listObjectsRangePage(dir, namePrefix, recursive, bound, null, 1, token);
+            if (page == null) {
+                throw new KeyRangeUnsupportedException("Provider returned null for listObjectsRangePage");
+            }
+            if (page.entries().isEmpty() == false) {
+                return KeyRangeSplitter.rawKey(page.entries().get(0).path());
+            }
+            String nextToken = page.nextToken();
+            if (nextToken == null || nextToken.isEmpty()) {
+                return null;
+            }
+            if (nextToken.equals(token)) {
+                throw new KeyRangeUnsupportedException("Provider repeated continuation token during key-range probe");
+            }
+            token = nextToken;
+            PlanningCpuTracker.checkpointCurrentThread();
+        }
     }
 
     /** Sticky serial pagination fallback continuing strictly from {@code req.warmNextToken()}. */

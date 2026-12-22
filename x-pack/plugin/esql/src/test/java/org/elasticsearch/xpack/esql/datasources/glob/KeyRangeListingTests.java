@@ -859,6 +859,132 @@ public class KeyRangeListingTests extends ESTestCase {
         }
     }
 
+    public void testProbesFollowEmptyPagesWithContinuationToken() throws Exception {
+        String pattern = "s3://bucket/mlhd/*";
+        StoragePath storagePath = StoragePath.of(pattern);
+        InMemoryRangeStorageProvider provider = new InMemoryRangeStorageProvider("s3", "bucket", 200);
+        for (int i = 0; i < 4_000; i++) {
+            provider.put(String.format(Locale.ROOT, "mlhd/%04x-%04x.parquet", i / 256, i), 32L);
+        }
+
+        FileList serial = GlobExpander.expandGlob(pattern, provider, List.of(), Map.of(), 1_000_000, 100, 1_000_000);
+
+        AtomicInteger pageCalls = new AtomicInteger();
+        AtomicInteger fanOutCalls = new AtomicInteger();
+        AtomicInteger probeSeq = new AtomicInteger();
+        Map<String, String> pendingProbeBounds = new ConcurrentHashMap<>();
+        Set<String> retriedBounds = ConcurrentHashMap.newKeySet();
+
+        StorageProvider emptyFirstProbe = new DelegatingStorageProvider() {
+            @Override
+            protected StorageProvider delegate() {
+                return provider;
+            }
+
+            @Override
+            public ListingPage listObjectsPage(StoragePath dir, String namePrefix, boolean recursive, @Nullable String token)
+                throws IOException {
+                pageCalls.incrementAndGet();
+                return super.listObjectsPage(dir, namePrefix, recursive, token);
+            }
+
+            @Override
+            public ListingPage listObjectsRangePage(
+                StoragePath dir,
+                String namePrefix,
+                boolean recursive,
+                String startAfter,
+                @Nullable String endInclusive,
+                int maxKeys,
+                @Nullable String token
+            ) throws IOException {
+                if (maxKeys == 1) {
+                    if (token == null) {
+                        String emptyToken = "empty-probe-" + probeSeq.incrementAndGet();
+                        pendingProbeBounds.put(emptyToken, startAfter);
+                        return new ListingPage(List.of(), emptyToken);
+                    }
+                    String expectedBound = pendingProbeBounds.remove(token);
+                    assertEquals("continuation token reused for wrong probe bound", expectedBound, startAfter);
+                    retriedBounds.add(startAfter);
+                    return super.listObjectsRangePage(dir, namePrefix, recursive, startAfter, endInclusive, maxKeys, null);
+                }
+                fanOutCalls.incrementAndGet();
+                return super.listObjectsRangePage(dir, namePrefix, recursive, startAfter, endInclusive, maxKeys, token);
+            }
+
+            @Override
+            public void close() {}
+        };
+
+        FileList parallel = runAsyncForPattern(pattern, storagePath, emptyFirstProbe, 4, 4, 1_000_000, 1_000_000, () -> false);
+        assertExactFileListParity(serial, parallel);
+        assertEquals("probes must follow empty pages without falling back to serial", 2, pageCalls.get());
+        assertThat("expected parallel range fan-out after probes", fanOutCalls.get(), greaterThan(0));
+        assertTrue(
+            "expected split-position probe round to retry empty page: " + retriedBounds,
+            retriedBounds.stream().anyMatch(b -> b.length() > 7)
+        );
+        assertTrue(
+            "expected upper-anchor probe round to retry empty page: " + retriedBounds,
+            retriedBounds.stream().anyMatch(b -> b.length() == 7 && b.compareTo("mlhd/02") > 0)
+        );
+    }
+
+    public void testProbeRepeatedContinuationTokenFallsBackToSerial() throws Exception {
+        String pattern = "s3://bucket/mlhd/*";
+        StoragePath storagePath = StoragePath.of(pattern);
+        InMemoryRangeStorageProvider provider = new InMemoryRangeStorageProvider("s3", "bucket", 200);
+        for (int i = 0; i < 1_000; i++) {
+            provider.put(String.format(Locale.ROOT, "mlhd/%04x-%04x.parquet", i / 256, i), 32L);
+        }
+
+        FileList serial = GlobExpander.expandGlob(pattern, provider, List.of(), Map.of(), 1_000_000, 100, 1_000_000);
+
+        AtomicInteger pageCalls = new AtomicInteger();
+        AtomicInteger repeatedProbeCalls = new AtomicInteger();
+        StorageProvider stuckProbe = new DelegatingStorageProvider() {
+            @Override
+            protected StorageProvider delegate() {
+                return provider;
+            }
+
+            @Override
+            public ListingPage listObjectsPage(StoragePath dir, String namePrefix, boolean recursive, @Nullable String token)
+                throws IOException {
+                pageCalls.incrementAndGet();
+                return super.listObjectsPage(dir, namePrefix, recursive, token);
+            }
+
+            @Override
+            public ListingPage listObjectsRangePage(
+                StoragePath dir,
+                String namePrefix,
+                boolean recursive,
+                String startAfter,
+                @Nullable String endInclusive,
+                int maxKeys,
+                @Nullable String token
+            ) throws IOException {
+                if (maxKeys == 1) {
+                    if (token != null) {
+                        repeatedProbeCalls.incrementAndGet();
+                    }
+                    return new ListingPage(List.of(), "stuck-probe-token");
+                }
+                return super.listObjectsRangePage(dir, namePrefix, recursive, startAfter, endInclusive, maxKeys, token);
+            }
+
+            @Override
+            public void close() {}
+        };
+
+        FileList fallback = runAsyncForPattern(pattern, storagePath, stuckProbe, 4, 4, 1_000_000, 1_000_000, () -> false);
+        assertExactFileListParity(serial, fallback);
+        assertThat("expected repeated probe token to be detected", repeatedProbeCalls.get(), greaterThan(0));
+        assertThat("expected fallback to serial pagination", pageCalls.get(), greaterThan(2));
+    }
+
     private static void assertExactFileListParity(FileList expected, FileList actual) {
         assertEquals("file count mismatch", expected.fileCount(), actual.fileCount());
         assertEquals("FileSetFingerprint mismatch", expected.fileSetFingerprint(), actual.fileSetFingerprint());

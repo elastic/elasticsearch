@@ -37,7 +37,10 @@ public final class LoadAllFromLoad {
         "unmapped-load.loadForkEvalSameNameAsInSubqueryUnmappedField",
         "unmapped-load.loadSubqueryJoinInOneForkBranch",
         "unmapped-load.loadSubquerySortRefInOneBranchTrailingWildcardKeepSurfacesUnmapped",
-        "unmapped-load.loadUnmappedFieldInOneSubqueryBranchNoOuterKeep"
+        "unmapped-load.loadUnmappedFieldInOneSubqueryBranchNoOuterKeep",
+        // LOAD_ALL also loads [attributes] in the index that does not map it, and warns that it is null there: see the LOAD_ALL
+        // version next to it
+        "views.loadViewAnswersTheColumnOfASiblingFromItsMap"
     );
 
     /** Tests of a command that {@code LOAD_ALL} doesn't support yet. */

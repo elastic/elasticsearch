@@ -218,6 +218,7 @@ f2         | null
 // TODO: the result should have no column [attributes.host]. Only the subquery names it, where it is the keyword of
 // [flattened_paths_keyword], and the subquery does not output it. The column in the result is the key of the main index.
 keyOnlyNamedInAFromSubquery
+skip_flattened_rewrite: keyword_also_a_flattened_key
 required_capability: flattened_key_reads
 required_capability: subquery_in_from_command
 
@@ -271,6 +272,7 @@ f2         | "{""host"":""c""}"   | c
 // TODO: the result should have no column [attributes.host]. Only the subquery of the IN names it, where it is the keyword of
 // [flattened_paths_keyword].
 keyOnlyNamedInAnInSubqueryOnAnotherIndex
+skip_flattened_rewrite: keyword_also_a_flattened_key
 required_capability: flattened_key_reads
 required_capability: where_in_subquery_without_view
 

@@ -923,11 +923,11 @@ public class KeyRangeListingTests extends ESTestCase {
         assertThat("expected parallel range fan-out after probes", fanOutCalls.get(), greaterThan(0));
         assertTrue(
             "expected split-position probe round to retry empty page: " + retriedBounds,
-            retriedBounds.stream().anyMatch(b -> b.length() > 7)
+            retriedBounds.contains("mlhd/0002") && retriedBounds.stream().anyMatch(b -> b.length() < 9)
         );
         assertTrue(
             "expected upper-anchor probe round to retry empty page: " + retriedBounds,
-            retriedBounds.stream().anyMatch(b -> b.length() == 7 && b.compareTo("mlhd/02") > 0)
+            retriedBounds.stream().anyMatch(b -> b.length() == 9 && b.compareTo("mlhd/0002") > 0)
         );
     }
 

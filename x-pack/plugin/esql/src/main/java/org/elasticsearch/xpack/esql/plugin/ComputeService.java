@@ -991,9 +991,7 @@ public class ComputeService {
         TransportVersion plannedFor
     ) {
         String extDist = pragmas.externalDistribution();
-        if ("".equals(extDist) == false
-            && "adaptive".equals(extDist) == false
-            && ADAPTIVE_AFFINITY_DISTRIBUTION.equals(extDist) == false) {
+        if ("".equals(extDist) == false && "adaptive".equals(extDist) == false && ADAPTIVE_AFFINITY_DISTRIBUTION.equals(extDist) == false) {
             return false;
         }
         if (pragmas.externalPagedReducers() == false

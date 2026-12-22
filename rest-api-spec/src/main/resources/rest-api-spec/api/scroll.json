@@ -1,7 +1,7 @@
 {
   "scroll": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-scroll",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-scroll",
       "description": "Run a scrolling search"
     },
     "stability": "stable",

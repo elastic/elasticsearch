@@ -593,7 +593,7 @@ public class IpFieldMapper extends FieldMapper {
                 // Field does not exist on this shard.
                 return null;
             }
-            BytesRef searchBytes = searchAfter == null ? null : new BytesRef(InetAddressPoint.encode(InetAddress.getByName(searchAfter)));
+            BytesRef searchBytes = searchAfter == null ? null : new BytesRef(InetAddressPoint.encode(InetAddresses.forString(searchAfter)));
             CompiledAutomaton prefixAutomaton = buildIpPrefixAutomaton(prefix);
 
             if (prefixAutomaton.type == CompiledAutomaton.AUTOMATON_TYPE.ALL) {

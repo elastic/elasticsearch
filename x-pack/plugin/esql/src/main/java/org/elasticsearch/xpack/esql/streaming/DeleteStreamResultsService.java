@@ -77,8 +77,8 @@ public class DeleteStreamResultsService {
      *                    has no stream task here is tombstoned, and so is one whose writer is not done when the wait for it gives up.
      *                    For a stream that nothing writes any more: its writer failed, or its node has left or restarted.
      * @param listener    gets {@link AcknowledgedResponse#TRUE}. It fails with a {@code 404} if the stream is not stored or has
-     *                    expired, unless this delete cancelled its stream task: stopping the stream is then acknowledged. It fails
-     *                    with a {@code 409} if the stream may still be written.
+     *                    expired, unless this delete cancelled its stream task and the writer is done: stopping the stream is then
+     *                    acknowledged. It fails with a {@code 409} if the stream may still be written.
      */
     public void delete(StreamId streamId, boolean forceDelete, ActionListener<AcknowledgedResponse> listener) {
         final String id = streamId.encoded();
@@ -95,22 +95,25 @@ public class DeleteStreamResultsService {
         }
         // The writer is waited for even if the cancel did nothing: a stream task that just ended may still be storing its final status.
         SubscribableListener.<Boolean>newForked(l -> cancelService.cancel(task, l))
-            .<Boolean>andThen((l, cancelled) -> waitForWriter(id, task, forceDelete, l.map(ignored -> cancelled)))
+            // Stopped: the stream task was cancelled and its writer is done, so nothing more is stored for the stream.
+            .<Boolean>andThen((l, cancelled) -> waitForWriter(id, task, forceDelete, l.map(writerDone -> cancelled && writerDone)))
             // With force: nothing writes the stream once its writer is done, so one that a failed writer left RUNNING is tombstoned. So
             // is one whose writer was not done when a forced delete gave up waiting.
-            .<AcknowledgedResponse>andThen((l, cancelled) -> deleteStoredStream(id, true, cancelled, l))
+            .<AcknowledgedResponse>andThen((l, stopped) -> deleteStoredStream(id, true, stopped, l))
             .addListener(answer);
     }
 
     /**
      * @param forceDelete go on when the wait gives up, instead of failing with a {@code 409}: the stream is then tombstoned, and what
      *                    its writer still stores is left for the reaper
+     * @param listener    gets whether the writer is done, or was never started. It gets {@code false} when a forced delete gave up
+     *                    waiting.
      */
-    private void waitForWriter(String id, EsqlStreamQueryRequestTask task, boolean forceDelete, ActionListener<Void> listener) {
+    private void waitForWriter(String id, EsqlStreamQueryRequestTask task, boolean forceDelete, ActionListener<Boolean> listener) {
         // null: no writer was started, and none will be, see EsqlStreamQueryRequestTask#writerCompletion
         final SubscribableListener<Void> writerCompletion = task.writerCompletion();
         if (writerCompletion == null) {
-            listener.onResponse(null);
+            listener.onResponse(true);
             return;
         }
         // Only the final status has the number of pages: a delete before it could only tombstone the stream and leave its pages.
@@ -124,7 +127,7 @@ public class DeleteStreamResultsService {
                 threadPool.getThreadContext().newRestorableContext(false),
                 listener.delegateResponse((l, e) -> {
                     if (forceDelete) {
-                        l.onResponse(null);
+                        l.onResponse(false);
                     } else {
                         l.onFailure(
                             new ElasticsearchStatusException(
@@ -135,20 +138,21 @@ public class DeleteStreamResultsService {
                             )
                         );
                     }
-                })
+                }).<Void>map(ignored -> true)
             )
         );
     }
 
     /**
-     * @param force     tombstone the stream if it is {@code RUNNING}, instead of failing with a {@code 409}
-     * @param cancelled this delete cancelled the stream task
+     * @param force   tombstone the stream if it is {@code RUNNING}, instead of failing with a {@code 409}
+     * @param stopped this delete cancelled the stream task, and the writer of the stream is done
      */
-    private void deleteStoredStream(String id, boolean force, boolean cancelled, ActionListener<AcknowledgedResponse> listener) {
+    private void deleteStoredStream(String id, boolean force, boolean stopped, ActionListener<AcknowledgedResponse> listener) {
         deleter.delete(id, force, listener.delegateFailureAndWrap((l, deleted) -> {
             // Not deleted: the stream is not stored, has expired, or another delete got there first. After a cancel that is no failure,
-            // as stopping the stream is what the caller asked for.
-            if (deleted || cancelled) {
+            // as stopping the stream is what the caller asked for. Unless the writer is not done: its first write may still arrive and
+            // make the stream readable, so the delete is not acknowledged and can be repeated.
+            if (deleted || stopped) {
                 l.onResponse(AcknowledgedResponse.TRUE);
             } else {
                 l.onFailure(new ResourceNotFoundException(id));

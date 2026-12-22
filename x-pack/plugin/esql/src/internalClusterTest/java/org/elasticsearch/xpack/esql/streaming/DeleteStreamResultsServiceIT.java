@@ -275,6 +275,20 @@ public class DeleteStreamResultsServiceIT extends AbstractEsqlIntegTestCase {
         assertDeleteIsNotFound(id);
     }
 
+    public void testForcedDeleteIsNotFoundWhenTheWaitGivesUpBeforeTheStreamIsStored() {
+        EsqlStreamQueryRequestTask task = registerStreamTask();
+        String id = task.streamId().encoded();
+        // The first write of the writer is still pending when the wait gives up: there is nothing to tombstone yet.
+        startWriter(task);
+        DeleteStreamResultsService service = service(client(nodeName), SHORT_WAIT);
+        assertNotFound(id, safeAwaitFailure(AcknowledgedResponse.class, l -> service.delete(task.streamId(), true, l)));
+        assertThat(task.isCancelled(), is(true));
+        // The write arrives late and the stream is readable. The delete was not acknowledged, and repeating it tombstones the stream.
+        indexMetadata(started(task.streamId()));
+        assertThat(delete(service(client(nodeName)), id, true), is(AcknowledgedResponse.TRUE));
+        assertTombstoned(id);
+    }
+
     public void testDeleteContinuesInTheContextOfTheCallerAfterTheWriterFinished() throws Exception {
         EsqlStreamQueryRequestTask task = registerStreamTask();
         String id = storeStream(task, 1, null);

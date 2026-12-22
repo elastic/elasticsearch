@@ -139,7 +139,7 @@ public class NodeSearchLoadCalculatorTests extends ESTestCase {
             buildSearchCopy(indexMetadata, 0, node1Name, STARTED),
             buildSearchCopy(indexMetadata, 0, node2Name, STARTED)
         );
-        final Map<String, NodeSearchLoadCalculator.NodeLoad> nodeLoads = calculator(allocation).calculate();
+        final Map<String, NodeSearchLoadCalculator.NodeLoad> nodeLoads = createCalculator(allocation).calculate();
 
         // The hosting node has no measurement of its own, so it is charged the cached per-replica share
         final SearchCopyDemand share = allocation.searchCopyDemandResolver().perReplicaDemand(shardId);
@@ -204,7 +204,7 @@ public class NodeSearchLoadCalculatorTests extends ESTestCase {
             buildSearchCopy(indexMetadata, 0, hostingNodeName, STARTED),
             buildSearchCopy(indexMetadata, 0, otherHostingNodeName, STARTED)
         );
-        final NodeSearchLoadCalculator.IncrementalRoutingNodeSearchLoadCalculation calculation = incremental(allocation);
+        final NodeSearchLoadCalculator.IncrementalRoutingNodeSearchLoadCalculation calculation = createIncrementalCalculation(allocation);
         final Map<String, NodeSearchLoadCalculator.NodeLoad> before = calculation.calculation();
 
         final ShardRouting newCopy = buildSearchCopy(indexMetadata, 0, newNodeName, INITIALIZING);
@@ -241,7 +241,7 @@ public class NodeSearchLoadCalculatorTests extends ESTestCase {
             buildPrimary(indexMetadata, 0, primaryNodeName),
             buildSearchCopy(indexMetadata, 0, nodeName, STARTED)
         );
-        final Map<String, NodeSearchLoadCalculator.NodeLoad> nodeLoads = calculator(allocation).calculate();
+        final Map<String, NodeSearchLoadCalculator.NodeLoad> nodeLoads = createCalculator(allocation).calculate();
 
         final SearchCopyDemand share = allocation.searchCopyDemandResolver().perReplicaDemand(shardId);
         assertThat(share, equalTo(new SearchCopyDemand(0d, 0d)));
@@ -281,7 +281,7 @@ public class NodeSearchLoadCalculatorTests extends ESTestCase {
         final SearchCopyDemand share = allocation.searchCopyDemandResolver().perReplicaDemand(shardId);
         assertThat(share, equalTo(new SearchCopyDemand(0d, 0d)));
         assertThat(allocation.searchCopyDemandResolver().perReplicaDemand(shardId), sameInstance(share));
-        final Map<String, NodeSearchLoadCalculator.NodeLoad> nodeLoads = calculator(allocation).calculate();
+        final Map<String, NodeSearchLoadCalculator.NodeLoad> nodeLoads = createCalculator(allocation).calculate();
 
         final NodeSearchLoadCalculator.NodeLoad hostingNodeLoad = nodeLoads.get(hostingNodeName);
         assertThat(hostingNodeLoad.cpuCharge(), equalTo(0d));
@@ -365,7 +365,7 @@ public class NodeSearchLoadCalculatorTests extends ESTestCase {
             buildPrimary(indexMetadata, 0, primaryNodeName),
             sourceCopy
         );
-        final NodeSearchLoadCalculator.IncrementalRoutingNodeSearchLoadCalculation calculation = incremental(allocation);
+        final NodeSearchLoadCalculator.IncrementalRoutingNodeSearchLoadCalculation calculation = createIncrementalCalculation(allocation);
 
         calculation.onShardStarted(
             sourceCopy.relocate(targetNodeName, randomLongBetween(0, 1_000), RecoveryPriority.RELOCATION_CAN_REMAIN_NO)
@@ -395,7 +395,7 @@ public class NodeSearchLoadCalculatorTests extends ESTestCase {
         final ShardRouting moved = buildSearchCopy(twoCopies, 1, sharedNode, STARTED);
         final SearchCopyDemand stayedDemand = new SearchCopyDemand(2d, 2d);
         final SearchCopyDemand movedDemand = new SearchCopyDemand(1d, 1d);
-        final NodeSearchLoadCalculator.IncrementalRoutingNodeSearchLoadCalculation oneOfTwo = incremental(
+        final NodeSearchLoadCalculator.IncrementalRoutingNodeSearchLoadCalculation oneOfTwo = createIncrementalCalculation(
             allocation(
                 Map.of(
                     new ClusterInfo.NodeAndShard(sharedNode, stayed.shardId()),
@@ -427,7 +427,7 @@ public class NodeSearchLoadCalculatorTests extends ESTestCase {
         final ShardId remainingShardId = new ShardId(indexMetadata.getIndex(), 2);
         final ShardRouting firstCopy = buildSearchCopy(indexMetadata, 0, nodeName, STARTED);
         final ShardRouting secondCopy = buildSearchCopy(indexMetadata, 1, nodeName, STARTED);
-        final NodeSearchLoadCalculator.IncrementalRoutingNodeSearchLoadCalculation calculation = incremental(
+        final NodeSearchLoadCalculator.IncrementalRoutingNodeSearchLoadCalculation calculation = createIncrementalCalculation(
             allocation(
                 Map.of(
                     new ClusterInfo.NodeAndShard(nodeName, firstShardId),
@@ -603,10 +603,10 @@ public class NodeSearchLoadCalculatorTests extends ESTestCase {
         ShardRouting... shards
     ) {
         assert replicas == index.getNumberOfReplicas();
-        return calculator(allocation(demands, capacities, perShardDemands, index, shards)).calculate();
+        return createCalculator(allocation(demands, capacities, perShardDemands, index, shards)).calculate();
     }
 
-    private static NodeSearchLoadCalculator calculator(RoutingAllocation allocation) {
+    private static NodeSearchLoadCalculator createCalculator(RoutingAllocation allocation) {
         return new NodeSearchLoadCalculator(
             allocation.routingNodes(),
             allocation.clusterInfo().getNodeSearchCapacities(),
@@ -614,7 +614,9 @@ public class NodeSearchLoadCalculatorTests extends ESTestCase {
         );
     }
 
-    private static NodeSearchLoadCalculator.IncrementalRoutingNodeSearchLoadCalculation incremental(RoutingAllocation allocation) {
+    private static NodeSearchLoadCalculator.IncrementalRoutingNodeSearchLoadCalculation createIncrementalCalculation(
+        RoutingAllocation allocation
+    ) {
         return new NodeSearchLoadCalculator.IncrementalRoutingNodeSearchLoadCalculation(
             allocation.routingNodes(),
             allocation.clusterInfo().getNodeSearchCapacities(),

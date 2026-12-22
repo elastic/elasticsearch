@@ -16,6 +16,7 @@ import org.elasticsearch.xpack.esql.core.expression.DatasetNestedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 
@@ -119,7 +120,7 @@ public class NestedExpandSerializationTests extends AbstractLogicalPlanSerializa
     public static NestedExpand analyzedExpand(String query) {
         assumeTrue("NESTED_EXPAND needs the nested feature flag", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
         List<NestedExpand> found = new ArrayList<>();
-        nestedAnalyzer(NestedExpand.VERSION).query(query).forEachDown(NestedExpand.class, found::add);
+        nestedAnalyzer(DataType.DataTypesTransportVersions.ESQL_NESTED_DATA_TYPE).query(query).forEachDown(NestedExpand.class, found::add);
         return found.getFirst();
     }
 

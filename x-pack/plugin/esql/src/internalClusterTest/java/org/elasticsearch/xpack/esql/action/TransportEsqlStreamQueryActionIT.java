@@ -32,7 +32,6 @@ import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.DriverSleeps;
 import org.elasticsearch.compute.operator.DriverStatus;
 import org.elasticsearch.compute.operator.DriverTaskRunner;
-import org.elasticsearch.compute.operator.StreamFooter;
 import org.elasticsearch.core.RestApiVersion;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.IndexNotFoundException;
@@ -375,7 +374,7 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
             public void onComplete(StreamFooter footer) {}
 
             @Override
-            public void onError(StreamFooter footer, Throwable throwable) {}
+            public void onError(StreamFooter footer, Exception e) {}
         };
         EsqlQueryRequest request = EsqlQueryRequest.syncEsqlQueryRequest("FROM " + SOURCE_INDEX + " | LIMIT " + docCount)
             .pragmas(new QueryPragmas(Settings.builder().put(QueryPragmas.PAGE_SIZE.getKey(), 10).build()));
@@ -392,7 +391,7 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
 
     public void testConsumerFailureAfterTheQueryFinishedFailsTheAction() throws Exception {
         AtomicReference<EsqlStreamSubscription> subscriptionRef = new AtomicReference<>();
-        AtomicReference<Throwable> streamError = new AtomicReference<>();
+        AtomicReference<Exception> streamError = new AtomicReference<>();
         AtomicReference<StreamFooter> errorFooter = new AtomicReference<>();
         CountDownLatch firstPage = new CountDownLatch(1);
         var consumer = new EsqlStreamListener() {
@@ -412,9 +411,9 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
             public void onComplete(StreamFooter footer) {}
 
             @Override
-            public void onError(StreamFooter footer, Throwable throwable) {
+            public void onError(StreamFooter footer, Exception e) {
                 errorFooter.set(footer);
-                streamError.set(throwable);
+                streamError.set(e);
             }
         };
         long tookBefore = tookCount();
@@ -436,7 +435,7 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
     }
 
     public void testCancellationAfterTheQueryFinishedFailsTheAction() throws Exception {
-        AtomicReference<Throwable> streamError = new AtomicReference<>();
+        AtomicReference<Exception> streamError = new AtomicReference<>();
         CountDownLatch firstPage = new CountDownLatch(1);
         CountDownLatch errored = new CountDownLatch(1);
         var consumer = new EsqlStreamListener() {
@@ -455,8 +454,8 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
             public void onComplete(StreamFooter footer) {}
 
             @Override
-            public void onError(StreamFooter footer, Throwable throwable) {
-                streamError.set(throwable);
+            public void onError(StreamFooter footer, Exception e) {
+                streamError.set(e);
                 errored.countDown();
             }
         };
@@ -505,7 +504,7 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
             }
 
             @Override
-            public void onError(StreamFooter footer, Throwable throwable) {}
+            public void onError(StreamFooter footer, Exception e) {}
         };
         EsqlQueryRequest request = EsqlQueryRequest.syncEsqlQueryRequest("FROM " + SOURCE_INDEX + " | LIMIT " + docCount)
             .pragmas(new QueryPragmas(Settings.builder().put(QueryPragmas.PAGE_SIZE.getKey(), 10).build()));

@@ -72,10 +72,9 @@ import java.util.stream.Collectors;
  * In a time-series query, the rows of the approximated aggregate are time series, produced by a sampled
  * time-series aggregate ({@link SampledTimeSeriesAggregateExec}) below it. That one is replaced by a regular
  * time-series aggregate, and whole time series are sampled instead of rows, with the probability and seed of the
- * sampled time-series aggregate. The approximated aggregate has the same probability, and corrects for the sampling
- * of time series:
+ * approximated aggregate, which corrects for the sampling of time series:
  * <pre>
- * {@code TS data | commands | SAMPLED_TS_STATS[prob, seed] ts_aggs | commands | SAMPLED_STATS[prob] aggs}
+ * {@code TS data | commands | SAMPLED_TS_STATS ts_aggs | commands | SAMPLED_STATS[prob, seed] aggs}
  * </pre>
  * is transformed into:
  * <pre>
@@ -112,7 +111,7 @@ public class ReplaceSampledStatsBySampleAndStats extends PhysicalOptimizerRules.
 
         registerApproximatedApplied.run();
 
-        PhysicalPlan child = addSample(plan.child(), plan.sampleProbability(), null, null);
+        PhysicalPlan child = addSample(plan.child(), plan.sampleProbability(), plan.seed(), null);
 
         List<Alias> sampleCorrections = new ArrayList<>();
         List<Attribute> intermediateAttributes;
@@ -152,25 +151,20 @@ public class ReplaceSampledStatsBySampleAndStats extends PhysicalOptimizerRules.
     /**
      * Adds sampling in the appropriate place(s): {@code SAMPLE} to sample rows, or
      * {@code WHERE TSID_HASH(_tsid, seed) < prob} to sample whole time series (see {@link #tsidSample}). A sampled
-     * time-series aggregate is replaced by a regular one, and below it, whole time series are sampled with its sample
-     * probability and seed.
+     * time-series aggregate is replaced by a regular one, and below it, whole time series are sampled with the sample
+     * probability and the seed.
      *
      * @param plan the plan to add sampling to
-     * @param sampleProbability the probability to sample with; a sampled time-series aggregate has the same one
-     * @param seed the seed of {@code TSID_HASH} to sample time series with, or {@code null} to sample rows
+     * @param sampleProbability the probability to sample rows or whole time series with
+     * @param seed the seed of {@code TSID_HASH} to sample time series with
      * @param tsid the {@code _tsid} to sample time series by, or {@code null} to sample rows
      */
-    private PhysicalPlan addSample(PhysicalPlan plan, Expression sampleProbability, @Nullable Expression seed, @Nullable Attribute tsid) {
-        assert (seed == null) == (tsid == null) : "seed and tsid must both be set to sample time series";
+    private PhysicalPlan addSample(PhysicalPlan plan, Expression sampleProbability, long seed, @Nullable Attribute tsid) {
         return switch (plan) {
             case SampledTimeSeriesAggregateExec tsAgg -> {
-                assert sampleProbability.equals(tsAgg.sampleProbability())
-                    : "aggregate and time-series aggregate with different sample probabilities";
-                Expression tsAggSeed = Literal.fromLong(Source.EMPTY, tsAgg.seed());
                 // The data node phase of a time-series aggregate samples the same time series as its coordinator phase.
-                assert tsid == null || (tsid.equals(tsAgg.tsid()) && seed.equals(tsAggSeed))
-                    : "time-series aggregate phases that sample different time series";
-                yield tsAgg.withoutSampling().replaceChild(addSample(tsAgg.child(), tsAgg.sampleProbability(), tsAggSeed, tsAgg.tsid()));
+                assert tsid == null || tsid.equals(tsAgg.tsid()) : "time-series aggregate phases that sample different time series";
+                yield tsAgg.withoutSampling().replaceChild(addSample(tsAgg.child(), sampleProbability, seed, tsAgg.tsid()));
             }
             // A time-series aggregate below a sampled aggregate is always sampled (see ApproximationPlan).
             case TimeSeriesAggregateExec ignored -> throw new IllegalStateException("time-series aggregate isn't sampled");
@@ -192,17 +186,12 @@ public class ReplaceSampledStatsBySampleAndStats extends PhysicalOptimizerRules.
         };
     }
 
-    private LogicalPlan addSample(LogicalPlan plan, Expression sampleProbability, @Nullable Expression seed, @Nullable Attribute tsid) {
-        assert (seed == null) == (tsid == null) : "seed and tsid must both be set to sample time series";
+    private LogicalPlan addSample(LogicalPlan plan, Expression sampleProbability, long seed, @Nullable Attribute tsid) {
         return switch (plan) {
             case SampledTimeSeriesAggregate tsAgg -> {
-                assert sampleProbability.equals(tsAgg.sampleProbability())
-                    : "aggregate and time-series aggregate with different sample probabilities";
-                Expression tsAggSeed = Literal.fromLong(Source.EMPTY, tsAgg.seed());
                 // The data node phase of a time-series aggregate samples the same time series as its coordinator phase.
-                assert tsid == null || (tsid.equals(tsAgg.tsid()) && seed.equals(tsAggSeed))
-                    : "time-series aggregate phases that sample different time series";
-                yield tsAgg.withoutSampling().replaceChild(addSample(tsAgg.child(), tsAgg.sampleProbability(), tsAggSeed, tsAgg.tsid()));
+                assert tsid == null || tsid.equals(tsAgg.tsid()) : "time-series aggregate phases that sample different time series";
+                yield tsAgg.withoutSampling().replaceChild(addSample(tsAgg.child(), sampleProbability, seed, tsAgg.tsid()));
             }
             // A time-series aggregate below a sampled aggregate is always sampled (see ApproximationPlan).
             case TimeSeriesAggregate ignored -> throw new IllegalStateException("time-series aggregate isn't sampled");
@@ -219,8 +208,8 @@ public class ReplaceSampledStatsBySampleAndStats extends PhysicalOptimizerRules.
     /**
      * Returns the filter condition to sample (full) time series with the given probability.
      */
-    private static Expression tsidSample(Attribute tsid, Expression sampleProbability, Expression seed) {
-        return new LessThan(Source.EMPTY, new TsidHash(Source.EMPTY, tsid, seed), sampleProbability);
+    private static Expression tsidSample(Attribute tsid, Expression sampleProbability, long seed) {
+        return new LessThan(Source.EMPTY, new TsidHash(Source.EMPTY, tsid, Literal.fromLong(Source.EMPTY, seed)), sampleProbability);
     }
 
     private List<Attribute> correctIntermediateAttributes(SampledAggregateExec plan, List<Alias> sampleCorrections) {

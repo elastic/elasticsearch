@@ -1,7 +1,7 @@
 {
   "indices.put_template": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-put-template",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-put-template",
       "description": "Create or update a legacy index template"
     },
     "stability": "stable",

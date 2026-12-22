@@ -1,7 +1,7 @@
 {
   "simulate.ingest": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-simulate-ingest",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-simulate-ingest",
       "description": "Simulate data ingestion"
     },
     "stability": "experimental",

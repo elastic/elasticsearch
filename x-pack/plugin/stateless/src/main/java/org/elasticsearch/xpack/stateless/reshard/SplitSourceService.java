@@ -13,6 +13,7 @@ import org.apache.lucene.store.AlreadyClosedException;
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionResponse;
+import org.elasticsearch.action.NoShardAvailableActionException;
 import org.elasticsearch.action.admin.cluster.state.AwaitClusterStateVersionAppliedRequest;
 import org.elasticsearch.action.admin.cluster.state.TransportAwaitClusterStateVersionAppliedAction;
 import org.elasticsearch.action.support.SubscribableListener;
@@ -23,6 +24,7 @@ import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.IndexReshardingMetadata;
 import org.elasticsearch.cluster.metadata.IndexReshardingState;
 import org.elasticsearch.cluster.node.DiscoveryNode;
+import org.elasticsearch.cluster.routing.RecoveryPriority;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
@@ -36,6 +38,7 @@ import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.index.engine.Engine;
 import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.index.shard.IndexShardNotStartedException;
+import org.elasticsearch.index.shard.IndexShardRelocatedException;
 import org.elasticsearch.index.shard.IndexShardState;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.indices.IndicesService;
@@ -61,6 +64,7 @@ import java.util.function.LongConsumer;
 import java.util.function.LongSupplier;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
 import static org.elasticsearch.core.Strings.format;
@@ -269,7 +273,9 @@ public class SplitSourceService {
             );
             logger.info(message);
 
-            throw new StaleSplitRequestException(message);
+            // This is retryable - the target shard can resolve the new primary term and retry.
+            // As such we return a retryable error (as determined by `TransportActions#isShardNotAvailableException`).
+            throw new NoShardAvailableActionException(sourceShardId, message);
         }
 
         // We keep the invariant that targetPrimaryTerm >= sourcePrimaryTerm because this is required for data copying to work.
@@ -316,18 +322,22 @@ public class SplitSourceService {
             // The source shard is currently handling a split request. This can occur if the target shard failed and is recovering or was
             // relocated. The new target shard instance will repeatedly fail recovery until the current split request completes.
             if (targetPrimaryTerm >= currentSplit.targetPrimaryTerm) {
-                // Cancel current split request as it is likely stale
-                taskManager.cancelTaskAndDescendants(currentSplit.task, "stale split request", false, ActionListener.noop());
+                if (currentSplit.setUncancellable()) {
+                    // Cancel current split request as it is likely stale.
+                    taskManager.cancelTaskAndDescendants(currentSplit.task, "stale split request", false, ActionListener.noop());
+                }
             }
             String message = String.format(
                 Locale.ROOT,
-                "Split [%s -> %s]. Source shard is already setting up target shard. Failing the request.",
+                "Split [%s -> %s]. There is a split in progress already (possibly being cancelled).",
                 sourceShardId,
                 targetShardId
             );
             logger.error(message);
 
-            throw new IllegalStateException(message);
+            // This is retryable so we need an exception that would be retried by the target.
+            // We don't want to introduce a new exception type just for this case and `NoShardAvailableActionException` is fairly generic.
+            throw new NoShardAvailableActionException(sourceShardId, message);
         }
 
         if (sourceShard.isRelocatedPrimary()) {
@@ -339,7 +349,7 @@ public class SplitSourceService {
             );
             logger.info(message);
 
-            throw new StaleSplitRequestException(message);
+            throw new IndexShardRelocatedException(sourceShardId, message);
         }
 
         final var abortSplit = new AtomicReference<Runnable>();
@@ -368,7 +378,21 @@ public class SplitSourceService {
                     }
                     shardsPreparingForHandoff.remove(sourceShard.shardId(), sourceShard);
                     activeTargetRequests.remove(sourceShard);
-                    l.onFailure(e);
+
+                    // If this split was cancelled during preparation and before acquiring permits
+                    // (before `currentSplit.setUncancellable()`) it can be retried by the target shard,
+                    // and we return a retryable exception.
+                    if (e instanceof TaskCancelledException) {
+                        String message = String.format(
+                            Locale.ROOT,
+                            "Split [%s -> %s]. Split was cancelled on the source shard.",
+                            sourceShardId,
+                            targetShardId
+                        );
+                        l.onFailure(new NoShardAvailableActionException(sourceShardId, message));
+                    } else {
+                        l.onFailure(e);
+                    }
                 })
             );
     }
@@ -470,10 +494,10 @@ public class SplitSourceService {
 
     /**
      * Throttles handoff for offline warming of the search shards, only allow {@link #RESHARD_SPLIT_MAX_CONCURRENT_HANDOFF_PERCENTAGE} of
-     * the split's target shards to be in or preparing for state HANDOFF. This is best-effort and can be exceeded, since shards waiting on
-     * the same cluster state all proceed, a shard stops counting as preparing after its second flush before its target reaches HANDOFF,
-     * and {@link #shardsPreparingForHandoff} is local to each node.
-     * Proceeds after a 1 hour timeout and fails if the task is cancelled.
+     * the split's target shards to be in or preparing for state HANDOFF. Only targets that are active or initializing for the first time
+     * are considered. This is best-effort and can be exceeded, since shards waiting on the same cluster state all proceed, a shard stops
+     * counting as preparing after its second flush before its target reaches HANDOFF, and {@link #shardsPreparingForHandoff} is local to
+     * each node. Proceeds after a 1 hour timeout and fails if the task is cancelled.
      */
     void awaitHandoffSlot(CancellableTask task, ActionListener<Void> listener, ShardId targetShardId) {
         final var threadPool = clusterService.threadPool();
@@ -518,7 +542,26 @@ public class SplitSourceService {
                 .stream()
                 .filter(shardId -> shardId.getIndex().equals(targetShardId.getIndex()))
                 .count();
-            long handoffCount = split.targetStates().filter(s -> s == IndexReshardingState.Split.TargetShardState.HANDOFF).count();
+            // A target in HANDOFF that is recovering again (e.g. after a failure) must not hold a slot since it may be queued behind a
+            // recovery waiting for a slot. Only count targets that are active or initializing for the first time after HANDOFF, which keep
+            // the original recovery priority.
+            var indexRoutingTable = state.routingTable(state.metadata().projectFor(targetShardId.getIndex()).id())
+                .index(targetShardId.getIndex());
+            if (indexRoutingTable == null) {
+                return true;
+            }
+            long handoffCount = IntStream.range(split.shardCountBefore(), split.shardCountAfter())
+                .filter(shardId -> split.getTargetShardState(shardId) == IndexReshardingState.Split.TargetShardState.HANDOFF)
+                .filter(shardId -> {
+                    var shardRoutingTable = indexRoutingTable.shard(shardId);
+                    if (shardRoutingTable == null) {
+                        return false;
+                    }
+                    var primary = shardRoutingTable.primaryShard();
+                    return primary.active()
+                        || (primary.initializing() && primary.recoveryPriority() == RecoveryPriority.UNASSIGNED_RESHARD_SPLIT_TARGET);
+                })
+                .count();
             long maxConcurrentHandoffs = Math.max(1, (long) (totalTargetShards * maxConcurrentHandoffPercentage / 100.0));
             return preHandoffCount + handoffCount < maxConcurrentHandoffs;
         }, TimeValue.timeValueHours(1), logger);
@@ -1018,15 +1061,23 @@ public class SplitSourceService {
                     monitorTargetShardsState();
                 }
                 case State.TargetShardsDone ignored -> {
-                    /// This code already runs on generic thread pool.
-                    /// We use `scheduleUnlessShuttingDown` just to implement a delay.
-                    /// See [RESHARD_SPLIT_DELETE_UNOWNED_GRACE_PERIOD] for the explanation of this delay.
-                    clusterService.threadPool()
-                        .scheduleUnlessShuttingDown(
-                            deleteUnownedDelay,
-                            clusterService.threadPool().generic(),
-                            this::changeStateToReadyForCleanup
-                        );
+                    var currentSplit = getSplit(clusterService.state(), indexShard.shardId().getIndex());
+                    var shardNum = indexShard.shardId().id();
+                    if (currentSplit != null
+                        && currentSplit.sourceStateAtLeast(shardNum, IndexReshardingState.Split.SourceShardState.READY_FOR_CLEANUP)) {
+                        // A previous instance of this shard (e.g. before a relocation) already waited out the grace period.
+                        changeStateToReadyForCleanup();
+                    } else {
+                        /// This code already runs on generic thread pool.
+                        /// We use `scheduleUnlessShuttingDown` just to implement a delay.
+                        /// See [RESHARD_SPLIT_DELETE_UNOWNED_GRACE_PERIOD] for the explanation of this delay.
+                        clusterService.threadPool()
+                            .scheduleUnlessShuttingDown(
+                                deleteUnownedDelay,
+                                clusterService.threadPool().generic(),
+                                this::changeStateToReadyForCleanup
+                            );
+                    }
                 }
                 case State.ReadyForCleanup ignored -> {
                     deleteUnownedData();

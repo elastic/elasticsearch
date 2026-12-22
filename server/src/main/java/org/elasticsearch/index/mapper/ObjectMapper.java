@@ -551,6 +551,7 @@ public class ObjectMapper extends Mapper {
                     collector.merge(fullName, new PrefixProperties(null, ptBuilder.priority, null), PrefixProperties::merge);
                 }
                 if (enabled.value() == false) {
+                    // Only indices created before COLUMNAR_IGNORES_ENABLED_FALSE get here: newer ones ignore enabled:false at parse time.
                     // Capture the disabled prefix and skip all children — the entire subtree is
                     // treated as disabled at both mapping time (no leaf mappers created) and index
                     // time (resolveDynamic returns Dynamic.FALSE for any field under this prefix).
@@ -597,8 +598,9 @@ public class ObjectMapper extends Mapper {
                     "the value of [" + Mapper.SYNTHETIC_SOURCE_KEEP_PARAM + "] is [ " + sourceKeepMode.get() + " ]"
                 );
             }
-            // In strict columnar mode, enabled:false objects are allowed; the prefix is captured in
-            // enabledByPrefix and the subtree is dropped at index time (same as dynamic:false).
+            // In strict columnar mode, enabled:false objects are allowed on indices created before COLUMNAR_IGNORES_ENABLED_FALSE
+            // (newer ones ignore it at parse time); the prefix is captured in prefixProperties and the subtree is dropped at index
+            // time (same as dynamic:false).
             if (enabled.value() == false && context.isStrictColumnar() == false) {
                 throwAutoFlatteningException(
                     fullName,
@@ -760,6 +762,39 @@ public class ObjectMapper extends Mapper {
             }
         }
 
+        /**
+         * Returns whether {@code enabled: false}, on an object or in {@code prefix_properties}, must be ignored. Strict columnar modes
+         * cannot disable a subtree, so indices created on or after {@link IndexVersions#COLUMNAR_IGNORES_ENABLED_FALSE} ignore it, with a
+         * deprecation warning, and it is never stored in the mapping. Older indices keep honoring it, and the mapping they already hold.
+         */
+        static boolean ignoreEnabledFalse(MappingParserContext parserContext) {
+            return parserContext.getIndexSettings().getMode().isStrictColumnar()
+                && parserContext.indexVersionCreated().onOrAfter(IndexVersions.COLUMNAR_IGNORES_ENABLED_FALSE);
+        }
+
+        /**
+         * Returns whether {@code dynamic: false} on {@code objectName} must be ignored, warning when it is. Strict columnar modes keep
+         * unmapped fields out of {@code _source} too, so {@code dynamic: false} would silently discard them. Indices created on or after
+         * {@link IndexVersions#COLUMNAR_IGNORES_DYNAMIC_FALSE} ignore it and leave {@code dynamic} unset, so the object inherits its
+         * parent's setting, or keeps its current one on a mapping update. It is ignored rather than rejected because shared templates
+         * (OTel, APM, ...) set it and also apply to columnar indices. Older indices keep honoring it.
+         */
+        static boolean ignoreDynamicFalse(MappingParserContext parserContext, String objectName) {
+            if (parserContext.getIndexSettings().getMode().isStrictColumnar()
+                && parserContext.indexVersionCreated().onOrAfter(IndexVersions.COLUMNAR_IGNORES_DYNAMIC_FALSE)) {
+                // Fixed key so the logger deduplicates: templates and dynamic templates re-parse their mapping repeatedly.
+                deprecationLogger.warn(
+                    DeprecationCategory.MAPPINGS,
+                    "dynamic_false_ignored_in_columnar",
+                    "[dynamic: false] on object [{}] is ignored in columnar index modes, because unmapped fields can't be kept in "
+                        + "_source. The [dynamic] setting the object already has, or inherits, applies instead.",
+                    objectName
+                );
+                return true;
+            }
+            return false;
+        }
+
         @SuppressWarnings({ "unchecked", "rawtypes" })
         protected static boolean parseObjectOrDocumentTypeProperties(
             String fieldName,
@@ -781,11 +816,28 @@ public class ObjectMapper extends Mapper {
                     builder.dynamic(Dynamic.FLATTENED);
                 } else {
                     boolean dynamic = XContentMapValues.nodeBooleanValue(fieldNode, fieldName + ".dynamic");
-                    builder.dynamic(dynamic ? Dynamic.TRUE : Dynamic.FALSE);
+                    // Leaving dynamic unset keeps an ignored false out of the persisted mapping.
+                    if (dynamic || ignoreDynamicFalse(parserContext, builder.leafName()) == false) {
+                        builder.dynamic(dynamic ? Dynamic.TRUE : Dynamic.FALSE);
+                    }
                 }
                 return true;
             } else if (fieldName.equals("enabled")) {
-                builder.enabled(XContentMapValues.nodeBooleanValue(fieldNode, fieldName + ".enabled"));
+                boolean enabled = XContentMapValues.nodeBooleanValue(fieldNode, fieldName + ".enabled");
+                if (enabled == false && TypeParser.ignoreEnabledFalse(parserContext)) {
+                    // enabled:false is not supported in strict columnar modes: ignore it (so it is absent from the stored mapping)
+                    // instead of failing the index creation. Older indices keep honoring it.
+                    deprecationLogger.warn(
+                        DeprecationCategory.MAPPINGS,
+                        "columnar_enabled_false",
+                        "[enabled: false] is not supported on object [{}] in [{}] index mode and is ignored; the setting is removed"
+                            + " from the mapping",
+                        builder.leafName(),
+                        parserContext.getIndexSettings().getMode()
+                    );
+                } else {
+                    builder.enabled(enabled);
+                }
                 return true;
             } else if (fieldName.equals(STORE_ARRAY_SOURCE_PARAM)) {
                 if (parserContext.getIndexSettings().getMode().isStrictColumnar()) {

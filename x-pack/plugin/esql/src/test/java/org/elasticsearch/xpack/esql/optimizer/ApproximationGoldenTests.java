@@ -22,6 +22,7 @@ import java.util.List;
 public class ApproximationGoldenTests extends GoldenTestCase {
     private static final String ESQL_APPROXIMATION_LOOKUP_JOIN = "esql_approximation_lookup_join";
     private static final String ESQL_SUM_LONG_AS_DOUBLE = "esql_sum_long_as_double";
+    private static final String ESQL_APPROXIMATION_TIME_SERIES = "esql_approximation_time_series";
 
     @ParametersFactory(argumentFormatting = "%1$s")
     public static Iterable<Object[]> parameters() {
@@ -136,6 +137,28 @@ public class ApproximationGoldenTests extends GoldenTestCase {
               | FORK (WHERE sv <= 100 | STATS count = COUNT())
                      (WHERE sv >= 100 | STATS count = COUNT(), sum = SUM(sv))
             """, STAGES);
+    }
+
+    public void testTimeSeries() {
+        assumeTrue("needs approximation of time series", EsqlCapabilities.Cap.APPROXIMATION_TIME_SERIES.isEnabled());
+        builder("""
+            SET approximation={"rows": 10000};
+            TS many_series
+              | STATS s = SUM(RATE(requests)), a = AVG(LAST_OVER_TIME(value)) BY group, TBUCKET(1 hour)
+            """).stages(STAGES).since(ESQL_APPROXIMATION_TIME_SERIES).run();
+    }
+
+    /**
+     * Like {@link #testTimeSeries}, on a single concrete index, where the time-series aggregate runs in a single pass. It's then
+     * planned in a fragment on the data nodes as a whole, and the time series are sampled in that fragment.
+     */
+    public void testTimeSeriesSinglePass() {
+        assumeTrue("needs approximation of time series", EsqlCapabilities.Cap.APPROXIMATION_TIME_SERIES.isEnabled());
+        builder("""
+            SET approximation={"rows": 10000};
+            TS many_series
+              | STATS s = SUM(RATE(requests)), a = AVG(LAST_OVER_TIME(value)) BY group, TBUCKET(1 hour)
+            """).stages(STAGES).since(ESQL_APPROXIMATION_TIME_SERIES).singleConcreteIndex().run();
     }
 
     // Regression for local-stage pruning of _fork sort key — see PruneConstantSortKeysFromOrderBy.

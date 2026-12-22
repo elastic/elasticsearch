@@ -19,7 +19,7 @@ import org.elasticsearch.test.rest.ESRestTestCase;
 import org.elasticsearch.xpack.esql.AssertWarnings;
 import org.elasticsearch.xpack.esql.CsvTestsDataLoader;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
-import org.elasticsearch.xpack.esql.approximation.ApproximationPlan;
+import org.elasticsearch.xpack.esql.approximation.ApproximationColumns;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.BackendFixture;
 import org.elasticsearch.xpack.esql.datasources.DatasetRegistry;
@@ -122,7 +122,13 @@ public abstract class GenerativeRestTest extends ESRestTestCase implements Query
         GenerativeFeature.UNMAPPED_FIELDS_LOAD_ALL,
         Sets.union(
             UNMAPPED_FIELDS_LOAD_ERRORS,
-            Set.of("only supports the FROM, .* and subquery commands; \\[[^\\]]+\\] is not supported yet")
+            Set.of(
+                "only supports the FROM, .* and subquery commands; \\[[^\\]]+\\] is not supported yet",
+                // A wildcard DROP that matches the name "_unmapped_fields" (for example "*elds") keeps the column in the output, as
+                // DropGenerator expects, but hides that name from later commands, as it hides any unmapped name that it matches. The
+                // generator picks the column from the output, so a later command that names it fails with an unknown column.
+                "Unknown column \\[_unmapped_fields\\]"
+            )
         ),
         GenerativeFeature.PARQUET_DATASET,
         Set.of(
@@ -287,8 +293,9 @@ public abstract class GenerativeRestTest extends ESRestTestCase implements Query
         // Queries can time out in the test cluster (e.g. ip_location on non-IP values, wide
         // inline-stats schemas, CHANGE_POINT + LOOKUP JOIN). The timeout itself is a test
         // infrastructure limit; the query was valid ES|QL.
+        // The client formats the timeout with the default locale, so its digits and grouping separators vary.
         // https://github.com/elastic/elasticsearch/issues/158881
-        "\\d[\\d ,]*milliseconds timeout on connection.*"
+        "milliseconds timeout on connection"
     );
 
     /**
@@ -558,7 +565,7 @@ public abstract class GenerativeRestTest extends ESRestTestCase implements Query
         }
         List<Integer> keepIndices = new ArrayList<>();
         for (int i = 0; i < qe.outputSchema().size(); i++) {
-            if (ApproximationPlan.isApproximationColumn(qe.outputSchema().get(i).name()) == false) {
+            if (ApproximationColumns.isApproximationColumn(qe.outputSchema().get(i).name()) == false) {
                 keepIndices.add(i);
             }
         }
@@ -1868,10 +1875,16 @@ public abstract class GenerativeRestTest extends ESRestTestCase implements Query
         return originalTypes;
     }
 
+    /**
+     * Large datasets that the random queries shouldn't use, because they make the queries slow.
+     */
+    private static final Set<String> EXCLUDED_DATASETS = Set.of("few_series", "many_numbers", "many_series");
+
     protected List<String> availableIndices() throws IOException {
         List<String> indices = new ArrayList<>(
             availableDatasetsForEs(true, supportsSourceFieldMapping(), false, requiresTimeSeries(), cap -> false).stream()
                 .filter(x -> x.inferenceEndpoints().isEmpty())
+                .filter(x -> EXCLUDED_DATASETS.contains(x.indexName()) == false)
                 .map(x -> x.indexName())
                 .toList()
         );

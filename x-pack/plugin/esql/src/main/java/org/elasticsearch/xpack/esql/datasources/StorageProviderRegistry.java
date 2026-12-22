@@ -25,7 +25,9 @@ import org.elasticsearch.xpack.esql.datasources.spi.StorageProviderFactory;
 import java.io.Closeable;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -90,6 +92,12 @@ public class StorageProviderRegistry implements Closeable {
     private final RetryScheduler retryScheduler;
     @Nullable
     private final ThreadContext threadContext;
+
+    @Nullable
+    ThreadContext threadContext() {
+        return threadContext;
+    }
+
     /**
      * Gate for {@code file://} local-disk reads. Defaults to {@link LocalFileAccess#UNRESTRICTED} in
      * test-only constructors; production always goes through the seven-argument constructor via {@code DataSourceModule}.
@@ -257,6 +265,52 @@ public class StorageProviderRegistry implements Closeable {
     );
 
     /**
+     * Non-storage dataset, planning, and format options stripped before building {@link StorageProviderCache.CacheKey}
+     * so datasets sharing a {@code DataSource} reuse one client pool while security/transport keys remain intact.
+     */
+    private static final Set<String> STATIC_NON_STORAGE_KEYS;
+
+    static {
+        Set<String> keys = new HashSet<>();
+        keys.addAll(FRAMEWORK_KEYS);
+        keys.addAll(FileSourceFactory.COORDINATOR_KEYS);
+        keys.addAll(FileSourceFactory.LEGACY_VOCABULARY_KEYS);
+        keys.add(ExternalSourceResolver.DATASET_CONTEXT_KEY);
+        keys.add("compression");
+        keys.add("schema_max_fields");
+        keys.addAll(
+            Set.of(
+                "delimiter",
+                "mode",
+                "quote",
+                "escape",
+                "comment",
+                "null_value",
+                "encoding",
+                "datetime_format",
+                "max_field_size",
+                "multi_value_syntax",
+                "header_row",
+                "column_prefix",
+                "trim_spaces",
+                "skip_rows",
+                "multiline_fields",
+                "pad_short_rows",
+                "segment_size"
+            )
+        );
+        STATIC_NON_STORAGE_KEYS = Set.copyOf(keys);
+    }
+
+    private final Set<String> pluginNonStorageKeys = ConcurrentHashMap.newKeySet();
+
+    void registerNonStorageKeys(Collection<String> keys) {
+        if (keys != null && keys.isEmpty() == false) {
+            pluginNonStorageKeys.addAll(keys);
+        }
+    }
+
+    /**
      * Convenience: returns the StorageProvider only.
      * Use {@link #createProviderTrackingConsumedKeys(String, Settings, Map)} when the consumed-keys set is needed.
      */
@@ -301,14 +355,28 @@ public class StorageProviderRegistry implements Closeable {
             throw new IllegalArgumentException(FileDataSourceConfiguration.MANAGED_IDENTITY_DISABLED_MESSAGE);
         }
 
-        // Cache providers by (scheme, storageConfig) so queries with the same configuration map
-        // reuse the same cloud client and connection pool instead of constructing a new one.
-        // The cache key uses the stripped config so framework-only keys (e.g. format) don't
-        // produce spurious cache misses.
-        StorageProviderCache.CacheKey cacheKey = new StorageProviderCache.CacheKey(normalizedScheme, storageConfig);
+        // Cache providers by (scheme, effectiveConfig) so queries/datasets sharing a DataSource reuse the
+        // same cloud client and connection pool instead of fragmenting on planning/format options.
+        // When factory.configKeys() is undeclared (null), use the full storageConfig for BOTH CacheKey
+        // and factory construction (zero stripping, zero key/input mismatch) so a colliding FormatSpec
+        // option can never coalesce distinct provider inputs. When declared (including Set.of() for
+        // explicitly config-free factories), strip non-storage/format keys outside providerOwnedKeys and
+        // pass that exact stripped map to BOTH CacheKey and factory construction.
+        Set<String> providerOwnedKeys = factory.configKeys();
+        Map<String, Object> effectiveConfig = providerOwnedKeys == null
+            ? storageConfig
+            : stripNonStorageKeys(storageConfig, providerOwnedKeys);
+        if (effectiveConfig.isEmpty()) {
+            StorageProvider provider = providers.get(normalizedScheme);
+            if (provider == null) {
+                provider = createDefaultProvider(normalizedScheme);
+            }
+            return Configured.empty(provider);
+        }
+        StorageProviderCache.CacheKey cacheKey = new StorageProviderCache.CacheKey(normalizedScheme, effectiveConfig);
         try {
             return configuredProviderCache.getOrCreate(cacheKey, () -> {
-                Configured<StorageProvider> raw = factory.createTrackingConsumedKeys(settings, storageConfig);
+                Configured<StorageProvider> raw = factory.createTrackingConsumedKeys(settings, effectiveConfig);
                 return new Configured<>(
                     wrapProvider(raw.value(), normalizedScheme),
                     raw.consumedKeys(),
@@ -335,6 +403,33 @@ public class StorageProviderRegistry implements Closeable {
         Map<String, Object> filtered = new HashMap<>(config);
         FRAMEWORK_KEYS.forEach(filtered::remove);
         return filtered;
+    }
+
+    private Map<String, Object> stripNonStorageKeys(Map<String, Object> config, Set<String> providerOwnedKeys) {
+        if (config == null || config.isEmpty()) {
+            return config;
+        }
+        boolean hasStrippable = false;
+        for (String key : config.keySet()) {
+            if (isStrippableNonStorageKey(key, providerOwnedKeys)) {
+                hasStrippable = true;
+                break;
+            }
+        }
+        if (hasStrippable == false) {
+            return config;
+        }
+        Map<String, Object> filtered = new HashMap<>(config);
+        filtered.keySet().removeIf(key -> isStrippableNonStorageKey(key, providerOwnedKeys));
+        return filtered;
+    }
+
+    private boolean isStrippableNonStorageKey(String key, Set<String> providerOwnedKeys) {
+        return isNonStorageKey(key) && (providerOwnedKeys == null || providerOwnedKeys.contains(key) == false);
+    }
+
+    private boolean isNonStorageKey(String key) {
+        return STATIC_NON_STORAGE_KEYS.contains(key) || pluginNonStorageKeys.contains(key);
     }
 
     private synchronized StorageProvider createDefaultProvider(String normalizedScheme) {
@@ -393,6 +488,11 @@ public class StorageProviderRegistry implements Closeable {
             out.put(entry.getKey(), new int[] { limiter.availablePermits(), limiter.maxPermits() });
         }
         return out;
+    }
+
+    /** Test-only: total number of active pooled provider leases held on this registry. */
+    public int leasedProviderCountForTests() {
+        return configuredProviderCache.leasedCountForTests();
     }
 
     ConcurrencyLimiter limiterForScheme(String scheme) {

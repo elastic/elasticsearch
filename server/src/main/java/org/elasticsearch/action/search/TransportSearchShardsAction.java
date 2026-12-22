@@ -27,6 +27,7 @@ import org.elasticsearch.common.util.CollectionUtils;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.query.Rewriteable;
 import org.elasticsearch.injection.guice.Inject;
+import org.elasticsearch.node.ResponseCollectorService;
 import org.elasticsearch.rest.action.search.SearchResponseMetrics;
 import org.elasticsearch.search.SearchService;
 import org.elasticsearch.search.builder.SearchSourceBuilder;
@@ -42,6 +43,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.Supplier;
 
 /**
  * An internal search shards API performs the can_match phase and returns target shards of indices that might match a query.
@@ -64,6 +66,7 @@ public class TransportSearchShardsAction extends TransportAction<SearchShardsReq
     private final IndexNameExpressionResolver indexNameExpressionResolver;
     private final ThreadPool threadPool;
     private final SearchResponseMetrics searchResponseMetrics;
+    private final ResponseCollectorService responseCollectorService;
 
     @Inject
     @SuppressWarnings("this-escape")
@@ -76,7 +79,8 @@ public class TransportSearchShardsAction extends TransportAction<SearchShardsReq
         SearchTransportService searchTransportService,
         ProjectResolver projectResolver,
         IndexNameExpressionResolver indexNameExpressionResolver,
-        SearchResponseMetrics searchResponseMetrics
+        SearchResponseMetrics searchResponseMetrics,
+        ResponseCollectorService responseCollectorService
     ) {
         super(
             TYPE.name(),
@@ -107,6 +111,7 @@ public class TransportSearchShardsAction extends TransportAction<SearchShardsReq
         this.indexNameExpressionResolver = indexNameExpressionResolver;
         this.threadPool = transportService.getThreadPool();
         this.searchResponseMetrics = searchResponseMetrics;
+        this.responseCollectorService = responseCollectorService;
     }
 
     @Override
@@ -119,6 +124,24 @@ public class TransportSearchShardsAction extends TransportAction<SearchShardsReq
      * Callers must ensure that the request was properly authorized before calling this method.
      */
     public void searchShards(Task task, SearchShardsRequest searchShardsRequest, ActionListener<SearchShardsResponse> listener) {
+        searchShards(task, searchShardsRequest, responseCollectorService, searchTransportService::getPendingSearchRequests, listener);
+    }
+
+    /**
+     * Like {@link #searchShards(Task, SearchShardsRequest, ActionListener)}, but adaptive replica selection ranks the copies of
+     * each shard by {@code collector} and {@code pendingRequests} instead of by the statistics of {@code _search}. For callers
+     * whose requests to the data nodes are not {@code _search} requests, so the statistics of {@code _search} never see their load.
+     * It doesn't authorize the request either.
+     *
+     * @param pendingRequests supplies the requests in flight per node id, a copy that the ranking changes
+     */
+    public void searchShards(
+        Task task,
+        SearchShardsRequest searchShardsRequest,
+        ResponseCollectorService collector,
+        Supplier<Map<String, Long>> pendingRequests,
+        ActionListener<SearchShardsResponse> listener
+    ) {
         final long relativeStartNanos = System.nanoTime();
         SearchRequest original = new SearchRequest(searchShardsRequest.indices()).indicesOptions(searchShardsRequest.indicesOptions())
             .routing(searchShardsRequest.routing())
@@ -182,6 +205,8 @@ public class TransportSearchShardsAction extends TransportAction<SearchShardsReq
                     searchShardsRequest.clusterAlias(),
                     indicesAndAliases,
                     concreteIndexNames,
+                    collector,
+                    pendingRequests.get(),
                     false
                 );
                 if (SearchService.canRewriteToMatchNone(searchRequest.source()) == false) {

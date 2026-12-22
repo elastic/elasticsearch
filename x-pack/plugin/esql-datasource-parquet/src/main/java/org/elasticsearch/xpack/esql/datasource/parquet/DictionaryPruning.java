@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.datasource.parquet;
 
 import org.apache.parquet.column.ColumnDescriptor;
+import org.apache.parquet.column.Encoding;
 import org.apache.parquet.column.page.DictionaryPage;
 import org.apache.parquet.column.page.DictionaryPageReadStore;
 import org.apache.parquet.column.statistics.Statistics;
@@ -22,12 +23,14 @@ import org.apache.parquet.hadoop.metadata.BlockMetaData;
 import org.apache.parquet.hadoop.metadata.ColumnChunkMetaData;
 import org.apache.parquet.hadoop.metadata.ColumnPath;
 import org.apache.parquet.io.api.Binary;
-import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -35,10 +38,11 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * Chooses the dictionary pages that can still eliminate a row group, then asks parquet-mr's
- * {@link DictionaryFilter} to probe them. Pages that cannot change the answer are not read:
- * {@link DictionaryFilter} sees a constant for those leaves, and {@link #canDrop} wraps the
- * store so an unselected path returns null instead of a GET.
+ * Chooses the dictionary pages that can still eliminate a row group, then probes them. An
+ * equality or a small {@code IN} on a fixed-width numeric dictionary scans the plain page bytes.
+ * Every other shape goes to parquet-mr's {@link DictionaryFilter}. Pages that cannot change the
+ * answer are not read: the walker substitutes a constant for those leaves, and {@link #canDrop}
+ * wraps the store so an unselected path returns null instead of a GET.
  *
  * <p>A range is probed when footer min/max does not already decide it: the statistic is missing,
  * or a truncated bound still overlaps the literal. An exact numeric extreme that satisfies the
@@ -53,6 +57,18 @@ final class DictionaryPruning {
     /** Test hook. Counts dictionary pages {@link #canDrop} actually reads, per column path. */
     static final ThreadLocal<Map<String, Integer>> decodedPagesForTests = new ThreadLocal<>();
 
+    /** Test hook. When {@code true}, {@link #allMatch} proves nothing, so a test can read with the shortcut off. */
+    static final ThreadLocal<Boolean> allMatchDisabledForTests = new ThreadLocal<>();
+
+    /** Test hook. Counts plain numeric pages scanned without a {@link DictionaryFilter} set, per column path. */
+    static final ThreadLocal<Map<String, Integer>> directScansForTests = new ThreadLocal<>();
+
+    /**
+     * Largest {@code IN} set scanned as raw values. A longer set is left to {@link DictionaryFilter},
+     * which hashes the dictionary. Comparing a short literal list does not.
+     */
+    static final int DIRECT_IN_LIMIT = 32;
+
     /** {@link DictionaryFilter} drops {@code eq} on a column that is not in the file. */
     private static final FilterPredicate MUST_DROP = FilterApi.eq(FilterApi.intColumn("\0drop"), 0);
     /** {@link DictionaryFilter} keeps {@code eq(null)} without reading. */
@@ -66,27 +82,222 @@ final class DictionaryPruning {
      * set, so a page that is probed was fetched and a page that was not fetched is not probed.
      */
     static Set<String> columns(FilterPredicate predicate, BlockMetaData block) {
-        Decision decision = walk(predicate, block);
+        Decision decision = walk(predicate, new Walker(block));
         return decision.kind == Kind.PROBE ? decision.columns : Set.of();
     }
 
     /**
      * {@code true} when no row in {@code block} can match {@code predicate}. Reads only columns
-     * {@link #columns} would return, through {@code store}.
+     * {@link #columns} would return, through {@code store}. Equality and a small {@code IN} scan
+     * those pages first; the leaves left over go to one {@link DictionaryFilter} call per row group.
      */
     static boolean canDrop(FilterPredicate predicate, BlockMetaData block, DictionaryPageReadStore store) {
-        Decision decision = walk(predicate, block);
+        Walker walker = new Walker(block);
+        Decision decision = walk(predicate, walker);
         if (decision.kind == Kind.DROP) {
             return true;
         }
         if (decision.kind != Kind.PROBE) {
             return false;
         }
-        return DictionaryFilter.canDrop(decision.predicate, block.getColumns(), new SelectedStore(store, decision.columns));
+        SelectedStore selected = new SelectedStore(store, decision.columns);
+        FilterPredicate rest = decision.predicate.accept(new Probe(walker.columns, selected));
+        return rest == MUST_DROP || (rest != MUST_KEEP && DictionaryFilter.canDrop(rest, block.getColumns(), selected));
     }
 
-    private static Decision walk(FilterPredicate predicate, BlockMetaData block) {
-        return LogicalInverseRewriter.rewrite(predicate).accept(new Walker(block));
+    /**
+     * The per-row-group answers of {@link #allMatch}, filled by the reader, and the columns whose decode the
+     * statistics proof guards (a matching stored value could decode to a non-matching one): the dictionary proof skips
+     * those columns.
+     */
+    record DictionaryAllMatch(boolean[] groups, Set<ColumnPath> temporalBoundsColumns, Set<ColumnPath> nonNegativeLongColumns) {}
+
+    /**
+     * {@code true} when every row in {@code block} matches {@code predicate}, so the scan can take the
+     * trivially-passes path. Each top-level conjunct is proven either by footer statistics
+     * ({@link TriviallyPassesChecker}) or by the dictionary pages already {@code fetched} for pruning: no entry
+     * satisfies the conjunct's negation, its columns hold no null, and every data page is dictionary-encoded, so the
+     * dictionary holds every value. A non-contiguous {@code IN} that covers every entry is the typical case. Reads no
+     * page outside {@code fetched}.
+     */
+    static boolean allMatch(
+        FilterPredicate predicate,
+        BlockMetaData block,
+        Set<String> fetched,
+        DictionaryAllMatch guards,
+        DictionaryPageReadStore store
+    ) {
+        if (Boolean.TRUE.equals(allMatchDisabledForTests.get())) {
+            return false;
+        }
+        Map<ColumnPath, ColumnChunkMetaData> chunks = new HashMap<>();
+        for (ColumnChunkMetaData chunk : block.getColumns()) {
+            chunks.put(chunk.getPath(), chunk);
+        }
+        return conjunctsMatch(predicate, block, chunks, guards, new SelectedStore(store, fetched));
+    }
+
+    private static boolean conjunctsMatch(
+        FilterPredicate predicate,
+        BlockMetaData block,
+        Map<ColumnPath, ColumnChunkMetaData> chunks,
+        DictionaryAllMatch guards,
+        SelectedStore store
+    ) {
+        if (predicate instanceof Operators.And and) {
+            return conjunctsMatch(and.getLeft(), block, chunks, guards, store)
+                && conjunctsMatch(and.getRight(), block, chunks, guards, store);
+        }
+        if (TriviallyPassesChecker.check(predicate, block, guards.temporalBoundsColumns(), guards.nonNegativeLongColumns())) {
+            return true;
+        }
+        Set<ColumnPath> paths = new HashSet<>();
+        if (predicate.accept(new LeafColumns(paths)) == false || paths.isEmpty()) {
+            return false;
+        }
+        for (ColumnPath path : paths) {
+            // An absent column is all null, and DictionaryFilter answers "cannot match" for it: never a proof here.
+            ColumnChunkMetaData meta = chunks.get(path);
+            if (meta == null
+                || store.columns.contains(path.toDotString()) == false
+                || guards.temporalBoundsColumns().contains(path)
+                || guards.nonNegativeLongColumns().contains(path)
+                || dictionaryProvable(meta) == false
+                || meta.getValueCount() != block.getRowCount()
+                || Walker.mayContainNull(meta)) {
+                return false;
+            }
+        }
+        try {
+            // A dictionary larger than the IN list (one value for an Eq) cannot be covered by it; the page is cached,
+            // expanding it is not.
+            if (predicate instanceof Operators.In<?> in && dictionarySize(in.getColumn(), chunks, store) > in.getValues().size()) {
+                return false;
+            }
+            if (predicate instanceof Operators.Eq<?> eq && dictionarySize(eq.getColumn(), chunks, store) > 1) {
+                return false;
+            }
+            FilterPredicate negated = LogicalInverseRewriter.rewrite(FilterApi.not(predicate));
+            return DictionaryFilter.canDrop(negated, block.getColumns(), store);
+        } catch (RuntimeException e) {
+            logger.debug("dictionary all-match proof failed; treating the row group as undecided", e);
+            return false;
+        }
+    }
+
+    private static int dictionarySize(
+        Operators.Column<?> column,
+        Map<ColumnPath, ColumnChunkMetaData> chunks,
+        DictionaryPageReadStore store
+    ) {
+        ColumnChunkMetaData meta = chunks.get(column.getColumnPath());
+        DictionaryPage page = store.readDictionaryPage(new ColumnDescriptor(meta.getPath().toArray(), meta.getPrimitiveType(), 0, 0));
+        return page == null ? Integer.MAX_VALUE : page.getDictionarySize();
+    }
+
+    /**
+     * Data pages that are all dictionary-encoded, so the dictionary holds every value, of a type whose dictionary
+     * comparison is the ES|QL one. Floating point is left out: the dictionary compares with {@code equals}, so
+     * {@code -0.0} differs from {@code 0.0} and NaN is ordered. {@code INT64} covers {@code UINT_64}, ordered by the
+     * column's unsigned comparator like the statistics, and identity or scale-down timestamps; the decode-guarded
+     * columns of {@link DictionaryAllMatch} (scale-up timestamps, signed {@code INT64} read as unsigned) are skipped.
+     */
+    private static boolean dictionaryProvable(ColumnChunkMetaData meta) {
+        boolean comparable = switch (meta.getPrimitiveType().getPrimitiveTypeName()) {
+            case INT32, INT64, BINARY -> true;
+            case FIXED_LEN_BYTE_ARRAY -> NonNullableMinMax.float16(meta) == false;
+            case BOOLEAN, INT96, FLOAT, DOUBLE -> false;
+        };
+        return comparable && ParquetFormatReader.dictionaryFilterReadsDictionary(meta);
+    }
+
+    /** Collects the columns of every leaf; {@code false} for a leaf {@link #allMatch} does not reason about. */
+    private record LeafColumns(Set<ColumnPath> paths) implements FilterPredicate.Visitor<Boolean> {
+        private Boolean leaf(Operators.Column<?> column) {
+            paths.add(column.getColumnPath());
+            return true;
+        }
+
+        @Override
+        public <T extends Comparable<T>> Boolean visit(Operators.Eq<T> eq) {
+            return leaf(eq.getColumn());
+        }
+
+        @Override
+        public <T extends Comparable<T>> Boolean visit(Operators.NotEq<T> notEq) {
+            return leaf(notEq.getColumn());
+        }
+
+        @Override
+        public <T extends Comparable<T>> Boolean visit(Operators.Lt<T> lt) {
+            return leaf(lt.getColumn());
+        }
+
+        @Override
+        public <T extends Comparable<T>> Boolean visit(Operators.LtEq<T> ltEq) {
+            return leaf(ltEq.getColumn());
+        }
+
+        @Override
+        public <T extends Comparable<T>> Boolean visit(Operators.Gt<T> gt) {
+            return leaf(gt.getColumn());
+        }
+
+        @Override
+        public <T extends Comparable<T>> Boolean visit(Operators.GtEq<T> gtEq) {
+            return leaf(gtEq.getColumn());
+        }
+
+        @Override
+        public <T extends Comparable<T>> Boolean visit(Operators.In<T> in) {
+            return leaf(in.getColumn());
+        }
+
+        @Override
+        public <T extends Comparable<T>> Boolean visit(Operators.NotIn<T> notIn) {
+            return leaf(notIn.getColumn());
+        }
+
+        @Override
+        public <T extends Comparable<T>> Boolean visit(Operators.Contains<T> contains) {
+            return false;
+        }
+
+        @Override
+        public Boolean visit(Operators.And and) {
+            return and.getLeft().accept(this) && and.getRight().accept(this);
+        }
+
+        @Override
+        public Boolean visit(Operators.Or or) {
+            return or.getLeft().accept(this) && or.getRight().accept(this);
+        }
+
+        @Override
+        public Boolean visit(Operators.Not not) {
+            return not.getPredicate().accept(this);
+        }
+
+        @Override
+        public <T extends Comparable<T>, U extends UserDefinedPredicate<T>> Boolean visit(Operators.UserDefined<T, U> ud) {
+            return false;
+        }
+
+        @Override
+        public <T extends Comparable<T>, U extends UserDefinedPredicate<T>> Boolean visit(Operators.LogicalNotUserDefined<T, U> ud) {
+            return false;
+        }
+    }
+
+    private static void noteDirectScan(String path) {
+        Map<String, Integer> scans = directScansForTests.get();
+        if (scans != null) {
+            scans.merge(path, 1, Integer::sum);
+        }
+    }
+
+    private static Decision walk(FilterPredicate predicate, Walker walker) {
+        return LogicalInverseRewriter.rewrite(predicate).accept(walker);
     }
 
     private enum Kind {
@@ -168,7 +379,7 @@ final class DictionaryPruning {
                 if (valueIsPresent(meta, value) == false) {
                     return Decision.MIGHT;
                 }
-                if (mayOmitNaN(meta)) {
+                if (NonNullableMinMax.mayOmitNaN(meta)) {
                     return Decision.probe(meta.getPath().toDotString(), notEq);
                 }
                 return Decision.DROP;
@@ -422,7 +633,7 @@ final class DictionaryPruning {
         private static boolean exactMinMax(ColumnChunkMetaData meta) {
             return switch (meta.getPrimitiveType().getPrimitiveTypeName()) {
                 case BOOLEAN, INT32, INT64, FLOAT, DOUBLE -> true;
-                case FIXED_LEN_BYTE_ARRAY -> float16(meta);
+                case FIXED_LEN_BYTE_ARRAY -> NonNullableMinMax.float16(meta);
                 case BINARY, INT96 -> false;
             };
         }
@@ -454,18 +665,12 @@ final class DictionaryPruning {
             return stats == null || stats.isNumNullsSet() == false || stats.getNumNulls() > 0;
         }
 
-        /** Float, double, and float16 statistics do not include NaN in min/max. */
-        private static boolean mayOmitNaN(ColumnChunkMetaData meta) {
-            PrimitiveTypeName type = meta.getPrimitiveType().getPrimitiveTypeName();
-            return type == PrimitiveTypeName.FLOAT || type == PrimitiveTypeName.DOUBLE || float16(meta);
-        }
-
         private static boolean nanLiteral(ColumnChunkMetaData meta, Object value) {
             PrimitiveTypeName type = meta.getPrimitiveType().getPrimitiveTypeName();
             return switch (type) {
                 case FLOAT -> value instanceof Float f && Float.isNaN(f);
                 case DOUBLE -> value instanceof Double d && Double.isNaN(d);
-                case FIXED_LEN_BYTE_ARRAY -> float16(meta)
+                case FIXED_LEN_BYTE_ARRAY -> NonNullableMinMax.float16(meta)
                     && value instanceof Binary binary
                     && binary.length() == 2
                     && org.apache.parquet.schema.Float16.isNaN(binary.get2BytesLittleEndian());
@@ -480,10 +685,6 @@ final class DictionaryPruning {
                 }
             }
             return false;
-        }
-
-        private static boolean float16(ColumnChunkMetaData meta) {
-            return meta.getPrimitiveType().getLogicalTypeAnnotation() instanceof LogicalTypeAnnotation.Float16LogicalTypeAnnotation;
         }
 
         private static boolean containsNull(Set<?> values) {
@@ -517,6 +718,225 @@ final class DictionaryPruning {
         Set<String> both = new HashSet<>(left);
         both.addAll(right);
         return both;
+    }
+
+    /**
+     * Byte scan for fixed-width numeric {@code Eq} and small {@code In}. Returns what is left for
+     * {@link DictionaryFilter}: {@link #MUST_DROP} or {@link #MUST_KEEP} once decided, otherwise a
+     * tree of the leaves it did not scan. Scanned leaves run before those leaves, which changes only
+     * which selected pages are read, and so which unchecked read failures surface.
+     */
+    private static final class Probe implements FilterPredicate.Visitor<FilterPredicate> {
+
+        private final Map<ColumnPath, ColumnChunkMetaData> columns;
+        private final DictionaryPageReadStore store;
+
+        Probe(Map<ColumnPath, ColumnChunkMetaData> columns, DictionaryPageReadStore store) {
+            this.columns = columns;
+            this.store = store;
+        }
+
+        @Override
+        public <T extends Comparable<T>> FilterPredicate visit(Operators.Eq<T> eq) {
+            T value = eq.getValue();
+            if (value == null) {
+                return MUST_KEEP;
+            }
+            ColumnChunkMetaData meta = columns.get(eq.getColumn().getColumnPath());
+            if (meta == null) {
+                return MUST_DROP;
+            }
+            long[] needles = literals(meta, List.of(value));
+            return needles == null ? eq : scan(eq, meta, needles);
+        }
+
+        @Override
+        public <T extends Comparable<T>> FilterPredicate visit(Operators.In<T> in) {
+            Set<T> values = in.getValues();
+            ColumnChunkMetaData meta = columns.get(in.getColumn().getColumnPath());
+            if (meta == null || values == null || values.size() > DIRECT_IN_LIMIT) {
+                return in;
+            }
+            long[] needles = literals(meta, values);
+            return needles == null ? in : scan(in, meta, needles);
+        }
+
+        @Override
+        public <T extends Comparable<T>> FilterPredicate visit(Operators.NotEq<T> notEq) {
+            return notEq;
+        }
+
+        @Override
+        public <T extends Comparable<T>> FilterPredicate visit(Operators.Lt<T> lt) {
+            return lt;
+        }
+
+        @Override
+        public <T extends Comparable<T>> FilterPredicate visit(Operators.LtEq<T> ltEq) {
+            return ltEq;
+        }
+
+        @Override
+        public <T extends Comparable<T>> FilterPredicate visit(Operators.Gt<T> gt) {
+            return gt;
+        }
+
+        @Override
+        public <T extends Comparable<T>> FilterPredicate visit(Operators.GtEq<T> gtEq) {
+            return gtEq;
+        }
+
+        @Override
+        public <T extends Comparable<T>> FilterPredicate visit(Operators.NotIn<T> notIn) {
+            return notIn;
+        }
+
+        @Override
+        public <T extends Comparable<T>> FilterPredicate visit(Operators.Contains<T> contains) {
+            return contains;
+        }
+
+        @Override
+        public FilterPredicate visit(Operators.And and) {
+            FilterPredicate left = and.getLeft().accept(this);
+            if (left == MUST_DROP) {
+                return MUST_DROP;
+            }
+            FilterPredicate right = and.getRight().accept(this);
+            if (left == MUST_KEEP || right == MUST_DROP) {
+                return right;
+            }
+            return right == MUST_KEEP ? left : FilterApi.and(left, right);
+        }
+
+        @Override
+        public FilterPredicate visit(Operators.Or or) {
+            FilterPredicate left = or.getLeft().accept(this);
+            if (left == MUST_KEEP) {
+                return MUST_KEEP;
+            }
+            FilterPredicate right = or.getRight().accept(this);
+            if (left == MUST_DROP || right == MUST_KEEP) {
+                return right;
+            }
+            return right == MUST_DROP ? left : FilterApi.or(left, right);
+        }
+
+        @Override
+        public FilterPredicate visit(Operators.Not not) {
+            throw new IllegalArgumentException("dictionary probe saw Not after LogicalInverseRewriter [" + not + "]");
+        }
+
+        @Override
+        public <T extends Comparable<T>, U extends UserDefinedPredicate<T>> FilterPredicate visit(Operators.UserDefined<T, U> ud) {
+            return ud;
+        }
+
+        @Override
+        public <T extends Comparable<T>, U extends UserDefinedPredicate<T>> FilterPredicate visit(
+            Operators.LogicalNotUserDefined<T, U> ud
+        ) {
+            return ud;
+        }
+
+        /**
+         * {@link #MUST_DROP} when none of {@code needles} occurs. Float and double needles are
+         * {@code floatToIntBits} / {@code doubleToLongBits}, so {@code +0} and {@code -0} do not match.
+         * A null page or a failed read keeps the group. A short page or a non-plain encoding returns
+         * {@code leaf}, so {@link DictionaryFilter} answers it, including its unchecked decode failures.
+         */
+        private FilterPredicate scan(FilterPredicate leaf, ColumnChunkMetaData meta, long[] needles) {
+            try {
+                ColumnDescriptor descriptor = new ColumnDescriptor(meta.getPath().toArray(), meta.getPrimitiveType(), -1, -1);
+                DictionaryPage page = store.readDictionaryPage(descriptor);
+                if (page == null) {
+                    return MUST_KEEP;
+                }
+                Encoding encoding = page.getEncoding();
+                if (encoding != Encoding.PLAIN && encoding != Encoding.PLAIN_DICTIONARY) {
+                    return leaf;
+                }
+                int width = width(meta.getPrimitiveType().getPrimitiveTypeName());
+                int count = page.getDictionarySize();
+                ByteBuffer buf = page.getBytes().toByteBuffer().duplicate().order(ByteOrder.LITTLE_ENDIAN);
+                long needed = (long) count * width;
+                if (count < 0 || needed > buf.remaining()) {
+                    return leaf;
+                }
+                noteDirectScan(meta.getPath().toDotString());
+                return found(buf, count, width, needles) ? MUST_KEEP : MUST_DROP;
+            } catch (IOException e) {
+                logger.debug("dictionary probe failed; keeping the row group", e);
+                return MUST_KEEP;
+            }
+        }
+
+        /** {@code null} when a value is not a non-NaN literal of {@code meta}'s physical type. */
+        private static long[] literals(ColumnChunkMetaData meta, Iterable<?> values) {
+            PrimitiveTypeName type = meta.getPrimitiveType().getPrimitiveTypeName();
+            int width = width(type);
+            if (width < 0) {
+                return null;
+            }
+            int count = 0;
+            for (Object ignored : values) {
+                count++;
+            }
+            long[] needles = new long[count];
+            int i = 0;
+            for (Object value : values) {
+                Long bits = literal(type, value);
+                if (bits == null) {
+                    return null;
+                }
+                needles[i++] = bits;
+            }
+            return needles;
+        }
+
+        private static Long literal(PrimitiveTypeName type, Object value) {
+            return switch (type) {
+                case INT32 -> value instanceof Integer number ? (long) number : null;
+                case INT64 -> value instanceof Long number ? number : null;
+                case FLOAT -> value instanceof Float number && Float.isNaN(number) == false
+                    ? Integer.toUnsignedLong(Float.floatToIntBits(number))
+                    : null;
+                case DOUBLE -> value instanceof Double number && Double.isNaN(number) == false ? Double.doubleToLongBits(number) : null;
+                case BOOLEAN, INT96, BINARY, FIXED_LEN_BYTE_ARRAY -> null;
+            };
+        }
+
+        private static int width(PrimitiveTypeName type) {
+            return switch (type) {
+                case INT32, FLOAT -> Integer.BYTES;
+                case INT64, DOUBLE -> Long.BYTES;
+                case BOOLEAN, INT96, BINARY, FIXED_LEN_BYTE_ARRAY -> -1;
+            };
+        }
+
+        /** Only the first {@code count} values. Trailing bytes are not dictionary entries. */
+        private static boolean found(ByteBuffer buf, int count, int width, long[] needles) {
+            if (width == Integer.BYTES) {
+                for (int i = 0; i < count; i++) {
+                    int bits = buf.getInt();
+                    for (long needle : needles) {
+                        if (bits == (int) needle) {
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            }
+            for (int i = 0; i < count; i++) {
+                long bits = buf.getLong();
+                for (long needle : needles) {
+                    if (bits == needle) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
     }
 
     /** {@link DictionaryFilter} gets null, and no GET, for a column the selector left out. */

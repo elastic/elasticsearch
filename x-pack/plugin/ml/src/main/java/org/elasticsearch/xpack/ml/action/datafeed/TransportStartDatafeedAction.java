@@ -502,9 +502,8 @@ public class TransportStartDatafeedAction extends TransportMasterNodeAction<Star
                 e -> {
                     Exception enriched = DatafeedProjectRoutingDiagnostics.enrichIfNoMatchingProject(
                         effectiveDatafeed.getId(),
-                        effectiveDatafeed.getProjectRouting(),
                         e,
-                        DatafeedProjectRoutingDiagnostics.Phase.VALIDATE_BEFORE_MINT
+                        DatafeedProjectRoutingDiagnostics.Action.START
                     );
                     auditor.error(job.getId(), enriched.getMessage());
                     listener.onFailure(enriched);

@@ -7,6 +7,8 @@
 
 package org.elasticsearch.xpack.stateless.cache;
 
+import org.apache.lucene.codecs.CodecUtil;
+import org.apache.lucene.store.IOContext;
 import org.elasticsearch.blobcache.BlobCacheMetrics;
 import org.elasticsearch.blobcache.shared.SharedBlobCacheService;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
@@ -21,6 +23,7 @@ import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.MergePolicyConfig;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.index.store.PluggableDirectoryMetricsHolder;
+import org.elasticsearch.indices.IndexClosedException;
 import org.elasticsearch.indices.IndicesService;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.test.InternalSettingsPlugin;
@@ -35,9 +38,12 @@ import org.elasticsearch.xpack.stateless.commits.StatelessCommitService;
 import org.elasticsearch.xpack.stateless.engine.PrimaryTermAndGeneration;
 import org.elasticsearch.xpack.stateless.lucene.BlobStoreCacheDirectoryMetrics;
 import org.elasticsearch.xpack.stateless.lucene.FileCacheKey;
+import org.elasticsearch.xpack.stateless.lucene.SearchDirectory;
 
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -56,6 +62,7 @@ import static org.hamcrest.Matchers.everyItem;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasItem;
+import static org.hamcrest.Matchers.in;
 import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.not;
 
@@ -394,6 +401,104 @@ public class SearchShardCacheTimestampBackfillIT extends AbstractStatelessPlugin
                 );
             }
         });
+    }
+
+    /// A search shard of a closed index recovers with a `NoOpEngine` and without a `MapperService`. Its search directory still
+    /// judges from the stored mapping that the index has a `@timestamp` field, so recovery backfills the timestamps of the regions
+    /// of its metadata reads like for an open index.
+    /// A closed index rejects searches and receives no new commit notifications, so the only later reads are data reads, and these
+    /// stamp their regions with the timestamp of the file's compound commit without needing a backfill. Reopening the index keeps
+    /// these timestamps.
+    public void testClosedIndexCacheRegionTimestamps() throws Exception {
+        var indexNode = startMasterAndIndexNode();
+        var indexName = randomIdentifier();
+        assertAcked(
+            prepareCreate(indexName).setSettings(
+                indexSettings(1, 0).put(IndexSettings.INDEX_REFRESH_INTERVAL_SETTING.getKey(), -1)
+                    // Disable merges so each flush's segment stays referenced by the latest commit, forcing recovery to read every blob.
+                    .put(MergePolicyConfig.INDEX_MERGE_ENABLED, false)
+            ).setMapping("@timestamp", "type=date")
+        );
+
+        for (int i = 0; i < randomIntBetween(2, 4); i++) {
+            indexTimestampedDocs(indexName, randomLongBetween(1, MAX_MILLIS_BEFORE_9999));
+            flush(indexName);
+        }
+
+        var shardId = new ShardId(resolveIndex(indexName), 0);
+        var primaryTerm = findIndexShard(indexName).getOperationPrimaryTerm();
+        var commitsContainer = getShardCommitsContainerForCurrentPrimaryTerm(indexName, indexNode, 0);
+        var blobs = readBlobInfosFromObjectStore(shardId, primaryTerm, indexNode, commitsContainer);
+        assertThat("the test needs several referenced blobs", blobs.size(), greaterThanOrEqualTo(2));
+        var blobsByKey = blobs.stream().collect(Collectors.toMap(BlobInfo::cacheKey, b -> b));
+        var blobKeys = blobsByKey.keySet();
+        var knownMidpoints = blobs.stream()
+            .flatMap(b -> b.ccMidpoints().stream())
+            .filter(ts -> ts != SharedBlobCacheService.UNKNOWN_TIMESTAMP)
+            .collect(Collectors.toSet());
+        assertThat("every indexed doc carries @timestamp", knownMidpoints, not(empty()));
+
+        // The search shard recovers on the closed index
+        assertAcked(indicesAdmin().prepareClose(indexName));
+        var searchNode = startSearchNode();
+        updateIndexSettings(Settings.builder().put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 1), indexName);
+        ensureGreen(indexName);
+
+        var cacheService = (CapturingCacheService) internalCluster().getInstance(
+            StatelessPlugin.SharedBlobCacheServiceSupplier.class,
+            searchNode
+        ).get();
+
+        // Recovery may still be caching blobs when this runs, so collect the read keys inside assertBusy, as the other tests do.
+        // A snapshot taken before the reads land stays empty or partial and the retry never sees the blobs that arrive later.
+        final Set<FileCacheKey> readBlobKeys = new HashSet<>();
+        assertBusy(() -> {
+            var capturedKeys = blobKeys.stream()
+                .filter(k -> cacheService.capturedTimestamps(k).isEmpty() == false)
+                .collect(Collectors.toSet());
+            assertMetadataReadRegionsBackfilled(cacheService, blobsByKey, capturedKeys);
+            readBlobKeys.clear();
+            readBlobKeys.addAll(capturedKeys);
+        });
+
+        expectThrows(IndexClosedException.class, () -> prepareSearch(indexName).get());
+
+        // Emulate later reads by reading every file of the closed shard. Evict every region but the first one of each blob beforehand,
+        // which holds the BCC header that the recovery read, so the reads cache data regions again.
+        var searchShard = findSearchShard(shardId.getIndex(), shardId.id());
+        assertThat(cacheService.forceEvict(shardId, (key, region) -> region > 0), greaterThan(0));
+        // The captured timestamps of a blob only grow, so the ones after its current count are those of the reads below
+        var currentCapturedCounts = new HashMap<FileCacheKey, Integer>();
+        for (var cacheKey : blobKeys) {
+            currentCapturedCounts.put(cacheKey, cacheService.capturedTimestamps(cacheKey).size());
+        }
+        var store = searchShard.store();
+        store.incRef();
+        try {
+            var searchDirectory = SearchDirectory.unwrapDirectory(store.directory());
+            for (var file : searchDirectory.listAll()) {
+                try (var input = searchDirectory.openInput(file, IOContext.READONCE)) {
+                    CodecUtil.checksumEntireFile(input);
+                }
+            }
+        } finally {
+            store.decRef();
+        }
+
+        var dataReadTimestamps = new ArrayList<Long>();
+        for (var cacheKey : blobKeys) {
+            var captured = cacheService.capturedTimestamps(cacheKey);
+            dataReadTimestamps.addAll(captured.subList(currentCapturedCounts.get(cacheKey), captured.size()));
+        }
+        assertThat("reading the files must cache data regions again", dataReadTimestamps, not(empty()));
+        assertThat("data reads stamp the timestamp of the file's compound commit", dataReadTimestamps, everyItem(in(knownMidpoints)));
+        assertMetadataReadRegionsBackfilled(cacheService, blobsByKey, readBlobKeys);
+
+        // The reopened index recovers its search shard with a MapperService, and the existing regions are not stamped again.
+        // Backfill finishes with recovery, but retry in case a region is still on the transient sentinel when the shard goes green.
+        assertAcked(indicesAdmin().prepareOpen(indexName));
+        ensureGreen(indexName);
+        assertBusy(() -> assertMetadataReadRegionsBackfilled(cacheService, blobsByKey, readBlobKeys));
     }
 
     /// With the search shard already recovered, indexes several flushes (each its own multi-region BCC blob) and verifies that each new

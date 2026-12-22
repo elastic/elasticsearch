@@ -81,7 +81,7 @@ public final class SearchHitRamUsageEstimator {
     }
 
     public static long estimate(SearchHit hit) {
-        return estimate(hit, true);
+        return estimate(hit, Coverage.ALL);
     }
 
     /**
@@ -89,12 +89,40 @@ public final class SearchHitRamUsageEstimator {
      * buffer whose size the caller already charges.
      */
     public static long estimateWithoutSources(SearchHit hit) {
-        return estimate(hit, false);
+        return estimate(hit, Coverage.WITHOUT_SOURCES);
     }
 
-    private static long estimate(SearchHit hit, boolean withSources) {
-        long size = BASE_BYTES + (withSources ? hit.rawSourceLength() : 0);
-        size += estimateSubPhaseOutput(hit);
+    /**
+     * Like {@link #estimate}, but only the part {@code FetchPhase} doesn't charge, at every level of inner hits: what every hit
+     * costs, its sort values, and the inner hit containers. A caller that takes over the charge of the fetch that built
+     * {@code hit} adds this to cover all of it.
+     */
+    public static long estimateNotChargedByFetch(SearchHit hit) {
+        return estimate(hit, Coverage.NOT_CHARGED_BY_FETCH);
+    }
+
+    /**
+     * The parts of a hit an estimate covers, at every level of inner hits, on top of what every hit costs.
+     */
+    private enum Coverage {
+        ALL(true, true),
+        WITHOUT_SOURCES(false, true),
+        NOT_CHARGED_BY_FETCH(false, false);
+
+        private final boolean sources;
+        private final boolean subPhaseOutput;
+
+        Coverage(boolean sources, boolean subPhaseOutput) {
+            this.sources = sources;
+            this.subPhaseOutput = subPhaseOutput;
+        }
+    }
+
+    private static long estimate(SearchHit hit, Coverage coverage) {
+        long size = BASE_BYTES + (coverage.sources ? hit.rawSourceLength() : 0);
+        if (coverage.subPhaseOutput) {
+            size += estimateSubPhaseOutput(hit);
+        }
         size += estimateSortValues(hit.getSortValues()) + estimateSortValues(hit.getRawSortValues());
         Map<String, SearchHits> innerHits = hit.getInnerHits();
         if (innerHits != null) {
@@ -106,7 +134,7 @@ public final class SearchHitRamUsageEstimator {
                 size += SEARCH_HITS_SHALLOW_SIZE + RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + (long) innerHitsArray.length
                     * RamUsageEstimator.NUM_BYTES_OBJECT_REF;
                 for (SearchHit innerHit : innerHitsArray) {
-                    size += estimate(innerHit, withSources);
+                    size += estimate(innerHit, coverage);
                 }
             }
         }

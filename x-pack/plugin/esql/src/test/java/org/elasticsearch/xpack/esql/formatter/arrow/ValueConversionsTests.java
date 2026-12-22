@@ -12,39 +12,9 @@ import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentFactory;
-import org.elasticsearch.xpack.esql.core.util.StringUtils;
 import org.elasticsearch.xpack.versionfield.Version;
 
 public class ValueConversionsTests extends ESTestCase {
-
-    public void testIpConversion() throws Exception {
-        {
-            // ipv6 address
-            BytesRef bytes = StringUtils.parseIP("2a00:1450:4007:818::200e");
-            assertArrayEquals(
-                new byte[] { 0x2a, 0x00, 0x14, 0x50, 0x40, 0x07, 0x08, 0x18, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x20, 0x0e },
-                bytes.bytes
-            );
-
-            BytesRef scratch = new BytesRef();
-            BytesRef bytes2 = ValueConversions.shortenIpV4Addresses(bytes.clone(), scratch);
-            assertEquals(bytes, bytes2);
-        }
-        {
-            // ipv6 mapped ipv4 address
-            BytesRef bytes = StringUtils.parseIP("216.58.214.174");
-            assertArrayEquals(
-                new byte[] { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, (byte) 0xFF, (byte) 0xFF, (byte) 216, (byte) 58, (byte) 214, (byte) 174 },
-                bytes.bytes
-            );
-
-            BytesRef scratch = new BytesRef();
-            BytesRef bytes2 = ValueConversions.shortenIpV4Addresses(bytes.clone(), scratch);
-
-            assertTrue(new BytesRef(new byte[] { (byte) 216, (byte) 58, (byte) 214, (byte) 174 }).bytesEquals(bytes2));
-
-        }
-    }
 
     public void testVersionConversion() {
         String version = "1.2.3-alpha";

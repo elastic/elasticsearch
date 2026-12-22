@@ -53,6 +53,7 @@ import org.elasticsearch.xpack.stateless.commits.MergeBlob;
 import org.elasticsearch.xpack.stateless.commits.StatelessCompoundCommit;
 import org.elasticsearch.xpack.stateless.commits.VirtualBatchedCompoundCommit;
 import org.elasticsearch.xpack.stateless.commits.VirtualBatchedCompoundCommitTestUtils;
+import org.elasticsearch.xpack.stateless.engine.LuceneSegmentsMetadata;
 import org.elasticsearch.xpack.stateless.engine.PrimaryTermAndGeneration;
 import org.elasticsearch.xpack.stateless.lucene.BlobCacheIndexInput;
 import org.elasticsearch.xpack.stateless.lucene.BlobStoreCacheDirectoryMetrics;
@@ -165,14 +166,15 @@ public class CacheBlobReaderTests extends ESTestCase {
         ) throws IOException {
             super(environmentSupplier, nodeEnvironmentSupplier, xContentRegistry, primaryTerm);
 
-            var commits = generateIndexCommits(randomIntBetween(1, 3), randomBoolean());
+            var commits = generateIndexCommitsWithoutCommitOnClose(randomIntBetween(1, 3), randomBoolean());
             virtualBatchedCompoundCommit = new VirtualBatchedCompoundCommit(
                 shardId,
+                indexingStore.directory(),
                 "node-id",
                 primaryTerm,
                 commits.get(0).getGeneration(),
                 (fileName) -> {
-                    throw new AssertionError("Unexpected call");
+                    throw new AssertionError("Unexpected call for file [" + fileName + "]");
                 },
                 ESTestCase::randomNonNegativeLong,
                 sharedCacheService.getRegionSize(),
@@ -181,7 +183,7 @@ public class CacheBlobReaderTests extends ESTestCase {
             appendCommitsToVbcc(commits, useInternalFilesReplicatedContent);
 
             while (virtualBatchedCompoundCommit.getTotalSizeInBytes() < minimumVbccSize) {
-                var moreCommits = generateIndexCommits(randomIntBetween(1, 30), false);
+                var moreCommits = generateIndexCommitsWithoutCommitOnClose(randomIntBetween(1, 30), false);
                 appendCommitsToVbcc(moreCommits, useInternalFilesReplicatedContent);
             }
         }
@@ -189,7 +191,13 @@ public class CacheBlobReaderTests extends ESTestCase {
         private void appendCommitsToVbcc(List<StatelessCommitRef> commits, boolean useInternalFilesReplicatedContent) {
             assert virtualBatchedCompoundCommit != null;
             for (StatelessCommitRef statelessCommitRef : commits) {
-                assertTrue(virtualBatchedCompoundCommit.appendCommit(statelessCommitRef, useInternalFilesReplicatedContent, null));
+                assertTrue(
+                    virtualBatchedCompoundCommit.appendCommit(
+                        statelessCommitRef,
+                        useInternalFilesReplicatedContent,
+                        LuceneSegmentsMetadata.EMPTY
+                    )
+                );
                 var pendingCompoundCommits = VirtualBatchedCompoundCommitTestUtils.getPendingStatelessCompoundCommits(
                     virtualBatchedCompoundCommit
                 );

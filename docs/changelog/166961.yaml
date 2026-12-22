@@ -1,0 +1,5 @@
+area: Infra/Core
+issues: []
+pr: 166961
+summary: Return read-only view from System.getProperties()
+type: bug

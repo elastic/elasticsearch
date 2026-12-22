@@ -252,8 +252,9 @@ public class KeywordFieldMapperColumnarCompatibilityTests extends AbstractColumn
     }
 
     /**
-     * A scalar JSON float keeps the client's spelling even when it is not canonical (#163555). Array elements still
-     * index the canonical rendering under batch indexing until part 2 carries their spellings.
+     * JSON floats keep the client's spelling even when it is not canonical, as scalars in a dense DOUBLE column, as the
+     * elements of arrays of doubles, and in a union, which a field that holds a scalar in one document and an array in
+     * another is.
      */
     public void testDoubleValuesKeepSpelling() throws IOException {
         for (SourceEncoder encoder : SourceEncoder.available()) {
@@ -270,6 +271,25 @@ public class KeywordFieldMapperColumnarCompatibilityTests extends AbstractColumn
                     doc("d4", 4L, "{}"),
                     doc("d5", 5L, "{\"f\":123.41999816894531}"),
                     doc("d6", 6L, "{\"f\":12.40}")
+                ),
+                batch(
+                    "double array spellings, " + encoder,
+                    1L,
+                    doc("d1", 1L, "{\"f\":[12.40,1.90]}"),
+                    doc("d2", 2L, "{\"f\":[12.4,14.25]}"),
+                    doc("d3", 3L, "{}"),
+                    doc("d4", 4L, "{\"f\":[7.50,-0.5]}"),
+                    doc("d5", 5L, "{\"f\":[1.5,12.40]}")
+                ),
+                batch(
+                    "double spellings in a union, " + encoder,
+                    1L,
+                    doc("d1", 1L, "{\"f\":-1.90}"),
+                    doc("d2", 2L, "{\"f\":[12.40,1.90]}"),
+                    doc("d3", 3L, "{\"f\":[7.50,\"x\"]}"),
+                    doc("d4", 4L, "{\"f\":\"y\"}"),
+                    doc("d5", 5L, "{\"f\":1e3}"),
+                    doc("d6", 6L, "{\"f\":[[1.20,2.5],[3.10]]}")
                 )
             );
         }

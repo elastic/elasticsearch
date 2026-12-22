@@ -36,6 +36,7 @@ import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.RegisteredDomain;
 import org.elasticsearch.xpack.esql.plan.logical.Sample;
 import org.elasticsearch.xpack.esql.plan.logical.SampledAggregate;
+import org.elasticsearch.xpack.esql.plan.logical.SampledTimeSeriesAggregate;
 import org.elasticsearch.xpack.esql.plan.logical.SparklineGenerateEmptyBuckets;
 import org.elasticsearch.xpack.esql.plan.logical.Subquery;
 import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesAggregate;
@@ -79,6 +80,7 @@ import org.elasticsearch.xpack.esql.plan.physical.ProjectExec;
 import org.elasticsearch.xpack.esql.plan.physical.RegisteredDomainExec;
 import org.elasticsearch.xpack.esql.plan.physical.SampleExec;
 import org.elasticsearch.xpack.esql.plan.physical.SampledAggregateExec;
+import org.elasticsearch.xpack.esql.plan.physical.SampledTimeSeriesAggregateExec;
 import org.elasticsearch.xpack.esql.plan.physical.ShowExec;
 import org.elasticsearch.xpack.esql.plan.physical.SparklineGenerateEmptyBucketsExec;
 import org.elasticsearch.xpack.esql.plan.physical.TimeSeriesAggregateExec;
@@ -248,7 +250,7 @@ public class MapperUtils {
         }
 
         if (p instanceof NestedExpand expand) {
-            return new NestedExpandExec(expand.source(), child, expand.path(), expand.expanded(), expand.paths());
+            return new NestedExpandExec(expand.source(), child, expand.path(), expand.expanded(), expand.paths(), null);
         }
 
         if (p instanceof Fetch fetch) {
@@ -391,6 +393,18 @@ public class MapperUtils {
 
     static AggregateExec aggExec(Aggregate aggregate, PhysicalPlan child, AggregatorMode aggMode, List<Attribute> intermediateAttributes) {
         AggregateExec exec = switch (aggregate) {
+            case SampledTimeSeriesAggregate ts -> new SampledTimeSeriesAggregateExec(
+                aggregate.source(),
+                child,
+                aggregate.groupings(),
+                aggregate.aggregates(),
+                aggMode,
+                intermediateAttributes,
+                null,
+                ts.timeBucket(),
+                ts.sampleProbability(),
+                ts.seed()
+            );
             case TimeSeriesAggregate ts -> new TimeSeriesAggregateExec(
                 aggregate.source(),
                 child,
@@ -408,6 +422,7 @@ public class MapperUtils {
                 sample.aggregates(),
                 sample.originalAggregates(),
                 sample.sampleProbability(),
+                sample.seed(),
                 aggMode,
                 intermediateAttributes,
                 AbstractPhysicalOperationProviders.intermediateAttributes(sample.originalAggregates(), sample.groupings()),
@@ -455,7 +470,8 @@ public class MapperUtils {
     static PhysicalPlan mapHashJoinUnprojected(HashJoin hashJoin, PhysicalPlan left, LocalSourceExec right) {
         ReferenceAttribute marker = Mapper.newJoinMarker(hashJoin.source());
         List<Attribute> addedFields = new ArrayList<>(hashJoin.addedFields());
-        addedFields.add(marker);
+        // The lookup operator appends the match position before the column loaders append the build values.
+        addedFields.addFirst(marker);
         PhysicalPlan join = new HashJoinExec(
             hashJoin.source(),
             left,

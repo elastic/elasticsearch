@@ -11,6 +11,7 @@ package org.elasticsearch.columnar.string;
 
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.columnar.substrate.BlockWindows;
 import org.elasticsearch.columnar.substrate.ChunkBounds;
 import org.elasticsearch.columnar.substrate.ChunkCodec;
 import org.elasticsearch.columnar.substrate.ColumnTestFiles;
@@ -139,7 +140,13 @@ public class ValueStreamRunsTests extends ESTestCase {
     private long write(List<BytesRef> values, ChunkCodec codec) throws IOException {
         try (Directory dir = newDirectory()) {
             try (ColumnTestFiles.Outputs out = ColumnTestFiles.create(dir, FILE, SEGMENT_ID)) {
-                final ValueStream.Writer writer = new ValueStream.Writer(codec, ChunkBounds.ofBytes(65536), 128, out.outputs());
+                final ValueStream.Writer writer = new ValueStream.Writer(
+                    codec,
+                    ChunkBounds.ofBytes(65536),
+                    BlockWindows.NONE,
+                    128,
+                    out.outputs()
+                );
                 for (BytesRef value : values) {
                     writer.add(value);
                 }
@@ -173,6 +180,7 @@ public class ValueStreamRunsTests extends ESTestCase {
                     final ValueStream.Writer writer = new ValueStream.Writer(
                         randomFrom(ChunkCodec.IDENTITY, ChunkCodec.ZSTD),
                         ChunkBounds.ofBytes(chunkBytes.getAsInt()),
+                        BlockWindows.NONE,
                         perBlock,
                         out.outputs()
                     );

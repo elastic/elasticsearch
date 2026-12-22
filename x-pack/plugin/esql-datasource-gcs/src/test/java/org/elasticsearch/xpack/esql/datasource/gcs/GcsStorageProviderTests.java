@@ -67,6 +67,15 @@ public class GcsStorageProviderTests extends ESTestCase {
         assertThat(e.getMessage(), containsString("workload-identity"));
     }
 
+    public void testNullConfigurationNamesTheMissingAuthSettingsOnFirstUse() {
+        GcsStorageProvider provider = new GcsStorageProvider((GcsConfiguration) null);
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> provider.newObject(StoragePath.of("gs://my-bucket/data/file.parquet"))
+        );
+        assertEquals(GcsConfiguration.UNRESOLVED_AUTH_MESSAGE, e.getMessage());
+    }
+
     public void testFederatedAuthBuildsWhenWorkloadIdentityEnabled() {
         WorkloadIdentityRegistry.setIssuerClient((request, listener) -> fail("token request is not expected during client construction"));
         assertNotNull(new GcsStorageProvider(federatedConfiguration()));
@@ -254,7 +263,8 @@ public class GcsStorageProviderTests extends ESTestCase {
     @SuppressWarnings("unchecked")
     private GcsStorageProvider providerListing(List<Blob> blobs) {
         Page<Blob> page = mock(Page.class);
-        when(page.iterateAll()).thenReturn(blobs);
+        when(page.getValues()).thenReturn(blobs);
+        when(page.hasNextPage()).thenReturn(false);
         Storage storage = mock(Storage.class);
         when(storage.list(eq("bucket"), any(Storage.BlobListOption[].class))).thenReturn(page);
         return new GcsStorageProvider(storage);

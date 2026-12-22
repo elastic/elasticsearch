@@ -14,6 +14,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 public class AutoPartitionDetectorTests extends ESTestCase {
@@ -112,6 +113,17 @@ public class AutoPartitionDetectorTests extends ESTestCase {
         assertFalse(result.partitionColumns().containsKey("col"));
     }
 
+    /** AUTO hands the declared types to whichever detector answers. */
+    public void testDeclaredTypesReachBothDetectors() {
+        Map<String, DataType> keyword = Map.of("year", DataType.KEYWORD);
+        PartitionDetector detector = AutoPartitionDetector.fromConfig(
+            new PartitionConfig(PartitionConfig.Strategy.AUTO, "{year}", keyword)
+        );
+        for (String path : List.of("s3://bucket/data/year=2024/file.parquet", "s3://bucket/data/2024/file.parquet")) {
+            assertEquals(keyword, detector.detect(List.of(entry(path)), WarningSinks.FAILING).partitionColumns());
+        }
+    }
+
     /**
      * {@code snapshot=2024.05/} is a hive column above a template tail. AUTO must still bind {@code {year}/{month}},
      * or {@code WHERE year == 2024} has no such column.
@@ -129,6 +141,26 @@ public class AutoPartitionDetectorTests extends ESTestCase {
         assertEquals(Set.of("year", "month"), result.partitionColumns().keySet());
         assertEquals(2024, value(result, files, "s3://bucket/snapshot=2024.05/2024/01/f1.csv", "year"));
         assertEquals(1, value(result, files, "s3://bucket/snapshot=2024.05/2024/01/f1.csv", "month"));
+    }
+
+    public void testAutoKeepsLegacyBehaviorForPureCompositeAndMixedTemplates() {
+        List<StorageEntry> pureCompositeFiles = List.of(
+            entry("s3://bucket/data/dt=2026-08-29/f1.parquet"),
+            entry("s3://bucket/data/dt=2026-08-30/f2.parquet")
+        );
+        PartitionMetadata pureAuto = AutoPartitionDetector.fromConfig(
+            new PartitionConfig(PartitionConfig.Strategy.AUTO, "dt={year}-{month}-{day}")
+        ).detect(pureCompositeFiles, WarningSinks.FAILING);
+        assertEquals(Set.of("dt"), pureAuto.partitionColumns().keySet());
+
+        List<StorageEntry> mixedFiles = List.of(
+            entry("s3://bucket/data/us-east-1/dt=2026-08/f1.parquet"),
+            entry("s3://bucket/data/eu-west-1/dt=2026-09/f2.parquet")
+        );
+        PartitionMetadata mixedAuto = AutoPartitionDetector.fromConfig(
+            new PartitionConfig(PartitionConfig.Strategy.AUTO, "{region}/dt={year}-{month}")
+        ).detect(mixedFiles, WarningSinks.FAILING);
+        assertEquals(Set.of("dt"), mixedAuto.partitionColumns().keySet());
     }
 
     private static StorageEntry entry(String path) {

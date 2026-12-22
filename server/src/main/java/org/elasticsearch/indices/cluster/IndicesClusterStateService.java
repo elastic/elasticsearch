@@ -129,6 +129,17 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
         Setting.Property.NodeScope
     );
 
+    /// How long a new copy of a shard waits for the shard lock before a warning is logged, and how often that warning is repeated while it
+    /// is still waiting. The warning describes what is holding the lock. This is independent of [#SHARD_LOCK_RETRY_TIMEOUT_SETTING], so
+    /// that waits that are slow enough to be a problem remain visible however long the timeout is. The wait is polled every
+    /// [#SHARD_LOCK_RETRY_INTERVAL_SETTING], so this is rounded down to a multiple of that.
+    public static final Setting<TimeValue> SHARD_LOCK_RETRY_WARN_INTERVAL_SETTING = Setting.timeSetting(
+        "indices.store.shard_lock_retry.warn_interval",
+        TimeValue.timeValueSeconds(25),
+        TimeValue.timeValueMillis(1),
+        Setting.Property.NodeScope
+    );
+
     /**
      * Maximum number of shards to try and close concurrently. Defaults to the smaller of {@code node.processors} and {@code 10}, but can be
      * set to any positive integer.
@@ -142,10 +153,27 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
     );
 
     /// Enable / disable local retry functionality on recovery failure. When `false`, [FailureStrategy#RETRY]
-    /// will be treated as [FailureStrategy#FAIL_SEND] by [ShardRecoveryListener].
-    public static final Setting<Boolean> INDICES_RECOVERY_LOCAL_RETRY_SETTING = Setting.boolSetting(
-        "indices.recovery.local_retry",
+    /// will be treated as [FailureStrategy#FAIL_SEND] by [ShardRecoveryListener]. When `true`, the number of local retries will be limited
+    /// by [#INDICES_RECOVERY_LOCAL_RETRY_MAX_ATTEMPTS_SETTING].
+    public static final Setting<Boolean> INDICES_RECOVERY_LOCAL_RETRY_ENABLED_SETTING = Setting.boolSetting(
+        "indices.recovery.local_retry.enabled",
         false,
+        Setting.Property.NodeScope,
+        Setting.Property.Dynamic
+    );
+
+    /// The maximum number of times recovery of a single shard allocation will be attempted locally, after which a [FailureStrategy#RETRY]
+    /// is treated as a [FailureStrategy#FAIL_SEND] and the failure is reported to the master. This count includes the original attempt, so
+    /// a value of 1 means no local retries at all.
+    ///
+    /// This only takes effect if [#INDICES_RECOVERY_LOCAL_RETRY_ENABLED_SETTING] is enabled.
+    ///
+    /// If this setting is adjusted dynamically, it only applies to future retries. Lowering it does not cause in-flight retries that are
+    /// now over the limit to be cancelled.
+    public static final Setting<Integer> INDICES_RECOVERY_LOCAL_RETRY_MAX_ATTEMPTS_SETTING = Setting.intSetting(
+        "indices.recovery.local_retry.max_attempts",
+        Integer.MAX_VALUE,
+        1,
         Setting.Property.NodeScope,
         Setting.Property.Dynamic
     );
@@ -286,7 +314,9 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
     private final NodeClient client;
     private final TimeValue shardLockRetryInterval;
     private final TimeValue shardLockRetryTimeout;
+    private final int shardLockRetriesPerWarning;
     private volatile boolean localRecoveryRetryEnabled;
+    private volatile int localRecoveryMaxAttempts;
 
     private final Executor shardCloseExecutor;
 
@@ -361,10 +391,13 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
         this.client = client;
         this.shardLockRetryInterval = SHARD_LOCK_RETRY_INTERVAL_SETTING.get(settings);
         this.shardLockRetryTimeout = SHARD_LOCK_RETRY_TIMEOUT_SETTING.get(settings);
+        this.shardLockRetriesPerWarning = retriesWithin(SHARD_LOCK_RETRY_WARN_INTERVAL_SETTING.get(settings));
         this.shardCloseExecutor = new ShardCloseExecutor(settings, threadPool.generic());
-        // setting only registered in tests today
+        // settings only registered in serverless and in tests today:
         clusterService.getClusterSettings()
-            .initializeAndWatchIfRegistered(INDICES_RECOVERY_LOCAL_RETRY_SETTING, b -> localRecoveryRetryEnabled = b);
+            .initializeAndWatchIfRegistered(INDICES_RECOVERY_LOCAL_RETRY_ENABLED_SETTING, b -> localRecoveryRetryEnabled = b);
+        clusterService.getClusterSettings()
+            .initializeAndWatchIfRegistered(INDICES_RECOVERY_LOCAL_RETRY_MAX_ATTEMPTS_SETTING, n -> localRecoveryMaxAttempts = n);
     }
 
     @Override
@@ -1219,7 +1252,6 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
                 key,
                 inFlightTicket,
                 0,
-                0L,
                 new RunOnce(
                     // forked so that hot threads sampling (which blocks for a while) never runs while holding this service's monitor
                     () -> threadPool.generic()
@@ -1295,6 +1327,11 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
         return Optional.of(inFlightTicket);
     }
 
+    /// The number of retries of the shard lock wait that fit in the given time, rounded down, but at least one.
+    private int retriesWithin(TimeValue time) {
+        return Math.clamp(time.millis() / Math.max(1L, shardLockRetryInterval.millis()), 1, Integer.MAX_VALUE);
+    }
+
     private void createShardWhenLockAvailable(
         ShardRouting shardRouting,
         ClusterState state,
@@ -1303,7 +1340,6 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
         ShardAllocationId key,
         PendingAllocationState.InFlight inFlightTicket,
         int iteration,
-        long delayMillis,
         RunOnce dumpHotThreads,
         ActionListener<Boolean> listener
     ) {
@@ -1331,15 +1367,31 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
                 listener.onFailure(e);
                 return;
             }
-            final Level level = (iteration + 25) % 30 == 0 ? Level.WARN : Level.DEBUG;
+            final long elapsedMillis = threadPool.relativeTimeInMillis() - inFlightTicket.startTimeMillis();
+            if (elapsedMillis > shardLockRetryTimeout.millis()) {
+                logger.warn(
+                    "timed out after [{}={}/{}ms] while waiting to acquire shard lock for {}, the last attempt failed with: [{}]",
+                    SHARD_LOCK_RETRY_TIMEOUT_SETTING.getKey(),
+                    shardLockRetryTimeout,
+                    shardLockRetryTimeout.millis(),
+                    shardRouting,
+                    e.getMessage()
+                );
+                dumpHotThreads.run();
+                listener.onFailure(new ElasticsearchTimeoutException("timed out while waiting to acquire shard lock for " + shardRouting));
+                return;
+            }
+            // Warn each time the wait has lasted for another warn_interval, but not at every retry, which would be noisy. The message
+            // includes what the holder of the lock reported it was doing.
+            final Level level = iteration > 0 && iteration % shardLockRetriesPerWarning == 0 ? Level.WARN : Level.DEBUG;
             logger.log(
                 level,
                 """
                     shard lock for [{}] has been unavailable for at least [{}/{}ms], \
                     attempting to create shard while applying cluster state [version={},uuid={}], will retry in [{}]: [{}]""",
                 shardRouting,
-                TimeValue.timeValueMillis(delayMillis),
-                delayMillis,
+                TimeValue.timeValueMillis(elapsedMillis),
+                elapsedMillis,
                 state.version(),
                 state.stateUUID(),
                 shardLockRetryInterval,
@@ -1373,24 +1425,6 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
                                     // when new cluster state applied or the shard has been failed and master has been notified.
                                     logger.debug("{} giving up on shard lock retry: no longer own the InFlight ticket", key);
                                     listener.onResponse(false);
-                                    return;
-                                }
-
-                                final var newDelayMillis = threadPool.relativeTimeInMillis() - inFlightTicket.startTimeMillis();
-                                if (newDelayMillis > shardLockRetryTimeout.millis()) {
-                                    logger.warn(
-                                        "timed out after [{}={}/{}ms] while waiting to acquire shard lock for {}",
-                                        SHARD_LOCK_RETRY_TIMEOUT_SETTING.getKey(),
-                                        shardLockRetryTimeout,
-                                        shardLockRetryTimeout.millis(),
-                                        shardRouting
-                                    );
-                                    dumpHotThreads.run();
-                                    listener.onFailure(
-                                        new ElasticsearchTimeoutException(
-                                            "timed out while waiting to acquire shard lock for " + shardRouting
-                                        )
-                                    );
                                     return;
                                 }
 
@@ -1442,7 +1476,6 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
                                     key,
                                     inFlightTicket,
                                     iteration + 1,
-                                    newDelayMillis,
                                     dumpHotThreads,
                                     listener
                                 );
@@ -1763,17 +1796,18 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
         // hold for the shard's primary term (any update to it goes through the same synchronized
         // path), but Shard doesn't currently expose it, so that part isn't asserted here.
         final Shard shard = indicesService.getShardOrNull(shardRouting.shardId());
+        final IndexShardState shardState = shard == null ? null : shard.state();
         assert shard == null || shard.routingEntry().isSameAllocation(shardRouting)
             : "found shard for different allocation despite live ticket: " + shard.routingEntry() + " vs " + shardRouting;
-        assert shard == null
-            || shard.state() == IndexShardState.CREATED
-            || shard.state() == IndexShardState.RECOVERING
-            || shard.state() == IndexShardState.POST_RECOVERY
-            : "found shard in unexpected state despite live ticket: " + shardRouting + " in state " + shard.state();
+        // IndicesService can close without clearing the ticket (e.g. node stop).
+        assert shardState != IndexShardState.STARTED
+            : "found shard in unexpected state despite live ticket: " + shardRouting + " in state " + shardState;
 
         final FailureStrategy finalStrategy;
         if (failureStrategy == FailureStrategy.RETRY) {
-            finalStrategy = canRetryRecovery(shardRouting) ? FailureStrategy.RETRY : FailureStrategy.FAIL_SEND;
+            finalStrategy = canRetryRecovery(shardRouting, inFlightTicket.localRecoveryRetries() + 1)
+                ? FailureStrategy.RETRY
+                : FailureStrategy.FAIL_SEND;
         } else {
             finalStrategy = failureStrategy;
         }
@@ -1903,16 +1937,27 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
         }
     }
 
-    private boolean canRetryRecovery(ShardRouting shardRouting) {
+    private boolean canRetryRecovery(ShardRouting shardRouting, int attemptsSoFar) {
+        final int maxAttempts = localRecoveryMaxAttempts;
         if (localRecoveryRetryEnabled == false) {
-            // local recovery retry is disabled
+            logger.debug("Not retrying recovery locally: local recovery retry is disabled {}", shardRouting);
+            return false;
+        } else if (attemptsSoFar >= maxAttempts) {
+            logger.debug(
+                "Not retrying recovery locally: already made [{}] attempts, limit is [{}] {}",
+                attemptsSoFar,
+                maxAttempts,
+                shardRouting
+            );
             return false;
         } else if (shardRouting.recoverySource().getType().equals(Type.RESHARD_SPLIT)) {
             // TODO: Remove RESHARD_SPLIT exclusion once local retries support it (elasticsearch-team/#5759)
+            logger.debug("Not retrying recovery locally: local retry not supported for {} recovery {}", Type.RESHARD_SPLIT, shardRouting);
             return false;
         } else if (shardRouting.recoverySource().getType().equals(Type.PEER)) {
             // TODO: Remove PEER exclusion once local retries support it
             // (elasticsearch-team/#4347, elasticsearch-team/#4348, elasticsearch-team/#4334)
+            logger.debug("Not retrying recovery locally: local retry not supported for {} recovery {}", Type.PEER, shardRouting);
             return false;
         }
         return true;

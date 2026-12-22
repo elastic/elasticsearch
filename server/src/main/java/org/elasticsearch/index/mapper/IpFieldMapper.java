@@ -915,14 +915,6 @@ public class IpFieldMapper extends FieldMapper {
     }
 
     @Override
-    public void recordEmptyArrayInOrder(LuceneDocument doc) {
-        // Like a dropped null element, an empty array leaves nothing for the field; see ColumnarNullPolicy.
-        if (ColumnarNullPolicy.dropsNulls(indexSettings) == false) {
-            super.recordEmptyArrayInOrder(doc);
-        }
-    }
-
-    @Override
     protected String contentType() {
         return fieldType().typeName();
     }

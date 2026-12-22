@@ -1,7 +1,7 @@
 {
   "ingest.delete_geoip_database": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-ingest-delete-geoip-database",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-ingest-delete-geoip-database",
       "description": "Delete GeoIP database configurations"
     },
     "stability": "stable",

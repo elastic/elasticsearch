@@ -1,0 +1,5 @@
+area: Search
+issues: []
+pr: 171473
+summary: Fix NPE parsing `_geo_distance` sort
+type: bug

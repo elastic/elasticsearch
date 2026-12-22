@@ -152,15 +152,26 @@ public class CrossIndexModeGenerativeRestRunnerTests extends ESTestCase {
     }
 
     // -----------------------------------------------------------------------
-    // toCanonical — SKIP_VALUE_COLUMN_TYPES placeholder
+    // toCanonical — point and flattened columns are compared, not skipped
     // -----------------------------------------------------------------------
 
-    /** geo_point columns are replaced by "~" regardless of value. */
-    public void testGeoPointColumnSkipped() {
+    public void testGeoPointColumnCompared() {
         List<Column> schema = List.of(new Column("loc", "geo_point", List.of()));
-        List<List<Object>> rows = List.of(List.of("POINT (1.0 2.0)"));
-        List<String> canon = toCanonical(rows, schema);
-        assertEquals(List.of("~"), canon);
+        assertNotEquals(toCanonical(List.of(List.of("POINT (1.0 2.0)")), schema), toCanonical(List.of(List.of("POINT (1.0 3.0)")), schema));
+    }
+
+    public void testFlattenedArrayOrderAndDuplicatesAbsorbed() {
+        List<Column> schema = List.of(new Column("f", "flattened", List.of()));
+        List<List<Object>> standard = List.of(List.of(Map.of("host", Map.of("ip", List.of("a", "b")))));
+        List<List<Object>> columnar = List.of(List.of(Map.of("host", Map.of("ip", List.of("b", "a", "a")))));
+        assertEquals(toCanonical(standard, schema), toCanonical(columnar, schema));
+    }
+
+    public void testFlattenedDifferentValueDetected() {
+        List<Column> schema = List.of(new Column("f", "flattened", List.of()));
+        List<List<Object>> ref = List.of(List.of(Map.of("host", Map.of("ip", List.of("a", "b")))));
+        List<List<Object>> cand = List.of(List.of(Map.of("host", Map.of("ip", List.of("a", "c")))));
+        assertNotEquals(toCanonical(ref, schema), toCanonical(cand, schema));
     }
 
     // -----------------------------------------------------------------------

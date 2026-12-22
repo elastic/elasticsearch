@@ -3984,6 +3984,28 @@ f2         | c
 k1         | k
 ;
 
+loadAllViewAnswersTheColumnOfASiblingFromItsMap
+skip_flattened_rewrite: keyword_also_a_flattened_key
+required_capability: flattened_keys
+required_capability: flattened_key_reads
+required_capability: flattened_key_reads_in_branches
+required_capability: views_with_branching
+required_capability: views_crud_as_index_actions
+required_capability: optional_fields_load_all_v2
+
+SET unmapped_fields="load_all"\;
+FROM flattened_paths_keyword, view_flattened_paths_map_only
+| KEEP id, attributes.host
+| SORT id
+;
+warning:Field [attributes] is unmapped in some indices and has no implicit conversion from KEYWORD; it is null in those indices
+
+id:keyword | attributes.host:keyword
+f1         | a
+f2         | c
+k1         | k
+;
+
 forkAfterViewWithFork
 required_capability: fork_v9
 required_capability: views_with_no_branching

@@ -1625,17 +1625,18 @@ public class TimeSeriesIT extends AbstractEsqlIntegTestCase {
     }
 
     /**
-     * A Prometheus label value is a string, so an integer or boolean dimension matches by its text: the label a selector reads
+     * A Prometheus label value is a string, so a dimension of another type matches by its text: the label a selector reads
      * from the source, a number there, matches the same label an aggregate groups by, a column, whichever side each is on.
      * The unsigned_long mapper is a plugin this cluster lacks, and the time series metadata function tests cover its text.
+     * A float dimension does not match: a column holds the double nearest the float, whose text differs from the source's.
      */
-    public void testPromqlMatchingOnNumericDimensions() {
+    public void testPromqlMatchingOnTypedDimensions() {
         assumeTrue(
             "PromQL time series metadata functions are required",
             EsqlCapabilities.Cap.PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled()
         );
-        String index = "promql-matching-on-numeric-dimensions";
-        List<String> dimensions = List.of("shard", "slot", "ok");
+        String index = "promql-matching-on-typed-dimensions";
+        List<String> dimensions = List.of("shard", "slot", "ok", "ratio", "addr");
         assertAcked(
             indicesAdmin().prepareCreate(index)
                 .setSettings(
@@ -1656,14 +1657,54 @@ public class TimeSeriesIT extends AbstractEsqlIntegTestCase {
                     "type=integer,time_series_dimension=true",
                     "ok",
                     "type=boolean,time_series_dimension=true",
+                    "ratio",
+                    "type=double,time_series_dimension=true",
+                    "addr",
+                    "type=ip,time_series_dimension=true",
                     "tx",
                     "type=double,time_series_metric=gauge",
                     "rx",
                     "type=double,time_series_metric=gauge"
                 )
         );
-        indexPromqlSample(index, "cluster", "prod", "shard", 1, "slot", 7, "ok", true, "tx", 3.0, "rx", 2.0);
-        indexPromqlSample(index, "cluster", "prod", "shard", 2, "slot", 8, "ok", false, "tx", 5.0, "rx", 4.0);
+        indexPromqlSample(
+            index,
+            "cluster",
+            "prod",
+            "shard",
+            1,
+            "slot",
+            7,
+            "ok",
+            true,
+            "ratio",
+            1.1,
+            "addr",
+            "10.0.0.1",
+            "tx",
+            3.0,
+            "rx",
+            2.0
+        );
+        indexPromqlSample(
+            index,
+            "cluster",
+            "prod",
+            "shard",
+            2,
+            "slot",
+            8,
+            "ok",
+            false,
+            "ratio",
+            2.2,
+            "addr",
+            "10.0.0.2",
+            "tx",
+            5.0,
+            "rx",
+            4.0
+        );
         refresh(index);
         for (String dimension : dimensions) {
             for (String expression : List.of(
@@ -1716,6 +1757,111 @@ public class TimeSeriesIT extends AbstractEsqlIntegTestCase {
             String expression = "(tx * on(cluster) group_left(" + label + ") info) / on(" + label + ") rx";
             assertRowsAnyOrder(promqlQuery(index, expression) + " | KEEP result", List.of(List.of(1.5)));
         }
+    }
+
+    /**
+     * The labels of a matched vector, read back from columns, still match the typed labels another operand reads from the source,
+     * as does a label value a function generates, a string.
+     */
+    public void testPromqlMatchingOnMatchedOperand() {
+        assumeTrue(
+            "PromQL time series metadata functions are required",
+            EsqlCapabilities.Cap.PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled()
+        );
+        String index = "promql-matching-on-matched-operand";
+        createPromqlMatchingIndex(index, "shard", "type=long,time_series_dimension=true");
+        indexPromqlSample(index, "cluster", "prod", "shard", 1, "tx", 3.0, "rx", 2.0);
+        indexPromqlSample(index, "cluster", "prod", "shard", 2, "tx", 5.0, "rx", 4.0);
+        refresh(index);
+        String matched = "(tx / on(shard) group_left sum by (shard) (rx))";
+        for (String expression : List.of(matched + " * on(shard) rx", matched + " * rx", "rx * on(shard) " + matched)) {
+            assertRowsAnyOrder(promqlQuery(index, expression) + " | KEEP result", List.of(List.of(3.0), List.of(5.0)));
+        }
+        String generated = "sum by (shard) (label_replace(tx, \"shard\", \"1\", \"\", \"\")) * on(shard) rx";
+        assertRowsAnyOrder(promqlQuery(index, generated) + " | KEEP result", List.of(List.of(16.0)));
+    }
+
+    /** {@code or} drops a series of its right side that a matched vector on its left already holds, whatever the label types. */
+    public void testPromqlUnionOfMatchedOperand() {
+        assumeTrue(
+            "PromQL time series metadata functions are required",
+            EsqlCapabilities.Cap.PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled()
+        );
+        String index = "promql-union-of-matched-operand";
+        createPromqlMatchingIndex(index, "shard", "type=long,time_series_dimension=true");
+        indexPromqlSample(index, "cluster", "prod", "shard", 1, "tx", 3.0, "rx", 2.0);
+        indexPromqlSample(index, "cluster", "prod", "shard", 2, "tx", 5.0, "rx", 4.0);
+        refresh(index);
+        String expression = "(tx / on(shard) group_left sum by (shard) (rx)) or tx";
+        assertRowsAnyOrder(promqlQuery(index, expression) + " | KEEP result", List.of(List.of(1.5), List.of(1.25)));
+    }
+
+    /** A numeric label read back from a matched vector as text still matches the same label held by another operand as a number. */
+    public void testPromqlMatchingNumericLabelAcrossNestedJoins() {
+        assumeTrue(
+            "PromQL time series metadata functions are required",
+            EsqlCapabilities.Cap.PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled()
+        );
+        String index = "promql-matching-across-nested-joins";
+        createPromqlMatchingIndex(index, "shard", "type=long,time_series_dimension=true", "cost", "type=double,time_series_metric=gauge");
+        indexPromqlSample(index, "cluster", "prod", "shard", 1, "tx", 2.0, "rx", 3.0, "cost", 4.0);
+        refresh(index);
+        String expression = "(tx + on(shard) rx) * on(shard) sum by (shard) (cost)";
+        assertRowsAnyOrder(promqlQuery(index, expression) + " | KEEP result", List.of(List.of(20.0)));
+    }
+
+    /** A label one index holds at the top level and another below a passthrough object matches across both. */
+    public void testPromqlMatchingAcrossLabelLayouts() {
+        assumeTrue(
+            "PromQL time series metadata functions are required",
+            EsqlCapabilities.Cap.PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled()
+        );
+        String flat = "promql-layouts-flat";
+        createPromqlMatchingIndex(flat, "shard", "type=long,time_series_dimension=true");
+        String passthrough = "promql-layouts-passthrough";
+        assertAcked(indicesAdmin().prepareCreate(passthrough).setSettings(promqlMatchingIndexSettings()).setMapping("""
+            {
+              "properties": {
+                "@timestamp": { "type": "date" },
+                "cluster": { "type": "keyword", "time_series_dimension": true },
+                "attributes": {
+                  "type": "passthrough",
+                  "priority": 10,
+                  "time_series_dimension": true,
+                  "properties": { "shard": { "type": "long" } }
+                },
+                "tx": { "type": "double", "time_series_metric": "gauge" },
+                "rx": { "type": "double", "time_series_metric": "gauge" }
+              }
+            }
+            """));
+        indexPromqlSample(flat, "cluster", "prod", "shard", 1, "tx", 3.0, "rx", 2.0);
+        indexPromqlSample(passthrough, "cluster", "prod", "attributes.shard", 2, "tx", 5.0, "rx", 4.0);
+        refresh(flat, passthrough);
+        for (String expression : List.of(
+            "tx / on(shard) sum by (shard) (rx)",
+            "sum by (shard) (tx) / on(shard) rx",
+            "tx / on(shard) group_left sum by (shard) (rx)"
+        )) {
+            assertRowsAnyOrder(promqlQuery("promql-layouts-*", expression) + " | KEEP result", List.of(List.of(1.5), List.of(1.25)));
+        }
+    }
+
+    private void createPromqlMatchingIndex(String index, String... dimensions) {
+        List<String> mapping = new ArrayList<>(List.of("@timestamp", "type=date", "cluster", "type=keyword,time_series_dimension=true"));
+        mapping.addAll(List.of(dimensions));
+        mapping.addAll(List.of("tx", "type=double,time_series_metric=gauge", "rx", "type=double,time_series_metric=gauge"));
+        assertAcked(
+            indicesAdmin().prepareCreate(index).setSettings(promqlMatchingIndexSettings()).setMapping(mapping.toArray(String[]::new))
+        );
+    }
+
+    private static Settings.Builder promqlMatchingIndexSettings() {
+        return Settings.builder()
+            .put("index.mode", "time_series")
+            .putList("index.routing_path", "cluster")
+            .put("index.time_series.start_time", "2024-05-10T00:00:00Z")
+            .put("index.time_series.end_time", "2024-05-10T01:00:00Z");
     }
 
     /** Removing the metric name from the output must not merge histogram families before their quantiles. */
@@ -1792,7 +1938,7 @@ public class TimeSeriesIT extends AbstractEsqlIntegTestCase {
 
     private void assertRowsAnyOrder(String query, List<List<Object>> expected) {
         try (EsqlQueryResponse response = run(query)) {
-            assertThat(EsqlTestUtils.getValuesList(response), containsInAnyOrder(expected.toArray()));
+            assertThat(query, EsqlTestUtils.getValuesList(response), containsInAnyOrder(expected.toArray()));
         }
     }
 

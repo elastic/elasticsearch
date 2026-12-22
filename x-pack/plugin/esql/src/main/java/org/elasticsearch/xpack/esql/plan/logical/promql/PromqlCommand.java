@@ -32,6 +32,7 @@ import org.elasticsearch.xpack.esql.core.util.Holder;
 import org.elasticsearch.xpack.esql.expression.function.TimestampAware;
 import org.elasticsearch.xpack.esql.expression.function.TimestampBoundsAware;
 import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.AbstractTimeSeriesMetadataFunction;
+import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.TimeSeriesMetadataFilter;
 import org.elasticsearch.xpack.esql.parser.promql.PromqlLogicalPlanBuilder;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.UnaryPlan;
@@ -420,14 +421,19 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
 
     /**
      * Whether a translation may use the time series metadata functions: only with {@link #TIMESERIES_METADATA_FUNCTIONS_FEATURE_FLAG},
-     * and only when every node, as of {@code minimumVersion}, knows them.
+     * and only when every node, as of {@code minimumVersion}, knows them, the label set form of {@link TimeSeriesMetadataFilter}
+     * included.
      */
     public static boolean enableTsMetaFunctions(TransportVersion minimumVersion) {
         return TIMESERIES_METADATA_FUNCTIONS_FEATURE_FLAG.isEnabled()
-            && minimumVersion.supports(AbstractTimeSeriesMetadataFunction.ENABLE_TSMETADATA_FN);
+            && minimumVersion.supports(TimeSeriesMetadataFilter.TS_METADATA_LABEL_SET);
     }
 
-    public void verify(Failures failures, int maxBranches, String limitSource, boolean enableTsMetaFunctions) {
+    /**
+     * Verifies the PromQL plan. {@code roots} are the passthrough objects of the queried indices, below which a label is also named
+     * by its path, see {@link AbstractTimeSeriesMetadataFunction#labelName}.
+     */
+    public void verify(Failures failures, int maxBranches, String limitSource, boolean enableTsMetaFunctions, List<String> roots) {
         LogicalPlan p = promqlPlan();
         boolean hasStep = step.value() != null;
         boolean hasRangeAndBuckets = start.value() != null && end.value() != null && buckets.value() != null;
@@ -589,9 +595,10 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
                         failures.add(fail(lp, "PromQL vector matching is not enabled in this build [{}]", lp.sourceText()));
                         return;
                     }
-                    if (matchesOnMetricName(binaryOperator.match())) {
+                    if (enableTsMetaFunctions && matchesOnMetricName(binaryOperator.match(), roots)) {
                         // Only an index that stores the metric name as a dimension, as Prometheus remote write does, holds
-                        // __name__ in a label set. Elsewhere it is null on both sides, so different metrics would match.
+                        // __name__ in its time series metadata. Elsewhere it is absent on both sides, so different metrics
+                        // would match.
                         failures.add(fail(lp, "vector matching on [__name__] is not supported [{}]", lp.sourceText()));
                         return;
                     }
@@ -1045,10 +1052,12 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
     /**
      * Whether a match pairs or copies series by the metric name: {@code on (...)}, {@code group_left (...)} or
      * {@code group_right (...)} listing {@code __name__}. {@code ignoring (__name__)} only drops it from the signature.
+     * A label may be written by its path below one of the {@code roots}, as the translation reads it.
      */
-    private static boolean matchesOnMetricName(VectorMatch match) {
-        return (match.filter() == VectorMatch.Filter.ON && match.filterLabels().contains(LabelMatcher.NAME))
-            || match.groupingLabels().contains(LabelMatcher.NAME);
+    private static boolean matchesOnMetricName(VectorMatch match, List<String> roots) {
+        Predicate<String> metricName = label -> LabelMatcher.NAME.equals(AbstractTimeSeriesMetadataFunction.labelName(label, roots));
+        return (match.filter() == VectorMatch.Filter.ON && match.filterLabels().stream().anyMatch(metricName))
+            || match.groupingLabels().stream().anyMatch(metricName);
     }
 
     private static boolean containsVectorMatch(LogicalPlan plan) {

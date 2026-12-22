@@ -39,6 +39,7 @@ import org.elasticsearch.xpack.esql.expression.function.scalar.conditional.Case;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToDatetime;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToDouble;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToString;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nulls.Coalesce;
 import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.AbstractTimeSeriesMetadataFunction;
 import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.TimeSeriesMetadataFilter;
 import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.TimeSeriesMetadataPath;
@@ -305,7 +306,8 @@ public record TranslationContext(
             VectorMatch match = op.match();
             if (match.filter() != VectorMatch.Filter.NONE || match.grouping() != Joining.NONE) {
                 IntermediateResult matched = op.translate(this);
-                return doTranslateFinal(emitTimeSeriesAlias(matched, new NameId()), false);
+                LogicalPlan plan = enableTsMetaFunctions() ? emitTimeSeriesAlias(matched, new NameId()) : matched.plan();
+                return doTranslateFinal(plan, false);
             }
         }
 
@@ -474,27 +476,64 @@ public record TranslationContext(
         List<Attribute> unionOutput = VectorBinarySet.unionOutputByName(branchPlans);
         var union = new UnionAll(source, branchPlans, unionOutput);
 
-        // Left-preferring dedup: group by every column except the value and the branch tag, keep the lowest branch. Where
+        // Left-preferring dedup: group by every column except the value and the branch tag, keep the lowest branch. With
+        // time series metadata a series groups by its step and its label set instead, see unionSignature. Where
         // results drop the metric name a series' labels group without it, which Prometheus' or leaves out: translateFinal
         // rejects an operand outputting it, so each holds one series per label set.
         var groupings = new ArrayList<Expression>();
         Attribute branchAttr = null;
+        Attribute timeSeriesMetadata = null;
         LogicalPlan plan = union;
         for (Attribute attr : unionOutput) {
             if (attr.name().equals(cmd.branchColumnName())) {
                 branchAttr = attr;
             } else if (packings.contains(attr.name())) {
                 continue;
-            } else if (attr.name().equals(MetadataAttribute.TIMESERIES) && dropsMetricName()) {
-                Alias signature = new Alias(source, SIGNATURE, unset(attr, Stream.of(LabelMatcher.NAME)));
-                plan = new Eval(source, plan, List.of(signature));
-                groupings.add(signature.toAttribute());
+            } else if (attr.name().equals(MetadataAttribute.TIMESERIES) && enableTsMetaFunctions()) {
+                timeSeriesMetadata = attr;
             } else if (attr.name().equals(cmd.valueColumnName()) == false) {
                 groupings.add(attr);
             }
         }
+        if (timeSeriesMetadata != null) {
+            Alias signature = new Alias(source, SIGNATURE, unionSignature(timeSeriesMetadata, groupings));
+            plan = new Eval(source, plan, List.of(signature));
+            groupings.removeIf(grouping -> ((Attribute) grouping).name().equals(cmd.stepColumnName()) == false);
+            groupings.add(signature.toAttribute());
+        }
         var order = new Order(source, branchAttr, Order.OrderDirection.ASC, Order.NullsPosition.LAST);
         return new TopNBy(source, plan, List.of(order), new Literal(source, 1, DataType.INTEGER), groupings);
+    }
+
+    /**
+     * The label set a series of a union has, its key to dedup by. A branch outputs a label either as a column or in its time series
+     * metadata, and a union fills the column with null where a branch keeps the label in the metadata. A label read back from a
+     * column is text where the source may hold another type. So every label {@code column} that has a value is written over the
+     * metadata, and the label set compares the values as text.
+     */
+    private Expression unionSignature(Attribute metadata, List<Expression> columns) {
+        Source source = cmd.source();
+        Expression labels = metadata;
+        for (Expression grouping : columns) {
+            Attribute column = (Attribute) grouping;
+            if (column.name().equals(cmd.stepColumnName())) {
+                continue;
+            }
+            String label = mapFinite(column);
+            Expression text = labelText(column);
+            Expression held = new TimeSeriesMetadataPath(source, metadata, Literal.keyword(source, labelName(label)), roots);
+            Expression value = new Coalesce(source, text, List.of(held));
+            labels = new TimeSeriesMetadataSet(source, labels, Literal.keyword(source, labelName(label)), value, labelPath(label), roots);
+        }
+        return labelSet(labels, dropsMetricName() ? Stream.of(LabelMatcher.NAME) : Stream.of(), true);
+    }
+
+    /**
+     * The value of a label {@code column} as PromQL compares it, a string. A label read from the time series metadata is text
+     * where a column of the source may hold another type.
+     */
+    public Expression labelText(Attribute column) {
+        return DataType.isString(column.dataType()) ? column : new ToString(column.source(), column, configuration());
     }
 
     /**
@@ -782,9 +821,7 @@ public record TranslationContext(
         Expression metadata = finest == null ? Literal.keyword(source, "{}") : packed(table, finest);
         for (String label : table.schema().labels()) {
             Attribute column = table.label(label);
-            Expression value = column == null ? new Literal(source, null, DataType.KEYWORD)
-                : DataType.isString(column.dataType()) ? column
-                : new ToString(source, column, configuration());
+            Expression value = column == null ? new Literal(source, null, DataType.KEYWORD) : labelText(column);
             metadata = new TimeSeriesMetadataSet(
                 source,
                 metadata,
@@ -906,6 +943,19 @@ public record TranslationContext(
             .<Expression>map(label -> Literal.keyword(packing.source(), label))
             .toList();
         return names.isEmpty() ? packing : new TimeSeriesMetadataFilter(packing.source(), packing, names, true, roots);
+    }
+
+    /**
+     * The label set of the {@code labels} of {@code metadata}, or of every other label when {@code exclude}: a key two series with
+     * the same labels share whatever paths and types their time series metadata holds them at, see {@link TimeSeriesMetadataFilter}.
+     */
+    public Expression labelSet(Expression metadata, Stream<String> labels, boolean exclude) {
+        List<Expression> names = labels.map(this::labelName)
+            .distinct()
+            .sorted()
+            .<Expression>map(label -> Literal.keyword(metadata.source(), label))
+            .toList();
+        return new TimeSeriesMetadataFilter(metadata.source(), metadata, names, exclude, true, roots);
     }
 
     /**

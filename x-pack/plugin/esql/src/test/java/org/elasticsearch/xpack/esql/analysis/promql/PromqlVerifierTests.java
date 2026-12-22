@@ -25,7 +25,13 @@ import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.querydsl.QueryDslTimestampBoundsExtractor.TimestampBounds;
+import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.type.DateEsField;
+import org.elasticsearch.xpack.esql.core.type.EsField;
+import org.elasticsearch.xpack.esql.core.type.KeywordEsField;
 import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.AbstractTimeSeriesMetadataFunction;
+import org.elasticsearch.xpack.esql.index.EsIndex;
+import org.elasticsearch.xpack.esql.index.IndexProperties;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.promql.TranslatePromqlToEsqlPlan;
 import org.elasticsearch.xpack.esql.parser.ParsingException;
 import org.elasticsearch.xpack.esql.parser.promql.PromqlAstTests;
@@ -47,7 +53,9 @@ import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.analyzer;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.configuration;
@@ -792,6 +800,71 @@ public class PromqlVerifierTests extends ESTestCase {
         for (String query : List.of("abs(sort(network.bytes_in))", "sum(sort_desc(network.bytes_in))", "topk(1, sort(network.bytes_in))")) {
             assertTrue(query, analyzer.query("PROMQL index=test time=\"2025-10-31T00:00:00Z\" " + query).resolved());
         }
+    }
+
+    /**
+     * Only an index that stores the metric name as a dimension holds {@code __name__} in its time series metadata. Elsewhere a match
+     * on it would pair the series of different metrics, so a match or a {@code group_x} naming it is rejected.
+     */
+    public void testVectorMatchingOnMetricNameRejected() {
+        assumeTrue("PromQL label container functions are required", EsqlCapabilities.Cap.PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled());
+        TestAnalyzer analyzer = analyzer().addIndex("test", "tsdb-mapping.json", IndexMode.TIME_SERIES)
+            .stripErrorPrefix(true)
+            .unmappedResolution(UnmappedResolution.NULLIFY)
+            .minimumTransportVersion(TransportVersion.current());
+        for (String query : List.of(
+            "network.bytes_in / on(__name__) network.bytes_out",
+            "network.bytes_in / on(pod, __name__) group_left network.bytes_out",
+            "network.bytes_in / on(pod) group_left(__name__) network.bytes_out",
+            "network.bytes_in / on(pod) group_right(__name__) network.bytes_out"
+        )) {
+            analyzer.error(
+                "PROMQL index=test step=5m (" + query + ")",
+                containsString("vector matching on [__name__] is not supported [" + query + "]")
+            );
+        }
+        assertTrue(analyzer.query("PROMQL index=test step=5m (network.bytes_in / ignoring(__name__) network.bytes_out)").resolved());
+        // Without a passthrough root labels.__name__ is a label of its own, not the metric name.
+        assertTrue(analyzer.query("PROMQL index=test step=5m (network.bytes_in / on(labels.__name__) network.bytes_out)").resolved());
+    }
+
+    /** Below a passthrough root the metric name may also be written by its path. */
+    public void testVectorMatchingOnMetricNamePathRejected() {
+        assumeTrue("PromQL label container functions are required", EsqlCapabilities.Cap.PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled());
+        Map<String, EsField> labels = Map.of("__name__", dimension("__name__"), "pod", dimension("pod"));
+        Map<String, EsField> mapping = new HashMap<>(labels);
+        mapping.put("@timestamp", DateEsField.dateEsField("@timestamp", Map.of(), true, EsField.TimeSeriesFieldType.NONE));
+        mapping.put("labels", new EsField("labels", DataType.OBJECT, labels, false, false, EsField.TimeSeriesFieldType.NONE, true));
+        mapping.put(
+            "metrics.requests",
+            new EsField("metrics.requests", DataType.DOUBLE, Map.of(), true, EsField.TimeSeriesFieldType.METRIC)
+        );
+        EsIndex index = new EsIndex("test", mapping, Map.of("test", new IndexProperties(IndexMode.TIME_SERIES, 0)), Map.of(), Map.of());
+        TestAnalyzer analyzer = analyzer().addIndex(index)
+            .stripErrorPrefix(true)
+            .unmappedResolution(UnmappedResolution.NULLIFY)
+            .minimumTransportVersion(TransportVersion.current());
+        for (String query : List.of(
+            "metrics.requests / on(labels.__name__) metrics.requests",
+            "metrics.requests / on(pod) group_left(labels.__name__) metrics.requests"
+        )) {
+            analyzer.error(
+                "PROMQL index=test step=5m (" + query + ")",
+                containsString("vector matching on [__name__] is not supported [" + query + "]")
+            );
+        }
+    }
+
+    private static EsField dimension(String name) {
+        return new KeywordEsField(name, Map.of(), true, 0, false, false, EsField.TimeSeriesFieldType.DIMENSION);
+    }
+
+    /** Without the time series metadata functions a match on {@code __name__} is verified as any other match. */
+    public void testVectorMatchingOnMetricNameWithoutTimeSeriesMetadata() {
+        mixedTsdb.error(
+            "PROMQL index=test step=5m (network.bytes_in / on(pod, __name__) network.bytes_out)",
+            containsString("vector matching requires operands with concrete label sets")
+        );
     }
 
     public void testSortAtTopLevelWrappingAnotherFunctionResolves() {

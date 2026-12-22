@@ -66,13 +66,7 @@ public class TimeSeriesMetadataSetTests extends AbstractScalarFunctionTestCase {
             )
         );
         suppliers.add(
-            set(
-                "copies other values as text",
-                "{\"ok\":true,\"shard\":[1,2]}",
-                "pod",
-                "a",
-                "{\"ok\":\"true\",\"pod\":\"a\",\"shard\":[\"1\",\"2\"]}"
-            )
+            set("other values keep their types", "{\"ok\":true,\"shard\":[1,2]}", "pod", "a", "{\"ok\":true,\"pod\":\"a\",\"shard\":[1,2]}")
         );
         // A missing value removes the key and a missing metadata is the empty one, each beside the other argument set.
         suppliers.add(set("null value removes the key", keys, "pod", null, "{\"job\":\"api\"}"));

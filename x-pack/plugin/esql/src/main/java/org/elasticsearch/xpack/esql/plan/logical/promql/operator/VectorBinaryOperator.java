@@ -245,12 +245,13 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         if (dropMetricName) {
             outputLabels.remove(LabelMatcher.NAME);
         }
-        outputLabels.removeIf(MetadataAttribute::isTimeSeriesAttributeName);
-
         List<Attribute> result = new ArrayList<>();
-        Attribute timeSeriesMetadata = keptTimeSeriesMetadata(leftAttrs, rightAttrs);
-        if (timeSeriesMetadata != null) {
-            result.add(timeSeriesMetadata);
+        if (enableTsMetaFunctions) {
+            outputLabels.removeIf(MetadataAttribute::isTimeSeriesAttributeName);
+            Attribute timeSeriesMetadata = keptTimeSeriesMetadata(leftAttrs, rightAttrs);
+            if (timeSeriesMetadata != null) {
+                result.add(timeSeriesMetadata);
+            }
         }
         for (String label : outputLabels) {
             Attribute attr = findAttribute(label, leftAttrs, rightAttrs);
@@ -680,17 +681,20 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         return context.fromTimeSeriesMetadata(joined.plan(), metadataColumn, wanted, declared, joined.valueColumn(), joined.step());
     }
 
-    /** The labels the match compares, the join key. Prometheus leaves {@code __name__} out of a signature unless {@code on} lists it. */
+    /**
+     * The labels the match compares, the join key. Prometheus leaves {@code __name__} out of a signature unless {@code on} lists it.
+     * It is a label set: the sides may hold a label at different paths or with different types, as a column written back as text,
+     * and Prometheus compares label values as strings.
+     */
     private Alias signature(TranslationContext context, Attribute metadata) {
-        Expression signature;
-        if (match.filter() == VectorMatch.Filter.ON) {
-            signature = filterLabels(context, metadata, match.filterLabels(), false);
-        } else {
-            var ignored = new TreeSet<>(match.filterLabels());
+        Collection<String> labels = match.filterLabels();
+        boolean exclude = match.filter() != VectorMatch.Filter.ON;
+        if (exclude) {
+            var ignored = new TreeSet<>(labels);
             ignored.add(LabelMatcher.NAME);
-            signature = filterLabels(context, metadata, ignored, true);
+            labels = ignored;
         }
-        return new Alias(context.cmd().source(), TranslationContext.SIGNATURE, signature);
+        return new Alias(context.cmd().source(), TranslationContext.SIGNATURE, context.labelSet(metadata, labels.stream(), exclude));
     }
 
     /** The value the one side holds for a label a {@code group_x} copies. */
@@ -933,7 +937,15 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         }
         for (String name : keyLabels) {
             Attribute attribute = input.label(name);
-            key.add(attribute != null ? attribute : TranslationContext.emitNullExpression(TranslationContext.mapToRef(name)));
+            if (attribute == null) {
+                key.add(TranslationContext.emitNullExpression(TranslationContext.mapToRef(name)));
+            } else if (context.enableTsMetaFunctions() && DataType.isString(attribute.dataType()) == false) {
+                // An operand matched on its time series metadata holds its labels as text, so a key label compares as text.
+                String keyName = TemporaryNameGenerator.locallyUniqueTemporaryName(attribute.name());
+                key.add(new Alias(attribute.source(), keyName, context.labelText(attribute)));
+            } else {
+                key.add(attribute);
+            }
         }
         return key;
     }
@@ -967,7 +979,7 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
      * side. A left scalar builds, as the vector's series are the rows of the result.
      */
     private Input orient(TranslationContext context, IntermediateResult left, IntermediateResult right) {
-        boolean swapped = match.grouping() == Joining.RIGHT || returnsScalar(left());
+        boolean swapped = match.grouping() == Joining.RIGHT || (enableTsMetaFunctions && returnsScalar(left()));
         IntermediateResult probe = swapped ? right : left;
         IntermediateResult build = reidentify(context, swapped ? left : right);
         return new Input(probe, build, swapped ? right() : left(), swapped ? left() : right(), swapped);

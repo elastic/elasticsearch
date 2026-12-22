@@ -1,0 +1,6 @@
+area: Search
+issues:
+ - 116046
+pr: 170813
+summary: Validate text expansion field types on rewrite
+type: bug

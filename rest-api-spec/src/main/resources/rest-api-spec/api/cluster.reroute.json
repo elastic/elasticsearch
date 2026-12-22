@@ -1,7 +1,7 @@
 {
   "cluster.reroute": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-cluster-reroute",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-cluster-reroute",
       "description": "Reroute the cluster"
     },
     "stability": "stable",

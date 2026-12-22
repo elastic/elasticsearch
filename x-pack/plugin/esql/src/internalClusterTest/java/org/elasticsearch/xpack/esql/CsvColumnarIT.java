@@ -17,7 +17,6 @@ import org.elasticsearch.logging.Logger;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.json.JsonXContent;
 import org.elasticsearch.xpack.esql.CsvSpecReader.CsvTestCase;
-import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.junit.AfterClass;
 import org.junit.BeforeClass;
 
@@ -332,10 +331,7 @@ public class CsvColumnarIT extends CsvIT {
      */
     private static final Set<String> TS_BACKED_VIEWS = VIEW_CONFIGS.entrySet()
         .stream()
-        .filter(
-            e -> e.getValue().requiredCapabilities().contains(EsqlCapabilities.Cap.SUBQUERY_WITH_TS)
-                || usesTsSource(e.getValue().loadQuery())
-        )
+        .filter(e -> usesTsSource(e.getValue().loadQuery()))
         .map(Map.Entry::getKey)
         .collect(java.util.stream.Collectors.toUnmodifiableSet());
 

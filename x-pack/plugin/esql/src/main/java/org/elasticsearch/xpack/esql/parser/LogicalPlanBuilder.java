@@ -1268,8 +1268,7 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
         if (ctx.ENRICH_POLICY_NAME() != null) {
             stringValue = ctx.ENRICH_POLICY_NAME().getText();
         } else {
-            stringValue = ctx.QUOTED_STRING().getText();
-            stringValue = stringValue.substring(1, stringValue.length() - 1);
+            stringValue = unquoteName(ctx, ctx.QUOTED_STRING().getText());
         }
 
         int index = stringValue.indexOf(":");

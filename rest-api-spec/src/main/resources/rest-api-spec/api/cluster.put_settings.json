@@ -1,7 +1,7 @@
 {
   "cluster.put_settings": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-cluster-put-settings",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-cluster-put-settings",
       "description": "Update the cluster settings"
     },
     "stability": "stable",

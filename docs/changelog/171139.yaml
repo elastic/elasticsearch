@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 171139
+summary: Support composite partition path segments
+type: enhancement

@@ -1,7 +1,7 @@
 {
   "security.clone_api_key": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-security-clone-api-key",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-security-clone-api-key",
       "description": "Clone an API key. Creates a new API key with the same role descriptors as an existing key, with a new name, id, and optional expiration and metadata."
     },
     "stability": "stable",

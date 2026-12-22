@@ -501,7 +501,10 @@ public class TransportKnnEvalAction extends HandledTransportAction<KnnEvalReques
                         throw new IllegalArgumentException(
                             "sampling query vectors from field ["
                                 + spec.getField()
-                                + "] returned no documents; check that the indices contain documents with that dense_vector field"
+                                + "] returned no documents"
+                                + (spec.getFilter() == null ? "" : " matching the [filter]")
+                                + "; check that the indices contain documents with that dense_vector field"
+                                + (spec.getFilter() == null ? "" : " that match the filter")
                         );
                     }
                     evaluate(task, spec, sampledQueries, true, fieldType, indexInfo, pointInTimeId, delegate);

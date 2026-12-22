@@ -66,7 +66,6 @@ import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
-import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
@@ -241,8 +240,8 @@ public class HttpClientManagerTests extends ESTestCase {
                 assertThat(leaseTimes, hasSize(2));
                 assertThat(leaseTimes.get(0).attributes(), equalTo(leasedAttributes));
                 assertThat(leaseTimes.get(1).attributes(), equalTo(leasedAttributes));
-                // the first request got its connection right away, the second one had to wait for the first to finish
-                assertThat(leaseTimes.get(0).getLong(), lessThan(minimumQueuedMillis));
+                // The second request had to wait for the first to finish. The first one's wait is not asserted: it is wall-clock time
+                // that a slow machine can stretch, and the unit tests of the lease timing cover it with a fake clock.
                 assertThat(leaseTimes.get(1).getLong(), greaterThanOrEqualTo(minimumQueuedMillis));
 
                 // the connection is returned to the pool shortly after the response was delivered

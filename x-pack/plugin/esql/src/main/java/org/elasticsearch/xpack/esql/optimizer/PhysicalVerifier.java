@@ -9,11 +9,15 @@ package org.elasticsearch.xpack.esql.optimizer;
 
 import org.elasticsearch.xpack.esql.capabilities.PostPhysicalOptimizationVerificationAware;
 import org.elasticsearch.xpack.esql.common.Failures;
+import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
+import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.FirstDocId;
 import org.elasticsearch.xpack.esql.optimizer.rules.PlanConsistencyChecker;
 import org.elasticsearch.xpack.esql.plan.logical.ExecutesOn;
+import org.elasticsearch.xpack.esql.plan.physical.AggregateExec;
 import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExchangeExec;
 import org.elasticsearch.xpack.esql.plan.physical.FetchExec;
@@ -126,7 +130,8 @@ public final class PhysicalVerifier extends PostOptimizationPhasePlanVerifier<Ph
 
     /**
      * Whether the {@code _doc} that {@code plan} outputs as one of {@code documents} crossed an exchange. A merge takes the
-     * {@code _doc} of each branch at the same position, so the {@code _doc} of every branch must have crossed one.
+     * {@code _doc} of each branch at the same position, so the {@code _doc} of every branch must have crossed one. An
+     * aggregation keeps the first {@code _doc} of each group, which must have crossed one too.
      */
     private static boolean crossedAnExchange(PhysicalPlan plan, Set<NameId> documents) {
         if (plan instanceof ExchangeExec exchange && exchange.output().stream().anyMatch(attribute -> documents.contains(attribute.id()))) {
@@ -138,24 +143,49 @@ public final class PhysicalVerifier extends PostOptimizationPhasePlanVerifier<Ph
                 return merge.children().stream().allMatch(branch -> crossedAnExchange(branch, documentsAt(branch, positions)));
             }
         }
+        if (plan instanceof AggregateExec aggregate) {
+            Set<NameId> firstDocuments = firstDocumentsOf(aggregate, documents);
+            if (firstDocuments.isEmpty() == false) {
+                return crossedAnExchange(aggregate.child(), firstDocuments);
+            }
+        }
         return plan.children().stream().anyMatch(child -> crossedAnExchange(child, documents));
     }
 
     /**
      * The ids of the {@code _doc} columns {@code fetch} reads, below it. A {@code FORK} merges the {@code _doc} of each
-     * branch at the same position, so one fetch can read the {@code _doc} of several exchanges.
+     * branch at the same position, and an aggregation like the one of {@code FUSE} keeps the first {@code _doc} of each
+     * group, so one fetch can read the {@code _doc} of several exchanges.
      */
     private static Set<NameId> documentsReadBy(FetchExec fetch) {
         Set<NameId> documents = new HashSet<>();
         documents.add(fetch.doc().id());
-        // parents come first, so the _doc a merge passes on is known before its branches
-        fetch.child().forEachDown(MergeExec.class, merge -> {
-            List<Integer> positions = positionsOf(merge, documents);
-            for (PhysicalPlan branch : merge.children()) {
-                documents.addAll(documentsAt(branch, positions));
+        // parents come first, so the _doc a node passes on is known before the nodes below it
+        fetch.child().forEachDown(node -> {
+            if (node instanceof MergeExec merge) {
+                List<Integer> positions = positionsOf(merge, documents);
+                for (PhysicalPlan branch : merge.children()) {
+                    documents.addAll(documentsAt(branch, positions));
+                }
+            } else if (node instanceof AggregateExec aggregate) {
+                documents.addAll(firstDocumentsOf(aggregate, documents));
             }
         });
         return documents;
+    }
+
+    /** The ids of the {@code _doc} columns whose first value per group {@code aggregate} outputs as one of {@code documents}. */
+    private static Set<NameId> firstDocumentsOf(AggregateExec aggregate, Set<NameId> documents) {
+        Set<NameId> firstDocuments = new HashSet<>();
+        for (NamedExpression expression : aggregate.aggregates()) {
+            if (documents.contains(expression.id())
+                && expression instanceof Alias alias
+                && alias.child() instanceof FirstDocId firstDocId
+                && firstDocId.field() instanceof Attribute doc) {
+                firstDocuments.add(doc.id());
+            }
+        }
+        return firstDocuments;
     }
 
     /** The positions of the merge output that hold one of {@code documents}. */

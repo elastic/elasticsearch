@@ -657,7 +657,7 @@ public class InternalDistributionBwcSetupPlugin implements Plugin<Project> {
         // action rather than the Project instance (which is not CC-serializable).
         bwcSetupExtension.bwcTask(bwcTaskName, c -> {
             c.doFirst(task -> bwcMode.logSourceBuildFallback(task, artifact, bwcVersion.get().toString()));
-            c.getInputs().file(new File(project.getBuildDir(), "refspec")).withPathSensitivity(PathSensitivity.RELATIVE);
+            c.getInputs().file(project.getLayout().getBuildDirectory().file("refspec")).withPathSensitivity(PathSensitivity.RELATIVE);
             if (artifact.useNativeExpanded()) {
                 c.getOutputs().dir(expectedOutputFile);
             } else {

@@ -32,6 +32,7 @@ import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.logging.HeaderWarning;
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.time.DateFormatter;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.BigArrays;
@@ -55,6 +56,7 @@ import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.StringUtils;
+import org.elasticsearch.xpack.esql.datasources.cache.ExternalByteCache;
 import org.elasticsearch.xpack.esql.datasources.cache.FooterByteCache;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractor;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
@@ -88,12 +90,14 @@ import java.nio.file.Files;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 import static org.hamcrest.Matchers.allOf;
@@ -181,6 +185,123 @@ public class OrcFormatReaderTests extends ESTestCase {
         }
         assertEquals(0L, readBreaker[0].getUsed());
         assertEquals(0L, nodeBreaker.getUsed());
+    }
+
+    public void testSsdByteCacheDelegationSkipsFooterByteHeapWhileKeepingParsedFootersWarm() throws Exception {
+        TypeDescription schema = TypeDescription.createStruct()
+            .addField("id", TypeDescription.createLong())
+            .addField("name", TypeDescription.createString());
+        byte[] orcData = createOrcFile(schema, batch -> {
+            batch.size = 2;
+            ((LongColumnVector) batch.cols[0]).vector[0] = 1;
+            ((BytesColumnVector) batch.cols[1]).setVal(0, "a".getBytes(StandardCharsets.UTF_8));
+            ((LongColumnVector) batch.cols[0]).vector[1] = 2;
+            ((BytesColumnVector) batch.cols[1]).setVal(1, "b".getBytes(StandardCharsets.UTF_8));
+        });
+        AtomicInteger streamReads = new AtomicInteger();
+        AtomicInteger rangeReads = new AtomicInteger();
+        StorageObject delegate = createStorageObject(orcData);
+        StorageObject counting = new StorageObject() {
+            @Override
+            public void attachMetrics(ExternalSourceMetrics metrics, String scheme) {
+                delegate.attachMetrics(metrics, scheme);
+            }
+
+            @Override
+            public StorageIdentity storageIdentity() {
+                return delegate.storageIdentity();
+            }
+
+            @Override
+            public InputStream newStream() throws IOException {
+                streamReads.incrementAndGet();
+                return delegate.newStream();
+            }
+
+            @Override
+            public InputStream newStream(long position, long length) throws IOException {
+                streamReads.incrementAndGet();
+                rangeReads.incrementAndGet();
+                return delegate.newStream(position, length);
+            }
+
+            @Override
+            public long length() throws IOException {
+                return delegate.length();
+            }
+
+            @Override
+            public Instant lastModified() throws IOException {
+                return delegate.lastModified();
+            }
+
+            @Override
+            public boolean exists() throws IOException {
+                return delegate.exists();
+            }
+
+            @Override
+            public StoragePath path() {
+                return delegate.path();
+            }
+
+            @Override
+            public String version() {
+                return delegate.version();
+            }
+        };
+
+        Map<FooterByteCache.Key, byte[]> ssdStoreMap = new HashMap<>();
+        ExternalByteCache ssdStore = new ExternalByteCache() {
+            @Override
+            public byte[] get(FooterByteCache.Key k) {
+                return ssdStoreMap.get(k);
+            }
+
+            @Override
+            public void put(FooterByteCache.Key k, byte[] bytes) {
+                ssdStoreMap.put(k, bytes);
+            }
+
+            @Override
+            public long weightBytes() {
+                return ssdStoreMap.values().stream().mapToLong(b -> b.length).sum();
+            }
+
+            @Override
+            public boolean isHeapBacked() {
+                return false;
+            }
+        };
+
+        OrcFormatReader delegated = new OrcFormatReader(Settings.EMPTY, blockFactory, ssdStore);
+        FooterByteCache.Key key = FooterByteCache.Key.keyFor(counting, counting.length());
+        List<SplitRange> first = delegated.discoverSplitRanges(counting);
+        assertFalse(first.isEmpty());
+        int readsAfterFirst = streamReads.get();
+        int rangeReadsAfterFirst = rangeReads.get();
+        assertThat(readsAfterFirst, greaterThan(0));
+        assertThat(rangeReadsAfterFirst, greaterThan(0));
+        assertEquals(0L, delegated.footerBytesForTests().weightBytes());
+        assertThat("SSD ExternalByteCache must store raw bytes", ssdStoreMap.size(), greaterThan(0));
+        assertNotNull("parsed ORC tail must still be cached when raw bytes are delegated to SSD", delegated.parsedTailForTests(key));
+        assertThat("fill ratio must still reflect ParsedFooterCache", delegated.maxCacheFillRatio(), greaterThan(0.0));
+
+        List<SplitRange> second = delegated.discoverSplitRanges(counting);
+        assertEquals(first.size(), second.size());
+        assertEquals("second call must hit ParsedFooterCache with zero storage reads", readsAfterFirst, streamReads.get());
+        assertEquals(0L, delegated.footerBytesForTests().weightBytes());
+
+        // A second reader sharing the same SSD ExternalByteCache with a cold ParsedFooterCache reads from SSD with 0 range reads.
+        OrcFormatReader secondReader = new OrcFormatReader(Settings.EMPTY, blockFactory, ssdStore);
+        List<SplitRange> third = secondReader.discoverSplitRanges(counting);
+        assertEquals(first.size(), third.size());
+        assertEquals(
+            "cold parsed cache must hit SSD ExternalByteCache with zero footer range reads",
+            rangeReadsAfterFirst,
+            rangeReads.get()
+        );
+        assertEquals(0L, secondReader.footerBytesForTests().weightBytes());
     }
 
     /** Files that disagree on what {@code x} is have it read as unsupported, whole or by range, though this one holds numbers. */

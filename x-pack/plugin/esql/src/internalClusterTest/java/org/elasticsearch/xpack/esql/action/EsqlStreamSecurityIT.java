@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.action;
 
 import org.apache.http.util.EntityUtils;
 import org.elasticsearch.Build;
+import org.elasticsearch.ElasticsearchSecurityException;
 import org.elasticsearch.ResourceNotFoundException;
 import org.elasticsearch.action.bulk.BatchIndexingEnabled;
 import org.elasticsearch.action.bulk.EscfBulkService;
@@ -40,6 +41,8 @@ import org.elasticsearch.test.rest.ObjectPath;
 import org.elasticsearch.xcontent.json.JsonXContent;
 import org.elasticsearch.xpack.core.XPackSettings;
 import org.elasticsearch.xpack.core.async.AsyncSearchSecurity;
+import org.elasticsearch.xpack.core.esql.action.EsqlQueryRequestBuilder.ExecutionMetadata;
+import org.elasticsearch.xpack.core.esql.action.EsqlStreamInternalQueryAction;
 import org.elasticsearch.xpack.core.security.SecurityContext;
 import org.elasticsearch.xpack.core.security.action.apikey.CreateApiKeyAction;
 import org.elasticsearch.xpack.core.security.action.apikey.CreateApiKeyRequest;
@@ -82,10 +85,13 @@ import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescr
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_HEADERS;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_ID_FIELD;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasKey;
+import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.nullValue;
 
 /**
  * Stored streams on a cluster with security, with real users that the security plugin authenticates.
@@ -352,6 +358,34 @@ public class EsqlStreamSecurityIT extends SecurityIntegTestCase {
         String unknown = StreamId.newStreamId(new TaskId(clusterService().localNode().getId(), randomNonNegativeLong())).encoded();
         ResponseException e = expectThrows(ResponseException.class, () -> getStream(USER_1, unknown));
         assertThat(e.getResponse().getStatusLine().getStatusCode(), equalTo(404));
+    }
+
+    public void testInternalQueryReadsAnIndexTheUserCanRead() {
+        int docCount = indexDocs();
+        Client asUser1 = client().filterWithHeader(Map.of("Authorization", basicAuthHeaderValue(USER_1, PASSWORD)));
+        var listener = new EsqlStreamInternalQueryActionIT.RecordingListener((header, stream) -> stream.request(Long.MAX_VALUE));
+
+        EsqlStreamInternalQueryActionIT.execute(asUser1, "FROM " + SOURCE_INDEX, ExecutionMetadata.NEVER, listener)
+            .actionGet(TEST_REQUEST_TIMEOUT);
+
+        safeAwait(listener.ended);
+        assertThat(listener.values, hasSize(docCount));
+    }
+
+    public void testInternalQueryIsUnauthorizedForAUserThatMayReadNoIndex() {
+        indexDocs();
+        Client asRunAsUser = client().filterWithHeader(Map.of("Authorization", basicAuthHeaderValue(RUN_AS_USER, PASSWORD)));
+        var listener = new EsqlStreamInternalQueryActionIT.RecordingListener((header, stream) -> stream.request(Long.MAX_VALUE));
+
+        expectThrows(
+            ElasticsearchSecurityException.class,
+            containsString("action [" + EsqlStreamInternalQueryAction.NAME + "] is unauthorized for user [" + RUN_AS_USER + "]"),
+            () -> EsqlStreamInternalQueryActionIT.execute(asRunAsUser, "FROM " + SOURCE_INDEX, ExecutionMetadata.NEVER, listener)
+                .actionGet(TEST_REQUEST_TIMEOUT)
+        );
+        assertThat(listener.values, empty());
+        assertThat(listener.completed, nullValue());
+        assertThat(listener.failure, nullValue());
     }
 
     public void testGetOfAStreamStartedAsRunAs() throws Exception {

@@ -516,6 +516,7 @@ public class CsvTestsDataLoader {
             "settings-histogram_time_series_index.json"
         ).withRequiredCapabilities(EsqlCapabilities.Cap.HISTOGRAM_RELEASE_VERSION),
         new TestDataset("many_numbers").withSetting("many_numbers-settings.json"),
+        new TestDataset("few_series").withSetting("few_series-settings.json").withGeneratedData(FewSeriesData::generate),
         new TestDataset("many_series").withSetting("many_series-settings.json").withGeneratedData(ManySeriesData::generate),
         new TestDataset("mmr_text_vector_keyword"),
         new TestDataset("json_logs"),

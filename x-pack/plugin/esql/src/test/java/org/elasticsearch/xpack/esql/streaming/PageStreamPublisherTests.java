@@ -5,14 +5,16 @@
  * 2.0.
  */
 
-package org.elasticsearch.compute.operator;
+package org.elasticsearch.xpack.esql.streaming;
 
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.compute.operator.IsBlockedResult;
 import org.elasticsearch.compute.test.ComputeTestCase;
+import org.elasticsearch.xpack.esql.action.StreamFooter;
 import org.junit.After;
 
 import java.util.ArrayList;

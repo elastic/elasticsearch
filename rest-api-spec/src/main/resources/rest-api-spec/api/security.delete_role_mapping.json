@@ -1,7 +1,7 @@
 {
   "security.delete_role_mapping": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-security-delete-role-mapping",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-security-delete-role-mapping",
       "description": "Delete role mappings"
     },
     "stability": "stable",

@@ -115,18 +115,12 @@ public class AzureBlobStoreCrc64Tests extends AbstractAzureServerTestCase {
 
     /** The ways to write a blob. All of them check the CRC-64 of what Azure stored. */
     private enum Write {
-        ATOMIC_PROVIDER(true),
-        ATOMIC_STREAM(true),
+        ATOMIC_PROVIDER,
+        ATOMIC_STREAM,
         /** a non-atomic write. Nothing uses its blob until the write returns, so a single Put Blob can be stored before the check */
-        STREAM(true),
-        BYTES(false),
-        METADATA(false);
-
-        final boolean streamed;
-
-        Write(boolean streamed) {
-            this.streamed = streamed;
-        }
+        STREAM,
+        BYTES,
+        METADATA;
 
         void write(BlobContainer container, byte[] data) throws IOException {
             switch (this) {
@@ -177,20 +171,11 @@ public class AzureBlobStoreCrc64Tests extends AbstractAzureServerTestCase {
         assertBlobIs(container, data);
     }
 
-    public void testStreamedUploadWithoutMatchingResponseCrcFails() {
-        // we only know a streamed body's CRC-64 after sending it, so Azure must return one and it must match
+    public void testUploadWithoutMatchingResponseCrcFails() {
+        // every upload needs Azure to return the CRC-64 of what it stored, and it must match ours
         final BlobContainer container = createBlobContainer(between(1, 3));
         faults = attempt -> randomFrom(Fault.NO_CRC_HEADER, Fault.WRONG_CRC_HEADER);
-        final Write write = randomValueOtherThanMany(w -> w.streamed == false, () -> randomFrom(Write.values()));
-        assertCrcCheckFailed(() -> write.write(container, randomBlobBytes()));
-    }
-
-    public void testInMemoryUploadWithWrongResponseCrcFails() {
-        // Azure checks the CRC-64 we send with an in-memory body, but we also compare the one it returns
-        final BlobContainer container = createBlobContainer(between(1, 3));
-        faults = attempt -> Fault.WRONG_CRC_HEADER;
-        final Write write = randomValueOtherThanMany(w -> w.streamed, () -> randomFrom(Write.values()));
-        assertCrcCheckFailed(() -> write.write(container, randomBlobBytes()));
+        assertCrcCheckFailed(() -> randomFrom(Write.values()).write(container, randomBlobBytes()));
     }
 
     public void testCorruptedRegisterUploadIsNotStored() {

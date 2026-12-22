@@ -1089,8 +1089,8 @@ public class AzureBlobStore implements BlobStore {
 
     /**
      * Sends {@code request}, which uploads {@code body}, and fails unless Azure stored exactly the bytes we read. A body already in
-     * memory carries its CRC-64 in the request, so Azure refuses to store anything else. For every body, we also compare our CRC-64
-     * with the one Azure computed and returned.
+     * memory carries its CRC-64 in the request, so Azure refuses to store anything else. For every body, Azure must also return the
+     * CRC-64 it computed, and it must match ours.
      */
     private static <T extends Response<?>> Mono<T> sendChecked(String blobName, String what, UploadBody body, Mono<T> request) {
         final Mono<T> sent = body.crcBeforeSending() == null
@@ -1118,9 +1118,6 @@ public class AzureBlobStore implements BlobStore {
 
     private static void checkCrc(String blobName, String what, UploadBody body, Response<?> response) throws IOException {
         final String azureCrc = response.getHeaders().getValue(X_MS_CONTENT_CRC64);
-        if (azureCrc == null && body.crcBeforeSending() != null) {
-            return; // Azure checked the CRC-64 we sent
-        }
         final String ourCrc;
         try {
             ourCrc = Crc64.toBase64(body.crcOfRead().get());

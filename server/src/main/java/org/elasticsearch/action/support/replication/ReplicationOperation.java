@@ -356,7 +356,15 @@ public class ReplicationOperation<
 
                 @Override
                 public void tryAction(ActionListener<ReplicaResponse> listener) {
-                    replicasProxy.performOn(shard, replicaRequest, primaryTerm, globalCheckpoint, maxSeqNoOfUpdatesOrDeletes, listener);
+                    if (replicaRequest.tryIncRef() == false) {
+                        listener.onFailure(new IllegalStateException("replica request was released before sending"));
+                        return;
+                    }
+                    try {
+                        replicasProxy.performOn(shard, replicaRequest, primaryTerm, globalCheckpoint, maxSeqNoOfUpdatesOrDeletes, listener);
+                    } finally {
+                        replicaRequest.decRef();
+                    }
                 }
 
                 @Override

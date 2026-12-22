@@ -292,8 +292,9 @@ Columnar `_source` is reconstructed from the values of mapped fields, over an [a
 **Nested fields keep their objects**
 :   [`nested`](/reference/elasticsearch/mapping-reference/nested.md) fields are not auto-flattened, so an array of nested objects is returned as an array of objects, with each object's values intact. Columnar modes support only a single level of nesting.
 
-**Unmapped content is dropped**
-:   Anything in a document that doesn't reach a mapped field is lost: fields skipped because of `dynamic: false` or `enabled: false` (in indices created before 9.7), and, in indices created before 9.7 with [`index.mapping.total_fields.ignore_dynamic_beyond_limit`](/reference/elasticsearch/index-settings/mapping-limit.md#ignore-dynamic-beyond-limit) enabled, dynamic fields skipped at the total fields limit, whose names are still added to [`_ignored`](/reference/elasticsearch/mapping-reference/mapping-ignored-field.md). Values that a mapped field accepts but can't index normally are still returned in `_source`.
+**Unmapped content is not allowed**
+:   Fields that are not mapped are lost and therefor not allowed. This includes fields skipped because of `dynamic: false` or `enabled: false`, and, if [`index.mapping.total_fields.ignore_dynamic_beyond_limit`](/reference/elasticsearch/index-settings/mapping-limit.md#ignore-dynamic-beyond-limit) is `true`, dynamic fields beyond the total fields limit. These settings are ignored and
+trimmed away if these would result in unmapped content.
 
 ::::{note}
 There's no way to opt a single field or object into keeping its original source. The `synthetic_source_keep` mapping parameter, the `index.mapping.synthetic_source_keep` index setting, and `store: true` are all rejected in columnar modes.

@@ -1473,7 +1473,7 @@ public class MetadataCreateIndexService {
             );
         }
 
-        trimIgnoreDynamicBeyondLimit(indexSettingsBuilder, request.settings(), createdVersion);
+        trimIgnoreDynamicBeyondLimit(indexSettingsBuilder, request.settings());
         Settings indexSettings = indexSettingsBuilder.build();
         /*
          * We can not validate settings until we have applied templates, otherwise we do not know the actual settings
@@ -1489,20 +1489,18 @@ public class MetadataCreateIndexService {
     /**
      * Removes {@code index.mapping.total_fields.ignore_dynamic_beyond_limit: true} from the settings of a strictly columnar index, see
      * {@link MapperService#isIgnoreDynamicBeyondLimitIgnored}. Warns only if the request set it, because templates, including built-in
-     * ones like {@code logs@settings}, set it too and users can't act on those.
+     * ones like {@code logs@settings}, set it too and users can't act on those. Reads the creation version from the builder, because a
+     * resize target takes the one of its source index.
      */
-    private static void trimIgnoreDynamicBeyondLimit(
-        Settings.Builder indexSettingsBuilder,
-        Settings requestSettings,
-        IndexVersion createdVersion
-    ) {
+    private static void trimIgnoreDynamicBeyondLimit(Settings.Builder indexSettingsBuilder, Settings requestSettings) {
         String key = MapperService.INDEX_MAPPING_IGNORE_DYNAMIC_BEYOND_LIMIT_SETTING.getKey();
         String value = indexSettingsBuilder.get(key);
         if (value == null || Booleans.parseBoolean(value) == false) {
             return;
         }
-        String modeName = indexSettingsBuilder.get(IndexSettings.MODE.getKey());
-        IndexMode mode = modeName == null ? IndexMode.STANDARD : IndexMode.fromString(modeName);
+        Settings resolvedSettings = indexSettingsBuilder.build();
+        IndexMode mode = IndexMode.fromIndexSettingsWithoutValidation(resolvedSettings);
+        IndexVersion createdVersion = IndexMetadata.SETTING_INDEX_VERSION_CREATED.get(resolvedSettings);
         if (MapperService.isIgnoreDynamicBeyondLimitIgnored(mode, createdVersion) == false) {
             return;
         }

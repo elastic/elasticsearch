@@ -1002,6 +1002,40 @@ public class MetadataCreateIndexServiceTests extends ESTestCase {
         assertThat(aggregated.get(key), equalTo("true"));
     }
 
+    public void testResizeKeepsIgnoreDynamicBeyondLimitOfOldColumnarSourceIndex() {
+        String key = MapperService.INDEX_MAPPING_IGNORE_DYNAMIC_BEYOND_LIMIT_SETTING.getKey();
+        IndexVersion oldVersion = IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_IGNORES_DYNAMIC_BEYOND_LIMIT);
+        request.resizeType(ResizeType.CLONE);
+        request.copySettings(true);
+        request.recoverFrom(new Index("sourceIndex", UUID.randomUUID().toString()));
+        ClusterState clusterState = createClusterState(
+            "sourceIndex",
+            1,
+            0,
+            Settings.builder()
+                .put("index.blocks.write", true)
+                .put(IndexSettings.MODE.getKey(), "columnar")
+                .put(IndexMetadata.SETTING_VERSION_CREATED, oldVersion)
+                .put(key, true)
+                .build()
+        );
+
+        Settings aggregated = aggregateIndexSettings(
+            clusterState,
+            request,
+            Settings.EMPTY,
+            List.of(),
+            clusterState.metadata().getProject(projectId).index("sourceIndex"),
+            Settings.EMPTY,
+            IndexScopedSettings.DEFAULT_SCOPED_SETTINGS,
+            randomShardLimitService(),
+            Collections.emptySet()
+        );
+
+        assertThat(IndexMetadata.SETTING_INDEX_VERSION_CREATED.get(aggregated), equalTo(oldVersion));
+        assertThat(aggregated.get(key), equalTo("true"));
+    }
+
     public void testAggregateSettingsProviderOverrulesSettingsFromRequest() {
         IndexTemplateMetadata templateMetadata = addMatchingTemplate(builder -> {
             builder.settings(Settings.builder().put("template_setting", "value1"));

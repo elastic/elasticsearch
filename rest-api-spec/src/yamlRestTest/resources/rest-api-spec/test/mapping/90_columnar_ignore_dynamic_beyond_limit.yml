@@ -9,6 +9,18 @@ setup:
       reason: "columnar index modes required"
 
 ---
+teardown:
+  - do:
+      indices.delete_index_template:
+        name: [ test_columnar_ignore_dynamic_it, test_columnar_ignore_dynamic_standard_it ]
+        ignore: 404
+
+  - do:
+      cluster.delete_component_template:
+        name: test_columnar_ignore_dynamic_ct
+        ignore: 404
+
+---
 "columnar: ignore_dynamic_beyond_limit true is ignored and a dynamic field beyond the limit is rejected":
   - requires:
       cluster_features: [ "mapper.columnar.ignores_dynamic_beyond_limit" ]
@@ -123,6 +135,7 @@ setup:
         index: test_columnar_update_rejected
         body:
           index.mapping.total_fields.ignore_dynamic_beyond_limit: false
+  - match: { acknowledged: true }
 
   - do:
       indices.get_settings:
@@ -168,11 +181,3 @@ setup:
           template:
             settings:
               index.mapping.total_fields.ignore_dynamic_beyond_limit: true
-
-  - do:
-      indices.delete_index_template:
-        name: [ test_columnar_ignore_dynamic_it, test_columnar_ignore_dynamic_standard_it ]
-
-  - do:
-      cluster.delete_component_template:
-        name: test_columnar_ignore_dynamic_ct

@@ -885,8 +885,7 @@ public class MetadataIndexTemplateService {
         if (ownSettings == null || ownSettings.getAsBoolean(key, false) == false) {
             return;
         }
-        String modeName = resolvedSettings.get(IndexSettings.MODE.getKey());
-        IndexMode mode = modeName == null ? IndexMode.STANDARD : IndexMode.fromString(modeName);
+        IndexMode mode = IndexMode.fromIndexSettingsWithoutValidation(resolvedSettings);
         if (MapperService.isIgnoreDynamicBeyondLimitIgnored(mode, IndexVersion.current())) {
             deprecationLogger.warn(
                 DeprecationCategory.TEMPLATES,

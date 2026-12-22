@@ -1,0 +1,5 @@
+area: Aggregations
+issues: []
+pr: 171479
+summary: Reject empty `buckets_path` in pipeline aggs
+type: bug

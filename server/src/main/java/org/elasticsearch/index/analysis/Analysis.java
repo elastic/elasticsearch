@@ -475,18 +475,6 @@ public class Analysis {
         validateResourceContent(new String(content, StandardCharsets.ISO_8859_1), setting, path);
     }
 
-    /**
-     * Reads the whole file and validates each of its lines.
-     */
-    private static void validateResourceContent(Path path, String setting) throws IOException {
-        try (BufferedReader br = Files.newBufferedReader(path, StandardCharsets.UTF_8)) {
-            String line;
-            while ((line = br.readLine()) != null) {
-                validateResourceContent(line, setting, path);
-            }
-        }
-    }
-
     private static List<String> loadWordList(Path path, String setting, boolean removeComments) throws IOException {
         final List<String> result = new ArrayList<>();
         try (BufferedReader br = Files.newBufferedReader(path, StandardCharsets.UTF_8)) {
@@ -505,6 +493,9 @@ public class Analysis {
     }
 
     /**
+     * The file is read once and validated in full, as described by {@link #validateResourceContent(CharSequence, String, Path)},
+     * before a reader over that same content is returned.
+     *
      * @return null If no settings set for "settingsPrefix" then return <code>null</code>.
      * @throws IllegalArgumentException
      *          If the Reader can not be instantiated.
@@ -515,9 +506,9 @@ public class Analysis {
         }
         final Path path = env.configDir().resolve(filePath);
         try {
-            // The caller consumes the reader as a stream, so the file is checked in a pass of its own before any of it is handed out
-            validateResourceContent(path, settingPrefix + "_path");
-            return Files.newBufferedReader(path, StandardCharsets.UTF_8);
+            String content = Files.readString(path, StandardCharsets.UTF_8);
+            validateResourceContent(content, settingPrefix + "_path", path);
+            return new StringReader(content);
         } catch (CharacterCodingException ex) {
             String message = String.format(
                 Locale.ROOT,

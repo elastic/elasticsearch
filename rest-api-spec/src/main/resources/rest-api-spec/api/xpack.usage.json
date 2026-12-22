@@ -1,7 +1,7 @@
 {
   "xpack.usage": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-xpack",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/group/endpoint-xpack",
       "description": "Get usage information"
     },
     "stability": "stable",

@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.session;
 
+import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.ExceptionsHelper;
@@ -20,7 +21,6 @@ import org.elasticsearch.action.fieldcaps.FieldCapabilitiesResponse;
 import org.elasticsearch.action.search.OpenPointInTimeRequest;
 import org.elasticsearch.action.search.ShardSearchFailure;
 import org.elasticsearch.action.support.ContextPreservingActionListener;
-import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.action.support.ThreadedActionListener;
 import org.elasticsearch.client.internal.Client;
@@ -29,6 +29,7 @@ import org.elasticsearch.cluster.metadata.DatasetMetadata;
 import org.elasticsearch.cluster.metadata.IndexAbstraction;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver;
+import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.Strings;
@@ -116,11 +117,13 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.util.Holder;
 import org.elasticsearch.xpack.esql.datasources.DatasetClosedException;
 import org.elasticsearch.xpack.esql.datasources.DatasetResolver;
+import org.elasticsearch.xpack.esql.datasources.DatasetWarmingService;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolution;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolver;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceSpec;
 import org.elasticsearch.xpack.esql.datasources.ExternalStatsRequirementExtractor;
 import org.elasticsearch.xpack.esql.datasources.FoldDateFunctionFiltersForListing;
+import org.elasticsearch.xpack.esql.datasources.FormatNameResolver;
 import org.elasticsearch.xpack.esql.datasources.PartitionFilterHintExtractor;
 import org.elasticsearch.xpack.esql.datasources.PartitionSpec;
 import org.elasticsearch.xpack.esql.datasources.SchemaDiscoveryPathExtractor;
@@ -165,6 +168,7 @@ import org.elasticsearch.xpack.esql.plan.QuerySettings;
 import org.elasticsearch.xpack.esql.plan.ResolvedSettings;
 import org.elasticsearch.xpack.esql.plan.SettingsValidationContext;
 import org.elasticsearch.xpack.esql.plan.logical.BranchPlan;
+import org.elasticsearch.xpack.esql.plan.logical.Describe;
 import org.elasticsearch.xpack.esql.plan.logical.Enrich;
 import org.elasticsearch.xpack.esql.plan.logical.EqlRelation;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
@@ -364,6 +368,8 @@ public class EsqlSession {
      */
     private volatile ExplainContext explainContext;
     private final ProjectMetadata projectMetadata;
+    @Nullable
+    private final DatasetWarmingService datasetWarmingService;
 
     /**
      * Hive-partition shadow-column warning bodies from the most recent {@link ExternalSourceResolver#resolve}.
@@ -485,7 +491,8 @@ public class EsqlSession {
         IndicesExpressionGrouper indicesExpressionGrouper,
         ProjectMetadata projectMetadata,
         PlannerSettings plannerSettings,
-        TransportActionServices services
+        TransportActionServices services,
+        @Nullable DatasetWarmingService datasetWarmingService
     ) {
         this.sessionId = sessionId;
         this.localClusterMinimumVersion = localClusterMinimumVersion;
@@ -525,6 +532,7 @@ public class EsqlSession {
         this.intoDestinationAuthorizer = IntoDestinationAuthorizer.create(services.client(), threadPool.executor(ThreadPool.Names.SEARCH));
         this.projectMetadata = projectMetadata;
         this.ipLocationService = services.ipLocationService();
+        this.datasetWarmingService = datasetWarmingService;
     }
 
     public String sessionId() {
@@ -845,17 +853,8 @@ public class EsqlSession {
 
         ZoneId timeZone = QuerySettings.TIME_ZONE.get(resolved);
         boolean hasInto = viewResolution.plan().anyMatch(Into.class::isInstance);
-        try {
-            VerificationException remoteSource = hasInto ? remoteSourceOfInto(viewResolution.plan()) : null;
-            if (remoteSource != null) {
-                listener.onFailure(remoteSource);
-                return;
-            }
-        } catch (Exception e) {
-            listener.onFailure(e);
-            return;
-        }
         if (hasInto) {
+            // Before the indices are resolved, so that a remote cluster that is unavailable fails the query and is not skipped.
             executionInfo.markWritesInto();
         }
         if (hasInto && request.allowPartialResultsRequested()) {
@@ -893,6 +892,11 @@ public class EsqlSession {
         // For EXPLAIN (detected and unwrapped right after parsing), enable profile to capture plans from all nodes
         final Configuration finalConfiguration = explainContext != null ? configuration.withExplainOnly() : configuration;
         final FoldContext foldContext = finalConfiguration.newFoldContext();
+        // A query whose result is a DESCRIBE reads no data, so the optimizer doesn't approximate it.
+        // DESCRIBE checks approximation on the query it describes.
+        final Configuration optimizerConfiguration = Describe.isDescribe(plan)
+            ? finalConfiguration.withSetting(QuerySettings.APPROXIMATION, ApproximationSettings.EXPLICIT_NULL)
+            : finalConfiguration;
         // Extract timestamp bounds eagerly from the request filter so they can be threaded through to the analyzer
         // and to listing, even when index resolution is retried without the filter (e.g. because the filter covers
         // an empty time range). Extraction uses configuration::absoluteStartedTimeInMillis, the query's now.
@@ -1015,7 +1019,7 @@ public class EsqlSession {
                         new LogicalPreOptimizerContext(foldContext, inferenceService, minimumVersion)
                     );
                     var logicalPlanOptimizer = new LogicalPlanOptimizer(
-                        new LogicalOptimizerContext(finalConfiguration, foldContext, minimumVersion, flags)
+                        new LogicalOptimizerContext(optimizerConfiguration, foldContext, minimumVersion, flags)
                     );
                     var physicalPlanOptimizer = new PhysicalPlanOptimizer(new PhysicalOptimizerContext(configuration, minimumVersion));
 
@@ -1622,6 +1626,25 @@ public class EsqlSession {
 
     private static void recordDatasetName(String name, ProjectMetadata projectMetadata, EsqlExecutionInfo executionInfo) {
         executionInfo.addDataset(name, DatasetMetadata.get(projectMetadata).get(name).dataSource().getName());
+    }
+
+    private static void recordWarmingHints(LogicalPlan plan, ProjectMetadata projectMetadata, DatasetWarmingService datasetWarmingService) {
+        ProjectId projectId = projectMetadata.id();
+        plan.forEachDown(UnresolvedExternalRelation.class, relation -> {
+            String formatHint;
+            try {
+                formatHint = FormatNameResolver.explicitFormatName(relation.config());
+            } catch (IllegalArgumentException ignored) {
+                formatHint = null;
+            }
+            String datasetName = relation.datasetName();
+            if (datasetName != null) {
+                datasetWarmingService.onQueryUseDataset(projectId, datasetName, formatHint);
+            } else if (relation.tablePath() instanceof Literal literal && literal.value() != null) {
+                String rawUri = literal.value() instanceof BytesRef bytes ? BytesRefs.toString(bytes) : literal.value().toString();
+                datasetWarmingService.onQueryUseUri(projectId, null, rawUri, relation.config(), formatHint);
+            }
+        });
     }
 
     static void collectPinnedReads(ExternalRelation relation, boolean dropRowCount, Map<String, PinnedColumns> into) {
@@ -2350,6 +2373,9 @@ public class EsqlSession {
                 recordClosedRefusal(logicalPlanListener, projectMetadata, executionInfo).delegateFailureAndWrap((delegate, rewritten) -> {
                     datasetResolutionProfile.stop();
                     recordDatasetNames(rewritten, projectMetadata, executionInfo);
+                    if (datasetWarmingService != null && configuration.explainOnly() == false) {
+                        recordWarmingHints(rewritten, projectMetadata, datasetWarmingService);
+                    }
                     // Once per query: index resolution may be retried without the filter, but the destination does not change.
                     // Nothing reads the destination before this, since the checks that do read cluster state, which security does not
                     // filter, and a ROW source needs no index privilege that would stop the caller first.
@@ -4144,29 +4170,6 @@ public class EsqlSession {
                 throw new VerificationException(List.of(Failure.fail(into, message, into.destination(), source.indexPattern())));
             }
         }
-    }
-
-    /**
-     * A remote cluster that is unavailable and can be skipped leaves no index to resolve, so planning can finish without analysis,
-     * and the verification of {@code INTO} never runs. This groups the index patterns as they were written by the cluster they
-     * target, as the resolution does, so that a remote that the query excludes, like {@code -remote:*}, is not a remote source.
-     * With cross-project search the verification stays the only check.
-     */
-    @Nullable
-    private VerificationException remoteSourceOfInto(LogicalPlan parsed) {
-        if (crossProjectModeDecider.crossProjectEnabled()) {
-            return null;
-        }
-        for (Into into : parsed.collect(Into.class)) {
-            for (UnresolvedRelation relation : into.child().collect(UnresolvedRelation.class)) {
-                String[] patterns = Strings.splitStringByCommaToArray(relation.indexPattern().indexPattern());
-                var clusters = indicesExpressionGrouper.groupIndices(IndicesOptions.DEFAULT, patterns, false).keySet();
-                if (clusters.stream().anyMatch(cluster -> RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY.equals(cluster) == false)) {
-                    return new VerificationException(List.of(Failure.fail(into, Into.UNSUPPORTED_SOURCE)));
-                }
-            }
-        }
-        return null;
     }
 
     private LogicalPlan optimizedPlan(LogicalPlan logicalPlan, LogicalPlanOptimizer logicalPlanOptimizer, PlanTimeProfile planTimeProfile) {

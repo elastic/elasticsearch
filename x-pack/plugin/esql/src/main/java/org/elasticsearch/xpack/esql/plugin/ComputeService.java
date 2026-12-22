@@ -48,7 +48,6 @@ import org.elasticsearch.compute.operator.Driver;
 import org.elasticsearch.compute.operator.DriverCompletionInfo;
 import org.elasticsearch.compute.operator.DriverTaskRunner;
 import org.elasticsearch.compute.operator.FailureCollector;
-import org.elasticsearch.compute.operator.PageStreamPublisher;
 import org.elasticsearch.compute.operator.PlanTimeProfile;
 import org.elasticsearch.compute.operator.ThreadCpuTimer;
 import org.elasticsearch.compute.operator.exchange.ExchangeService;
@@ -88,6 +87,7 @@ import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.useragent.api.UserAgentParserRegistry;
 import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo;
 import org.elasticsearch.xpack.esql.action.EsqlQueryAction;
+import org.elasticsearch.xpack.esql.action.EsqlQueryProfile;
 import org.elasticsearch.xpack.esql.action.EsqlQueryTask;
 import org.elasticsearch.xpack.esql.action.ExternalPlanningReservation;
 import org.elasticsearch.xpack.esql.action.QueryCpuCap;
@@ -106,6 +106,7 @@ import org.elasticsearch.xpack.esql.datasources.FormatReaderRegistry;
 import org.elasticsearch.xpack.esql.datasources.ListingContinuation;
 import org.elasticsearch.xpack.esql.datasources.OperatorFactoryRegistry;
 import org.elasticsearch.xpack.esql.datasources.Phase2Reservation;
+import org.elasticsearch.xpack.esql.datasources.RendezvousSplitAssigner;
 import org.elasticsearch.xpack.esql.datasources.SchemaReconciliation;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.SplitCoalescer;
@@ -166,6 +167,7 @@ import org.elasticsearch.xpack.esql.session.EsqlCCSUtils;
 import org.elasticsearch.xpack.esql.session.Result;
 import org.elasticsearch.xpack.esql.stats.SearchContextStats;
 import org.elasticsearch.xpack.esql.stats.SearchStats;
+import org.elasticsearch.xpack.esql.streaming.PageStreamPublisher;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -434,6 +436,8 @@ public class ComputeService {
      * of a cluster agrees on once a settings update is applied.
      */
     private volatile long maxQueryCpuNanos = -1;
+    /** {@link ExternalSourceSettings#DISTRIBUTION_AFFINITY_ENABLED}, tracked live for A/B toggling. */
+    private volatile boolean distributionAffinityEnabled;
 
     @SuppressWarnings("this-escape")
     public ComputeService(
@@ -484,6 +488,11 @@ public class ComputeService {
             .initializeAndWatchIfRegistered(
                 ExternalSourceSettings.MAX_QUERY_CPU_TIME,
                 cap -> maxQueryCpuNanos = cap.nanos() > 0 ? cap.nanos() : -1
+            );
+        this.clusterService.getClusterSettings()
+            .initializeAndWatchIfRegistered(
+                ExternalSourceSettings.DISTRIBUTION_AFFINITY_ENABLED,
+                enabled -> distributionAffinityEnabled = enabled
             );
         this.dataNodeComputeHandler = new DataNodeComputeHandler(
             this,
@@ -656,14 +665,9 @@ public class ComputeService {
                 DiscoveryNodes nodes = clusterService.state().nodes();
                 DiscoveryNode localNode = clusterService.localNode();
                 QueryPragmas pragmas = configuration.pragmas();
-                boolean allowSpeculativeLookAhead = multiNodePagedReducer(
-                    plan,
-                    pragmas,
-                    nodes,
-                    localNode,
-                    formatReaderRegistry,
-                    plannedFor
-                ) == false;
+                boolean multiNodePaged = multiNodePagedReducer(plan, pragmas, nodes, localNode, formatReaderRegistry, plannedFor);
+                boolean allowSpeculativeLookAhead = multiNodePaged == false;
+                boolean pagedListing = requestPagedListing(plan, pragmas, nodes, localNode, formatReaderRegistry, plannedFor);
                 SplitDiscoveryPhase.resolveExternalSplitsWithStatsAsync(
                     plan,
                     operatorFactoryRegistry.sourceFactories(),
@@ -675,7 +679,7 @@ public class ComputeService {
                     pragmas.taskConcurrency(clusterService.getSettings()),
                     plannedFor,
                     false,
-                    requestPagedListing(plan, pragmas, nodes, localNode, formatReaderRegistry, plannedFor),
+                    pagedListing,
                     ExternalDistributionStrategy.hasReducingOperator(plan),
                     allowSpeculativeLookAhead,
                     ioExecutor,
@@ -683,7 +687,11 @@ public class ComputeService {
                         try {
                             recordExternalScanStats(execInfo, result);
                             l.onResponse(
-                                coalesceSplits(stampReducingContinuations(plan, result.plan()), () -> externalCoalesceFloor(configuration))
+                                coalesceSplits(
+                                    stampReducingContinuations(plan, result.plan()),
+                                    () -> externalCoalesceFloor(configuration),
+                                    () -> externalAffinityNodeIds(configuration)
+                                )
                             );
                         } catch (TaskCancelledException e) {
                             SplitDiscoveryPhase.closeContinuations(result.plan());
@@ -727,6 +735,14 @@ public class ComputeService {
      */
     private static void recordExternalScanStats(EsqlExecutionInfo execInfo, SplitDiscoveryPhase.Result result) {
         raiseDiscoveryWarnings(result);
+        if (execInfo != null && result.hasExternalScan()) {
+            execInfo.queryProfile()
+                .recordExternalListingMode(
+                    result.usedPagedListing()
+                        ? EsqlQueryProfile.ExternalListingMode.PAGED_LOCAL
+                        : EsqlQueryProfile.ExternalListingMode.EAGER
+                );
+        }
         if (execInfo != null && result.splitsScanned() > 0) {
             execInfo.queryProfile().addExternalScanStats(result.filesScanned(), result.splitsScanned(), result.bytesPlanned());
         }
@@ -752,9 +768,14 @@ public class ComputeService {
      * majority of queries carry no external source that needs coalescing at all.
      */
     static PhysicalPlan coalesceSplits(PhysicalPlan plan, IntSupplier minGroupCount) {
+        return coalesceSplits(plan, minGroupCount, List::of);
+    }
+
+    static PhysicalPlan coalesceSplits(PhysicalPlan plan, IntSupplier minGroupCount, Supplier<List<String>> affinityNodeIds) {
         boolean limitOnly = hasLimit(plan) && ExternalDistributionStrategy.hasReducingOperator(plan) == false;
         // externalCoalesceFloor never returns less than one, so zero is a safe "not yet resolved" marker.
         int[] resolvedFloor = new int[1];
+        List<List<String>> resolvedAffinity = new ArrayList<>(1);
         return plan.transformUp(ExternalSourceExec.class, exec -> {
             if (exec.listingContinuation() != null && (limitOnly || exec.listingContinuation().reducing())) {
                 return exec;
@@ -765,9 +786,26 @@ public class ComputeService {
             }
             if (resolvedFloor[0] == 0) {
                 resolvedFloor[0] = minGroupCount.getAsInt();
+                resolvedAffinity.add(affinityNodeIds.get());
             }
-            return exec.withSplits(SplitCoalescer.coalesce(splits, resolvedFloor[0]));
+            return exec.withSplits(SplitCoalescer.coalesce(splits, resolvedFloor[0], resolvedAffinity.getFirst()));
         });
+    }
+
+    private List<String> externalAffinityNodeIds(Configuration configuration) {
+        if (useSoftAffinity(configuration.pragmas(), distributionAffinityEnabled) == false) {
+            return List.of();
+        }
+        return eligibleNodeIds(clusterService.state().nodes());
+    }
+
+    private static List<String> eligibleNodeIds(DiscoveryNodes availableNodes) {
+        List<DiscoveryNode> eligible = NodeEligibilityStrategy.EXTERNAL_WORKER_NODES.eligibleNodes(availableNodes);
+        List<String> ids = new ArrayList<>(eligible.size());
+        for (DiscoveryNode node : eligible) {
+            ids.add(node.getId());
+        }
+        return ids;
     }
 
     private int externalCoalesceFloor(Configuration configuration) {
@@ -833,17 +871,34 @@ public class ComputeService {
 
     /** The {@link QueryPragmas#EXTERNAL_DISTRIBUTION} value that keeps every external split on the coordinator. */
     static final String COORDINATOR_ONLY_DISTRIBUTION = "coordinator_only";
+    /** The {@link QueryPragmas#EXTERNAL_DISTRIBUTION} value that enables HRW soft-affinity adaptive distribution. */
+    static final String ADAPTIVE_AFFINITY_DISTRIBUTION = "adaptive_affinity";
 
-    static ExternalDistributionStrategy resolveExternalDistributionStrategy(QueryPragmas pragmas) {
+    static boolean useSoftAffinity(QueryPragmas pragmas, boolean affinityEnabled) {
         String value = pragmas.externalDistribution();
         return switch (value) {
-            case "", "adaptive" -> new AdaptiveStrategy();
+            case ADAPTIVE_AFFINITY_DISTRIBUTION -> true;
+            case "", "adaptive" -> affinityEnabled;
+            case COORDINATOR_ONLY_DISTRIBUTION, "round_robin", "weighted_round_robin" -> false;
+            default -> affinityEnabled;
+        };
+    }
+
+    static ExternalDistributionStrategy resolveExternalDistributionStrategy(QueryPragmas pragmas) {
+        return resolveExternalDistributionStrategy(pragmas, false);
+    }
+
+    static ExternalDistributionStrategy resolveExternalDistributionStrategy(QueryPragmas pragmas, boolean affinityEnabled) {
+        String value = pragmas.externalDistribution();
+        return switch (value) {
+            case "", "adaptive" -> new AdaptiveStrategy(affinityEnabled);
+            case ADAPTIVE_AFFINITY_DISTRIBUTION -> new AdaptiveStrategy(true);
             case COORDINATOR_ONLY_DISTRIBUTION -> CoordinatorOnlyStrategy.INSTANCE;
             case "round_robin" -> new RoundRobinStrategy();
             case "weighted_round_robin" -> new WeightedRoundRobinStrategy();
             default -> {
                 LOGGER.warn("unknown external_distribution pragma value [{}]; falling back to adaptive", value);
-                yield new AdaptiveStrategy();
+                yield new AdaptiveStrategy(affinityEnabled);
             }
         };
     }
@@ -936,7 +991,7 @@ public class ComputeService {
         TransportVersion plannedFor
     ) {
         String extDist = pragmas.externalDistribution();
-        if ("".equals(extDist) == false && "adaptive".equals(extDist) == false) {
+        if ("".equals(extDist) == false && "adaptive".equals(extDist) == false && ADAPTIVE_AFFINITY_DISTRIBUTION.equals(extDist) == false) {
             return false;
         }
         if (pragmas.externalPagedReducers() == false
@@ -1125,7 +1180,8 @@ public class ComputeService {
             multiNodePaged,
             clusterService.localNode().getId(),
             readyExternalWorkers(),
-            externalWorkers()
+            externalWorkers(),
+            distributionAffinityEnabled
         );
     }
 
@@ -1138,6 +1194,28 @@ public class ComputeService {
         List<DiscoveryNode> readyWorkers,
         DiscoveryNodes externalWorkers
     ) {
+        return applyExternalDistributionStrategy(
+            collected,
+            configuration,
+            placement,
+            multiNodePaged,
+            localNodeId,
+            readyWorkers,
+            externalWorkers,
+            false
+        );
+    }
+
+    static ExternalDistributionResult applyExternalDistributionStrategy(
+        CollectedSplits collected,
+        Configuration configuration,
+        SiblingPlacement placement,
+        boolean multiNodePaged,
+        String localNodeId,
+        List<DiscoveryNode> readyWorkers,
+        DiscoveryNodes externalWorkers,
+        boolean affinityEnabled
+    ) {
         // Fragment-path discovery may have rewritten exhaustively-pruned relations to FileList.EMPTY; use the
         // rewritten plan from here on so the empty-splits (coordinator-local) and distributed paths both read nothing
         // for those relations instead of scanning the whole dataset only to have a downstream row filter drop it all.
@@ -1149,11 +1227,27 @@ public class ComputeService {
             if (multiNodePaged && hasSpeculativeContinuation(resolvedPlan) == false) {
                 if (readyWorkers.isEmpty() == false
                     && (readyWorkers.size() > 1 || localNodeId.equals(readyWorkers.getFirst().getId()) == false)) {
-                    ExternalDistributionPlan distributionPlan = RoundRobinStrategy.assignRoundRobin(
-                        externalSplits,
-                        readyWorkers,
-                        placement.stride(externalSplits.size(), readyWorkers.size())
-                    );
+                    boolean keepSiblingStride = externalSplits.size() < readyWorkers.size() && placement.count() > 1;
+                    final ExternalDistributionPlan distributionPlan;
+                    if (useSoftAffinity(configuration.pragmas(), affinityEnabled) && keepSiblingStride == false) {
+                        boolean allHaveSize = true;
+                        for (ExternalSplit split : externalSplits) {
+                            if (split.estimatedSizeInBytes() < 0) {
+                                allHaveSize = false;
+                                break;
+                            }
+                        }
+                        distributionPlan = new ExternalDistributionPlan(
+                            RendezvousSplitAssigner.assign(externalSplits, readyWorkers, allHaveSize),
+                            true
+                        );
+                    } else {
+                        distributionPlan = RoundRobinStrategy.assignRoundRobin(
+                            externalSplits,
+                            readyWorkers,
+                            placement.stride(externalSplits.size(), readyWorkers.size())
+                        );
+                    }
                     LOGGER.debug(
                         "external distribution: distributing {} initial splits across {} nodes for paged reducer",
                         externalSplits.size(),
@@ -1174,7 +1268,7 @@ public class ComputeService {
             return new ExternalDistributionResult(collapseExternalSourceExchanges(resolvedPlan), null, List.of());
         }
 
-        ExternalDistributionStrategy strategy = resolveExternalDistributionStrategy(configuration.pragmas());
+        ExternalDistributionStrategy strategy = resolveExternalDistributionStrategy(configuration.pragmas(), affinityEnabled);
         ExternalDistributionContext context = new ExternalDistributionContext(
             resolvedPlan,
             externalSplits,
@@ -1423,7 +1517,11 @@ public class ComputeService {
             plannedFor,
             ActionListener.wrap(rewritten -> {
                 if (hasListingContinuation(rewritten) == false && SplitCoalescer.shouldCoalesce(splits.size())) {
-                    List<ExternalSplit> coalesced = SplitCoalescer.coalesce(splits, externalCoalesceFloor(configuration));
+                    List<ExternalSplit> coalesced = SplitCoalescer.coalesce(
+                        splits,
+                        externalCoalesceFloor(configuration),
+                        externalAffinityNodeIds(configuration)
+                    );
                     splits.clear();
                     splits.addAll(coalesced);
                 }
@@ -2635,6 +2733,9 @@ public class ComputeService {
                     externalSplitBrokerRegistry,
                     splitBrokerRef
                 );
+                if (execInfo != null) {
+                    execInfo.queryProfile().recordExternalListingMode(EsqlQueryProfile.ExternalListingMode.PAGED_BROKER);
+                }
                 splitSourceRef = brokerSetup.splitSourceRef();
                 Releasable rawFirstPage = brokerSetup.firstPageReservation();
                 if (rawFirstPage != null) {

@@ -634,7 +634,7 @@ final class IntoRoundTrip {
                 // A value that is written as an object reads back as its fields, and not under the name of the column
                 backIndex >= 0 ? List.of(backIndex) : indicesBelow(backSchema, column.name()),
                 compareType(type),
-                comparison(column, type, written)
+                comparison(column, type, written, mode)
             );
         }).toList();
         List<Column> compareSchema = columns.stream().map(ComparedColumn::asCompareColumn).toList();
@@ -720,6 +720,18 @@ final class IntoRoundTrip {
          * {@code a.b}. So a row where {@code a} is null and {@code a.b} is not reads back with a value below {@code a}.
          */
         NONE
+    }
+
+    /**
+     * How a column is compared in a target of the given mode. Dynamic mapping types a whole number as long, which cannot take an
+     * unsigned long above {@code Long.MAX_VALUE}. The logsdb modes ignore malformed values, so there the row is written without the
+     * value instead of being refused, and whether the value reads back depends on how large it is.
+     */
+    static Comparison comparison(Column column, DataType type, List<Column> written, IndexMode mode) {
+        if (LOGSDB_MODES.contains(mode) && type == DataType.UNSIGNED_LONG) {
+            return Comparison.NONE;
+        }
+        return comparison(column, type, written);
     }
 
     static Comparison comparison(Column column, DataType type, List<Column> written) {

@@ -137,6 +137,19 @@ public class IntoRoundTripTests extends ESTestCase {
         assertThat(IntoRoundTrip.comparison(flattened, DataType.FLATTENED, written), equalTo(IntoRoundTrip.Comparison.PRESENCE));
     }
 
+    public void testAnUnsignedLongIsNotComparedInALogsdbTarget() {
+        Column unsigned = new Column("bytes_in", "unsigned_long", List.of());
+        List<Column> written = List.of(unsigned);
+        assertThat(
+            IntoRoundTrip.comparison(unsigned, DataType.UNSIGNED_LONG, written, IndexMode.LOGSDB),
+            equalTo(IntoRoundTrip.Comparison.NONE)
+        );
+        assertThat(
+            IntoRoundTrip.comparison(unsigned, DataType.UNSIGNED_LONG, written, IndexMode.STANDARD),
+            equalTo(IntoRoundTrip.Comparison.PRESENCE)
+        );
+    }
+
     public void testADoubleOutOfFloatRangeExplainsAFloatParseFailure() {
         String error = "failed to parse field [d] of type [float] in document with id 'x'";
         List<Column> schema = List.of(column("d", "double"));

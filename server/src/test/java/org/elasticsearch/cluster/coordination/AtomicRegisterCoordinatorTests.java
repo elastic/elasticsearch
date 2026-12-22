@@ -11,6 +11,7 @@ package org.elasticsearch.cluster.coordination;
 
 import org.apache.logging.log4j.Level;
 import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.support.ContextPreservingActionListener;
 import org.elasticsearch.cluster.ClusterName;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.coordination.stateless.AtomicRegisterPreVoteCollector;
@@ -41,6 +42,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
+import java.util.function.UnaryOperator;
 
 import static org.elasticsearch.cluster.coordination.CoordinationStateTests.clusterState;
 import static org.elasticsearch.cluster.coordination.stateless.StoreHeartbeatService.HEARTBEAT_FREQUENCY;
@@ -107,6 +109,15 @@ public class AtomicRegisterCoordinatorTests extends CoordinatorTests {
     public void testAckListenerReceivesNacksIfPublicationTimesOut() {
         // The leader still has access to the register, therefore it acknowledges the state update
         testAckListenerReceivesNacksIfPublicationTimesOut(true);
+    }
+
+    /// Sometimes completes a successful commit check in a separate task, as a real blob store read would.
+    protected static ActionListener<Void> maybeForkCommitCheck(ThreadPool threadPool, ActionListener<Void> listener) {
+        if (randomBoolean()) {
+            return listener;
+        }
+        final var contextPreserving = ContextPreservingActionListener.wrapPreservingContext(listener, threadPool.getThreadContext());
+        return contextPreserving.delegateFailure((l, ignored) -> threadPool.generic().execute(() -> l.onResponse(null)));
     }
 
     @Override
@@ -253,7 +264,12 @@ public class AtomicRegisterCoordinatorTests extends CoordinatorTests {
                 listener -> atomicRegister.readCurrentTerm(listener.map(OptionalLong::of))
             );
             var reconfigurator = new SingleNodeReconfigurator(settings, clusterSettings);
-            var electionStrategy = new AtomicRegisterElectionStrategy(atomicRegister, () -> disruptElections, () -> disruptPublications);
+            var electionStrategy = new AtomicRegisterElectionStrategy(
+                atomicRegister,
+                () -> disruptElections,
+                () -> disruptPublications,
+                l -> maybeForkCommitCheck(threadPool, l)
+            );
             return new CoordinationServices() {
                 @Override
                 public ElectionStrategy getElectionStrategy() {
@@ -318,15 +334,18 @@ public class AtomicRegisterCoordinatorTests extends CoordinatorTests {
         private final AtomicRegister register;
         private final BooleanSupplier disruptElectionsSupplier;
         private final BooleanSupplier disruptPublicationsSupplier;
+        private final UnaryOperator<ActionListener<Void>> commitCheckWrapper;
 
         AtomicRegisterElectionStrategy(
             AtomicRegister register,
             BooleanSupplier disruptElectionsSupplier,
-            BooleanSupplier disruptPublicationsSupplier
+            BooleanSupplier disruptPublicationsSupplier,
+            UnaryOperator<ActionListener<Void>> commitCheckWrapper
         ) {
             this.register = register;
             this.disruptElectionsSupplier = disruptElectionsSupplier;
             this.disruptPublicationsSupplier = disruptPublicationsSupplier;
+            this.commitCheckWrapper = commitCheckWrapper;
         }
 
         @Override
@@ -413,7 +432,8 @@ public class AtomicRegisterCoordinatorTests extends CoordinatorTests {
                 return;
             }
 
-            register.readCurrentTerm(listener.delegateFailure((l, currentTerm) -> ActionListener.completeWith(l, () -> {
+            final var wrappedListener = commitCheckWrapper.apply(listener);
+            register.readCurrentTerm(wrappedListener.delegateFailure((l, currentTerm) -> ActionListener.completeWith(l, () -> {
                 if (currentTerm == term) {
                     return null;
                 } else {

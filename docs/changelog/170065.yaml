@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 170065
+summary: Prove contiguous IN all-match on signed Parquet ints
+type: enhancement

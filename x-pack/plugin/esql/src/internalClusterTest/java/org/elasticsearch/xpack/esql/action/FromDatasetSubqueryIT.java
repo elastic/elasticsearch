@@ -128,6 +128,58 @@ public class FromDatasetSubqueryIT extends AbstractExternalDataSourceIT {
         }
     }
 
+    public void testSameDatasetSubqueryRunsInOnePhase() {
+        registerEmployees();
+        createRealEmployees();
+        var request = syncEsqlQueryRequest("""
+            FROM real_employees
+            | EVAL next_emp_no = emp_no + 1
+            | WHERE emp_no IN (FROM employees | KEEP emp_no)
+            | WHERE next_emp_no NOT IN (FROM employees | KEEP emp_no)
+            | KEEP emp_no
+            """);
+        request.profile(true);
+        try (var response = run(request, TIMEOUT)) {
+            assertThat(getValuesList(response), equalTo(List.of(List.of(3))));
+            List<String> phases = response.profile().drivers().stream().map(d -> d.phase()).distinct().toList();
+            assertThat(phases, equalTo(List.of("subplan-0", "main")));
+        }
+    }
+
+    /**
+     * Two datasets on one file that read it in two ways are two queries, though the relations they become show the same path and
+     * columns. The probe passes the {@code IN} on the trimmed value and must not be removed by the {@code NOT IN} on the raw one.
+     */
+    public void testSameCsvDifferentTrimSettings() throws IOException {
+        Path csv = createTempFile("keys-", ".csv");
+        Files.writeString(csv, "k:keyword\n  abc  \n");
+        registerDataset("trimmed", csv.toUri().toString(), Map.of("format", "csv", "trim_spaces", true));
+        registerDataset("raw", csv.toUri().toString(), Map.of("format", "csv", "trim_spaces", false));
+
+        assertAcked(client().admin().indices().prepareCreate("probes").setMapping("k", "type=keyword"));
+        client().prepareIndex("probes").setSource("k", "abc").get();
+        client().admin().indices().prepareRefresh("probes").get();
+
+        try (var response = run(syncEsqlQueryRequest("FROM trimmed | KEEP k"), TIMEOUT)) {
+            assertThat(getValuesList(response), equalTo(List.of(List.of("abc"))));
+        }
+        try (var response = run(syncEsqlQueryRequest("FROM raw | KEEP k"), TIMEOUT)) {
+            assertThat(getValuesList(response), equalTo(List.of(List.of("  abc  "))));
+        }
+        var request = syncEsqlQueryRequest("""
+            FROM probes
+            | WHERE k IN (FROM trimmed | KEEP k)
+            | WHERE k NOT IN (FROM raw | KEEP k)
+            | STATS n = COUNT(*)
+            """);
+        request.profile(true);
+        try (var response = run(request, TIMEOUT)) {
+            assertThat(getValuesList(response), equalTo(List.of(List.of(1L))));
+            List<String> phases = response.profile().drivers().stream().map(d -> d.phase()).distinct().toList();
+            assertThat(phases, equalTo(List.of("subplan-0", "subplan-1", "main")));
+        }
+    }
+
     public void testIndexInMainDatasetInSubquery() {
         createRealEmployees();
         registerEmployees();

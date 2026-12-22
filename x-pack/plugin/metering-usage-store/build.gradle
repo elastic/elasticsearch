@@ -6,6 +6,7 @@
  */
 
 apply plugin: 'elasticsearch.internal-es-plugin'
+apply plugin: 'elasticsearch.internal-cluster-test'
 
 esplugin {
   name = 'x-pack-metering-usage-store'
@@ -23,4 +24,11 @@ base {
 dependencies {
   compileOnly project(path: xpackModule('core'))
   testImplementation(testArtifact(project(xpackModule('core'))))
+  internalClusterTestImplementation(testArtifact(project(xpackModule('core'))))
+  internalClusterTestImplementation(testArtifact(project(xpackModule('security'))))
+}
+
+tasks.named('internalClusterTest') {
+  // the plugin registers nothing while the feature flag is off, as in release builds
+  systemProperty 'es.metering_usage_store_feature_flag_enabled', 'true'
 }

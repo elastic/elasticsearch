@@ -34,6 +34,7 @@ import org.elasticsearch.xpack.esql.optimizer.rules.logical.InsertEmptyBucketsAf
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.LiteralsOnTheRight;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.MaterializeRelationClassAndName;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.PartiallyFoldCase;
+import org.elasticsearch.xpack.esql.optimizer.rules.logical.PostponeInjectiveConversionAboveAggregate;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.PropagateEmptyRelation;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.PropagateEquals;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.PropagateEvalFoldables;
@@ -89,6 +90,7 @@ import org.elasticsearch.xpack.esql.optimizer.rules.logical.ReplaceTrivialTypeCo
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.ReplaceTsInfoWithMetricsInfo;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.RewriteDateFunctionComparisons;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.RewriteSumOfExpressionPlusConstant;
+import org.elasticsearch.xpack.esql.optimizer.rules.logical.RewriteUngroupedMvCountValues;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.SelectSlicesFromFilter;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.SetAsOptimized;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.SimplifyComparisonsArithmetics;
@@ -201,6 +203,24 @@ public class LogicalPlanOptimizer extends ParameterizedRuleExecutor<LogicalPlan,
     }
 
     /**
+     * Runs only {@link #substitutions()} on {@code plan}. {@code DESCRIBE} uses it to list the columns that
+     * approximation adds.
+     */
+    public static LogicalPlan substitute(LogicalPlan plan, LogicalOptimizerContext optimizerContext) {
+        var executor = new ParameterizedRuleExecutor<LogicalPlan, LogicalOptimizerContext>(optimizerContext) {
+            @Override
+            protected List<Batch<LogicalPlan>> batches() {
+                return List.of(substitutions());
+            }
+
+            LogicalPlan run(LogicalPlan input) {
+                return execute(input);
+            }
+        };
+        return executor.run(plan);
+    }
+
+    /**
      * Runs {@link #postSubstitutionFilterPushdown()} once on a completed, substitution-affected plan
      * (with no remaining {@link SubPlanHolder} or {@link StubRelation} nodes), marks the rewritten tree
      * optimized, and verifies plan consistency plus output arity, ordered attribute IDs, and data types.
@@ -302,6 +322,8 @@ public class LogicalPlanOptimizer extends ParameterizedRuleExecutor<LogicalPlan,
             new ReplaceAggregateNestedExpressionWithEval(false, false),
             // then extract nested aggs top-level
             new ReplaceAggregateAggExpressionWithEval(),
+            // rewrite ungrouped MV_COUNT(VALUES(x)) to two-stage STATS BY x | STATS COUNT(x)
+            new RewriteUngroupedMvCountValues(),
             // lastly replace surrogate functions
             new SubstituteSurrogateAggregations(),
             // re-executing the next two rules is a relic of when time series aggregates were translated after surrogate substitution
@@ -346,6 +368,7 @@ public class LogicalPlanOptimizer extends ParameterizedRuleExecutor<LogicalPlan,
             new ConstantFolding(),
             new ReplaceDeferredRegex(),
             new PruneRedundantAggregateGroupings(),
+            new PostponeInjectiveConversionAboveAggregate(),
             new ReplaceTsInfoWithMetricsInfo(),
             /* Then deduplicate aggregations
                We need this after the constant folding

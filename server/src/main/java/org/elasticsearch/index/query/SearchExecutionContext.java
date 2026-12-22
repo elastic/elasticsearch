@@ -668,12 +668,12 @@ public class SearchExecutionContext extends QueryRewriteContext {
     }
 
     // Package-private for testing.
-    void accountScriptFieldMemory(long bytes, String field, LeafReaderContext ctx) {
+    void accountScriptFieldMemory(LeafReaderContext ctx, long bytes, String label) {
         if (searcher instanceof ContextIndexSearcher contextIndexSearcher
             && ContextIndexSearcher.circuitBreakerOrNull(contextIndexSearcher) != null) {
-            contextIndexSearcher.chargeLeaf(ctx, bytes, "script_doc_values:" + field);
-        } else {
-            addCircuitBreakerMemory(bytes, "script_doc_values:" + field);
+            contextIndexSearcher.chargeLeaf(ctx, bytes, label);
+        } else if (bytes > 0) {
+            addCircuitBreakerMemory(bytes, label);
         }
     }
 

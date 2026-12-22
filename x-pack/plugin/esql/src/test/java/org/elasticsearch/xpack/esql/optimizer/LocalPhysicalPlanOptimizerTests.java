@@ -11,6 +11,7 @@ import org.apache.lucene.queryparser.xml.builders.BooleanQueryBuilder;
 import org.apache.lucene.search.IndexSearcher;
 import org.elasticsearch.Build;
 import org.elasticsearch.TransportVersion;
+import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.network.NetworkAddress;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.Fuzziness;
@@ -38,6 +39,7 @@ import org.elasticsearch.test.VersionUtils;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.EsqlTestUtils.TestConfigurableSearchStats;
 import org.elasticsearch.xpack.esql.EsqlTestUtils.TestSearchStats;
+import org.elasticsearch.xpack.esql.SerializationTestUtils;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.analysis.Analyzer;
@@ -172,6 +174,7 @@ import static org.elasticsearch.xpack.esql.plan.physical.EsStatsQueryExec.StatsT
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasSize;
@@ -627,6 +630,35 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
         assertThat(as(query.limit(), Literal.class).value(), is(1000));
         var expected = unscore(boolQuery().mustNot(unscore(existsQuery("emp_no"))));
         assertThat(query.query().toString(), is(expected.toString()));
+    }
+
+    public void testScoreEqualsIsNotPushedToSource() {
+        assertScoreFilterNotPushedToSource("_score == 0.5");
+    }
+
+    public void testScoreNotEqualsIsNotPushedToSource() {
+        assertScoreFilterNotPushedToSource("_score != 0.5");
+    }
+
+    public void testScoreInIsNotPushedToSource() {
+        assertScoreFilterNotPushedToSource("_score in (0.5, 1.5)");
+    }
+
+    public void testScoreRangeIsNotPushedToSource() {
+        assertScoreFilterNotPushedToSource("_score >= 0.5 and _score <= 1.5");
+    }
+
+    /**
+     * {@code _score} is not an indexed field, so a filter on it has no Lucene query to push down to: it must stay
+     * in a {@link FilterExec} and be evaluated on the computed score.
+     */
+    private void assertScoreFilterNotPushedToSource(String condition) {
+        var plan = plannerOptimizer.plan("from test metadata _score | where " + condition);
+
+        assertThat(plan.collect(FilterExec.class), hasSize(1));
+        var queries = plan.collect(EsQueryExec.class);
+        assertThat(queries, hasSize(1));
+        assertThat(String.valueOf(queries.get(0).query()), not(containsString("\"_score\"")));
     }
 
     /**
@@ -4316,5 +4348,85 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
                 .relation("contains")
         );
         assertThat(esQueryExec.query().toString(), equalTo(expected.toString()));
+    }
+
+    /**
+     * A mapping without fields gives the relation the {@code <no-fields>} placeholder. No field loader produces it,
+     * so the data node evaluates it as null instead of failing the plan verification.
+     */
+    public void testNoFieldsPlaceholderIsNullOnDataNode() {
+        var planner = noFieldsPlanner();
+        for (String query : List.of("FROM empty", "FROM empty | LIMIT 5", "FROM empty | WHERE true")) {
+            assertNoFieldsEvaluatedAsNull(query, planner.plan(query));
+        }
+    }
+
+    /**
+     * The data node reads a deserialized fragment whose {@code <no-fields>} attribute has a new name id.
+     */
+    public void testNoFieldsPlaceholderIsNullOnDataNodeAfterSerialization() {
+        var planner = noFieldsPlanner();
+        for (String query : List.of("FROM empty", "FROM empty | LIMIT 5", "FROM empty | WHERE true")) {
+            assertNoFieldsEvaluatedAsNull(query, localPlanAfterSerialization(planner, query));
+        }
+    }
+
+    /**
+     * A stats or a lookup join over a mapping without fields: the data node plan builds, before and after serialization,
+     * and loads no field.
+     */
+    public void testNoFieldsUnderStatsAndLookupJoin() {
+        var planner = noFieldsPlanner();
+        for (String query : List.of(
+            "FROM empty | STATS c = count(*)",
+            "FROM empty | STATS c = count(*) BY b = 1",
+            "FROM empty | EVAL language_code = 1 | LOOKUP JOIN languages_lookup ON language_code"
+        )) {
+            for (PhysicalPlan plan : List.of(planner.plan(query), localPlanAfterSerialization(planner, query))) {
+                assertThat(query + "\n" + plan, plan.collect(FieldExtractExec.class), empty());
+            }
+        }
+    }
+
+    /**
+     * Plans {@code query} for the data node as it runs there: from a serialized fragment, which gives every attribute a new name id.
+     */
+    private PhysicalPlan localPlanAfterSerialization(TestPlannerOptimizer planner, String query) {
+        PhysicalPlan dataNodePlan = PlannerUtils.breakPlanBetweenCoordinatorAndDataNode(planner.distributedPlan(query), config).v2();
+        PhysicalPlan deserialized = SerializationTestUtils.serializeDeserialize(
+            dataNodePlan,
+            StreamOutput::writeNamedWriteable,
+            in -> in.readNamedWriteable(PhysicalPlan.class),
+            config
+        );
+        var localLogical = new LocalLogicalPlanOptimizer(
+            new LocalLogicalOptimizerContext(config, FoldContext.small(), EsqlTestUtils.TEST_SEARCH_STATS)
+        );
+        var localPhysical = new LocalPhysicalPlanOptimizer(
+            new LocalPhysicalOptimizerContext(
+                PlannerSettings.DEFAULTS,
+                new EsqlFlags(true),
+                config,
+                FoldContext.small(),
+                EsqlTestUtils.TEST_SEARCH_STATS
+            )
+        );
+        return PlannerUtils.localPlan(deserialized, localLogical, localPhysical, null);
+    }
+
+    private TestPlannerOptimizer noFieldsPlanner() {
+        var empty = EsIndexGenerator.esIndex("empty", Map.of(), Map.of("empty", IndexMode.STANDARD));
+        return new TestPlannerOptimizer(config, makeAnalyzer(IndexResolution.valid(empty)));
+    }
+
+    private static void assertNoFieldsEvaluatedAsNull(String query, PhysicalPlan plan) {
+        var nullAliases = plan.collect(EvalExec.class)
+            .stream()
+            .flatMap(eval -> eval.fields().stream())
+            .filter(alias -> Analyzer.NO_FIELDS_NAME.equals(alias.name()))
+            .toList();
+        assertThat(query + "\n" + plan, nullAliases, hasSize(1));
+        assertThat(as(nullAliases.getFirst().child(), Literal.class).value(), nullValue());
+        assertThat(plan.collect(FieldExtractExec.class), empty());
     }
 }

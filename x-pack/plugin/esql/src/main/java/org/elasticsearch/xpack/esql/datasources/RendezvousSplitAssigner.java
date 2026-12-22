@@ -103,20 +103,20 @@ public final class RendezvousSplitAssigner {
     }
 
     /**
-     * Returns {@code true} when {@code targetIdx} is the highest-scoring owner for {@code split}
-     * against precomputed {@code sortedNodeHashes} (sorted by ascending {@link DiscoveryNode#getId()}).
-     * Avoids rehashing node ids and string comparisons on hot pull paths.
+     * Returns the index of the highest-scoring owner for {@code split} in {@code sortedNodeHashes}
+     * (sorted by ascending {@link DiscoveryNode#getId()}), or {@code -1} when
+     * {@code sortedNodeHashes} is empty or {@code split} has no affinity key.
      */
-    public static boolean isPreferredOwner(ExternalSplit split, int targetIdx, long[] sortedNodeHashes) {
-        if (targetIdx < 0 || targetIdx >= sortedNodeHashes.length) {
-            return false;
+    public static int preferredNodeIndex(ExternalSplit split, long[] sortedNodeHashes) {
+        if (sortedNodeHashes.length == 0) {
+            return -1;
         }
         Long splitHash = splitAffinityHash(split);
         if (splitHash == null) {
-            return false;
+            return -1;
         }
         if (sortedNodeHashes.length == 1) {
-            return true;
+            return 0;
         }
         long sh = splitHash;
         int bestIdx = 0;
@@ -129,7 +129,19 @@ public final class RendezvousSplitAssigner {
                 bestScore = s;
             }
         }
-        return bestIdx == targetIdx;
+        return bestIdx;
+    }
+
+    /**
+     * Returns {@code true} when {@code targetIdx} is the highest-scoring owner for {@code split}
+     * against precomputed {@code sortedNodeHashes} (sorted by ascending {@link DiscoveryNode#getId()}).
+     * Avoids rehashing node ids and string comparisons on hot pull paths.
+     */
+    public static boolean isPreferredOwner(ExternalSplit split, int targetIdx, long[] sortedNodeHashes) {
+        if (targetIdx < 0 || targetIdx >= sortedNodeHashes.length) {
+            return false;
+        }
+        return preferredNodeIndex(split, sortedNodeHashes) == targetIdx;
     }
 
     /**

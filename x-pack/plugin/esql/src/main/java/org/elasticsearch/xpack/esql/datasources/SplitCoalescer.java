@@ -258,17 +258,23 @@ public final class SplitCoalescer {
         boolean allHaveSize,
         List<String> affinityNodeIds
     ) {
+        String[] sortedIds = affinityNodeIds.toArray(String[]::new);
+        Arrays.sort(sortedIds);
+        long[] sortedHashes = new long[sortedIds.length];
+        for (int i = 0; i < sortedIds.length; i++) {
+            sortedHashes[i] = RendezvousSplitAssigner.nodeHash(sortedIds[i]);
+        }
         Map<String, List<ExternalSplit>> buckets = new TreeMap<>();
         List<ExternalSplit> noAffinity = null;
         for (ExternalSplit split : splits) {
-            String owner = RendezvousSplitAssigner.preferredNodeId(split, affinityNodeIds);
-            if (owner == null) {
+            int ownerIdx = RendezvousSplitAssigner.preferredNodeIndex(split, sortedHashes);
+            if (ownerIdx < 0) {
                 if (noAffinity == null) {
                     noAffinity = new ArrayList<>();
                 }
                 noAffinity.add(split);
             } else {
-                buckets.computeIfAbsent(owner, ignored -> new ArrayList<>()).add(split);
+                buckets.computeIfAbsent(sortedIds[ownerIdx], ignored -> new ArrayList<>()).add(split);
             }
         }
 

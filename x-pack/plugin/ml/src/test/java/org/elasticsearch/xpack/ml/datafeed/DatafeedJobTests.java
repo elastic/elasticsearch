@@ -968,10 +968,10 @@ public class DatafeedJobTests extends ESTestCase {
             eq(0L),
             eq(Map.of(0L, new DataExtractor.DocCounts(8, 5, false), bucketSpanMs, new DataExtractor.DocCounts(1, 1, false)))
         );
-        verify(delayedDataDetector, never()).markRunIncomplete(anyLong(), anyLong());
+        verify(delayedDataDetector, never()).markCountsUnknown(anyLong(), anyLong());
     }
 
-    public void testSearchCountsShouldNotBeRecordedWhenALaterChunkFailsToExtract() throws Exception {
+    public void testChunkThatFailsToExtractShouldMarkTheRunCountsUnknown() throws Exception {
         when(dataExtractor.hasNext()).thenReturn(true);
         when(dataExtractor.next()).thenReturn(contentResult(Map.of(100L, new DataExtractor.DocCounts(3, 3, false))))
             .thenThrow(new IOException());
@@ -980,17 +980,17 @@ public class DatafeedJobTests extends ESTestCase {
         expectThrows(DatafeedJob.ExtractionProblemException.class, () -> datafeedJob.runLookBack(0L, 1000L));
 
         verify(delayedDataDetector, never()).recordSearchRun(anyLong(), any());
-        verify(delayedDataDetector, never()).markRunIncomplete(anyLong(), anyLong());
+        verify(delayedDataDetector).markCountsUnknown(0L, 1000L);
     }
 
-    public void testRunThatFailedAfterPostingShouldMarkItsRangeIncompleteAndRecordNoCounts() throws Exception {
+    public void testRunThatFailedAfterPostingShouldMarkItsCountsUnknownAndRecordNone() throws Exception {
         when(dataExtractor.next()).thenReturn(contentResult(Map.of(100L, new DataExtractor.DocCounts(3, 3, false))));
         when(postDataFuture.actionGet()).thenThrow(new RuntimeException("post failed"));
 
         DatafeedJob datafeedJob = createDatafeedJob(1000, 500, -1, -1, false);
         expectThrows(DatafeedJob.AnalysisProblemException.class, () -> datafeedJob.runLookBack(0L, 1000L));
 
-        verify(delayedDataDetector).markRunIncomplete(0L, 1000L);
+        verify(delayedDataDetector).markCountsUnknown(0L, 1000L);
         verify(delayedDataDetector, never()).recordSearchRun(anyLong(), any());
     }
 

@@ -23,7 +23,7 @@ public interface DelayedDataDetector {
     default void recordSearchRun(long startMs, Map<Long, DocCounts> countsByBucket) {}
 
     /**
-     * Records that a run posted data and then failed. The counts of its buckets are unknown, so the check leaves the buckets out.
+     * Records that a run failed and may have posted part of its data. The check treats its buckets as it does without counts.
      */
-    default void markRunIncomplete(long startMs, long endMs) {}
+    default void markCountsUnknown(long startMs, long endMs) {}
 }

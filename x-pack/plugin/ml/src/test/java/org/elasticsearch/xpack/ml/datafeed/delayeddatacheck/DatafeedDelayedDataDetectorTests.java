@@ -315,13 +315,20 @@ public class DatafeedDelayedDataDetectorTests extends ESTestCase {
         );
     }
 
-    public void testRunThatFailedAfterPostingShouldMakeItsBucketsIncomplete() {
+    public void testBucketOfAFailedRunShouldKeepTheWholeGapAsLateWhenARetryRecordsItsRest() {
         Bucket bucket = newBucket(LATEST_FINALIZED_BUCKET_MS - 2 * BUCKET_SPAN_MS, 3L);
-        Map<Long, Long> counts = new HashMap<>(Map.of(bucket.getTimestamp().getTime(), 7L));
+        long bucketMs = bucket.getTimestamp().getTime();
+        Map<Long, Long> counts = new HashMap<>(Map.of(bucketMs, 7L));
         DatafeedDelayedDataDetector detector = detector(() -> List.of(bucket), counts, new AtomicLong(LATEST_FINALIZED_BUCKET_MS));
-        detector.markRunIncomplete(bucket.getTimestamp().getTime(), bucket.getTimestamp().getTime() + BUCKET_SPAN_MS);
+        detector.recordSearchRun(bucketMs - BUCKET_SPAN_MS, Map.of());
+        detector.markCountsUnknown(bucketMs, bucketMs + BUCKET_SPAN_MS);
+        // The retry searched only the second half of the bucket.
+        detector.recordSearchRun(bucketMs + 1, Map.of(bucketMs, new DocCounts(1, 1, false)));
 
-        assertThat(detector.detectMissingData(LATEST_FINALIZED_BUCKET_MS), empty());
+        assertThat(
+            detector.detectMissingData(LATEST_FINALIZED_BUCKET_MS),
+            equalTo(List.of(BucketWithMissingData.fromMissingAndBucket(4L, bucket)))
+        );
     }
 
     public void testSearchCountsOlderThanTheWindowShouldBePruned() {

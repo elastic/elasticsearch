@@ -589,6 +589,8 @@ class DatafeedJob {
                         return;
                     }
                     LOGGER.warn(() -> "[" + jobId + "] error while extracting data", e);
+                    // Earlier batches of this run may be posted already, and the retry starts after them.
+                    delayedDataDetector.markCountsUnknown(start, end);
                     // When extraction problems are encountered, we do not want to advance time.
                     // Instead, it is preferable to retry the given interval next time an extraction
                     // is triggered.
@@ -703,7 +705,7 @@ class DatafeedJob {
 
             // We can now throw any stored error as we have updated time.
             if (error != null) {
-                delayedDataDetector.markRunIncomplete(start, end);
+                delayedDataDetector.markCountsUnknown(start, end);
                 throw error;
             }
             if (dataExtractor.isCancelled() == false) {

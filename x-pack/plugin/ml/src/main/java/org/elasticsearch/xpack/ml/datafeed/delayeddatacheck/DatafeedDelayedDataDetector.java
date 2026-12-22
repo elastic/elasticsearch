@@ -18,9 +18,11 @@ import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractor.DocCounts;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.function.LongSupplier;
 
 import static org.elasticsearch.xpack.core.ClientHelper.ML_ORIGIN;
@@ -49,6 +51,8 @@ public class DatafeedDelayedDataDetector implements DelayedDataDetector {
     private final Map<Long, DocCounts> searchCounts = new HashMap<>();
     // A bucket that starts before the first search since the detector started was searched in part, so it has no counts.
     private long firstSearchStartMs = Long.MAX_VALUE;
+    // Buckets that a failed run posted in part. Later runs see only the rest of them, so their counts stay unknown.
+    private final Set<Long> unknownCountBuckets = new HashSet<>();
 
     /**
      * The read history of one bucket.
@@ -104,10 +108,11 @@ public class DatafeedDelayedDataDetector implements DelayedDataDetector {
         long readTimeMs = currentTimeMillis.getAsLong();
         history.keySet().removeIf(bucketStartMs -> bucketStartMs < start);
         searchCounts.keySet().removeIf(bucketStartMs -> bucketStartMs < start);
+        unknownCountBuckets.removeIf(bucketStartMs -> bucketStartMs < start);
 
         List<BucketWithMissingData> missingData = new ArrayList<>();
         for (Bucket bucket : finalizedBuckets) {
-            DocCounts searched = searchCounts.get(bucket.getEpoch() * 1000);
+            DocCounts searched = unknownCountBuckets.contains(bucket.getEpoch() * 1000) ? null : searchCounts.get(bucket.getEpoch() * 1000);
             if (searched != null && searched.incomplete()) {
                 continue;
             }
@@ -164,14 +169,14 @@ public class DatafeedDelayedDataDetector implements DelayedDataDetector {
     public void recordSearchRun(long startMs, Map<Long, DocCounts> countsByBucket) {
         firstSearchStartMs = Math.min(firstSearchStartMs, startMs);
         countsByBucket.forEach((bucketStartMs, counts) -> {
-            if (bucketStartMs >= firstSearchStartMs) {
+            if (bucketStartMs >= firstSearchStartMs && unknownCountBuckets.contains(bucketStartMs) == false) {
                 searchCounts.merge(bucketStartMs, counts, DocCounts::plus);
             }
         });
     }
 
     @Override
-    public void markRunIncomplete(long startMs, long endMs) {
+    public void markCountsUnknown(long startMs, long endMs) {
         firstSearchStartMs = Math.min(firstSearchStartMs, startMs);
         if (bucketSpan <= 0) {
             return;
@@ -179,7 +184,8 @@ public class DatafeedDelayedDataDetector implements DelayedDataDetector {
         // Buckets older than the check window are never checked, and a lookback run can span many more of them.
         long from = Math.max(Intervals.alignToFloor(startMs, bucketSpan), Intervals.alignToFloor(endMs - window, bucketSpan));
         for (long bucketStartMs = Math.max(from, firstSearchStartMs); bucketStartMs < endMs; bucketStartMs += bucketSpan) {
-            searchCounts.merge(bucketStartMs, DocCounts.incompleteOnly(), DocCounts::plus);
+            searchCounts.remove(bucketStartMs);
+            unknownCountBuckets.add(bucketStartMs);
         }
     }
 

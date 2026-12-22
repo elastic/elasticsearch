@@ -57,6 +57,7 @@ import org.elasticsearch.indices.EmptySystemIndices;
 import org.elasticsearch.indices.breaker.CircuitBreakerService;
 import org.elasticsearch.indices.breaker.NoneCircuitBreakerService;
 import org.elasticsearch.lucene.grouping.TopFieldGroups;
+import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.rest.action.search.SearchResponseMetrics;
 import org.elasticsearch.search.DocValueFormat;
 import org.elasticsearch.search.SearchHit;
@@ -1349,6 +1350,72 @@ public class SearchQueryThenFetchAsyncActionTests extends ESTestCase {
             // Over the limit of the search's breaker, so a reservation would trip
             assertThat(batch.get().reserveResponseBytes(1000), sameInstance(TransportResponseHandler.NO_RESERVATION));
             assertThat(failures, empty());
+        }
+    }
+
+    /**
+     * A request through a gateway node has no reservation, see {@link SearchTransportService#unlessProxied}, so a trip on this node while
+     * the request is written reaches the search as a failure of its shards. It still fails the search as a whole with a 429, rather than
+     * as failed shards of a search that allows partial results.
+     */
+    public void testTripWhileWritingRequestThroughGatewayFailsSearch() {
+        Transport.Connection gateway = new SearchAsyncActionTests.MockConnection(DiscoveryNodeUtils.create("gateway"));
+        Map<String, Transport.Connection> lookup = Map.of(
+            "node1",
+            TestProxyConnections.newProxyConnection(gateway, DiscoveryNodeUtils.create("node1"))
+        );
+        // Two shards, so that the node gets a batch, and so that a single failed shard would leave the search waiting for the other one
+        OriginalIndices originalIndices = new OriginalIndices(new String[] { "idx" }, SearchRequest.DEFAULT_INDICES_OPTIONS);
+        List<SearchShardIterator> shardsIter = new ArrayList<>();
+        for (int i = 0; i < 2; i++) {
+            shardsIter.add(
+                new SearchShardIterator(
+                    null,
+                    new ShardId("idx", "_na_", i),
+                    List.of("node1"),
+                    originalIndices,
+                    null,
+                    null,
+                    false,
+                    false,
+                    SplitShardCountSummary.UNSET
+                )
+            );
+        }
+
+        // A batch and a request per shard both go through the gateway without a reservation
+        boolean batched = randomBoolean();
+        String action = batched ? SearchQueryThenFetchAsyncAction.NODE_SEARCH_ACTION_NAME : SearchTransportService.QUERY_ACTION_NAME;
+        List<TransportResponseHandler<?>> sent = Collections.synchronizedList(new ArrayList<>());
+        var transportService = mockTransportService();
+        when(transportService.getLocalNode()).thenReturn(DiscoveryNodeUtils.create("coordinator"));
+        doAnswer(invocation -> {
+            sent.add(invocation.getArgument(4));
+            return null;
+        }).when(transportService).sendChildRequest(any(Transport.Connection.class), eq(action), any(), any(), any());
+        SearchTransportService searchTransportService = new SearchTransportService(transportService, null, (connection, l) -> l);
+
+        List<Exception> failures = Collections.synchronizedList(new ArrayList<>());
+        try (QueryPhaseResultConsumer resultConsumer = newResultConsumer(shardsIter.size())) {
+            newSearchThatMustNotFinish(
+                searchTransportService,
+                lookup,
+                shardsIter,
+                resultConsumer,
+                batched,
+                SearchRequest.DEFAULT_MAX_CONCURRENT_SHARD_REQUESTS,
+                failures
+            ).start();
+            assertThat("one batch, or one request per shard", sent, hasSize(batched ? 1 : 2));
+
+            CircuitBreakingException trip = new CircuitBreakingException("no room for the request", CircuitBreaker.Durability.TRANSIENT);
+            sent.getFirst().handleException(new SendRequestTransportException(lookup.get("node1").getNode(), action, trip));
+
+            assertThat(failures, hasSize(1));
+            SearchPhaseExecutionException e = (SearchPhaseExecutionException) failures.getFirst();
+            assertThat(e.getCause(), sameInstance(trip));
+            assertThat("the search fails as a whole rather than as failed shards", e.shardFailures(), empty());
+            assertThat(e.status(), equalTo(RestStatus.TOO_MANY_REQUESTS));
         }
     }
 

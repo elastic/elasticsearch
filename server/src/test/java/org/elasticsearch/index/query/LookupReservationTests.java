@@ -108,7 +108,7 @@ public class LookupReservationTests extends ESTestCase {
         assertThat(breaker.getUsed(), equalTo(0L));
     }
 
-    public void testConcurrentLookupsAndHolds() throws Exception {
+    public void testConcurrentLookupsAndHolds() {
         CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofGb(1));
         LookupReservation reservation = new LookupReservation(breaker);
         int threads = between(2, 8);

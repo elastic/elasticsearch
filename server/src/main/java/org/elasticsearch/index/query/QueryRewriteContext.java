@@ -673,7 +673,7 @@ public class QueryRewriteContext {
                 }
             }
             // One document on the heap at a time, however many a request fetches.
-            final int oneFetchAtATime = 1;
+            final int maxConcurrentFetches = 1;
             ThrottledIterator.run(documentFetches.iterator(), (releasable, fetch) -> {
                 if (countDown.isCountedDown()) {
                     // an action has already failed the round, so nothing would use the document
@@ -684,7 +684,7 @@ public class QueryRewriteContext {
                         fetch.execute(actionClient, l, copyUniqueAsyncActions.get(fetch));
                     });
                 }
-            }, oneFetchAtATime, () -> {});
+            }, maxConcurrentFetches, () -> {});
         }
     }
 

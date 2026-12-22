@@ -10,6 +10,7 @@
 package org.elasticsearch.action.downsample;
 
 import org.elasticsearch.action.ActionRequestValidationException;
+import org.elasticsearch.search.aggregations.bucket.histogram.DateHistogramInterval;
 import org.elasticsearch.test.ESTestCase;
 
 import static org.hamcrest.Matchers.contains;
@@ -36,7 +37,7 @@ public class DownsampleActionRequestTests extends ESTestCase {
             source,
             target,
             DownsampleAction.DEFAULT_WAIT_TIMEOUT,
-            new DownsampleConfig(DownsampleConfigTests.randomInterval(), randomFrom(DownsampleConfig.SamplingMethod.values()))
+            new DownsampleConfig(new DateHistogramInterval(randomIntBetween(1, 1000) + randomFrom("m", "h", "d")))
         );
     }
 }

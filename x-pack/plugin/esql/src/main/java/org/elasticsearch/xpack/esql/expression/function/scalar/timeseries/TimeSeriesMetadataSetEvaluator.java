@@ -67,7 +67,7 @@ final class TimeSeriesMetadataSetEvaluator extends AbstractTimeSeriesMetadataFun
             MetadataWriter writer = new MetadataWriter(builder);
             if (container != null) {
                 try (XContentParser parser = parser(container)) {
-                    copy(parser, "", "", 0, writer, values);
+                    copy(parser, "", "", values.isEmpty() ? -1 : 0, writer, values);
                     end(parser);
                 }
             } else if (values.isEmpty() == false) {
@@ -81,7 +81,7 @@ final class TimeSeriesMetadataSetEvaluator extends AbstractTimeSeriesMetadataFun
     /**
      * Copies the object {@code parser} is in, at path {@code prefix} with the label name prefix {@code label}, leaving the key
      * out wherever a field holds it and writing it at its path. {@code depth} is the number of path keys leading to this
-     * object, or -1 when the object is off the path.
+     * object, or -1 when the object is off the path or there is no value to write, so an object at the path is no conflict.
      */
     private void copy(XContentParser parser, String prefix, String label, int depth, MetadataWriter writer, List<String> values)
         throws IOException {

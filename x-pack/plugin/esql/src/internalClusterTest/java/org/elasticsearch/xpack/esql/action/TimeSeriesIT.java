@@ -1847,6 +1847,27 @@ public class TimeSeriesIT extends AbstractEsqlIntegTestCase {
         }
     }
 
+    /** A {@code group_left} label the one side lacks is absent from the result, and leaves a label nested below its name alone. */
+    public void testPromqlGroupLeftOfAbsentLabelBesideNestedLabel() {
+        assumeTrue(
+            "PromQL time series metadata functions are required",
+            EsqlCapabilities.Cap.PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled()
+        );
+        String index = "promql-group-left-absent-label";
+        createPromqlMatchingIndex(
+            index,
+            "host.name",
+            "type=keyword,time_series_dimension=true",
+            "info",
+            "type=double,time_series_metric=gauge"
+        );
+        indexPromqlSample(index, "cluster", "prod", "host.name", "p", "tx", 3.0);
+        indexPromqlSample(index, "cluster", "prod", "info", 2.0);
+        refresh(index);
+        String query = promqlQuery(index, "tx * on(cluster) group_left(host) info") + " | KEEP result, _timeseries";
+        assertRowsAnyOrder(query, List.of(List.of(6.0, "{\"host\":{\"name\":\"p\"}}")));
+    }
+
     private void createPromqlMatchingIndex(String index, String... dimensions) {
         List<String> mapping = new ArrayList<>(List.of("@timestamp", "type=date", "cluster", "type=keyword,time_series_dimension=true"));
         mapping.addAll(List.of(dimensions));

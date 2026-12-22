@@ -828,6 +828,22 @@ public class PromqlVerifierTests extends ESTestCase {
         assertTrue(analyzer.query("PROMQL index=test step=5m (network.bytes_in / on(labels.__name__) network.bytes_out)").resolved());
     }
 
+    /** The {@code on} and {@code group_x} labels surface as output columns, so they must not name a built-in output column. */
+    public void testVectorMatchingLabelCollidesWithBuiltInColumn() {
+        for (String query : List.of(
+            "PROMQL index=test step=5m network.bytes_in + on(step) network.bytes_out",
+            "PROMQL index=test step=5m network.bytes_in + on(labels.step) network.bytes_out",
+            "PROMQL index=test step=5m network.bytes_in + on(pod) group_left(step) network.bytes_out",
+            "PROMQL index=test step=5m network.bytes_in + on(pod) group_right(step) network.bytes_out"
+        )) {
+            tsdb.error(query, containsString("label [step] collides with the built-in [step] output column"));
+        }
+        tsdb.error(
+            "PROMQL index=test step=5m result=(network.bytes_in + on(result) network.bytes_out)",
+            containsString("label [result] collides with the built-in [result] output column")
+        );
+    }
+
     /** Below a passthrough root the metric name may also be written by its path. */
     public void testVectorMatchingOnMetricNamePathRejected() {
         assumeTrue("PromQL label container functions are required", EsqlCapabilities.Cap.PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled());

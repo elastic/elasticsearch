@@ -56,6 +56,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 import java.util.function.Predicate;
+import java.util.stream.Stream;
 
 import static org.elasticsearch.xpack.esql.common.Failure.fail;
 
@@ -602,6 +603,12 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
                         failures.add(fail(lp, "vector matching on [__name__] is not supported [{}]", lp.sourceText()));
                         return;
                     }
+                    // The on(...) and group_x(...) labels surface as output columns.
+                    VectorMatch match = binaryOperator.match();
+                    Stream.concat(
+                        match.filter() == VectorMatch.Filter.ON ? match.filterLabels().stream() : Stream.of(),
+                        match.groupingLabels().stream()
+                    ).map(PromqlLabels::labelName).distinct().forEach(label -> checkBuiltInColumnCollision(lp, label, failures));
                     if (binaryOperator instanceof VectorBinarySet == false
                         && binaryOperator.hasMismatchedLabelSets()
                         && EsqlCapabilities.Cap.PROMQL_VECTOR_MATCHING_V0.isEnabled() == false) {

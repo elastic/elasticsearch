@@ -103,6 +103,10 @@ public class TimeSeriesMetadataSetTests extends AbstractScalarFunctionTestCase {
                 "{\"labels\":{\"job\":\"web\"},\"region\":\"eu\"}"
             )
         );
+        // Removing a key leaves an object at its path alone: host.name is another label than host.
+        String nested = "{\"host\":{\"name\":\"p\"},\"region\":\"eu\"}";
+        suppliers.add(set("null value beside an object at its path", nested, "host", null, nested));
+        suppliers.add(set("empty value beside an object at its path", nested, "host", "", nested));
         return parameterSuppliersFromTypedData(suppliers);
     }
 

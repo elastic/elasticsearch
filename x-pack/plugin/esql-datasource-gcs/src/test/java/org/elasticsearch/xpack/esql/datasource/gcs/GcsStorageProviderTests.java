@@ -20,13 +20,16 @@ import org.elasticsearch.common.ValidationException;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.workloadidentity.spi.WorkloadIdentityIssuerClient;
 import org.elasticsearch.workloadidentity.spi.WorkloadIdentityRegistry;
+import org.elasticsearch.xpack.esql.datasources.StorageIterator;
 import org.elasticsearch.xpack.esql.datasources.spi.FileDataSourceConfiguration.AuthMode;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageChildren;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.datasources.spi.TestConnectionNotSupportedException;
 import org.junit.After;
+import org.mockito.ArgumentCaptor;
 
 import java.io.IOException;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 
@@ -35,6 +38,7 @@ import static org.hamcrest.Matchers.instanceOf;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /**
@@ -298,6 +302,36 @@ public class GcsStorageProviderTests extends ESTestCase {
             List.of(blob("data/a.parquet", 1), blob("data/b.parquet", 1), blob("data/c.parquet", 1))
         );
         assertNull(provider.listChildren(StoragePath.of("gs://bucket/data"), 2));
+    }
+
+    /** Server-side {@code namePrefix} narrows the {@link Storage.BlobListOption#prefix} sent to GCS. */
+    @SuppressWarnings("unchecked")
+    public void testListObjectsWithNamePrefixNarrowsServerSidePrefix() throws IOException {
+        for (boolean recursive : new boolean[] { true, false }) {
+            Blob entry = blob("data/part-000.parquet", 42);
+            Page<Blob> page = mock(Page.class);
+            when(page.getValues()).thenReturn(List.of(entry));
+            when(page.hasNextPage()).thenReturn(false);
+            Storage storage = mock(Storage.class);
+            when(storage.list(eq("bucket"), any(Storage.BlobListOption[].class))).thenReturn(page);
+            GcsStorageProvider provider = new GcsStorageProvider(storage);
+
+            try (StorageIterator it = provider.listObjects(StoragePath.of("gs://bucket/data"), "part-", recursive)) {
+                assertTrue(it.hasNext());
+                assertEquals("gs://bucket/data/part-000.parquet", it.next().path().toString());
+                assertFalse(it.hasNext());
+            }
+
+            ArgumentCaptor<Storage.BlobListOption[]> optionsCaptor = ArgumentCaptor.forClass(Storage.BlobListOption[].class);
+            verify(storage).list(eq("bucket"), optionsCaptor.capture());
+            List<Storage.BlobListOption> captured = Arrays.asList(optionsCaptor.getValue());
+            assertTrue("expected prefix data/part- in " + captured, captured.contains(Storage.BlobListOption.prefix("data/part-")));
+            assertEquals(
+                "currentDirectory() must match !recursive in " + captured,
+                recursive == false,
+                captured.contains(Storage.BlobListOption.currentDirectory())
+            );
+        }
     }
 
     public void testTestConnectionAnonymousIsUntestable() {

@@ -486,7 +486,8 @@ public class CachingStorageObjectTests extends ESTestCase {
                 StorageIoAffinity.Scope scope = StorageIoAffinity.current();
                 seenLease.set(scope == null ? null : scope.lease());
                 seenCancel.set(StorageRetryCancellation.current() != null);
-                seenHook.set(StorageRetryCancellation.currentCancelHooks().contains(cancelHook));
+                List<Releasable> hooks = StorageRetryCancellation.currentCancelHooks();
+                seenHook.set(hooks != null && hooks.contains(cancelHook));
                 seenObserver.set(CacheInsertionObserver.current());
                 return super.startReadBytesAsync(position, length, factory, executor, listener);
             }
@@ -510,29 +511,24 @@ public class CachingStorageObjectTests extends ESTestCase {
                 StorageRetryCancellation.runWithCancellation(
                     () -> false,
                     () -> StorageRetryCancellation.callWithCancelHooks(List.of(cancelHook), () -> {
-                        cached.startReadBytesAsync(
-                            0,
-                            512,
-                            HEAP_FACTORY,
-                            Runnable::run,
-                            ActionListener.wrap(buf -> {
-                                try {
-                                    seenHeader.set(threadContext.getHeader("x-query-id"));
-                                    seenIo.set(ExternalPlanningIo.current());
-                                    StorageIoAffinity.Scope s = StorageIoAffinity.current();
-                                    seenLease.set(s == null ? null : s.lease());
-                                    seenCancel.set(StorageRetryCancellation.current() != null);
-                                    seenHook.set(StorageRetryCancellation.currentCancelHooks().contains(cancelHook));
-                                    seenObserver.set(CacheInsertionObserver.current());
-                                } finally {
-                                    buf.close();
-                                    hitLatch.countDown();
-                                }
-                            }, e -> {
-                                hitFailure.set(e);
+                        cached.startReadBytesAsync(0, 512, HEAP_FACTORY, Runnable::run, ActionListener.wrap(buf -> {
+                            try {
+                                seenHeader.set(threadContext.getHeader("x-query-id"));
+                                seenIo.set(ExternalPlanningIo.current());
+                                StorageIoAffinity.Scope s = StorageIoAffinity.current();
+                                seenLease.set(s == null ? null : s.lease());
+                                seenCancel.set(StorageRetryCancellation.current() != null);
+                                List<Releasable> hooks = StorageRetryCancellation.currentCancelHooks();
+                                seenHook.set(hooks != null && hooks.contains(cancelHook));
+                                seenObserver.set(CacheInsertionObserver.current());
+                            } finally {
+                                buf.close();
                                 hitLatch.countDown();
-                            })
-                        );
+                            }
+                        }, e -> {
+                            hitFailure.set(e);
+                            hitLatch.countDown();
+                        }));
                         return null;
                     })
                 );
@@ -571,16 +567,10 @@ public class CachingStorageObjectTests extends ESTestCase {
                 StorageRetryCancellation.runWithCancellation(
                     () -> false,
                     () -> StorageRetryCancellation.callWithCancelHooks(List.of(cancelHook), () -> {
-                        cached.startReadBytesAsync(
-                            0,
-                            512,
-                            HEAP_FACTORY,
-                            Runnable::run,
-                            ActionListener.wrap(buf -> {
-                                buf.close();
-                                fbLatch.countDown();
-                            }, e -> fbLatch.countDown())
-                        );
+                        cached.startReadBytesAsync(0, 512, HEAP_FACTORY, Runnable::run, ActionListener.wrap(buf -> {
+                            buf.close();
+                            fbLatch.countDown();
+                        }, e -> fbLatch.countDown()));
                         return null;
                     })
                 );
@@ -633,25 +623,20 @@ public class CachingStorageObjectTests extends ESTestCase {
                 StorageRetryCancellation.runWithCancellation(
                     () -> false,
                     () -> StorageRetryCancellation.callWithCancelHooks(List.of(cancelHook), () -> {
-                        cached.startReadBytesAsync(
-                            512,
-                            512,
-                            HEAP_FACTORY,
-                            Runnable::run,
-                            ActionListener.wrap(buf -> {
-                                buf.close();
-                                abortLatch.countDown();
-                            }, e -> {
-                                seenHeader.set(threadContext.getHeader("x-query-id"));
-                                seenIo.set(ExternalPlanningIo.current());
-                                StorageIoAffinity.Scope s = StorageIoAffinity.current();
-                                seenLease.set(s == null ? null : s.lease());
-                                seenCancel.set(StorageRetryCancellation.current() != null);
-                                seenHook.set(StorageRetryCancellation.currentCancelHooks().contains(cancelHook));
-                                seenObserver.set(CacheInsertionObserver.current());
-                                abortLatch.countDown();
-                            })
-                        );
+                        cached.startReadBytesAsync(512, 512, HEAP_FACTORY, Runnable::run, ActionListener.wrap(buf -> {
+                            buf.close();
+                            abortLatch.countDown();
+                        }, e -> {
+                            seenHeader.set(threadContext.getHeader("x-query-id"));
+                            seenIo.set(ExternalPlanningIo.current());
+                            StorageIoAffinity.Scope s = StorageIoAffinity.current();
+                            seenLease.set(s == null ? null : s.lease());
+                            seenCancel.set(StorageRetryCancellation.current() != null);
+                            List<Releasable> hooks = StorageRetryCancellation.currentCancelHooks();
+                            seenHook.set(hooks != null && hooks.contains(cancelHook));
+                            seenObserver.set(CacheInsertionObserver.current());
+                            abortLatch.countDown();
+                        }));
                         return null;
                     })
                 );
@@ -682,14 +667,7 @@ public class CachingStorageObjectTests extends ESTestCase {
         final AtomicInteger reads = new AtomicInteger();
         final AtomicReference<RuntimeException> throwOnAsyncRead = new AtomicReference<>();
 
-        FakeStorageObject(
-            StorageIdentity identity,
-            String uri,
-            byte[] data,
-            @Nullable String version,
-            long knownLength,
-            long viewOffset
-        ) {
+        FakeStorageObject(StorageIdentity identity, String uri, byte[] data, @Nullable String version, long knownLength, long viewOffset) {
             this.identity = identity;
             this.path = StoragePath.of(uri);
             this.data = data;

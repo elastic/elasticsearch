@@ -7,10 +7,12 @@
 
 package org.elasticsearch.compute.aggregation;
 
+import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.util.LongHashTable;
 import org.elasticsearch.compute.aggregation.blockhash.HashImplFactory;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.IntVector;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
 
@@ -43,8 +45,21 @@ public class ValuesNextLong implements Releasable {
         return (int) (both & 0xFFFFFFFFL);
     }
 
+    int getIntByEntryId(int entryId) {
+        return (int) (hashes.get(entryId) & 0xFFFFFFFFL);
+    }
+
     float getFloat(ValuesNextPreparedForEmitting prepared, int index) {
         return Float.intBitsToFloat(getInt(prepared, index));
+    }
+
+    @Nullable
+    ValuesPartitionedState.NextIndex buildPartitionIndex(CircuitBreaker breaker, int maxGroup) {
+        return ValuesPartitionedState.NextIndex.build(breaker, hashes, maxGroup);
+    }
+
+    long ramBytesUsed() {
+        return hashes.ramBytesUsed();
     }
 
     ValuesNextPreparedForEmitting prepareForEmitting(BlockFactory blockFactory, IntVector selected) {

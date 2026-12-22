@@ -125,7 +125,7 @@ public class PartitionDetectionSettingTests extends ESTestCase {
     }
 
     /**
-     * A stored template that names no columns — {@code year={year}} is not a whole-segment placeholder — must keep
+     * A stored template that names no columns — {@code year/month} has no placeholders — must keep
      * reading as it did before the setting reached the read path, which for this layout means Hive detection.
      * {@code TemplatePartitionDetector}'s constructor rejects such a template, so the guard in
      * {@code resolveDetector} is what stops this shape from throwing on every query.
@@ -134,9 +134,45 @@ public class PartitionDetectionSettingTests extends ESTestCase {
         FileList listing = expandAsResolverDoes(
             HIVE_PATTERN,
             HIVE_TREE,
-            Map.of("partition_detection", "template", "partition_path", "year={year}/month={month}")
+            Map.of("partition_detection", "template", "partition_path", "year/month")
         );
         assertEquals("a placeholderless template must not throw, and must keep the Hive columns", Set.of("year"), columnsOf(listing));
+    }
+
+    public void testStoredCompositeAndMixedTemplateFlipUnderTemplateAndKeepLegacyUnderAuto() throws IOException {
+        String pattern = "s3://bucket/data/**" + "/*.parquet";
+        List<StorageEntry> tree = List.of(
+            entry("s3://bucket/data/us-east-1/dt=2026-08-29/a.parquet"),
+            entry("s3://bucket/data/eu-west-1/dt=2026-08-30/b.parquet")
+        );
+
+        FileList templatePure = expandAsResolverDoes(
+            pattern,
+            tree,
+            Map.of("partition_detection", "template", "partition_path", "dt={year}-{month}-{day}")
+        );
+        assertEquals(Set.of("year", "month", "day"), columnsOf(templatePure));
+
+        FileList templateMixed = expandAsResolverDoes(
+            pattern,
+            tree,
+            Map.of("partition_detection", "template", "partition_path", "{region}/dt={year}-{month}-{day}")
+        );
+        assertEquals(Set.of("region", "year", "month", "day"), columnsOf(templateMixed));
+
+        FileList autoPure = expandAsResolverDoes(
+            pattern,
+            tree,
+            Map.of("partition_detection", "auto", "partition_path", "dt={year}-{month}-{day}")
+        );
+        assertEquals(Set.of("dt"), columnsOf(autoPure));
+
+        FileList autoMixed = expandAsResolverDoes(
+            pattern,
+            tree,
+            Map.of("partition_detection", "auto", "partition_path", "{region}/dt={year}-{month}-{day}")
+        );
+        assertEquals(Set.of("dt"), columnsOf(autoMixed));
     }
 
     public void testTemplateLiteralSegmentAnchorsTheBinding() throws IOException {

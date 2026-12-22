@@ -903,7 +903,7 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
         EsqlStreamResponseListener listener = newResponseListener(channel);
 
         new StreamListenerSubscriber(listener).start(
-            new StreamHeader(simpleColumns(), null, ZoneOffset.UTC, null, NO_STATS, Map.of()),
+            new StreamHeader(simpleColumns(), null, ZoneOffset.UTC, null, NO_STATS, Map.of(), writerCompletion -> {}),
             () -> NO_STATS,
             publisher
         );
@@ -928,7 +928,7 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
         EsqlStreamResponseListener listener = newResponseListener(channel);
 
         new StreamListenerSubscriber(listener).start(
-            new StreamHeader(simpleColumns(), null, ZoneOffset.UTC, null, NO_STATS, Map.of()),
+            new StreamHeader(simpleColumns(), null, ZoneOffset.UTC, null, NO_STATS, Map.of(), writerCompletion -> {}),
             () -> NO_STATS,
             publisher
         );
@@ -965,7 +965,7 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
             streamMetrics
         );
         new StreamListenerSubscriber(listener).start(
-            new StreamHeader(simpleColumns(), null, ZoneOffset.UTC, null, NO_STATS, Map.of()),
+            new StreamHeader(simpleColumns(), null, ZoneOffset.UTC, null, NO_STATS, Map.of(), writerCompletion -> {}),
             () -> NO_STATS,
             publisher
         );
@@ -1001,7 +1001,7 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
             clock::get
         );
         new StreamListenerSubscriber(listener).start(
-            new StreamHeader(simpleColumns(), null, ZoneOffset.UTC, null, NO_STATS, Map.of()),
+            new StreamHeader(simpleColumns(), null, ZoneOffset.UTC, null, NO_STATS, Map.of(), writerCompletion -> {}),
             () -> NO_STATS,
             publisher
         );
@@ -1033,7 +1033,7 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
             streamMetrics
         );
         new StreamListenerSubscriber(listener).start(
-            new StreamHeader(simpleColumns(), null, ZoneOffset.UTC, null, NO_STATS, Map.of()),
+            new StreamHeader(simpleColumns(), null, ZoneOffset.UTC, null, NO_STATS, Map.of(), writerCompletion -> {}),
             () -> NO_STATS,
             publisher
         );
@@ -1052,7 +1052,7 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
         ThrowingOkChannel channel = new ThrowingOkChannel();
         EsqlStreamResponseListener listener = newResponseListener(channel);
         new StreamListenerSubscriber(listener).start(
-            new StreamHeader(simpleColumns(), null, ZoneOffset.UTC, null, NO_STATS, Map.of()),
+            new StreamHeader(simpleColumns(), null, ZoneOffset.UTC, null, NO_STATS, Map.of(), writerCompletion -> {}),
             () -> NO_STATS,
             publisher
         );
@@ -1282,7 +1282,7 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
             nanoTime
         );
         new StreamListenerSubscriber(listener).start(
-            new StreamHeader(columns, nullColumns, zoneId, null, stats.get(), Map.of()),
+            new StreamHeader(columns, nullColumns, zoneId, null, stats.get(), Map.of(), writerCompletion -> {}),
             stats,
             publisher
         );
@@ -2034,7 +2034,7 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
         EsqlStreamResponseListener listener = newResponseListener(channel);
         // the task of a query always holds a stream id, whether the result is stored or not
         new StreamListenerSubscriber(listener).start(
-            new StreamHeader(simpleColumns(), null, ZoneOffset.UTC, storedStreamId, NO_STATS, Map.of()),
+            new StreamHeader(simpleColumns(), null, ZoneOffset.UTC, storedStreamId, NO_STATS, Map.of(), writerCompletion -> {}),
             () -> NO_STATS,
             publisher
         );
@@ -2159,7 +2159,7 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
         FakeRestChannel channel = new FakeRestChannel(new FakeRestRequest(), true);
         EsqlStreamResponseListener listener = new EsqlStreamResponseListener(channel, new ThreadContext(Settings.EMPTY), options, firstRow);
         new StreamListenerSubscriber(listener).start(
-            new StreamHeader(simpleColumns(), null, ZoneOffset.UTC, storedStreamId, stats, Map.of()),
+            new StreamHeader(simpleColumns(), null, ZoneOffset.UTC, storedStreamId, stats, Map.of(), writerCompletion -> {}),
             () -> stats,
             publisher
         );

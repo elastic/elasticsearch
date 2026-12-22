@@ -149,7 +149,9 @@ public class StoredStreamPageProducer {
                     metadata.zoneId(),
                     StreamId.decode(request.streamId()),
                     stats(metadata),
-                    Map.of()
+                    Map.of(),
+                    // the read of a stored stream has no writer
+                    writerCompletion -> {}
                 ),
                 () -> stats(latest),
                 publisher

@@ -29,6 +29,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.getValuesList;
@@ -151,7 +152,9 @@ public class IntoCancellationIT extends AbstractPausableIntegTestCase {
             client().admin().cluster().execute(TransportCancelTasksAction.TYPE, cancel).actionGet();
             // Like EsqlActionTaskIT: the paused reads go on, so that the query gets to see that it is cancelled
             scriptPermits.release(numberOfDocs());
-            Exception e = expectThrows(Exception.class, response);
+            // With a time limit: a query that waited for the held write would otherwise wait for ever, since the write is only
+            // released below
+            Exception e = expectThrows(Exception.class, () -> response.actionGet(30, TimeUnit.SECONDS));
             assertNotNull("not a cancellation: " + e, ExceptionsHelper.unwrap(e, TaskCancelledException.class));
             assertBusy(() -> assertThat(tasks(EsqlQueryAction.NAME + "*"), empty()));
             refresh(DESTINATION);

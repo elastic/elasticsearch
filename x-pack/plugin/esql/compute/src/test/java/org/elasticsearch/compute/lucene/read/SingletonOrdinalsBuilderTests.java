@@ -25,6 +25,7 @@ import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.BytesRefVector;
+import org.elasticsearch.compute.data.ConstantNullBlock;
 import org.elasticsearch.compute.data.LocalCircuitBreaker;
 import org.elasticsearch.compute.test.ComputeTestCase;
 import org.elasticsearch.index.mapper.BlockLoader;
@@ -33,16 +34,15 @@ import org.elasticsearch.index.mapper.TestBlock;
 import org.elasticsearch.indices.CrankyCircuitBreakerService;
 
 import java.io.IOException;
-import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
-import static org.elasticsearch.test.ListMatcher.matchesList;
 import static org.elasticsearch.test.MapMatcher.assertMap;
 import static org.elasticsearch.test.MapMatcher.matchesMap;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.instanceOf;
 
 public class SingletonOrdinalsBuilderTests extends ComputeTestCase {
 
@@ -115,25 +115,92 @@ public class SingletonOrdinalsBuilderTests extends ComputeTestCase {
         }
     }
 
-    public void testCompactWithNulls() {
-        assertCompactToUnique(new int[] { -1, -1, -1, -1, 0, 1, 2 }, List.of(0, 1, 2));
+    public void testRegularBlockSizesDistinctContiguousOrdinals() throws IOException {
+        assertDenseRegularBlock(4, 2, 3);
     }
 
-    public void testCompactNoNulls() {
-        assertCompactToUnique(new int[] { 0, 1, 2 }, List.of(0, 1, 2));
+    public void testRegularBlockSizesDistinctOrdinalsWithGaps() throws IOException {
+        assertDenseRegularBlock(4, 1, 3);
     }
 
-    public void testCompactDups() {
-        assertCompactToUnique(new int[] { 0, 0, 0, 1, 2 }, List.of(0, 1, 2));
+    public void testRegularBlockSizesRepeatedContiguousOrdinals() throws IOException {
+        assertDenseRegularBlock(4, 2, 3, 2, 4, 2);
     }
 
-    public void testCompactSkips() {
-        assertCompactToUnique(new int[] { 2, 7, 1000 }, List.of(2, 7, 1000));
+    public void testRegularBlockSizesRepeatedOrdinalsWithGaps() throws IOException {
+        assertDenseRegularBlock(4, 1, 1, 1, 1, 3, 4, 4, 3);
     }
 
-    private void assertCompactToUnique(int[] sortedOrds, List<Integer> expected) {
-        int uniqueLength = SingletonOrdinalsBuilder.compactToUnique(sortedOrds);
-        assertMap(Arrays.stream(sortedOrds).mapToObj(Integer::valueOf).limit(uniqueLength).toList(), matchesList(expected));
+    private void assertDenseRegularBlock(int... ords) throws IOException {
+        var terms = List.of(
+            new BytesRef("apple"),
+            new BytesRef("banana"),
+            new BytesRef("fig"),
+            new BytesRef("pear"),
+            new BytesRef("watermelon")
+        );
+        try (Directory directory = newDirectory(); IndexWriter writer = new IndexWriter(directory, new IndexWriterConfig())) {
+            for (BytesRef term : terms) {
+                writer.addDocument(List.of(new SortedDocValuesField("f", term)));
+            }
+            try (
+                IndexReader reader = DirectoryReader.open(writer);
+                var builder = new SingletonOrdinalsBuilder(
+                    blockFactory(),
+                    reader.leaves().getFirst().reader().getSortedDocValues("f"),
+                    ords.length,
+                    true
+                )
+            ) {
+                int expectedBytes = 0;
+                for (int ord : ords) {
+                    builder.appendOrd(ord);
+                    expectedBytes += terms.get(ord).length;
+                }
+                try (BytesRefBlock block = builder.build(); BytesRefBlock rebuilt = builder.build()) {
+                    BytesRefVector values = block.asVector();
+                    assertNotNull(values);
+                    assertThat(values.getPositionCount(), equalTo(ords.length));
+                    BytesRef scratch = new BytesRef();
+                    for (int i = 0; i < ords.length; i++) {
+                        assertThat(values.getBytesRef(i, scratch), equalTo(terms.get(ords[i])));
+                    }
+                    assertThat(scratch.bytes.length, equalTo(expectedBytes));
+                    assertThat(rebuilt, equalTo(block));
+                }
+            }
+        }
+    }
+
+    public void testRegularBlockSizesRepeatedOrdinalsAndNulls() throws IOException {
+        BytesRef shortValue = new BytesRef("apple");
+        BytesRef longValue = new BytesRef("watermelon");
+        try (Directory directory = newDirectory(); IndexWriter writer = new IndexWriter(directory, new IndexWriterConfig())) {
+            writer.addDocument(List.of(new SortedDocValuesField("f", shortValue)));
+            writer.addDocument(List.of(new SortedDocValuesField("f", new BytesRef("pear"))));
+            writer.addDocument(List.of(new SortedDocValuesField("f", longValue)));
+            try (
+                IndexReader reader = DirectoryReader.open(writer);
+                var builder = new SingletonOrdinalsBuilder(
+                    blockFactory(),
+                    reader.leaves().getFirst().reader().getSortedDocValues("f"),
+                    5,
+                    false
+                )
+            ) {
+                builder.appendOrd(2).appendNull().appendOrd(0).appendOrd(2).appendNull();
+                try (BytesRefBlock block = builder.build(); BytesRefBlock rebuilt = builder.build()) {
+                    BytesRef scratch = new BytesRef();
+                    assertThat(block.getBytesRef(0, scratch), equalTo(longValue));
+                    assertThat(scratch.bytes.length, equalTo(2 * longValue.length + shortValue.length));
+                    assertTrue(block.isNull(1));
+                    assertThat(block.getBytesRef(block.getFirstValueIndex(2), scratch), equalTo(shortValue));
+                    assertThat(block.getBytesRef(block.getFirstValueIndex(3), scratch), equalTo(longValue));
+                    assertTrue(block.isNull(4));
+                    assertThat(rebuilt, equalTo(block));
+                }
+            }
+        }
     }
 
     public void testAllNull() throws IOException {
@@ -156,6 +223,10 @@ public class SingletonOrdinalsBuilderTests extends ComputeTestCase {
                                 assertThat(docValues.advanceExact(i), equalTo(true));
                                 builder.appendNull();
                             }
+                        }
+                        try (BytesRefBlock block = builder.build()) {
+                            assertThat(block.getPositionCount(), equalTo(ctx.reader().numDocs()));
+                            assertThat(block, instanceOf(ConstantNullBlock.class));
                         }
                         try (BytesRefBlock built = buildOrdinalsBuilder(builder)) {
                             for (int p = 0; p < built.getPositionCount(); p++) {

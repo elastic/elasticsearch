@@ -35,6 +35,7 @@ import org.elasticsearch.common.lucene.Lucene;
 import org.elasticsearch.common.lucene.search.Queries;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
+import org.elasticsearch.common.util.PageCacheRecycler;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BooleanBlock;
@@ -121,6 +122,7 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.nullValue;
@@ -522,6 +524,34 @@ public class ValuesSourceReaderOperatorTests extends OperatorTestCase {
             Block.MvOrdering.UNORDERED,
             Block.MvOrdering.UNORDERED
         );
+    }
+
+    public void testHighCardinalityKeywordsDoNotRetainAFullBytePage() throws IOException {
+        int docCount = 64;
+        var keyword = new KeywordFieldMapper.KeywordFieldType("kwd");
+        try (IndexWriter writer = new IndexWriter(directory, new IndexWriterConfig())) {
+            for (int i = 0; i < docCount; i++) {
+                writer.addDocument(List.of(new SortedDocValuesField(keyword.name(), new BytesRef("keyword-value-" + i))));
+            }
+        }
+        reader = DirectoryReader.open(directory);
+        DriverContext context = driverContext();
+        // The test driver's result sink deep-copies blocks, losing the reader's original buffer capacity.
+        try (
+            SourceOperator source = sourceOperator(context, docCount);
+            Operator load = factory(reader, keyword, ElementType.BYTES_REF).get(context)
+        ) {
+            load.addInput(source.getOutput());
+            try (Page page = load.getOutput()) {
+                BytesRefBlock values = page.getBlock(1);
+                assertThat(values.getPositionCount(), equalTo(docCount));
+                assertThat(values.ramBytesUsed(), lessThan((long) PageCacheRecycler.PAGE_SIZE_IN_BYTES));
+                BytesRef scratch = new BytesRef();
+                for (int i = 0; i < docCount; i++) {
+                    assertThat(values.getBytesRef(i, scratch), equalTo(new BytesRef("keyword-value-" + i)));
+                }
+            }
+        }
     }
 
     public void testManySingleDocPages() {

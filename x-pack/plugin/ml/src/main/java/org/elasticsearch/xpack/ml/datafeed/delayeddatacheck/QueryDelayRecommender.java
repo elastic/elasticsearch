@@ -71,6 +71,8 @@ public class QueryDelayRecommender {
         long checkIntervalMs
     ) {
         long maxDelayMs = missingData.stream()
+            // A gap that is not late does not say anything about the delay.
+            .filter(bucket -> bucket.getLateDocumentCount() > 0)
             .map(BucketWithMissingData::getObservedDelayMs)
             .filter(Objects::nonNull)
             .mapToLong(Long::longValue)

@@ -953,6 +953,74 @@ public class DatafeedJobTests extends ESTestCase {
         verify(auditor, never()).warning(any(), any());
     }
 
+    public void testSearchCountsOfAllChunksShouldBeRecordedByBucketAfterACleanRun() throws Exception {
+        when(dataExtractor.hasNext()).thenReturn(true).thenReturn(true).thenReturn(false);
+        when(dataExtractor.next()).thenReturn(
+            contentResult(Map.of(100L, new DataExtractor.DocCounts(3, 3, false))),
+            contentResult(
+                Map.of(700L, new DataExtractor.DocCounts(5, 2, false), bucketSpanMs + 5, new DataExtractor.DocCounts(1, 1, false))
+            )
+        );
+
+        createDatafeedJob(1000, 500, -1, -1, false).runLookBack(0L, 1000L);
+
+        verify(delayedDataDetector).recordSearchRun(
+            eq(0L),
+            eq(Map.of(0L, new DataExtractor.DocCounts(8, 5, false), bucketSpanMs, new DataExtractor.DocCounts(1, 1, false)))
+        );
+        verify(delayedDataDetector, never()).markRunIncomplete(anyLong(), anyLong());
+    }
+
+    public void testSearchCountsShouldNotBeRecordedWhenALaterChunkFailsToExtract() throws Exception {
+        when(dataExtractor.hasNext()).thenReturn(true);
+        when(dataExtractor.next()).thenReturn(contentResult(Map.of(100L, new DataExtractor.DocCounts(3, 3, false))))
+            .thenThrow(new IOException());
+
+        DatafeedJob datafeedJob = createDatafeedJob(1000, 500, -1, -1, false);
+        expectThrows(DatafeedJob.ExtractionProblemException.class, () -> datafeedJob.runLookBack(0L, 1000L));
+
+        verify(delayedDataDetector, never()).recordSearchRun(anyLong(), any());
+        verify(delayedDataDetector, never()).markRunIncomplete(anyLong(), anyLong());
+    }
+
+    public void testRunThatFailedAfterPostingShouldMarkItsRangeIncompleteAndRecordNoCounts() throws Exception {
+        when(dataExtractor.next()).thenReturn(contentResult(Map.of(100L, new DataExtractor.DocCounts(3, 3, false))));
+        when(postDataFuture.actionGet()).thenThrow(new RuntimeException("post failed"));
+
+        DatafeedJob datafeedJob = createDatafeedJob(1000, 500, -1, -1, false);
+        expectThrows(DatafeedJob.AnalysisProblemException.class, () -> datafeedJob.runLookBack(0L, 1000L));
+
+        verify(delayedDataDetector).markRunIncomplete(0L, 1000L);
+        verify(delayedDataDetector, never()).recordSearchRun(anyLong(), any());
+    }
+
+    public void testRealtimeRunShouldGiveTheDetectorItsSearchStart() throws Exception {
+        currentTime = 10 * HOUR_MS;
+
+        createDatafeedJob(100, 1000, 1000, -1, false, DELAYED_DATA_FREQ).runRealtime();
+
+        // A bucket that starts before the first search start has only been searched in part. The detector decides on it.
+        verify(delayedDataDetector).recordSearchRun(eq(1001L), any());
+    }
+
+    public void testSearchCountsShouldBeDroppedWhenTheDetectorHasNoWindow() throws Exception {
+        when(delayedDataDetector.getWindow()).thenReturn(0L);
+        when(dataExtractor.next()).thenReturn(contentResult(Map.of(100L, new DataExtractor.DocCounts(3, 3, false))));
+
+        createDatafeedJob(1000, 500, -1, -1, false).runLookBack(0L, 1000L);
+
+        verify(delayedDataDetector).recordSearchRun(0L, Map.of());
+    }
+
+    private static DataExtractor.Result contentResult(Map<Long, DataExtractor.DocCounts> docCounts) {
+        return new DataExtractor.DataResult(
+            new SearchInterval(0L, 1000L),
+            Optional.of(new ByteArrayInputStream("content".getBytes(StandardCharsets.UTF_8))),
+            List.of(),
+            docCounts
+        );
+    }
+
     public void testEsqlTruncatedChunkWithPostFailureShouldNotAudit() {
         when(dataExtractor.getEndTime()).thenReturn(1000L);
         when(dataExtractor.getIncompleteSearchInterval()).thenReturn(Optional.of(new SearchInterval(100L, 200L)));

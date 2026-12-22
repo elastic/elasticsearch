@@ -13,6 +13,7 @@ import org.elasticsearch.xpack.core.ml.action.GetBucketsAction;
 import org.elasticsearch.xpack.core.ml.job.results.Bucket;
 import org.elasticsearch.xpack.core.ml.utils.Intervals;
 import org.elasticsearch.xpack.ml.datafeed.delayeddatacheck.DelayedDataDetectorFactory.BucketWithMissingData;
+import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractor.DocCounts;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -44,6 +45,10 @@ public class DatafeedDelayedDataDetector implements DelayedDataDetector {
     // Bucket start in epoch milliseconds to the read history of that bucket. Only the datafeed job thread runs the check.
     private final Map<Long, BucketReadHistory> history = new HashMap<>();
     private boolean firstCheckDone;
+    // Bucket start in epoch milliseconds to the documents counted when the datafeed searched the bucket.
+    private final Map<Long, DocCounts> searchCounts = new HashMap<>();
+    // A bucket that starts before the first search since the detector started was searched in part, so it has no counts.
+    private long firstSearchStartMs = Long.MAX_VALUE;
 
     /**
      * The read history of one bucket.
@@ -80,8 +85,9 @@ public class DatafeedDelayedDataDetector implements DelayedDataDetector {
 
     /**
      * Returns finalized buckets in {@code [latestFinalizedBucketMs - window, latestFinalizedBucketMs)} whose current event count
-     * exceeds their finalized event count. Each result carries the delay from the bucket end to the read that last saw its count
-     * rise, if known. Blocks; run it on an appropriate thread pool.
+     * exceeds their finalized event count. Each result carries the late part of the gap, which is the count that the datafeed search
+     * could not see, and the delay from the bucket end to the read that last saw its count rise, if known. A bucket with an incomplete
+     * search is left out. Blocks; run it on an appropriate thread pool.
      */
     @Override
     public List<BucketWithMissingData> detectMissingData(long latestFinalizedBucketMs) {
@@ -97,27 +103,36 @@ public class DatafeedDelayedDataDetector implements DelayedDataDetector {
         Map<Long, Long> currentCounts = read.counts();
         long readTimeMs = currentTimeMillis.getAsLong();
         history.keySet().removeIf(bucketStartMs -> bucketStartMs < start);
+        searchCounts.keySet().removeIf(bucketStartMs -> bucketStartMs < start);
 
         List<BucketWithMissingData> missingData = new ArrayList<>();
         for (Bucket bucket : finalizedBuckets) {
+            DocCounts searched = searchCounts.get(bucket.getEpoch() * 1000);
+            if (searched != null && searched.incomplete()) {
+                continue;
+            }
             long missing = calculateMissing(currentCounts, bucket);
+            long late = searched == null
+                ? missing
+                : Math.max(0, currentCounts.getOrDefault(bucket.getEpoch() * 1000, 0L) - Math.max(searched.inScope(), searched.sent()));
             BucketReadHistory bucketHistory = read.complete()
-                ? updateHistory(bucket, currentCounts, missing, readTimeMs)
+                ? updateHistory(bucket, currentCounts, late, readTimeMs)
                 : history.get(bucket.getEpoch() * 1000);
             // We only care about the situation when data is added to the indices
             // Older data could have been removed from the indices, and should not be considered "missing data"
             if (missing > 0) {
                 long bucketEndMs = bucket.getEpoch() * 1000 + bucketSpan;
-                Long riseTimeMs = bucketHistory == null ? null : bucketHistory.riseTimeMs();
+                // Only the late part of the gap says how long the data takes to become searchable.
+                Long riseTimeMs = bucketHistory == null || late <= 0 ? null : bucketHistory.riseTimeMs();
                 Long observedDelayMs = riseTimeMs == null ? null : riseTimeMs - bucketEndMs;
-                missingData.add(BucketWithMissingData.fromMissingAndBucket(missing, bucket, observedDelayMs));
+                missingData.add(BucketWithMissingData.fromMissingLateAndBucket(missing, late, bucket, observedDelayMs));
             }
         }
         firstCheckDone |= read.complete();
         return missingData;
     }
 
-    private BucketReadHistory updateHistory(Bucket bucket, Map<Long, Long> currentCounts, long missing, long readTimeMs) {
+    private BucketReadHistory updateHistory(Bucket bucket, Map<Long, Long> currentCounts, long late, long readTimeMs) {
         long bucketStartMs = bucket.getEpoch() * 1000;
         long count = currentCounts.getOrDefault(bucketStartMs, 0L);
         BucketReadHistory previous = history.get(bucketStartMs);
@@ -125,7 +140,7 @@ public class DatafeedDelayedDataDetector implements DelayedDataDetector {
         if (previous == null) {
             // The datafeed read this bucket with its finalized count. A bucket that is new since the last check and has more events
             // now got them before this read. At the first check the rise time is unknown.
-            updated = new BucketReadHistory(count, readTimeMs, firstCheckDone && missing > 0 ? readTimeMs : null);
+            updated = new BucketReadHistory(count, readTimeMs, firstCheckDone && late > 0 ? readTimeMs : null);
         } else if (count > previous.highestCount()) {
             updated = new BucketReadHistory(count, readTimeMs, readTimeMs);
         } else {
@@ -135,9 +150,37 @@ public class DatafeedDelayedDataDetector implements DelayedDataDetector {
         return updated;
     }
 
+    // visible for testing
+    int searchCountsSize() {
+        return searchCounts.size();
+    }
+
     @Override
     public long getWindow() {
         return window;
+    }
+
+    @Override
+    public void recordSearchRun(long startMs, Map<Long, DocCounts> countsByBucket) {
+        firstSearchStartMs = Math.min(firstSearchStartMs, startMs);
+        countsByBucket.forEach((bucketStartMs, counts) -> {
+            if (bucketStartMs >= firstSearchStartMs) {
+                searchCounts.merge(bucketStartMs, counts, DocCounts::plus);
+            }
+        });
+    }
+
+    @Override
+    public void markRunIncomplete(long startMs, long endMs) {
+        firstSearchStartMs = Math.min(firstSearchStartMs, startMs);
+        if (bucketSpan <= 0) {
+            return;
+        }
+        // Buckets older than the check window are never checked, and a lookback run can span many more of them.
+        long from = Math.max(Intervals.alignToFloor(startMs, bucketSpan), Intervals.alignToFloor(endMs - window, bucketSpan));
+        for (long bucketStartMs = Math.max(from, firstSearchStartMs); bucketStartMs < endMs; bucketStartMs += bucketSpan) {
+            searchCounts.merge(bucketStartMs, DocCounts.incompleteOnly(), DocCounts::plus);
+        }
     }
 
     private List<Bucket> checkBucketEvents(long start, long end) {

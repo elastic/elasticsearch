@@ -62,6 +62,17 @@ public class QueryDelayRecommenderTests extends ESTestCase {
         assertThat(QueryDelayRecommender.recommend(missing, QUERY_DELAY_MS, WINDOW_MS, CHECK_INTERVAL_MS), nullValue());
     }
 
+    public void testRecommendShouldIgnoreBucketsWhoseGapIsNotLate() {
+        // A scope gap bucket with a large delay must not change the value, and neither must it trigger the window limit.
+        BucketWithMissingData notLate = BucketWithMissingData.fromMissingLateAndBucket(5, 0, new Bucket("job", new Date(0), 60), WINDOW_MS);
+        List<BucketWithMissingData> missing = List.of(notLate, missing(4 * MINUTE_MS));
+
+        Recommendation recommendation = QueryDelayRecommender.recommend(missing, QUERY_DELAY_MS, WINDOW_MS, CHECK_INTERVAL_MS);
+
+        assertThat(recommendation, equalTo(new Recommendation(5 * MINUTE_MS, false)));
+        assertThat(QueryDelayRecommender.recommend(List.of(notLate), QUERY_DELAY_MS, WINDOW_MS, CHECK_INTERVAL_MS), nullValue());
+    }
+
     public void testRecommendShouldBeAtLeastOneMinuteAboveTheQueryDelay() {
         List<BucketWithMissingData> missing = List.of(missing(QUERY_DELAY_MS + 1));
 

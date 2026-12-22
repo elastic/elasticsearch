@@ -12,6 +12,7 @@ import org.elasticsearch.xpack.ml.datafeed.LinkedClusterState;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 
@@ -24,14 +25,53 @@ public interface DataExtractor {
         Optional<InputStream> data();
 
         List<LinkedClusterState> linkedClusterStates();
+
+        /**
+         * The documents of this batch counted per time key. A time key is any time inside the job bucket the documents belong to.
+         * Empty when the extractor cannot count, which means unknown and not zero.
+         */
+        default Map<Long, DocCounts> docCounts() {
+            return Map.of();
+        }
+    }
+
+    /**
+     * Documents counted from one search response.
+     * @param inScope documents in the datafeed query scope
+     * @param sent documents sent to the job
+     * @param incomplete {@code true} if the search did not return every document of its range
+     */
+    record DocCounts(long inScope, long sent, boolean incomplete) {
+        public static DocCounts scopeOnly(long count) {
+            return new DocCounts(count, 0, false);
+        }
+
+        public static DocCounts sentOnly(long count) {
+            return new DocCounts(0, count, false);
+        }
+
+        public static DocCounts incompleteOnly() {
+            return new DocCounts(0, 0, true);
+        }
+
+        public DocCounts plus(DocCounts other) {
+            return new DocCounts(inScope + other.inScope, sent + other.sent, incomplete || other.incomplete);
+        }
     }
 
     /** The result of every extractor that does not need to report anything beyond the data itself. */
-    record DataResult(SearchInterval searchInterval, Optional<InputStream> data, List<LinkedClusterState> linkedClusterStates)
-        implements
-            Result {
+    record DataResult(
+        SearchInterval searchInterval,
+        Optional<InputStream> data,
+        List<LinkedClusterState> linkedClusterStates,
+        Map<Long, DocCounts> docCounts
+    ) implements Result {
         public DataResult {
             linkedClusterStates = List.copyOf(Objects.requireNonNull(linkedClusterStates));
+        }
+
+        public DataResult(SearchInterval searchInterval, Optional<InputStream> data, List<LinkedClusterState> linkedClusterStates) {
+            this(searchInterval, data, linkedClusterStates, Map.of());
         }
     }
 

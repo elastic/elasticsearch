@@ -54,8 +54,10 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.time.Instant;
 import java.util.Date;
+import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
@@ -546,6 +548,8 @@ class DatafeedJob {
 
         long recordCount = 0;
         List<LinkedClusterState> linkedClusterStates = List.of();
+        // The documents the extractor counted at search time, per job bucket. The delayed data check gets them after a clean run.
+        Map<Long, DataExtractor.DocCounts> searchCounts = new HashMap<>();
         DataExtractor dataExtractor = dataExtractorFactory.newExtractor(start, end);
         activeDataExtractor = dataExtractor;
         try {
@@ -562,6 +566,7 @@ class DatafeedJob {
                     DataExtractor.Result result = dataExtractor.next();
                     extractedData = result.data();
                     searchInterval = result.searchInterval();
+                    collectSearchCounts(result.docCounts(), end, searchCounts);
                     if (result.linkedClusterStates().isEmpty() == false) {
                         linkedClusterStates = DataExtractorUtils.preferRicherLinkedClusterStates(
                             linkedClusterStates,
@@ -698,7 +703,11 @@ class DatafeedJob {
 
             // We can now throw any stored error as we have updated time.
             if (error != null) {
+                delayedDataDetector.markRunIncomplete(start, end);
                 throw error;
+            }
+            if (dataExtractor.isCancelled() == false) {
+                delayedDataDetector.recordSearchRun(start, searchCounts);
             }
 
             // If the datafeed was stopped, then it is possible that by the time
@@ -747,6 +756,24 @@ class DatafeedJob {
             dataExtractor.destroy();
             activeDataExtractor = null;
         }
+    }
+
+    /** Adds the counts of one batch to the counts of the run by job bucket. Buckets that the check window never reaches are dropped. */
+    private void collectSearchCounts(
+        Map<Long, DataExtractor.DocCounts> countsByTime,
+        long runEndMs,
+        Map<Long, DataExtractor.DocCounts> into
+    ) {
+        long oldestBucketMs = runEndMs - delayedDataDetector.getWindow() - bucketSpanMs;
+        if (bucketSpanMs <= 0 || delayedDataDetector.getWindow() <= 0) {
+            return;
+        }
+        countsByTime.forEach((timeMs, counts) -> {
+            long bucketStartMs = Intervals.alignToFloor(timeMs, bucketSpanMs);
+            if (bucketStartMs >= oldestBucketMs) {
+                into.merge(bucketStartMs, counts, DataExtractor.DocCounts::plus);
+            }
+        });
     }
 
     /**

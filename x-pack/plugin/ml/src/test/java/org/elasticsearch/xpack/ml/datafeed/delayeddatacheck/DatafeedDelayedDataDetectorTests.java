@@ -19,6 +19,7 @@ import org.elasticsearch.xpack.core.action.util.QueryPage;
 import org.elasticsearch.xpack.core.ml.action.GetBucketsAction;
 import org.elasticsearch.xpack.core.ml.job.results.Bucket;
 import org.elasticsearch.xpack.ml.datafeed.delayeddatacheck.DelayedDataDetectorFactory.BucketWithMissingData;
+import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractor.DocCounts;
 import org.junit.After;
 import org.junit.Before;
 
@@ -240,6 +241,122 @@ public class DatafeedDelayedDataDetectorTests extends ESTestCase {
             detector.detectMissingData(LATEST_FINALIZED_BUCKET_MS),
             equalTo(List.of(BucketWithMissingData.fromMissingAndBucket(4L, bucket)))
         );
+    }
+
+    public void testGapOfLateDocumentsOnlyShouldRecordARiseAndBeLate() {
+        Result result = secondCheckWithSearchCounts(new DocCounts(3, 3, false), 7L);
+
+        assertThat(
+            result.missing(),
+            equalTo(
+                List.of(BucketWithMissingData.fromMissingLateAndBucket(4L, 4L, result.bucket(), result.readTimeMs() - result.bucketEndMs()))
+            )
+        );
+    }
+
+    public void testGapOutsideTheDatafeedScopeShouldNotRecordARiseOrBeLate() {
+        // The aggregation left 4 documents out, so the scope count is above the sent count and the counter equals the scope count.
+        Result result = secondCheckWithSearchCounts(new DocCounts(7, 3, false), 7L);
+
+        assertThat(result.missing(), equalTo(List.of(BucketWithMissingData.fromMissingLateAndBucket(4L, 0L, result.bucket(), null))));
+    }
+
+    public void testGapOfDocumentsTheJobDroppedShouldNotRecordARiseOrBeLate() {
+        // All 7 documents were sent, and the job analyzed 3.
+        Result result = secondCheckWithSearchCounts(new DocCounts(7, 7, false), 7L);
+
+        assertThat(result.missing(), equalTo(List.of(BucketWithMissingData.fromMissingLateAndBucket(4L, 0L, result.bucket(), null))));
+    }
+
+    public void testMixedGapShouldOnlyCountDocumentsAboveTheScopeAsLate() {
+        // 5 documents were in scope, 3 were sent, and the job analyzed 3. 3 more became searchable after the search.
+        Result result = secondCheckWithSearchCounts(new DocCounts(5, 3, false), 8L);
+
+        assertThat(
+            result.missing(),
+            equalTo(
+                List.of(BucketWithMissingData.fromMissingLateAndBucket(5L, 3L, result.bucket(), result.readTimeMs() - result.bucketEndMs()))
+            )
+        );
+    }
+
+    public void testSentCountAboveTheScopeCountShouldBeTheBaseOfTheLatePart() {
+        // A multi-valued field can send more documents than the scope holds.
+        Result result = secondCheckWithSearchCounts(new DocCounts(5, 6, false), 8L);
+
+        assertThat(result.missing().get(0).getLateDocumentCount(), equalTo(2L));
+    }
+
+    public void testBucketWithoutSearchCountsShouldTreatTheWholeGapAsLate() {
+        Result result = secondCheckWithSearchCounts(null, 7L);
+
+        assertThat(
+            result.missing(),
+            equalTo(List.of(BucketWithMissingData.fromMissingAndBucket(4L, result.bucket(), result.readTimeMs() - result.bucketEndMs())))
+        );
+    }
+
+    public void testBucketWithAnIncompleteSearchShouldBeLeftOut() {
+        Result result = secondCheckWithSearchCounts(new DocCounts(3, 3, true), 7L);
+
+        assertThat(result.missing(), empty());
+    }
+
+    public void testBucketSearchedInPartBeforeTheFirstRecordedRunShouldHaveNoCounts() {
+        Bucket bucket = newBucket(LATEST_FINALIZED_BUCKET_MS - 2 * BUCKET_SPAN_MS, 3L);
+        Map<Long, Long> counts = new HashMap<>(Map.of(bucket.getTimestamp().getTime(), 7L));
+        DatafeedDelayedDataDetector detector = detector(() -> List.of(bucket), counts, new AtomicLong(LATEST_FINALIZED_BUCKET_MS));
+        // The run started inside the bucket, so the counts are for the second half of it only.
+        detector.recordSearchRun(bucket.getTimestamp().getTime() + 1, Map.of(bucket.getTimestamp().getTime(), new DocCounts(7, 7, false)));
+
+        assertThat(
+            detector.detectMissingData(LATEST_FINALIZED_BUCKET_MS),
+            equalTo(List.of(BucketWithMissingData.fromMissingAndBucket(4L, bucket)))
+        );
+    }
+
+    public void testRunThatFailedAfterPostingShouldMakeItsBucketsIncomplete() {
+        Bucket bucket = newBucket(LATEST_FINALIZED_BUCKET_MS - 2 * BUCKET_SPAN_MS, 3L);
+        Map<Long, Long> counts = new HashMap<>(Map.of(bucket.getTimestamp().getTime(), 7L));
+        DatafeedDelayedDataDetector detector = detector(() -> List.of(bucket), counts, new AtomicLong(LATEST_FINALIZED_BUCKET_MS));
+        detector.markRunIncomplete(bucket.getTimestamp().getTime(), bucket.getTimestamp().getTime() + BUCKET_SPAN_MS);
+
+        assertThat(detector.detectMissingData(LATEST_FINALIZED_BUCKET_MS), empty());
+    }
+
+    public void testSearchCountsOlderThanTheWindowShouldBePruned() {
+        long oldBucketMs = LATEST_FINALIZED_BUCKET_MS - 2 * WINDOW_MS;
+        Bucket recent = newBucket(LATEST_FINALIZED_BUCKET_MS - 2 * BUCKET_SPAN_MS, 3L);
+        Map<Long, Long> counts = new HashMap<>(Map.of(recent.getTimestamp().getTime(), 7L));
+        DatafeedDelayedDataDetector detector = detector(() -> List.of(recent), counts, new AtomicLong(LATEST_FINALIZED_BUCKET_MS));
+        detector.recordSearchRun(0, Map.of(oldBucketMs, new DocCounts(1, 1, false)));
+        detector.detectMissingData(LATEST_FINALIZED_BUCKET_MS);
+
+        assertThat(detector.searchCountsSize(), equalTo(0));
+    }
+
+    private record Result(List<BucketWithMissingData> missing, Bucket bucket, long bucketEndMs, long readTimeMs) {}
+
+    /**
+     * Runs a first check without the bucket, then a second check that reads the bucket for the first time. The bucket has a final
+     * event count of 3 and the given search counts, and the counter returns {@code currentCount}.
+     */
+    private Result secondCheckWithSearchCounts(DocCounts searched, long currentCount) {
+        Bucket older = newBucket(LATEST_FINALIZED_BUCKET_MS - 3 * BUCKET_SPAN_MS, 3L);
+        Bucket newer = newBucket(LATEST_FINALIZED_BUCKET_MS - BUCKET_SPAN_MS, 3L);
+        long newerStartMs = newer.getTimestamp().getTime();
+        Map<Long, Long> counts = new HashMap<>(Map.of(older.getTimestamp().getTime(), 3L, newerStartMs, currentCount));
+        AtomicLong now = new AtomicLong(LATEST_FINALIZED_BUCKET_MS);
+        List<Bucket> finalized = new ArrayList<>(List.of(older));
+        DatafeedDelayedDataDetector detector = detector(() -> List.copyOf(finalized), counts, now);
+        if (searched != null) {
+            detector.recordSearchRun(0, Map.of(newerStartMs, searched));
+        }
+        detector.detectMissingData(LATEST_FINALIZED_BUCKET_MS);
+
+        finalized.add(newer);
+        now.set(LATEST_FINALIZED_BUCKET_MS + 4 * BUCKET_SPAN_MS);
+        return new Result(detector.detectMissingData(LATEST_FINALIZED_BUCKET_MS), newer, newerStartMs + BUCKET_SPAN_MS, now.get());
     }
 
     private DatafeedDelayedDataDetector detector(Supplier<List<Bucket>> finalizedBuckets, Map<Long, Long> counts, AtomicLong now) {

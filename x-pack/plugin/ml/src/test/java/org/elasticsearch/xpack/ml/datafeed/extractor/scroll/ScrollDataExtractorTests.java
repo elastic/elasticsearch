@@ -252,6 +252,22 @@ public class ScrollDataExtractorTests extends ESTestCase {
         assertThat(capturedClearScrollIds.get(0), equalTo(response2.getScrollId()));
     }
 
+    public void testPageShouldCountEveryHitAsInScopeAndSent() throws IOException {
+        TestDataExtractor extractor = new TestDataExtractor(1000L, 10000L);
+        extractor.setNextResponse(
+            createSearchResponse(Arrays.asList(1100L, 1100L, 1200L), Arrays.asList("a1", "a2", "a3"), Arrays.asList("b1", "b2", "b3"))
+        );
+
+        DataExtractor.Result result = extractor.next();
+
+        assertThat(
+            result.docCounts(),
+            equalTo(Map.of(1100L, new DataExtractor.DocCounts(2, 2, false), 1200L, new DataExtractor.DocCounts(1, 1, false)))
+        );
+        extractor.setNextResponse(createEmptySearchResponse());
+        assertThat(extractor.next().docCounts().isEmpty(), is(true));
+    }
+
     public void testMultiplePageExtraction() throws IOException {
         TestDataExtractor extractor = new TestDataExtractor(1000L, 10000L);
 

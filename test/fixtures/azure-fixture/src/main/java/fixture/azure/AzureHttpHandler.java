@@ -48,7 +48,6 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.Predicate;
-import java.util.regex.Pattern;
 
 import static fixture.azure.MockAzureBlobStore.failTestWithAssertionError;
 import static org.elasticsearch.repositories.azure.AzureFixtureHelper.assertValidBlockId;
@@ -59,7 +58,6 @@ import static org.elasticsearch.repositories.azure.AzureFixtureHelper.assertVali
 @SuppressForbidden(reason = "Uses a HttpServer to emulate an Azure endpoint")
 public class AzureHttpHandler implements HttpHandler {
     private static final Logger logger = LogManager.getLogger(AzureHttpHandler.class);
-    private static final Pattern ZERO_LENGTH_RANGE = Pattern.compile("bytes=0--1");
     static final String X_MS_LEASE_ID = "x-ms-lease-id";
     static final String X_MS_PROPOSED_LEASE_ID = "x-ms-proposed-lease-id";
     static final String X_MS_LEASE_DURATION = "x-ms-lease-duration";
@@ -69,7 +67,7 @@ public class AzureHttpHandler implements HttpHandler {
     static final String X_MS_BLOB_CONTENT_LENGTH = "x-ms-blob-content-length";
     static final String X_MS_COPY_SOURCE = "x-ms-copy-source";
     static final String X_MS_ACCESS_TIER = "x-ms-access-tier";
-    static final String X_MS_CONTENT_CRC64 = "x-ms-content-crc64";
+    public static final String X_MS_CONTENT_CRC64 = "x-ms-content-crc64";
 
     private final String account;
     private final String container;
@@ -314,7 +312,7 @@ public class AzureHttpHandler implements HttpHandler {
                 }
                 // When reading an empty blob, the SDK sends a zero-length range as "bytes=0--1". Azure answers it without an error,
                 // so we treat it as no range at all.
-                if (rangeHeader != null && ZERO_LENGTH_RANGE.matcher(rangeHeader).matches()) {
+                if ("bytes=0--1".equals(rangeHeader)) {
                     rangeHeader = null;
                 }
                 if (rangeHeader != null) {

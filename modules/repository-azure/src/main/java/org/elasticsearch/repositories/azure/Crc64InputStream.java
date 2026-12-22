@@ -85,7 +85,8 @@ final class Crc64InputStream extends FilterInputStream {
 
     /**
      * Returns the CRC-64 of the bytes read so far and stops any further reads. This way, a late read by an abandoned attempt cannot
-     * take bytes that belong to the next upload from the same stream.
+     * take bytes that belong to the next upload from the same stream. {@code AzureBlobStore.AttemptScopedStream} already stops such
+     * reads, so this is a backstop.
      *
      * @throws IOException if anything other than exactly {@code length} bytes were read
      */

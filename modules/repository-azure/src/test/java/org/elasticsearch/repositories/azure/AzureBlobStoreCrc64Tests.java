@@ -101,7 +101,7 @@ public class AzureBlobStoreCrc64Tests extends AbstractAzureServerTestCase {
                 }
                 case NO_CRC_HEADER -> sendCreated(exchange);
                 case WRONG_CRC_HEADER -> {
-                    exchange.getResponseHeaders().add("x-ms-content-crc64", AzureHttpHandler.contentCrc64(corrupt(body)));
+                    exchange.getResponseHeaders().add(AzureHttpHandler.X_MS_CONTENT_CRC64, AzureHttpHandler.contentCrc64(corrupt(body)));
                     sendCreated(exchange);
                 }
             }

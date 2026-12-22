@@ -597,12 +597,10 @@ public class AzureBlobStore implements BlobStore {
             } else {
                 // An atomic write sends its streamed body as blocks. Blocks stay invisible until the block list is committed, so every
                 // block is checked before the blob exists. A blob up to the single-part threshold is sent as one block.
-                final List<MultiPart> multiParts = blobSize <= getLargeBlobThresholdInBytes()
-                    ? List.of(new MultiPart(0, makeMultipartBlockId(), 0L, blobSize, true))
-                    : computeMultiParts(blobSize, getUploadBlockSize());
+                final long partSize = blobSize <= getLargeBlobThresholdInBytes() ? blobSize : getUploadBlockSize();
+                final List<MultiPart> multiParts = computeMultiParts(blobSize, partSize);
                 logger.debug("{}: uploading blob of size [{}] using [{}] parts", blobName, blobSize, multiParts.size());
-                assert multiParts.size() == 1
-                    || blobSize == ((multiParts.size() - 1) * getUploadBlockSize()) + multiParts.getLast().blockSize();
+                assert blobSize == ((multiParts.size() - 1) * partSize) + multiParts.getLast().blockSize();
 
                 try (var client = getAzureBlobServiceClientClient(purpose)) {
                     final var asyncClient = client.getAsyncClient()
@@ -703,6 +701,12 @@ public class AzureBlobStore implements BlobStore {
             .map(unused -> multiPart.blockId());
     }
 
+    /**
+     * Writes a blob from a stream. A blob up to the single-part threshold goes as one Put Blob, which makes it visible straight away,
+     * and we check it right after Azure stores it. If the check fails, the write fails but the blob stays. So a caller that retries with
+     * {@code failIfAlreadyExists} must not take a {@link FileAlreadyExistsException} to mean that an earlier attempt succeeded. The same
+     * goes for an SDK retry of a Put Blob whose response was lost: the retry finds the blob, whose body was never checked.
+     */
     public void writeBlob(OperationPurpose purpose, String blobName, InputStream inputStream, long blobSize, boolean failIfAlreadyExists)
         throws IOException {
         writeStream(purpose, blobName, inputStream, blobSize, failIfAlreadyExists, false);
@@ -735,17 +739,14 @@ public class AzureBlobStore implements BlobStore {
             : "Should not be used with non-mark supporting streams as their retry handling in the SDK is broken";
         logger.trace(() -> format("writeBlob(%s, stream, %s, atomic=%s)", blobName, blobSize, atomic));
         try {
-            if (blobSize > getLargeBlobThresholdInBytes()) {
-                executeMultipartUpload(purpose, blobName, inputStream, blobSize, getUploadBlockSize(), failIfAlreadyExists);
-            } else if (atomic == false) {
-                // Nobody uses the blob of a non-atomic write until the write returns, so one Put Blob is enough. We check it right after
-                // Azure stores it, and a mismatch fails the write before anything can use the blob. We do not delete the blob. So a caller
-                // that retries with failIfAlreadyExists must not read FileAlreadyExistsException as "an earlier attempt succeeded". The SDK
-                // can also retry a Put Blob whose response was lost, which ends the same way, and that blob was never checked.
-                executeSingleUpload(purpose, blobName, markedStreamBody(inputStream, blobSize), failIfAlreadyExists);
-            } else if (blobSize == 0L) {
+            if (blobSize == 0L) {
                 // Azure does not accept an empty block, and an empty body cannot be corrupted
                 executeSingleUpload(purpose, blobName, inMemoryBody(BytesArray.EMPTY), failIfAlreadyExists);
+            } else if (blobSize > getLargeBlobThresholdInBytes()) {
+                executeMultipartUpload(purpose, blobName, inputStream, blobSize, getUploadBlockSize(), failIfAlreadyExists);
+            } else if (atomic == false) {
+                // nobody uses the blob of a non-atomic write until the write returns, so one Put Blob checked after the fact is enough
+                executeSingleUpload(purpose, blobName, markedStreamBody(inputStream, blobSize), failIfAlreadyExists);
             } else {
                 // one block with the whole body, checked before the block list makes the blob visible
                 executeMultipartUpload(purpose, blobName, inputStream, blobSize, blobSize, failIfAlreadyExists);
@@ -770,7 +771,7 @@ public class AzureBlobStore implements BlobStore {
      * and Put Blob makes the blob visible straight away. So a corrupt streamed body is stored before the check fails the upload.
      * Atomic writes avoid this by sending streamed bodies as blocks.
      */
-    @SuppressForbidden(reason = "the one Put Blob, checked by sendChecked")
+    @SuppressForbidden(reason = "the Put Blob for blob writes, checked by sendChecked")
     private void executeSingleUpload(OperationPurpose purpose, String blobName, UploadBody body, boolean failIfAlreadyExists)
         throws IOException {
         try (var client = getAzureBlobServiceClientClient(purpose)) {
@@ -1100,11 +1101,12 @@ public class AzureBlobStore implements BlobStore {
                     AddHeadersFromContextPolicy.AZURE_REQUEST_HTTP_HEADERS_KEY,
                     new HttpHeaders().set(X_MS_CONTENT_CRC64, body.crcBeforeSending())
                 )
-            );
-        return sent.onErrorMap(
-            e -> e instanceof BlobStorageException bse && CRC64_MISMATCH.equals(bse.getErrorCode()),
-            e -> uploadCheckFailed(blobName, what, "Azure rejected our CRC-64 [" + body.crcBeforeSending() + "]", e)
-        ).handle((response, sink) -> {
+            )
+                .onErrorMap(
+                    e -> e instanceof BlobStorageException bse && CRC64_MISMATCH.equals(bse.getErrorCode()),
+                    e -> uploadCheckFailed(blobName, what, "Azure rejected our CRC-64 [" + body.crcBeforeSending() + "]", e)
+                );
+        return sent.handle((response, sink) -> {
             try {
                 checkCrc(blobName, what, body, response);
                 sink.next(response);
@@ -1130,7 +1132,10 @@ public class AzureBlobStore implements BlobStore {
         }
     }
 
-    /** Logs and returns the exception for an upload where Azure did not store exactly the bytes we read. */
+    /**
+     * Returns the exception for an upload where Azure did not store exactly the bytes we read. It also logs a warning on purpose, even
+     * though the caller may log the failure again, so that every CRC-64 failure can be found in the logs with the same message.
+     */
     private static IOException uploadCheckFailed(String blobName, String what, String detail, @Nullable Throwable cause) {
         final String message = format("%s of blob [%s] failed its CRC-64 check: %s", what, blobName, detail);
         logger.warn("{}", message);
@@ -1736,6 +1741,7 @@ public class AzureBlobStore implements BlobStore {
     @SuppressForbidden(reason = "register values are a few bytes in memory, sent with their CRC-64 so that Azure checks them")
     private static void uploadRegisterBlob(BytesReference blobContents, BlobClient blobClient, BlobRequestConditions requestConditions)
         throws IOException {
+        assert blobContents.length() <= BlobContainerUtils.MAX_REGISTER_CONTENT_LENGTH : blobContents.length();
         final String crc = Crc64.toBase64(Crc64.of(blobContents));
         try {
             blobClient.uploadWithResponse(

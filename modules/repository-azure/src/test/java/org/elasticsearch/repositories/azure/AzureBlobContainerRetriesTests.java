@@ -353,7 +353,7 @@ public class AzureBlobContainerRetriesTests extends AbstractBlobContainerRetries
                         exchange.close();
                         return;
                     }
-                    exchange.getResponseHeaders().add("x-ms-content-crc64", AzureHttpHandler.contentCrc64(body));
+                    exchange.getResponseHeaders().add(AzureHttpHandler.X_MS_CONTENT_CRC64, AzureHttpHandler.contentCrc64(body));
                     exchange.sendResponseHeaders(RestStatus.CREATED.getStatus(), -1);
                     exchange.close();
                     return;
@@ -428,7 +428,7 @@ public class AzureBlobContainerRetriesTests extends AbstractBlobContainerRetries
                         logger.info("--> succeeding block {}, attempts: {}", blockId, uploadAttemptsPerBlock.get(blockId));
                         final BytesReference blockData = Streams.readFully(exchange.getRequestBody());
                         blocks.put(blockId, blockData);
-                        exchange.getResponseHeaders().add("x-ms-content-crc64", AzureHttpHandler.contentCrc64(blockData));
+                        exchange.getResponseHeaders().add(AzureHttpHandler.X_MS_CONTENT_CRC64, AzureHttpHandler.contentCrc64(blockData));
                         exchange.sendResponseHeaders(RestStatus.CREATED.getStatus(), -1);
                         exchange.close();
                         return;
@@ -541,7 +541,7 @@ public class AzureBlobContainerRetriesTests extends AbstractBlobContainerRetries
                     final BytesReference blockData = Streams.readFully(exchange.getRequestBody());
                     blocks.put(blockId, blockData);
                     bytesReceived.addAndGet(blockData.length());
-                    exchange.getResponseHeaders().add("x-ms-content-crc64", AzureHttpHandler.contentCrc64(blockData));
+                    exchange.getResponseHeaders().add(AzureHttpHandler.X_MS_CONTENT_CRC64, AzureHttpHandler.contentCrc64(blockData));
                     exchange.sendResponseHeaders(RestStatus.CREATED.getStatus(), -1);
                     exchange.close();
                     return;

@@ -28,6 +28,17 @@ public class StatsRequestTests extends AbstractWireSerializingTestCase<FollowSta
 
     @Override
     protected FollowStatsAction.StatsRequest mutateInstance(FollowStatsAction.StatsRequest instance) {
-        return null;// TODO implement https://github.com/elastic/elasticsearch/issues/25929
+        FollowStatsAction.StatsRequest mutated = new FollowStatsAction.StatsRequest();
+        String[] indices = instance.indices();
+        String[] mutatedIndices;
+        if (indices == null || indices.length == 0) {
+            mutatedIndices = new String[] { randomAlphaOfLengthBetween(1, 4) };
+        } else {
+            mutatedIndices = indices.clone();
+            int index = randomIntBetween(0, mutatedIndices.length - 1);
+            mutatedIndices[index] = randomValueOtherThan(mutatedIndices[index], () -> randomAlphaOfLengthBetween(1, 4));
+        }
+        mutated.setIndices(mutatedIndices);
+        return mutated;
     }
 }

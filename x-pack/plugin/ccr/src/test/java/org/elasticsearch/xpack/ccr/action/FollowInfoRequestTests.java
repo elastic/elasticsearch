@@ -26,6 +26,17 @@ public class FollowInfoRequestTests extends AbstractWireSerializingTestCase<Foll
 
     @Override
     protected FollowInfoAction.Request mutateInstance(FollowInfoAction.Request instance) {
-        return null;// TODO implement https://github.com/elastic/elasticsearch/issues/25929
+        FollowInfoAction.Request mutated = new FollowInfoAction.Request(instance.masterNodeTimeout());
+        String[] followerIndices = instance.getFollowerIndices();
+        String[] mutatedIndices;
+        if (followerIndices == null || followerIndices.length == 0) {
+            mutatedIndices = new String[] { randomAlphaOfLengthBetween(1, 4) };
+        } else {
+            mutatedIndices = followerIndices.clone();
+            int index = randomIntBetween(0, mutatedIndices.length - 1);
+            mutatedIndices[index] = randomValueOtherThan(mutatedIndices[index], () -> randomAlphaOfLengthBetween(1, 4));
+        }
+        mutated.setFollowerIndices(mutatedIndices);
+        return mutated;
     }
 }

@@ -646,7 +646,7 @@ public final class TermVectorsRequest extends SingleShardRequest<TermVectorsRequ
                 throw new ElasticsearchParseException(
                     "expecting the analyzer at [{}] to be a String, but found [{}] instead",
                     e.getKey(),
-                    e.getValue().getClass()
+                    e.getValue() == null ? null : e.getValue().getClass()
                 );
             }
         }

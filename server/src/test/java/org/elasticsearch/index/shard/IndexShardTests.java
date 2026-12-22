@@ -5499,6 +5499,47 @@ public class IndexShardTests extends IndexShardTestCase {
         closeShards(shard);
     }
 
+    /** Indexing that resumes while the idle flush is queued keeps the codecs' transient state. */
+    public void testFlushOnIdleKeepsCodecStateIfIndexingResumed() throws Exception {
+        IndexShard shard = newStartedShard();
+        for (int i = 0; i < randomIntBetween(1, 5); i++) {
+            indexDoc(shard, "_doc", Integer.toString(i));
+        }
+        ReleaseCountingShardCodecState codecState = ShardCodecStateDirectory.getOrCreate(
+            shard.store().directory(),
+            ReleaseCountingShardCodecState.class,
+            ReleaseCountingShardCodecState::new
+        );
+        long periodicFlushes = shard.flushStats().getPeriodic();
+
+        int flushThreads = threadPool.info(ThreadPool.Names.FLUSH).getMax();
+        CountDownLatch flushThreadsBlocked = new CountDownLatch(flushThreads);
+        CountDownLatch unblockFlushThreads = new CountDownLatch(1);
+        try {
+            for (int i = 0; i < flushThreads; i++) {
+                threadPool.executor(ThreadPool.Names.FLUSH).execute(() -> {
+                    flushThreadsBlocked.countDown();
+                    safeAwait(unblockFlushThreads);
+                });
+            }
+            safeAwait(flushThreadsBlocked);
+
+            shard.flushOnIdle(0);
+            assertFalse(shard.isActive());
+            indexDoc(shard, "_doc", "resumed");
+            assertTrue(shard.isActive());
+
+            assertThat("idle flush is queued", shard.flushStats().getPeriodic(), equalTo(periodicFlushes));
+            assertThat(codecState.released(), equalTo(0));
+        } finally {
+            unblockFlushThreads.countDown();
+        }
+
+        assertBusy(() -> assertThat(shard.flushStats().getPeriodic(), equalTo(periodicFlushes + 1)));
+        assertThat("indexing resumed during the idle flush", codecState.released(), equalTo(0));
+        closeShards(shard);
+    }
+
     public void testFlushTimeExcludingWaiting() throws Exception {
         IndexShard shard = newStartedShard();
         for (int i = 0; i < randomIntBetween(4, 10); i++) {

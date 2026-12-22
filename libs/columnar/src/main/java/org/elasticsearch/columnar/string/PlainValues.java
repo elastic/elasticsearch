@@ -183,7 +183,7 @@ final class PlainValues {
         ) {
             assert valuesPerBlock <= lengthBlockSize : valuesPerBlock + " > " + lengthBlockSize;
             this.tracksOwnerChunk = tracksOwnerChunk;
-            this.chunks = new ChunkedBytesWriter(codec, bounds, windows, outputs.data(), outputs.navigation());
+            this.chunks = new ChunkedBytesWriter(codec, constantLength, bounds, windows, outputs.data(), outputs.navigation());
             this.constantLength = constantLength;
             if (constantLength >= 0) {
                 this.lengths = null;

@@ -50,7 +50,7 @@ spot_recommendations_export() {
 }
 
 load_spot_recommendations() {
-  local json="" rec size rec16=""
+  local json="" rec size
 
   if ! command -v jq >/dev/null 2>&1; then
     spot_recommendations_warn "jq not found, using defaults"
@@ -62,16 +62,8 @@ load_spot_recommendations() {
     json=""
   fi
 
-  for size in 16 32 8; do
-    if [[ -n "$json" ]] && rec=$(spot_recommendation_for "$json" "n4-standard-$size"); then
-      if [[ "$size" == "16" ]]; then
-        rec16="$rec"
-      fi
-    elif [[ "$size" == "8" && -n "$rec16" ]]; then
-      # No standard-8 recommendation yet: use the standard-16 one rather than the static defaults.
-      echo "spot recommendations: no usable n4-standard-8 recommendation, using n4-standard-16's" >&2
-      rec="$rec16"
-    else
+  for size in 8 16 32; do
+    if [[ -z "$json" ]] || ! rec=$(spot_recommendation_for "$json" "n4-standard-$size"); then
       if [[ -n "$json" ]]; then
         spot_recommendations_warn "no usable n4-standard-$size recommendation, using defaults"
       fi

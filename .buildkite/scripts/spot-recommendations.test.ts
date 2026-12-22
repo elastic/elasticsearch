@@ -53,18 +53,6 @@ describe("spot-recommendations.sh", () => {
     expect(stderr).toBe("");
   });
 
-  test("uses the standard-16 recommendation for size 8 when there is none for standard-8", () => {
-    const { vars, stderr } = run(
-      file({
-        "n4-standard-16": shape("n4d-standard-16", ["asia-south2-a"]),
-        "n4-standard-32": shape("n4d-standard-32", ["asia-south2-b"]),
-      }),
-    );
-    expect(size(vars, 8)).toEqual(set("n4d-standard-16", "hyperdisk-balanced", "asia-south2-a"));
-    expect(stderr).toContain("no usable n4-standard-8 recommendation, using n4-standard-16's");
-    expect(stderr).not.toContain("WARNING");
-  });
-
   test.each([
     ["the file is missing", null, "could not download"],
     ["the file is not JSON", "<html>not found</html>", "could not parse"],
@@ -98,10 +86,16 @@ describe("spot-recommendations.sh", () => {
     expect(stderr).toContain("WARNING: spot recommendations: no usable n4-standard-32 recommendation, using defaults");
   });
 
-  test("uses static defaults for size 8 when standard-16 also falls back", () => {
-    const { vars } = run(file({ "n4-standard-32": shape("n4d-standard-32", ["asia-south2-b"]) }));
+  test("falls back to defaults for size 8 when standard-8 has no recommendation", () => {
+    const { vars, stderr } = run(
+      file({
+        "n4-standard-16": shape("n4d-standard-16", ["asia-south2-a"]),
+        "n4-standard-32": shape("n4d-standard-32", ["asia-south2-b"]),
+      }),
+    );
     expect(size(vars, 8)).toEqual(defaults(8));
-    expect(size(vars, 16)).toEqual(defaults(16));
+    expect(size(vars, 16)).toEqual(set("n4d-standard-16", "hyperdisk-balanced", "asia-south2-a"));
+    expect(stderr).toContain("WARNING: spot recommendations: no usable n4-standard-8 recommendation, using defaults");
   });
 
   test("keeps values already set in the environment", () => {

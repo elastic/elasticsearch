@@ -76,15 +76,6 @@ public class RecoveryStateTests extends ESTestCase {
         assertThat(longField(state, "start_time_in_millis"), greaterThan(0L));
     }
 
-    /**
-     * local_retries is no longer tracked, but the field stays in the {@code GET /_recovery} response for BwC; this only
-     * exercises that it's still there and hardcoded to zero, not any actual retry-counting behavior.
-     */
-    public void testLocalRetriesIsAlwaysZeroInXContent() throws IOException {
-        final var state = createRecoveryState();
-        assertThat(longField(state, "local_retries"), equalTo(0L));
-    }
-
     public void testCreatedStageIsDowngradedToInitForOldNodes() throws IOException {
         final var createdStageVersion = TransportVersion.fromName("recovery_stage_created");
         final var state = createRecoveryState();

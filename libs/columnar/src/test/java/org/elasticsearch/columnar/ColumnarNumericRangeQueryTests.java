@@ -149,6 +149,60 @@ public class ColumnarNumericRangeQueryTests extends ESTestCase {
         return total;
     }
 
+    /**
+     * A document with several values matches if any one of them is in the range, whichever of them
+     * it is and however many follow it, so the values are tested off the column and the test stops
+     * at a match.
+     */
+    public void testMultiValuedDocumentMatchesOnAnyValue() throws IOException {
+        final int numDocs = randomFrom(50, 500, between(2000, 6000));
+        final long[][] values = new long[numDocs][];
+        for (int d = 0; d < numDocs; d++) {
+            values[d] = new long[between(1, 12)];
+            for (int i = 0; i < values[d].length; i++) {
+                values[d][i] = between(0, 4000);
+            }
+        }
+        try (Directory dir = newDirectory()) {
+            indexColumnar(dir, values);
+            try (DirectoryReader reader = DirectoryReader.open(dir)) {
+                final IndexSearcher searcher = newSearcher(reader);
+                for (int q = 0; q < 8; q++) {
+                    final long lo = between(0, 4000);
+                    final long hi = lo + between(0, 300);
+                    final FixedBitSet expected = new FixedBitSet(numDocs);
+                    for (int d = 0; d < numDocs; d++) {
+                        for (long value : values[d]) {
+                            if (value >= lo && value <= hi) {
+                                expected.set(d);
+                                break;
+                            }
+                        }
+                    }
+                    final Query query = new ColumnarNumericRangeQuery(FIELD, lo, hi);
+                    final String msg = "[" + lo + "," + hi + "]";
+                    assertEquals(msg, expected, searcher.search(query, FixedBitSetCollector.createManager(reader.maxDoc())));
+                    assertEquals(msg + " count", expected.cardinality(), searcher.count(query));
+                }
+            }
+        }
+    }
+
+    private void indexColumnar(Directory dir, long[][] values) throws IOException {
+        final IndexWriterConfig iwc = new IndexWriterConfig().setCodec(columnarCodec(ColumnarFieldType.LONG));
+        final FieldType type = columnarBinaryFieldType();
+        final BytesRefBuilder builder = new BytesRefBuilder();
+        try (IndexWriter writer = new IndexWriter(dir, iwc)) {
+            for (long[] docValues : values) {
+                final BytesRef payload = BytesRef.deepCopyOf(NumericBinaryPayload.encode(docValues, docValues.length, builder));
+                final Document doc = new Document();
+                doc.add(new Field(FIELD, payload, type));
+                writer.addDocument(doc);
+            }
+            writer.forceMerge(1);
+        }
+    }
+
     private void indexColumnar(Directory dir, long[] values) throws IOException {
         indexColumnar(dir, values, true);
     }

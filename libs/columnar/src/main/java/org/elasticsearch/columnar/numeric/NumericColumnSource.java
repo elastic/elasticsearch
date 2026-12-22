@@ -31,6 +31,13 @@ public interface NumericColumnSource {
      */
     DocIdSetIterator rangeIterator(long lowerValue, long upperValue) throws IOException;
 
+    /**
+     * A new cursor over the column's values, read straight off the column a block at a time. For a
+     * column that {@link #rangeIterator} cannot answer, this lets a caller test the values of each
+     * document without a copy per document.
+     */
+    NumericColumnValues directValues();
+
     /** A new skipper over the column's values, or {@code null} if the column has no skip index. */
     DocValuesSkipper skipper() throws IOException;
 }

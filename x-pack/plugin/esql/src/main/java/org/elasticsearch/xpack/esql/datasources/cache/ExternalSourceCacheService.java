@@ -15,6 +15,7 @@ import org.elasticsearch.common.cache.RemovalNotification;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.concurrent.KeyedLock;
+import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.TimeValue;
@@ -64,6 +65,7 @@ import java.util.function.IntSupplier;
 import java.util.function.LongFunction;
 import java.util.function.LongSupplier;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 
 /**
  * Coordinator-only, in-memory cache service for external source metadata. Maintains five independent caches, one per kind of fact:
@@ -131,6 +133,8 @@ public class ExternalSourceCacheService implements Closeable {
     private static final long DEFAULT_LISTING_DECODE_BUDGET_BYTES = 64L * 1024L * 1024L;
     @Nullable
     private volatile DiskSlabByteCache diskByteCache;
+    @Nullable
+    private volatile ThreadContext threadContext;
     private volatile IntSupplier maxDiscoveredFilesForDecode = () -> Integer.MAX_VALUE;
     private volatile CompactListingCodec.DecodeBudget listingDecodeBudget = new CompactListingCodec.DecodeBudget(
         DEFAULT_LISTING_DECODE_BUDGET_BYTES
@@ -321,7 +325,7 @@ public class ExternalSourceCacheService implements Closeable {
         this.listingInFlightCache = new InFlightCache<>(
             listingStore,
             k -> listingPartitionOf(datasetId(k)),
-            ExternalSourceCacheService::inheritFollowerContext,
+            this::inheritFollowerContext,
             (key, admitted) -> {
                 if (admitted) {
                     CacheInsertionObserver.recordListingInserted();
@@ -353,29 +357,57 @@ public class ExternalSourceCacheService implements Closeable {
         );
     }
 
-    private static <T> ActionListener<T> inheritFollowerContext(ActionListener<T> listener) {
-        StorageRetryCancellation.ContextSnapshot callerContext = StorageRetryCancellation.captureContext();
-        CacheInsertionObserver callerObserver = CacheInsertionObserver.current();
+    private <T> ActionListener<T> inheritFollowerContext(ActionListener<T> listener) {
+        return inheritFollowerContext(
+            listener,
+            captureThreadContext(),
+            StorageRetryCancellation.captureContext(),
+            CacheInsertionObserver.current()
+        );
+    }
+
+    private static <T> ActionListener<T> inheritFollowerContext(
+        ActionListener<T> listener,
+        @Nullable Supplier<ThreadContext.StoredContext> storedContext,
+        StorageRetryCancellation.ContextSnapshot callerContext,
+        @Nullable CacheInsertionObserver callerObserver
+    ) {
         ActionListener<T> wrapped = BudgetedStorageProvider.inheritGate(PlanningCpuTracker.inheritMeteredCpu(listener));
         return new ActionListener<>() {
             @Override
             public void onResponse(T response) {
-                runWithOriginContext(callerContext, callerObserver, () -> wrapped.onResponse(response));
+                runWithOriginContext(storedContext, callerContext, callerObserver, () -> wrapped.onResponse(response));
             }
 
             @Override
             public void onFailure(Exception e) {
-                runWithOriginContext(callerContext, callerObserver, () -> wrapped.onFailure(e));
+                runWithOriginContext(storedContext, callerContext, callerObserver, () -> wrapped.onFailure(e));
             }
         };
     }
 
+    @Nullable
+    private Supplier<ThreadContext.StoredContext> captureThreadContext() {
+        ThreadContext current = this.threadContext;
+        return current == null ? null : current.newRestorableContext(false);
+    }
+
     private static void runWithOriginContext(
+        @Nullable Supplier<ThreadContext.StoredContext> storedContext,
         StorageRetryCancellation.ContextSnapshot callerContext,
         @Nullable CacheInsertionObserver callerObserver,
         Runnable action
     ) {
-        try (Releasable ignoredObserver = CacheInsertionObserver.activate(callerObserver)) {
+        if (storedContext == null) {
+            try (Releasable ignoredObserver = CacheInsertionObserver.activate(callerObserver)) {
+                callerContext.run(action);
+            }
+            return;
+        }
+        try (
+            ThreadContext.StoredContext ignored = storedContext.get();
+            Releasable ignoredObserver = CacheInsertionObserver.activate(callerObserver)
+        ) {
             callerContext.run(action);
         }
     }
@@ -709,8 +741,22 @@ public class ExternalSourceCacheService implements Closeable {
      * cap enforced before allocating decoded listing arrays.
      */
     public void attachDiskByteCache(@Nullable DiskSlabByteCache diskByteCache, IntSupplier maxDiscoveredFiles) {
+        attachDiskByteCache(diskByteCache, maxDiscoveredFiles, null);
+    }
+
+    /**
+     * Attaches an optional borrowed {@link DiskSlabByteCache}, the live {@code maxDiscoveredFiles}
+     * cap enforced before allocating decoded listing arrays, and the node {@link ThreadContext}
+     * captured and restored around async SSD fallback origin initiation and listener completions.
+     */
+    public void attachDiskByteCache(
+        @Nullable DiskSlabByteCache diskByteCache,
+        IntSupplier maxDiscoveredFiles,
+        @Nullable ThreadContext threadContext
+    ) {
         this.diskByteCache = diskByteCache;
         this.maxDiscoveredFilesForDecode = Objects.requireNonNull(maxDiscoveredFiles, "maxDiscoveredFiles");
+        this.threadContext = threadContext;
     }
 
     // Visible for testing
@@ -823,7 +869,8 @@ public class ExternalSourceCacheService implements Closeable {
         BooleanSupplier cancelled = StorageRetryCancellation.current();
         StorageRetryCancellation.ContextSnapshot callerContext = StorageRetryCancellation.captureContext();
         CacheInsertionObserver callerObserver = CacheInsertionObserver.current();
-        ActionListener<ListingCacheEntry> wrapped = inheritFollowerContext(innerListener);
+        Supplier<ThreadContext.StoredContext> storedContext = captureThreadContext();
+        ActionListener<ListingCacheEntry> wrapped = inheritFollowerContext(innerListener, storedContext, callerContext, callerObserver);
         AtomicBoolean finished = new AtomicBoolean();
         DiskSlabByteCache.ReadTask readTask = new DiskSlabByteCache.ReadTask() {
             @Override
@@ -836,7 +883,7 @@ public class ExternalSourceCacheService implements Closeable {
                     wrapped.onFailure(new IOException("disk cache closed"));
                     return;
                 }
-                runWithOriginContext(callerContext, callerObserver, () -> {
+                runWithOriginContext(storedContext, callerContext, callerObserver, () -> {
                     ExpiringListingEntry hit;
                     try {
                         hit = decodeLease(cache, lease, maxDiscoveredFilesForDecode.getAsInt(), cancelled);
@@ -885,6 +932,7 @@ public class ExternalSourceCacheService implements Closeable {
             } else if (finished.compareAndSet(false, true)) {
                 lease.close();
                 runWithOriginContext(
+                    storedContext,
                     callerContext,
                     callerObserver,
                     () -> compute.accept(wrapped.map(this::newCompleteListingEntry))

@@ -15,6 +15,7 @@ import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.unit.MemorySizeValue;
+import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.compute.operator.ThreadCpuTimer;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
@@ -7132,7 +7133,8 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
             DiskSlabByteCache disk = newTestDiskCache(createTempDir(), clockNanos);
             ExternalSourceCacheService service = new ExternalSourceCacheService(tinyHeap, clockNanos::get, true)
         ) {
-            service.attachDiskByteCache(disk, () -> 10_000);
+            ThreadContext threadContext = new ThreadContext(Settings.EMPTY);
+            service.attachDiskByteCache(disk, () -> 10_000, threadContext);
             ListingCacheKey key = ListingCacheKey.build("s3", "bucket", "/fallback-ctx/*.parquet", "ep1", "", Map.of(), "unbounded");
             FileList large = makeCompactListing("fallback-ctx", 400);
             service.getOrComputeListing(key, k -> large);
@@ -7162,24 +7164,39 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
             AtomicReference<RowGroupIo> seenLease = new AtomicReference<>();
             AtomicReference<BooleanSupplier> seenCancelled = new AtomicReference<>();
             AtomicReference<CacheInsertionObserver> seenObserver = new AtomicReference<>();
+            AtomicReference<String> seenOriginHeader = new AtomicReference<>();
+            AtomicReference<String> seenCompletionHeader = new AtomicReference<>();
             PlainActionFuture<FileList> future = new PlainActionFuture<>();
+            ActionListener<FileList> listener = ActionListener.wrap(response -> {
+                seenCompletionHeader.set(threadContext.getHeader("x-query-id"));
+                future.onResponse(response);
+            }, failure -> {
+                seenCompletionHeader.set(threadContext.getHeader("x-query-id"));
+                future.onFailure(failure);
+            });
 
             try (
+                ThreadContext.StoredContext ignoredTc = threadContext.stashContext();
                 Releasable ignoredIo = ExternalPlanningIo.activate(io);
                 StorageIoAffinity.Scope ignoredScope = StorageIoAffinity.open(lease, false);
                 Releasable ignoredObserver = CacheInsertionObserver.activate(observer)
             ) {
-                StorageRetryCancellation.runWithCancellation(cancelled, () -> service.getOrComputeListingAsync(key, listener -> {
+                threadContext.putHeader("x-query-id", "q-ssd-fallback");
+                StorageRetryCancellation.runWithCancellation(cancelled, () -> service.getOrComputeListingAsync(key, originListener -> {
+                    seenOriginHeader.set(threadContext.getHeader("x-query-id"));
                     seenIo.set(ExternalPlanningIo.current());
                     StorageIoAffinity.Scope scope = StorageIoAffinity.current();
                     seenLease.set(scope == null ? null : scope.lease());
                     seenCancelled.set(StorageRetryCancellation.current());
                     seenObserver.set(CacheInsertionObserver.current());
-                    listener.onResponse(large);
-                }, future));
+                    originListener.onResponse(large);
+                }, listener));
             }
 
             assertEquals(400, future.get(5, TimeUnit.SECONDS).fileCount());
+            assertEquals("q-ssd-fallback", seenOriginHeader.get());
+            assertEquals("q-ssd-fallback", seenCompletionHeader.get());
+            assertNull(threadContext.getHeader("x-query-id"));
             assertSame(io, seenIo.get());
             assertSame(lease, seenLease.get());
             assertSame(cancelled, seenCancelled.get());

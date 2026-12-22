@@ -50,6 +50,8 @@ class TSDBSyntheticIdDocValuesHolder {
     private final int maxDocs;
     private final boolean hasTsIdSkipper;
     private final boolean hasTimestampSkipper;
+    // null when the holder never seeks _tsid ordinals
+    private final @Nullable TsIdSkipIndex.Lazy tsIdSkipIndex;
 
     private SortedNumericDocValues timestampDocValues; // sorted desc. order
     private SortedDocValues routingHashDocValues; // sorted asc. order
@@ -61,18 +63,27 @@ class TSDBSyntheticIdDocValuesHolder {
     private boolean randomAccessTimestampsResolved;
     private RandomAccessNumericValues randomAccessTsIdOrds;
     private boolean randomAccessTsIdOrdsResolved;
-    // The skipper interval of the latest ordinal looked up, see seekTsIdInterval.
+    // The skipper intervals of the two latest ordinals looked up, see seekTsIdInterval.
     private int tsIdIntervalOrd = -1;
     private int tsIdIntervalStart;
     private int tsIdIntervalEnd;
     // tsids in the same segment have the same length
     private int tsidFixedLength = -1;
+    private int prevTsIdIntervalOrd = -1;
+    private int prevTsIdIntervalStart;
+    private int prevTsIdIntervalEnd;
     // Keep around the latest tsId ordinal and value
     private int cachedTsIdOrd = -1;
     private BytesRef cachedTsId;
 
-    TSDBSyntheticIdDocValuesHolder(FieldInfos fieldInfos, DocValuesProducer docValuesProducer, int maxDocs) {
+    TSDBSyntheticIdDocValuesHolder(
+        FieldInfos fieldInfos,
+        DocValuesProducer docValuesProducer,
+        int maxDocs,
+        @Nullable TsIdSkipIndex.Lazy tsIdSkipIndex
+    ) {
         this.maxDocs = maxDocs;
+        this.tsIdSkipIndex = tsIdSkipIndex;
         this.tsIdFieldInfo = safeFieldInfo(fieldInfos, TSDBSyntheticIdPostingsFormat.TS_ID);
         this.timestampFieldInfo = safeFieldInfo(fieldInfos, TSDBSyntheticIdPostingsFormat.TIMESTAMP);
         this.routingHashFieldInfo = safeFieldInfo(fieldInfos, TSDBSyntheticIdPostingsFormat.TS_ROUTING_HASH);
@@ -221,21 +232,40 @@ class TSDBSyntheticIdDocValuesHolder {
     /**
      * Sets {@code tsIdIntervalStart} and {@code tsIdIntervalEnd} to the first skipper interval that holds a _tsid ordinal of at least
      * {@code tsIdOrd}, both {@link DocIdSetIterator#NO_MORE_DOCS} if the ordinal is outside the segment range. The first document with
-     * such an ordinal lies in that interval. The latest ordinal is cached, as lookups ask for it more than once.
+     * such an ordinal lies in that interval. The two latest ordinals are cached, as a seek asks for {@code ord} and {@code ord + 1}.
      */
     private void seekTsIdInterval(int tsIdOrd) throws IOException {
         if (tsIdIntervalOrd == tsIdOrd) {
             return;
         }
-        var skipper = docValuesProducer.getSkipper(tsIdFieldInfo);
-        assert skipper != null;
-        if (skipper.minValue() > tsIdOrd || tsIdOrd > skipper.maxValue()) {
-            tsIdIntervalStart = DocIdSetIterator.NO_MORE_DOCS;
-            tsIdIntervalEnd = DocIdSetIterator.NO_MORE_DOCS;
+        final int ord = tsIdIntervalOrd;
+        final int start = tsIdIntervalStart;
+        final int end = tsIdIntervalEnd;
+        tsIdIntervalOrd = prevTsIdIntervalOrd;
+        tsIdIntervalStart = prevTsIdIntervalStart;
+        tsIdIntervalEnd = prevTsIdIntervalEnd;
+        prevTsIdIntervalOrd = ord;
+        prevTsIdIntervalStart = start;
+        prevTsIdIntervalEnd = end;
+        if (tsIdIntervalOrd == tsIdOrd) {
+            return;
+        }
+        final TsIdSkipIndex index = tsIdSkipIndex == null ? null : tsIdSkipIndex.get();
+        if (index != null) {
+            final int interval = index.intervalFor(tsIdOrd);
+            tsIdIntervalStart = interval < 0 ? DocIdSetIterator.NO_MORE_DOCS : index.minDocID(interval);
+            tsIdIntervalEnd = interval < 0 ? DocIdSetIterator.NO_MORE_DOCS : index.maxDocID(interval);
         } else {
-            skipper.advance(tsIdOrd, Long.MAX_VALUE);
-            tsIdIntervalStart = skipper.minDocID(0);
-            tsIdIntervalEnd = skipper.maxDocID(0);
+            var skipper = docValuesProducer.getSkipper(tsIdFieldInfo);
+            assert skipper != null;
+            if (skipper.minValue() > tsIdOrd || tsIdOrd > skipper.maxValue()) {
+                tsIdIntervalStart = DocIdSetIterator.NO_MORE_DOCS;
+                tsIdIntervalEnd = DocIdSetIterator.NO_MORE_DOCS;
+            } else {
+                skipper.advance(tsIdOrd, Long.MAX_VALUE);
+                tsIdIntervalStart = skipper.minDocID(0);
+                tsIdIntervalEnd = skipper.maxDocID(0);
+            }
         }
         tsIdIntervalOrd = tsIdOrd;
     }

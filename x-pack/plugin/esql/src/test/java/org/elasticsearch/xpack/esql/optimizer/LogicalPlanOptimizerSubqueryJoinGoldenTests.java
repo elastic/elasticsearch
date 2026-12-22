@@ -303,10 +303,9 @@ public class LogicalPlanOptimizerSubqueryJoinGoldenTests extends GoldenTestCase 
 
     /**
      * The optimizer replaces the left key with the field it is an alias of, {@code languages}, which is also the name of a subquery
-     * column. The join keeps the subquery's {@code languages}, as for any name but the key's, so the key moves to a column of its own
-     * in the hash join, whose own output would keep the key.
+     * column. The join can match on the left {@code languages} and return the subquery's {@code languages} without copying the key.
      */
-    public void testLeftKeyNamedLikeSubqueryColumnGetsItsOwnColumn() {
+    public void testSubqueryColumnShadowsLeftKeyAfterAliasResolution() {
         runGoldenTest("""
             FROM employees
             | EVAL language_code = languages

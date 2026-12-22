@@ -1,7 +1,7 @@
 {
   "indices.modify_data_stream": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-modify-data-stream",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-modify-data-stream",
       "description": "Update data streams"
     },
     "stability": "stable",

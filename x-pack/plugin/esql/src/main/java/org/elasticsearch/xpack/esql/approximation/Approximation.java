@@ -299,7 +299,8 @@ public class Approximation implements ApproximationDriver {
                             List.of(),
                             aggregations,
                             aggregations,
-                            Literal.fromDouble(Source.EMPTY, sampleProbability)
+                            Literal.fromDouble(Source.EMPTY, sampleProbability),
+                            0L  // seed unused for non-time-series sampling
                         );
                     }
                 }

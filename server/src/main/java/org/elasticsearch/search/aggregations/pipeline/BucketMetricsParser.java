@@ -69,7 +69,7 @@ public abstract class BucketMetricsParser implements PipelineAggregator.Parser {
             }
         }
 
-        if (bucketsPaths == null) {
+        if (bucketsPaths == null || bucketsPaths.length == 0) {
             throw new ParsingException(
                 parser.getTokenLocation(),
                 "Missing required field [" + BUCKETS_PATH.getPreferredName() + "] for aggregation [" + pipelineAggregatorName + "]"

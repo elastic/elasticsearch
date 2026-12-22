@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.plugin;
 
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.PlainActionFuture;
+import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.RunOnce;
 import org.elasticsearch.compute.data.Page;
@@ -27,11 +28,19 @@ import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo;
+import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
+import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.fetch.QueryFetchContexts;
+import org.elasticsearch.xpack.esql.fetch.QueryFetchScope;
 import org.elasticsearch.xpack.esql.plan.logical.local.EmptyLocalSupplier;
+import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
+import org.elasticsearch.xpack.esql.plan.physical.FetchExec;
 import org.elasticsearch.xpack.esql.plan.physical.LocalSourceExec;
 import org.elasticsearch.xpack.esql.plan.physical.MergeExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
+import org.elasticsearch.xpack.esql.planner.FetchOperatorProvider;
 import org.elasticsearch.xpack.esql.planner.PlannerSettings;
 import org.elasticsearch.xpack.esql.planner.SubPlan;
 import org.elasticsearch.xpack.esql.session.Configuration;
@@ -59,6 +68,7 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.sameInstance;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
@@ -939,6 +949,38 @@ public class SubPlansExecutorTests extends ESTestCase {
         segmentProfiles.forEach((desc, profile) -> assertNull("segment [" + desc + "] must have null profile", profile));
     }
 
+    /**
+     * The root merge of a {@code FORK} fetches the rows of every branch from the readers of the query's snapshot. Its
+     * fetch tracks no contexts, since the snapshot frees its readers when the query ends.
+     */
+    public void testTheRootMergeFetchesFromTheQuerySnapshot() throws Exception {
+        FetchOperatorProvider rootFetch = (exec, docChannel) -> { throw new AssertionError("runCompute is stubbed and plans nothing"); };
+        AtomicReference<QueryFetchScope> scope = new AtomicReference<>();
+        when(computeService.fetchOperators(any())).thenAnswer(inv -> {
+            scope.set(inv.getArgument(0));
+            return rootFetch;
+        });
+        Map<String, FetchOperatorProvider> computeFetches = Collections.synchronizedMap(new HashMap<>());
+        doAnswer(inv -> {
+            ComputeContext context = inv.getArgument(1);
+            computeFetches.put(context.description(), context.fetchOperators());
+            ActionListener<DriverCompletionInfo> listener = inv.getArgument(6);
+            listener.onResponse(DriverCompletionInfo.EMPTY);
+            return null;
+        }).when(computeService).runCompute(any(), any(), any(), any(), any(), any(), any());
+        stubExecutePlanSuccess();
+        EsqlExecutionInfo execInfo = new EsqlExecutionInfo(s -> false, EsqlExecutionInfo.IncludeExecutionMetadata.NEVER);
+        execInfo.querySnapshot(new QuerySnapshot(new BytesArray("pit"), Map.of(), Map.of(), () -> () -> {}));
+        CancellableTask rootTask = new CancellableTask(1, "esql", "esql", "test", TaskId.EMPTY_TASK_ID, Map.of());
+
+        StartedQuery started = startQuery(forkThatFetches(3), new QueryPragmas(Settings.EMPTY), null, rootTask, execInfo);
+        started.future().get();
+
+        assertThat(computeFetches, equalTo(Map.of("main.final", rootFetch)));
+        assertThat(scope.get().rootTask(), sameInstance(rootTask));
+        assertThat("the snapshot frees its readers", scope.get().fetchContexts(), sameInstance(QueryFetchContexts.QUERY_SNAPSHOT));
+    }
+
     // helpers
 
     /**
@@ -1261,6 +1303,16 @@ public class SubPlansExecutorTests extends ESTestCase {
             leaves.add(new SubPlan.Leaf(stub));
         }
         return new SubPlan.Merge(stub, leaves, MergeExec.Kind.UNION);
+    }
+
+    /**
+     * One merge with {@code n} leaves, which fetches after it merged their rows, like the root merge of a {@code FORK}.
+     */
+    private static SubPlan.Merge forkThatFetches(int n) {
+        SubPlan.Merge merge = oneMergeNLeaves(n);
+        Attribute doc = new FieldAttribute(Source.EMPTY, null, null, EsQueryExec.DOC_ID_FIELD.getName(), EsQueryExec.DOC_ID_FIELD);
+        PhysicalPlan fetch = new FetchExec(Source.EMPTY, merge.plan(), doc, List.of(), "idx", List.of("idx"), null);
+        return new SubPlan.Merge(fetch, merge.children(), MergeExec.Kind.UNION);
     }
 
     /**

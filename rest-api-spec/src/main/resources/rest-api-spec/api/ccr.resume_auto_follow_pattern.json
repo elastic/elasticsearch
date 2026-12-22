@@ -1,7 +1,7 @@
 {
   "ccr.resume_auto_follow_pattern": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-ccr-resume-auto-follow-pattern",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-ccr-resume-auto-follow-pattern",
       "description": "Resume an auto-follow pattern"
     },
     "stability": "stable",

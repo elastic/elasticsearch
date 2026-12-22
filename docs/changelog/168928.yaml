@@ -1,5 +1,0 @@
-area: ES|QL
-issues: []
-pr: 168928
-summary: Fix dateline-crossing BBOX in ST_SIMPLIFY, ST_BUFFER and other spatial functions
-type: bug

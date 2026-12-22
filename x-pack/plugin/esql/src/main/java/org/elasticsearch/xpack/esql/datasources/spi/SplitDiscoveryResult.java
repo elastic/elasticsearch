@@ -61,14 +61,17 @@ public record SplitDiscoveryResult(
     @Nullable ListingResume resume,
     // Page-scoped planning reservation. Coordinator-only; never serialized. Null when nothing
     // was reserved for this page, or when the charge lives until the run closes.
-    @Nullable Releasable planningReservation
+    @Nullable Releasable planningReservation,
+    // True when discovery actually executed paged (including terminal page-1 EOF or a warm prefix
+    // with a live continuation); false for eager listing, declined/eager fallback, or complete-cache hits.
+    boolean usedPagedListing
 ) {
 
     public static final SplitDiscoveryResult EMPTY = new SplitDiscoveryResult(List.of(), 0, false, 0L);
 
     /** As the full form, for a provider that reads the file set it was handed. */
     public SplitDiscoveryResult(List<ExternalSplit> splits, int filesScanned, boolean exhaustivelyPruned, long cpuNanos) {
-        this(splits, filesScanned, exhaustivelyPruned, cpuNanos, null, null, List.of(), 0, null, null);
+        this(splits, filesScanned, exhaustivelyPruned, cpuNanos, null, null, List.of(), 0, null, null, false);
     }
 
     /** As the full form, for a provider that discovered its own files and has nothing to warn about. */
@@ -80,7 +83,7 @@ public record SplitDiscoveryResult(
         @Nullable FileList fileSet,
         @Nullable Map<StoragePath, SchemaReconciliation.FileSchemaInfo> schemaMap
     ) {
-        this(splits, filesScanned, exhaustivelyPruned, cpuNanos, fileSet, schemaMap, List.of(), 0, null, null);
+        this(splits, filesScanned, exhaustivelyPruned, cpuNanos, fileSet, schemaMap, List.of(), 0, null, null, false);
     }
 
     /** As the full form, with warnings and no probe accounting. */
@@ -93,7 +96,7 @@ public record SplitDiscoveryResult(
         @Nullable Map<StoragePath, SchemaReconciliation.FileSchemaInfo> schemaMap,
         List<String> warnings
     ) {
-        this(splits, filesScanned, exhaustivelyPruned, cpuNanos, fileSet, schemaMap, warnings, 0, null, null);
+        this(splits, filesScanned, exhaustivelyPruned, cpuNanos, fileSet, schemaMap, warnings, 0, null, null, false);
     }
 
     /** As the full form, with probe accounting and no resume. */
@@ -107,7 +110,35 @@ public record SplitDiscoveryResult(
         List<String> warnings,
         int splitDiscoveryProbes
     ) {
-        this(splits, filesScanned, exhaustivelyPruned, cpuNanos, fileSet, schemaMap, warnings, splitDiscoveryProbes, null, null);
+        this(splits, filesScanned, exhaustivelyPruned, cpuNanos, fileSet, schemaMap, warnings, splitDiscoveryProbes, null, null, false);
+    }
+
+    /** As the full form, defaulting {@code usedPagedListing} to {@code false}. */
+    public SplitDiscoveryResult(
+        List<ExternalSplit> splits,
+        int filesScanned,
+        boolean exhaustivelyPruned,
+        long cpuNanos,
+        @Nullable FileList fileSet,
+        @Nullable Map<StoragePath, SchemaReconciliation.FileSchemaInfo> schemaMap,
+        List<String> warnings,
+        int splitDiscoveryProbes,
+        @Nullable ListingResume resume,
+        @Nullable Releasable planningReservation
+    ) {
+        this(
+            splits,
+            filesScanned,
+            exhaustivelyPruned,
+            cpuNanos,
+            fileSet,
+            schemaMap,
+            warnings,
+            splitDiscoveryProbes,
+            resume,
+            planningReservation,
+            false
+        );
     }
 
     /** Same result with a listing resume for the next page. */
@@ -122,7 +153,8 @@ public record SplitDiscoveryResult(
             warnings,
             splitDiscoveryProbes,
             newResume,
-            planningReservation
+            planningReservation,
+            usedPagedListing
         );
     }
 
@@ -138,7 +170,8 @@ public record SplitDiscoveryResult(
             warnings,
             splitDiscoveryProbes,
             resume,
-            planningReservation
+            planningReservation,
+            usedPagedListing
         );
     }
 
@@ -154,7 +187,28 @@ public record SplitDiscoveryResult(
             warnings,
             splitDiscoveryProbes,
             resume,
-            newPlanningReservation
+            newPlanningReservation,
+            usedPagedListing
+        );
+    }
+
+    /** Same result recording whether discovery actually executed paged. */
+    public SplitDiscoveryResult withUsedPagedListing(boolean usedPagedListing) {
+        if (this.usedPagedListing == usedPagedListing) {
+            return this;
+        }
+        return new SplitDiscoveryResult(
+            splits,
+            filesScanned,
+            exhaustivelyPruned,
+            cpuNanos,
+            fileSet,
+            schemaMap,
+            warnings,
+            splitDiscoveryProbes,
+            resume,
+            planningReservation,
+            usedPagedListing
         );
     }
 

@@ -157,6 +157,12 @@ public final class StorageRetryCancellation {
         return CURRENT.get();
     }
 
+    /** Returns the ambient cancel-hook list on this thread, or {@code null} when no scope is installed. */
+    @Nullable
+    public static List<Releasable> currentCancelHooks() {
+        return CANCEL_HOOKS.get();
+    }
+
     /** Whether the read can be abandoned rather than waiting for node-local I/O admission. */
     public static boolean isSpeculativeRead() {
         return SPECULATION.get() != null;

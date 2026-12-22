@@ -277,7 +277,10 @@ public class PushFiltersToSource extends PhysicalOptimizerRules.ParameterizedOpt
         }
 
         FormatReader formatReader = resolveFormatReader(externalExec.sourceType(), ctx);
-        FilterPushdownSupport pushdownSupport = formatReader != null ? formatReader.filterPushdownSupport() : null;
+        Map<String, String> renames = externalExec.declaredReadSpec().renames();
+        Set<String> physicalMultivaluedColumns = PhysicalNames.translateColumnNames(externalExec.multivaluedColumnNames(), renames);
+        FilterPushdownSupport baseSupport = formatReader != null ? formatReader.filterPushdownSupport() : null;
+        FilterPushdownSupport pushdownSupport = baseSupport != null ? baseSupport.withMultivaluedColumns(physicalMultivaluedColumns) : null;
         if (pushdownSupport == null) {
             return filterExec;
         }
@@ -346,7 +349,6 @@ public class PushFiltersToSource extends PhysicalOptimizerRules.ParameterizedOpt
         // mints must reference the file's PHYSICAL columns. Physicalize only the conjuncts handed to the mint; map the
         // returned pushed/remainder expressions back to logical (via inverse, NameId-preserving) so the plan's FilterExec
         // and reconciliation stay logical. No-op when the dataset declares no rename.
-        Map<String, String> renames = externalExec.declaredReadSpec().renames();
         Map<String, String> toLogical = PhysicalNames.inverse(renames);
         List<Expression> mintInput = PhysicalNames.translateExpressionNames(pushableCandidates, renames);
         // Invariant: no logical rename-source name may survive into the opaque predicate the reader receives. This is the

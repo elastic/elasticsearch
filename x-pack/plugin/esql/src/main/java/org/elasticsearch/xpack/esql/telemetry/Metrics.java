@@ -10,6 +10,8 @@ package org.elasticsearch.xpack.esql.telemetry;
 import org.elasticsearch.Build;
 import org.elasticsearch.common.metrics.CounterMetric;
 import org.elasticsearch.common.util.Maps;
+import org.elasticsearch.usage.DirectClient;
+import org.elasticsearch.usage.RestOrigin;
 import org.elasticsearch.xpack.core.watcher.common.stats.Counters;
 import org.elasticsearch.xpack.esql.expression.function.EsqlFunctionRegistry;
 import org.elasticsearch.xpack.esql.expression.function.FunctionDefinition;

@@ -63,6 +63,11 @@ public class PrometheusInstantQueryRestAction extends BaseRestHandler {
     }
 
     @Override
+    public boolean tracksCallers() {
+        return true;
+    }
+
+    @Override
     public List<Route> routes() {
         return List.of(
             new Route(GET, "/_prometheus/api/v1/query"),

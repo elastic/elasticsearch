@@ -14,8 +14,8 @@ import org.elasticsearch.telemetry.metric.LongCounter;
 import org.elasticsearch.telemetry.metric.LongHistogram;
 import org.elasticsearch.telemetry.metric.MeterRegistry;
 import org.elasticsearch.telemetry.metric.MetricAttributes;
+import org.elasticsearch.usage.RestOrigin;
 import org.elasticsearch.xpack.esql.datasources.spi.DataSourceTelemetryVocabulary.Type;
-import org.elasticsearch.xpack.esql.telemetry.RestOrigin;
 
 import java.util.Arrays;
 import java.util.HashMap;

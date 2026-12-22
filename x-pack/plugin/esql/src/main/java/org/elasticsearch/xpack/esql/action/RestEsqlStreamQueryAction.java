@@ -23,9 +23,9 @@ import org.elasticsearch.rest.RestRequest;
 import org.elasticsearch.rest.Scope;
 import org.elasticsearch.rest.ServerlessScope;
 import org.elasticsearch.rest.action.RestCancellableNodeClient;
+import org.elasticsearch.usage.DirectClient;
 import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xcontent.XContentType;
-import org.elasticsearch.xpack.esql.telemetry.DirectClient;
 import org.elasticsearch.xpack.esql.telemetry.StreamMetrics;
 
 import java.io.IOException;
@@ -171,6 +171,11 @@ public class RestEsqlStreamQueryAction extends BaseRestHandler {
     @Override
     public String getName() {
         return "esql_stream_query";
+    }
+
+    @Override
+    public boolean tracksCallers() {
+        return true;
     }
 
     @Override

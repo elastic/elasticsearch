@@ -92,6 +92,14 @@ public interface RestHandler {
     }
 
     /**
+     * Whether requests served by this handler are counted by their origin and client, in {@code _nodes/usage} and in APM metrics.
+     * Only handlers that run user queries opt in, which bounds the size of the telemetry.
+     */
+    default boolean tracksCallers() {
+        return false;
+    }
+
+    /**
      * Returns the serverless Scope of this RestHandler. This is only meaningful when running in a servlerless environment. If a
      * RestHandler has no ServerlessScope annotation, then this method returns null, meaning that this RestHandler is not visible at all in
      * Serverless mode.

@@ -32,6 +32,7 @@ public class UsageService {
     private final CCSUsageTelemetry ccsUsageHolder;
     private final CCSUsageTelemetry esqlUsageHolder;
     private final ProjectRoutingUsageHolder projectRoutingUsageHolder;
+    private final RestCallerUsageHolder restCallerUsageHolder;
     @Nullable
     private final ClusterStatsTagsProvider tagsProvider;
     @Nullable
@@ -47,6 +48,7 @@ public class UsageService {
         this.ccsUsageHolder = new CCSUsageTelemetry();
         this.esqlUsageHolder = new CCSUsageTelemetry(false);
         this.projectRoutingUsageHolder = new ProjectRoutingUsageHolder();
+        this.restCallerUsageHolder = new RestCallerUsageHolder();
         this.tagsProvider = tagsProvider;
         this.searchTierStatsProvider = searchTierStatsProvider;
     }
@@ -102,6 +104,10 @@ public class UsageService {
      */
     public SearchUsageHolder getSearchUsageHolder() {
         return searchUsageHolder;
+    }
+
+    public RestCallerUsageHolder getRestCallerUsageHolder() {
+        return restCallerUsageHolder;
     }
 
     public CCSUsageTelemetry getCcsUsageHolder() {

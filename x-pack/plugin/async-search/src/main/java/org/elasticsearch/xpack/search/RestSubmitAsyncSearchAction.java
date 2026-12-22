@@ -62,6 +62,11 @@ public final class RestSubmitAsyncSearchAction extends BaseRestHandler {
     }
 
     @Override
+    public boolean tracksCallers() {
+        return true;
+    }
+
+    @Override
     protected RestChannelConsumer prepareRequest(RestRequest request, NodeClient client) throws IOException {
         if (client.threadPool() != null && client.threadPool().getThreadContext() != null) {
             client.threadPool().getThreadContext().setErrorTraceTransportHeader(request);

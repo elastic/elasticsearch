@@ -1,20 +1,23 @@
 /*
  * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
- * or more contributor license agreements. Licensed under the Elastic License
- * 2.0; you may not use this file except in compliance with the Elastic License
- * 2.0.
+ * or more contributor license agreements. Licensed under the "Elastic License
+ * 2.0", the "GNU Affero General Public License v3.0 only", and the "Server Side
+ * Public License v 1"; you may not use this file except in compliance with, at
+ * your election, the "Elastic License 2.0", the "GNU Affero General Public
+ * License v3.0 only", or the "Server Side Public License, v 1".
  */
 
-package org.elasticsearch.xpack.esql.telemetry;
+package org.elasticsearch.usage;
 
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.rest.RestRequest;
 import org.elasticsearch.tasks.Task;
 
 import java.util.Locale;
 
 /**
- * The Elastic product that sent an ES|QL query, as told by the {@code X-elastic-product-origin} header.
+ * The Elastic product that sent a REST request, as told by the {@code X-elastic-product-origin} header.
  */
 public enum RestOrigin {
     KIBANA("kibana", "kibana"),
@@ -42,6 +45,13 @@ public enum RestOrigin {
      */
     public static RestOrigin of(@Nullable ThreadContext threadContext) {
         return fromHeader(threadContext == null ? null : threadContext.getHeader(Task.X_ELASTIC_PRODUCT_ORIGIN_HTTP_HEADER));
+    }
+
+    /**
+     * The origin of {@code request}, as told by its {@code X-elastic-product-origin} header.
+     */
+    public static RestOrigin of(RestRequest request) {
+        return fromHeader(request.header(Task.X_ELASTIC_PRODUCT_ORIGIN_HTTP_HEADER));
     }
 
     /**

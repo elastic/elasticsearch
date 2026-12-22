@@ -57,6 +57,11 @@ public class PrometheusQueryRangeRestAction extends BaseRestHandler {
     }
 
     @Override
+    public boolean tracksCallers() {
+        return true;
+    }
+
+    @Override
     public List<Route> routes() {
         return List.of(
             new Route(GET, "/_prometheus/api/v1/query_range"),

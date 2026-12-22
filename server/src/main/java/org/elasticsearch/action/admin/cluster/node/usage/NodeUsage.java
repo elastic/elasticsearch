@@ -9,10 +9,12 @@
 
 package org.elasticsearch.action.admin.cluster.node.usage;
 
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.support.nodes.BaseNodeResponse;
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xcontent.ToXContentFragment;
 import org.elasticsearch.xcontent.XContentBuilder;
 
@@ -21,9 +23,13 @@ import java.util.Map;
 
 public class NodeUsage extends BaseNodeResponse implements ToXContentFragment {
 
+    private static final TransportVersion NODE_USAGE_REST_CALLERS = TransportVersion.fromName("node_usage_rest_callers");
+
     private final long timestamp;
     private final long sinceTime;
     private final Map<String, Long> restUsage;
+    @Nullable
+    private final Map<String, Object> restCallerUsage;
     private final Map<String, Object> aggregationUsage;
 
     @SuppressWarnings("unchecked")
@@ -32,6 +38,7 @@ public class NodeUsage extends BaseNodeResponse implements ToXContentFragment {
         timestamp = in.readLong();
         sinceTime = in.readLong();
         restUsage = (Map<String, Long>) in.readGenericValue();
+        restCallerUsage = in.getTransportVersion().supports(NODE_USAGE_REST_CALLERS) ? (Map<String, Object>) in.readGenericValue() : null;
         aggregationUsage = (Map<String, Object>) in.readGenericValue();
     }
 
@@ -46,18 +53,23 @@ public class NodeUsage extends BaseNodeResponse implements ToXContentFragment {
      * @param restUsage
      *            a map containing the counts of the number of times each REST
      *            endpoint has been called
+     * @param restCallerUsage
+     *            for each REST endpoint that tracks its callers, the number of
+     *            requests by origin and by client, with the number that failed
      */
     public NodeUsage(
         DiscoveryNode node,
         long timestamp,
         long sinceTime,
         Map<String, Long> restUsage,
+        @Nullable Map<String, Object> restCallerUsage,
         Map<String, Object> aggregationUsage
     ) {
         super(node);
         this.timestamp = timestamp;
         this.sinceTime = sinceTime;
         this.restUsage = restUsage;
+        this.restCallerUsage = restCallerUsage;
         this.aggregationUsage = aggregationUsage;
     }
 
@@ -84,6 +96,15 @@ public class NodeUsage extends BaseNodeResponse implements ToXContentFragment {
     }
 
     /**
+     * @return for each REST endpoint that tracks its callers, the number of requests by origin and by client, with the number
+     *         that failed
+     */
+    @Nullable
+    public Map<String, Object> getRestCallerUsage() {
+        return restCallerUsage;
+    }
+
+    /**
      * @return a map containing the counts of the number of times each REST
      *         endpoint has been called
      */
@@ -98,6 +119,10 @@ public class NodeUsage extends BaseNodeResponse implements ToXContentFragment {
             builder.field("rest_actions");
             builder.map(restUsage);
         }
+        if (restCallerUsage != null) {
+            builder.field("rest_action_callers");
+            builder.map(restCallerUsage);
+        }
         if (aggregationUsage != null) {
             builder.field("aggregations");
             builder.map(aggregationUsage);
@@ -111,6 +136,9 @@ public class NodeUsage extends BaseNodeResponse implements ToXContentFragment {
         out.writeLong(timestamp);
         out.writeLong(sinceTime);
         out.writeGenericValue(restUsage);
+        if (out.getTransportVersion().supports(NODE_USAGE_REST_CALLERS)) {
+            out.writeGenericValue(restCallerUsage);
+        }
         out.writeGenericValue(aggregationUsage);
     }
 

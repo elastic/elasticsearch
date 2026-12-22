@@ -15,8 +15,8 @@ import org.elasticsearch.rest.RestRequest;
 import org.elasticsearch.rest.Scope;
 import org.elasticsearch.rest.ServerlessScope;
 import org.elasticsearch.rest.action.RestCancellableNodeClient;
+import org.elasticsearch.usage.DirectClient;
 import org.elasticsearch.xcontent.XContentParser;
-import org.elasticsearch.xpack.esql.telemetry.DirectClient;
 
 import java.io.IOException;
 import java.util.List;
@@ -38,6 +38,11 @@ public class RestEsqlQueryAction extends BaseRestHandler {
     @Override
     public String getName() {
         return "esql_query";
+    }
+
+    @Override
+    public boolean tracksCallers() {
+        return true;
     }
 
     @Override

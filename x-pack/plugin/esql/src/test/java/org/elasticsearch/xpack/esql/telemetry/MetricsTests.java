@@ -9,6 +9,8 @@ package org.elasticsearch.xpack.esql.telemetry;
 
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.MapMatcher;
+import org.elasticsearch.usage.DirectClient;
+import org.elasticsearch.usage.RestOrigin;
 import org.elasticsearch.xpack.core.watcher.common.stats.Counters;
 
 import java.util.EnumMap;

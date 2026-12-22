@@ -121,6 +121,7 @@ public class RestController implements HttpServerTransport.Dispatcher {
     private final UsageService usageService;
     private final HttpServerInstrumentation instrumentation;
     private final LongCounter requestsCounter;
+    private final RestCallerTelemetry callerTelemetry;
     // If true, the ServerlessScope annotations will be enforced
     private final ServerlessApiProtections apiProtections;
 
@@ -137,6 +138,7 @@ public class RestController implements HttpServerTransport.Dispatcher {
         this.instrumentation = telemetryProvider.getHttpServerInstrumentation();
         this.requestsCounter = telemetryProvider.getMeterRegistry()
             .registerLongCounter(METRIC_REQUESTS_TOTAL, "The total number of rest requests/responses processed", "unit");
+        this.callerTelemetry = new RestCallerTelemetry(usageService.getRestCallerUsageHolder());
         if (restInterceptor == null) {
             restInterceptor = (request, channel, targetHandler, listener) -> listener.onResponse(Boolean.TRUE);
         }
@@ -742,7 +744,12 @@ public class RestController implements HttpServerTransport.Dispatcher {
                     }
                 } else {
                     startInstrumentation(channel, handlers.getPath());
-                    var decoratedChannel = new MeteringRestChannelDecorator(channel, requestsCounter, handler.getConcreteRestHandler());
+                    var decoratedChannel = new MeteringRestChannelDecorator(
+                        channel,
+                        requestsCounter,
+                        callerTelemetry,
+                        handler.getConcreteRestHandler()
+                    );
                     maybeAggregateAndDispatchRequest(request, decoratedChannel, handler, handlers, threadContext);
                     return;
                 }
@@ -986,11 +993,18 @@ public class RestController implements HttpServerTransport.Dispatcher {
     private static final class MeteringRestChannelDecorator extends DelegatingRestChannel {
 
         private final LongCounter requestsCounter;
+        private final RestCallerTelemetry callerTelemetry;
         private final RestHandler restHandler;
 
-        private MeteringRestChannelDecorator(RestChannel delegate, LongCounter requestCounter, RestHandler restHandler) {
+        private MeteringRestChannelDecorator(
+            RestChannel delegate,
+            LongCounter requestCounter,
+            RestCallerTelemetry callerTelemetry,
+            RestHandler restHandler
+        ) {
             super(delegate);
             this.requestsCounter = requestCounter;
+            this.callerTelemetry = callerTelemetry;
             this.restHandler = restHandler;
         }
 
@@ -1003,6 +1017,9 @@ public class RestController implements HttpServerTransport.Dispatcher {
         public void sendResponse(RestResponse response) {
             super.sendResponse(response);
             recordRequestMetric(response.status(), restHandler.getName(), request().method().name(), requestsCounter);
+            if (restHandler.tracksCallers()) {
+                callerTelemetry.record(restHandler.getName(), request(), response.status());
+            }
         }
     }
 

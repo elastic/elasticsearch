@@ -1,5 +1,6 @@
 area: CRUD
-issues: []
+issues:
+ - 171205
 pr: 171344
-summary: Reject undetectable source content types
+summary: "Reject with a 400 documents whose `_source` content type cannot be detected, such as YAML without a leading `---`. These were accepted since 8.19.1 and 9.2.0 but could not be read back."
 type: bug

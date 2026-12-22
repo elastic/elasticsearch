@@ -11073,8 +11073,20 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
                 }
             } finally {
                 releaseProducer.countDown();
-                terminate(producerExec);
-                terminate(io);
+                producerExec.shutdown();
+                try {
+                    if (producerExec.awaitTermination(10, TimeUnit.SECONDS) == false) {
+                        producerError.compareAndSet(null, new IllegalStateException("timed out waiting for producer exit"));
+                    }
+                } finally {
+                    try {
+                        if (producerExec.isTerminated() == false) {
+                            terminate(producerExec);
+                        }
+                    } finally {
+                        terminate(io);
+                    }
+                }
             }
             assertNull("parked producer gate failed: " + producerError.get(), producerError.get());
         }

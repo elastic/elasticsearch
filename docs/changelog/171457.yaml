@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 171457
+summary: Keep a `_score` filter above a join when a search in the same `WHERE` stays above it
+type: bug

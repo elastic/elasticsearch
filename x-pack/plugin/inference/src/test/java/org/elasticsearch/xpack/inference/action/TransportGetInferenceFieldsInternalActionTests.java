@@ -8,8 +8,10 @@
 package org.elasticsearch.xpack.inference.action;
 
 import org.elasticsearch.TransportVersion;
+import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.ActionFilters;
 import org.elasticsearch.action.support.PlainActionFuture;
+import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.cluster.ClusterName;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
@@ -53,6 +55,7 @@ import java.util.Map;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 public class TransportGetInferenceFieldsInternalActionTests extends ESTestCase {
@@ -66,6 +69,43 @@ public class TransportGetInferenceFieldsInternalActionTests extends ESTestCase {
     @After
     public void shutdownThreadPool() throws Exception {
         terminate(threadPool);
+    }
+
+    public void testNoMatchingRemoteIndicesSkipsResolutionAndInference() {
+        var clusterService = mock(ClusterService.class);
+        var inferenceClient = mock(Client.class);
+        try (
+            TransportService transportService = MockTransportService.createNewService(
+                Settings.EMPTY,
+                VersionInformation.CURRENT,
+                TransportVersion.current(),
+                threadPool
+            )
+        ) {
+            var action = new TransportGetInferenceFieldsInternalAction(
+                transportService,
+                mock(ActionFilters.class),
+                clusterService,
+                TestProjectResolvers.DEFAULT_PROJECT_ONLY,
+                TestIndexNameExpressionResolver.newInstance(),
+                inferenceClient
+            );
+            var request = new GetInferenceFieldsInternalAction.Request(
+                new String[] { "missing*:index" },
+                Map.of("field", 1.0f),
+                false,
+                false,
+                new InferenceStringGroup("input"),
+                null
+            );
+            var future = new PlainActionFuture<GetInferenceFieldsInternalAction.Response>();
+            action.doExecute(mock(Task.class), request, ActionListener.assertOnce(future));
+
+            var response = future.actionGet(TEST_REQUEST_TIMEOUT);
+            assertTrue(response.getInferenceFieldsMap().isEmpty());
+            assertTrue(response.getInferenceResultsMap().isEmpty());
+            verifyNoInteractions(clusterService, inferenceClient);
+        }
     }
 
     public void testCombineMultipleFloatEmbeddings() throws Exception {

@@ -64,6 +64,15 @@ public class TransportTermsEnumActionTests extends ESSingleNodeTestCase {
         assertThat(invoked.get(), equalTo(true)); // ensure that onFailure was invoked
     }
 
+    public void testNoMatchingRemoteIndicesCompletesWithoutShards() {
+        createIndex("local");
+        var request = new TermsEnumRequest("missing*:index").field("field");
+        var response = client().execute(TermsEnumAction.INSTANCE, request).actionGet(TEST_REQUEST_TIMEOUT);
+        assertTrue(response.isComplete());
+        assertTrue(response.getTerms().isEmpty());
+        assertEquals(0, response.getTotalShards());
+    }
+
     /**
      * Test that triggering the CCS compatibility check with a query that shouldn't go to the minor before
      * TransportVersion.minimumCCSVersion() works

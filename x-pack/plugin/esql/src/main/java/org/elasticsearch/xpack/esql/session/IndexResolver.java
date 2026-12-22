@@ -381,11 +381,6 @@ public class IndexResolver {
             ),
             null, /* no field-caps retention for CPS/flat resolution */
             listener.delegateResponse((l, e) -> {
-                if (e instanceof IllegalArgumentException
-                    && e.getMessage().startsWith(RemoteClusterAware.ALL_INDICES_EXCLUDED_MESSAGE_PREFIX)) {
-                    l.onResponse(new Versioned<>(IndexResolution.empty(indexPattern), TransportVersion.minimumCompatible()));
-                    return;
-                }
                 var infe = (IndexNotFoundException) ExceptionsHelper.unwrap(e, IndexNotFoundException.class);
                 if (infe != null) {
                     l.onFailure(new VerificationException(EsqlCCSUtils.unknownIndexError(infe.getIndex().getName(), indexViewOrigins)));

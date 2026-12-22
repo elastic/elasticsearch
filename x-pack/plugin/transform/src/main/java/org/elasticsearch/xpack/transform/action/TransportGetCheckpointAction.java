@@ -131,23 +131,23 @@ public class TransportGetCheckpointAction extends HandledTransportAction<Request
     protected void doExecute(Task task, Request request, ActionListener<Response> listener) {
         ClusterState clusterState = clusterService.state();
 
-        var remoteClusterIndices = remoteClusterService.groupIndices(
+        var indicesPerCluster = remoteClusterService.groupIndices(
             crossProjectModeDecider.resolvesCrossProject(request)
                 ? indicesOptionsForCrossProjectFanout(request.indicesOptions())
                 : request.indicesOptions(),
             request.indices()
         );
 
-        if (Assertions.ENABLED) {
-            assert remoteClusterIndices.size() > 0 : "We assume there is always at least the local cluster group.";
-            var visited = new HashSet<String>();
-            remoteClusterIndices.forEach((cluster, ignored) -> {
-                var uniqueCluster = visited.add(cluster);
-                assert uniqueCluster : "must only have one cluster grouped by remoteClusterService.groupIndices";
-            });
+        if (indicesPerCluster.isEmpty()) {
+            var resolvedIndexExpressions = request.includeResolvedIndexExpressions() ? request.getResolvedIndexExpressions() : null;
+            Map<String, Response> responses = resolvedIndexExpressions == null
+                ? Map.of()
+                : Map.of(RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY, new Response(Map.of(), resolvedIndexExpressions));
+            validateAndMergeResponses(request, responses, Map.of(), listener);
+            return;
         }
 
-        fanOut(task, request, clusterState, remoteClusterIndices, listener);
+        fanOut(task, request, clusterState, indicesPerCluster, listener);
     }
 
     private void fanOut(
@@ -288,8 +288,7 @@ public class TransportGetCheckpointAction extends HandledTransportAction<Request
                 concreteIndices = Strings.EMPTY_ARRAY;
             }
         } else if (localIndices.indices().length == 0) {
-            // groupIndices returns an empty local group when no expression targets the local cluster, e.g. a source of only
-            // cluster wildcards that match no remote. Resolving it would expand to every local index.
+            // An omitted index list produces an empty local group. Resolving it would expand to every local index.
             concreteIndices = Strings.EMPTY_ARRAY;
         } else {
             // note: when security is turned on, the indices are already resolved

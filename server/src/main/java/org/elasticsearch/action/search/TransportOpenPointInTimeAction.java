@@ -167,7 +167,7 @@ public class TransportOpenPointInTimeAction extends HandledTransportAction<OpenP
         indicesPerCluster.remove(RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY);
 
         if (indicesPerCluster.isEmpty()) {
-            // for CPS requests that are targeting origin only, could be because of project_routing or other reasons, execute standard pit.
+            // With no remaining linked projects, validate on the origin and use the standard PIT execution path.
             // Without a security filter there is no local resolution to validate; a null list would throw inside the validator.
             if (localResolvedIndexExpressions != null) {
                 final Exception ex = CrossProjectIndexResolutionValidator.validate(

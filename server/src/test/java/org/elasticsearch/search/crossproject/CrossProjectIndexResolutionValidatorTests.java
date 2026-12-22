@@ -1770,6 +1770,73 @@ public class CrossProjectIndexResolutionValidatorTests extends ESTestCase {
         assertThat(e.getMessage(), equalTo("no such index [P1:logs]"));
     }
 
+    public void testAllTargetProjectsExcludedBeforeFanout() {
+        var local = new ResolvedIndexExpressions(
+            List.of(
+                new ResolvedIndexExpression("P1:logs", ResolvedIndexExpression.LocalExpressions.NONE, Set.of("P1:logs")),
+                new ResolvedIndexExpression("-P1:*", ResolvedIndexExpression.LocalExpressions.NONE, Set.of("-P1:*"))
+            ),
+            null
+        );
+        for (boolean ignoreUnavailable : List.of(false, true)) {
+            var allowed = getIndicesOptions(ignoreUnavailable, true);
+            var strict = getIndicesOptions(ignoreUnavailable, false);
+            assertNull(CrossProjectIndexResolutionValidator.validate(allowed, null, local, Map.of(), Map.of()));
+            assertThat(
+                CrossProjectIndexResolutionValidator.validate(strict, null, local, Map.of(), Map.of()),
+                instanceOf(IndexNotFoundException.class)
+            );
+        }
+    }
+
+    public void testProjectExclusionDoesNotHideFailuresOnRetainedProjects() {
+        var local = new ResolvedIndexExpressions(
+            List.of(
+                new ResolvedIndexExpression("P1:logs", ResolvedIndexExpression.LocalExpressions.NONE, Set.of("P1:logs")),
+                new ResolvedIndexExpression("P2:logs", ResolvedIndexExpression.LocalExpressions.NONE, Set.of("P2:logs")),
+                new ResolvedIndexExpression("-P1:*", ResolvedIndexExpression.LocalExpressions.NONE, Set.of("-P1:*"))
+            ),
+            null
+        );
+        var resolved = new ResolvedIndexExpressions(
+            List.of(
+                new ResolvedIndexExpression(
+                    "logs",
+                    new ResolvedIndexExpression.LocalExpressions(
+                        Set.of("logs"),
+                        ResolvedIndexExpression.LocalIndexResolutionResult.SUCCESS
+                    ),
+                    Set.of()
+                )
+            ),
+            null
+        );
+        var unauthorized = new ResolvedIndexExpressions(
+            List.of(
+                new ResolvedIndexExpression(
+                    "logs",
+                    new ResolvedIndexExpression.LocalExpressions(
+                        Set.of(),
+                        ResolvedIndexExpression.LocalIndexResolutionResult.CONCRETE_RESOURCE_UNAUTHORIZED
+                    ),
+                    Set.of()
+                )
+            ),
+            "Unauthorized for -*"
+        );
+        var options = getStrictIgnoreUnavailable();
+        var remoteFailures = Map.of("P2", new Exception("connection failure"));
+        assertNull(CrossProjectIndexResolutionValidator.validate(options, null, local, Map.of("P2", resolved), Map.of()));
+        assertThat(
+            CrossProjectIndexResolutionValidator.validate(options, null, local, Map.of("P2", unauthorized), Map.of()),
+            instanceOf(ElasticsearchSecurityException.class)
+        );
+        assertThat(
+            CrossProjectIndexResolutionValidator.validate(options, null, local, Map.of(), remoteFailures),
+            instanceOf(IndexNotFoundException.class)
+        );
+    }
+
     /** An exception as its type plus message, or {@code "none"}, so two outcomes can be compared as one value. */
     private static String describe(Exception e) {
         return e == null ? "none" : e.getClass().getName() + ": " + e.getMessage();

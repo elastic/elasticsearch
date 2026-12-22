@@ -243,8 +243,7 @@ public class TransportFieldCapabilitiesAction extends HandledTransportAction<Fie
             // only if the request is includeResolvedTo()
             List<ResolvedIndexExpression> resolvedLocallyList = new ArrayList<>();
             if (localIndices == null) {
-                // in the case we have one or more remote indices but no local we don't expand to all local indices
-                // in this case resolvedLocallyList will remain empty
+                // No local group means the request did not select local indices, even if it selected no remotes either.
                 concreteLocalIndices = Strings.EMPTY_ARRAY;
             } else {
                 concreteLocalIndices = indexNameExpressionResolver.concreteIndexNames(projectState.metadata(), localIndices);

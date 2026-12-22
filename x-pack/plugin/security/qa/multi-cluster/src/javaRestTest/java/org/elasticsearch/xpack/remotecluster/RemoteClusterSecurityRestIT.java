@@ -33,8 +33,10 @@ import org.junit.ClassRule;
 import org.junit.rules.RuleChain;
 import org.junit.rules.TestRule;
 
+import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
@@ -329,6 +331,146 @@ public class RemoteClusterSecurityRestIT extends AbstractRemoteClusterSecurityTe
                 }
             });
         }
+    }
+
+    public void testCrossClusterRequestsWithAllRemoteTargetsExcluded() throws Exception {
+        configureRemoteCluster();
+        var remoteDoc = new Request("POST", "/index-ccs-exclusion/_doc");
+        remoteDoc.addParameter("refresh", "true");
+        remoteDoc.setJsonEntity("{\"remote_ccs_field\": \"remote\"}");
+        assertOK(performRequestAgainstFulfillingCluster(remoteDoc));
+
+        var localDoc = new Request("POST", "/local-ccs-exclusion/_doc");
+        localDoc.addParameter("refresh", "true");
+        localDoc.setJsonEntity("{\"local_ccs_field\": \"local\"}");
+        assertOK(adminClient().performRequest(localDoc));
+
+        var role = new Request("PUT", "/_security/role/" + REMOTE_SEARCH_ROLE);
+        role.setJsonEntity("""
+            {
+              "indices": [{"names": ["local-ccs-exclusion"], "privileges": ["read"]}],
+              "remote_indices": [{
+                "names": ["index-ccs-exclusion", "not_found_index"],
+                "privileges": ["read"],
+                "clusters": ["my_remote_cluster"]
+              }]
+            }""");
+        assertOK(adminClient().performRequest(role));
+        var user = new Request("PUT", "/_security/user/" + REMOTE_SEARCH_USER);
+        user.setJsonEntity("""
+            {"password": "x-pack-test-password", "roles": ["remote_search"]}
+            """);
+        assertOK(adminClient().performRequest(user));
+
+        var localSearch = assertOKAndCreateObjectPath(performRequestWithRemoteSearchUser(new Request("GET", "/_search")));
+        assertThat(localSearch.evaluate("hits.total.value"), equalTo(1));
+        assertEquals("local-ccs-exclusion", localSearch.evaluate("hits.hits.0._index"));
+        var localCaps = assertOKAndCreateObjectPath(
+            performRequestWithRemoteSearchUser(new Request("GET", "/local-ccs-exclusion/_field_caps?fields=*"))
+        );
+        assertNotNull(localCaps.evaluate("fields.local_ccs_field"));
+
+        // Count only requests for the actions under test on the fulfilling cluster, including proxy requests.
+        // Cluster handshakes, keepalives and other background traffic do not contribute to this count.
+        var enableTrace = new Request("PUT", "/_cluster/settings");
+        enableTrace.setJsonEntity("""
+            {
+              "persistent": {
+                "logger.org.elasticsearch.transport.TransportService.tracer": "TRACE",
+                "transport.tracer.include": [
+                  "*indices:data/read/search", "*indices:admin/search/search_shards", "*indices:admin/shards/search_shards",
+                  "*indices:data/read/field_caps", "*indices:admin/resolve/index", "*indices:data/read/xpack/termsenum/list"
+                ]
+              }
+            }""");
+        assertOK(performRequestAgainstFulfillingCluster(enableTrace));
+        try {
+            long before = remoteResolutionRequestCount();
+            var remoteSearch = new Request("GET", "/my_remote_cluster:index-ccs-exclusion/_search");
+            remoteSearch.addParameter("ccs_minimize_roundtrips", "true");
+            var control = assertOKAndCreateObjectPath(performRequestWithRemoteSearchUser(remoteSearch));
+            assertThat(control.evaluate("hits.total.value"), equalTo(1));
+            assertBusy(
+                () -> assertTrue("the remote search control must produce transport traffic", remoteResolutionRequestCount() > before)
+            );
+            long afterControl = remoteResolutionRequestCount();
+
+            for (String endpoint : List.of("/%s/_search", "/%s/_field_caps?fields=*", "/_resolve/index/%s")) {
+                var defaults = new Request("GET", endpoint.formatted("my_remote_cluster:not_found_index,-my_remote_cluster:*"));
+                assertEmptyRemoteExclusionResponse(endpoint, defaults);
+
+                for (boolean ignoreUnavailable : List.of(false, true)) {
+                    for (boolean allowNoIndices : List.of(false, true)) {
+                        var request = new Request("GET", defaults.getEndpoint());
+                        request.addParameter("ignore_unavailable", Boolean.toString(ignoreUnavailable));
+                        request.addParameter("allow_no_indices", Boolean.toString(allowNoIndices));
+                        if (allowNoIndices) {
+                            assertEmptyRemoteExclusionResponse(endpoint, request);
+                        } else {
+                            var exception = expectThrows(ResponseException.class, () -> performRequestWithRemoteSearchUser(request));
+                            assertEquals(404, exception.getResponse().getStatusLine().getStatusCode());
+                            assertEquals(
+                                "index_not_found_exception",
+                                ObjectPath.eval("error.type", responseAsMap(exception.getResponse()))
+                            );
+                        }
+                    }
+                }
+            }
+            var termsEnum = new Request("POST", "/my_remote_cluster:not_found_index,-my_remote_cluster:*/_terms_enum");
+            termsEnum.setJsonEntity("{\"field\": \"local_ccs_field.keyword\"}");
+            var terms = assertOKAndCreateObjectPath(performRequestWithRemoteSearchUser(termsEnum));
+            assertEquals(List.of(), terms.evaluate("terms"));
+            assertEquals(Boolean.TRUE, terms.evaluate("complete"));
+            assertThat(terms.evaluate("_shards.total"), equalTo(0));
+
+            assertEquals("cancellation must not dispatch any requests to the remote cluster", afterControl, remoteResolutionRequestCount());
+        } finally {
+            var disableTrace = new Request("PUT", "/_cluster/settings");
+            disableTrace.setJsonEntity("""
+                {
+                  "persistent": {
+                    "logger.org.elasticsearch.transport.TransportService.tracer": null,
+                    "transport.tracer.include": null
+                  }
+                }""");
+            assertOK(performRequestAgainstFulfillingCluster(disableTrace));
+        }
+    }
+
+    private void assertEmptyRemoteExclusionResponse(String endpoint, Request request) throws IOException {
+        var response = assertOKAndCreateObjectPath(performRequestWithRemoteSearchUser(request));
+        switch (endpoint) {
+            case "/%s/_search" -> {
+                assertThat(response.evaluate("hits.total.value"), equalTo(0));
+                assertThat(response.evaluate("_shards.total"), equalTo(0));
+            }
+            case "/%s/_field_caps?fields=*" -> {
+                assertEquals(List.of(), response.evaluate("indices"));
+                assertEquals(Map.of(), response.evaluate("fields"));
+            }
+            case "/_resolve/index/%s" -> {
+                assertEquals(List.of(), response.evaluate("indices"));
+                assertEquals(List.of(), response.evaluate("aliases"));
+                assertEquals(List.of(), response.evaluate("data_streams"));
+            }
+            default -> throw new AssertionError(endpoint);
+        }
+    }
+
+    private long remoteResolutionRequestCount() throws IOException {
+        long count = 0;
+        for (int i = 0; i < fulfillingCluster.getNumNodes(); i++) {
+            try (
+                var log = fulfillingCluster.getNodeLog(i, LogType.SERVER_JSON);
+                var reader = new BufferedReader(new InputStreamReader(log, StandardCharsets.UTF_8))
+            ) {
+                count += reader.lines()
+                    .filter(line -> line.contains("TransportService.tracer") && line.contains("] received request"))
+                    .count();
+            }
+        }
+        return count;
     }
 
     public void testCrossClusterSearch() throws Exception {

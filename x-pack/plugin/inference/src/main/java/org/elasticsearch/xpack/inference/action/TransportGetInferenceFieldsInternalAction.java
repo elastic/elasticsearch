@@ -100,6 +100,11 @@ public class TransportGetInferenceFieldsInternalAction extends HandledTransportA
                 throw new IllegalArgumentException("GetInferenceFieldsInternalAction does not support remote indices");
             }
 
+            if (localIndices == null) {
+                listener.onResponse(new GetInferenceFieldsInternalAction.Response(Map.of(), Map.of()));
+                return;
+            }
+
             ProjectState projectState = projectResolver.getProjectState(clusterService.state());
             String[] concreteLocalIndices = indexNameExpressionResolver.concreteIndexNames(projectState.metadata(), localIndices);
 

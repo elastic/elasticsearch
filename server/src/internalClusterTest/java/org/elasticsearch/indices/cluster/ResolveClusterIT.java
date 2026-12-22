@@ -23,6 +23,7 @@ import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.test.AbstractMultiClustersTestCase;
 import org.elasticsearch.test.InternalTestCluster;
 import org.elasticsearch.transport.NoSuchRemoteClusterException;
@@ -584,6 +585,34 @@ public class ResolveClusterIT extends AbstractMultiClustersTestCase {
             Map<String, ResolveClusterInfo> clusterInfo = response.getResolveClusterInfo();
             assertEquals(0, clusterInfo.size());
             assertThat(Strings.toString(response), equalTo("{}"));
+        }
+    }
+
+    public void testClusterResolveWithAllRequestedClustersExcluded() throws IOException {
+        Map<String, Object> clusterInfo = setupThreeClusters(false);
+        var client = client(LOCAL_CLUSTER);
+        String remoteIndex = REMOTE_CLUSTER_1 + ":" + clusterInfo.get("remote1.index");
+        String[] cancelled = { remoteIndex, "-" + REMOTE_CLUSTER_1 + ":*" };
+
+        var controlRequest = new ResolveClusterActionRequest(new String[] { remoteIndex });
+        var control = client.execute(TransportResolveClusterAction.TYPE, controlRequest).actionGet(10, TimeUnit.SECONDS);
+        assertEquals(Set.of(REMOTE_CLUSTER_1), control.getResolveClusterInfo().keySet());
+        assertEquals(Boolean.TRUE, control.getResolveClusterInfo().get(REMOTE_CLUSTER_1).getMatchingIndices());
+
+        var response = client.execute(TransportResolveClusterAction.TYPE, new ResolveClusterActionRequest(cancelled))
+            .actionGet(10, TimeUnit.SECONDS);
+        assertTrue(response.getResolveClusterInfo().isEmpty());
+        assertEquals("{}", Strings.toString(response));
+
+        for (boolean ignoreUnavailable : List.of(false, true)) {
+            var strict = IndicesOptions.fromOptions(ignoreUnavailable, false, true, false);
+            for (String[] expressions : List.of(cancelled, new String[] { "no_matching_cluster*:foo" })) {
+                var request = new ResolveClusterActionRequest(expressions, strict, false, true);
+                expectThrows(
+                    IndexNotFoundException.class,
+                    () -> client.execute(TransportResolveClusterAction.TYPE, request).actionGet(10, TimeUnit.SECONDS)
+                );
+            }
         }
     }
 

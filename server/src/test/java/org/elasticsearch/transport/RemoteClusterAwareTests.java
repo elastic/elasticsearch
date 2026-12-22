@@ -168,23 +168,12 @@ public class RemoteClusterAwareTests extends ESTestCase {
         );
         assertThat(wildcardExclusionWithNewSyntax, equalTo(wildcardExclusionWithExistingSyntax));
 
-        IllegalArgumentException existingSyntaxIndexExclusionThenClusterExclusion = expectThrows(
-            IllegalArgumentException.class,
-            () -> remoteClusterAware.groupClusterIndices(remoteClusterNames, new String[] { "cluster1:-logs", "-cluster1:*" })
-        );
-        assertThat(
-            existingSyntaxIndexExclusionThenClusterExclusion.getMessage(),
-            containsString("The '-' exclusions in the index expression list excludes all indexes")
-        );
-
-        IllegalArgumentException newSyntaxIndexExclusionThenClusterExclusion = expectThrows(
-            IllegalArgumentException.class,
-            () -> remoteClusterAware.groupClusterIndices(remoteClusterNames, new String[] { "-cluster1:logs", "-cluster1:*" })
-        );
-        assertThat(
-            newSyntaxIndexExclusionThenClusterExclusion.getMessage(),
-            containsString("The '-' exclusions in the index expression list excludes all indexes")
-        );
+        for (String indexExclusion : List.of("cluster1:-logs", "-cluster1:logs")) {
+            assertEquals(
+                Map.of(),
+                remoteClusterAware.groupClusterIndices(remoteClusterNames, new String[] { indexExclusion, "-cluster1:*" })
+            );
+        }
     }
 
     private static <T extends Throwable> void mustThrowException(String[] requestIndices, Class<T> expectedType, String expectedMessage) {
@@ -210,13 +199,38 @@ public class RemoteClusterAwareTests extends ESTestCase {
             IllegalArgumentException.class,
             "not included in the list of clusters to be included"
         );
-        // Excluded all clusters
         mustThrowException(
-            new String[] { "*:index1", "-some*:*", "-cluster*:*" },
+            new String[] { "cluster1:logs", "-cluster1:*::data" },
             IllegalArgumentException.class,
-            "The '-' exclusions in the index expression list excludes all indexes"
+            "must not specify a selector"
         );
+        // An intermediate empty result must not hide a later invalid exclusion.
+        mustThrowException(
+            new String[] { "cluster1:logs", "-cluster1:*", "-cluster2:*" },
+            IllegalArgumentException.class,
+            "not included in the list of clusters to be included"
+        );
+    }
 
+    public void testGroupClusterIndicesAllRemoteExcluded() {
+        RemoteClusterAwareTest remoteClusterAware = new RemoteClusterAwareTest();
+        Set<String> remoteClusterNames = Set.of("cluster1", "cluster2", "some-cluster3");
+        for (String[] expressions : List.of(
+            new String[] { "cluster1:logs", "-cluster1:*" },
+            new String[] { "*:logs", "-some*:*", "-cluster*:*", "-cluster1:*" },
+            new String[] { "missing*:logs" },
+            new String[] { "-missing*:*" }
+        )) {
+            Map<String, List<String>> grouped = remoteClusterAware.groupClusterIndices(remoteClusterNames, expressions);
+            assertEquals(Map.of(), grouped);
+            grouped.put("cluster1", List.of("metrics"));
+            assertEquals(Map.of("cluster1", List.of("metrics")), grouped);
+        }
+
+        assertEquals(
+            Map.of("cluster1", List.of("metrics")),
+            remoteClusterAware.groupClusterIndices(remoteClusterNames, new String[] { "cluster1:logs", "-cluster1:*", "cluster1:metrics" })
+        );
     }
 
     public void testGroupClusterIndicesOnlyExclusion() {

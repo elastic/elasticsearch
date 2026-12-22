@@ -10,12 +10,17 @@ package org.elasticsearch.xpack.transform.checkpoint;
 import org.apache.lucene.util.SetOnce;
 import org.elasticsearch.ElasticsearchTimeoutException;
 import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.ResolvedIndexExpressions;
 import org.elasticsearch.action.admin.indices.refresh.RefreshRequest;
 import org.elasticsearch.action.admin.indices.stats.IndicesStatsResponse;
 import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.common.Strings;
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.query.QueryBuilders;
+import org.elasticsearch.test.NodeRoles;
+import org.elasticsearch.transport.LinkedProjectConfig.SniffLinkedProjectConfigBuilder;
+import org.elasticsearch.transport.LinkedProjectConfigService;
 import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xpack.core.transform.action.GetCheckpointAction;
 import org.elasticsearch.xpack.transform.TransformSingleNodeTestCase;
@@ -24,6 +29,7 @@ import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
@@ -33,11 +39,18 @@ import static org.hamcrest.Matchers.anEmptyMap;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.startsWith;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 /**
  * Test suite for checkpointing using transform getcheckpoint API
  */
 public class TransformGetCheckpointIT extends TransformSingleNodeTestCase {
+
+    @Override
+    protected Settings nodeSettings() {
+        return NodeRoles.remoteClusterClientNode(super.nodeSettings());
+    }
 
     public void testGetCheckpoint() throws Exception {
         final String indexNamePrefix = "test_index-";
@@ -174,6 +187,41 @@ public class TransformGetCheckpointIT extends TransformSingleNodeTestCase {
 
         response = client().execute(GetCheckpointAction.INSTANCE, request).get();
         assertThat("Response was: " + response.getCheckpoints(), response.getCheckpoints(), is(anEmptyMap()));
+    }
+
+    public void testGetCheckpointWithNoMatchingRemoteClustersPreservesResolutionMetadata() {
+        String[] indices = { "missing*:index", "-missing*:*" };
+        var request = new GetCheckpointAction.Request(
+            indices,
+            IndicesOptions.LENIENT_EXPAND_OPEN,
+            null,
+            null,
+            TEST_REQUEST_TIMEOUT,
+            null,
+            true
+        );
+        var resolution = ResolvedIndexExpressions.builder();
+        for (String expression : indices) {
+            resolution.addRemoteExpressions(expression, Set.of(expression));
+        }
+        var resolvedExpressions = resolution.build();
+        request.setResolvedIndexExpressions(resolvedExpressions);
+
+        var response = client().execute(GetCheckpointAction.INSTANCE, request).actionGet(TEST_REQUEST_TIMEOUT);
+        assertTrue(response.getCheckpoints().isEmpty());
+        assertEquals(resolvedExpressions, response.resolvedIndexExpressions());
+    }
+
+    public void testResolveClustersWithAllRemotesExcluded() {
+        var linkedProjects = mock(LinkedProjectConfigService.class);
+        when(linkedProjects.getInitialLinkedProjectConfigs()).thenReturn(
+            List.of(new SniffLinkedProjectConfigBuilder("remote").seedNodes(List.of("127.0.0.1:9300")).build())
+        );
+        var resolver = new RemoteClusterResolver(Settings.EMPTY, linkedProjects);
+        var resolved = resolver.resolve("remote:index", "-remote:*");
+        assertEquals(0, resolved.numClusters());
+        assertTrue(resolved.getLocalIndices().isEmpty());
+        assertTrue(resolved.getRemoteIndicesPerClusterAlias().isEmpty());
     }
 
     public void testGetCheckpointTimeoutExceeded() throws Exception {

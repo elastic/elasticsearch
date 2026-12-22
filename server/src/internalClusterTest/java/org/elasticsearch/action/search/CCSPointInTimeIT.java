@@ -487,6 +487,32 @@ public class CCSPointInTimeIT extends AbstractMultiClustersTestCase {
         }
     }
 
+    public void testOpenPITWithAllRequestedClustersExcluded() {
+        var localClient = client(LOCAL_CLUSTER);
+        indexDocs(localClient, "local-pit", 1);
+        indexDocs(client(REMOTE_CLUSTER), "remote-pit", 1);
+        assertResponse(localClient.prepareSearch(), response -> assertHitCount(response, 1));
+
+        for (String[] expressions : List.of(
+            new String[] { "no-local-pit-*" },
+            new String[] { REMOTE_CLUSTER + ":remote-pit", "-" + REMOTE_CLUSTER + ":*" }
+        )) {
+            var request = new OpenPointInTimeRequest(expressions).keepAlive(TimeValue.timeValueMinutes(1));
+            var response = localClient.execute(TransportOpenPointInTimeAction.TYPE, request).actionGet();
+            BytesReference pitId = response.getPointInTimeId();
+            try {
+                assertEquals(0, response.getTotalShards());
+                assertEquals(0, response.getClusters().getTotal());
+                assertNoFailuresAndResponse(localClient.prepareSearch().setPointInTime(new PointInTimeBuilder(pitId)), result -> {
+                    assertHitCount(result, 0);
+                    assertEquals(0, result.getTotalShards());
+                });
+            } finally {
+                closePointInTime(pitId);
+            }
+        }
+    }
+
     private BytesReference openPointInTime(String[] indices, TimeValue keepAlive) {
         OpenPointInTimeRequest request = new OpenPointInTimeRequest(indices).keepAlive(keepAlive);
         final OpenPointInTimeResponse response = client().execute(TransportOpenPointInTimeAction.TYPE, request).actionGet();

@@ -85,9 +85,22 @@ public final class SearchRecoveryWarmingWaitService {
     }
 
     /// Registers the wait of `shard`'s search recovery on warming, arms its timeout, and returns the listener that warming completes.
-    /// `resumeRecoveryListener` is completed once the wait ends, which may be before this returns if the shard is already closed or its
-    /// recovery cancelled. The outcomes are described on [SharedBlobCacheWarmingService#searchRecoveryWarmingListener]; in addition,
-    /// `metricAttributesListener` is completed with the metric attributes of the wait.
+    ///
+    /// Completes `resumeRecoveryListener` when warming finishes, or when the timeout budget is exhausted (whichever comes first). This
+    /// may be before this returns if the shard is already closed or its recovery cancelled. Records [#DURATION_METRIC] with the
+    /// [SearchRecoveryWaitOutcome] that ended the wait: warming completing ([SearchRecoveryWaitOutcome#WARMING_COMPLETE]), the timeout
+    /// elapsing ([SearchRecoveryWaitOutcome#TIMEOUT_NOT_EXTENDED], or [SearchRecoveryWaitOutcome#TIMEOUT] if the wait was extended
+    /// first), or the shard being closed or its recovery cancelled. Whichever happens first wins. A warming failure that beats the
+    /// timeout also records the metric (attributed to [SearchRecoveryWaitOutcome#WARMING_COMPLETE]) and then fails
+    /// `resumeRecoveryListener`. In addition, `metricAttributesListener` is completed with the metric attributes of the wait.
+    ///
+    /// Runs `onRecoveryCancelled` when the wait ends because the recovery was cancelled. The recovery then fails right after the wait
+    /// (see `TransportStatelessUnpromotableRelocationAction`), so the warming it waited on can stop early. It is not run after any other
+    /// outcome: the recovery goes on, and may not check for cancellation again, so a later cancellation must not stop the warming.
+    ///
+    /// `directory` and `bytesToWarm` only feed the timeout log line. The data set size comes from `directory`, not from
+    /// [IndexShard#storeStats], because the latter calls `ensureOpen()` and fails the shard on `IOException`; neither is acceptable
+    /// while logging on a path where the store may already be closing.
     ActionListener<Void> registerRecoveryWait(
         SearchRecoveryTimeout initialPlan,
         Supplier<ClusterState> clusterStateSupplier,

@@ -461,7 +461,8 @@ public class SharedBlobCacheWarmingService {
     private volatile int warmByteRangePerFileConcurrency;
     private final SearchRecoveryTimeoutCalculationService searchRecoveryTimeoutCalculationService;
 
-    /// The waits of search shard recoveries on warming (see [#searchRecoveryWarmingListener]), including which shards are waiting.
+    /// The waits of search shard recoveries on warming (see [SearchRecoveryWarmingWaitService#registerRecoveryWait]), including which
+    /// shards are waiting.
     // package-private for tests
     final SearchRecoveryWarmingWaitService recoveryWaitService;
 
@@ -987,8 +988,8 @@ public class SharedBlobCacheWarmingService {
     /// This indirection is for test purposes (some tests check the listener type or wrap search recovery warming).
     ///
     /// `recoveryCancelled` turns true once the recovery's wait on this warming ended because the recovery was cancelled, which makes
-    /// the warming stop early (see [#searchRecoveryWarmingListener]). It is passed down rather than looked up by shard so that it
-    /// lives exactly as long as the warming it stops.
+    /// the warming stop early (see [SearchRecoveryWarmingWaitService#registerRecoveryWait]). It is passed down rather than looked up by
+    /// shard so that it lives exactly as long as the warming it stops.
     protected void warmSearchCacheAndTimeIt(
         IndexShard indexShard,
         StatelessCompoundCommit commit,
@@ -1198,46 +1199,6 @@ public class SharedBlobCacheWarmingService {
     // Visible for testing
     protected static long totalBytesToWarm(@Nullable Map<BccBlob, WarmTarget> endTargetsToWarm) {
         return endTargetsToWarm == null ? 0L : endTargetsToWarm.values().stream().mapToLong(WarmTarget::endOffset).sum();
-    }
-
-    /**
-     * Completes {@code resumeRecoveryListener} when warming finishes, or when the timeout budget is exhausted (whichever comes first).
-     * Records {@link SearchRecoveryWarmingWaitService#DURATION_METRIC} with the {@link SearchRecoveryWaitOutcome}
-     * that ended the wait: warming completing ({@link SearchRecoveryWaitOutcome#WARMING_COMPLETE}), the timeout elapsing
-     * ({@link SearchRecoveryWaitOutcome#TIMEOUT_NOT_EXTENDED}, or {@link SearchRecoveryWaitOutcome#TIMEOUT} if the wait was extended
-     * first), or the shard being closed or its recovery cancelled. Whichever happens first wins. A warming failure that beats the
-     * timeout also records the metric (attributed to {@link SearchRecoveryWaitOutcome#WARMING_COMPLETE}) and then fails
-     * {@code resumeRecoveryListener}.
-     *
-     * <p>
-     * Runs {@code onRecoveryCancelled} when the wait ends because the recovery was cancelled. The recovery then fails right after the
-     * wait (see {@code TransportStatelessUnpromotableRelocationAction}), so the warming it waited on can stop early. It is not run after
-     * any other outcome: the recovery goes on, and may not check for cancellation again, so a later cancellation must not stop the warming.
-     *
-     * <p>
-     * {@code directory} and {@code bytesToWarm} only feed the timeout log line. The data set size comes from {@code directory}, not from
-     * {@link IndexShard#storeStats}, because the latter calls {@code ensureOpen()} and fails the shard on {@link IOException}; neither is
-     * acceptable while logging on a path where the store may already be closing.
-     */
-    public ActionListener<Void> searchRecoveryWarmingListener(
-        SearchRecoveryTimeout initialPlan,
-        Supplier<ClusterState> clusterStateSupplier,
-        IndexShard indexShard,
-        BlobStoreCacheDirectory directory,
-        long bytesToWarm,
-        Runnable onRecoveryCancelled,
-        ActionListener<Void> resumeRecoveryListener
-    ) {
-        return recoveryWaitService.registerRecoveryWait(
-            initialPlan,
-            clusterStateSupplier,
-            indexShard,
-            directory,
-            bytesToWarm,
-            ActionListener.noop(),
-            onRecoveryCancelled,
-            resumeRecoveryListener
-        );
     }
 
     /// Ends the wait of the shard's search recovery on warming, if it is waiting, because the shard is closing. The recovery holds the

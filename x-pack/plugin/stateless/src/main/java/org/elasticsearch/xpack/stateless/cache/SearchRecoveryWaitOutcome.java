@@ -16,7 +16,7 @@ import org.elasticsearch.index.shard.IndexShardState;
 public enum SearchRecoveryWaitOutcome {
     /** {@link SearchRecoveryTimeout#awaitWarming()} was {@code false}: recovery never waited, warming ran fire-and-forget. */
     NO_WAIT,
-    /** The initial timeout scheduled by {@link SharedBlobCacheWarmingService#searchRecoveryWarmingListener} elapsed before warming
+    /** The initial timeout scheduled by {@link SearchRecoveryWarmingWaitService#registerRecoveryWait} elapsed before warming
      * finished and re-evaluation did not extend it. Warming continues alongside recovery.
      **/
     TIMEOUT_NOT_EXTENDED,

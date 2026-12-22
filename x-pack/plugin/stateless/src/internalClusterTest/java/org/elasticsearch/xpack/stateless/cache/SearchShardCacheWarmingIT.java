@@ -103,7 +103,7 @@ public class SearchShardCacheWarmingIT extends AbstractStatelessPluginIntegTestC
 
     /**
      * Same as {@link #searchNodeCacheSettings()} but with a tiny non-relocation recovery warming timeout so the race against
-     * {@link SharedBlobCacheWarmingService#searchRecoveryWarmingListener} reliably completes before warming when prewarm is stalled.
+     * {@link SearchRecoveryWarmingWaitService#registerRecoveryWait} reliably completes before warming when prewarm is stalled.
      */
     private static Settings searchNodeCacheSettingsWithFastNonRelocationWarmingTimeout() {
         return Settings.builder()

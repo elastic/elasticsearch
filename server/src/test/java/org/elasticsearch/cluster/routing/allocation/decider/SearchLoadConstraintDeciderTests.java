@@ -255,10 +255,10 @@ public class SearchLoadConstraintDeciderTests extends ESTestCase {
     public void testCopyEqualToEitherThreshold() {
         final double cpuDemand = randomDoubleBetween(0.2d, 2d, true);
         final double threadDemand = randomDoubleBetween(0.2d, 2d, true);
-        final double projectedCpuUtilization = randomDoubleBetween(0.2d, 0.8d, true);
-        final double projectedThreadUtilization = randomDoubleBetween(0.2d, 0.8d, true);
-        final double cpuCapacity = cpuDemand / projectedCpuUtilization;
-        final double threadBudget = threadDemand / projectedThreadUtilization;
+        final double cpuCapacity = cpuDemand / randomDoubleBetween(0.2d, 0.8d, true);
+        final double threadBudget = threadDemand / randomDoubleBetween(0.2d, 0.8d, true);
+        final double projectedCpuUtilization = cpuDemand / cpuCapacity;
+        final double projectedThreadUtilization = threadDemand / threadBudget;
         final Placement placement = unmeasuredPlacement(1, new SearchCopyDemand(cpuDemand, threadDemand), cpuCapacity, threadBudget);
         final double cpuThresholdAboveTheProjectedUtilization = (projectedCpuUtilization + 1d) / 2d;
         final double threadThresholdAboveTheProjectedUtilization = (projectedThreadUtilization + 1d) / 2d;

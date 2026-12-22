@@ -320,8 +320,9 @@ public class SystemIndexStreamWriter {
 
     /**
      * Changes when a stored stream expires, and nothing else of its metadata, for a read with a {@code keep_alive}. The update has no
-     * upsert and is conditional on the version the caller read, so it neither creates the metadata of a deleted stream nor brings
-     * back a stream that expired since that read.
+     * upsert and is conditional on the version the caller read, so it neither creates the metadata of a deleted stream nor replaces
+     * an expiration time that another write stored since that read, such as the tombstone of a delete. It does not look at the clock:
+     * a stream whose expiration time passed since that read without a write is kept.
      *
      * @param client   scoped to the project that owns the stream and the ESQL origin
      * @param listener gets {@code true} once the expiration time is stored and {@code false} if the stream has no metadata. It fails

@@ -149,8 +149,9 @@ public class TransportEsqlStreamGetResultsAction extends TransportAction<GetStre
             throw new IllegalStateException("[streamListener] is required to read a stream");
         }
         TimeValue keepAlive = request.keepAlive();
-        // the keep-alive counts from here, not from the end of the lookup
-        long nowMillis = threadPool.absoluteTimeInMillis();
+        // the keep-alive counts from here, not from the end of the lookup. Not the clock of the thread pool: it is cached and may lag by
+        // its update interval, so a short keep-alive would end before it started for findStream, which reads the system clock
+        long nowMillis = System.currentTimeMillis();
         Instant expiration = null;
         if (keepAlive != null) {
             // checked before the lookup, so the answer says nothing about the stream
@@ -198,8 +199,11 @@ public class TransportEsqlStreamGetResultsAction extends TransportAction<GetStre
 
     /**
      * Finds the stream as {@link #findStream} does and stores its new expiration time, on the condition that the metadata has not
-     * changed since it was found. After a conflict the stream is looked up again, so a stream that expired or was deleted in
-     * between is not found. Once no retry is left, the conflict is passed on.
+     * changed since it was found. After a conflict the stream is looked up again, so a stream that was deleted or given another
+     * expiration time in between, such as the tombstone of a delete, is checked again. Once no retry is left, the conflict is passed on.
+     * <p>
+     * The condition is on the version, not on the clock: a stream whose expiration time passes between the lookup and the update is
+     * still kept, because the read found it before it expired. Nothing is removed when a stream expires, only by a write.
      */
     private void updateExpiration(
         SystemIndexStreamReader reader,

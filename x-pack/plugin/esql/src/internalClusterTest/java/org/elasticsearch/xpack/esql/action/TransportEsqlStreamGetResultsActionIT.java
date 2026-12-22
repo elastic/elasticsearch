@@ -1087,13 +1087,11 @@ public class TransportEsqlStreamGetResultsActionIT extends AbstractEsqlIntegTest
         return response.getSeqNo();
     }
 
+    /** The keep-alive counts from when the read ran, so not from before {@code start}, which a clock that lags would give. */
     private static void assertExpiresIn(StreamMetadata metadata, TimeValue keepAlive, long start) {
-        long clockLag = TimeValue.timeValueSeconds(30).millis();
         assertThat(
             metadata.expiration().toEpochMilli(),
-            both(greaterThanOrEqualTo(start - clockLag + keepAlive.millis())).and(
-                lessThanOrEqualTo(System.currentTimeMillis() + keepAlive.millis())
-            )
+            both(greaterThanOrEqualTo(start + keepAlive.millis())).and(lessThanOrEqualTo(System.currentTimeMillis() + keepAlive.millis()))
         );
     }
 

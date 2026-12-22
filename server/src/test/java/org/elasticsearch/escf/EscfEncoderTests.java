@@ -323,9 +323,11 @@ public class EscfEncoderTests extends ESTestCase {
         for (boolean allowSimd : new boolean[] { true, false }) {
             try (EscfBatch batch = encode(sources, allowSimd)) {
                 EscfDoubleColumn d = (EscfDoubleColumn) column(batch, "d");
+                EscfDoubleColumn.DoubleCursor spellings = new EscfDoubleColumn.DoubleCursor(d);
                 for (int i = 0; i < docs; i++) {
                     boolean canonical = tokens[i].equals(Double.toString(Double.parseDouble(tokens[i])));
-                    assertEquals(tokens[i], canonical ? null : new BytesRef(tokens[i]), d.lexicalForm(i));
+                    assertTrue(spellings.next());
+                    assertEquals(tokens[i], canonical ? null : new BytesRef(tokens[i]), spellings.lexicalFormBytes(new BytesRef()));
                     assertEquals(tokens[i], d.getStringValue(i).string());
                     assertEquals(sources.get(i).utf8ToString(), rebuildJson(batch, i));
                 }

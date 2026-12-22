@@ -59,7 +59,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Consumer;
-import java.util.stream.Collectors;
 
 /**
  * Time-series aggregation is special because it must be computed per time series, regardless of the grouping keys.
@@ -188,7 +187,7 @@ public final class TranslateTimeSeriesAggregate extends AnalyzerRules.Parameteri
         if (inputAggregate.resolved() == false) {
             return inputAggregate;
         }
-        TimeSeriesAggregate aggregate = replaceSurrogateTimeseriesAggs(inputAggregate);
+        TimeSeriesAggregate aggregate = replaceSurrogateTimeseriesAggs(removeShadowedExpressions(inputAggregate, context));
         Holder<Attribute> tsid = new Holder<>();
         // Only look at the time-series source feeding this aggregate. Do not cross into nested sub-plans
         // (the right-hand side of a join, e.g. an IN-subquery rewritten to a SemiJoin), which carry their
@@ -364,10 +363,6 @@ public final class TranslateTimeSeriesAggregate extends AnalyzerRules.Parameteri
             Alias packedGrouping = PackDims.newPackedGrouping(aggregate.source(), packDims.packed());
             secondPassGroupings.add(packedGrouping);
 
-            // Drop second-pass aggs whose names collide with user groupings before building Aggregate/Project.
-            // PackDims would otherwise emit Project[[alias, grouping]]; optimizer RemoveStatsOverride cannot fix that.
-            shadowAggsOverriddenByGroupings(aggregate, context, secondPassAggs);
-
             var secondPhase = new Aggregate(
                 aggregate.source(),
                 packDims,
@@ -468,26 +463,24 @@ public final class TranslateTimeSeriesAggregate extends AnalyzerRules.Parameteri
         return (Bucket) bucket.replaceChildren(children);
     }
 
-    private static void shadowAggsOverriddenByGroupings(
-        TimeSeriesAggregate inputAggregate,
-        AnalyzerContext context,
-        List<NamedExpression> secondPassAggs
-    ) {
-        var aggsThenGroupings = new ArrayList<NamedExpression>(secondPassAggs.size() + inputAggregate.groupings().size());
-        aggsThenGroupings.addAll(secondPassAggs);
-        for (var g : inputAggregate.groupings()) {
-            aggsThenGroupings.add(Expressions.attribute(g));
+    /**
+     * Applies the same "last one wins" shadowing as {@link RemoveStatsOverride} does for a regular {@code STATS}, with the same warnings.
+     * It has to run here, before the rewrite: the optimizer rule runs too late. The rewrite gives every grouping a first-pass alias
+     * named after it, and {@link Aggregate#output()} keeps only the last attribute of each name, so two groupings with the same name
+     * leave the second pass with a missing reference. The rewrite also ends some plans with a {@link Project} over the groupings and
+     * aggregates, which {@link RemoveStatsOverride} does not touch.
+     * <p>
+     * The aggregates end with an attribute for each grouping, in grouping order. So the last expression of each name is the same in
+     * both lists, and an aggregate alias with the name of a grouping gives way to the grouping.
+     */
+    private static TimeSeriesAggregate removeShadowedExpressions(TimeSeriesAggregate aggregate, AnalyzerContext context) {
+        Consumer<String> warn = context.deferredHeaderWarnings()::add;
+        List<Expression> groupings = RemoveStatsOverride.keepLastNamedExpression(aggregate.groupings(), warn);
+        List<? extends NamedExpression> aggregates = RemoveStatsOverride.keepLastNamedExpression(aggregate.aggregates(), warn);
+        if (groupings == aggregate.groupings() && aggregates == aggregate.aggregates()) {
+            return aggregate;
         }
-
-        List<NamedExpression> unique = RemoveStatsOverride.keepLastNamedExpression(
-            aggsThenGroupings,
-            context.deferredHeaderWarnings()::add
-        );
-
-        Set<NameId> originalAggIds = secondPassAggs.stream().map(NamedExpression::id).collect(Collectors.toUnmodifiableSet());
-
-        secondPassAggs.clear();
-        secondPassAggs.addAll(unique.stream().filter(e -> originalAggIds.contains(e.id())).toList());
+        return aggregate.with(aggregate.child(), groupings, aggregates);
     }
 
     private TimeSeriesAggregate replaceSurrogateTimeseriesAggs(TimeSeriesAggregate aggregate) {

@@ -96,6 +96,7 @@ import org.elasticsearch.xpack.esql.expression.function.scalar.string.ChangeCase
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.Concat;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.StartsWith;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.ToLower;
+import org.elasticsearch.xpack.esql.expression.function.scalar.string.ToUpper;
 import org.elasticsearch.xpack.esql.expression.function.vector.Knn;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.And;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Not;
@@ -7600,11 +7601,6 @@ public class LogicalPlanOptimizerTests extends AbstractLogicalPlanOptimizerTests
     }
 
     /**
-     * Regression for https://github.com/elastic/elasticsearch/issues/153507:
-     * a TS STATS aggregate alias that collides with a grouping key must be shadowed (grouping wins)
-     * when TranslateTimeSeriesAggregate builds the PackDims Project, matching non-TS STATS behavior.
-     */
-    /**
      * Grouping by a non-dimension TEXT field while dropping all aggregates must not change the output type to KEYWORD.
      */
     public void testMetricsTextGroupingKeepsTypeWhenAggregatesDropped() {
@@ -7613,6 +7609,11 @@ public class LogicalPlanOptimizerTests extends AbstractLogicalPlanOptimizerTests
         assertThat(plan.output().stream().map(Attribute::name).toList(), equalTo(List.of("event_log")));
     }
 
+    /**
+     * Regression for https://github.com/elastic/elasticsearch/issues/153507:
+     * a TS STATS aggregate alias that collides with a grouping key must be shadowed (grouping wins)
+     * when TranslateTimeSeriesAggregate builds the PackDims Project, matching non-TS STATS behavior.
+     */
     public void testMetricsAggregateAliasCollidesWithGroupingKey() {
         assumeTrue(
             "Requires fix for TS STATS alias/grouping shadowing",
@@ -7622,6 +7623,80 @@ public class LogicalPlanOptimizerTests extends AbstractLogicalPlanOptimizerTests
 
         assertThat(plan.output().stream().map(Attribute::name).toList(), equalTo(List.of("pod")));
         assertWarnings("Line 1:16: Field 'pod' shadowed by field at line 1:60");
+    }
+
+    /**
+     * Regression for https://github.com/elastic/elasticsearch/issues/171217: the last of two groupings of the same name
+     * wins in TS STATS, as in a regular STATS. Grouping by a dimension used to fail in the optimizer.
+     */
+    public void testMetricsDuplicateGroupingNamesOnDimension() {
+        LogicalPlan plan = planMetricsStatement("TS k8s | STATS m = max(rate(network.total_cost)) BY pod = TO_UPPER(pod), pod");
+
+        assertThat(plan.output().stream().map(Attribute::name).toList(), equalTo(List.of("m", "pod")));
+        assertFalse("the shadowed grouping is gone", containsExpression(plan, ToUpper.class));
+        assertWarnings("Line 1:53: Field 'pod' shadowed by field at line 1:74");
+    }
+
+    /**
+     * The order of the groupings decides which one wins.
+     */
+    public void testMetricsDuplicateGroupingNamesLastWins() {
+        LogicalPlan plan = planMetricsStatement("TS k8s | STATS m = max(rate(network.total_cost)) BY pod, pod = TO_UPPER(pod)");
+
+        assertThat(plan.output().stream().map(Attribute::name).toList(), equalTo(List.of("m", "pod")));
+        assertTrue("the last grouping is kept", containsExpression(plan, ToUpper.class));
+        assertWarnings("Line 1:53: Field 'pod' shadowed by field at line 1:58");
+    }
+
+    /**
+     * Without a dimension grouping the optimizer used to repair the plan, but the analyzer left a missing reference behind.
+     */
+    public void testMetricsDuplicateGroupingNamesOnNonDimension() {
+        LogicalPlan plan = planMetricsStatement(
+            "TS k8s | STATS m = max(rate(network.total_cost)) BY x = TO_UPPER(event), x = TO_LOWER(event)"
+        );
+
+        assertThat(plan.output().stream().map(Attribute::name).toList(), equalTo(List.of("m", "x")));
+        assertFalse("the shadowed grouping is gone", containsExpression(plan, ToUpper.class));
+        assertTrue("the last grouping is kept", containsExpression(plan, ToLower.class));
+        assertWarnings("Line 1:53: Field 'x' shadowed by field at line 1:74");
+    }
+
+    public void testMetricsDuplicateGroupingNamesOnDimensionAndNonDimension() {
+        LogicalPlan plan = planMetricsStatement("TS k8s | STATS m = max(rate(network.total_cost)) BY event = cluster, event, pod");
+
+        assertThat(plan.output().stream().map(Attribute::name).toList(), equalTo(List.of("m", "event", "pod")));
+        assertWarnings("Line 1:53: Field 'event' shadowed by field at line 1:70");
+    }
+
+    public void testMetricsDuplicateGroupingNamesOnUnmappedField() {
+        String mode = randomFrom("nullify", "load");
+        String statement = "SET unmapped_fields=\""
+            + mode
+            + "\"; TS k8s | STATS m = max(rate(network.total_cost)) BY missing = "
+            + "TO_UPPER(missing), missing, cluster";
+        LogicalPlan plan = planMetricsStatement(statement);
+
+        assertThat(plan.output().stream().map(Attribute::name).toList(), equalTo(List.of("m", "missing", "cluster")));
+        assertFalse("the shadowed grouping is gone", containsExpression(plan, ToUpper.class));
+        int column = statement.indexOf("missing =") + 1;
+        int shadowingColumn = statement.indexOf("missing, cluster") + 1;
+        assertWarnings("Line 1:" + column + ": Field 'missing' shadowed by field at line 1:" + shadowingColumn);
+    }
+
+    /**
+     * Analyzes with {@code TestAnalyzer#statement}, which also checks that the analyzed plan is consistent, then optimizes.
+     */
+    private LogicalPlan planMetricsStatement(String statement) {
+        assumeTrue(
+            "Requires fix for TS STATS duplicate grouping names",
+            EsqlCapabilities.Cap.FIX_TS_STATS_DUPLICATE_GROUPING_NAMES.isEnabled()
+        );
+        return logicalOptimizerWithLatestVersion.optimize(metricsAnalyzer().statement(statement));
+    }
+
+    private static boolean containsExpression(LogicalPlan plan, Class<? extends Expression> type) {
+        return plan.anyMatch(p -> p.expressions().stream().anyMatch(e -> e.anyMatch(type::isInstance)));
     }
 
     /**

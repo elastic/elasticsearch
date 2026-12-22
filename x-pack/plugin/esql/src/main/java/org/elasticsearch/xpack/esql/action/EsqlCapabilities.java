@@ -5532,6 +5532,13 @@ public class EsqlCapabilities {
          */
         DROP_NO_FIELDS_WITH_OTHER_COLUMNS,
 
+        /**
+         * {@code TS} {@code STATS} with two groupings of the same name, such as {@code BY pod = TO_UPPER(pod), pod}, keeps the last
+         * one with a shadow warning, like a regular {@code STATS}. It used to fail with "optimized incorrectly".
+         * See <a href="https://github.com/elastic/elasticsearch/issues/171217">#171217</a>.
+         */
+        FIX_TS_STATS_DUPLICATE_GROUPING_NAMES,
+
         // Last capability should still have a comma for fewer merge conflicts when adding new ones :)
         // This comment prevents the semicolon from being on the previous capability when Spotless formats the file.
         ;

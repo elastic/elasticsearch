@@ -79,6 +79,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 import static org.elasticsearch.test.ESIntegTestCase.Scope.TEST;
@@ -87,6 +88,7 @@ import static org.elasticsearch.xpack.core.ClientHelper.ESQL_ORIGIN;
 import static org.elasticsearch.xpack.esql.plugin.TransportReadStreamPagesActionRequestTests.DEFAULT_MAX_BATCH_ROWS;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.INDEX;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_EXPIRATION_TIME_FIELD;
+import static org.hamcrest.Matchers.anyOf;
 import static org.hamcrest.Matchers.both;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.either;
@@ -697,9 +699,10 @@ public class TransportEsqlStreamGetResultsActionIT extends AbstractEsqlIntegTest
             );
         };
         long start = System.currentTimeMillis();
+        AtomicReference<String> error = new AtomicReference<>();
         int status;
         try {
-            status = keepAliveStatus(streamId, "2d");
+            status = keepAliveStatus(streamId, "2d", error::set);
         } finally {
             MetadataUpdates.intercept = null;
         }
@@ -712,6 +715,9 @@ public class TransportEsqlStreamGetResultsActionIT extends AbstractEsqlIntegTest
         } else {
             assertThat(status, equalTo(409));
             assertThat(keepAliveUpdates.get(), equalTo(attempts));
+            // the conflict of the shard names the system index and its sequence numbers
+            assertThat(error.get(), containsString("[keep_alive] of stream [" + streamId + "] was not stored"));
+            assertThat(error.get(), not(anyOf(containsString("version_conflict"), containsString(INDEX), containsString("seqNo"))));
             assertThat("the expiration time of the last other write", after.expiration().toEpochMilli(), equalTo(otherExpiration.get()));
         }
     }
@@ -1096,12 +1102,17 @@ public class TransportEsqlStreamGetResultsActionIT extends AbstractEsqlIntegTest
     }
 
     private int keepAliveStatus(String streamId, String keepAlive) {
+        return keepAliveStatus(streamId, keepAlive, error -> {});
+    }
+
+    private int keepAliveStatus(String streamId, String keepAlive, Consumer<String> onError) {
         Request request = new Request("GET", "/_query/stream/" + streamId);
         request.addParameter("keep_alive", keepAlive);
         request.addParameter("max_rows", "0");
         try {
             return restClient(httpNode).performRequest(request).getStatusLine().getStatusCode();
         } catch (ResponseException e) {
+            onError.accept(e.getMessage());
             return status(e);
         } catch (IOException e) {
             throw new AssertionError(e);

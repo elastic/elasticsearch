@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.plugin;
 
+import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.ResourceNotFoundException;
 import org.elasticsearch.action.ActionListener;
@@ -200,7 +201,8 @@ public class TransportEsqlStreamGetResultsAction extends TransportAction<GetStre
     /**
      * Finds the stream as {@link #findStream} does and stores its new expiration time, on the condition that the metadata has not
      * changed since it was found. After a conflict the stream is looked up again, so a stream that was deleted or given another
-     * expiration time in between, such as the tombstone of a delete, is checked again. Once no retry is left, the conflict is passed on.
+     * expiration time in between, such as the tombstone of a delete, is checked again. Once no retry is left, the read fails with a
+     * {@link RestStatus#CONFLICT} of its own.
      * <p>
      * The condition is on the version, not on the clock: a stream whose expiration time passes between the lookup and the update is
      * still kept, because the read found it before it expired. Nothing is removed when a stream expires, only by a write.
@@ -217,6 +219,15 @@ public class TransportEsqlStreamGetResultsAction extends TransportAction<GetStre
             ActionListener<StreamMetadata> retrying = l.delegateResponse((ll, e) -> {
                 if (ExceptionsHelper.unwrapCause(e) instanceof VersionConflictEngineException && retriesLeft > 0) {
                     ActionListener.run(ll, again -> updateExpiration(reader, storeClient, id, expiration, retriesLeft - 1, again));
+                } else if (ExceptionsHelper.unwrapCause(e) instanceof VersionConflictEngineException) {
+                    // not the conflict of the shard, and not as a cause: it names the system index and its sequence numbers
+                    ll.onFailure(
+                        new ElasticsearchStatusException(
+                            "[keep_alive] of stream [{}] was not stored, other requests kept changing the stream",
+                            RestStatus.CONFLICT,
+                            id
+                        )
+                    );
                 } else if (ExceptionsHelper.status(e) == RestStatus.NOT_FOUND) {
                     // as in findStream: the index may be gone as well
                     ll.onFailure(new ResourceNotFoundException(id));

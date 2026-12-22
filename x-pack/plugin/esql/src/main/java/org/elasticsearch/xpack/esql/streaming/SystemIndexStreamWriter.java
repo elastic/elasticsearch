@@ -89,10 +89,11 @@ public class SystemIndexStreamWriter {
 
     /**
      * Retries of the final status update after a conflict. A read with {@code keep_alive} updates the same document, and a stream whose
-     * final status is not stored stays {@code RUNNING}, so this is far more than the 5 retries async has in {@code updateExpirationTime}.
-     * A retry is a read and a write on the primary, and each conflict needs another update to land between the two.
+     * final status is not stored stays {@code RUNNING}, so this is twice the 5 retries async has in {@code updateExpirationTime}.
+     * A retry is a read and a write on the primary, and each conflict needs another update to land between the two. A final status
+     * that runs out of retries is reported to {@code onFailure}, which logs it.
      */
-    static final int FINAL_STATUS_RETRIES_ON_CONFLICT = 100;
+    static final int FINAL_STATUS_RETRIES_ON_CONFLICT = 10;
 
     private final Client client;
 

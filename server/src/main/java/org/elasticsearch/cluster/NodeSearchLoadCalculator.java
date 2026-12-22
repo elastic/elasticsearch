@@ -37,7 +37,7 @@ public final class NodeSearchLoadCalculator {
 
     /**
      * @param routingNodes          the routing table to sum search copies from
-     * @param nodeSearchCapacities  the node search capacities
+     * @param nodeSearchCapacities  the node search capacities, used to determine utilization
      * @param demandResolver        the search shard demand resolver
      */
     public NodeSearchLoadCalculator(

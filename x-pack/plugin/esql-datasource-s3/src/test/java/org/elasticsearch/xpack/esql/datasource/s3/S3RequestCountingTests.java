@@ -18,10 +18,14 @@ import software.amazon.awssdk.services.s3.model.HeadObjectResponse;
 import software.amazon.awssdk.services.s3.model.NoSuchKeyException;
 import software.amazon.awssdk.services.s3.model.S3Exception;
 
+import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.telemetry.InstrumentType;
 import org.elasticsearch.telemetry.Measurement;
 import org.elasticsearch.telemetry.RecordingMeterRegistry;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.datasources.BudgetedStorageProvider;
+import org.elasticsearch.xpack.esql.datasources.DelegatingStorageProvider;
+import org.elasticsearch.xpack.esql.datasources.FileSplitProvider;
 import org.elasticsearch.xpack.esql.datasources.StorageEntry;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalClientException;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalCredentialsExpiredException;
@@ -30,6 +34,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.ExternalUnavailableException
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObjectMetrics;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
+import org.elasticsearch.xpack.esql.datasources.spi.StorageProvider;
 import org.mockito.ArgumentCaptor;
 
 import java.io.ByteArrayInputStream;
@@ -37,6 +42,8 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.time.Instant;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.mockito.ArgumentMatchers.any;
@@ -602,6 +609,139 @@ public class S3RequestCountingTests extends ESTestCase {
         assertTrue(obj.exists());
         verify(mockS3, times(1)).getObject(any(GetObjectRequest.class));
         verify(mockS3, times(1)).headObject(any(HeadObjectRequest.class));
+    }
+
+    /**
+     * When the range GET probe is throttled (429 or 503), probeObject must fail immediately without issuing
+     * a HeadObject fallback against a store that asked us to back off.
+     */
+    public void testRangeGetThrottlingDoesNotFallBackToHead() {
+        for (int status : new int[] { 503, 429 }) {
+            S3Client client = mock(S3Client.class);
+            when(client.getObject(any(GetObjectRequest.class))).thenThrow(
+                S3Exception.builder().statusCode(status).message("Throttled " + status).build()
+            );
+
+            S3StorageObject obj = new S3StorageObject(client, BUCKET, KEY, PATH);
+            ExternalUnavailableException thrown = expectThrows(ExternalUnavailableException.class, obj::exists);
+            assertTrue("HTTP " + status + " must surface as throttling", thrown.throttling());
+            verify(client, times(1)).getObject(any(GetObjectRequest.class));
+            verify(client, never()).headObject(any(HeadObjectRequest.class));
+        }
+    }
+
+    /**
+     * Sol R5 #1 pin: 3-request {@code exists()} probe ({@code GET 500 -> HEAD 403 -> GET 200}) reserves each
+     * physical dispatch individually via {@link BudgetedStorageProvider}, rejecting the 3rd request pre-dispatch
+     * at cap=2 and succeeding at cap=3.
+     */
+    public void testBudgetedThreeRequestExistsProbeRespectsTightRequestCap() throws IOException {
+        GetObjectResponse resp = GetObjectResponse.builder()
+            .contentRange("bytes 0-0/" + FILE_SIZE)
+            .contentLength(1L)
+            .lastModified(LAST_MODIFIED)
+            .build();
+
+        // Cap = 2: GET (1) + HEAD (2) consume budget; 2nd GET (3) is rejected pre-dispatch!
+        S3Client clientCap2 = mock(S3Client.class);
+        when(clientCap2.getObject(any(GetObjectRequest.class))).thenThrow(
+            S3Exception.builder().statusCode(500).message("Internal Server Error").build()
+        ).thenReturn(new ResponseInputStream<>(resp, AbortableInputStream.create(new ByteArrayInputStream(new byte[] { 0 }))));
+        when(clientCap2.headObject(any(HeadObjectRequest.class))).thenThrow(
+            S3Exception.builder().statusCode(403).message("Access Denied").build()
+        );
+        ProbeGate gateCap2 = new ProbeGate(2);
+        StorageProvider budgetedCap2 = BudgetedStorageProvider.wrap(providerForRawObject(clientCap2), gateCap2);
+        expectThrows(TaskCancelledException.class, () -> budgetedCap2.newObject(PATH).exists());
+        verify(clientCap2, times(1)).getObject(any(GetObjectRequest.class));
+        verify(clientCap2, times(1)).headObject(any(HeadObjectRequest.class));
+        assertEquals(0, gateCap2.inFlight.get());
+        assertEquals(2, gateCap2.committed.get());
+
+        // Cap = 3: all 3 physical probes succeed cleanly.
+        S3Client clientCap3 = mock(S3Client.class);
+        when(clientCap3.getObject(any(GetObjectRequest.class))).thenThrow(
+            S3Exception.builder().statusCode(500).message("Internal Server Error").build()
+        ).thenReturn(new ResponseInputStream<>(resp, AbortableInputStream.create(new ByteArrayInputStream(new byte[] { 0 }))));
+        when(clientCap3.headObject(any(HeadObjectRequest.class))).thenThrow(
+            S3Exception.builder().statusCode(403).message("Access Denied").build()
+        );
+        ProbeGate gateCap3 = new ProbeGate(3);
+        StorageProvider budgetedCap3 = BudgetedStorageProvider.wrap(providerForRawObject(clientCap3), gateCap3);
+        assertTrue(budgetedCap3.newObject(PATH).exists());
+        verify(clientCap3, times(2)).getObject(any(GetObjectRequest.class));
+        verify(clientCap3, times(1)).headObject(any(HeadObjectRequest.class));
+        assertEquals(0, gateCap3.inFlight.get());
+        assertEquals(3, gateCap3.committed.get());
+    }
+
+    private static StorageProvider providerForRawObject(S3Client client) {
+        S3StorageProvider base = S3StorageProvider.forTesting(client, null);
+        return new DelegatingStorageProvider() {
+            @Override
+            protected StorageProvider delegate() {
+                return base;
+            }
+
+            @Override
+            public StorageObject newObject(StoragePath path) {
+                return new S3StorageObject(client, BUCKET, KEY, path);
+            }
+
+            @Override
+            public void close() throws IOException {
+                base.close();
+            }
+        };
+    }
+
+    private static final class ProbeGate implements FileSplitProvider.WarmingGate {
+        private final int maxRequests;
+        private final AtomicInteger reserved = new AtomicInteger();
+        private final AtomicInteger inFlight = new AtomicInteger();
+        private final AtomicInteger committed = new AtomicInteger();
+        private final AtomicBoolean stopped = new AtomicBoolean();
+
+        ProbeGate(int maxRequests) {
+            this.maxRequests = maxRequests;
+        }
+
+        @Override
+        public int maxFooterConcurrency(int defaultConcurrency) {
+            return defaultConcurrency;
+        }
+
+        @Override
+        public synchronized IoReservation tryReserveIo(int requestedRequests, long requestedBytes) {
+            if (stopped.get() || reserved.get() + requestedRequests > maxRequests) {
+                stopped.set(true);
+                return null;
+            }
+            reserved.addAndGet(requestedRequests);
+            inFlight.addAndGet(requestedRequests);
+            AtomicBoolean settled = new AtomicBoolean();
+            return (actualBytes, actualRequests) -> {
+                if (settled.compareAndSet(false, true)) {
+                    synchronized (ProbeGate.this) {
+                        inFlight.addAndGet(-requestedRequests);
+                        int used = (int) actualRequests;
+                        reserved.addAndGet(used - requestedRequests);
+                        committed.addAndGet(used);
+                    }
+                }
+            };
+        }
+
+        @Override
+        public synchronized void recordUnreservedIo(long actualBytes, long actualRequests) {
+            committed.addAndGet((int) actualRequests);
+            reserved.addAndGet((int) actualRequests);
+        }
+
+        @Override
+        public void onThrottled() {
+            stopped.set(true);
+        }
     }
 
     private static long apmBytesReadTotal(RecordingMeterRegistry registry) {

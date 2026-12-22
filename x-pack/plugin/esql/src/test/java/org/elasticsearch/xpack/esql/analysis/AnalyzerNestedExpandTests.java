@@ -23,6 +23,8 @@ import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.common.Failures;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
+import org.elasticsearch.xpack.esql.core.expression.UnsupportedAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
 import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
@@ -53,6 +55,7 @@ import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.nullValue;
 import static org.hamcrest.Matchers.startsWith;
 
 /**
@@ -284,6 +287,94 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
             "FROM ne, (FROM ne_orders) | NESTED_EXPAND items | KEEP items.sku",
             containsString("NESTED_EXPAND requires a mapped nested field, not [items]")
         );
+    }
+
+    /**
+     * A nested field beside a field of an unsupported type and of its name is an unsupported column of nulls that a query can read,
+     * whichever comes first, also after a {@code FORK}: neither holds a value, as a list of structs beside a map does.
+     */
+    public void testUnionOfANestedFieldAndAnUnsupportedFieldIsAnUnsupportedColumn() {
+        TestAnalyzer analyzer = nestedAnalyzer().addIndex(
+            "ne_range",
+            resolution("ne_range", index("ne_range", IndexMode.STANDARD, field("items", "ip_range")))
+        );
+        for (String nested : List.of("FROM ne | KEEP items", "FROM ne | FORK (WHERE true) (WHERE true) | KEEP items")) {
+            for (String query : List.of(
+                "FROM (" + nested + "), (FROM ne_range | KEEP items) | WHERE items IS NULL",
+                "FROM (FROM ne_range | KEEP items), (" + nested + ") | WHERE items IS NULL"
+            )) {
+                Attribute items = analyzer.query(query).output().getFirst();
+                assertThat(query, items.dataType(), equalTo(DataType.UNSUPPORTED));
+                assertThat(query, items.getClass(), equalTo(ReferenceAttribute.class));
+            }
+        }
+    }
+
+    /**
+     * A nested field beside a field whose types conflict across indices keeps the conflict, whichever comes first: the merged column
+     * is the field's, so it reports the indices' types and reading it asks for a cast, as without the nested field. Beside an inner
+     * union whose branches conflict, reading the column fails too.
+     */
+    public void testUnionOfANestedFieldAndAConflictingColumnKeepsTheConflict() {
+        TestAnalyzer analyzer = nestedAnalyzer().addIndex(
+            "ne_mixed",
+            resolution(
+                "ne_mixed",
+                index("ne_mixed_long", IndexMode.STANDARD, field("items", "long")),
+                index("ne_mixed_keyword", IndexMode.STANDARD, field("items", "keyword"))
+            )
+        )
+            .addIndex("ne_long", resolution("ne_long", index("ne_long", IndexMode.STANDARD, field("items", "long"))))
+            .addIndex("ne_keyword", resolution("ne_keyword", index("ne_keyword", IndexMode.STANDARD, field("items", "keyword"))));
+        String alone = "FROM ne_mixed | KEEP items";
+        Attribute conflict = analyzer.query(alone).output().getFirst();
+        for (boolean nestedFirst : new boolean[] { true, false }) {
+            String query = union(nestedFirst, "(FROM ne_mixed | KEEP items)");
+            Attribute items = analyzer.query(query).output().getFirst();
+            assertThat(query, items.getClass(), equalTo(conflict.getClass()));
+            assertThat(query, ((FieldAttribute) items).field(), equalTo(((FieldAttribute) conflict).field()));
+            assertThat(query, readError(analyzer, query), equalTo(readError(analyzer, alone)));
+
+            String innerUnion = union(nestedFirst, "(FROM (FROM ne_long | KEEP items), (FROM ne_keyword | KEEP items) | LIMIT 10)");
+            assertThat(
+                innerUnion,
+                readError(analyzer, innerUnion),
+                containsString("Column [items] has conflicting data types in subqueries")
+            );
+        }
+    }
+
+    private static String union(boolean nestedFirst, String conflicting) {
+        String nested = "(FROM ne | KEEP items)";
+        return "FROM " + (nestedFirst ? nested + ", " + conflicting : conflicting + ", " + nested) + " | KEEP items";
+    }
+
+    /** The error of reading {@code items} after {@code query}, without the positions, which differ between queries. */
+    private static String readError(TestAnalyzer analyzer, String query) {
+        return analyzer.error(query + " | WHERE items IS NULL", containsString("[items]")).replaceAll("\\d+:\\d+", "");
+    }
+
+    /**
+     * A nested field beside a value of its name is a column of conflicting types, between the value and an unsupported column, as the
+     * nested field holds no value; so no cast to the value's type is suggested. A branch without the column takes the value's type.
+     */
+    public void testUnionOfANestedFieldAndAValueConflictsAsAnUnsupportedColumn() {
+        TestAnalyzer analyzer = nestedAnalyzer().addIndex(
+            "ne_long",
+            resolution("ne_long", index("ne_long", IndexMode.STANDARD, field("items", "long")))
+        );
+        for (String query : List.of(
+            "FROM ne, (FROM ne_long | KEEP items) | KEEP items",
+            "FROM (FROM ne_long | KEEP items), (FROM ne | KEEP items) | KEEP items",
+            "FROM ne, (FROM ne_long | KEEP items), (FROM ne_orders | KEEP id) | KEEP items"
+        )) {
+            Attribute items = analyzer.query(query).output().getFirst();
+            assertThat(query, items, instanceOf(UnsupportedAttribute.class));
+            List<String> originalTypes = ((UnsupportedAttribute) items).originalTypes();
+            assertThat(query, originalTypes, hasItems("unsupported", "long"));
+            assertThat(query, originalTypes, not(hasItem("nested")));
+            assertThat(query, DataType.suggestedCastOfTypeNames(originalTypes), nullValue());
+        }
     }
 
     public void testMatchOnKeywordExpandedChildIsAccepted() {
@@ -659,6 +750,21 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
         return EsqlTestUtils.analyzer()
             .addIndex("ne", resolution("ne", nestedIndex()))
             .addIndex("ne_orders", resolution("ne_orders", index("ne_orders", IndexMode.STANDARD, field("id", "keyword"))))
+            .addIndex(
+                "ne_attrs",
+                resolution(
+                    "ne_attrs",
+                    index(
+                        "ne_attrs",
+                        IndexMode.STANDARD,
+                        field("id", "keyword"),
+                        field("items", "nested"),
+                        field("items.attrs", "object"),
+                        field("items.attrs.score", "long"),
+                        field("items.attrs.label", "keyword")
+                    )
+                )
+            )
             .addIndex(
                 "ne_conflict",
                 resolution(

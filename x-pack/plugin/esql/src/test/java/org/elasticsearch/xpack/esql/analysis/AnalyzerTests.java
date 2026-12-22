@@ -32,6 +32,7 @@ import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.VersionMode;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.analysis.rules.ResolveHighlightIndexKey;
+import org.elasticsearch.xpack.esql.approximation.ApproximationSettings;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.AnalyzedTextExpression;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
@@ -154,6 +155,7 @@ import org.elasticsearch.xpack.esql.plan.logical.join.AntiJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.LookupJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.MarkJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.SemiJoin;
+import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 import org.elasticsearch.xpack.esql.session.Configuration;
 import org.elasticsearch.xpack.esql.session.ConfigurationBuilder;
 import org.elasticsearch.xpack.esql.session.ExemplarsSettings;
@@ -1506,6 +1508,17 @@ public class AnalyzerTests extends AnalyzerTestCase {
         }
     }
 
+    public void testImplicitLimitOnDescribeWithApproximation() {
+        String query = "from test | stats c = count() | describe";
+        var analyzer = basic().configuration(
+            configuration(query).withSetting(QuerySettings.APPROXIMATION, new ApproximationSettings(10000, 0.9))
+        );
+        var limit = as(analyzer.query(query), Limit.class);
+        // c, its confidence interval and whether it is certified
+        assertThat(as(limit.limit(), Literal.class).value(), equalTo(3));
+        assertThat(as(limit.child(), LocalRelation.class).supplier().get().getPositionCount(), equalTo(3));
+    }
+
     public void testImplicitLimitAfterDescribeAddingRows() {
         for (String query : List.of("from test | describe | mv_expand unit", "from test | describe | stats c = count(*) by unit")) {
             var limit = as(basic().query(query), Limit.class);
@@ -1513,12 +1526,23 @@ public class AnalyzerTests extends AnalyzerTestCase {
         }
     }
 
-    public void testImplicitMaxLimitAfterDescribeAndLimit() {
+    /**
+     * The implicit limit of DESCRIBE goes above the user's LIMIT, which stays, also when streaming with no other implicit limit.
+     */
+    public void testImplicitLimitOnDescribeAndLimit() {
+        int columns = basic().query("from test | limit 0").output().size();
         for (int explicit : List.of(1, MAX_LIMIT + 1)) {
-            var limit = as(basic().query("from test | describe | sort name | limit " + explicit), Limit.class);
-            assertThat(as(limit.limit(), Literal.class).value(), equalTo(MAX_LIMIT));
-            limit = as(limit.child(), Limit.class);
-            assertThat(as(limit.limit(), Literal.class).value(), equalTo(explicit));
+            for (String query : List.of(
+                "from test | describe | limit " + explicit,
+                "from test | describe | sort name | limit " + explicit
+            )) {
+                for (TestAnalyzer analyzer : List.of(basic(), withUnlimitedResults(basic(), query))) {
+                    var limit = as(analyzer.query(query), Limit.class);
+                    assertThat(query, as(limit.limit(), Literal.class).value(), equalTo(columns));
+                    limit = as(limit.child(), Limit.class);
+                    assertThat(query, as(limit.limit(), Literal.class).value(), equalTo(explicit));
+                }
+            }
         }
     }
 
@@ -6794,7 +6818,6 @@ public class AnalyzerTests extends AnalyzerTestCase {
      * so a name in it is a column of the input, also when the grouping has that name, and whatever the type of the grouping.
      */
     public void testInlineStatsGroupingWithTheNameOfAColumnItReads() {
-        assumeTrue("INLINE STATS required", EsqlCapabilities.Cap.INLINE_STATS.isEnabled());
         for (String grouping : List.of(
             "emp_no = emp_no + 1",
             "first_name = LENGTH(first_name)",
@@ -6820,7 +6843,6 @@ public class AnalyzerTests extends AnalyzerTestCase {
      * needs the grouping, and its copy in the aggregates, to be resolved.
      */
     public void testInlineStatsGroupingWithTheNameOfAColumnItReadsInBranches() {
-        assumeTrue("INLINE STATS required", EsqlCapabilities.Cap.INLINE_STATS.isEnabled());
         String inlineStats = "INLINE STATS c = COUNT(*) BY first_name = LENGTH(first_name)";
         for (String query : List.of(
             "FROM test | FORK (WHERE emp_no > 10020 | " + inlineStats + ") (WHERE emp_no <= 10003 | " + inlineStats + ")",
@@ -6843,7 +6865,6 @@ public class AnalyzerTests extends AnalyzerTestCase {
      * INLINE STATS like it does for STATS.
      */
     public void testForkBranchWithGroupingOfAnotherTypeThanTheColumnOfItsName() {
-        assumeTrue("INLINE STATS required", EsqlCapabilities.Cap.INLINE_STATS.isEnabled());
         for (String command : List.of("STATS", "INLINE STATS")) {
             defaultMapping().error(
                 "FROM test | FORK (WHERE emp_no > 10020 | "

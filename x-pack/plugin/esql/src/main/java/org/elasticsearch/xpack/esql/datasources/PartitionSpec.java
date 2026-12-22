@@ -1164,7 +1164,7 @@ public final class PartitionSpec {
             if (entry.getValue().isEmpty()) {
                 continue;
             }
-            projected.add(new PartitionFilterHint(entry.getKey(), Operator.IN, List.copyOf(entry.getValue())));
+            projected.add(PartitionFilterHint.specProjected(entry.getKey(), Operator.IN, List.copyOf(entry.getValue())));
             emittedYearIn = true;
         }
         List<PartitionFilterHint> listing = emittedYearIn ? dropTemporalSourceHints(projected) : projected;

@@ -2448,7 +2448,8 @@ setup:
   - match: { values.0: [7] }
   - match: { values.1: [null] }
   - do:
-      catch: '/NESTED_EXPAND requires a mapped nested field, not \[x\]/'
+      # an older coordinating node names the two mappings instead
+      catch: '/NESTED_EXPAND (requires a mapped nested field, not \[x\]|cannot read \[x\]: \[x\] is \[nested\] in)/'
       esql.query:
         body:
           query: 'FROM ne_long, ne_nested_x | NESTED_EXPAND x'

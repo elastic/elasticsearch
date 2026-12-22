@@ -416,8 +416,7 @@ public final class SearchHit implements Writeable, ToXContentObject, RefCounted 
     }
 
     /**
-     * Returns bytes reference, also uncompress the source if needed. A compressed source is replaced by its uncompressed copy, and the
-     * reference to the compressed one is released.
+     * Returns bytes reference, also uncompress the source if needed.
      */
     public BytesReference getSourceRef() {
         assert hasReferences();
@@ -429,8 +428,7 @@ public final class SearchHit implements Writeable, ToXContentObject, RefCounted 
             final BytesReference compressed = this.source;
             this.source = CompressorFactory.uncompressIfNeeded(compressed);
             if (this.source != compressed && compressed instanceof RefCounted releasable) {
-                // The uncompressed copy doesn't depend on the compressed bytes, which would otherwise keep their buffer until the JVM drops
-                // it.
+                // The uncompressed copy doesn't depend on the compressed bytes so release the reference
                 releasable.decRef();
             }
             return this.source;

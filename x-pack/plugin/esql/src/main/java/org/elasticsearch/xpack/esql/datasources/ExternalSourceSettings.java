@@ -888,6 +888,17 @@ public final class ExternalSourceSettings {
         Setting.Property.Dynamic
     );
 
+    /**
+     * Enables parallel key-range splitting for large flat object-store listings on the async rail.
+     * Dynamic so a cluster can toggle it without restart.
+     */
+    public static final Setting<Boolean> KEY_RANGE_SPLIT_ENABLED = Setting.boolSetting(
+        "esql.external.listing.key_range_split.enabled",
+        false,
+        Setting.Property.NodeScope,
+        Setting.Property.Dynamic
+    );
+
     public static List<Setting<?>> settings() {
         return List.of(
             MAX_CONCURRENT_REQUESTS,
@@ -900,6 +911,7 @@ public final class ExternalSourceSettings {
             MAX_LISTED_OBJECTS,
             MAX_DIRECTORY_LISTINGS,
             MAX_GLOB_EXPANSION,
+            KEY_RANGE_SPLIT_ENABLED,
             MAX_DECOMPRESSION_RATIO,
             MAX_DECOMPRESSION_RATIO_ZSTD,
             SCHEMA_MAX_FIELDS,

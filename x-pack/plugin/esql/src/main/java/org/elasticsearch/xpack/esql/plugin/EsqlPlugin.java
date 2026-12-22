@@ -610,6 +610,7 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
         AtomicInteger maxGlobExpansion = new AtomicInteger();
         AtomicInteger maxListedObjects = new AtomicInteger();
         AtomicInteger maxDirectoryListings = new AtomicInteger();
+        AtomicBoolean keyRangeSplitEnabled = new AtomicBoolean();
         var clusterSettings = services.clusterService().getClusterSettings();
         // initializeAndWatchIfRegistered seeds from node settings when federation is unregistered (the keys
         // are not in ClusterSettings then) and watches cluster state when they are. Resolution and split discovery
@@ -619,6 +620,7 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
         clusterSettings.initializeAndWatchIfRegistered(ExternalSourceSettings.MAX_GLOB_EXPANSION, maxGlobExpansion::set);
         clusterSettings.initializeAndWatchIfRegistered(ExternalSourceSettings.MAX_LISTED_OBJECTS, maxListedObjects::set);
         clusterSettings.initializeAndWatchIfRegistered(ExternalSourceSettings.MAX_DIRECTORY_LISTINGS, maxDirectoryListings::set);
+        clusterSettings.initializeAndWatchIfRegistered(ExternalSourceSettings.KEY_RANGE_SPLIT_ENABLED, keyRangeSplitEnabled::set);
         clusterSettings.initializeAndWatch(SHUTDOWN_ADMISSION_GATE_ENABLED, enabled -> shutdownAdmissionGateEnabled = enabled);
         if (federationRegistered) {
             clusterSettings.addSettingsUpdateConsumer(ExternalSourceCacheSettings.CACHE_ENABLED, cacheService::setEnabled);
@@ -633,7 +635,8 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
             maxDiscoveredFiles::get,
             maxGlobExpansion::get,
             maxListedObjects::get,
-            maxDirectoryListings::get
+            maxDirectoryListings::get,
+            keyRangeSplitEnabled::get
         );
 
         // Create DataSourceModule with all discovered plugins.

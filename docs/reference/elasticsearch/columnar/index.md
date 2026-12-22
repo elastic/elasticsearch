@@ -95,7 +95,7 @@ PUT _component_template/logs@custom
 }
 ```
 
-By default, all data streams matching with `logs-*-*` use `logsdb`, but with the custom component template in place, all data streams matching with `logs-*-*` will use `logsdb_columnar`.
+By default, all data streams matching with `logs-*-*` use `logsdb`, but with the custom component template in place, all data streams matching with `logs-*-*` will use `logsdb_columnar`. To move existing `logsdb` data streams, refer to [Migrate from logsdb to logsdb_columnar](/reference/elasticsearch/columnar/migrate-from-logsdb.md).
 
 Or set it directly at index creation:
 
@@ -342,7 +342,7 @@ Both `logsdb` and the columnar modes default to synthetic `_source`, but they ma
 
 `logsdb` achieves its higher fidelity by defaulting [`index.mapping.synthetic_source_keep`](/reference/elasticsearch/mapping-reference/mapping-source-field.md#synthetic-source-keep) to `arrays` and by retaining the parts of a document that synthetic source can't otherwise reconstruct, at the cost of extra storage. Columnar modes trade that fidelity for a smaller storage footprint and improved indexing throughput.
 
-If a consumer of your data depends on an object array being returned faithfully, map that field as [`nested`](/reference/elasticsearch/mapping-reference/nested.md) before migrating to a columnar mode.
+If a consumer of your data depends on an object array being returned faithfully, map that field as [`nested`](/reference/elasticsearch/mapping-reference/nested.md) before migrating to a columnar mode. For the full checklist, refer to [Migrate from logsdb to logsdb_columnar](/reference/elasticsearch/columnar/migrate-from-logsdb.md).
 
 ## Searching text fields that are not indexed [columnar-text-not-indexed]
 ```yaml {applies_to}

@@ -51,6 +51,8 @@ toc:
   - file: roles.md
   - file: security-privileges.md
   - file: columnar/index.md
+    children:
+      - file: columnar/migrate-from-logsdb.md
   - file: index-settings/index.md
     children:
         - file: index-settings/serverless.md

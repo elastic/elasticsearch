@@ -198,6 +198,47 @@ public class DecisionOperatorTests extends InferenceOperatorTestCase<DecisionRes
         }
     }
 
+    public void testMultivaluedAndNullInputFieldsInTheJson() {
+        Queue<String> sent = new ConcurrentLinkedQueue<>();
+        InferenceService service = mockedInferenceService(inputs -> {
+            sent.addAll(inputs);
+            return false;
+        }, new RuntimeException("unexpected"), null);
+
+        DriverContext driverContext = driverContext();
+        BytesRefBlock first;
+        BytesRefBlock second;
+        try (
+            var firstBuilder = driverContext.blockFactory().newBytesRefBlockBuilder(3);
+            var secondBuilder = driverContext.blockFactory().newBytesRefBlockBuilder(3)
+        ) {
+            firstBuilder.appendBytesRef(new BytesRef("a")).appendNull().appendNull();
+            secondBuilder.beginPositionEntry()
+                .appendBytesRef(new BytesRef("x"))
+                .appendBytesRef(new BytesRef("y"))
+                .endPositionEntry()
+                .appendBytesRef(new BytesRef("z"))
+                .appendNull();
+            first = firstBuilder.build();
+            second = secondBuilder.build();
+        }
+        List<Page> results = new TestDriverRunner().builder(driverContext)
+            .input(new Page(first, second))
+            .run(factory(service, List.of(0, 1)));
+        try {
+            assertThat(results.stream().mapToInt(Page::getPositionCount).sum(), equalTo(3));
+            List<Map<String, Object>> objects = sent.stream()
+                .map(json -> XContentHelper.convertToMap(XContentType.JSON.xContent(), json, true))
+                .toList();
+            Map<String, Object> withNull = new LinkedHashMap<>();
+            withNull.put("f0", null);
+            withNull.put("f1", "z");
+            assertThat(objects, containsInAnyOrder(Map.of("f0", "a", "f1", "x\ny"), withNull));
+        } finally {
+            results.forEach(Page::releaseBlocks);
+        }
+    }
+
     public void testFailedRequestGivesNullAnswers() {
         inputChannel = 0;
         Predicate<String> failed = text -> text.startsWith("fail");

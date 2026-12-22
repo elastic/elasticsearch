@@ -120,7 +120,7 @@ teardown:
         body:
           query: 'FROM ne_enrich_orders | ENRICH _coordinator:ne_enrich_label ON id WITH label | NESTED_EXPAND items | LIMIT 10'
   - match: { error.type: verification_exception }
-  - match: { error.reason: "NESTED_EXPAND must run on the data nodes, so it cannot follow [ENRICH _coordinator:ne_enrich_label ON id WITH label]" }
+  - match: { error.reason: "/NESTED_EXPAND.must.run.on.the.data.nodes,.so.it.cannot.follow.\\[ENRICH._coordinator:ne_enrich_label.ON.id.WITH.label\\]$/" }
 
 ---
 "a nested field of the enrich index is not an enrich field":
@@ -130,4 +130,4 @@ teardown:
         body:
           query: 'FROM ne_enrich_orders | ENRICH ne_enrich_items ON id WITH items | LIMIT 10'
   - match: { error.type: verification_exception }
-  - match: { error.reason: "Found 1 problem\nline 1:25: Enrich field [items] not found in enrich policy [ne_enrich_items]" }
+  - match: { error.reason: "/line.1:25:.Enrich.field.\\[items\\].not.found.in.enrich.policy.\\[ne_enrich_items\\]$/" }

@@ -66,8 +66,6 @@ public abstract sealed class RoutingAllocation permits ImmutableRoutingAllocatio
     // Lazily populated; MutableRoutingAllocation invalidates entries when shard state changes.
     final Map<String, Double> nodeMaxShardWriteLoadProportionCache = new ConcurrentHashMap<>();
 
-    // Lazily populated from the original per-shard demand and number_of_replicas.
-    // This cache is never invalidated since a replacement ClusterInfo does not change the number of replicas for a shard.
     private final SearchCopyDemandResolver searchCopyDemandResolver;
 
     private Map<ShardId, Set<String>> ignoredShardToNodes = null;

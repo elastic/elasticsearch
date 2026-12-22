@@ -25,9 +25,6 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 public final class SearchCopyDemandResolver {
 
-    /** A zero demand search load returned when the index in question is gone, or has no replicas */
-    private static final SearchCopyDemand NO_DEMAND = new SearchCopyDemand(0d, 0d);
-
     final Map<ShardId, SearchCopyDemand> perReplicaDemands = new ConcurrentHashMap<>();
 
     private final Metadata metadata;
@@ -65,13 +62,9 @@ public final class SearchCopyDemandResolver {
      * An index that is gone, or whose {@code number_of_replicas} is below one, returns {@link #NO_DEMAND}.
      */
     public SearchCopyDemand perReplicaDemand(ShardId shardId) {
-        final SearchCopyDemand cached = perReplicaDemands.get(shardId);
-        if (cached != null) {
-            return cached;
-        }
         return perReplicaDemands.computeIfAbsent(
             shardId,
-            (id) -> SearchCopyDemand.perReplicaDemand(metadata, clusterInfo.getPerShardDemands(), shardId)
+            (id) -> SearchCopyDemand.perReplicaDemand(metadata, clusterInfo.getPerShardDemands(), id)
         );
     }
 }

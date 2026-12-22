@@ -26,6 +26,7 @@ import org.apache.lucene.store.IOContext;
 import org.apache.lucene.store.IndexOutput;
 import org.apache.lucene.util.Bits;
 import org.apache.lucene.util.BytesRef;
+import org.apache.lucene.util.FixedBitSet;
 import org.apache.lucene.util.IOSupplier;
 import org.apache.lucene.util.IOUtils;
 import org.elasticsearch.columnar.numeric.ColumnarNumericBinaryDocValues;
@@ -289,7 +290,10 @@ final class ColumNARDocValuesConsumer extends DocValuesConsumer {
 
     /** Where a merged column's terms came from, and what they were. */
     record MergedVocabulary(Source source, Vocabulary.Terms terms) {
-        /** The ways of knowing a merged column's terms, in the order they are tried. */
+        /**
+         * The ways of knowing a merged column's terms, in the order they are tried. A deletion that may have
+         * removed a term skips straight to {@link #SURVEY}.
+         */
         enum Source {
             /** Taken from the segments' own dictionaries, which name every value between them. */
             DICTIONARY_UNION,
@@ -298,8 +302,8 @@ final class ColumNARDocValuesConsumer extends DocValuesConsumer {
             /** No dictionary kept, either because the segments' records rule one out or because they cannot
              * show one, which at equal caps is as much as the values would show. */
             SUMMARY_REFUSAL,
-            /** The records cannot speak: a deletion, a segment without one, or a cap tighter than the
-             * dictionary's. The merged values are surveyed as a flush surveys them. */
+            /** The records cannot speak: a deletion that may have removed a term, a segment without a summary, or a
+             * cap tighter than the dictionary's. The merged values are surveyed as a flush surveys them. */
             SURVEY
         }
     }
@@ -309,10 +313,11 @@ final class ColumNARDocValuesConsumer extends DocValuesConsumer {
     /**
      * How a merged column's vocabulary is settled, without reading a value where that is possible.
      *
-     * <p>Tried in order: the union of the segments' own dictionaries, which names every value between them;
+     * <p>Deletions in an input holding the field force the values, since the records still name deleted values.
+     * Otherwise, tried in order: the union of the segments' own dictionaries, which names every value between them;
      * what the segments summarised, whose summed counts can prove a dictionary worth keeping and whose best
      * coverage can prove none is, and which decides the layout either way while it was allowed the
-     * dictionary's bytes; and the values, where deletions, a missing summary or a tighter cap leave the
+     * dictionary's bytes; and the values, where a missing summary or a tighter cap leave the
      * records unable to speak.
      */
     MergedVocabulary mergedVocabulary(
@@ -324,35 +329,55 @@ final class ColumNARDocValuesConsumer extends DocValuesConsumer {
         if (dictionaryPolicy.enabled() == false) {
             return SURVEYED;
         }
-        final List<StringColumnReader> inputColumns = inputColumns(field, mergeState);
-        if (inputColumns == null) {
+        final List<MergeInput> inputs = mergeInputs(field, mergeState);
+        if (inputs == null) {
             return SURVEYED;
         }
-        return vocabularyFrom(inputColumns, hasDeletions(mergeState), dictionaryPolicy, summaryPolicy);
+        return vocabularyFrom(inputs, dictionaryPolicy, summaryPolicy);
     }
 
     /**
-     * The same decision over columns already opened, so which way it went can be established without a merge
-     * in flight.
+     * One input segment's part in a merge of a field.
      *
-     * @param inputColumns the columns the merge reads, each one this codec wrote
-     * @param hasDeletions whether any input still carries deleted documents
+     * @param column       the segment's column for the field, or null when the segment holds none
+     * @param hasDeletions whether the segment carries deleted documents
      */
-    static MergedVocabulary vocabularyFrom(
-        List<StringColumnReader> inputColumns,
-        boolean hasDeletions,
-        DictionaryPolicy dictionaryPolicy,
-        SummaryPolicy summaryPolicy
-    ) throws IOException {
+    record MergeInput(StringColumnReader column, boolean hasDeletions) {
+        /**
+         * Whether the segment holds values for the field. One that does not must not shape the merged column, and
+         * its deletions cannot have removed a term.
+         */
+        boolean contributes() {
+            return column != null && column.numValues() > 0;
+        }
+    }
+
+    /**
+     * The same decision over inputs already opened, so which way it went can be established without a merge in
+     * flight. Only inputs holding values for the field are read or have their deletions counted.
+     *
+     * @param inputs each input segment of the merge, each column in them one this codec wrote
+     */
+    static MergedVocabulary vocabularyFrom(List<MergeInput> inputs, DictionaryPolicy dictionaryPolicy, SummaryPolicy summaryPolicy)
+        throws IOException {
+        final List<StringColumnReader> inputColumns = new ArrayList<>(inputs.size());
+        boolean hasDeletions = false;
+        for (MergeInput input : inputs) {
+            if (input.contributes()) {
+                inputColumns.add(input.column());
+                // NOTE: only an input holding the field can have deleted one of its terms. Counting the rest would send
+                // nearly every merge in an updating index to the values.
+                hasDeletions |= input.hasDeletions();
+            }
+        }
+        // NOTE: asked before anything is read. Dictionaries and summaries still name deleted values, so reusing
+        // them would keep a dead term alive forever; surveying the live values drops it.
+        if (hasDeletions) {
+            return SURVEYED;
+        }
         final Vocabulary.Terms union = unionOfDictionaries(inputColumns, dictionaryPolicy);
         if (union != null) {
             return new MergedVocabulary(MergedVocabulary.Source.DICTIONARY_UNION, union);
-        }
-        // NOTE: asked before the summaries are opened. A deleted value is still counted in what its segment
-        // summarised, so nothing read here could be used, and reading it would allocate every term only to
-        // throw the lot away.
-        if (hasDeletions) {
-            return SURVEYED;
         }
         final SummaryMerger.Decision decision = readSummaries(inputColumns, dictionaryPolicy, summaryPolicy).decide(true);
         return switch (decision.outcome()) {
@@ -363,32 +388,46 @@ final class ColumNARDocValuesConsumer extends DocValuesConsumer {
     }
 
     /**
-     * The columns the inputs hold for {@code field}, skipping segments the field never appeared in, or null
-     * where any input is not a column this codec wrote and so describes nothing a merge can reuse.
+     * Whether a segment's live documents leave out at least one of its {@code maxDoc} documents. A segment with a live
+     * set is not necessarily one with deletions: a soft-deletes retention policy hands a merge a live set with the
+     * retained documents turned back on, which can leave every bit set.
      */
-    private static List<StringColumnReader> inputColumns(FieldInfo field, MergeState mergeState) throws IOException {
-        final List<StringColumnReader> columns = new ArrayList<>(mergeState.docValuesProducers.length);
-        for (int i = 0; i < mergeState.docValuesProducers.length; i++) {
-            final DocValuesProducer producer = mergeState.docValuesProducers[i];
-            if (producer == null) {
-                continue;
+    static boolean deletesAny(Bits liveDocs, int maxDoc) {
+        if (liveDocs == null) {
+            return false;
+        }
+        if (liveDocs instanceof FixedBitSet fixed) {
+            return fixed.cardinality() < maxDoc;
+        }
+        for (int doc = 0; doc < maxDoc; doc++) {
+            if (liveDocs.get(doc) == false) {
+                return true;
             }
-            final FieldInfo readerField = mergeState.fieldInfos[i].fieldInfo(field.name);
+        }
+        return false;
+    }
+
+    /**
+     * Each input's column for {@code field} (null where the segment lacks it), or null overall where any input
+     * holds a binary column this codec did not write.
+     */
+    private static List<MergeInput> mergeInputs(FieldInfo field, MergeState mergeState) throws IOException {
+        final List<MergeInput> inputs = new ArrayList<>(mergeState.docValuesProducers.length);
+        for (int i = 0; i < mergeState.docValuesProducers.length; i++) {
+            final boolean hasDeletions = deletesAny(mergeState.liveDocs[i], mergeState.maxDocs[i]);
+            final DocValuesProducer producer = mergeState.docValuesProducers[i];
+            final FieldInfo readerField = producer == null ? null : mergeState.fieldInfos[i].fieldInfo(field.name);
             if (readerField == null || readerField.getDocValuesType() != DocValuesType.BINARY) {
+                inputs.add(new MergeInput(null, hasDeletions));
                 continue;
             }
             final BinaryDocValues binary = producer.getBinary(readerField);
             if ((binary instanceof ColumnarStringBinaryDocValues) == false) {
                 return null;
             }
-            final StringColumnReader reader = ((ColumnarStringBinaryDocValues) binary).reader();
-            // A segment the field never appeared in has nothing to contribute and nothing to disagree with;
-            // it must not decide the shape of the merged column.
-            if (reader.numValues() > 0) {
-                columns.add(reader);
-            }
+            inputs.add(new MergeInput(((ColumnarStringBinaryDocValues) binary).reader(), hasDeletions));
         }
-        return columns;
+        return inputs;
     }
 
     /**
@@ -428,9 +467,8 @@ final class ColumNARDocValuesConsumer extends DocValuesConsumer {
         if (union.isEmpty()) {
             return null;
         }
-        // How often each term is used is not recorded in a dictionary column, so the union carries no
-        // counts. It does not need them: it names every value, and a merge of these segments always
-        // prefers it to a survey.
+        // The union carries no counts and needs none: it names every value. It also names deleted ones, so
+        // vocabularyFrom must rule out deletions before asking for it.
         return Vocabulary.known(
             new ArrayList<>(union),
             columnBytes,
@@ -439,15 +477,6 @@ final class ColumNARDocValuesConsumer extends DocValuesConsumer {
             BestCoverage.of(numValues, numValues, dictionaryPolicy.maxBytes()),
             null
         );
-    }
-
-    private static boolean hasDeletions(MergeState mergeState) {
-        for (Bits liveDocs : mergeState.liveDocs) {
-            if (liveDocs != null) {
-                return true;
-            }
-        }
-        return false;
     }
 
     private static SummaryMerger readSummaries(

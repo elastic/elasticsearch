@@ -543,11 +543,6 @@ tests:
   - :server:internalClusterTest
   method: testRandomDirectoryIOExceptions
   issue: https://github.com/elastic/elasticsearch/issues/171247
-- class: org.elasticsearch.xpack.esql.action.ExternalPagedReducerMultiNodeIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: testFirstPageReservationReleasedOnCancelBeforeInitialHandoff
-  issue: https://github.com/elastic/elasticsearch/issues/171379
 - class: org.elasticsearch.xpack.esql.datasources.FileSplitProviderPagedListingTests
   tasks:
   - :x-pack:plugin:esql:test

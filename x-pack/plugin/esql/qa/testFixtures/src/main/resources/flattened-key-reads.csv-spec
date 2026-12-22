@@ -635,3 +635,120 @@ id:keyword | h:keyword
 f1         | a
 f2         | c
 ;
+
+// A branch of a union, a view or a FORK that lacks a column of a sibling answers the name of that column from its own map.
+// [flattened_paths_keyword] has a keyword [attributes.host]; the other branch keeps only the map [attributes].
+
+subqueryAnswersTheColumnOfASiblingFromItsMap
+skip_flattened_rewrite: keyword_also_a_flattened_key
+required_capability: flattened_keys
+required_capability: flattened_key_reads
+required_capability: flattened_key_reads_in_branches
+required_capability: subquery_in_from_command
+
+FROM flattened_paths_keyword, (FROM flattened_paths_mapped | KEEP id, attributes)
+| KEEP id, attributes.host
+| SORT id
+;
+
+id:keyword | attributes.host:keyword
+f1         | a
+f2         | c
+k1         | k
+;
+
+subqueriesAnswerTheColumnOfASiblingFromItsMapAndFilter
+skip_flattened_rewrite: keyword_also_a_flattened_key
+required_capability: flattened_keys
+required_capability: flattened_key_reads
+required_capability: flattened_key_reads_in_branches
+required_capability: subquery_in_from_command
+
+FROM (FROM flattened_paths_mapped | KEEP id, attributes), (FROM flattened_paths_keyword)
+| WHERE attributes.host >= "c"
+| KEEP id, attributes.host
+| SORT id
+;
+
+id:keyword | attributes.host:keyword
+f2         | c
+k1         | k
+;
+
+nullifySubqueryAnswersTheColumnOfASiblingFromItsMap
+skip_flattened_rewrite: keyword_also_a_flattened_key
+required_capability: flattened_keys
+required_capability: flattened_key_reads
+required_capability: flattened_key_reads_in_branches
+required_capability: subquery_in_from_command
+required_capability: optional_fields_nullify_tech_preview
+
+SET unmapped_fields="nullify"\;
+FROM flattened_paths_keyword, (FROM flattened_paths_mapped | KEEP id, attributes)
+| KEEP id, attributes.host
+| SORT id
+;
+
+id:keyword | attributes.host:keyword
+f1         | a
+f2         | c
+k1         | k
+;
+
+loadAllSubqueryAnswersTheColumnOfASiblingFromItsMap
+skip_flattened_rewrite: keyword_also_a_flattened_key
+required_capability: flattened_keys
+required_capability: flattened_key_reads
+required_capability: flattened_key_reads_in_branches
+required_capability: subquery_in_from_command
+required_capability: optional_fields_load_all_v2
+
+SET unmapped_fields="load_all"\;
+FROM flattened_paths_keyword, (FROM flattened_paths_mapped | KEEP id, attributes)
+| KEEP id, attributes.host
+| SORT id
+;
+warning:Field [attributes] is unmapped in some indices and has no implicit conversion from KEYWORD; it is null in those indices
+
+id:keyword | attributes.host:keyword
+f1         | a
+f2         | c
+k1         | k
+;
+
+forkBranchAnswersTheColumnOfASiblingFromItsMap
+required_capability: flattened_keys
+required_capability: flattened_key_reads
+required_capability: flattened_key_reads_in_branches
+required_capability: fork_v9
+
+FROM flattened_paths_mapped
+| KEEP id, attributes
+| FORK (WHERE id == "f1" | EVAL attributes.host = "x") (WHERE id == "f2")
+| KEEP id, _fork, attributes.host
+| SORT _fork, id
+;
+
+id:keyword | _fork:keyword | attributes.host:keyword
+f1         | fork1         | x
+f2         | fork2         | c
+;
+
+forkBranchAnswersTheColumnOfASiblingFromItsMapThenSortAndLimit
+required_capability: flattened_keys
+required_capability: flattened_key_reads
+required_capability: flattened_key_reads_in_branches
+required_capability: fork_v9
+
+FROM flattened_paths_mapped
+| KEEP id, attributes
+| FORK (WHERE id == "f1" | EVAL attributes.host = "x") (WHERE true)
+| SORT attributes.host DESC, id
+| LIMIT 2
+| KEEP id, _fork, attributes.host
+;
+
+id:keyword | _fork:keyword | attributes.host:keyword
+f1         | fork1         | x
+f2         | fork2         | c
+;

@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.session;
 
+import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.ExceptionsHelper;
@@ -29,6 +30,7 @@ import org.elasticsearch.cluster.metadata.DatasetMetadata;
 import org.elasticsearch.cluster.metadata.IndexAbstraction;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver;
+import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.Strings;
@@ -116,11 +118,13 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.util.Holder;
 import org.elasticsearch.xpack.esql.datasources.DatasetClosedException;
 import org.elasticsearch.xpack.esql.datasources.DatasetResolver;
+import org.elasticsearch.xpack.esql.datasources.DatasetWarmingService;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolution;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolver;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceSpec;
 import org.elasticsearch.xpack.esql.datasources.ExternalStatsRequirementExtractor;
 import org.elasticsearch.xpack.esql.datasources.FoldDateFunctionFiltersForListing;
+import org.elasticsearch.xpack.esql.datasources.FormatNameResolver;
 import org.elasticsearch.xpack.esql.datasources.PartitionFilterHintExtractor;
 import org.elasticsearch.xpack.esql.datasources.PartitionSpec;
 import org.elasticsearch.xpack.esql.datasources.SchemaDiscoveryPathExtractor;
@@ -165,6 +169,7 @@ import org.elasticsearch.xpack.esql.plan.QuerySettings;
 import org.elasticsearch.xpack.esql.plan.ResolvedSettings;
 import org.elasticsearch.xpack.esql.plan.SettingsValidationContext;
 import org.elasticsearch.xpack.esql.plan.logical.BranchPlan;
+import org.elasticsearch.xpack.esql.plan.logical.Describe;
 import org.elasticsearch.xpack.esql.plan.logical.Enrich;
 import org.elasticsearch.xpack.esql.plan.logical.EqlRelation;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
@@ -364,6 +369,8 @@ public class EsqlSession {
      */
     private volatile ExplainContext explainContext;
     private final ProjectMetadata projectMetadata;
+    @Nullable
+    private final DatasetWarmingService datasetWarmingService;
 
     /**
      * Hive-partition shadow-column warning bodies from the most recent {@link ExternalSourceResolver#resolve}.
@@ -485,7 +492,8 @@ public class EsqlSession {
         IndicesExpressionGrouper indicesExpressionGrouper,
         ProjectMetadata projectMetadata,
         PlannerSettings plannerSettings,
-        TransportActionServices services
+        TransportActionServices services,
+        @Nullable DatasetWarmingService datasetWarmingService
     ) {
         this.sessionId = sessionId;
         this.localClusterMinimumVersion = localClusterMinimumVersion;
@@ -525,6 +533,7 @@ public class EsqlSession {
         this.intoDestinationAuthorizer = IntoDestinationAuthorizer.create(services.client(), threadPool.executor(ThreadPool.Names.SEARCH));
         this.projectMetadata = projectMetadata;
         this.ipLocationService = services.ipLocationService();
+        this.datasetWarmingService = datasetWarmingService;
     }
 
     public String sessionId() {
@@ -893,6 +902,11 @@ public class EsqlSession {
         // For EXPLAIN (detected and unwrapped right after parsing), enable profile to capture plans from all nodes
         final Configuration finalConfiguration = explainContext != null ? configuration.withExplainOnly() : configuration;
         final FoldContext foldContext = finalConfiguration.newFoldContext();
+        // A query whose result is a DESCRIBE reads no data, so the optimizer doesn't approximate it.
+        // DESCRIBE checks approximation on the query it describes.
+        final Configuration optimizerConfiguration = Describe.isDescribe(plan)
+            ? finalConfiguration.withSetting(QuerySettings.APPROXIMATION, ApproximationSettings.EXPLICIT_NULL)
+            : finalConfiguration;
         // Extract timestamp bounds eagerly from the request filter so they can be threaded through to the analyzer
         // and to listing, even when index resolution is retried without the filter (e.g. because the filter covers
         // an empty time range). Extraction uses configuration::absoluteStartedTimeInMillis, the query's now.
@@ -1015,7 +1029,7 @@ public class EsqlSession {
                         new LogicalPreOptimizerContext(foldContext, inferenceService, minimumVersion)
                     );
                     var logicalPlanOptimizer = new LogicalPlanOptimizer(
-                        new LogicalOptimizerContext(finalConfiguration, foldContext, minimumVersion, flags)
+                        new LogicalOptimizerContext(optimizerConfiguration, foldContext, minimumVersion, flags)
                     );
                     var physicalPlanOptimizer = new PhysicalPlanOptimizer(new PhysicalOptimizerContext(configuration, minimumVersion));
 
@@ -1622,6 +1636,25 @@ public class EsqlSession {
 
     private static void recordDatasetName(String name, ProjectMetadata projectMetadata, EsqlExecutionInfo executionInfo) {
         executionInfo.addDataset(name, DatasetMetadata.get(projectMetadata).get(name).dataSource().getName());
+    }
+
+    private static void recordWarmingHints(LogicalPlan plan, ProjectMetadata projectMetadata, DatasetWarmingService datasetWarmingService) {
+        ProjectId projectId = projectMetadata.id();
+        plan.forEachDown(UnresolvedExternalRelation.class, relation -> {
+            String formatHint;
+            try {
+                formatHint = FormatNameResolver.explicitFormatName(relation.config());
+            } catch (IllegalArgumentException ignored) {
+                formatHint = null;
+            }
+            String datasetName = relation.datasetName();
+            if (datasetName != null) {
+                datasetWarmingService.onQueryUseDataset(projectId, datasetName, formatHint);
+            } else if (relation.tablePath() instanceof Literal literal && literal.value() != null) {
+                String rawUri = literal.value() instanceof BytesRef bytes ? BytesRefs.toString(bytes) : literal.value().toString();
+                datasetWarmingService.onQueryUseUri(projectId, null, rawUri, relation.config(), formatHint);
+            }
+        });
     }
 
     static void collectPinnedReads(ExternalRelation relation, boolean dropRowCount, Map<String, PinnedColumns> into) {
@@ -2350,6 +2383,9 @@ public class EsqlSession {
                 recordClosedRefusal(logicalPlanListener, projectMetadata, executionInfo).delegateFailureAndWrap((delegate, rewritten) -> {
                     datasetResolutionProfile.stop();
                     recordDatasetNames(rewritten, projectMetadata, executionInfo);
+                    if (datasetWarmingService != null && configuration.explainOnly() == false) {
+                        recordWarmingHints(rewritten, projectMetadata, datasetWarmingService);
+                    }
                     // Once per query: index resolution may be retried without the filter, but the destination does not change.
                     // Nothing reads the destination before this, since the checks that do read cluster state, which security does not
                     // filter, and a ROW source needs no index privilege that would stop the caller first.
@@ -4036,20 +4072,23 @@ public class EsqlSession {
             flags
         );
         Analyzer analyzer = new Analyzer(analyzerContext, verifier);
-        LogicalPlan plan = analyzer.analyze(parsed);
         ExemplarsSettings exemplarsSettings = QuerySettings.EXEMPLARS.get(configuration.resolvedSettings());
+        // With exemplars, an INTO is not part of the metrics query: it writes the exemplars, so it is left out of the analysis of the
+        // metrics query, whose columns it would otherwise be checked against, and goes on top of the exemplars query.
+        Into exemplarsInto = exemplarsSettings.enabled() && parsed instanceof Into into ? into : null;
+        LogicalPlan plan = analyzer.analyze(exemplarsInto == null ? parsed : exemplarsInto.child());
         if (exemplarsSettings.enabled()) {
             // The analyzed metrics query is not executed. It is replaced with a query over the resolved exemplar data streams for the
-            // metrics it aggregates; that query is analyzed in turn to resolve its fields.
-            plan = analyzer.analyze(
-                ExemplarsRewriter.exemplarsQuery(
-                    plan,
-                    r.indexResolution().values(),
-                    r.exemplarsResolution(),
-                    exemplarsSettings,
-                    configuration.unlimitedResults()
-                )
+            // metrics it aggregates; that query is analyzed in turn to resolve its fields. An INTO writes every row it is given, with
+            // no default limit, so the exemplars are then unlimited unless the setting limits them.
+            LogicalPlan exemplars = ExemplarsRewriter.exemplarsQuery(
+                plan,
+                r.indexResolution().values(),
+                r.exemplarsResolution(),
+                exemplarsSettings,
+                configuration.unlimitedResults() || exemplarsInto != null
             );
+            plan = analyzer.analyze(exemplarsInto == null ? exemplars : exemplarsInto.replaceChild(exemplars));
         }
         plan.setAnalyzed();
         if (plan instanceof Into into) {

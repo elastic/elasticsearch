@@ -12,22 +12,29 @@ _meta:
   description: OpenTelemetry client logs sorted by service and session
   managed: true
 composed_of:
+  # This template takes precedence over logs-otel@template, so we repeat its
+  # shared components in the same order to preserve the OTel logs defaults.
   - logs@mappings
   - logs@settings
   - otel@mappings
   - otel@settings
   - logs-otel@mappings
   - semconv-resource-to-ecs@mappings
+  # Put dataset defaults before @custom so users can override them.
+  # Client logs and traces share the same session mappings and sort.
   - otel-client-session@mappings
   - otel-client-session@settings
+  # Later settings win, so order overrides from broadest to most specific.
   - logs@custom
   - logs-otel@custom
   - logs-client.otel@custom
+  # Dynamic templates use the first match, so keep the ECS fallback last.
   - ecs@mappings
 ignore_missing_component_templates:
   - logs@custom
   - logs-otel@custom
   - logs-client.otel@custom
+# Inline values take precedence over every @custom component. Only the stream type is fixed here.
 template:
   mappings:
     properties:

@@ -1,5 +1,5 @@
 area: SLM
 issues: []
 pr: 171133
-summary: Introducing an SLM retention interval setting
+summary: Add `slm.retention_interval` setting to run SLM retention at a fixed interval
 type: enhancement

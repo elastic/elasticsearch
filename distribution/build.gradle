@@ -12,6 +12,7 @@ import org.elasticsearch.gradle.VersionProperties
 import org.elasticsearch.gradle.internal.ConcatFilesTask
 import org.elasticsearch.gradle.internal.DependenciesInfoPlugin
 import org.elasticsearch.gradle.internal.NoticeTask
+import org.elasticsearch.gradle.internal.ProjectDirectoriesService
 import org.elasticsearch.gradle.internal.distribution.BundledJdkPlatforms
 import org.elasticsearch.gradle.internal.test.ClusterFeaturesMetadataPlugin
 
@@ -43,10 +44,11 @@ dependencies {
   featuresMetadata project(':server')
 }
 
-def thisProj = project
-rootProject.allprojects { proj ->
-  proj.plugins.withType(DependenciesInfoPlugin) {
-    thisProj.dependencies.add("dependencyInfos", project.dependencies.project(path: proj.path))
+// Depend on every other project and let attribute matching pick the ones that expose dependency info files: projects
+// without the DependenciesInfo variant are dropped by the lenient artifact view used by generateDependenciesReport.
+ProjectDirectoriesService.of(project).projectPaths.each { projectPath ->
+  if (projectPath != ':' && projectPath != project.path) {
+    dependencies.add('dependencyInfos', dependencies.project(path: projectPath))
   }
 }
 
@@ -56,7 +58,10 @@ rootProject.allprojects { proj ->
 
 // Concatenates the dependencies CSV files into a single file
 tasks.register("generateDependenciesReport", ConcatFilesTask) {
-  files = configurations.dependencyInfos
+  files = configurations.dependencyInfos.incoming.artifactView {
+    lenient = true
+    attributes.attribute(ArtifactTypeDefinition.ARTIFACT_TYPE_ATTRIBUTE, 'csv')
+  }.files
   headerLine = "name,version,url,license,sourceURL"
   target = new File(
     providers.systemProperty('csv')

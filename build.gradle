@@ -602,7 +602,6 @@ tasks.register("validateBuildGradleScripts", ValidateBuildGradleScriptsTask).con
     'cross-project-iteration': [
       'build.gradle',
       'distribution/archives/build.gradle',
-      'distribution/build.gradle',
       'distribution/docker/build.gradle',
       'distribution/packages/build.gradle',
       'libs/build.gradle',

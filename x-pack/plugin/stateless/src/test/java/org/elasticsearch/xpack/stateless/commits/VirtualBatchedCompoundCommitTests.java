@@ -9,27 +9,39 @@ package org.elasticsearch.xpack.stateless.commits;
 
 import org.apache.lucene.codecs.CodecUtil;
 import org.apache.lucene.index.CorruptIndexException;
+import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.store.AlreadyClosedException;
+import org.apache.lucene.store.Directory;
+import org.apache.lucene.store.FilterDirectory;
 import org.apache.lucene.store.IOContext;
+import org.apache.lucene.store.IndexInput;
+import org.apache.lucene.store.MemorySegmentAccessInput;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.ResourceNotFoundException;
+import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.io.stream.FilterStreamInput;
 import org.elasticsearch.common.lucene.store.BytesReferenceIndexInput;
+import org.elasticsearch.common.util.concurrent.ConcurrentCollections;
 import org.elasticsearch.core.CheckedSupplier;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.Streams;
+import org.elasticsearch.index.IndexSettings;
+import org.elasticsearch.index.shard.ShardPath;
+import org.elasticsearch.index.store.FsDirectoryFactory;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.stateless.engine.LuceneSegmentsMetadata;
 import org.elasticsearch.xpack.stateless.engine.PrimaryTermAndGeneration;
 import org.elasticsearch.xpack.stateless.lucene.IndexDirectory;
 import org.elasticsearch.xpack.stateless.lucene.StatelessCommitRef;
+import org.elasticsearch.xpack.stateless.objectstore.ObjectStoreService;
 import org.elasticsearch.xpack.stateless.test.FakeStatelessNode;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
@@ -54,6 +66,7 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.not;
 
@@ -1037,6 +1050,57 @@ public class VirtualBatchedCompoundCommitTests extends ESTestCase {
         }
     }
 
+    /// Lucene memory maps the compound file. But when uploading the same file, [FileSliceReader] passes
+    /// the [org.elasticsearch.index.store.Store.ReadOnceAnyThread] hint so [FsDirectoryFactory.HybridDirectory]
+    /// uses NIO for the sequential read and avoids the cost of closing in a shared arena.
+    public void testCommitUploadUsesNIO() throws Exception {
+        final long primaryTerm = 1;
+        final Set<FileOpen> fileOpens = ConcurrentCollections.newConcurrentSet();
+        try (var node = createFileAccessRecordingNode(primaryTerm, fileOpens)) {
+            var commits = node.generateIndexCommits(1);
+            String compoundFile = compoundFileName(commits.getFirst());
+
+            // clear so that we only see the opens of the reading of the index
+            fileOpens.clear();
+            try (var reader = DirectoryReader.open(node.indexingStore.directory())) {
+                assertThat(reader.numDocs(), greaterThan(0));
+                assertThat(fileOpens, hasItem(new FileOpen(compoundFile, FileAccess.MMAP)));
+            }
+
+            try (var vbcc = newVbcc(node, primaryTerm, commits)) {
+                assertTrue(vbcc.freeze());
+
+                // clear so that we only see the opens of the upload
+                fileOpens.clear();
+                var uploaded = new PlainActionFuture<ObjectStoreService.UploadTiming>();
+                node.objectStoreService.uploadBatchedCompoundCommitFile(node.getShardContainer(), vbcc, uploaded);
+                safeGet(uploaded);
+
+                assertNIOReads(fileOpens, compoundFile);
+            }
+        }
+    }
+
+    /// The indexing node reads the commit by range both to warm its own cache during upload and to serve chunk requests from search nodes.
+    /// These reads should use NIO for the original files and any replicated ranges included in the commit.
+    public void testCommitRangeReadsUseNIO() throws IOException {
+        final long primaryTerm = 1;
+        final Set<FileOpen> fileOpens = ConcurrentCollections.newConcurrentSet();
+        try (var node = createFileAccessRecordingNode(primaryTerm, fileOpens)) {
+            var commits = node.generateIndexCommits(1);
+            String compoundFile = compoundFileName(commits.getFirst());
+            try (var vbcc = newVbcc(node, primaryTerm, commits)) {
+                assertTrue(vbcc.freeze());
+
+                // clear so that we only see the file opens during the range read
+                fileOpens.clear();
+                vbcc.getBytesByRange(0, vbcc.getTotalSizeInBytes(), OutputStream.nullOutputStream());
+
+                assertNIOReads(fileOpens, compoundFile);
+            }
+        }
+    }
+
     public static BatchedCompoundCommit deserializeBatchedCompoundCommit(String blobName, BytesStreamOutput output) throws IOException {
         if (randomBoolean()) {
             return BatchedCompoundCommit.readFromStore(
@@ -1110,6 +1174,40 @@ public class VirtualBatchedCompoundCommitTests extends ESTestCase {
         input.seek(position);
         input.readBytes(bytes, 0, length);
         return bytes;
+    }
+
+    private static String compoundFileName(StatelessCommitRef commit) {
+        return commit.getCommitFiles().stream().filter(name -> name.endsWith(".cfs")).findFirst().orElseThrow();
+    }
+
+    private enum FileAccess {
+        NIO,
+        MMAP
+    }
+
+    private record FileOpen(String file, FileAccess access) {}
+
+    private static void assertNIOReads(Set<FileOpen> fileOpens, String compoundFile) {
+        assertThat(fileOpens, hasItem(new FileOpen(compoundFile, FileAccess.NIO)));
+        assertThat(fileOpens.stream().filter(open -> open.access() == FileAccess.MMAP).toList(), empty());
+    }
+
+    private FakeStatelessNode createFileAccessRecordingNode(long primaryTerm, Set<FileOpen> fileOpens) throws IOException {
+        return new FakeStatelessNode(this::newEnvironment, this::newNodeEnvironment, xContentRegistry(), primaryTerm) {
+            @Override
+            protected Directory createIndexingLocalDirectory(IndexSettings settings, ShardPath path) throws IOException {
+                var local = super.createIndexingLocalDirectory(settings, path);
+                assertThat(local, instanceOf(FsDirectoryFactory.HybridDirectory.class));
+                return new FilterDirectory(local) {
+                    @Override
+                    public IndexInput openInput(String name, IOContext context) throws IOException {
+                        var input = super.openInput(name, context);
+                        fileOpens.add(new FileOpen(name, input instanceof MemorySegmentAccessInput ? FileAccess.MMAP : FileAccess.NIO));
+                        return input;
+                    }
+                };
+            }
+        };
     }
 
     private FakeStatelessNode createFakeNode(long primaryTerm) throws IOException {

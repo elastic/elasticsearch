@@ -34,7 +34,7 @@ record FileSliceReader(String filename, Directory directory, long length) implem
         // non-IndexDirectory wrappers (e.g. MockDirectoryWrapper in tests) see the context they require.
         return filename.startsWith(IndexFileNames.SEGMENTS)
             ? IOContext.READONCE.withHints(ReadOnceHint.INSTANCE, IndexDirectory.PreferLocalHint.INSTANCE)
-            : IOContext.DEFAULT.withHints(IndexDirectory.PreferLocalHint.INSTANCE);
+            : IOContext.DEFAULT.withHints(IndexDirectory.PreferLocalHint.INSTANCE, Store.ReadOnceAnyThread.INSTANCE);
     }
 
     @Override

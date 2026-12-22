@@ -47,6 +47,19 @@ public final class NestedRowChecks {
             : null;
     }
 
+    /**
+     * The index collection whose nested objects {@code column}, a column of {@code input}, gives: that of the rows of {@code input},
+     * see {@link #collectionOfTheRows}, or where the rows come from a merge, which have no nested documents of their own, the one the
+     * column holds as its value, see {@link CollectionColumnBoundary#valueColumns}. {@code null} if it gives none.
+     */
+    @Nullable
+    public static IndexNestedAttribute collectionOf(LogicalPlan input, Attribute column) {
+        if (mergeBelow(input) != null) {
+            return CollectionColumnBoundary.valueColumns(input).get(column.id());
+        }
+        return collectionOfTheRows(input, column);
+    }
+
     /** Whether {@code collection}, a collection of the rows of {@code input}, is a copy an EVAL or a RENAME made of the index's column. */
     public static boolean isACopy(LogicalPlan input, IndexNestedAttribute collection) {
         Attribute parent = mappedParent(input, collection);
@@ -131,8 +144,8 @@ public final class NestedRowChecks {
     }
 
     /**
-     * The error for reading the collection {@code name} where the rows come from a merge. The collection column of a merge holds no
-     * value yet, and its rows have no nested documents of their own.
+     * The error for reading the collection {@code name} where the rows come from a merge, which have no nested documents of their own,
+     * and the column holds no value: its branches give different nested fields, or a node cannot read the value.
      */
     public static String afterAMerge(String name) {
         return "[" + name + "] is a nested collection that cannot be read after a FORK or a subquery yet";

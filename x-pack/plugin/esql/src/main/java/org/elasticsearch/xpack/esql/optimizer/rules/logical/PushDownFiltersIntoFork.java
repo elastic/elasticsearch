@@ -8,6 +8,8 @@
 package org.elasticsearch.xpack.esql.optimizer.rules.logical;
 
 import org.elasticsearch.xpack.esql.core.expression.Expression;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
+import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.Fork;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
@@ -19,6 +21,7 @@ import java.util.Map;
 /**
  * Pushes down any Filter that appears immediately after a FORK if at least one of the FORK branches does not have a pipeline breaker.
  * This increases the chances that any pipeline breaker such as Limit or TopN that appears after FORK will be pushed down into FORK.
+ * A conjunct that reads nested objects from the value of a column stays after the FORK, see {@link NestedPredicate#readsAValue}.
  */
 public class PushDownFiltersIntoFork extends OptimizerRules.OptimizerRule<Filter> {
     public PushDownFiltersIntoFork() {
@@ -35,21 +38,31 @@ public class PushDownFiltersIntoFork extends OptimizerRules.OptimizerRule<Filter
         if (fork.children().stream().anyMatch(PushDownUtils::shouldPushDownPipelineBreakerIntoMergeBranch) == false) {
             return filter;
         }
+        List<Expression> pushable = new ArrayList<>();
+        List<Expression> kept = new ArrayList<>();
+        for (Expression conjunct : Predicates.splitAnd(filter.condition())) {
+            (NestedPredicate.readsAValue(conjunct) ? kept : pushable).add(conjunct);
+        }
+        if (pushable.isEmpty()) {
+            return filter;
+        }
+        Expression pushed = Predicates.combineAnd(pushable);
 
         // we are pushing the filter to all FORK branches - this should be safe as the filter is not a pipeline breaker
         List<LogicalPlan> newForkChildren = new ArrayList<>();
         for (LogicalPlan forkChild : fork.children()) {
-            LogicalPlan newForkChild = pushDownFilterIntoForkBranch(fork, forkChild, filter);
+            LogicalPlan newForkChild = pushDownFilterIntoForkBranch(fork, forkChild, filter, pushed);
             newForkChildren.add(newForkChild);
         }
 
-        return fork.replaceChildren(newForkChildren);
+        LogicalPlan newFork = fork.replaceChildren(newForkChildren);
+        return kept.isEmpty() ? newFork : filter.with(newFork, Predicates.combineAnd(kept));
     }
 
-    private static LogicalPlan pushDownFilterIntoForkBranch(Fork fork, LogicalPlan forkChild, Filter filter) {
+    private static LogicalPlan pushDownFilterIntoForkBranch(Fork fork, LogicalPlan forkChild, Filter filter, Expression condition) {
         Map<Expression, Expression> outputMap = PushDownUtils.outputMap(fork, forkChild);
 
-        Expression newFilterExpression = filter.condition().transformDown(exp -> {
+        Expression newFilterExpression = condition.transformDown(exp -> {
             if (outputMap.containsKey(exp)) {
                 return outputMap.get(exp);
             }

@@ -78,13 +78,6 @@ public final class NestedPredicate extends AbstractNestedPredicate {
      */
     @Nullable
     private final QueryBuilder queryBuilder;
-    /**
-     * The collection column whose value holds the nested objects when they are not child documents of the rows the plan reads, or
-     * {@code null} when they are read through the row's {@code _doc}. It is not a child of this expression, so rewrites of the body
-     * leave it alone, but {@link #references()} names it.
-     */
-    @Nullable
-    private final Attribute container;
 
     public NestedPredicate(
         Source source,
@@ -108,9 +101,8 @@ public final class NestedPredicate extends AbstractNestedPredicate {
         @Nullable Attribute container,
         Configuration configuration
     ) {
-        super(source, path, body, inputs, relativePaths, configuration);
+        super(source, path, container == null ? List.of(body) : List.of(body, container), inputs, relativePaths, configuration);
         this.queryBuilder = queryBuilder;
-        this.container = container;
     }
 
     private NestedPredicate(StreamInput in) throws IOException {
@@ -129,8 +121,17 @@ public final class NestedPredicate extends AbstractNestedPredicate {
     /** Whether an expression of this node, not of its children, reads child documents through the row's {@code _doc}. */
     public static boolean readsDocs(QueryPlan<?> plan) {
         boolean[] found = { false };
-        plan.forEachExpression(NestedPredicate.class, predicate -> found[0] |= predicate.container == null);
+        plan.forEachExpression(NestedPredicate.class, predicate -> found[0] |= predicate.container() == null);
         return found[0];
+    }
+
+    /**
+     * Whether {@code expression} has a nested predicate that reads the nested objects from the value of a column. That column is no
+     * child of the predicate, so a rule that moves the expression where the column has another id, such as into the branches of a
+     * merge, would leave it reading a column that is not there.
+     */
+    public static boolean readsAValue(Expression expression) {
+        return expression.anyMatch(e -> e instanceof NestedPredicate predicate && predicate.container() != null);
     }
 
     public static void checkVersion(StreamOutput out) throws IOException {
@@ -147,7 +148,7 @@ public final class NestedPredicate extends AbstractNestedPredicate {
         out.writeNamedWriteable(body());
         out.writeNamedWriteableCollection(inputs());
         out.writeStringCollection(relativePaths());
-        NestedExpand.writeContainer(out, container, "NESTED_ANY");
+        NestedExpand.writeContainer(out, container(), "NESTED_ANY");
     }
 
     @Override
@@ -160,14 +161,27 @@ public final class NestedPredicate extends AbstractNestedPredicate {
         return queryBuilder;
     }
 
-    /** The column whose value holds the nested objects, or {@code null} when they are read through the row's {@code _doc}. */
+    /**
+     * The column whose value holds the nested objects when they are not child documents of the rows the plan reads, or {@code null}
+     * when they are read through the row's {@code _doc}. It is the second child, so a rule that moves the predicate past a rename or
+     * an {@code EVAL} rewrites it like any column the predicate reads.
+     */
     @Nullable
     public Attribute container() {
-        return container;
+        return children().size() > 1 ? (Attribute) children().get(1) : null;
+    }
+
+    /**
+     * The container a rewrite of the children gives. The nested objects are read from a column, so a rewrite that gives no column,
+     * such as one that replaces every attribute with {@code null} to see whether the predicate folds, which it never does, keeps the
+     * current one.
+     */
+    private Attribute container(Expression child) {
+        return child instanceof Attribute attribute ? attribute : container();
     }
 
     public NestedPredicate withQueryBuilder(QueryBuilder queryBuilder) {
-        return new NestedPredicate(source(), path(), body(), inputs(), relativePaths(), queryBuilder, container, configuration());
+        return new NestedPredicate(source(), path(), body(), inputs(), relativePaths(), queryBuilder, container(), configuration());
     }
 
     /**
@@ -220,7 +234,7 @@ public final class NestedPredicate extends AbstractNestedPredicate {
             inputs(),
             relativePaths(),
             queryBuilder,
-            container,
+            container(),
             configuration()
         );
     }
@@ -234,7 +248,7 @@ public final class NestedPredicate extends AbstractNestedPredicate {
             inputs(),
             relativePaths(),
             queryBuilder,
-            container,
+            newChildren.size() > 1 ? container(newChildren.get(1)) : null,
             configuration()
         );
     }
@@ -246,24 +260,23 @@ public final class NestedPredicate extends AbstractNestedPredicate {
     @Override
     public AttributeSet references() {
         AttributeSet read = super.references();
+        Attribute container = container();
         return container == null ? read : read.combine(AttributeSet.of(container));
     }
 
     @Override
     public boolean equals(Object obj) {
-        return super.equals(obj)
-            && Objects.equals(queryBuilder, ((NestedPredicate) obj).queryBuilder)
-            && Objects.equals(container, ((NestedPredicate) obj).container);
+        return super.equals(obj) && Objects.equals(queryBuilder, ((NestedPredicate) obj).queryBuilder);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(super.hashCode(), queryBuilder, container);
+        return Objects.hash(super.hashCode(), queryBuilder);
     }
 
     @Override
     public ExpressionEvaluator.Factory toEvaluator(EvaluatorMapper.ToEvaluator toEvaluator) {
-        if (container != null) {
+        if (container() != null) {
             return fromContainer(toEvaluator);
         }
         if (queryBuilder != null) {
@@ -304,7 +317,7 @@ public final class NestedPredicate extends AbstractNestedPredicate {
     private ExpressionEvaluator.Factory fromContainer(EvaluatorMapper.ToEvaluator toEvaluator) {
         Layout layout = new Layout.Builder().append(inputs()).build();
         ExpressionEvaluator.Factory predicate = EvalMapper.toEvaluatorContext(layout, toEvaluator).apply(body());
-        ExpressionEvaluator.Factory carried = toEvaluator.apply(container);
+        ExpressionEvaluator.Factory carried = toEvaluator.apply(container());
         List<DataType> types = inputs().stream().map(Attribute::dataType).toList();
         // The nested objects' fields follow the position of their parent in the pages the container gives.
         int[] fieldChannels = IntStream.rangeClosed(1, inputs().size()).toArray();

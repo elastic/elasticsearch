@@ -10,7 +10,6 @@ package org.elasticsearch.xpack.esql.analysis;
 import org.elasticsearch.xpack.esql.TestAnalyzer;
 import org.elasticsearch.xpack.esql.VersionMode;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
-import org.elasticsearch.xpack.esql.analysis.rules.NestedRowChecks;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
@@ -178,23 +177,6 @@ public class AnalyzerNestedLookupTests extends AnalyzerTestCase {
     public void testTheDrivingIndexCollectionIsStillReadThroughItsDocuments() {
         LogicalPlan plan = nestedAnalyzer().query("FROM ne | LOOKUP JOIN ne_lookup_note ON id | NESTED_EXPAND items | KEEP id, items.qty");
         assertThat(expands(plan).getFirst().container(), is((Attribute) null));
-    }
-
-    public void testALookupCollectionAfterAForkOrASubqueryIsRejected() {
-        nestedAnalyzer().error(
-            "FROM ne_orders | FORK (LOOKUP JOIN ne_lookup ON id) (WHERE id == \"1\" | LOOKUP JOIN ne_lookup ON id) "
-                + "| WHERE NESTED_ANY(items.qty > 1) | KEEP id",
-            containsString(NestedRowChecks.afterAMerge("items"))
-        );
-        nestedAnalyzer().error(
-            "FROM ne_orders | FORK (LOOKUP JOIN ne_lookup ON id) (WHERE id == \"1\" | LOOKUP JOIN ne_lookup ON id) "
-                + "| NESTED_EXPAND items | KEEP id",
-            containsString(NestedRowChecks.afterAMerge("items"))
-        );
-        nestedAnalyzer().error(
-            "FROM (FROM ne_orders), (FROM ne_orders) | LOOKUP JOIN ne_lookup ON id | NESTED_EXPAND items | KEEP id",
-            containsString(NestedRowChecks.afterAMerge("items"))
-        );
     }
 
     public void testFullTextOverTheChildrenOfALookupDocumentIsRejected() {

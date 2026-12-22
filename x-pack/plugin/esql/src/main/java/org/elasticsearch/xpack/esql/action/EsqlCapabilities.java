@@ -5310,6 +5310,12 @@ public class EsqlCapabilities {
         NESTED_COLLECTION_VALUE_ACROSS_MERGES(NESTED_EXPAND.isEnabled()),
 
         /**
+         * {@code NESTED_EXPAND} and {@code NESTED_ANY} after a {@code FORK} or subqueries in {@code FROM} read the nested objects from
+         * the value the merged nested parent holds, see {@link #NESTED_COLLECTION_VALUE_ACROSS_MERGES}. Before, both were rejected.
+         */
+        NESTED_COLLECTION_READ_ACROSS_MERGES(NESTED_EXPAND.isEnabled()),
+
+        /**
          * A full-text function over a child of {@code NESTED_EXPAND} searches, and scores, the child documents with the mapping of the
          * field, as it does inside {@code NESTED_ANY}. Nodes without this reject it, so a mixed cluster must not run tests of the
          * new behavior.

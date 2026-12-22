@@ -2126,7 +2126,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 && column.dataType() == DataType.NESTED
                 && NestedRowChecks.mergeBelow(expand.child()) != null
                 && CollectionColumnBoundary.mapsACollection(expand.child())) {
-                throw nestedExpandError(target, NestedRowChecks.afterAMerge(name));
+                return expandMergedCollection(expand, column, context);
             }
             IndexNestedAttribute collection = column == null ? null : NestedRowChecks.collectionOfTheRows(expand.child(), column);
             if (column != null && NestedRowChecks.collectionOfALookupIndex(expand.child(), column)) {
@@ -2163,6 +2163,22 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                         + target.name()
                         + "] from a LOOKUP JOIN index; that index's documents are not the rows being read"
                 );
+            }
+            return bindIndexExpansion(expand, collection).withContainer(column);
+        }
+
+        /**
+         * Binds the expansion of a collection after a {@code FORK} or subqueries. The merged rows have no nested documents of their
+         * own, so the expansion reads the nested objects from the value of {@code column}, which holds those of each branch's rows
+         * where every node reads that value and every branch gives the same nested fields. The column keeps its value above the
+         * expansion.
+         */
+        private static LogicalPlan expandMergedCollection(NestedExpand expand, Attribute column, AnalyzerContext context) {
+            IndexNestedAttribute collection = context.minimumVersion().supports(NestedEsField.ESQL_NESTED_CONTAINER)
+                ? NestedRowChecks.collectionOf(expand.child(), column)
+                : null;
+            if (collection == null) {
+                throw nestedExpandError(expand.target(), NestedRowChecks.afterAMerge(expand.target().name()));
             }
             return bindIndexExpansion(expand, collection).withContainer(column);
         }

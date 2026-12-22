@@ -127,8 +127,11 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
         );
     }
 
-    /** The rows of a merge have no nested documents of their own, so a collection cannot be read after one yet. */
-    public void testPredicateAfterAMergeIsRejected() {
+    /**
+     * The rows of a merge have no nested documents of their own, and where a node cannot read the value of the merged column a
+     * collection cannot be read after one. {@link AnalyzerNestedMergeTests} reads it where every node can.
+     */
+    public void testPredicateAfterAMergeIsRejectedWhereANodeCannotReadTheValue() {
         for (String query : List.of(
             "FROM ne, (FROM ne | WHERE id == \"1\") | WHERE NESTED_ANY(items.sku == \"a\")",
             "FROM ne, (FROM ne_orders) | WHERE NESTED_ANY(items.sku == \"a\")",
@@ -136,7 +139,8 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
             "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | EVAL h = NESTED_ANY(items.qty > 1) | KEEP id, h",
             "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | WHERE NESTED_ANY(items, items.sku == \"a\") | KEEP id"
         )) {
-            nestedAnalyzer().error(query, containsString("cannot be read after a FORK or a subquery yet"));
+            AnalyzerNestedParentColumnTests.nestedAnalyzerWithoutValues()
+                .error(query, containsString("cannot be read after a FORK or a subquery yet"));
         }
     }
 

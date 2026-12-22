@@ -23,6 +23,7 @@ import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.NestedEsField;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
 import org.elasticsearch.xpack.esql.plan.logical.AbstractNestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.Dedup;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
@@ -100,7 +101,7 @@ public final class CollectionColumnBoundary extends ParameterizedRule<LogicalPla
      * the same nested object, or is filled with nulls. Which nested object a column would hold whose branches hold different ones
      * is not decided, so such a column holds none.
      */
-    private static Map<NameId, IndexNestedAttribute> valueColumns(LogicalPlan plan) {
+    public static Map<NameId, IndexNestedAttribute> valueColumns(LogicalPlan plan) {
         Set<EsRelation> withoutValues = Collections.newSetFromMap(new IdentityHashMap<>());
         plan.forEachDown(Into.class, into -> into.forEachDown(EsRelation.class, withoutValues::add));
         Map<NameId, IndexNestedAttribute> values = new HashMap<>();
@@ -369,12 +370,23 @@ public final class CollectionColumnBoundary extends ParameterizedRule<LogicalPla
         if (plan instanceof Eval eval) {
             eval.fields().forEach(field -> {
                 if (field.child() instanceof Attribute == false) {
-                    field.child().forEachDown(Attribute.class, attribute -> failIfCollectionColumn(attribute, expanded));
+                    failIfReadsACollection(field.child(), expanded);
                 }
             });
             return;
         }
-        plan.forEachExpression(Attribute.class, attribute -> failIfCollectionColumn(attribute, expanded));
+        plan.expressions().forEach(expression -> failIfReadsACollection(expression, expanded));
+    }
+
+    /** Rejects a collection column that {@code expression} reads as a value. The column a nested predicate reads its objects from is not. */
+    private static void failIfReadsACollection(Expression expression, Set<String> expanded) {
+        if (expression instanceof NestedPredicate predicate) {
+            failIfReadsACollection(predicate.body(), expanded);
+        } else if (expression instanceof Attribute attribute) {
+            failIfCollectionColumn(attribute, expanded);
+        } else {
+            expression.children().forEach(child -> failIfReadsACollection(child, expanded));
+        }
     }
 
     /**

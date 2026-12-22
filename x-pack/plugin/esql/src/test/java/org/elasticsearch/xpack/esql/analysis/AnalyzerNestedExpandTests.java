@@ -298,15 +298,19 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
         );
     }
 
-    /** The rows of a merge have no nested documents of their own, so a collection cannot be expanded after one yet. */
-    public void testExpansionAfterAMergeIsRejected() {
+    /**
+     * The rows of a merge have no nested documents of their own, and where a node cannot read the value of the merged column a
+     * collection cannot be expanded after one. {@link AnalyzerNestedMergeTests} reads it where every node can.
+     */
+    public void testExpansionAfterAMergeIsRejectedWhereANodeCannotReadTheValue() {
         for (String query : List.of(
             "FROM ne, (FROM ne | WHERE id == \"1\") | NESTED_EXPAND items | KEEP items.sku",
             "FROM ne, (FROM ne_orders) | NESTED_EXPAND items | KEEP items.sku",
             "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | NESTED_EXPAND items | KEEP id, items.sku",
             "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | RENAME items AS i | NESTED_EXPAND i | KEEP id, i.sku"
         )) {
-            nestedAnalyzer().error(query, containsString("cannot be read after a FORK or a subquery yet"));
+            AnalyzerNestedParentColumnTests.nestedAnalyzerWithoutValues()
+                .error(query, containsString("cannot be read after a FORK or a subquery yet"));
         }
     }
 

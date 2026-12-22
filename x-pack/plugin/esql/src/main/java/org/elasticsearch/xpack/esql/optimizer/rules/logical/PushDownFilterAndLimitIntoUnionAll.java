@@ -16,6 +16,7 @@ import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.Holder;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
 import org.elasticsearch.xpack.esql.expression.function.vector.Knn;
 import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
 import org.elasticsearch.xpack.esql.optimizer.LogicalOptimizerContext;
@@ -104,7 +105,7 @@ public class PushDownFilterAndLimitIntoUnionAll extends OptimizerRules.Parameter
         // check ReferenceAttribute name and id to make sure it is from the UnionAll output
         Tuple<List<Expression>, List<Expression>> pushablesAndNonPushables = splitPushableAndNonPushablePredicates(
             Predicates.splitAnd(filter.condition()),
-            exp -> isSubset(exp.references(), unionAllOutputSet) == false
+            exp -> isSubset(exp.references(), unionAllOutputSet) == false || NestedPredicate.readsAValue(exp)
         );
         List<Expression> pushable = pushablesAndNonPushables.v1();
         List<Expression> nonPushable = pushablesAndNonPushables.v2();

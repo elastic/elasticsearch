@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.expression.function.scalar.nested;
 
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.xpack.esql.analysis.rules.NestedRowChecks;
 import org.elasticsearch.xpack.esql.common.Failure;
 import org.elasticsearch.xpack.esql.common.Failures;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
@@ -57,15 +58,18 @@ public final class NestedChildSearchVerifier {
             return cannotSearch(function, field, "it is a field of an expanded nested field, searched outside a WHERE");
         }
         Attribute child = (Attribute) field;
-        if (plan.anyMatch(
-            p -> p instanceof NestedExpand expand
-                && expand.container() != null
-                && expand.expanded().stream().anyMatch(column -> column.id().equals(child.id()))
-        )) {
+        NestedExpand[] fromValue = { null };
+        plan.forEachDown(NestedExpand.class, expand -> {
+            if (expand.container() != null && expand.expanded().stream().anyMatch(column -> column.id().equals(child.id()))) {
+                fromValue[0] = expand;
+            }
+        });
+        if (fromValue[0] != null) {
+            String source = NestedRowChecks.mergeBelow(fromValue[0].child()) != null ? "a FORK or a subquery" : "a LOOKUP JOIN index";
             return cannotSearch(
                 function,
                 field,
-                "it is a field of the nested objects of a LOOKUP JOIN index, which are no documents of the index the query reads"
+                "it is a field of the nested objects of " + source + ", which are no documents of the index the query reads"
             );
         }
         return null;

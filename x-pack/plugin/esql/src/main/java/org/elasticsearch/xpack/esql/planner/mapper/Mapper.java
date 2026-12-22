@@ -18,6 +18,7 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.expression.function.grouping.GroupingFunction;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.AbstractNestedPredicate;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.TemporaryNameGenerator;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.BinaryPlan;
@@ -237,8 +238,9 @@ public class Mapper {
             return new TsInfoExec(tsInfo.source(), mappedChild, tsInfo.output(), tsInfo.output(), TsInfoExec.Mode.FINAL, tsInfo.limit());
         }
 
-        // Child documents are read from the parent row, so the command has to stay inside the data-node fragment.
-        if (unary instanceof NestedExpand) {
+        // Child documents are read from the parent row, so the command has to stay inside the data-node fragment. One that reads the
+        // nested objects from the value of a column can run wherever that column is.
+        if (unary instanceof NestedExpand expand && expand.container() == null) {
             throw new VerificationException(
                 "NESTED_EXPAND must run on the data nodes, so it cannot follow [{}]",
                 unary.child().sourceText()
@@ -246,7 +248,7 @@ public class Mapper {
         }
 
         // A nested predicate reads the elements of each row, so its WHERE or EVAL has to stay inside the data-node fragment.
-        if ((unary instanceof Filter || unary instanceof Eval) && AbstractNestedPredicate.usedBy(unary)) {
+        if ((unary instanceof Filter || unary instanceof Eval) && readsChildDocuments(unary)) {
             throw new VerificationException("NESTED_ANY must run on the data nodes, so it cannot follow [{}]", unary.child().sourceText());
         }
 
@@ -361,6 +363,19 @@ public class Mapper {
             }
         }
         return MapperUtils.unsupported(bp);
+    }
+
+    /**
+     * Whether a nested predicate of {@code plan} reads the child documents or elements of its rows, which only the data nodes have:
+     * any but one that reads the nested objects from the value of a column.
+     */
+    private static boolean readsChildDocuments(LogicalPlan plan) {
+        boolean[] found = { false };
+        plan.forEachExpression(
+            AbstractNestedPredicate.class,
+            predicate -> found[0] |= (predicate instanceof NestedPredicate nested && nested.container() != null) == false
+        );
+        return found[0];
     }
 
     private static boolean isIndexModeLookup(FragmentExec fragment) {

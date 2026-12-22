@@ -45,7 +45,19 @@ public abstract class AbstractNestedPredicate extends EsqlConfigurationFunction 
         List<String> relativePaths,
         Configuration configuration
     ) {
-        super(source, List.of(body), configuration);
+        this(source, path, List.of(body), inputs, relativePaths, configuration);
+    }
+
+    /** @param children the body first, then any column of the row that a source reads the elements from */
+    protected AbstractNestedPredicate(
+        Source source,
+        String path,
+        List<Expression> children,
+        List<Attribute> inputs,
+        List<String> relativePaths,
+        Configuration configuration
+    ) {
+        super(source, children, configuration);
         this.path = path;
         this.inputs = List.copyOf(inputs);
         this.relativePaths = List.copyOf(relativePaths);
@@ -67,7 +79,7 @@ public abstract class AbstractNestedPredicate extends EsqlConfigurationFunction 
         return path;
     }
 
-    /** The predicate over one element, which is this node's one child. */
+    /** The predicate over one element, which is this node's first child. */
     public Expression body() {
         return children().getFirst();
     }
@@ -120,7 +132,7 @@ public abstract class AbstractNestedPredicate extends EsqlConfigurationFunction 
         return body().references().subtract(AttributeSet.of(inputs));
     }
 
-    /** The body is the one child, which {@link org.elasticsearch.xpack.esql.core.expression.function.Function} already compares. */
+    /** The children, the body first, are compared by {@link org.elasticsearch.xpack.esql.core.expression.function.Function}. */
     @Override
     public boolean equals(Object obj) {
         return super.equals(obj)

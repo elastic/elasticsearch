@@ -84,6 +84,7 @@ public class EqlSearchRequest extends UntypedActionRequest implements IndicesReq
     private transient FieldCapabilitiesResponse preResolvedFieldCaps;
     private transient ExternalPointInTime externalPointInTime;
     private transient boolean fetchSource = true;
+    private transient boolean keepFetchCharge;
 
     // Async settings
     private TimeValue waitForCompletionTimeout = null;
@@ -447,6 +448,15 @@ public class EqlSearchRequest extends UntypedActionRequest implements IndicesReq
         return fetchSource;
     }
 
+    public EqlSearchRequest keepFetchCharge(boolean keepFetchCharge) {
+        this.keepFetchCharge = keepFetchCharge;
+        return this;
+    }
+
+    public boolean keepFetchCharge() {
+        return keepFetchCharge;
+    }
+
     public QueryBuilder filter() {
         return this.filter;
     }
@@ -622,6 +632,7 @@ public class EqlSearchRequest extends UntypedActionRequest implements IndicesReq
         assert preResolvedFieldCaps == null : "pre-resolved field caps are coordinator-local and must never be serialized";
         assert externalPointInTime == null : "an external point in time is coordinator-local and must never be serialized";
         assert fetchSource : "turning off _source is coordinator-local and must never be serialized";
+        assert keepFetchCharge == false : "keeping the fetch charge is coordinator-local and must never be serialized";
         super.writeTo(out);
         out.writeStringArrayNullable(indices);
         indicesOptions.writeIndicesOptions(out);

@@ -127,6 +127,7 @@ public class CrossClusterEqlCommandIT extends AbstractCrossClusterTestCase {
                 .toList();
             assertThat(statuses, hasSize(1));
             assertThat(statuses.getFirst().indices(), equalTo(List.of(REMOTE_CLUSTER_1 + ":eql_events")));
+            assertThat(statuses.getFirst().size(), equalTo(5));
             assertFalse(statuses.getFirst().fieldCapsReused());
         }
     }

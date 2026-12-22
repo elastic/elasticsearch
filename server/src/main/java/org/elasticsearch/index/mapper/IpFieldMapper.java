@@ -915,14 +915,6 @@ public class IpFieldMapper extends FieldMapper {
     }
 
     @Override
-    public void recordEmptyArrayInOrder(LuceneDocument doc) {
-        // Like a dropped null element, an empty array leaves nothing for the field; see ColumnarNullPolicy.
-        if (ColumnarNullPolicy.dropsNulls(indexSettings) == false) {
-            super.recordEmptyArrayInOrder(doc);
-        }
-    }
-
-    @Override
     protected String contentType() {
         return fieldType().typeName();
     }
@@ -930,9 +922,9 @@ public class IpFieldMapper extends FieldMapper {
     @Override
     protected boolean doSupportsColumnarParse(IndexSettings indexSettings, Set<SubFieldPath> relativePaths) {
         final IndexMode mode = indexSettings.getMode();
-        return (mode.isStrictColumnar() || mode.isTsdb()) && supportsColumnarDocValues(mode)
-        // Indexed ip fields use the row path for now.
-            && fieldType().indexType.hasPoints() == false
+        // Points are emitted next to the doc values, so a field with points but no doc values is refused by supportsColumnarDocValues.
+        return (mode.isStrictColumnar() || mode.isTsdb())
+            && supportsColumnarDocValues(mode)
             && stored == false
             && hasScript() == false
             && copyTo().copyToFields().isEmpty()
@@ -1015,6 +1007,8 @@ public class IpFieldMapper extends FieldMapper {
         try (
             EscfColumnBuilder binaryDvs = mergeStringColumn(ctx);
             EscfColumnBuilder dvCounts = columnar ? null : mergeLongColumn(ctx);
+            // One point per valid value, in addition to the doc-values blob, as the row path adds one per value.
+            EscfColumnBuilder points = fieldType().indexType.hasPoints() ? mergeStringColumn(ctx) : null;
             BatchMalformedValues malformed = ctx.malformedValues(this, storeIgnored)
         ) {
             // The 16-byte null-value substitute, or null when no null_value is configured.
@@ -1072,6 +1066,9 @@ public class IpFieldMapper extends FieldMapper {
                         pos = appendSlot(payload, docBlob, pos, nullValueEncoded);
                         docSlotCount++;
                         hasNonNull = true;
+                        if (points != null) {
+                            points.setString(currentDoc, nullValueEncoded);
+                        }
                     } else if (columnar == false && dropsNulls == false && source.isNull(currentDoc) == false) {
                         pos = appendSlot(payload, docBlob, pos, null);
                         docSlotCount++;
@@ -1089,6 +1086,9 @@ public class IpFieldMapper extends FieldMapper {
                 pos = appendSlot(payload, docBlob, pos, encoded);
                 docSlotCount++;
                 hasNonNull = true;
+                if (points != null) {
+                    points.setString(currentDoc, encoded);
+                }
             }
 
             // Attach output columns. Binary-dv blob and counts are each emitted independently.
@@ -1101,6 +1101,10 @@ public class IpFieldMapper extends FieldMapper {
             if (dvCounts != null && dvCounts.isEmpty() == false) {
                 EscfColumnData dvCountData = dvCounts.finish(docCount);
                 ctx.addColumn(LuceneLongColumn.counts(dvCountData, fieldType().name()), dvCountData);
+            }
+            if (points != null && points.isEmpty() == false) {
+                EscfColumnData pointsData = points.finish(docCount);
+                ctx.addColumn(LuceneBinaryColumn.of(pointsData, fieldType().name(), ESInetAddressPoint.TYPE), pointsData);
             }
             malformed.emit();
         }
@@ -1177,6 +1181,11 @@ public class IpFieldMapper extends FieldMapper {
             if (values.isEmpty() == false) {
                 EscfColumnData valuesData = values.finish(docCount);
                 ctx.addColumn(LuceneBinaryColumn.of(valuesData, fieldType().name(), dvFieldType), valuesData);
+                if (fieldType().indexType.hasPoints()) {
+                    // The values are already the 16-byte point encoding, one element per value as on the row path, so the same data
+                    // backs the points column; it is registered for release once, above.
+                    ctx.addColumn(LuceneBinaryColumn.of(valuesData, fieldType().name(), ESInetAddressPoint.TYPE));
+                }
             }
             malformed.emit();
         }

@@ -239,6 +239,46 @@ public class EqlCommandIT extends AbstractEsqlIntegTestCase {
         }
     }
 
+    public void testProfileCountsEveryEqlPage() {
+        QueryPragmas onePerPage = new QueryPragmas(Settings.builder().put(QueryPragmas.PAGE_SIZE.getKey(), 1).build());
+        String query = "EQL " + INDEX + " \"sequence by process.pid [process where true] [network where true]\"";
+        try (EsqlQueryResponse resp = run(syncEsqlQueryRequest(query).profile(true).pragmas(onePerPage))) {
+            List<EqlSourceOperatorStatus> statuses = resp.profile()
+                .drivers()
+                .stream()
+                .flatMap(driver -> driver.operators().stream())
+                .map(OperatorStatus::status)
+                .filter(EqlSourceOperatorStatus.class::isInstance)
+                .map(EqlSourceOperatorStatus.class::cast)
+                .toList();
+            assertThat(statuses, hasSize(1));
+            EqlSourceOperatorStatus status = statuses.getFirst();
+            assertThat(status.search().matches(), equalTo(1L));
+            assertThat(status.pagesEmitted(), equalTo(2));
+            assertThat(status.rowsEmitted(), equalTo(2L));
+        }
+    }
+
+    public void testRowsConvertedOneRowPerPageMatchTheDefaultPages() {
+        QueryPragmas onePerPage = new QueryPragmas(Settings.builder().put(QueryPragmas.PAGE_SIZE.getKey(), 1).build());
+        String sequence = "\"sequence by process.pid [process where true] [network where true]\"";
+        for (String query : List.of(
+            "EQL " + INDEX + " \"any where true\"",
+            "EQL " + INDEX + " " + sequence,
+            "EQL " + INDEX + " " + sequence + " | LIMIT 1",
+            "EQL " + INDEX + " \"sample by process.pid [process where true] [network where true]\""
+        )) {
+            List<List<Object>> expected;
+            try (EsqlQueryResponse resp = run(syncEsqlQueryRequest(query))) {
+                expected = getValuesList(resp);
+            }
+            assertThat(query, expected, not(empty()));
+            try (EsqlQueryResponse resp = run(syncEsqlQueryRequest(query).pragmas(onePerPage))) {
+                assertThat(query, getValuesList(resp), equalTo(expected));
+            }
+        }
+    }
+
     public void testEventQueryMetadataColumns() {
         String query = "EQL " + INDEX + " \"process where true\" METADATA _index, _id, _source | KEEP process.name, _index, _id, _source";
         try (EsqlQueryResponse resp = run(query)) {

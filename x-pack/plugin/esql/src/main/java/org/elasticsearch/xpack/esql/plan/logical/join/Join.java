@@ -58,6 +58,7 @@ import static org.elasticsearch.xpack.esql.core.type.DataType.GEOTILE;
 import static org.elasticsearch.xpack.esql.core.type.DataType.GEO_POINT;
 import static org.elasticsearch.xpack.esql.core.type.DataType.GEO_SHAPE;
 import static org.elasticsearch.xpack.esql.core.type.DataType.HISTOGRAM;
+import static org.elasticsearch.xpack.esql.core.type.DataType.NESTED;
 import static org.elasticsearch.xpack.esql.core.type.DataType.NULL;
 import static org.elasticsearch.xpack.esql.core.type.DataType.OBJECT;
 import static org.elasticsearch.xpack.esql.core.type.DataType.PARTIAL_AGG;
@@ -102,6 +103,7 @@ public class Join extends BinaryPlan implements PostAnalysisVerificationAware, S
         DOC_DATA_TYPE,
         TSID_DATA_TYPE,
         TIME_SERIES_METADATA_DATA_TYPE,
+        NESTED,
         AGGREGATE_METRIC_DOUBLE,
         EXPONENTIAL_HISTOGRAM,
         TDIGEST,
@@ -273,7 +275,8 @@ public class Join extends BinaryPlan implements PostAnalysisVerificationAware, S
     public static List<Attribute> makeReference(List<Attribute> output) {
         List<Attribute> out = new ArrayList<>(output.size());
         for (Attribute a : output) {
-            if (a.resolved() && a instanceof ReferenceAttribute == false) {
+            // An exact match, as a nested column is a reference that carries its field
+            if (a.resolved() && a.getClass() != ReferenceAttribute.class) {
                 out.add(new ReferenceAttribute(a.source(), a.qualifier(), a.name(), a.dataType(), a.nullable(), a.id(), a.synthetic()));
             } else {
                 out.add(a);

@@ -57,6 +57,7 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.Check;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.SyntheticColumns;
+import org.elasticsearch.xpack.esql.datasources.cache.ExternalByteCache;
 import org.elasticsearch.xpack.esql.datasources.cache.FooterByteCache;
 import org.elasticsearch.xpack.esql.datasources.cache.ParsedFooterCache;
 import org.elasticsearch.xpack.esql.datasources.spi.AggregatePushdownSupport;
@@ -170,6 +171,18 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
         return footerBytes;
     }
 
+    @Override
+    public double maxCacheFillRatio() {
+        return Math.max(
+            fillRatio(footerBytes.weightBytes(), footerBytes.maxWeightBytes()),
+            fillRatio(parsedFooters.weightBytes(), parsedFooters.maxWeightBytes())
+        );
+    }
+
+    private static double fillRatio(long weightBytes, long maxWeightBytes) {
+        return maxWeightBytes > 0L ? (double) weightBytes / maxWeightBytes : 0.0;
+    }
+
     private final BlockFactory blockFactory;
     private final SearchArgument pushedFilter;
     private final OrcPushedExpressions pushedExpressions;
@@ -185,6 +198,15 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
      * per format per node; all derived copies share the root's caches.
      */
     public OrcFormatReader(Settings settings, BlockFactory blockFactory) {
+        this(settings, blockFactory, null);
+    }
+
+    /**
+     * Root reader with an optional {@link ExternalByteCache} (e.g., an SSD/disk cache); when
+     * non-null, {@link FooterByteCache} delegates raw footer bytes directly and admits zero bytes
+     * into JVM heap while {@link ParsedFooterCache} stays active.
+     */
+    public OrcFormatReader(Settings settings, BlockFactory blockFactory, @Nullable ExternalByteCache externalByteCache) {
         this(
             blockFactory,
             null,
@@ -193,7 +215,7 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
             Map.of(),
             Set.of(),
             ParsedFooterCache.fromSettings(settings, OrcFormatReader::estimateTailWeightBytes),
-            FooterByteCache.fromSettings(settings)
+            FooterByteCache.fromSettings(settings, externalByteCache)
         );
     }
 
@@ -637,7 +659,7 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
         long footerStartNanos = System.nanoTime();
         Reader reader = openReaderCached(fs, path, counters);
         TypeDescription schema = reader.getSchema();
-        List<DatasetField> attributes = convertOrcSchemaToAttributes(schema);
+        List<DatasetField> attributes = context.readSchema() != null ? context.readSchema() : convertOrcSchemaToAttributes(schema);
 
         List<DatasetField> projectedAttributes = resolveProjection(attributes, projectedColumns);
         boolean[] include = buildIncludeMask(schema, projectedColumns);
@@ -1122,7 +1144,7 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
 
     /**
      * Maximum recursion depth for nested STRUCT flattening; mirrors
-     * {@code ParquetFormatReader.MAX_STRUCT_FLATTENING_DEPTH}. Groups deeper than the cap
+     * the Parquet reader's depth limit. Groups deeper than the cap
      * surface as a single UNSUPPORTED attribute and a DEBUG log line.
      *
      * <p>Depth counts from 1 at the schema's top-level children, so the deepest reachable

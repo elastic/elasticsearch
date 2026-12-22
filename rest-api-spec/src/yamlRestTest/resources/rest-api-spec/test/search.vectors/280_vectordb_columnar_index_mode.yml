@@ -49,6 +49,12 @@ setup:
   - match: { test_vectordb_columnar.settings.index.mapping.exclude_source_vectors: "true" }
   - match: { test_vectordb_columnar.defaults.index.queries.cache.enabled: "true" }
 
+  # get_mapping is served from the coordinating node's local cluster state, which may not have applied the
+  # dynamic mapping updates yet (seen in mixed-cluster runs). Wait for the master to drain its queue first.
+  - do:
+      cluster.health:
+        wait_for_events: languid
+
   - do:
       indices.get_mapping:
         index: test_vectordb_columnar

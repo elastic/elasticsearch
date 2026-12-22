@@ -115,6 +115,30 @@ public final class NestedRowChecks {
     }
 
     /**
+     * The merge whose branches the rows of the plan come from, a {@code FORK} or a subquery, or {@code null} when they come from an
+     * index without one. The merged rows have no child documents of their own: those of each branch's rows are in that branch.
+     */
+    @Nullable
+    public static MergePlan mergeBelow(LogicalPlan input) {
+        LogicalPlan plan = input;
+        while (plan instanceof EsRelation == false && plan.children().isEmpty() == false) {
+            if (plan instanceof MergePlan merge) {
+                return merge;
+            }
+            plan = plan instanceof Join join ? join.left() : plan.children().getFirst();
+        }
+        return null;
+    }
+
+    /**
+     * The error for reading the collection {@code name} where the rows come from a merge. The collection column of a merge holds no
+     * value yet, and its rows have no nested documents of their own.
+     */
+    public static String afterAMerge(String name) {
+        return "[" + name + "] is a nested collection that cannot be read after a FORK or a subquery yet";
+    }
+
+    /**
      * The aggregate that turned the index's rows into groups, which have no child documents, or {@code null} when the rows
      * of the plan are still those of the index.
      */

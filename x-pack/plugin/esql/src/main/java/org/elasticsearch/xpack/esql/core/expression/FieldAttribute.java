@@ -18,7 +18,6 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.InvalidMappedTsField;
-import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
 import org.elasticsearch.xpack.esql.core.type.PotentiallyUnmappedKeywordEsField;
 import org.elasticsearch.xpack.esql.core.type.TypeConflictedField;
 import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
@@ -285,8 +284,7 @@ public sealed class FieldAttribute extends TypedAttribute permits TimeSeriesMeta
     }
 
     /**
-     * Gives the attribute of each field of a mapping that is a column, as {@link EsField#forEachMappedField} walks it. A field
-     * of the private nested schema is synthetic, which keeps it out of name resolution and out of the query output.
+     * Gives the attribute of each field of a mapping that is a column, as {@link EsField#forEachMappedField} walks it.
      */
     public static void forEachMappedField(
         Source source,
@@ -298,7 +296,7 @@ public sealed class FieldAttribute extends TypedAttribute permits TimeSeriesMeta
             parentName,
             mapping,
             field -> true,
-            (parent, name, field) -> columns.accept(ofMappedField(source, parent, name, field, field instanceof NestedScopeField))
+            (parent, name, field) -> columns.accept(ofMappedField(source, parent, name, field, false))
         );
     }
 

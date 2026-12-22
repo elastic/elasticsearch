@@ -2448,7 +2448,7 @@ setup:
   - match: { values.0: [7] }
   - match: { values.1: [null] }
   - do:
-      catch: '/NESTED_EXPAND cannot read \[x\]: \[x\] is \[nested\] in/'
+      catch: '/NESTED_EXPAND requires a mapped nested field, not \[x\]/'
       esql.query:
         body:
           query: 'FROM ne_long, ne_nested_x | NESTED_EXPAND x'

@@ -353,10 +353,7 @@ public class AnalyzerNestedParentColumnTests extends AnalyzerTestCase {
 
     public void testTheCommandsDoNotReadACollectionWhoseColumnWasRenamedOrDropped() {
         for (String before : List.of("RENAME items AS i", "DROP items")) {
-            nestedAnalyzer().error(
-                "FROM ne | " + before + " | NESTED_EXPAND items",
-                containsString("NESTED_EXPAND requires a mapped nested field, not [items]")
-            );
+            nestedAnalyzer().error("FROM ne | " + before + " | NESTED_EXPAND items", containsString("Unknown column [items]"));
             nestedAnalyzer().error(
                 "FROM ne | " + before + " | WHERE NESTED_ANY(items.qty > 1)",
                 containsString("Unknown column [items.qty]")
@@ -469,7 +466,7 @@ public class AnalyzerNestedParentColumnTests extends AnalyzerTestCase {
     }
 
     public void testExpandingANameThatIsNestedInSomeIndicesOnlyFails() {
-        nestedAnalyzer().error("FROM ne_clash | NESTED_EXPAND x", containsString("NESTED_EXPAND cannot read [x]: [x] is [nested] in"));
+        nestedAnalyzer().error("FROM ne_clash | NESTED_EXPAND x", containsString("NESTED_EXPAND requires a mapped nested field, not [x]"));
     }
 
     public void testANameThatIsNestedInAllTheIndicesThatMapItIsTheNestedColumn() {

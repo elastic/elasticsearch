@@ -353,7 +353,7 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
         );
         assertError(
             "FROM ne | WHERE id IN (FROM ds | KEEP id) | NESTED_EXPAND items.sku",
-            equalTo("1:59: NESTED_EXPAND requires a mapped nested field, not [items.sku]")
+            equalTo("1:59: Unknown column [items.sku], did you mean [items]?")
         );
         assertError(
             "FROM ne | WHERE id IN (FROM ds | KEEP id) | NESTED_EXPAND items | NESTED_EXPAND items",

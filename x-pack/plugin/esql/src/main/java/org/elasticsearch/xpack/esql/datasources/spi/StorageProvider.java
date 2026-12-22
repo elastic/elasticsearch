@@ -112,9 +112,9 @@ public interface StorageProvider extends Closeable {
      * {@code null} if unsupported.
      *
      * <p>{@code startAfter} and {@code endInclusive} are full bucket-relative object keys (including
-     * {@code dir} and {@code namePrefix}). When {@code endInclusive} is non-null and precedes
-     * {@code startAfter} in UTF-8 byte order, implementations return an empty page with a
-     * {@code null} continuation token.
+     * {@code dir} and {@code namePrefix}). When {@code endInclusive} is non-null and less than or
+     * equal to {@code startAfter} in UTF-8 byte order, implementations return an empty page with a
+     * {@code null} continuation token without issuing a remote list request.
      *
      * <p>A returned continuation token is valid ONLY for the identical
      * {@code (dir, namePrefix, recursive, startAfter, endInclusive)} tuple and must NEVER enter

@@ -112,11 +112,12 @@ public class QueryRewriteAsyncActionTests extends ESTestCase {
     }
 
     /**
-     * Actions that fetch a document run one after the other, alongside the other actions of the round.
+     * At most {@link QueryRewriteContext#MAX_CONCURRENT_FETCHES} actions that fetch a document run at a time, alongside the other actions
+     * of the round, and another one starts once one of them completes.
      */
-    public void testDocumentFetchesRunOneAtATime() {
+    public void testDocumentFetchesRunAFewAtATime() {
         QueryRewriteContext ctx = new QueryRewriteContext(null, new NoOpNodeClient(threadPool), null);
-        int fetches = between(2, 10);
+        int fetches = between(2, 3 * QueryRewriteContext.MAX_CONCURRENT_FETCHES);
         List<ActionListener<Integer>> started = new ArrayList<>();
         Set<Integer> fetched = new HashSet<>();
         for (int i = 0; i < fetches; i++) {
@@ -132,7 +133,11 @@ public class QueryRewriteAsyncActionTests extends ESTestCase {
         ctx.executeAsyncActions(round);
         assertEquals("the other actions do not wait for the fetches", otherActions, otherActionsRun.get());
         for (int completed = 0; completed < fetches; completed++) {
-            assertEquals("a fetch starts once the one before it has completed", completed + 1, started.size());
+            assertEquals(
+                "a fetch starts once one of those running has completed",
+                Math.min(fetches, completed + QueryRewriteContext.MAX_CONCURRENT_FETCHES),
+                started.size()
+            );
             assertFalse(round.isDone());
             started.get(completed).onResponse(completed);
         }
@@ -146,7 +151,7 @@ public class QueryRewriteAsyncActionTests extends ESTestCase {
     public void testDocumentFetchesStopOnceAFetchFails() {
         QueryRewriteContext ctx = new QueryRewriteContext(null, new NoOpNodeClient(threadPool), null);
         List<ActionListener<Integer>> started = new ArrayList<>();
-        for (int i = between(2, 10); i > 0; i--) {
+        for (int i = between(QueryRewriteContext.MAX_CONCURRENT_FETCHES + 1, 3 * QueryRewriteContext.MAX_CONCURRENT_FETCHES); i > 0; i--) {
             ctx.registerUniqueAsyncAction(new TestDocumentFetch(i, started::add), result -> {});
         }
 
@@ -154,16 +159,19 @@ public class QueryRewriteAsyncActionTests extends ESTestCase {
         ctx.executeAsyncActions(round);
         started.get(0).onFailure(new IllegalStateException(ACTION_ERROR));
         assertEquals(ACTION_ERROR, expectThrows(IllegalStateException.class, round::actionGet).getMessage());
-        assertEquals(1, started.size());
+        for (int i = 1; i < QueryRewriteContext.MAX_CONCURRENT_FETCHES; i++) {
+            started.get(i).onResponse(i);
+        }
+        assertEquals(QueryRewriteContext.MAX_CONCURRENT_FETCHES, started.size());
     }
 
     /**
-     * The fetch that is running when another action fails the round completes, and the fetches after it do not run.
+     * The fetches that are running when another action fails the round complete, and the fetches after them do not run.
      */
     public void testDocumentFetchesStopOnceAnotherActionFails() {
         QueryRewriteContext ctx = new QueryRewriteContext(null, new NoOpNodeClient(threadPool), null);
         List<ActionListener<Integer>> started = new ArrayList<>();
-        for (int i = between(2, 10); i > 0; i--) {
+        for (int i = between(QueryRewriteContext.MAX_CONCURRENT_FETCHES + 1, 3 * QueryRewriteContext.MAX_CONCURRENT_FETCHES); i > 0; i--) {
             ctx.registerUniqueAsyncAction(new TestDocumentFetch(i, started::add), result -> {});
         }
         SetOnce<ActionListener<?>> otherAction = new SetOnce<>();
@@ -173,8 +181,10 @@ public class QueryRewriteAsyncActionTests extends ESTestCase {
         ctx.executeAsyncActions(round);
         otherAction.get().onFailure(new IllegalStateException(ACTION_ERROR));
         assertEquals(ACTION_ERROR, expectThrows(IllegalStateException.class, round::actionGet).getMessage());
-        started.get(0).onResponse(0);
-        assertEquals(1, started.size());
+        for (int i = 0; i < QueryRewriteContext.MAX_CONCURRENT_FETCHES; i++) {
+            started.get(i).onResponse(i);
+        }
+        assertEquals(QueryRewriteContext.MAX_CONCURRENT_FETCHES, started.size());
     }
 
     /**
@@ -189,7 +199,7 @@ public class QueryRewriteAsyncActionTests extends ESTestCase {
             }
         });
         List<ActionListener<Integer>> started = new ArrayList<>();
-        for (int i = between(2, 10); i > 0; i--) {
+        for (int i = between(QueryRewriteContext.MAX_CONCURRENT_FETCHES + 1, 3 * QueryRewriteContext.MAX_CONCURRENT_FETCHES); i > 0; i--) {
             ctx.registerUniqueAsyncAction(new TestDocumentFetch(i, started::add), result -> {});
         }
 
@@ -199,7 +209,7 @@ public class QueryRewriteAsyncActionTests extends ESTestCase {
         assertFalse(round.isDone());
         started.get(0).onResponse(0);
         expectThrows(TaskCancelledException.class, round::actionGet);
-        assertEquals(1, started.size());
+        assertEquals(QueryRewriteContext.MAX_CONCURRENT_FETCHES, started.size());
     }
 
     private TestRewritable rewrite(TestRewritable testRewritable, ActionListener<Void> listener) throws IOException, InterruptedException {

@@ -80,10 +80,11 @@ import static org.hamcrest.Matchers.everyItem;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.lessThan;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.notNullValue;
 
 /**
- * The documents that the terms lookups of a search name are fetched one at a time, and the values read from them are charged to the
+ * The documents that the terms lookups of a search name are fetched a few at a time, and the values read from them are charged to the
  * request breaker of the coordinating node until the search responds.
  */
 @ESIntegTestCase.ClusterScope(scope = ESIntegTestCase.Scope.TEST, numDataNodes = 0)
@@ -91,7 +92,8 @@ public class TermsLookupReservationIT extends ESIntegTestCase {
 
     private static final String INDEX = "test";
     private static final String LOOKUP_INDEX = "lookups";
-    private static final int LOOKUP_DOCS = 8;
+    // a search that looks up all of them trips a request breaker limit of 1mb before the last ones have started
+    private static final int LOOKUP_DOCS = 12;
     // enough values for a few lookups to go over a request breaker limit of 1mb
     private static final int VALUES_PER_LOOKUP_DOC = 4000;
     private static final String ORIGIN_HEADER = "test-origin";
@@ -237,7 +239,7 @@ public class TermsLookupReservationIT extends ESIntegTestCase {
             assertThat(ExceptionsHelper.unwrap(e, CircuitBreakingException.class), notNullValue());
             assertEquals(RestStatus.TOO_MANY_REQUESTS, ExceptionsHelper.status(e));
             assertThat(breaker.getTrippedCount(), greaterThan(tripsBefore));
-            assertThat("the lookups after the one that tripped are not fetched", totalFetches(), lessThan(LOOKUP_DOCS));
+            assertThat("the lookups that have not started when one trips are not fetched", totalFetches(), lessThan(LOOKUP_DOCS));
             assertBusy(() -> assertThat(breaker.getUsed(), equalTo(before)));
         } finally {
             updateClusterSettings(
@@ -353,15 +355,16 @@ public class TermsLookupReservationIT extends ESIntegTestCase {
     }
 
     /**
-     * However many lookups a search holds, a single document is being fetched at any time, in the thread context of the search.
+     * However many lookups a search holds, at most {@link QueryRewriteContext#MAX_CONCURRENT_FETCHES} documents are being fetched at any
+     * time, in the thread context of the search.
      */
-    public void testLookupDocumentsAreFetchedOneAtATime() throws Exception {
+    public void testLookupDocumentsAreFetchedAFewAtATime() throws Exception {
         startCluster();
         assertHitCount(
             client(coordinatingNode).filterWithHeader(Map.of(ORIGIN_HEADER, "search")).prepareSearch(INDEX).setQuery(lookups(LOOKUP_DOCS)),
             1L
         );
-        assertThat(mostFetchesRunning.get(), equalTo(1));
+        assertThat(mostFetchesRunning.get(), lessThanOrEqualTo(QueryRewriteContext.MAX_CONCURRENT_FETCHES));
         synchronized (fetchOrigins) {
             assertThat(fetchOrigins, hasSize(LOOKUP_DOCS));
             assertThat(fetchOrigins, everyItem(equalTo("search")));
@@ -388,12 +391,12 @@ public class TermsLookupReservationIT extends ESIntegTestCase {
         } finally {
             completeFetches.countDown();
         }
-        // the fetch that was running completes, and nothing starts the ones after it
+        // the fetches that were running complete, and nothing starts the ones after them
         assertBusy(() -> {
             assertThat(fetchesRunning.get(), equalTo(0));
             assertThat(clusterAdmin().prepareListTasks().setActions(TransportGetAction.TYPE.name() + "*").get().getTasks(), empty());
         });
-        assertThat(totalFetches(), equalTo(1));
+        assertThat(totalFetches(), lessThanOrEqualTo(QueryRewriteContext.MAX_CONCURRENT_FETCHES));
         assertBusy(() -> assertThat(breaker.getUsed(), equalTo(before)));
     }
 

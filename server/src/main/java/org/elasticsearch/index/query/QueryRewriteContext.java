@@ -77,6 +77,9 @@ import static org.elasticsearch.search.SearchService.DEFAULT_ALLOW_PARTIAL_SEARC
  */
 public class QueryRewriteContext {
 
+    /** At most this many actions that fetch a document run at a time, see {@link #executeAsyncActions}. */
+    static final int MAX_CONCURRENT_FETCHES = 4;
+
     protected final MapperService mapperService;
     protected final MappingLookup mappingLookup;
     protected final Map<String, MappedFieldType> runtimeMappings;
@@ -625,11 +628,12 @@ public class QueryRewriteContext {
      * Executes all registered async actions and notifies the listener once it's done. The value that is passed to the listener is always
      * <code>null</code>. The list of registered actions is cleared once this method returns.
      *
-     * <p>The actions run all at once, except those that {@linkplain QueryRewriteAsyncAction#fetchesDocument() fetch a document}, which
-     * run one after the other. A fetched document is on the heap from when it is read from its shard until the action has taken what
-     * it needs from it, and nothing bounds how many documents wait at that point: on a node that holds the shards, the get thread pool
-     * reads the documents of every fetch it has queued before it hands the first of them back. Fetching one document at a time keeps a
-     * single one on the heap, however many a request fetches.
+     * <p>The actions run all at once, except those that {@linkplain QueryRewriteAsyncAction#fetchesDocument() fetch a document}, of
+     * which at most {@value #MAX_CONCURRENT_FETCHES} run at a time. A fetched document is on the heap from when it is read from its
+     * shard until the action has taken what it needs from it, and nothing bounds how many documents wait at that point: on a node that
+     * holds the shards, the get thread pool reads the documents of every fetch it has queued before it hands the first of them back.
+     * Running a few fetches at a time bounds how many documents are on the heap, however many a request fetches, and lets the fetches
+     * of a request overlap.
      */
     public void executeAsyncActions(ActionListener<Void> listener) {
         if (hasAsyncActions() == false) {
@@ -672,8 +676,6 @@ public class QueryRewriteContext {
                     entry.execute(actionClient, internalListener, copyUniqueAsyncActions.get(entry));
                 }
             }
-            // One document on the heap at a time, however many a request fetches.
-            final int maxConcurrentFetches = 1;
             ThrottledIterator.run(documentFetches.iterator(), (releasable, fetch) -> {
                 if (countDown.isCountedDown()) {
                     // an action has already failed the round, so nothing would use the document
@@ -684,7 +686,7 @@ public class QueryRewriteContext {
                         fetch.execute(actionClient, l, copyUniqueAsyncActions.get(fetch));
                     });
                 }
-            }, maxConcurrentFetches, () -> {});
+            }, MAX_CONCURRENT_FETCHES, () -> {});
         }
     }
 

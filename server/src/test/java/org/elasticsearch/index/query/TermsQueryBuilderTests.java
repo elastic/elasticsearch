@@ -79,6 +79,7 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.lessThan;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 
 public class TermsQueryBuilderTests extends AbstractQueryTestCase<TermsQueryBuilder> {
     private List<Object> randomTerms;
@@ -386,8 +387,8 @@ public class TermsQueryBuilderTests extends AbstractQueryTestCase<TermsQueryBuil
     }
 
     /**
-     * Lookups are fetched one after the other, so once one of them fails the rewrite, the documents of the lookups after it are not
-     * fetched.
+     * Once a lookup fails the rewrite, the documents of the lookups that have not started are not fetched. Every lookup here fails, so
+     * at most the {@link QueryRewriteContext#MAX_CONCURRENT_FETCHES} that start together are fetched.
      */
     public void testTermsLookupsAfterAFailedLookupAreNotFetched() {
         int maxTermsCount = IndexSettings.MAX_TERMS_COUNT_SETTING.get(Settings.EMPTY);
@@ -398,11 +399,9 @@ public class TermsQueryBuilderTests extends AbstractQueryTestCase<TermsQueryBuil
         lookupTermsOverride = tooManyTerms;
 
         lookupGetCount.set(0);
-        expectThrows(
-            IllegalArgumentException.class,
-            () -> rewriteAndFetch(distinctTermsLookups(between(2, 8)), createQueryRewriteContext())
-        );
-        assertEquals(1, lookupGetCount.get());
+        int lookups = between(QueryRewriteContext.MAX_CONCURRENT_FETCHES + 1, 2 * QueryRewriteContext.MAX_CONCURRENT_FETCHES);
+        expectThrows(IllegalArgumentException.class, () -> rewriteAndFetch(distinctTermsLookups(lookups), createQueryRewriteContext()));
+        assertThat(lookupGetCount.get(), lessThanOrEqualTo(QueryRewriteContext.MAX_CONCURRENT_FETCHES));
     }
 
     /**
@@ -429,7 +428,7 @@ public class TermsQueryBuilderTests extends AbstractQueryTestCase<TermsQueryBuil
 
     /**
      * A request whose lookups resolve more values than the breaker has room for fails with the lookup that goes over the limit, and
-     * the lookups after it are not fetched.
+     * the lookups that have not started by then are not fetched.
      */
     public void testTermsLookupValuesOverTheBreakerLimitFailTheRewrite() {
         lookupTermsOverride = randomLookupTerms();
@@ -440,12 +439,17 @@ public class TermsQueryBuilderTests extends AbstractQueryTestCase<TermsQueryBuil
         context.setLookupReservation(new LookupReservation(breaker));
 
         lookupGetCount.set(0);
-        expectThrows(CircuitBreakingException.class, () -> rewriteAndFetch(distinctTermsLookups(lookupsThatFit + between(1, 4)), context));
-        assertEquals(lookupsThatFit + 1, lookupGetCount.get());
+        // the lookups that start together, and one more for each lookup that fits
+        int mostFetched = QueryRewriteContext.MAX_CONCURRENT_FETCHES + lookupsThatFit;
+        expectThrows(CircuitBreakingException.class, () -> rewriteAndFetch(distinctTermsLookups(mostFetched + between(1, 4)), context));
+        assertThat(lookupGetCount.get(), lessThanOrEqualTo(mostFetched));
         assertThat(breaker.getUsed(), equalTo(0L));
 
-        // and a request within the limit passes it
-        assertThat(rewriteAndFetch(distinctTermsLookups(lookupsThatFit), context), instanceOf(BoolQueryBuilder.class));
+        // and a request within the limit passes it. It has a reservation of its own, since lookups of the failed request can still be
+        // completing, and would charge a reservation that this request holds.
+        QueryRewriteContext withinLimit = createQueryRewriteContext();
+        withinLimit.setLookupReservation(new LookupReservation(breaker));
+        assertThat(rewriteAndFetch(distinctTermsLookups(lookupsThatFit), withinLimit), instanceOf(BoolQueryBuilder.class));
         assertThat(breaker.getUsed(), equalTo(0L));
     }
 

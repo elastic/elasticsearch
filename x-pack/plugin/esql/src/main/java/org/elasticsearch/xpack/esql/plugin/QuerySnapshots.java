@@ -80,10 +80,14 @@ public final class QuerySnapshots {
      * Whether {@code plan} reads its indices through a snapshot: it {@link #available can}, and it reads them more than
      * once. A join that runs its sub plan first reads them in two executions. A fetch after the merge of a {@code FORK}
      * reads again the documents that the branches, each an execution of its own, found.
+     * <p>
+     * A fetch from a remote cluster takes a snapshot too, also for a query with one execution. The snapshot holds the
+     * readers of every cluster until the query ends. Without it each remote cluster would have to keep readers for the
+     * querying cluster, and to free the ones no row it sends reads.
      */
     public static boolean needed(LogicalPlan plan, TransportVersion minimumVersion) {
         return available(plan, minimumVersion)
-            && plan.anyMatch(p -> p instanceof SubPlanJoin join && join.needsSubPlan() || fetchesTheRowsOfAFork(p));
+            && plan.anyMatch(p -> p instanceof SubPlanJoin join && join.needsSubPlan() || fetchesFromTheSnapshot(p));
     }
 
     /**
@@ -96,8 +100,8 @@ public final class QuerySnapshots {
             && PlannerUtils.snapshotRelations(plan).isEmpty() == false;
     }
 
-    private static boolean fetchesTheRowsOfAFork(LogicalPlan plan) {
-        return plan instanceof Fetch fetch && fetch.child().anyMatch(Fork.class::isInstance);
+    private static boolean fetchesFromTheSnapshot(LogicalPlan plan) {
+        return plan instanceof Fetch fetch && (fetch.readsARemoteCluster() || fetch.child().anyMatch(Fork.class::isInstance));
     }
 
     /**

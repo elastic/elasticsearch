@@ -213,7 +213,7 @@ public class FetchOperatorTests extends ComputeTestCase {
             assertThat(dataNodes.get(2).requests, empty());
             FetchRequest request = dataNodes.get(0).requests.getFirst();
             assertThat(documents(request), equalTo(Set.of(first.get(0), second.get(0), second.get(1))));
-            assertThat(request.shards().stream().map(FetchRequest.ShardDocs::freeAfterFetch).toList(), everyItem(equalTo(true)));
+            assertThat(request.shardDocs().stream().map(FetchRequest.ShardDocs::freeAfterFetch).toList(), everyItem(equalTo(true)));
             assertThat(request.sessionId(), equalTo("query-session"));
             assertThat(request.indices(), equalTo(new String[] { "index*" }));
             assertThat(request.attributes().stream().map(Attribute::name).toList(), equalTo(List.of("id", "value")));
@@ -327,7 +327,7 @@ public class FetchOperatorTests extends ComputeTestCase {
             new int[] { 0, 0, 1 },
             new int[] { 1, 2, 3 }
         );
-        client().fetch(node.transport.getLocalNode(), List.of(docs), FETCHED, listener);
+        client().fetch(FetchNode.local(node.id()), List.of(docs), FETCHED, listener.map(QueryFetchClient.Fetched::response));
     }
 
     private TaskId queryId() {
@@ -508,17 +508,17 @@ public class FetchOperatorTests extends ComputeTestCase {
         assertThat(e, instanceOf(NoNodeAvailableException.class));
 
         String throwing = dataNodes.get(0).id();
-        QueryFetchClient.Sender cannotSend = (target, request, parentTask, listener) -> {
+        QueryFetchClient.Sender cannotSend = (node, target, request, parentTask, listener) -> {
             if (target.getId().equals(throwing)) {
                 throw new IllegalStateException("can't send to [n1]");
             }
-            send(target, request, parentTask, listener);
+            send(node, target, request, parentTask, listener);
         };
         e = expectThrows(Exception.class, () -> run(client(() -> clusterService.state().nodes(), cannotSend), input));
         assertThat(e.getMessage(), equalTo("can't send to [n1]"));
 
-        // each request completed its drivers once, also the one that never reached its node
-        assertThat(drivers.completed, hasSize(allRequests().size() + 1));
+        // each request completed its drivers once, also the two that never reached their node
+        assertThat(drivers.completed, hasSize(allRequests().size() + 2));
     }
 
     /**
@@ -647,21 +647,20 @@ public class FetchOperatorTests extends ComputeTestCase {
             }
         }, clusterService);
         trackers.add(tracker);
-        return new QueryFetchClient(
-            sender,
-            threadPool.getThreadContext(),
-            nodes,
+        return new QueryFetchClient(sender, threadPool.getThreadContext(), new FetchNodeDirectory(nodes, (clusterAlias, listener) -> {
+            throw new AssertionError("the query reads no remote cluster");
+        }, threadPool.getThreadContext()),
             new QueryFetchScope(rootTask, "query-session", EsqlTestUtils.TEST_CFG, drivers, tracker),
-            new OriginalIndices(new String[] { "index*" }, SearchRequest.DEFAULT_INDICES_OPTIONS)
+            Map.of("", new OriginalIndices(new String[] { "index*" }, SearchRequest.DEFAULT_INDICES_OPTIONS))
         );
     }
 
     /**
      * Sends a request the way {@link FetchService} does, reading the response into the memory of the query.
      */
-    private void send(DiscoveryNode target, FetchRequest request, Task parentTask, ActionListener<FetchResponse> listener) {
+    private void send(FetchNode node, DiscoveryNode target, FetchRequest request, Task parentTask, ActionListener<FetchResponse> listener) {
         QueryScheduler.QueryPart part = queryScheduler.part(queryId(), rootTask.getId());
-        FetchService.sendFetch(coordinator, blockFactory, blockFactory.bigArrays(), part, target, request, parentTask, listener);
+        FetchService.sendFetch(coordinator, blockFactory, blockFactory.bigArrays(), part, node, target, request, parentTask, listener);
     }
 
     private MockTransportService startTransport(String name) {
@@ -752,7 +751,7 @@ public class FetchOperatorTests extends ComputeTestCase {
                 channel.sendResponse(new IllegalStateException("rejected by [" + name + "]"));
                 return;
             }
-            for (FetchRequest.ShardDocs shard : request.shards()) {
+            for (FetchRequest.ShardDocs shard : request.shardDocs()) {
                 if (shard.contextId().equals(missingContext)) {
                     channel.sendResponse(new SearchContextMissingException(shard.contextId()));
                     return;
@@ -777,7 +776,7 @@ public class FetchOperatorTests extends ComputeTestCase {
          */
         private FetchResponse respond(FetchRequest request) {
             List<Page> pages = new ArrayList<>();
-            for (FetchRequest.ShardDocs shard : request.shards()) {
+            for (FetchRequest.ShardDocs shard : request.shardDocs()) {
                 try (
                     BytesRefBlock.Builder ids = responseBlocks.newBytesRefBlockBuilder(shard.docCount());
                     LongBlock.Builder values = responseBlocks.newLongBlockBuilder(shard.docCount())
@@ -886,7 +885,7 @@ public class FetchOperatorTests extends ComputeTestCase {
      */
     private Set<Ref> documents(FetchRequest request) {
         Set<Ref> documents = new HashSet<>();
-        for (FetchRequest.ShardDocs shard : request.shards()) {
+        for (FetchRequest.ShardDocs shard : request.shardDocs()) {
             DocOrigin origin = origins.stream().filter(o -> o.contextId().equals(shard.contextId())).findFirst().orElseThrow();
             for (int d = 0; d < shard.docCount(); d++) {
                 documents.add(new Ref(origin, shard.segments()[d], shard.docs()[d]));

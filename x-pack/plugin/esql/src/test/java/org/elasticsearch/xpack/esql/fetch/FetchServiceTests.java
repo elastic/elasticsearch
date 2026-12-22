@@ -226,7 +226,7 @@ public class FetchServiceTests extends FetchContextsTestCase {
         List<OpenShard> shards = openEveryShard();
         FetchRequest everyShard = request(shards, allNs());
         // the shard with the most documents holds more than one full slice, enough for two drivers
-        FetchRequest.ShardDocs largest = everyShard.shards()
+        FetchRequest.ShardDocs largest = everyShard.shardDocs()
             .stream()
             .max(Comparator.comparingInt(FetchRequest.ShardDocs::docCount))
             .orElseThrow();
@@ -252,7 +252,7 @@ public class FetchServiceTests extends FetchContextsTestCase {
 
         try (Fetched fetched = fetch(request, newTask(), throughTheQueryScheduler(), tinyJumbo)) {
             assertThat(rows(fetched.pages()), equalTo(expectedRows(shards, request)));
-            assertThat(fetched.pages(), hasSize(slices(request.shards()).sliceCount()));
+            assertThat(fetched.pages(), hasSize(slices(request.shardDocs()).sliceCount()));
         }
         freeAndAssertAllFreed(shards);
     }
@@ -288,8 +288,8 @@ public class FetchServiceTests extends FetchContextsTestCase {
     public void testAMissingContextFailsTheRequest() throws Exception {
         List<OpenShard> shards = openEveryShard();
         FetchRequest request = request(shards, allNs(), Set.copyOf(contextIds(shards)));
-        int missing = between(0, request.shards().size() - 1);
-        List<FetchRequest.ShardDocs> withMissing = new ArrayList<>(request.shards());
+        int missing = between(0, request.shardDocs().size() - 1);
+        List<FetchRequest.ShardDocs> withMissing = new ArrayList<>(request.shardDocs());
         FetchRequest.ShardDocs shard = withMissing.get(missing);
         String sessionId = shard.contextId().getSessionId();
         ShardSearchContextId gone = randomBoolean()
@@ -486,7 +486,7 @@ public class FetchServiceTests extends FetchContextsTestCase {
         long bytes = chargeEachSearchContext();
 
         try (Fetched fetched = fetch(request)) {
-            assertThat(fetched.info().peakMemoryBytes(), greaterThanOrEqualTo(bytes * request.shards().size()));
+            assertThat(fetched.info().peakMemoryBytes(), greaterThanOrEqualTo(bytes * request.shardDocs().size()));
         }
         freeAndAssertAllFreed(shards);
         assertBusy(() -> assertThat(searchService().queryScheduler().queries(), equalTo(0)));
@@ -499,7 +499,7 @@ public class FetchServiceTests extends FetchContextsTestCase {
     public void testAFailedRequestSendsThePeakMemoryOfTheQuery() throws Exception {
         List<OpenShard> shards = openEveryShard();
         FetchRequest request = request(shards, allNs());
-        List<FetchRequest.ShardDocs> withMissing = new ArrayList<>(request.shards());
+        List<FetchRequest.ShardDocs> withMissing = new ArrayList<>(request.shardDocs());
         FetchRequest.ShardDocs last = withMissing.removeLast();
         ShardSearchContextId gone = new ShardSearchContextId(last.contextId().getSessionId(), Long.MAX_VALUE);
         withMissing.add(new FetchRequest.ShardDocs(last.shardId(), gone, false, last.segments(), last.docs()));
@@ -543,7 +543,7 @@ public class FetchServiceTests extends FetchContextsTestCase {
             return fetched;
         }));
         try (Fetched fetched = future.actionGet(TimeValue.timeValueSeconds(30))) {
-            assertThat(usage.get().peakMemoryBytes(), greaterThanOrEqualTo(bytes * request.shards().size()));
+            assertThat(usage.get().peakMemoryBytes(), greaterThanOrEqualTo(bytes * request.shardDocs().size()));
             assertThat(usage.get().peakMemoryBytes(), equalTo(fetched.info().peakMemoryBytes()));
         }
         freeAndAssertAllFreed(shards);
@@ -597,7 +597,7 @@ public class FetchServiceTests extends FetchContextsTestCase {
             onePerSegment.addAll(nBySegment.values());
         }
         FetchRequest request = withTaskConcurrency(request(shards, onePerSegment), between(2, 16));
-        assertThat(slices(request.shards()).sliceCount(), greaterThan(1));
+        assertThat(slices(request.shardDocs()).sliceCount(), greaterThan(1));
         FetchRequest profiled = withConfiguration(request, new ConfigurationBuilder(request.configuration()).profile(true).build());
 
         try (Fetched fetched = fetch(profiled)) {
@@ -654,7 +654,7 @@ public class FetchServiceTests extends FetchContextsTestCase {
         assertThat(queryId.get(), equalTo(task.getParentTaskId()));
         assertThat(
             searchedShards.get().stream().map(searched -> searched.shard().shardId()).toList(),
-            containsInAnyOrder(request.shards().stream().map(FetchRequest.ShardDocs::shardId).toArray())
+            containsInAnyOrder(request.shardDocs().stream().map(FetchRequest.ShardDocs::shardId).toArray())
         );
         for (QueryScheduler.SearchedShard searched : searchedShards.get()) {
             assertFalse("a slice of " + searched.shard().shardId() + " is left", searched.hasWork().getAsBoolean());
@@ -806,7 +806,7 @@ public class FetchServiceTests extends FetchContextsTestCase {
     }
 
     private static FetchRequest withConfiguration(FetchRequest request, Configuration configuration) {
-        return copy(request, request.indices(), request.shards(), configuration);
+        return copy(request, request.indices(), request.shardDocs(), configuration);
     }
 
     private static FetchRequest withTaskConcurrency(FetchRequest request, int taskConcurrency) {
@@ -815,7 +815,7 @@ public class FetchServiceTests extends FetchContextsTestCase {
     }
 
     private static FetchRequest withIndices(FetchRequest request, String... indices) {
-        return copy(request, indices, request.shards(), request.configuration());
+        return copy(request, indices, request.shardDocs(), request.configuration());
     }
 
     private static FetchRequest copy(
@@ -839,7 +839,7 @@ public class FetchServiceTests extends FetchContextsTestCase {
      */
     private static List<Tuple<String, Long>> expectedRows(List<OpenShard> shards, FetchRequest request) {
         List<Tuple<String, Long>> rows = new ArrayList<>();
-        for (FetchRequest.ShardDocs shardDocs : request.shards()) {
+        for (FetchRequest.ShardDocs shardDocs : request.shardDocs()) {
             OpenShard shard = shards.stream().filter(s -> s.shardId().equals(shardDocs.shardId())).findFirst().orElseThrow();
             for (int i = 0; i < shardDocs.docCount(); i++) {
                 int segment = shardDocs.segments()[i];

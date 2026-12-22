@@ -1113,15 +1113,19 @@ public class PlanFetchTests extends ESTestCase {
         assertThat("the same branches over one index get the fetch phase", applyTo(sameIndices).collect(Fetch.class), hasSize(1));
     }
 
-    /** Rows from a remote cluster cannot be fetched yet, so a branch over one keeps the plan eager. */
-    public void testAForkBranchOverARemoteClusterStaysEager() {
+    /** The branches of a {@code FORK} may read remote clusters, if every branch reads the same ones. */
+    public void testAForkOverARemoteClusterFetches() {
         assumeQuerySnapshot();
         Attribute firstName = field("first_name", DataType.KEYWORD);
         Attribute sort = field("sort", DataType.LONG);
         List<Attribute> output = List.of(firstName, sort);
-        EsRelation remote = relation("idx", output, Map.of("remote", List.of("idx")));
-        LogicalPlan plan = forkPlan(firstName, sort, List.of(remote, remote));
-        assertThat(applyTo(plan), sameInstance(plan));
+        EsRelation both = relation("idx", output, Map.of("", List.of("idx"), "remote", List.of("idx")));
+        Fetch fetch = single(applyTo(forkPlan(firstName, sort, List.of(both, both))), Fetch.class);
+        assertThat(fetch.originalIndices().keySet(), containsInAnyOrder("", "remote"));
+
+        EsRelation remoteOnly = relation("idx", output, Map.of("remote", List.of("idx")));
+        LogicalPlan otherClusters = forkPlan(firstName, sort, List.of(both, remoteOnly));
+        assertThat(applyTo(otherClusters), sameInstance(otherClusters));
     }
 
     /** An aggregation before the cut builds each row from several documents, so no row has one {@code _doc}. */
@@ -1233,10 +1237,42 @@ public class PlanFetchTests extends ESTestCase {
         assertThat(names(fetch.child().output()), equalTo(List.of("_doc", "unmapped_kw", "sort")));
     }
 
-    /** Rows from a remote cluster cannot be fetched yet, the plan stays eager. */
-    public void testRemoteClusterStaysEager() {
-        LogicalPlan plan = topNPlan(List.of(field("first_name", DataType.KEYWORD)), Map.of("remote", List.of("idx")));
-        assertThat(applyTo(plan), sameInstance(plan));
+    /**
+     * A fetch from a remote cluster carries the index expressions of every cluster it reads. A cluster without a matching index
+     * has no document to fetch.
+     */
+    public void testFetchesFromRemoteClusters() {
+        assumeQuerySnapshot();
+        Map<String, List<String>> concreteIndices = Map.of("", List.of("idx"), "remote", List.of("idx"), "empty", List.of());
+        LogicalPlan plan = applyTo(topNPlan(List.of(field("first_name", DataType.KEYWORD)), concreteIndices));
+        Fetch fetch = single(plan, Fetch.class);
+        assertThat(names(fetch.fetchedAttributes()), equalTo(List.of("first_name")));
+        assertThat(fetch.originalIndices(), equalTo(Map.of("", List.of("idx"), "remote", List.of("idx"))));
+        assertTrue("the documents name the readers of the snapshot", QuerySnapshots.needed(plan, TransportVersion.current()));
+    }
+
+    /**
+     * Every node of every cluster takes part in a fetch across clusters. One that is too old keeps the plan eager. A fetch from
+     * the local cluster doesn't need the newer version.
+     */
+    public void testAFetchFromARemoteClusterNeedsEveryNodeToSupportIt() {
+        assumeQuerySnapshot();
+        List<Attribute> returned = List.of(field("first_name", DataType.KEYWORD));
+        TransportVersion tooOld = TransportVersionUtils.getPreviousVersion(PlanFetch.REMOTE_MINIMUM);
+        LogicalPlan remote = topNPlan(returned, Map.of("remote", List.of("idx")));
+        assertThat(applyTo(remote, ALWAYS, tooOld), sameInstance(remote));
+        assertThat(applyTo(remote, ALWAYS, PlanFetch.REMOTE_MINIMUM).collect(Fetch.class), hasSize(1));
+        LogicalPlan local = topNPlan(returned, Map.of("", List.of("idx")));
+        assertThat(applyTo(local, ALWAYS, tooOld).collect(Fetch.class), hasSize(1));
+    }
+
+    /** With {@code AUTO}, a query across clusters stays eager, also one that loads {@code _source}. */
+    public void testAutoKeepsARemoteClusterEager() {
+        assumeQuerySnapshot();
+        Attribute source = new MetadataAttribute(Source.EMPTY, "_source", DataType.SOURCE, false);
+        LogicalPlan remote = topNPlan(List.of(source), Map.of("", List.of("idx"), "remote", List.of("idx")));
+        assertThat(applyTo(remote, AUTO, TransportVersion.current()), sameInstance(remote));
+        assertThat("the plan can use the fetch phase", applyTo(remote).collect(Fetch.class), hasSize(1));
     }
 
     /** A local TopN only cuts the rows of one node, so it doesn't pick the global winners the fetch loads. */
@@ -1519,11 +1555,15 @@ public class PlanFetchTests extends ESTestCase {
     }
 
     private static LogicalPlan applyTo(LogicalPlan plan) {
+        return applyTo(plan, ALWAYS, TransportVersion.current());
+    }
+
+    private static LogicalPlan applyTo(LogicalPlan plan, EsqlFlags flags, TransportVersion minimumVersion) {
         LogicalOptimizerContext context = new LogicalOptimizerContext(
             configuration(Settings.EMPTY),
             FoldContext.small(),
-            TransportVersion.current(),
-            ALWAYS
+            minimumVersion,
+            flags
         );
         return new PlanFetch().apply(plan, context);
     }
@@ -1544,11 +1584,13 @@ public class PlanFetchTests extends ESTestCase {
     }
 
     private static EsRelation relation(String index, List<Attribute> output, Map<String, List<String>> concreteIndices) {
+        Map<String, List<String>> originalIndices = new HashMap<>();
+        concreteIndices.keySet().forEach(cluster -> originalIndices.put(cluster, List.of(index)));
         return new EsRelation(
             Source.EMPTY,
             index,
             IndexMode.STANDARD,
-            Map.of("", List.of(index)),
+            concreteIndices.isEmpty() ? Map.of("", List.of(index)) : originalIndices,
             concreteIndices,
             Map.of(index, new IndexProperties(IndexMode.STANDARD, 0)),
             output

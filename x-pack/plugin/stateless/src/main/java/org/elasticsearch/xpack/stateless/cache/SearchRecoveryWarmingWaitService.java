@@ -98,9 +98,9 @@ public final class SearchRecoveryWarmingWaitService {
     /// (see `TransportStatelessUnpromotableRelocationAction`), so the warming it waited on can stop early. It is not run after any other
     /// outcome: the recovery goes on, and may not check for cancellation again, so a later cancellation must not stop the warming.
     ///
-    /// `directory` and `bytesToWarm` only feed the timeout log line. The data set size comes from `directory`, not from
-    /// [IndexShard#storeStats], because the latter calls `ensureOpen()` and fails the shard on `IOException`; neither is acceptable
-    /// while logging on a path where the store may already be closing.
+    /// `directory` and `bytesToWarm` feed the metric attributes, the timeout re-evaluation and the timeout log line. The data set size
+    /// comes from `directory`, not from [IndexShard#storeStats], because the latter calls `ensureOpen()` and fails the shard on
+    /// `IOException`; neither is acceptable on a path where the store may already be closing.
     ActionListener<Void> registerRecoveryWait(
         SearchRecoveryTimeout initialPlan,
         Supplier<ClusterState> clusterStateSupplier,

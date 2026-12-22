@@ -621,10 +621,6 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
         ensureSearchHits(indexName, totalDocs);
     }
 
-    @TestLogging(
-        value = "org.elasticsearch.xpack.stateless.cache.SearchRecoveryWarmingWaitService:DEBUG",
-        reason = "the timeout extension is logged at DEBUG"
-    )
     public void testSearchRecoveryWarmingTimeoutReevaluationWhenSourceStartsShuttingDown() throws Exception {
         final var relocationTimeoutSlice = TimeValue.timeValueMillis(200);
         final var gracePeriodCap = TimeValue.timeValueSeconds(4);
@@ -762,10 +758,6 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
         assertThat(evaluationsPerShard(warmingServiceOnTargetNode).values(), hasItem(greaterThan(2L)));
     }
 
-    @TestLogging(
-        value = "org.elasticsearch.xpack.stateless.cache.SearchRecoveryWarmingWaitService:DEBUG",
-        reason = "the timeout extension is logged at DEBUG"
-    )
     public void testSearchRecoveryWarmingTimeoutIsNotReevaluatedWhenDisabled() {
         final var relocationTimeoutSlice = TimeValue.timeValueMillis(200);
         final int numberOfShards = randomIntBetween(1, 3);

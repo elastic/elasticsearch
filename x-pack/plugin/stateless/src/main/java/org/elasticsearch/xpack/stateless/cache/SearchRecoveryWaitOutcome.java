@@ -32,11 +32,11 @@ public enum SearchRecoveryWaitOutcome {
     WARMING_COMPLETE;
 
     /** @return whether the wait ended because a timeout elapsed, whether or not it had been extended */
-    public boolean isTimeout() {
+    boolean isTimeout() {
         return this == TIMEOUT || this == TIMEOUT_NOT_EXTENDED;
     }
 
-    public static SearchRecoveryWaitOutcome timeout(boolean extended) {
+    static SearchRecoveryWaitOutcome timeout(boolean extended) {
         return extended ? TIMEOUT : TIMEOUT_NOT_EXTENDED;
     }
 

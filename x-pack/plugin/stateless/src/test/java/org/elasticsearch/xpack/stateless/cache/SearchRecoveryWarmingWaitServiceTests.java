@@ -31,14 +31,12 @@ import org.elasticsearch.telemetry.TelemetryProvider;
 import org.elasticsearch.telemetry.metric.MeterRegistry;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.MockLog;
-import org.elasticsearch.test.junit.annotations.TestLogging;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.stateless.StatelessPlugin;
 import org.elasticsearch.xpack.stateless.cache.SearchRecoveryTimeout.TimeoutContext;
 import org.elasticsearch.xpack.stateless.cache.SearchRecoveryWarmingTestUtils.CapturingScheduleThreadPool;
 import org.elasticsearch.xpack.stateless.lucene.BlobStoreCacheDirectory;
-import org.mockito.Mockito;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -100,7 +98,7 @@ public class SearchRecoveryWarmingWaitServiceTests extends ESTestCase {
         final var clusterSettings = newClusterSettings(Settings.EMPTY);
         // Mocked only because the timeout calculation cannot be built without a cache service. The wait never reads from it: with
         // re-evaluation disabled the calculation ends the wait before it looks at the cache.
-        final var cacheService = Mockito.mock(StatelessSharedBlobCacheService.class);
+        final var cacheService = mock(StatelessSharedBlobCacheService.class);
         return new SearchRecoveryWarmingWaitService(
             threadPool,
             meterRegistry,
@@ -154,7 +152,7 @@ public class SearchRecoveryWarmingWaitServiceTests extends ESTestCase {
         final var clusterSettings = newClusterSettings(settings);
         // Mocked only because the timeout calculation cannot be built without a cache service. The wait never reads from it: the
         // planning that would is overridden below.
-        final var cacheService = Mockito.mock(StatelessSharedBlobCacheService.class);
+        final var cacheService = mock(StatelessSharedBlobCacheService.class);
         return new SearchRecoveryWarmingWaitService(
             threadPool,
             meterRegistry,
@@ -782,10 +780,6 @@ public class SearchRecoveryWarmingWaitServiceTests extends ESTestCase {
     ///
     /// The test verifies by switching the plan between re-evaluations: the INFO log on the first re-evaluation must
     /// reflect the new plan's context, not the one that was current when the listener was built.
-    @TestLogging(
-        value = "org.elasticsearch.xpack.stateless.cache.SearchRecoveryWarmingWaitService:DEBUG",
-        reason = "the wait logs how it ended or was extended at DEBUG"
-    )
     public void testReevaluationLoopPicksUpUpdatedPlanOnEachExpiry() {
         final var budget = TimeValue.timeValueMillis(1_000);
         final var sliceSize = TimeValue.timeValueMillis(300);
@@ -1219,10 +1213,6 @@ public class SearchRecoveryWarmingWaitServiceTests extends ESTestCase {
         assertSearchRecoveryAttributes(measurements.getFirst(), expectedOutcome, expectedTimeoutContext, "<=100MiB");
     }
 
-    @TestLogging(
-        value = "org.elasticsearch.xpack.stateless.cache.SearchRecoveryWarmingWaitService:DEBUG",
-        reason = "the wait logs how it ended or was extended at DEBUG"
-    )
     public void testTimeoutLogsAfterExtensionReportTotalWaitAndLatestContext() {
         final var settings = Settings.builder()
             .put(SearchRecoveryTimeoutCalculationService.OFFLINE_WARMING_TOTAL_TIMEOUT_CAP_SETTING.getKey(), TimeValue.timeValueSeconds(10))

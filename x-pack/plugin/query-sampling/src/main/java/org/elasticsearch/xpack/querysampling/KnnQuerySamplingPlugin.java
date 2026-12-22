@@ -28,6 +28,7 @@ import org.elasticsearch.threadpool.ExecutorBuilder;
 import org.elasticsearch.threadpool.FixedExecutorBuilder;
 import org.elasticsearch.xpack.querysampling.capture.CaptureHandoff;
 import org.elasticsearch.xpack.querysampling.capture.QueryCaptureSink;
+import org.elasticsearch.xpack.querysampling.capture.SearchIndexResolver;
 import org.elasticsearch.xpack.querysampling.dedup.MultiplicityTracker;
 import org.elasticsearch.xpack.querysampling.sampling.PickBudget;
 import org.elasticsearch.xpack.querysampling.sampling.QuerySampler;
@@ -111,7 +112,7 @@ public class KnnQuerySamplingPlugin extends Plugin implements SystemIndexPlugin 
                 clusterSettings,
                 handoff::offer,
                 services.threadPool()::relativeTimeInMillis,
-                request -> resolver.concreteIndexNames(projectResolver.getProjectMetadata(clusterService.state()), request)
+                new SearchIndexResolver(resolver, () -> projectResolver.getProjectMetadata(clusterService.state()))
             )
         );
         return List.of();

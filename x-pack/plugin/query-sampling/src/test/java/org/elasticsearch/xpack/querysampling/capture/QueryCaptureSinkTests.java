@@ -37,6 +37,7 @@ import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.querysampling.QuerySamplingSettings;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -185,17 +186,21 @@ public class QueryCaptureSinkTests extends ESTestCase {
         assertThat(failing.knnSearches(), equalTo(1L));
     }
 
-    // what the cluster of the tests has: the indices idx, idx-1 and idx-2; a wildcard comes back in no particular order
-    private static String[] resolveLikeTheTestCluster(SearchRequest request) {
+    // what the cluster of the tests has: the indices idx, idx-1 and idx-2, and an alias "filtered" of idx with a filter; a wildcard comes
+    // back in no particular order
+    private static ResolvedIndices resolveLikeTheTestCluster(SearchRequest request) {
         List<String> resolved = new ArrayList<>();
         for (String expression : request.indices()) {
             switch (expression) {
                 case "idx", "idx-1", "idx-2" -> resolved.add(expression);
+                case "filtered" -> resolved.add("idx");
                 case "idx-*" -> resolved.addAll(List.of("idx-2", "idx-1"));
                 default -> throw new IndexNotFoundException(expression);
             }
         }
-        return resolved.toArray(String[]::new);
+        // filtered is an alias with a filter; the others are plain
+        boolean constrained = Arrays.asList(request.indices()).contains("filtered");
+        return new ResolvedIndices(resolved.toArray(String[]::new), constrained);
     }
 
     public void testTheIndicesAreTheConcreteOnesTheExpressionsResolveToAndAreSorted() {
@@ -205,6 +210,15 @@ public class QueryCaptureSinkTests extends ESTestCase {
 
         assertThat("the expressions are expanded, with the options of the request", captured.size(), equalTo(1));
         assertArrayEquals(new String[] { "idx-1", "idx-2" }, captured.get(0).query().indices());
+    }
+
+    public void testASearchOfAnAliasThatNarrowsTheDocumentsIsNotCaptured() {
+        QueryCaptureSink sink = sink(true, 1.0, captured::add);
+
+        search(sink, knnSearch(randomVector(8)).indices("filtered"), TaskId.EMPTY_TASK_ID);
+
+        assertThat("the index it points at has other documents", captured.size(), equalTo(0));
+        assertThat(sink.captured(), equalTo(0L));
     }
 
     public void testASearchWhoseIndicesCannotBeResolvedIsNotCaptured() {

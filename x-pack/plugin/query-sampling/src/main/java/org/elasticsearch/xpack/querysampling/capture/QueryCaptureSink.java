@@ -50,8 +50,10 @@ import java.util.function.Supplier;
  * {@code search_after}, {@code terminate_after}, a minimum score, a post filter, collapsing, rescoring, boosts of indices,
  * a similarity threshold, a sort by a field, which leaves the hits without a score, or a sort by the lowest score first),
  * no fields that the request defines itself ({@code runtime_mappings}), which a filter could use but the capture does not keep,
- * and no remote indices, whose hits would not tell the clusters apart. Searches from another cluster are skipped, and so are
- * answers that are partial: a timeout, a search that stopped early or shards that failed would count as a low recall.
+ * and no remote indices, whose hits would not tell the clusters apart. An alias with a filter or a search routing narrows the
+ * documents, so that the concrete indices do not say what was searched: such a search is not captured either. Searches from
+ * another cluster are skipped, and so are answers that are partial: a timeout, a search that stopped early or shards that failed
+ * would count as a low recall.
  * Vectors with more dimensions than a dense_vector field can have are skipped too. What is not looked at yet is document level
  * security: the same request of users who see other documents counts as one query.
  * <p>
@@ -70,7 +72,7 @@ public final class QueryCaptureSink extends QuerySink<QueryCaptureContext> {
 
     private final Predicate<CapturedSearch> handoff;
     private final Supplier<Random> random;
-    private final Function<SearchRequest, String[]> indexResolver;
+    private final Function<SearchRequest, ResolvedIndices> indexResolver;
     private volatile boolean enabled;
     private volatile double captureRate;
     private final LongSupplier millis;
@@ -82,13 +84,15 @@ public final class QueryCaptureSink extends QuerySink<QueryCaptureContext> {
     /**
      * @param handoff         takes a capture and says whether it took it: it may drop one, for example when its queue is full
      * @param millis          a clock in milliseconds, to log a failure to capture at most once a minute
-     * @param indexResolver   Resolve the search request to the concrete indices
+     * @param indexResolver   resolves the indices that a request searches, as the search does, and says whether an alias narrows them;
+     *                        it runs for a search that is captured only. A search whose indices cannot be resolved, or that an alias
+     *                        narrows, is not captured
      */
     public QueryCaptureSink(
         ClusterSettings clusterSettings,
         Predicate<CapturedSearch> handoff,
         LongSupplier millis,
-        Function<SearchRequest, String[]> indexResolver
+        Function<SearchRequest, ResolvedIndices> indexResolver
     ) {
         this(clusterSettings, handoff, millis, Randomness::get, indexResolver);
     }
@@ -99,7 +103,7 @@ public final class QueryCaptureSink extends QuerySink<QueryCaptureContext> {
         Predicate<CapturedSearch> handoff,
         LongSupplier millis,
         Supplier<Random> random,
-        Function<SearchRequest, String[]> indexResolver
+        Function<SearchRequest, ResolvedIndices> indexResolver
     ) {
         super(() -> "query sampling capture");
         this.handoff = handoff;
@@ -146,7 +150,7 @@ public final class QueryCaptureSink extends QuerySink<QueryCaptureContext> {
         }
         // a failure or a partial answer (shards that failed, a timeout, a search that stopped early) would count as a low recall
         SearchResponse response = context.getResponse();
-        if (response == null || isComplete(response) == false) {
+        if (response == null || isPartial(response)) {
             return;
         }
         String[] indices = resolveIndices(request);
@@ -166,23 +170,28 @@ public final class QueryCaptureSink extends QuerySink<QueryCaptureContext> {
     // Resolve index expressions to the list of concrete indices
     private String[] resolveIndices(SearchRequest request) {
         try {
-            String[] resolved = indexResolver.apply(request);
-            if (resolved == null || resolved.length == 0) {
+            ResolvedIndices resolved = indexResolver.apply(request);
+            if (resolved == null || resolved.concrete().length == 0) {
                 return null;
             }
-            String[] sorted = resolved.clone();
-            Arrays.sort(sorted);
-            return sorted;
+            // an alias with a filter or a search routing searches fewer documents than the index it points at, which the concrete
+            // names do not say: the query would be merged with one of the index, and could not be replayed
+            if (resolved.constrained()) {
+                return null;
+            }
+            // the resolver returns an array of its own, which nothing else reads, so it is sorted in place
+            String[] indices = resolved.concrete();
+            Arrays.sort(indices);
+            return indices;
         } catch (Exception e) {
             logger.debug("query sampling could not resolve the indices of a kNN search, so it is not captured", e);
             return null;
         }
     }
 
-    private static boolean isComplete(SearchResponse response) {
-        return response.isTimedOut() == false
-            && response.getFailedShards() == 0
-            && Boolean.TRUE.equals(response.isTerminatedEarly()) == false;
+    private static boolean isPartial(SearchResponse response) {
+        // isTerminatedEarly is null when the search was not asked to terminate early
+        return response.isTimedOut() || response.getFailedShards() > 0 || Boolean.TRUE.equals(response.isTerminatedEarly());
     }
 
     // this runs for every captured search, so a failure that repeats must not fill the log

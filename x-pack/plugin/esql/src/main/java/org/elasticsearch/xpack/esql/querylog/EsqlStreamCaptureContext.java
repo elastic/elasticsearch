@@ -7,11 +7,11 @@
 
 package org.elasticsearch.xpack.esql.querylog;
 
-import org.elasticsearch.compute.operator.PageStreamPublisher;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo;
 import org.elasticsearch.xpack.esql.action.EsqlQueryRequest;
 import org.elasticsearch.xpack.esql.session.Result;
+import org.elasticsearch.xpack.esql.streaming.PageStreamPublisher;
 
 import java.util.Optional;
 

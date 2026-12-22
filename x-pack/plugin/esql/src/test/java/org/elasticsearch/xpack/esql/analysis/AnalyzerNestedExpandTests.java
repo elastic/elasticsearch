@@ -773,6 +773,21 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
             .addIndex("ne", resolution("ne", nestedIndex()))
             .addIndex("ne_orders", resolution("ne_orders", index("ne_orders", IndexMode.STANDARD, field("id", "keyword"))))
             .addIndex(
+                "ne_attrs",
+                resolution(
+                    "ne_attrs",
+                    index(
+                        "ne_attrs",
+                        IndexMode.STANDARD,
+                        field("id", "keyword"),
+                        field("items", "nested"),
+                        field("items.attrs", "object"),
+                        field("items.attrs.score", "long"),
+                        field("items.attrs.label", "keyword")
+                    )
+                )
+            )
+            .addIndex(
                 "ne_conflict",
                 resolution(
                     "ne_conflict",

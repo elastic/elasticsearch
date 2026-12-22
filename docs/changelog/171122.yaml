@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 171122
+summary: Postpone injective TO_STRING above STATS
+type: enhancement

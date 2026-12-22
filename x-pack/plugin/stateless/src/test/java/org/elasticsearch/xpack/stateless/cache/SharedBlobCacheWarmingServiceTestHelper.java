@@ -16,6 +16,7 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.telemetry.TelemetryProvider;
 import org.elasticsearch.threadpool.ThreadPool;
+import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService.AbstractWarmer.WarmSearchBlobByteRangeTask;
 import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService.WarmTarget;
 import org.elasticsearch.xpack.stateless.commits.BccBlob;
 import org.elasticsearch.xpack.stateless.commits.StatelessCompoundCommit;
@@ -61,7 +62,7 @@ public final class SharedBlobCacheWarmingServiceTestHelper {
         ) {
             @Override
             protected void scheduleWarmingTask(AbstractWarmingTask task) {
-                if (task instanceof AbstractWarmer.WarmBlobByteRangeTask warmTask) {
+                if (task instanceof WarmSearchBlobByteRangeTask warmTask) {
                     warmTasksForBCCs.put(
                         warmTask.bccBlob.blobName(),
                         new WarmTaskInfo(warmTask.bccBlob.blobName(), warmTask.byteRangeToWarm)

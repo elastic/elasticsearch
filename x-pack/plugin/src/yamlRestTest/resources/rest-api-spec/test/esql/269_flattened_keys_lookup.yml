@@ -1,5 +1,5 @@
 ---
-# A key only the lookup index of a LOOKUP JOIN holds is not a column.
+# The lookup index of a LOOKUP JOIN brings in the keys of its flattened fields, but a key never shadows a mapped field.
 setup:
   - requires:
       test_runner_features: [ capabilities ]
@@ -41,7 +41,24 @@ setup:
           - { "k": "x", "attrs": { "bar": "M" } }
 
 ---
-'a key only the lookup index holds is not a column':
+'a key only the lookup index holds':
+  - requires:
+      test_runner_features: [ capabilities ]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [ flattened_key_reads ]
+      reason: "A name under a flattened column is read from that column"
+  - do:
+      esql.query:
+        body:
+          query: 'FROM main_kw | LOOKUP JOIN lk ON k | EVAL baz = attrs.baz | KEEP baz | LIMIT 10'
+  - match: { columns: [ { name: baz, type: keyword } ] }
+  - match: { values: [ [ "L" ] ] }
+
+---
+'KEEP does not take a key that only the lookup index holds':
   - do:
       catch: bad_request
       esql.query:
@@ -49,3 +66,20 @@ setup:
           query: 'FROM main_kw | LOOKUP JOIN lk ON k | KEEP attrs.baz | LIMIT 10'
   - match: { error.type: verification_exception }
   - match: { error.reason: "/(?s).*Unknown.column.\\[attrs.baz\\].*/" }
+
+---
+'a key never shadows a mapped field':
+  - requires:
+      test_runner_features: [ capabilities ]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [ flattened_key_reads ]
+      reason: "A name under a flattened column is read from that column"
+  - do:
+      esql.query:
+        body:
+          query: 'FROM main_kw | LOOKUP JOIN lk ON k | EVAL bar = attrs.bar, baz = attrs.baz | KEEP bar, baz | LIMIT 10'
+  - match: { columns: [ { name: bar, type: keyword }, { name: baz, type: keyword } ] }
+  - match: { values: [ [ "M", "L" ] ] }

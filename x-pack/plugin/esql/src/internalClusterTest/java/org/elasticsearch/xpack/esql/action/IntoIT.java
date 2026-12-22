@@ -599,7 +599,13 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
                 "time_zone": { "type": "keyword" },
                 "description": { "type": "keyword" },
                 "original_types": { "type": "keyword" },
-                "suggested_cast": { "type": "keyword" }
+                "suggested_cast": { "type": "keyword" },
+                "approximation": {
+                  "properties": {
+                    "type": { "type": "keyword" },
+                    "column": { "type": "keyword" }
+                  }
+                }
               }
             }
             """));

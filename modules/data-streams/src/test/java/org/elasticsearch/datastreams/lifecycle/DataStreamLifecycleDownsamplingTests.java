@@ -239,7 +239,7 @@ public class DataStreamLifecycleDownsamplingTests extends DataStreamLifecycleSer
         );
         assertThat(affectedIndices, is(Set.of()));
         assertThat(clientSeenRequests.size(), is(2));
-        assertThat(dataStreamLifecycleService.getErrorStore().getError(projectId, downsampleIndex), nullValue());
+        assertThat(dataStreamLifecycleService.getErrorStore().getError(projectId, downsampleIndex.getName()), nullValue());
     }
 
     public void testDownsamplingWhenTargetIndexNameClashYieldsException() throws Exception {

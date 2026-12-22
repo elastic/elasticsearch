@@ -593,6 +593,22 @@ public class TransportEsqlStreamGetResultsActionIT extends AbstractEsqlIntegTest
         assertExpiresIn(stored("limited"), TimeValue.timeValueDays(365), start);
     }
 
+    public void testAKeepAliveThatOverflowsTheExpirationTimeIsABadRequest() throws Exception {
+        createStream("forever").append(1).complete();
+        awaitStored();
+        StreamMetadata before = stored("forever");
+        long seqNoBefore = seqNo(id("forever"));
+        String unknown = StreamId.newStreamId(newTaskId()).encoded();
+        // there is no maximum by default, and now plus this does not fit a long
+        String tooLong = Long.MAX_VALUE + "ms";
+        for (String streamId : List.of(id("forever"), unknown)) {
+            assertKeepAliveIsABadRequest(streamId, tooLong, "[keep_alive] is too large");
+        }
+        assertThat("nothing was written", seqNo(id("forever")), equalTo(seqNoBefore));
+        assertThat(stored("forever"), equalTo(before));
+        assertThat("the stream has not expired", get("forever").values(), equalTo(range(0, 1)));
+    }
+
     public void testAKeepAliveThatCannotBeStoredFailsTheRead() throws Exception {
         createStream("unwritable").append(2).complete();
         awaitStored();

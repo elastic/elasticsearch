@@ -151,10 +151,12 @@ public class TransportEsqlStreamGetResultsAction extends TransportAction<GetStre
         TimeValue keepAlive = request.keepAlive();
         // the keep-alive counts from here, not from the end of the lookup
         long nowMillis = threadPool.absoluteTimeInMillis();
+        Instant expiration = null;
         if (keepAlive != null) {
             // checked before the lookup, so the answer says nothing about the stream
             try {
                 RestEsqlStreamQueryAction.checkMaxKeepAlive(keepAlive, maxKeepAlive);
+                expiration = expiration(nowMillis, keepAlive);
             } catch (IllegalArgumentException e) {
                 listener.onFailure(e);
                 return;
@@ -180,12 +182,18 @@ public class TransportEsqlStreamGetResultsAction extends TransportAction<GetStre
                 threadPool::relativeTimeInMillis
             ).start();
         });
-        if (keepAlive == null) {
+        if (expiration == null) {
             findStream(reader, request.streamId(), read.map(SystemIndexStreamReader.StoredStream::metadata));
         } else {
-            Instant expiration = Instant.ofEpochMilli(nowMillis + keepAlive.millis());
             updateExpiration(reader, storeClient, request.streamId(), expiration, KEEP_ALIVE_RETRIES_ON_CONFLICT, read);
         }
+    }
+
+    private static Instant expiration(long nowMillis, TimeValue keepAlive) {
+        if (keepAlive.millis() > Long.MAX_VALUE - nowMillis) {
+            throw new IllegalArgumentException("[keep_alive] is too large: [" + keepAlive + "]");
+        }
+        return Instant.ofEpochMilli(nowMillis + keepAlive.millis());
     }
 
     /**

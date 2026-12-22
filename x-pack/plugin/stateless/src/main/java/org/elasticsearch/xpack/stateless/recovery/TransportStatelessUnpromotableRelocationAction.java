@@ -46,6 +46,7 @@ import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.IndexService;
 import org.elasticsearch.index.engine.Engine.Searcher;
 import org.elasticsearch.index.engine.Engine.SearcherSupplier;
+import org.elasticsearch.index.engine.NoOpEngine;
 import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.index.shard.IndexShardState;
 import org.elasticsearch.index.shard.ShardId;
@@ -190,9 +191,9 @@ public class TransportStatelessUnpromotableRelocationAction extends TransportAct
                 indexShard.preRecovery(l);
             }).andThenApply(unused -> {
                 logger.trace("{} preparing unpromotable shard for recovery", recoveryTarget.shardId());
-                // Must stay after preRecovery, which waits on warming: BlobByteRangeWarmer and ShardWarmer stop warming early once a
-                // direct cancellation has been requested, so without this check the shard would go on to start with a partially warmed
-                // cache.
+                // Must stay after preRecovery, which waits on warming: once the wait ends because the recovery was cancelled,
+                // SearchBlobByteRangeWarmer and ShardWarmer stop warming early, so without this check the shard would go on to start with
+                // a partially warmed cache.
                 indexShard.ensureRecoveryNotCancelled();
                 indexShard.prepareForIndexRecovery();
                 // Skip unnecessary intermediate stages
@@ -211,6 +212,8 @@ public class TransportStatelessUnpromotableRelocationAction extends TransportAct
             }).<Void>andThen(l -> warmingService.awaitSearchRecoveryOfflineWarming(indexShard, l)).andThenApply(unused -> {
                 // Must stay after awaiting offline warming (same reason as after preRecovery above).
                 indexShard.ensureRecoveryNotCancelled();
+                // Keep this after the initial cache warming, so we are more likely to hit warm data.
+                enableReshardReaderWarming(indexShard);
                 return null;
             })
                 .<RelocationHandoffResponse>andThen(l -> maybeSendStartHandoffRequest(indexShard, task, request, l))
@@ -218,6 +221,18 @@ public class TransportStatelessUnpromotableRelocationAction extends TransportAct
                 .andThenApply(unused -> Empty.INSTANCE)
                 .addListener(listener);
         }
+    }
+
+    private static void enableReshardReaderWarming(IndexShard indexShard) {
+        indexShard.withEngine(engine -> {
+            switch (engine) {
+                case SearchEngine searchEngine -> searchEngine.enableReshardReaderWarming();
+                case NoOpEngine ignored -> {
+                }
+                default -> throw new AssertionError("unexpected engine type: " + engine);
+            }
+            return null;
+        });
     }
 
     private void maybeSendStartHandoffRequest(

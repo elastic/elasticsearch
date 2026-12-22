@@ -46,6 +46,14 @@ public abstract class EscfColumn implements SliceableColumn {
      */
     final byte constantTypeByte;
 
+    /**
+     * The pages of the column's payload, gathered by the first {@link #dataCursor} and shared by every later one.
+     * We use this, as we need the ability to copy cursors into the data, which BytesRefIterator on BytesReference does not offer.
+     * Every column, slices included, gathers its own pages, as we assume a payload typically has few of them. Should that turn
+     * out otherwise, we should allow slicing {@link BytesReferenceCursor.Pages} directly, so slices share their parent's pages.
+     */
+    private BytesReferenceCursor.Pages dataPages;
+
     EscfColumn(int docCount, FixedBitSet validity, byte constantTypeByte) {
         if (docCount >= DocIdSetIterator.NO_MORE_DOCS) {
             throw new IllegalArgumentException(
@@ -120,6 +128,26 @@ public abstract class EscfColumn implements SliceableColumn {
     /** A forward-only cursor over this column's rows, positioned before the first one. */
     public abstract EscfColumnCursor cursor();
 
+    /** The column's payload, or {@code null} for kinds whose values are not stored in one (BOOL, ARRAY). */
+    @Nullable
+    abstract BytesReference payload();
+
+    /**
+     * A new cursor over this column's {@link #payload()}: the pages it walks are gathered once per column. Two threads that make
+     * the first cursor at the same time may both gather them, which is harmless as {@link BytesReferenceCursor.Pages} is
+     * immutable.
+     */
+    final BytesReferenceCursor dataCursor() {
+        BytesReferenceCursor.Pages pages = dataPages;
+        if (pages == null) {
+            final BytesReference payload = payload();
+            assert payload != null : EscfColumnKind.name(kind()) + " columns have no payload";
+            pages = BytesReferenceCursor.Pages.of(payload);
+            dataPages = pages;
+        }
+        return pages.cursor();
+    }
+
     /** A forward-only iterator over this column's present (non-absent) doc ids. */
     public final PresentDocIterator presentDocs() {
         return new PresentDocIterator(validity, docCount);
@@ -178,8 +206,13 @@ public abstract class EscfColumn implements SliceableColumn {
         if (isDense() == false) {
             return true;
         }
-        for (int d = 0; d < docCount; d++) {
-            if (isNull(d)) {
+        if (constantTypeByte != SourceValueType.NONE) {
+            // A column of a single type holds no nulls
+            return false;
+        }
+        final EscfColumnCursor rows = cursor();
+        while (rows.next()) {
+            if (rows.isNull()) {
                 return true;
             }
         }
@@ -266,7 +299,8 @@ public abstract class EscfColumn implements SliceableColumn {
     /**
      * Returns the string value at {@code row}. The column kind must be {@link EscfColumnKind#STRING} or
      * {@link EscfColumnKind#DOUBLE}; a DOUBLE column answers with the value's stored spelling when it has one and
-     * with its canonical {@code Double.toString} rendering otherwise.
+     * with its canonical {@code Double.toString} rendering otherwise. A union answers the same way for a row that is a
+     * double: with the spelling of a {@link org.elasticsearch.sourcebatch.SourceValueType#DOUBLE_TEXT} row.
      */
     public Text getStringValue(int row) {
         throw notA("string");

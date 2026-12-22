@@ -616,6 +616,12 @@ public class EsqlCapabilities {
         FLATTENED_KEYS(EsqlPlugin.FLATTENED_KEYS_FEATURE_FLAG),
 
         /**
+         * A name under a {@code flattened} column that is not a column is read from the value of the most specific such column in
+         * scope, also after a {@code RENAME}, a {@code LOOKUP JOIN}, an {@code ENRICH} or a {@code STATS}.
+         */
+        FLATTENED_KEY_READS(EsqlPlugin.FLATTENED_KEYS_FEATURE_FLAG),
+
+        /**
          * The root of a {@code flattened} field has no value that {@code ignore_above} left out, as a {@code keyword} field.
          */
         FLATTENED_ROOT_DROPS_IGNORED_VALUES,
@@ -1481,6 +1487,12 @@ public class EsqlCapabilities {
          * Support for the {@code exemplars} query setting.
          */
         EXEMPLARS_SETTING_RELEASE,
+
+        /**
+         * An exemplars query returns the document of an exemplar in the {@code exemplar_source} column, and no longer in
+         * {@code _source}.
+         */
+        EXEMPLARS_EXEMPLAR_SOURCE_COLUMN,
 
         /**
          * Are the {@code documents_found} and {@code values_loaded} fields available
@@ -3208,7 +3220,7 @@ public class EsqlCapabilities {
          * _id, _source}). Adds the requested provenance columns, pulled from the EQL response envelope. Snapshot-only,
          * gated together with {@link #EQL_COMMAND}.
          */
-        EQL_COMMAND_METADATA(Build.current().isSnapshot()),
+        EQL_COMMAND_METADATA(EQL_COMMAND.isEnabled()),
 
         /**
          * The EQL source command honours {@code SET unmapped_fields} (NULLIFY / LOAD) for fields referenced by
@@ -3217,7 +3229,7 @@ public class EsqlCapabilities {
          * {@code PotentiallyUnmappedKeywordEsField} regardless of the setting), matching {@code FROM}. Snapshot-only,
          * gated together with {@link #EQL_COMMAND}.
          */
-        EQL_COMMAND_UNMAPPED_FIELDS(Build.current().isSnapshot()),
+        EQL_COMMAND_UNMAPPED_FIELDS(EQL_COMMAND.isEnabled()),
 
         /**
          * The EQL source command is legal as a subquery source: {@code FROM (EQL idx "..." | ...)} and
@@ -3231,29 +3243,34 @@ public class EsqlCapabilities {
          * ({@code EQL ... | FORK (...) (...)}) and as a view body ({@code FROM <view-with-eql-body>}) need no
          * grammar change and are covered by {@link #EQL_COMMAND} alone.
          */
-        EQL_IN_SUBQUERY(Build.current().isSnapshot()),
+        EQL_IN_SUBQUERY(EQL_COMMAND.isEnabled()),
 
         /**
          * The EQL source command honours the request {@code filter}. Snapshot-only, gated together with {@link #EQL_COMMAND}.
          */
-        EQL_COMMAND_REQUEST_FILTER(Build.current().isSnapshot()),
+        EQL_COMMAND_REQUEST_FILTER(EQL_COMMAND.isEnabled()),
 
         /**
          * LOOKUP JOIN after the EQL source command resolves its lookup index on the local cluster. Fixes #166162.
          */
-        EQL_COMMAND_LOOKUP_JOIN(Build.current().isSnapshot()),
+        EQL_COMMAND_LOOKUP_JOIN(EQL_COMMAND.isEnabled()),
 
         /**
          * The EQL source command takes its number of matches only from {@code WITH {"size"}} (EQL's default of 10, with a warning when
          * used) and {@code LIMIT} only trims rows. Snapshot-only, gated together with {@link #EQL_COMMAND}. Added in #165563.
          */
-        EQL_COMMAND_SIZE_INDEPENDENT_OF_LIMIT(Build.current().isSnapshot()),
+        EQL_COMMAND_SIZE_INDEPENDENT_OF_LIMIT(EQL_COMMAND.isEnabled()),
 
         /**
          * EQL source command errors give positions in both queries, a view named as its target is rejected pointing to {@code FROM},
          * and its synthetic columns shadow mapped fields of the same name, with a warning. Part of #165570.
          */
-        EQL_COMMAND_ERRORS_AND_SHADOWED_FIELDS(Build.current().isSnapshot()),
+        EQL_COMMAND_ERRORS_AND_SHADOWED_FIELDS(EQL_COMMAND.isEnabled()),
+
+        /**
+         * The join-keys column of an EQL sequence or sample is named {@code _join_keys}. Added in #171347.
+         */
+        EQL_COMMAND_UNDERSCORE_JOIN_KEYS(EQL_COMMAND.isEnabled()),
 
         /**
          * Support for the EXTERNAL command (datasource access).
@@ -4709,6 +4726,14 @@ public class EsqlCapabilities {
         FILLNULL_REPORTS_UNSUPPORTED_COLUMNS(FILLNULL.isEnabled()),
 
         /**
+         * {@code FILLNULL DEFAULT} only advises "provide an explicit value" for a column a value could still fill ({@code datetime},
+         * {@code date_nanos}, {@code ip}, {@code version}). A column no value can fill - an unsupported or {@code null}-typed column,
+         * a spatial type, a range, a histogram, a counter or {@code aggregate_metric_double} - is reported in a separate warning
+         * without that advice. See <a href="https://github.com/elastic/elasticsearch/issues/170261">#170261</a>.
+         */
+        FILLNULL_DEFAULT_ADVICE_ONLY_WHEN_FILLABLE(FILLNULL.isEnabled()),
+
+        /**
          * {@link org.elasticsearch.xpack.esql.session.IndexResolver} applies {@code -nested} on the
          * field-caps request, so the coordinator never plans nested subfields. Shard extraction
          * and {@code SearchContextStats} treat those fields as absent (constant nulls) instead of
@@ -5179,6 +5204,12 @@ public class EsqlCapabilities {
         DESCRIBE_INTERVAL,
 
         /**
+         * With approximation on, {@code DESCRIBE} reports the columns that approximation adds, with {@code origin: approximation}
+         * and the {@code approximation.type} and {@code approximation.column} columns.
+         */
+        DESCRIBE_APPROXIMATION_COLUMNS,
+
+        /**
          * Fixes a bug in the planner where {@code TS} queries failed with an {@link IllegalStateException} when an aggregation
          * with a filter combined several aggregate functions, such as {@code max(...) - min(...) WHERE ...}.
          */
@@ -5243,6 +5274,19 @@ public class EsqlCapabilities {
          * Follows {@link EsqlPlugin#NESTED_FEATURE_FLAG}. Later nested capabilities follow this one.
          */
         NESTED_EXPAND(EsqlPlugin.NESTED_FEATURE_FLAG),
+
+        /**
+         * The parent of a nested object is a column of an internal nested type in a query that uses {@code NESTED_EXPAND} or
+         * {@code NESTED_ANY}. Reading it as a value is an error, and the result shows it as an unsupported column of nulls.
+         */
+        NESTED_COLLECTION_COLUMN(NESTED_EXPAND.isEnabled()),
+
+        /**
+         * {@code NESTED_EXPAND} and {@code NESTED_ANY} read an index's nested collection through its column under any name: an
+         * {@code EVAL} copy, a {@code RENAME} or a {@code KEEP} of it. Inside {@code NESTED_ANY} a name under the collection is a
+         * field of its nested objects, whatever other columns are called.
+         */
+        NESTED_COLLECTION_REFERENCE(NESTED_EXPAND.isEnabled()),
 
         /**
          * A full-text function over a child of {@code NESTED_EXPAND} searches, and scores, the child documents with the mapping of the
@@ -5347,6 +5391,15 @@ public class EsqlCapabilities {
          * See <a href="https://github.com/elastic/elasticsearch/issues/165752">#165752</a>.
          */
         OPTIONAL_FIELDS_FIX_STATS_GROUPING_ALIAS_OF_UNMAPPED_FIELD,
+
+        /**
+         * An {@code INLINE STATS} grouping with the name of a column that its definition reads, as in
+         * {@code INLINE STATS ... BY x = LENGTH(x)}, reads that column in the whole command. The grouping was resolved a second time
+         * against its own output, which failed when the grouping has another type than the column. And under
+         * {@code unmapped_fields="load"}, {@code "load_all"} and {@code "nullify"}, an unmapped field that such a grouping reads is
+         * loaded or nullified instead of failing with "Unknown column", as for {@code STATS}.
+         */
+        INLINE_STATS_FIX_GROUPING_NAMED_LIKE_A_COLUMN_IT_READS,
 
         /**
          * The ES|QL "Any" controls: the {@code param_any_value} query setting, and the query parameters holding its value, which stand
@@ -5504,6 +5557,27 @@ public class EsqlCapabilities {
          * See https://github.com/elastic/elasticsearch/issues/111545.
          */
         NO_FIELDS_ON_DATA_NODE,
+
+        /**
+         * A scored {@code AND} adds the score of its searches only for the rows where it is true, so a false or null
+         * {@code AND} no longer adds a score to a row that an enclosing {@code OR} keeps through its other side.
+         */
+        FIX_SCORE_AND_OR_FALSE_SIDE,
+
+        /**
+         * The {@code <no-fields>} placeholder column is dropped from the result when the query produces other columns,
+         * e.g. {@code FROM <index without fields> | EVAL k = 1}.
+         * See https://github.com/elastic/elasticsearch/pull/162662.
+         */
+        DROP_NO_FIELDS_WITH_OTHER_COLUMNS,
+
+        /**
+         * A full-text function over a child of {@code NESTED_ANY} or {@code NESTED_EXPAND} is refused where a shard holds the child
+         * as another type than its column, such as a {@code long} child that a shard holds as a key of a {@code flattened} field.
+         * {@code NESTED_EXPAND} searches a key of a {@code keyword} column, which it refused before. Nodes without this behave
+         * differently, so a mixed cluster must not run tests of the new behavior.
+         */
+        NESTED_SEARCHES_CHILD_OF_COLUMN_TYPE(NESTED_EXPAND.isEnabled()),
 
         // Last capability should still have a comma for fewer merge conflicts when adding new ones :)
         // This comment prevents the semicolon from being on the previous capability when Spotless formats the file.

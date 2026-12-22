@@ -14,6 +14,7 @@ import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionResponse;
 import org.elasticsearch.action.bulk.EscfBulkService;
+import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.common.breaker.CircuitBreaker;
@@ -22,9 +23,9 @@ import org.elasticsearch.common.collect.Iterators;
 import org.elasticsearch.common.io.stream.RecyclerBytesStreamOutput;
 import org.elasticsearch.common.recycler.Recycler;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
+import org.elasticsearch.common.xcontent.ChunkedToXContent;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.DriverCompletionInfo;
-import org.elasticsearch.compute.operator.StreamFooter;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
@@ -457,6 +458,11 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
                 header.originHeaders(),
                 List.of()
             );
+            // A delete of the stream waits on this, as the stream task ends before its writer. A failed writer writes nothing more,
+            // so its failure completes this too.
+            SubscribableListener<Void> writerCompletion = new SubscribableListener<>();
+            writer.onFinished(ActionListener.running(() -> writerCompletion.onResponse(null)));
+            header.onWriterCreated().accept(writerCompletion);
         }
         subscribed = true;
         requestNextPage();
@@ -679,8 +685,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
     }
 
     @Override
-    public void onError(@Nullable StreamFooter footer, Throwable throwable) {
-        Exception e = throwable instanceof Exception ex ? ex : new RuntimeException(throwable);
+    public void onError(@Nullable StreamFooter footer, Exception e) {
         if (subscribed == false) {
             preStartFooter = footer;
             return;
@@ -976,9 +981,9 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
                             // a failed query reports no stats, but how much memory it held
                             b.field("search_peak_memory_bytes", footer.failedPeakMemoryBytes());
                         }
-                        if (footer.clusters() != null) {
+                        if (footer.executionInfo() != null && footer.executionInfo().hasMetadataToReport()) {
                             b.field("_clusters");
-                            footer.clusters().toXContent(b, p);
+                            ChunkedToXContent.wrapAsToXContent(footer.executionInfo()).toXContent(b, p);
                         }
                         if (footer.error() != null) {
                             ElasticsearchException.generateFailureXContent(

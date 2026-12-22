@@ -41,6 +41,8 @@ import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.tasks.TaskManager;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
+import org.elasticsearch.xpack.esql.plan.logical.Fetch;
+import org.elasticsearch.xpack.esql.plan.logical.Fork;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.join.SubPlanJoin;
 import org.elasticsearch.xpack.esql.planner.PlannerUtils;
@@ -75,14 +77,27 @@ public final class QuerySnapshots {
     }
 
     /**
-     * Whether {@code plan} reads its indices through a snapshot: the build has {@link EsqlFlags#QUERY_SNAPSHOT_FEATURE_FLAG}, the plan
-     * runs in more than one execution, and every node of the query can read one.
+     * Whether {@code plan} reads its indices through a snapshot: it {@link #available can}, and it reads them more than
+     * once. A join that runs its sub plan first reads them in two executions. A fetch after the merge of a {@code FORK}
+     * reads again the documents that the branches, each an execution of its own, found.
      */
     public static boolean needed(LogicalPlan plan, TransportVersion minimumVersion) {
+        return available(plan, minimumVersion)
+            && plan.anyMatch(p -> p instanceof SubPlanJoin join && join.needsSubPlan() || fetchesTheRowsOfAFork(p));
+    }
+
+    /**
+     * Whether {@code plan} can read its indices through a snapshot: the build has {@link EsqlFlags#QUERY_SNAPSHOT_FEATURE_FLAG},
+     * every node of the query can read one, and the plan reads an index.
+     */
+    public static boolean available(LogicalPlan plan, TransportVersion minimumVersion) {
         return EsqlFlags.QUERY_SNAPSHOT_FEATURE_FLAG.isEnabled()
             && minimumVersion.supports(DataNodeRequest.ESQL_QUERY_SNAPSHOT)
-            && plan.anyMatch(p -> p instanceof SubPlanJoin join && join.needsSubPlan())
             && PlannerUtils.snapshotRelations(plan).isEmpty() == false;
+    }
+
+    private static boolean fetchesTheRowsOfAFork(LogicalPlan plan) {
+        return plan instanceof Fetch fetch && fetch.child().anyMatch(Fork.class::isInstance);
     }
 
     /**

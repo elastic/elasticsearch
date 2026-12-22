@@ -13,7 +13,9 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Map;
 import java.util.PriorityQueue;
+import java.util.TreeMap;
 
 /**
  * Groups many small {@link ExternalSplit}s into {@link CoalescedSplit}s to reduce scheduling overhead. Uses greedy
@@ -110,6 +112,28 @@ public final class SplitCoalescer {
     }
 
     /**
+     * Coalesces with the default size and count budgets, a floor of {@code minGroupCount} groups, and
+     * affinity-bucketed packing keyed by HRW owner node id from {@code affinityNodeIds}. Packing and
+     * floor re-binning happen strictly within each node-id bucket so every child of a
+     * {@link CoalescedSplit} shares one preferred owner.
+     *
+     * <p>The coalescer's {@code affinityNodeIds} may differ from the distribution node set (for
+     * example, when the paged first page distributes over {@code readyWorkers}, a subset of eligible
+     * nodes). Keying buckets by {@code DiscoveryNode.getId()} rather than list index lets placement
+     * degrade gracefully when those sets differ.
+     */
+    public static List<ExternalSplit> coalesce(List<ExternalSplit> splits, int minGroupCount, List<String> affinityNodeIds) {
+        return coalesce(
+            splits,
+            DEFAULT_TARGET_GROUP_SIZE_BYTES,
+            DEFAULT_TARGET_GROUP_COUNT,
+            minGroupCount,
+            DEFAULT_MAX_FILES_PER_GROUP,
+            affinityNodeIds
+        );
+    }
+
+    /**
      * Coalesces with a floor of {@code minGroupCount} on the number of produced groups, clamped to the number of
      * input splits, and {@link #DEFAULT_MAX_FILES_PER_GROUP} as the per-group file cap.
      */
@@ -119,7 +143,7 @@ public final class SplitCoalescer {
         int targetGroupCount,
         int minGroupCount
     ) {
-        return coalesce(splits, targetGroupSizeBytes, targetGroupCount, minGroupCount, DEFAULT_MAX_FILES_PER_GROUP);
+        return coalesce(splits, targetGroupSizeBytes, targetGroupCount, minGroupCount, DEFAULT_MAX_FILES_PER_GROUP, List.of());
     }
 
     /**
@@ -149,6 +173,21 @@ public final class SplitCoalescer {
         int minGroupCount,
         int maxFilesPerGroup
     ) {
+        return coalesce(splits, targetGroupSizeBytes, targetGroupCount, minGroupCount, maxFilesPerGroup, List.of());
+    }
+
+    /**
+     * Coalesces with optional affinity-bucketed packing keyed by HRW owner node id. When
+     * {@code affinityNodeIds} is empty, packs across all splits together (existing behavior).
+     */
+    public static List<ExternalSplit> coalesce(
+        List<ExternalSplit> splits,
+        long targetGroupSizeBytes,
+        int targetGroupCount,
+        int minGroupCount,
+        int maxFilesPerGroup,
+        List<String> affinityNodeIds
+    ) {
         if (splits == null) {
             throw new IllegalArgumentException("splits cannot be null");
         }
@@ -164,6 +203,9 @@ public final class SplitCoalescer {
         if (maxFilesPerGroup < 1) {
             throw new IllegalArgumentException("maxFilesPerGroup must be positive, got: " + maxFilesPerGroup);
         }
+        if (affinityNodeIds == null) {
+            throw new IllegalArgumentException("affinityNodeIds cannot be null");
+        }
         if (shouldCoalesce(splits.size()) == false) {
             return new ArrayList<>(splits);
         }
@@ -176,18 +218,114 @@ public final class SplitCoalescer {
             }
         }
 
-        List<List<ExternalSplit>> bins = allHaveSize
-            ? packBySize(splits, targetGroupSizeBytes, maxFilesPerGroup)
-            : packByCount(splits, targetGroupCount);
-
         int targetGroups = Math.min(splits.size(), minGroupCount);
-        if (bins.size() < targetGroups) {
-            bins = floorGroups(splits, targetGroups, targetGroupSizeBytes, allHaveSize);
+        List<List<ExternalSplit>> bins;
+        if (affinityNodeIds.isEmpty()) {
+            bins = allHaveSize ? packBySize(splits, targetGroupSizeBytes, maxFilesPerGroup) : packByCount(splits, targetGroupCount);
+            if (bins.size() < targetGroups) {
+                bins = floorGroups(splits, targetGroups, targetGroupSizeBytes, allHaveSize);
+            }
+        } else {
+            bins = packByAffinityBucket(
+                splits,
+                targetGroupSizeBytes,
+                targetGroupCount,
+                targetGroups,
+                maxFilesPerGroup,
+                allHaveSize,
+                affinityNodeIds
+            );
         }
         List<ExternalSplit> result = buildResult(bins);
         // Unknown-size bins have no stored bytes to rank; keep pack/floor order.
         if (allHaveSize) {
             result = sortByClaimCost(result);
+        }
+        return result;
+    }
+
+    /**
+     * Groups splits by HRW owner node id (never list index) and bin-packs strictly within each
+     * bucket so every child in a {@link CoalescedSplit} shares one preferred owner. Splits without
+     * a file-granule affinity key are packed in their own separate bucket.
+     */
+    private static List<List<ExternalSplit>> packByAffinityBucket(
+        List<ExternalSplit> splits,
+        long targetGroupSizeBytes,
+        int targetGroupCount,
+        int targetGroups,
+        int maxFilesPerGroup,
+        boolean allHaveSize,
+        List<String> affinityNodeIds
+    ) {
+        Map<String, List<ExternalSplit>> buckets = new TreeMap<>();
+        List<ExternalSplit> noAffinity = null;
+        for (ExternalSplit split : splits) {
+            String owner = RendezvousSplitAssigner.preferredNodeId(split, affinityNodeIds);
+            if (owner == null) {
+                if (noAffinity == null) {
+                    noAffinity = new ArrayList<>();
+                }
+                noAffinity.add(split);
+            } else {
+                buckets.computeIfAbsent(owner, ignored -> new ArrayList<>()).add(split);
+            }
+        }
+
+        List<List<ExternalSplit>> orderedBuckets = new ArrayList<>(buckets.values());
+        if (noAffinity != null) {
+            orderedBuckets.add(noAffinity);
+        }
+
+        int bucketCount = orderedBuckets.size();
+        List<List<List<ExternalSplit>>> bucketBins = new ArrayList<>(bucketCount);
+        int totalBins = 0;
+        int totalSplits = splits.size();
+        for (List<ExternalSplit> bucket : orderedBuckets) {
+            int bucketTargetCount = Math.max(1, (int) Math.round((double) targetGroupCount * bucket.size() / totalSplits));
+            List<List<ExternalSplit>> packed = allHaveSize
+                ? packBySize(bucket, targetGroupSizeBytes, maxFilesPerGroup)
+                : packByCount(bucket, bucketTargetCount);
+            bucketBins.add(packed);
+            totalBins += packed.size();
+        }
+
+        if (totalBins < targetGroups) {
+            // Re-bin strictly within buckets so the floor is met without mixing owners.
+            int[] targetPerBucket = new int[bucketCount];
+            for (int i = 0; i < bucketCount; i++) {
+                targetPerBucket[i] = bucketBins.get(i).size();
+            }
+            int remaining = targetGroups - totalBins;
+            while (remaining > 0) {
+                int bestBucket = -1;
+                double bestRatio = -1.0;
+                for (int i = 0; i < bucketCount; i++) {
+                    int maxGroups = orderedBuckets.get(i).size();
+                    if (targetPerBucket[i] < maxGroups) {
+                        double ratio = (double) maxGroups / targetPerBucket[i];
+                        if (ratio > bestRatio) {
+                            bestRatio = ratio;
+                            bestBucket = i;
+                        }
+                    }
+                }
+                if (bestBucket < 0) {
+                    break;
+                }
+                targetPerBucket[bestBucket]++;
+                remaining--;
+            }
+            for (int i = 0; i < bucketCount; i++) {
+                if (targetPerBucket[i] > bucketBins.get(i).size()) {
+                    bucketBins.set(i, floorGroups(orderedBuckets.get(i), targetPerBucket[i], targetGroupSizeBytes, allHaveSize));
+                }
+            }
+        }
+
+        List<List<ExternalSplit>> result = new ArrayList<>(Math.max(totalBins, targetGroups));
+        for (List<List<ExternalSplit>> packed : bucketBins) {
+            result.addAll(packed);
         }
         return result;
     }

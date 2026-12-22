@@ -338,17 +338,14 @@ public class TransportResumeFollowAction extends AcknowledgedTransportMasterNode
             .put(filter(leaderIndexSettings))
             // index.lifecycle.indexing_complete can legitimately differ at follow startup: the leader's ILM may
             // set it during the restore window, before the shard follow task starts syncing settings.
-            .remove(LifecycleSettings.LIFECYCLE_INDEXING_COMPLETE);
+            .remove(LifecycleSettings.LIFECYCLE_INDEXING_COMPLETE)
+            // index.time_series.end_time will be validated separately.
+            .remove(IndexSettings.TIME_SERIES_END_TIME.getKey());
         final Settings.Builder followerSettingsBuilder = Settings.builder()
             .put(filter(followerIndexSettings))
-            .remove(LifecycleSettings.LIFECYCLE_INDEXING_COMPLETE);
-        if (isFollowerTimeSeriesEndTimeBehindLeader(leaderIndexSettings, followerIndexSettings)) {
-            // index.time_series.end_time of a tsdb write index is advanced periodically by the leader cluster (see
-            // UpdateTimeSeriesRangeService), which can happen during the restore window. The follower may then still
-            // have the end_time captured at restore time; the shard follow task syncs it once following starts.
-            leaderSettingsBuilder.remove(IndexSettings.TIME_SERIES_END_TIME.getKey()).build();
-            followerSettingsBuilder.remove(IndexSettings.TIME_SERIES_END_TIME.getKey()).build();
-        }
+            .remove(LifecycleSettings.LIFECYCLE_INDEXING_COMPLETE)
+            .remove(IndexSettings.TIME_SERIES_END_TIME.getKey());
+        validateTimeSeriesEndTime(leaderIndexSettings, followerIndexSettings);
         final Settings leaderSettings = leaderSettingsBuilder.build();
         final Settings followerSettings = followerSettingsBuilder.build();
         if (leaderSettings.equals(followerSettings) == false) {
@@ -362,14 +359,47 @@ public class TransportResumeFollowAction extends AcknowledgedTransportMasterNode
         }
     }
 
-    private static boolean isFollowerTimeSeriesEndTimeBehindLeader(final Settings leaderSettings, final Settings followerSettings) {
+    /**
+     * Validate that the follower's {@code index.time_series.end_time} is compatible with the leader's. The leader may have
+     * advanced its end time after the follower was restored, so the follower is allowed to be behind or equal to the leader,
+     * but never ahead of it, and the setting must be present on both indices or on neither.
+     *
+     * @param leaderSettings   the leader index settings
+     * @param followerSettings the follower index settings
+     * @throws IllegalArgumentException if the end times are incompatible
+     */
+    private static void validateTimeSeriesEndTime(final Settings leaderSettings, final Settings followerSettings) {
         final String key = IndexSettings.TIME_SERIES_END_TIME.getKey();
-        if (leaderSettings.hasValue(key) == false || followerSettings.hasValue(key) == false) {
-            return false;
+        final boolean leaderHasEndTime = leaderSettings.hasValue(key);
+        final boolean followerHasEndTime = followerSettings.hasValue(key);
+        if (leaderHasEndTime == false && followerHasEndTime == false) {
+            return;
+        }
+        if (leaderHasEndTime != followerHasEndTime) {
+            throw new IllegalArgumentException(
+                String.format(
+                    Locale.ROOT,
+                    "the setting [%s] must be set on both the leader and follower index or on neither, "
+                        + "but leader index has [%s] and follower index has [%s]",
+                    key,
+                    leaderSettings.get(key),
+                    followerSettings.get(key)
+                )
+            );
         }
         final Instant leaderEndTime = IndexSettings.TIME_SERIES_END_TIME.get(leaderSettings);
         final Instant followerEndTime = IndexSettings.TIME_SERIES_END_TIME.get(followerSettings);
-        return followerEndTime.isAfter(leaderEndTime) == false;
+        if (followerEndTime.isAfter(leaderEndTime)) {
+            throw new IllegalArgumentException(
+                String.format(
+                    Locale.ROOT,
+                    "the follower index setting [%s] with value [%s] must not be after the leader index value [%s]",
+                    key,
+                    followerEndTime,
+                    leaderEndTime
+                )
+            );
+        }
     }
 
     private static ShardFollowTask createShardFollowTask(

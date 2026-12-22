@@ -1,0 +1,9 @@
+ProjectExec[[id{f}#0, zone{r}#1]]
+\_EvalExec[[$$attributes.zone$temp_name$0{r$}#2 AS zone#1]]
+  \_EnrichExec[COORDINATOR,match,id{f}#0,flattened_attributes_policy,id,{=flattened_paths_lookup},[CHILDREAD(attributes{r}#3,zone) AS $$attributes.zone$temp_name$0#2]]
+    \_LimitExec[1000[INTEGER],null]
+      \_ExchangeExec[[id{f}#0],false]
+        \_FragmentExec[filter=null, estimatedRowSize=0, reducer=[], fragment=[<>
+Project[[id{f}#0]]
+\_Limit[1000[INTEGER],false,false]
+  \_EsRelation[flattened_paths_keyword][attributes.host{f}#4, id{f}#0, notes{f}#5, notes.text{f}#6]<>]]

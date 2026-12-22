@@ -12,8 +12,10 @@ import org.elasticsearch.logging.Logger;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.common.Failures;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.expression.function.scalar.map.ChildRead;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.InsertFieldExtraction;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.LuceneBulkLookup;
+import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushExpressionsToFieldLoad;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushFiltersToSource;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.ReplaceSourceAttributes;
 import org.elasticsearch.xpack.esql.plan.PlanJsonLog;
@@ -41,7 +43,13 @@ public class LookupPhysicalPlanOptimizer extends ParameterizedRuleExecutor<Physi
     private static final List<Batch<PhysicalPlan>> RULES = List.of(
         new Batch<>("Lucene bulk keyword lookup", new LuceneBulkLookup()),
         new Batch<>("Push to source", new ReplaceSourceAttributes(), new PushFiltersToSource()),
-        new Batch<>("Field extraction", Limiter.ONCE, new InsertFieldExtraction())
+        new Batch<>(
+            "Field extraction",
+            Limiter.ONCE,
+            // Only the read of a child of a map-like field is pushed. Other expressions run on the fields as they are loaded.
+            new PushExpressionsToFieldLoad(expression -> expression instanceof ChildRead),
+            new InsertFieldExtraction()
+        )
     );
 
     private final PhysicalVerifier verifier = PhysicalVerifier.LOCAL_INSTANCE;

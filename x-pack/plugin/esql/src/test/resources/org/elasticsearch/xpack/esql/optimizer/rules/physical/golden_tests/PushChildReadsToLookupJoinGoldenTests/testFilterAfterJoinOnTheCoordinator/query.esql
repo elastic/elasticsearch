@@ -1,0 +1,5 @@
+FROM flattened_paths_keyword
+| STATS c = COUNT(*) BY id
+| LOOKUP JOIN flattened_paths_lookup ON id
+| WHERE attributes.zone == "L"
+| KEEP id, c

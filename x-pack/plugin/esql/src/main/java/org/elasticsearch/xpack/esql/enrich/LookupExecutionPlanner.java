@@ -51,6 +51,7 @@ import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.type.FunctionEsField;
 import org.elasticsearch.xpack.esql.evaluator.EvalMapper;
 import org.elasticsearch.xpack.esql.plan.physical.BulkLookupMvFilterExec;
 import org.elasticsearch.xpack.esql.plan.physical.EvalExec;
@@ -398,7 +399,11 @@ public class LookupExecutionPlanner {
                         AbstractLookupService.extractFieldName(extractField),
                         extractField.dataType() == DataType.UNSUPPORTED,
                         MappedFieldType.FieldExtractPreference.NONE,
-                        null,
+                        // An expression that was pushed to the load of the field. Its loader gets no warnings to add to, like the
+                        // loader of a field: the read of a child of a map-like field has none.
+                        attr instanceof FieldAttribute field && field.field() instanceof FunctionEsField function
+                            ? function.functionConfig()
+                            : null,
                         null,
                         plannerSettings.blockLoaderSizeOrdinals(),
                         plannerSettings.blockLoaderSizeScript()

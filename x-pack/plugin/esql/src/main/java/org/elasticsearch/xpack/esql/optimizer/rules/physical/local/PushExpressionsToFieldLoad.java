@@ -26,6 +26,7 @@ import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
 import org.elasticsearch.xpack.esql.plan.physical.EvalExec;
 import org.elasticsearch.xpack.esql.plan.physical.FieldExtractExec;
 import org.elasticsearch.xpack.esql.plan.physical.FilterExec;
+import org.elasticsearch.xpack.esql.plan.physical.ParameterizedQueryExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 import org.elasticsearch.xpack.esql.plan.physical.ProjectExec;
 import org.elasticsearch.xpack.esql.plan.physical.RegexExtractExec;
@@ -38,6 +39,7 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Predicate;
 
 import static org.elasticsearch.xpack.esql.core.expression.Attribute.rawTemporaryName;
 
@@ -81,6 +83,19 @@ import static org.elasticsearch.xpack.esql.core.expression.Attribute.rawTemporar
  * </p>
  */
 public class PushExpressionsToFieldLoad extends ParameterizedRule<PhysicalPlan, PhysicalPlan, LocalPhysicalOptimizerContext> {
+
+    private final Predicate<BlockLoaderExpression> pushable;
+
+    public PushExpressionsToFieldLoad() {
+        this(expression -> true);
+    }
+
+    /**
+     * @param pushable the expressions this may push to field loading, of those that can be
+     */
+    public PushExpressionsToFieldLoad(Predicate<BlockLoaderExpression> pushable) {
+        this.pushable = pushable;
+    }
 
     @Override
     public PhysicalPlan apply(PhysicalPlan plan, LocalPhysicalOptimizerContext context) {
@@ -132,8 +147,9 @@ public class PushExpressionsToFieldLoad extends ParameterizedRule<PhysicalPlan, 
     /**
      * Lazily scans the plan to determine which nodes can push expressions to field loading.
      * A node can push only if its entire data lineage traces to exactly one {@link EsQueryExec}
-     * (non-LOOKUP). This prevents incorrect pushes above join nodes, where a field reference
-     * could resolve from the wrong side of the join.
+     * (non-LOOKUP), or to the {@link ParameterizedQueryExec} of the lookup side of a join, which the
+     * node that holds the lookup index plans. This prevents incorrect pushes above join nodes, where
+     * a field reference could resolve from the wrong side of the join.
      */
     private class Primaries {
         private static final int UNSUPPORTED = -1;
@@ -153,7 +169,7 @@ public class PushExpressionsToFieldLoad extends ParameterizedRule<PhysicalPlan, 
                 return;
             }
             if (plan.children().isEmpty()) {
-                if (plan instanceof EsQueryExec exec && exec.indexMode() != IndexMode.LOOKUP) {
+                if (plan instanceof ParameterizedQueryExec || plan instanceof EsQueryExec exec && exec.indexMode() != IndexMode.LOOKUP) {
                     counts.put(plan, 1);
                 } else {
                     counts.put(plan, UNSUPPORTED);
@@ -212,7 +228,7 @@ public class PushExpressionsToFieldLoad extends ParameterizedRule<PhysicalPlan, 
 
         private PhysicalPlan transformPotentialInvocation(PhysicalPlan plan) {
             PhysicalPlan transformedPlan = plan.transformExpressionsOnly(Expression.class, e -> {
-                if (e instanceof BlockLoaderExpression ble) {
+                if (e instanceof BlockLoaderExpression ble && pushable.test(ble)) {
                     return transformExpression(plan, e, ble);
                 }
                 return e;

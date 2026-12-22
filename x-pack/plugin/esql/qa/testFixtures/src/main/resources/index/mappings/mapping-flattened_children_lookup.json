@@ -1,0 +1,7 @@
+{
+    "properties": {
+        "id": { "type": "keyword" },
+        "attributes": { "type": "flattened" },
+        "note": { "type": "keyword" }
+    }
+}

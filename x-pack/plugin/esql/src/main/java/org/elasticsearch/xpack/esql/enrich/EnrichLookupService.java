@@ -61,9 +61,11 @@ import org.elasticsearch.xpack.core.security.support.Exceptions;
 import org.elasticsearch.xpack.core.security.user.User;
 import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.action.EsqlQueryAction;
+import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.expression.function.scalar.map.ChildRead;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamInput;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamOutput;
 import org.elasticsearch.xpack.esql.planner.PlannerSettings;
@@ -81,6 +83,12 @@ import java.util.stream.Collectors;
  */
 public class EnrichLookupService extends AbstractLookupService<EnrichLookupService.Request, EnrichLookupService.TransportRequest> {
     public static final String LOOKUP_ACTION_NAME = EsqlQueryAction.NAME + "/lookup";
+
+    /**
+     * A node from this version on loads a child of a map-like field without the rest of the field, for a field to extract that
+     * is the read of the child.
+     */
+    public static final TransportVersion ESQL_ENRICH_CHILD_READS = TransportVersion.fromName("esql_enrich_child_reads");
 
     public EnrichLookupService(
         ClusterService clusterService,
@@ -122,6 +130,14 @@ public class EnrichLookupService extends AbstractLookupService<EnrichLookupServi
             request.extractFields,
             request.source
         );
+    }
+
+    /**
+     * Whether every node that can hold an enrich index loads a child of a map-like field without the rest of the field. A node
+     * that does not has to be asked for the field.
+     */
+    public boolean loadsChildren() {
+        return clusterService.state().getMinTransportVersion().supports(ESQL_ENRICH_CHILD_READS);
     }
 
     @Override
@@ -272,6 +288,11 @@ public class EnrichLookupService extends AbstractLookupService<EnrichLookupServi
             out.writeString(matchType);
             out.writeString(matchField);
             out.writeWriteable(inputPage);
+            if (out.getTransportVersion().supports(ESQL_ENRICH_CHILD_READS) == false
+                && extractFields.stream().anyMatch(field -> field instanceof Alias alias && alias.child() instanceof ChildRead)) {
+                // A node that cannot load a child by itself is asked for the map, see #loadsChildren
+                throw new IllegalArgumentException("ENRICH with the read of a child of a field is not supported on remote node");
+            }
             PlanStreamOutput planOut = new PlanStreamOutput(out, null);
             planOut.writeNamedWriteableCollection(extractFields);
             source.writeTo(planOut);

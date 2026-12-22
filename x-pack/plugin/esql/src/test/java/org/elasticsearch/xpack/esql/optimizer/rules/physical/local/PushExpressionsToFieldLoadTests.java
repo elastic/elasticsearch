@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.optimizer.rules.physical.local;
 
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
+import org.elasticsearch.common.lucene.BytesRefs;
 import org.elasticsearch.compute.aggregation.AggregatorMode;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.IndexMode;
@@ -27,6 +28,7 @@ import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
+import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.FunctionEsField;
@@ -34,6 +36,7 @@ import org.elasticsearch.xpack.esql.core.util.Holder;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.Match;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.MatchPhrase;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToDenseVector;
+import org.elasticsearch.xpack.esql.expression.function.scalar.map.ChildRead;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
 import org.elasticsearch.xpack.esql.expression.function.scalar.spatial.SpatialDocValuesFunction;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.FieldExtract;
@@ -44,8 +47,10 @@ import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Gre
 import org.elasticsearch.xpack.esql.optimizer.AbstractLocalPhysicalPlanOptimizerTests;
 import org.elasticsearch.xpack.esql.optimizer.LogicalPlanOptimizer;
 import org.elasticsearch.xpack.esql.optimizer.TestPlannerOptimizer;
+import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.physical.AggregateExec;
 import org.elasticsearch.xpack.esql.plan.physical.CompoundOutputEvalExec;
+import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
 import org.elasticsearch.xpack.esql.plan.physical.EvalExec;
 import org.elasticsearch.xpack.esql.plan.physical.FieldExtractExec;
 import org.elasticsearch.xpack.esql.plan.physical.FilterExec;
@@ -68,6 +73,7 @@ import static org.elasticsearch.test.TransportVersionUtils.randomVersionSupporti
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.logicalOptimizerContext;
 import static org.elasticsearch.xpack.esql.analysis.AnalyzerNestedExpandTests.nestedAnalyzer;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
@@ -982,6 +988,79 @@ public class PushExpressionsToFieldLoadTests extends AbstractLocalPhysicalPlanOp
             as(input.field(), FunctionEsField.class).functionConfig().function(),
             is(BlockLoaderFunctionConfig.Function.EXTRACT_FLATTENED_SUBFIELD)
         );
+    }
+
+    // ---- the read of a key from a flattened field (ChildRead), which is loaded and queried like a field_extract ----
+
+    public void testChildReadInEvalIsLoadedAsAKey() {
+        assumeTrue("field_extract must be part of this build", FieldExtract.isFnFieldExtractCapabilityMet());
+        PhysicalPlan plan = flattenedPlannerOptimizer.plan("""
+            FROM test
+            | EVAL h = field_extract(data, "host.name")
+            | SORT id
+            | LIMIT 10
+            | KEEP h
+            """, PushExpressionsToFieldLoadTests::asChildReads, EsqlTestUtils.TEST_SEARCH_STATS);
+
+        List<FieldAttribute> pushed = findPushedFields(plan, "data", BlockLoaderFunctionConfig.Function.EXTRACT_FLATTENED_SUBFIELD);
+        assertThat("the read of a key should be loaded as the key, without the rest of the field", pushed, hasSize(1));
+        assertNoChildRead(plan);
+        assertResolved(plan);
+    }
+
+    public void testChildReadInWhereIsLoadedAsAKey() {
+        assumeTrue("field_extract must be part of this build", FieldExtract.isFnFieldExtractCapabilityMet());
+        // LENGTH has no query, so the filter stays in the compute engine and reads the key
+        PhysicalPlan plan = flattenedPlannerOptimizer.plan("""
+            FROM test
+            | WHERE LENGTH(field_extract(data, "host.name")) > 1
+            | KEEP id
+            """, PushExpressionsToFieldLoadTests::asChildReads, EsqlTestUtils.TEST_SEARCH_STATS);
+
+        List<FieldAttribute> pushed = findPushedFields(plan, "data", BlockLoaderFunctionConfig.Function.EXTRACT_FLATTENED_SUBFIELD);
+        assertThat(pushed, hasSize(1));
+        assertNotNull("the filter stays in the compute engine", findFirst(plan, FilterExec.class));
+        assertNoChildRead(plan);
+    }
+
+    public void testComparisonWithChildReadIsPushedToLucene() {
+        assumeTrue("field_extract must be part of this build", FieldExtract.isFnFieldExtractCapabilityMet());
+        PhysicalPlan plan = flattenedPlannerOptimizer.plan("""
+            FROM test
+            | WHERE field_extract(data, "host.name") == "a"
+            | KEEP id
+            """, PushExpressionsToFieldLoadTests::asChildReads, EsqlTestUtils.TEST_SEARCH_STATS);
+
+        EsQueryExec query = findFirst(plan, EsQueryExec.class);
+        assertNotNull("Should find an EsQueryExec", query);
+        assertNotNull("the comparison should be a query on the key", query.query());
+        assertThat(query.query().toString(), containsString("data.host.name"));
+        // The query finds candidates, and the comparison is checked again on the key that is loaded for them
+        assertNotNull("the comparison should be checked again", findFirst(plan, FilterExec.class));
+        assertThat(findPushedFields(plan, "data", BlockLoaderFunctionConfig.Function.EXTRACT_FLATTENED_SUBFIELD), hasSize(1));
+    }
+
+    /**
+     * The analyzed plan with every {@code field_extract} replaced by the {@link ChildRead} of the same key, which no query
+     * can write.
+     */
+    private static LogicalPlan asChildReads(LogicalPlan analyzed) {
+        return analyzed.transformExpressionsDown(
+            FieldExtract.class,
+            extract -> new ChildRead(
+                extract.source(),
+                extract.children().get(0),
+                BytesRefs.toString(as(extract.children().get(1), Literal.class).value()),
+                DataType.KEYWORD
+            )
+        );
+    }
+
+    private static void assertNoChildRead(PhysicalPlan plan) {
+        List<Expression> reads = new ArrayList<>();
+        plan.forEachExpressionDown(ChildRead.class, reads::add);
+        plan.forEachExpressionDown(FieldExtract.class, reads::add);
+        assertThat("the read should be part of the field load", reads, hasSize(0));
     }
 
     // ---- field_extract into a full-text function (must fuse the loader but stay a runtime match) ----

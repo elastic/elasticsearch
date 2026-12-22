@@ -1,0 +1,13 @@
+ProjectExec[[id{f}#0, env{r}#1, c{r}#2, zone{r}#3]]
+\_EvalExec[[CHILDREAD(attributes{r}#4,zone) AS zone#3]]
+  \_LimitExec[1000[INTEGER],null]
+    \_ExchangeExec[[id{f}#0, attributes{r}#4, c{r}#2, env{r}#1],false]
+      \_FragmentExec[filter=null, estimatedRowSize=0, reducer=[], fragment=[<>
+Project[[id{f}#0, attributes{r}#4, c{r}#2, env{r}#1]]
+\_Limit[1000[INTEGER],false,false]
+  \_InlineJoin[LEFT,[env{r}#1],[env{r}#1]]
+    |_Eval[[CHILDREAD(attributes{r}#4,env) AS env#1]]
+    | \_Enrich[ANY,flattened_attributes_policy[KEYWORD],id{f}#0,{"match":{"indices":[],"match_field":"id","enrich_fields":["attributes"]}},{=flattened_paths_lookup},[attributes{r}#4]]
+    |   \_EsRelation[flattened_paths_keyword][attributes.host{f}#5, id{f}#0, notes{f}#6, notes.text{f}#7]
+    \_Aggregate[[env{r}#1],[COUNT(*[KEYWORD],true[BOOLEAN],PT0S[TIME_DURATION]) AS c#2, env{r}#1]]
+      \_StubRelation[[attributes.host{f}#5, id{f}#0, notes{f}#6, notes.text{f}#7, attributes{r}#4, env{r}#1]]<>]]

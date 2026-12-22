@@ -1,0 +1,4 @@
+FROM flattened_paths_keyword
+| ENRICH flattened_attributes_policy ON id WITH a = attributes
+| EVAL zone = a.zone
+| KEEP id, a, zone

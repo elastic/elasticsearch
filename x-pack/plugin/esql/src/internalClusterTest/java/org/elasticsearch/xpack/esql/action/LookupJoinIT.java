@@ -14,6 +14,7 @@ import org.elasticsearch.action.support.TransportAction;
 import org.elasticsearch.client.RestClient;
 import org.elasticsearch.client.internal.node.NodeClient;
 import org.elasticsearch.cluster.node.DiscoveryNode;
+import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.logging.HeaderWarning;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.ArrayUtils;
@@ -60,11 +61,13 @@ import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.Collectors;
 
 import static org.elasticsearch.test.ESIntegTestCase.Scope.SUITE;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.getValuesList;
 import static org.elasticsearch.xpack.esql.action.EsqlQueryRequest.syncEsqlQueryRequest;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
@@ -459,6 +462,85 @@ public class LookupJoinIT extends AbstractEsqlIntegTestCase {
         } finally {
             updateClusterSettings(Settings.builder().putNull(EsqlPlugin.LOOKUP_JOIN_STREAMING.getKey()));
         }
+    }
+
+    /**
+     * The streaming lookup reads the children of a map-like field on the node that holds the lookup index, which loads them
+     * without the rest of the field. The non-streaming lookup loads fields by their name only, so there the join returns the
+     * map and the children are read from it. Both give the same rows, for a join on the data node and one on the coordinator.
+     */
+    public void testChildrenOfLookupMapWithAndWithoutStreaming() {
+        assumeTrue("requires reads of the children of a flattened column", EsqlCapabilities.Cap.FLATTENED_KEY_READS.isEnabled());
+        assertAcked(prepareCreate("hosts").setMapping("id", "type=keyword"));
+        assertAcked(
+            prepareCreate("host_attributes").setSettings(Settings.builder().put("index.mode", "lookup").put("index.number_of_shards", 1))
+                .setMapping("id", "type=keyword", "attrs", "type=flattened")
+        );
+        indexRandom(
+            true,
+            prepareIndex("hosts").setSource("id", "h1"),
+            prepareIndex("hosts").setSource("id", "h2"),
+            prepareIndex("hosts").setSource("id", "h3"),
+            prepareIndex("host_attributes").setSource(Map.of("id", "h1", "attrs", Map.of("name", List.of("a", "b"), "zone", "z1"))),
+            prepareIndex("host_attributes").setSource(Map.of("id", "h2", "attrs", Map.of("zone", "z2")))
+        );
+
+        assertChildrenWithAndWithoutStreaming("""
+            FROM hosts
+            | LOOKUP JOIN host_attributes ON id
+            | EVAL name = attrs.name, zone = attrs.zone
+            | KEEP id, name, zone
+            | SORT id
+            """, List.of(List.of("h1", List.of("a", "b"), "z1"), Arrays.asList("h2", null, "z2"), Arrays.asList("h3", null, null)));
+        // The aggregation makes the data node run the join
+        assertChildrenWithAndWithoutStreaming("""
+            FROM hosts
+            | LOOKUP JOIN host_attributes ON id
+            | WHERE attrs.zone IS NOT NULL
+            | STATS ids = MV_SORT(VALUES(id)) BY zone = attrs.zone
+            | SORT zone
+            """, List.of(List.of("h1", "z1"), List.of("h2", "z2")));
+        // Each join reads the children of its own map
+        assertChildrenWithAndWithoutStreaming("""
+            FROM hosts
+            | LOOKUP JOIN host_attributes ON id
+            | EVAL zone = attrs.zone
+            | KEEP id, zone
+            | LOOKUP JOIN host_attributes ON id
+            | EVAL name = attrs.name
+            | KEEP id, zone, name
+            | SORT id
+            """, List.of(List.of("h1", "z1", List.of("a", "b")), Arrays.asList("h2", "z2", null), Arrays.asList("h3", null, null)));
+    }
+
+    private void assertChildrenWithAndWithoutStreaming(String query, List<List<Object>> expected) {
+        try (EsqlQueryResponse response = run(syncEsqlQueryRequest(query).profile(true))) {
+            assertLookupOperator(response, true);
+            assertThat(getValuesList(response), equalTo(expected));
+            String lookupPlans = lookupStatuses(response);
+            assertThat(lookupPlans, containsString("EXTRACT_FLATTENED_SUBFIELD"));
+            assertThat(lookupPlans, not(containsString("FieldExtractExec[attrs{")));
+        }
+        updateClusterSettings(Settings.builder().put(EsqlPlugin.LOOKUP_JOIN_STREAMING.getKey(), false));
+        try (EsqlQueryResponse response = run(syncEsqlQueryRequest(query).profile(true))) {
+            assertLookupOperator(response, false);
+            assertThat(getValuesList(response), equalTo(expected));
+        } finally {
+            updateClusterSettings(Settings.builder().putNull(EsqlPlugin.LOOKUP_JOIN_STREAMING.getKey()));
+        }
+    }
+
+    /**
+     * The statuses of the lookup operators of the profile, which have the plans of the node that holds the lookup index.
+     */
+    private static String lookupStatuses(EsqlQueryResponse response) {
+        return response.profile()
+            .drivers()
+            .stream()
+            .flatMap(d -> d.operators().stream())
+            .filter(op -> op.operator().contains("LookupOperator"))
+            .map(op -> Strings.toString(op.status()))
+            .collect(Collectors.joining("\n"));
     }
 
     private static void assertLookupOperator(EsqlQueryResponse response, boolean expectStreaming) {

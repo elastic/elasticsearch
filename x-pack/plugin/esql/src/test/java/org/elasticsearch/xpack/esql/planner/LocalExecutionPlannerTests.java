@@ -177,10 +177,12 @@ import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageProvider;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageProviderFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.TableCatalog;
+import org.elasticsearch.xpack.esql.enrich.EnrichLookupService;
 import org.elasticsearch.xpack.esql.eql.EqlSourceOperator;
 import org.elasticsearch.xpack.esql.expression.Order;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Count;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.Match;
+import org.elasticsearch.xpack.esql.expression.function.scalar.map.ChildRead;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedExpandOperator;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nulls.Coalesce;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.And;
@@ -196,6 +198,7 @@ import org.elasticsearch.xpack.esql.optimizer.TestPlannerOptimizer;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.ProjectAwayColumns;
 import org.elasticsearch.xpack.esql.plan.QuerySettings;
 import org.elasticsearch.xpack.esql.plan.ResolvedSettings;
+import org.elasticsearch.xpack.esql.plan.logical.Enrich;
 import org.elasticsearch.xpack.esql.plan.logical.EqlRelation;
 import org.elasticsearch.xpack.esql.plan.logical.MetricsInfo;
 import org.elasticsearch.xpack.esql.plan.logical.inference.DenseVector;
@@ -204,10 +207,12 @@ import org.elasticsearch.xpack.esql.plan.logical.join.InlineJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.JoinType;
 import org.elasticsearch.xpack.esql.plan.logical.join.JoinTypes;
 import org.elasticsearch.xpack.esql.plan.logical.local.CopyingLocalSupplier;
+import org.elasticsearch.xpack.esql.plan.logical.local.EmptyLocalSupplier;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalSupplier;
 import org.elasticsearch.xpack.esql.plan.physical.AggregateExec;
 import org.elasticsearch.xpack.esql.plan.physical.DistinctByExec;
+import org.elasticsearch.xpack.esql.plan.physical.EnrichExec;
 import org.elasticsearch.xpack.esql.plan.physical.EqlSourceExec;
 import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
 import org.elasticsearch.xpack.esql.plan.physical.EvalExec;
@@ -292,6 +297,8 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 public class LocalExecutionPlannerTests extends MapperServiceTestCase {
+    /** The enrich lookup that the planner under test asks, for the tests that plan an enrich. */
+    private EnrichLookupService enrichLookupService;
 
     @ParametersFactory
     public static Iterable<Object[]> parameters() throws Exception {
@@ -428,6 +435,56 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
         var factory = (LuceneTopNSourceOperator.Factory) supplier.physicalOperation().sourceOperatorFactory;
         assertThat(factory.maxPageSize(), maxPageSizeMatcher(estimatedRowSizeIsHuge, estimatedRowSize));
         assertThat(factory.limit(), equalTo(10));
+    }
+
+    /**
+     * An enrich whose lookup loads a child by itself is asked for the child.
+     */
+    public void testEnrichLoadsChild() throws IOException {
+        String operators = planEnrichThatReadsChild(true);
+        assertThat(operators, containsString("enrich_fields=[attributes.zone AS $$attributes.zone#"));
+        assertThat(operators, not(containsString("EvalOperator")));
+    }
+
+    /**
+     * An enrich whose lookup cannot load a child by itself is asked for the map, and the child is read from it.
+     */
+    public void testEnrichReturnsMapForLookupThatCannotLoadChild() throws IOException {
+        String operators = planEnrichThatReadsChild(false);
+        assertThat(operators, containsString(" AS $$attributes$temp_name$"));
+        assertThat(operators, not(containsString("attributes.zone AS")));
+        assertThat(operators, containsString("EvalOperator"));
+    }
+
+    private String planEnrichThatReadsChild(boolean lookupLoadsChildren) throws IOException {
+        // The lookup service needs a cluster, and all that the planner asks it is whether every node loads children
+        enrichLookupService = mock(EnrichLookupService.class);
+        when(enrichLookupService.loadsChildren()).thenReturn(lookupLoadsChildren);
+
+        ReferenceAttribute id = new ReferenceAttribute(Source.EMPTY, "id", DataType.KEYWORD);
+        ReferenceAttribute attributes = new ReferenceAttribute(Source.EMPTY, "attributes", DataType.FLATTENED);
+        Source childSource = new Source(1, 1, "attributes.zone");
+        Alias child = new Alias(Source.EMPTY, "$$attributes.zone", new ChildRead(childSource, attributes, "zone", DataType.KEYWORD));
+        EnrichExec enrich = new EnrichExec(
+            Source.EMPTY,
+            new LocalSourceExec(Source.EMPTY, List.of(id), EmptyLocalSupplier.EMPTY),
+            Enrich.Mode.ANY,
+            "match",
+            id,
+            "policy",
+            "id",
+            Map.of("", "enrich-index"),
+            List.of(child)
+        );
+        LocalExecutionPlanner.LocalExecutionPlan plan = planner().plan(
+            "test",
+            FoldContext.small(),
+            PlannerSettings.DEFAULTS,
+            enrich,
+            EmptyIndexedByShardId.instance(),
+            randomBoolean()
+        );
+        return plan.describe();
     }
 
     public void testDriverClusterAndNodeName() throws IOException {
@@ -3765,7 +3822,7 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
             configuration,
             exchangeSourceSupplier,
             null,
-            null,
+            enrichLookupService,
             null,
             inferenceService,
             null,

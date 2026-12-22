@@ -42,7 +42,7 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.Check;
 import org.elasticsearch.xpack.esql.evaluator.mapper.EvaluatorMapper;
 import org.elasticsearch.xpack.esql.expression.function.scalar.math.Cast;
-import org.elasticsearch.xpack.esql.expression.function.scalar.string.FieldExtract;
+import org.elasticsearch.xpack.esql.expression.function.scalar.string.FlattenedKeyExpression;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.arithmetic.EsqlArithmeticOperation;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamInput;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.LucenePushdownPredicates;
@@ -392,7 +392,7 @@ public abstract class EsqlBinaryComparison extends BinaryComparison
             if (LucenePushdownPredicates.isPushableMetadataAttribute(left())) {
                 return this instanceof Equals || this instanceof NotEquals ? Translatable.YES : Translatable.NO;
             }
-            if (left() instanceof FieldExtract fe && fe.tryAsKeyedSubfieldName(pushdownPredicates).isPresent()) {
+            if (left() instanceof FlattenedKeyExpression fe && fe.tryAsKeyedSubfieldName(pushdownPredicates).isPresent()) {
                 return Translatable.RECHECK;
             }
         }
@@ -424,7 +424,7 @@ public abstract class EsqlBinaryComparison extends BinaryComparison
             Expressions.name(right()),
             symbol()
         );
-        if (left() instanceof FieldExtract fe) {
+        if (left() instanceof FlattenedKeyExpression fe) {
             Optional<String> keyedName = fe.tryAsKeyedSubfieldName(pushdownPredicates);
             if (keyedName.isPresent()) {
                 return translateFieldExtractRange(keyedName.get());

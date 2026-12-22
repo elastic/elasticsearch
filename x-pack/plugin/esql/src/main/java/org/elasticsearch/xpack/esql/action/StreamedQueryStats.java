@@ -13,7 +13,7 @@ import java.util.List;
  * A snapshot of a query while its stream is sent. The stream sends one in {@link StreamHeader} and one with each page.
  * The {@link EsqlStreamListener} uses the latest one when it writes the last line itself, for example when the response ends at
  * {@code max_rows}, or when the stream fails without a footer. In these cases the query produces no
- * {@link org.elasticsearch.compute.operator.StreamFooter}.
+ * {@link StreamFooter}.
  * <p>
  * For a read of a stored stream, the values are those of the stored query, not of the read.
  *

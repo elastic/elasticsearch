@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.wildcard.mapper;
 
 import org.apache.lucene.search.Query;
+import org.apache.lucene.search.TermInSetQuery;
 import org.elasticsearch.common.breaker.ChildMemoryCircuitBreaker;
 import org.elasticsearch.common.compress.CompressedXContent;
 import org.elasticsearch.index.mapper.MapperService;
@@ -29,6 +30,7 @@ import java.util.Set;
 
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 
@@ -113,5 +115,29 @@ public class TermsQueryTests extends AbstractBuilderTestCase {
         final ArgumentCaptor<Long> charged = ArgumentCaptor.forClass(Long.class);
         verify(context).addCircuitBreakerMemory(charged.capture(), eq(ChildMemoryCircuitBreaker.CATEGORY_TERMS));
         assertThat(charged.getValue(), greaterThanOrEqualTo(10_000L));
+    }
+
+    public void testManyTermsChargeTheTokenApproximationBeforeItRuns() throws IOException {
+        final SearchExecutionContext context = spy(createSearchExecutionContext());
+        final List<String> terms = new ArrayList<>();
+        for (int i = 0; i < 64; i++) {
+            terms.add(randomAlphaOfLengthBetween(5, 20) + i);
+        }
+
+        context.getFieldType("mapped_wildcard").termsQuery(terms, context);
+
+        final ArgumentCaptor<Query> preCharged = ArgumentCaptor.forClass(Query.class);
+        verify(context, atLeastOnce()).markQueryMemoryPreCharged(preCharged.capture());
+        assertTrue(preCharged.getAllValues().stream().anyMatch(q -> q instanceof TermInSetQuery));
+    }
+
+    public void testFewTermsLeaveTheBooleanApproximationToTheVisitor() throws IOException {
+        final SearchExecutionContext context = spy(createSearchExecutionContext());
+
+        context.getFieldType("mapped_wildcard").termsQuery(List.of("alpha", "bravo"), context);
+
+        final ArgumentCaptor<Query> preCharged = ArgumentCaptor.forClass(Query.class);
+        verify(context, atLeastOnce()).markQueryMemoryPreCharged(preCharged.capture());
+        assertTrue(preCharged.getAllValues().stream().noneMatch(q -> q instanceof TermInSetQuery));
     }
 }

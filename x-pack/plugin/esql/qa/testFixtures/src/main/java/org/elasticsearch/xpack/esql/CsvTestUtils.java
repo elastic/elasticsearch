@@ -648,7 +648,8 @@ public final class CsvTestUtils {
                         rowValues.add(null);
                         continue;
                     }
-                    if (value.startsWith("[")) {
+                    // A json array of nested objects is one value, not a multi-value
+                    if (value.startsWith("[") && columnTypes.get(i) != Type.NESTED) {
                         if (false == value.endsWith("]")) {
                             throw new IllegalArgumentException(
                                 "Incomplete multi-value (opening and closing square brackets) found " + value + " on row " + values.size()
@@ -769,6 +770,8 @@ public final class CsvTestUtils {
         HISTOGRAM(CsvTestUtils::parseHistogram, BytesRef.class),
         FLATTENED(s -> s, String.class),
         SOURCE(s -> s, String.class),
+        /** The nested objects of a row, as the json array the response gives, one value per row. */
+        NESTED(s -> s, String.class),
         UNSUPPORTED(Type::convertUnsupported, Void.class);
 
         private static Void convertUnsupported(String s) {
@@ -885,6 +888,7 @@ public final class CsvTestUtils {
                 case HISTOGRAM -> HISTOGRAM;
                 case FLATTENED -> FLATTENED;
                 case SOURCE -> SOURCE;
+                case NESTED -> NESTED;
                 default -> KEYWORD;
             };
         }

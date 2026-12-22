@@ -151,9 +151,6 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
         }
         if (argument != null && name.startsWith(argument + ".")) {
             Attribute column = collectionColumn(argument, output, assigned);
-            if (column == null && replacesAMappedCollection(argument, input, output, assigned)) {
-                throw error(attribute, "NESTED_ANY cannot use [" + argument + "]: a column of that name replaces it here");
-            }
             return column == null ? null : indexChild(attribute, column, name.substring(argument.length() + 1), input, ids);
         }
         for (int end = name.lastIndexOf('.'); end > 0; end = name.lastIndexOf('.', end - 1)) {
@@ -163,21 +160,6 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
             }
         }
         return null;
-    }
-
-    /**
-     * Whether a column of the input or of the same {@code EVAL} that is no collection has the name of a collection an index maps.
-     * <p>
-     * TODO: This reads the private nested schema in the relation output, which goes away with elastic/esql-planning#3239.
-     */
-    private static boolean replacesAMappedCollection(
-        String name,
-        LogicalPlan input,
-        List<Attribute> output,
-        Map<String, Attribute> assigned
-    ) {
-        boolean column = assigned.containsKey(name) || CollectionColumnBoundary.column(output, name) != null;
-        return column && CollectionColumnBoundary.mappedCollection(input, name) != null;
     }
 
     /**
@@ -240,6 +222,14 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
                 if (context.minimumVersion().supports(NestedPredicate.FULL_TEXT) == false
                     && any.body().anyMatch(FullTextFunction.class::isInstance)) {
                     throw error(any, "NESTED_ANY requires all nodes to support full-text functions in its predicate");
+                }
+                if (NestedRowChecks.mergeBelow(input) != null
+                    && readsDataset(any, input) == false
+                    && CollectionColumnBoundary.mapsACollection(input)) {
+                    String merged = mergedCollection(any, input.output());
+                    if (merged != null) {
+                        throw error(any, NestedRowChecks.afterAMerge(merged));
+                    }
                 }
                 // An aggregate drops the nested documents before the fields can be bound, so report that first.
                 LogicalPlan aggregate = NestedRowChecks.aggregateBelow(input);
@@ -434,8 +424,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
 
     /**
      * The path of the collection the predicate names, or {@code null} when it names none and its fields name the path. The collection
-     * is the column the argument resolved to. A column that is no collection, but has the name of a collection an index maps, replaces
-     * that collection here.
+     * is the column the argument resolved to.
      */
     private static String collection(NestedAny nested, LogicalPlan input) {
         Expression named = nested.collection();
@@ -452,11 +441,6 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
                 throw error(nested, "NESTED_ANY cannot read [" + collection.fieldPath() + "]: " + scope.conflict());
             }
             return collection.fieldPath();
-        }
-        if (named instanceof Attribute column
-            && CollectionColumnBoundary.namesACollection(column) == false
-            && CollectionColumnBoundary.mappedCollection(input, column.name()) != null) {
-            throw error(nested, "NESTED_ANY cannot use [" + column.name() + "]: a column of that name replaces it here");
         }
         throw notACollection(nested);
     }
@@ -546,6 +530,31 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
     }
 
     /** Whether the predicate names a dataset's list column, or reads a field of one. */
+    /**
+     * The name of the collection column of {@code output} that {@code nested} reads: its collection argument, or the longest leading
+     * part of a name of its body that is one. {@code null} if it reads none.
+     */
+    @Nullable
+    private static String mergedCollection(NestedAny nested, List<Attribute> output) {
+        if (nested.collection() instanceof NamedExpression named && isCollection(CollectionColumnBoundary.column(output, named.name()))) {
+            return named.name();
+        }
+        String[] found = { null };
+        nested.body().forEachDown(UnresolvedAttribute.class, attribute -> {
+            String name = attribute.name();
+            for (int end = name.lastIndexOf('.'); found[0] == null && end > 0; end = name.lastIndexOf('.', end - 1)) {
+                if (isCollection(CollectionColumnBoundary.column(output, name.substring(0, end)))) {
+                    found[0] = name.substring(0, end);
+                }
+            }
+        });
+        return found[0];
+    }
+
+    private static boolean isCollection(@Nullable Attribute column) {
+        return column != null && column.dataType() == DataType.NESTED;
+    }
+
     private static boolean readsDataset(NestedAny nested, LogicalPlan input) {
         if (nested.collection() instanceof DatasetNestedAttribute) {
             return true;

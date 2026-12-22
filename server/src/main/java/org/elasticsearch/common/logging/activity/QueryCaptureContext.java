@@ -40,6 +40,8 @@ public abstract class QueryCaptureContext {
     private final Task task;
     // Cached "isSystem" flag
     private Boolean isSystemSearch = null;
+    // Cached Kibana context
+    private Optional<KibanaExecutionContext> kibanaContext = null;
 
     protected QueryCaptureContext(Task task, String type, long tookInNanos, @Nullable Exception error) {
         this.type = type;
@@ -93,6 +95,16 @@ public abstract class QueryCaptureContext {
 
     public String getOpaqueId() {
         return task.getHeader(Task.X_OPAQUE_ID_HTTP_HEADER);
+    }
+
+    /**
+     * Where in Kibana the query comes from, if Kibana set it in the opaque id.
+     */
+    public Optional<KibanaExecutionContext> getKibanaContext() {
+        if (kibanaContext == null) {
+            kibanaContext = KibanaExecutionContext.parse(getOpaqueId());
+        }
+        return kibanaContext;
     }
 
     public String getTraceId() {

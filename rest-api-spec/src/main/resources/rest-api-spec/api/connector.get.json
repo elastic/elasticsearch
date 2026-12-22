@@ -1,7 +1,7 @@
 {
   "connector.get": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-connector-get",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-connector-get",
       "description": "Get a connector"
     },
     "stability": "beta",

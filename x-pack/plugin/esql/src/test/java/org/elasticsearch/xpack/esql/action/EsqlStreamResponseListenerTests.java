@@ -1429,6 +1429,30 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
         assertThat("footer must not contain _clusters when metadata is absent", footer, not(hasKey("_clusters")));
     }
 
+    public void testFooterWithoutReportableClusters() throws IOException {
+        EsqlExecutionInfo executionInfo = new EsqlExecutionInfo(alias -> false, EsqlExecutionInfo.IncludeExecutionMetadata.CCS_ONLY);
+        executionInfo.swapCluster(
+            RemoteClusterService.LOCAL_CLUSTER_GROUP_KEY,
+            (k, v) -> new EsqlExecutionInfo.Cluster(
+                RemoteClusterService.LOCAL_CLUSTER_GROUP_KEY,
+                RemoteClusterService.LOCAL_CLUSTER_GROUP_KEY,
+                "test"
+            )
+        );
+
+        Subscribed s = subscribe(simpleColumns(), null);
+        s.producer().finish();
+        s.publisher().completeWithFooter(new StreamFooter(200, 50L, false, List.of(), null, executionInfo, null, null, true, 0L));
+        ChunkedRestResponseBodyPart columnsPart = s.response().chunkedContent();
+        encodeBodyPart(columnsPart);
+
+        ChunkedRestResponseBodyPart footerPart = nextPart(columnsPart, () -> {});
+        assertTrue("footer must be the last part", footerPart.isLastPart());
+        Map<String, Object> footer = decodeLine(footerPart);
+
+        assertThat("footer must not contain _clusters when metadata is not reportable", footer, not(hasKey("_clusters")));
+    }
+
     public void testFailStreamBeforeFirstPageCopiesHeaders() {
         Subscribed s = subscribe(simpleColumns(), null);
         ElasticsearchSecurityException e = new ElasticsearchSecurityException("no", RestStatus.UNAUTHORIZED);

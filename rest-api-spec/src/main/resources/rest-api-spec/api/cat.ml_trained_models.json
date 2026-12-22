@@ -1,7 +1,7 @@
 {
   "cat.ml_trained_models": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-cat-ml-trained-models",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-cat-ml-trained-models",
       "description": "Get trained models"
     },
     "stability": "stable",

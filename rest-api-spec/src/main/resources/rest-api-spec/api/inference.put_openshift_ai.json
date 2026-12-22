@@ -1,7 +1,7 @@
 {
   "inference.put_openshift_ai": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-inference-put-openshift-ai",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-inference-put-openshift-ai",
       "description": "Create an OpenShift AI inference endpoint"
     },
     "stability": "stable",

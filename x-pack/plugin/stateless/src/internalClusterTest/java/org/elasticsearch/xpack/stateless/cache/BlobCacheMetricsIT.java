@@ -41,6 +41,7 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 import java.util.function.UnaryOperator;
 
 import static org.elasticsearch.blobcache.BlobCacheMetrics.BLOB_CACHE_MISS_AGE;
@@ -579,10 +580,19 @@ public class BlobCacheMetricsIT extends AbstractBlobCacheMetricsIntegTestCase {
                     StatelessCompoundCommit commit,
                     BlobStoreCacheDirectory directory,
                     boolean preWarmForIdLookup,
+                    BooleanSupplier recoveryCancelled,
                     ActionListener<Void> listener
                 ) {
                     var subscribableListener = new SubscribableListener<Void>();
-                    super.warmCacheForShardOpen(type, indexShard, commit, directory, preWarmForIdLookup, subscribableListener);
+                    super.warmCacheForShardOpen(
+                        type,
+                        indexShard,
+                        commit,
+                        directory,
+                        preWarmForIdLookup,
+                        recoveryCancelled,
+                        subscribableListener
+                    );
                     safeAwait(subscribableListener);
                     subscribableListener.addListener(listener);
                 }
@@ -594,6 +604,7 @@ public class BlobCacheMetricsIT extends AbstractBlobCacheMetricsIntegTestCase {
                     BlobStoreCacheDirectory directory,
                     WarmingRatioProvider warmingRatioProvider,
                     @Nullable Map<BccBlob, WarmTarget> endTargetsToWarm,
+                    BooleanSupplier recoveryCancelled,
                     ActionListener<Void> listener
                 ) {
                     var subscribableListener = new SubscribableListener<Void>();
@@ -603,6 +614,7 @@ public class BlobCacheMetricsIT extends AbstractBlobCacheMetricsIntegTestCase {
                         directory,
                         warmingRatioProvider,
                         endTargetsToWarm,
+                        recoveryCancelled,
                         subscribableListener
                     );
                     safeAwait(subscribableListener);

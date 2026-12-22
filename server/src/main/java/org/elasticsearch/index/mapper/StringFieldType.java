@@ -18,11 +18,13 @@ import org.apache.lucene.search.Query;
 import org.apache.lucene.search.RegexpQuery;
 import org.apache.lucene.search.TermRangeQuery;
 import org.apache.lucene.search.WildcardQuery;
+import org.apache.lucene.util.Accountable;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.BytesRefBuilder;
 import org.apache.lucene.util.automaton.Automaton;
 import org.apache.lucene.util.automaton.Operations;
 import org.elasticsearch.ElasticsearchException;
+import org.elasticsearch.common.breaker.ChildMemoryCircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.lucene.BytesRefs;
 import org.elasticsearch.common.lucene.search.AutomatonQueries;
@@ -274,6 +276,18 @@ public abstract class StringFieldType extends TermBasedFieldType {
     }
 
     /**
+     * Charges a query built from caller-supplied terms before it is first run, so a large term set is counted when it
+     * is created. The query visitor then skips it.
+     */
+    protected static Query chargeTermsQuery(Query query, @Nullable SearchExecutionContext context) {
+        if (context != null && query instanceof Accountable accountable) {
+            context.addCircuitBreakerMemory(accountable.ramBytesUsed(), ChildMemoryCircuitBreaker.CATEGORY_TERMS);
+            context.markQueryMemoryPreCharged(query);
+        }
+        return query;
+    }
+
+    /**
      * Wildcard query for a field answered from doc values rather than a terms dictionary. Same automaton as the
      * indexed form, so a pattern spanning both kinds of field still compiles and charges one.
      */
@@ -339,6 +353,19 @@ public abstract class StringFieldType extends TermBasedFieldType {
         return method == null
             ? new RegexpQuery(new Term(name(), indexedValueForSearch(value)), syntaxFlags, matchFlags, maxDeterminizedStates)
             : new RegexpQuery(term, syntaxFlags, matchFlags, RegexpQuery.DEFAULT_PROVIDER, maxDeterminizedStates, method);
+    }
+
+    /**
+     * Charges a binary doc values prefix query before it is first run. A case-insensitive prefix
+     * builds an automaton that grows with the prefix, so it is counted when the query is created.
+     * The query visitor then skips it.
+     */
+    protected static Query chargePrefixQuery(Query query, SearchExecutionContext context) {
+        if (query instanceof Accountable accountable) {
+            context.addCircuitBreakerMemory(accountable.ramBytesUsed(), ChildMemoryCircuitBreaker.CATEGORY_WILDCARD);
+            context.markQueryMemoryPreCharged(query);
+        }
+        return query;
     }
 
     @Override

@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.datasources;
 
+import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
@@ -108,9 +109,8 @@ public class AsyncExternalSourceOperatorFactoryThresholdTests extends ESTestCase
     /**
      * A {@code noFurtherCandidates()} probe that lands after the last operator hold was released must not rebuild
      * the threshold: doing so acquires a fresh TopN side channel whose request-breaker bytes nothing releases, which
-     * is how a 64-byte {@code request} leak surfaced once per csv-spec task. The side channel is built on a real,
-     * tracked breaker so the test observes the bytes the channel holds, and a regression also trips the class-wide
-     * breaker check.
+     * is how a 64-byte {@code request} leak surfaced once per csv-spec task. The supplier counts {@code build()} calls
+     * and the channel holds an offered bound on a tracked breaker so both acquisition and release are observed directly.
      */
     public void testProbeAfterLastReleaseDoesNotAcquireSideChannel() {
         CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofMb(1));
@@ -125,26 +125,34 @@ public class AsyncExternalSourceOperatorFactoryThresholdTests extends ESTestCase
             Runnable::run
         ).build();
         SharedMinCompetitive.KeyConfig keyConfig = new SharedMinCompetitive.KeyConfig(ElementType.BYTES_REF, TopNEncoder.UTF8, true, false);
-        factory.setMinCompetitiveSupplier(
-            new SharedMinCompetitive.Supplier(breaker, List.of(keyConfig)),
-            "name",
-            ElementType.BYTES_REF,
-            true,
-            false
-        );
+        AtomicInteger buildCount = new AtomicInteger();
+        SharedMinCompetitive.Supplier supplier = new SharedMinCompetitive.Supplier(breaker, List.of(keyConfig)) {
+            @Override
+            protected SharedMinCompetitive build() {
+                buildCount.incrementAndGet();
+                return super.build();
+            }
+        };
+        factory.setMinCompetitiveSupplier(supplier, "name", ElementType.BYTES_REF, true, false);
 
         // The read path builds the threshold, which takes the only reference on the side channel.
         SourceOperator operator = factory.get(driverContext());
         assertEquals(1, reader.reads.get());
+        assertEquals(1, buildCount.get());
+        // SharedMinCompetitive charges lazily on offer; publish a bound so breaker accounting is also exercised.
+        try (SharedMinCompetitive held = supplier.get()) {
+            assertTrue(held.offer(new BytesRef(new byte[] { 1, 2, 3, 4 })));
+        }
         assertThat(breaker.getUsed(), greaterThan(0L));
 
         // Closing the operator drops the last hold: the threshold is closed and the channel bytes come back.
         operator.close();
         assertThat(breaker.getUsed(), equalTo(0L));
 
-        // A probe arriving after that must not charge anything again, and with no consumer left it must tell the
-        // caller to stop rather than fall through to the (absent) limiter and report "keep going".
+        // A probe arriving after that must not rebuild the channel or charge anything again, and with no consumer
+        // left it must tell the caller to stop rather than fall through to the (absent) limiter and report "keep going".
         assertTrue(factory.noFurtherCandidates());
+        assertEquals(1, buildCount.get());
         assertThat(breaker.getUsed(), equalTo(0L));
     }
 
@@ -168,7 +176,7 @@ public class AsyncExternalSourceOperatorFactoryThresholdTests extends ESTestCase
         FileSplit split = new FileSplit("test", PATH, 0, 100, "parquet", Map.of(), Map.of());
         ExternalSliceQueue queue = new ExternalSliceQueue(List.of(split), continuation, 1, 0);
         AtomicReference<BooleanSupplier> prefetchCancelled = new AtomicReference<>();
-        queue.setPrefetch((cont, cancelled, listener) -> prefetchCancelled.set(cancelled));
+        queue.setPrefetch((cont, abortBeforeList, listener) -> prefetchCancelled.set(abortBeforeList));
 
         AsyncExternalSourceOperatorFactory factory = AsyncExternalSourceOperatorFactory.builder(
             new TestStorageProvider(),
@@ -180,25 +188,34 @@ public class AsyncExternalSourceOperatorFactoryThresholdTests extends ESTestCase
             Runnable::run
         ).sliceQueue(queue).build();
         SharedMinCompetitive.KeyConfig keyConfig = new SharedMinCompetitive.KeyConfig(ElementType.BYTES_REF, TopNEncoder.UTF8, true, false);
-        factory.setMinCompetitiveSupplier(
-            new SharedMinCompetitive.Supplier(breaker, List.of(keyConfig)),
-            "name",
-            ElementType.BYTES_REF,
-            true,
-            false
-        );
+        AtomicInteger buildCount = new AtomicInteger();
+        SharedMinCompetitive.Supplier supplier = new SharedMinCompetitive.Supplier(breaker, List.of(keyConfig)) {
+            @Override
+            protected SharedMinCompetitive build() {
+                buildCount.incrementAndGet();
+                return super.build();
+            }
+        };
+        factory.setMinCompetitiveSupplier(supplier, "name", ElementType.BYTES_REF, true, false);
         factory.reorderSplitsForThreshold();
 
         assertFalse(factory.noFurtherCandidates());
+        assertEquals(0, buildCount.get());
         assertThat(breaker.getUsed(), equalTo(0L));
         queue.kickPrefetch();
         assertNotNull(prefetchCancelled.get());
         assertFalse("pre-operator prefetch must not be cancelled as closed", prefetchCancelled.get().getAsBoolean());
+        assertEquals(0, buildCount.get());
         assertThat(breaker.getUsed(), equalTo(0L));
 
         SourceOperator first = factory.get(driverContext());
         SourceOperator second = factory.get(driverContext());
         assertFalse(factory.noFurtherCandidates());
+        assertEquals(1, buildCount.get());
+        // SharedMinCompetitive charges lazily on offer; publish a bound so breaker accounting is also exercised.
+        try (SharedMinCompetitive held = supplier.get()) {
+            assertTrue(held.offer(new BytesRef(new byte[] { 1, 2, 3, 4 })));
+        }
         assertThat(breaker.getUsed(), greaterThan(0L));
 
         first.close();
@@ -207,6 +224,7 @@ public class AsyncExternalSourceOperatorFactoryThresholdTests extends ESTestCase
 
         second.close();
         assertTrue(factory.noFurtherCandidates());
+        assertEquals(1, buildCount.get());
         assertThat(breaker.getUsed(), equalTo(0L));
         assertEquals(AsyncExternalSourceOperatorFactory.OPERATOR_CLOSED, factory.operatorStateForTest());
         expectThrows(IllegalStateException.class, () -> factory.get(driverContext()));
@@ -298,13 +316,8 @@ public class AsyncExternalSourceOperatorFactoryThresholdTests extends ESTestCase
             false
         );
         SharedMinCompetitive.KeyConfig key1 = new SharedMinCompetitive.KeyConfig(ElementType.BYTES_REF, TopNEncoder.UTF8, true, false);
-        factory.setMinCompetitiveSupplier(
-            new SharedMinCompetitive.Supplier(breaker, List.of(key0, key1)),
-            "value",
-            ElementType.LONG,
-            false,
-            false
-        );
+        SharedMinCompetitive.Supplier supplier = new SharedMinCompetitive.Supplier(breaker, List.of(key0, key1));
+        factory.setMinCompetitiveSupplier(supplier, "value", ElementType.LONG, false, false);
 
         SourceOperator first = factory.get(driverContext());
         SourceOperator second = factory.get(driverContext());
@@ -312,6 +325,10 @@ public class AsyncExternalSourceOperatorFactoryThresholdTests extends ESTestCase
             assertEquals(2, reader.thresholds.size());
             assertThat(reader.thresholds.get(1), sameInstance(reader.thresholds.get(0)));
             assertEquals(ElementType.LONG, reader.thresholds.getFirst().elementType());
+            // SharedMinCompetitive charges lazily on offer; publish a bound so breaker accounting is also exercised.
+            try (SharedMinCompetitive held = supplier.get()) {
+                assertTrue(held.offer(new BytesRef(new byte[] { 1, 2, 3, 4 })));
+            }
             assertThat(breaker.getUsed(), greaterThan(0L));
 
             reader.completeAll();

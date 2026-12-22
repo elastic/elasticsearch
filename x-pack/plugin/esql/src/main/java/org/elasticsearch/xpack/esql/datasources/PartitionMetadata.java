@@ -38,7 +38,7 @@ public final class PartitionMetadata {
 
     private static final Logger logger = LogManager.getLogger(PartitionMetadata.class);
 
-    public static final PartitionMetadata EMPTY = new PartitionMetadata(Map.of(), new Object[0][], 0, 0, null, null);
+    public static final PartitionMetadata EMPTY = new PartitionMetadata(Map.of(), new Object[0][], 0, 0, null, null, -1);
 
     private final Map<String, DataType> partitionColumns;
     private final String[] columnNames;
@@ -57,6 +57,13 @@ public final class PartitionMetadata {
      */
     @Nullable
     private final StoragePath[] pathsByFile;
+    /**
+     * Folder depth (non-empty directory segments above the filename) every file had when a path template
+     * detected these columns, or {@code -1} when nothing constrains it (Hive, {@link #EMPTY}, hand-built
+     * metadata). The template is right-aligned, so a file at another depth binds a different folder to each
+     * column; {@link #valuedOver} must read such a file as having no value rather than the wrong one.
+     */
+    private final int templateDepth;
 
     /**
      * Takes ownership of {@code valuesByColumn}, {@code fileToRow} and {@code pathsByFile}: every caller builds
@@ -70,7 +77,8 @@ public final class PartitionMetadata {
         int rowCount,
         int fileCount,
         @Nullable int[] fileToRow,
-        @Nullable StoragePath[] pathsByFile
+        @Nullable StoragePath[] pathsByFile,
+        int templateDepth
     ) {
         if (partitionColumns == null) {
             throw new IllegalArgumentException("partitionColumns cannot be null");
@@ -117,6 +125,7 @@ public final class PartitionMetadata {
         this.rowCount = rowCount;
         this.fileCount = fileCount;
         this.pathsByFile = pathsByFile;
+        this.templateDepth = templateDepth;
     }
 
     /**
@@ -135,6 +144,7 @@ public final class PartitionMetadata {
         this.fileCount = other.fileCount;
         this.fileToRow = other.fileToRow;
         this.pathsByFile = other.pathsByFile;
+        this.templateDepth = other.templateDepth;
     }
 
     private static PartitionMetadata fromPathKeyedMaps(
@@ -155,7 +165,7 @@ public final class PartitionMetadata {
             return EMPTY;
         }
         if (nFiles == 0) {
-            return new PartitionMetadata(cols, new Object[nCols][0], 0, 0, null, new StoragePath[0]);
+            return new PartitionMetadata(cols, new Object[nCols][0], 0, 0, null, new StoragePath[0], -1);
         }
         Object[][] byCol = new Object[nCols][nFiles];
         StoragePath[] paths = new StoragePath[nFiles];
@@ -168,7 +178,7 @@ public final class PartitionMetadata {
             }
             fileIndex++;
         }
-        return new PartitionMetadata(cols, byCol, nFiles, nFiles, null, paths);
+        return new PartitionMetadata(cols, byCol, nFiles, nFiles, null, paths, -1);
     }
 
     /**
@@ -176,7 +186,51 @@ public final class PartitionMetadata {
      * {@code valuesByColumn}; the caller must not mutate it afterwards.
      */
     public static PartitionMetadata columnar(Map<String, DataType> partitionColumns, Object[][] valuesByColumn, int fileCount) {
-        return new PartitionMetadata(partitionColumns, valuesByColumn, fileCount, fileCount, null, null);
+        return columnar(partitionColumns, valuesByColumn, fileCount, -1);
+    }
+
+    /**
+     * Factory for detectors that also know the uniform folder depth all template-detected files shared
+     * ({@code -1} when unconstrained). Takes ownership of {@code valuesByColumn}; the caller must not
+     * mutate it afterwards.
+     */
+    public static PartitionMetadata columnar(
+        Map<String, DataType> partitionColumns,
+        Object[][] valuesByColumn,
+        int fileCount,
+        int templateDepth
+    ) {
+        return new PartitionMetadata(partitionColumns, valuesByColumn, fileCount, fileCount, null, null, templateDepth);
+    }
+
+    /**
+     * Uniform folder depth detected for a path template, or {@code -1} when unconstrained.
+     */
+    public int templateDepth() {
+        return templateDepth;
+    }
+
+    /**
+     * Returns a copy of this metadata carrying {@code depth} as its {@link #templateDepth()}.
+     */
+    public PartitionMetadata withTemplateDepth(int depth) {
+        if (this.templateDepth == depth) {
+            return this;
+        }
+        return new PartitionMetadata(partitionColumns, valuesByColumn, rowCount, fileCount, fileToRow, pathsByFile, depth);
+    }
+
+    /**
+     * Returns type-only metadata with {@code columns} and no per-file values, preserving {@link #templateDepth()}.
+     */
+    public PartitionMetadata retyped(Map<String, DataType> columns) {
+        if (columns == null) {
+            throw new IllegalArgumentException("columns cannot be null");
+        }
+        if (columns.isEmpty()) {
+            return EMPTY;
+        }
+        return new PartitionMetadata(columns, new Object[columns.size()][0], 0, 0, null, new StoragePath[0], templateDepth);
     }
 
     public Map<String, DataType> partitionColumns() {
@@ -356,7 +410,7 @@ public final class PartitionMetadata {
                 return this;
             }
         }
-        return new PartitionMetadata(partitionColumns, shared, groupCount, fileCount, mapping, null);
+        return new PartitionMetadata(partitionColumns, shared, groupCount, fileCount, mapping, null, templateDepth);
     }
 
     /**
@@ -465,10 +519,13 @@ public final class PartitionMetadata {
         for (int file = 0; file < fileCount; file++) {
             StoragePath path = files.path(file);
             for (int column = 0; column < names.length; column++) {
-                byColumn[column][file] = under(tokenFor(path, names[column], partitionConfig), partitionColumns.get(names[column]));
+                byColumn[column][file] = under(
+                    tokenFor(path, names[column], partitionConfig, templateDepth),
+                    partitionColumns.get(names[column])
+                );
             }
         }
-        return columnar(partitionColumns, byColumn, fileCount);
+        return columnar(partitionColumns, byColumn, fileCount, templateDepth);
     }
 
     /** Whether every row is already empty, so there is nothing left to strip and stripping is a no-op. */
@@ -496,7 +553,7 @@ public final class PartitionMetadata {
         // The rows stay and their values go. Dropping the rows instead would leave metadata that no longer covers
         // the listing it hangs off (coversFileCount), and would turn a harmless absent value into an index out of
         // bounds for anything that asks a stripped listing what a file's partition value is.
-        return columnar(partitionColumns, new Object[partitionColumns.size()][fileCount], fileCount);
+        return columnar(partitionColumns, new Object[partitionColumns.size()][fileCount], fileCount, templateDepth);
     }
 
     /**
@@ -504,18 +561,27 @@ public final class PartitionMetadata {
      * {@code null} when the path binds no value for it.
      */
     @Nullable
-    static String tokenFor(StoragePath path, String column, @Nullable PartitionConfig partitionConfig) {
+    static String tokenFor(StoragePath path, String column, @Nullable PartitionConfig partitionConfig, int templateDepth) {
         PartitionConfig.Strategy strategy = partitionConfig == null ? PartitionConfig.Strategy.HIVE : partitionConfig.strategy();
         String template = partitionConfig == null ? null : partitionConfig.pathTemplate();
-        if (strategy == PartitionConfig.Strategy.TEMPLATE) {
-            return template == null ? null : TemplatePartitionDetector.columnValue(path.path(), column, template);
+        // A non-negative templateDepth proves the template detector won (including under AUTO), so bind
+        // exclusively through the template instead of letting a same-name Hive key=value bypass depth checks.
+        if (strategy == PartitionConfig.Strategy.TEMPLATE || templateDepth >= 0) {
+            return template == null ? null : TemplatePartitionDetector.columnValue(path.path(), column, template, templateDepth);
         }
-        String hive = HivePartitionDetector.extractPartitions(path).get(column);
+        Map<String, String> hiveMap = HivePartitionDetector.extractPartitions(path);
+        String hive = hiveMap.get(column);
+        if (hive == null && column.startsWith(ReservedPartitionNames.RESERVED_RENAME_PREFIX)) {
+            String rawKey = column.substring(ReservedPartitionNames.RESERVED_RENAME_PREFIX.length());
+            if (ReservedPartitionNames.isReserved(rawKey)) {
+                hive = hiveMap.get(rawKey);
+            }
+        }
         if (hive != null || strategy != PartitionConfig.Strategy.AUTO || template == null) {
             return hive;
         }
         // AUTO tries hive first and falls back to the template, the order AutoPartitionDetector detects in.
-        return TemplatePartitionDetector.columnValue(path.path(), column, template);
+        return TemplatePartitionDetector.columnValue(path.path(), column, template, templateDepth);
     }
 
     /**
@@ -551,7 +617,7 @@ public final class PartitionMetadata {
             return false;
         }
         PartitionMetadata that = (PartitionMetadata) o;
-        if (fileCount != that.fileCount || partitionColumns.equals(that.partitionColumns) == false) {
+        if (fileCount != that.fileCount || templateDepth != that.templateDepth || partitionColumns.equals(that.partitionColumns) == false) {
             return false;
         }
         // Compare by resolved per-file values so sharing / path-index representation does not affect equality.
@@ -589,6 +655,7 @@ public final class PartitionMetadata {
     public int hashCode() {
         int h = partitionColumns.hashCode();
         h = 31 * h + fileCount;
+        h = 31 * h + templateDepth;
         if (pathsByFile != null) {
             // Order-independent: xor path→values hashes so insertion order cannot break the equals contract.
             int pathHash = 0;

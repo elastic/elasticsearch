@@ -16,6 +16,10 @@ import software.amazon.awssdk.http.SdkHttpClient;
 import software.amazon.awssdk.http.apache.ApacheHttpClient;
 import software.amazon.awssdk.utils.AttributeMap;
 
+import org.elasticsearch.tasks.TaskCancelledException;
+import org.elasticsearch.xpack.esql.datasources.StorageRequestGate;
+import org.elasticsearch.xpack.esql.datasources.StorageRetryCancellation;
+
 import java.io.IOException;
 import java.time.Duration;
 import java.util.Set;
@@ -60,7 +64,7 @@ final class AbortRegisteringHttpClient implements SdkHttpClient {
         return new ExecutableHttpRequest() {
             @Override
             public HttpExecuteResponse call() throws IOException {
-                if (S3StorageObject.httpAbortClosed()) {
+                if (S3StorageObject.httpAbortClosed() || StorageRetryCancellation.isCancelled()) {
                     inner.abort();
                     throw AbortedException.create("read cancelled");
                 }
@@ -72,14 +76,34 @@ final class AbortRegisteringHttpClient implements SdkHttpClient {
                 if (executes != null) {
                     executes.add(this);
                 }
-                if (S3StorageObject.httpAbortClosed()) {
+                StorageRetryCancellation.registerCancel(this::abort);
+                if (S3StorageObject.httpAbortClosed() || StorageRetryCancellation.isCancelled()) {
                     inner.abort();
                     throw AbortedException.create("read cancelled");
+                }
+                StorageRequestGate.PhysicalRequest physical;
+                try {
+                    physical = StorageRequestGate.enterHttpAttempt();
+                } catch (TaskCancelledException tce) {
+                    inner.abort();
+                    throw AbortedException.builder().message(tce.getMessage()).cause(tce).build();
                 }
                 // Stay on the sink until trackedSyncGet finishes. Apache execute() returns after
                 // headers; S3Client.getObject still reads an error XML body after that, and close()
                 // must be able to abort that stall.
-                return inner.call();
+                try (physical) {
+                    HttpExecuteResponse response = inner.call();
+                    if (response != null && response.httpResponse() != null) {
+                        int status = response.httpResponse().statusCode();
+                        if (status == 429 || status == 503) {
+                            physical.onThrottled();
+                        }
+                    }
+                    return response;
+                } catch (Throwable t) {
+                    physical.onFailure(t);
+                    throw t;
+                }
             }
 
             @Override

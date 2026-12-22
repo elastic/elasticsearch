@@ -137,6 +137,11 @@ class ConcurrencyLimitedStorageProvider extends DelegatingStorageProvider {
         }
 
         @Override
+        public boolean hasPendingLazyRequest() {
+            return delegate.hasPendingLazyRequest();
+        }
+
+        @Override
         public boolean hasNext() {
             return delegate.hasNext();
         }

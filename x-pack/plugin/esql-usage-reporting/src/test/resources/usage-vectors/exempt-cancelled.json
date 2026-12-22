@@ -1,7 +1,7 @@
 [
   {
-    "id": "es-node-1_es_esql_external_sources_cpu_2026-11-23T10:05:00.123Z_cancelled",
-    "usage_timestamp": "2026-11-23T10:00:00.123Z",
+    "id": "es_esql_external_sources_cpu:node-1_cancelled:deployment-1:2026-11-23T10:05:00Z",
+    "usage_timestamp": "2026-11-23T10:05:00.123Z",
     "creation_timestamp": "2026-11-23T10:05:00.456Z",
     "usage": {
       "type": "es_esql_external_sources_cpu",
@@ -12,7 +12,9 @@
         "reason": "cancelled"
       },
       "metadata": {
-        "planning_cpu_nanos": "1500000"
+        "planning_cpu_nanos": "1500000",
+        "period_start": "2026-11-23T10:00:00.123Z",
+        "window_seconds": "300"
       }
     },
     "source": {

@@ -142,6 +142,7 @@ import org.elasticsearch.xpack.esql.planner.PlannerSettings;
 import org.elasticsearch.xpack.esql.planner.PlannerUtils;
 import org.elasticsearch.xpack.esql.planner.mapper.Mapper;
 import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
+import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 import org.elasticsearch.xpack.esql.plugin.TransportActionServices;
 import org.elasticsearch.xpack.esql.telemetry.Metrics;
 import org.elasticsearch.xpack.esql.telemetry.PlanTelemetry;
@@ -1464,6 +1465,25 @@ public class EsqlSessionTests extends ESTestCase {
         );
     }
 
+    public void testPreAnalyzeExternalSourcesForwardsExternalPagedReducers() {
+        String path = "s3://bucket/logs/*/*.csv";
+        LogicalPlan plan = new Aggregate(
+            EMPTY,
+            new UnresolvedExternalRelation(EMPTY, Literal.keyword(EMPTY, path), Map.of()),
+            List.of(),
+            List.of()
+        );
+
+        assertTrue("default configuration enables external_paged_reducers", captureExternalResolve(plan, path).externalPagedReducers());
+
+        QueryPragmas eagerPragmas = new QueryPragmas(Settings.builder().put(QueryPragmas.EXTERNAL_PAGED_REDUCERS.getKey(), false).build());
+        Configuration eagerCfg = EsqlTestUtils.configuration(eagerPragmas, "", TEST_PARSER.createStatement("FROM test"));
+        assertFalse(
+            "preAnalyzeExternalSources must forward pragmas().externalPagedReducers()=false",
+            captureExternalResolve(plan, path, null, eagerCfg).externalPagedReducers()
+        );
+    }
+
     /**
      * The pruning inputs are per spec, not per resource. Two datasets over one path whose {@code partition_spec}
      * binds a different column each get the hints and folder range their own spec earns: one binds
@@ -1540,11 +1560,12 @@ public class EsqlSessionTests extends ESTestCase {
         Set<ExternalSourceSpec> specsRequiringStats,
         Set<ExternalSourceSpec> specsReadingNoRows,
         Map<ExternalSourceSpec, List<PartitionFilterHintExtractor.PartitionFilterHint>> filterHints,
-        Map<ExternalSourceSpec, FolderRangePredicate> folderRanges
+        Map<ExternalSourceSpec, FolderRangePredicate> folderRanges,
+        boolean externalPagedReducers
     ) {}
 
     private static CapturedExternalResolve captureExternalResolve(LogicalPlan plan, String path) {
-        return captureExternalResolve(plan, path, null);
+        return captureExternalResolve(plan, path, null, TEST_CFG);
     }
 
     private static CapturedExternalResolve captureExternalResolve(
@@ -1552,12 +1573,22 @@ public class EsqlSessionTests extends ESTestCase {
         String path,
         @Nullable QueryDslTimestampBoundsExtractor.TimestampBounds listingBounds
     ) {
+        return captureExternalResolve(plan, path, listingBounds, TEST_CFG);
+    }
+
+    private static CapturedExternalResolve captureExternalResolve(
+        LogicalPlan plan,
+        String path,
+        @Nullable QueryDslTimestampBoundsExtractor.TimestampBounds listingBounds,
+        Configuration configuration
+    ) {
         AtomicReference<List<ExternalSourceSpec>> capturedSpecs = new AtomicReference<>();
         AtomicReference<Set<ExternalSourceSpec>> capturedStats = new AtomicReference<>();
         AtomicReference<Set<ExternalSourceSpec>> capturedNoRows = new AtomicReference<>();
         AtomicReference<Map<ExternalSourceSpec, List<PartitionFilterHintExtractor.PartitionFilterHint>>> capturedHints =
             new AtomicReference<>();
         AtomicReference<Map<ExternalSourceSpec, FolderRangePredicate>> capturedFolderRanges = new AtomicReference<>();
+        AtomicBoolean capturedPagedReducers = new AtomicBoolean();
         AtomicBoolean resolveCalled = new AtomicBoolean();
         // The one resolve the resolver has, so a fake overriding it cannot be bypassed by a narrower overload.
         ExternalSourceResolver capturingResolver = new ExternalSourceResolver(EsExecutors.DIRECT_EXECUTOR_SERVICE, null) {
@@ -1569,6 +1600,7 @@ public class EsqlSessionTests extends ESTestCase {
                 Set<ExternalSourceSpec> specsRequiringStats,
                 Set<ExternalSourceSpec> specsReadingNoRows,
                 Map<ExternalSourceSpec, FolderRangePredicate> folderRanges,
+                boolean externalPagedReducers,
                 ActionListener<ExternalSourceResolution> listener
             ) {
                 resolveCalled.set(true);
@@ -1577,6 +1609,7 @@ public class EsqlSessionTests extends ESTestCase {
                 capturedNoRows.set(specsReadingNoRows);
                 capturedHints.set(filterHints);
                 capturedFolderRanges.set(folderRanges);
+                capturedPagedReducers.set(externalPagedReducers);
                 listener.onResponse(ExternalSourceResolution.EMPTY);
             }
         };
@@ -1604,7 +1637,7 @@ public class EsqlSessionTests extends ESTestCase {
             preAnalysis,
             result,
             future,
-            TEST_CFG,
+            configuration,
             new EsqlFunctionRegistry(),
             listingBounds
         );
@@ -1623,7 +1656,8 @@ public class EsqlSessionTests extends ESTestCase {
             capturedStats.get(),
             capturedNoRows.get(),
             capturedHints.get(),
-            capturedFolderRanges.get()
+            capturedFolderRanges.get(),
+            capturedPagedReducers.get()
         );
     }
 
@@ -2271,6 +2305,7 @@ public class EsqlSessionTests extends ESTestCase {
                     new BlockFactoryProvider(PlannerUtils.NON_BREAKING_BLOCK_FACTORY),
                     new PlannerSettings.Holder(clusterService),
                     CrossProjectModeDecider.NOOP,
+                    null,
                     null
                 );
                 EsqlSession session = new EsqlSession(
@@ -2294,7 +2329,8 @@ public class EsqlSessionTests extends ESTestCase {
                     (indicesOptions, indexExpressions, returnLocalAll) -> Map.of(),
                     ProjectMetadata.builder(ProjectId.DEFAULT).build(),
                     PlannerSettings.DEFAULTS,
-                    services
+                    services,
+                    null
                 ) {
                     @Override
                     PlanningCpuTracker planningCpu() {

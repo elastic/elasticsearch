@@ -222,6 +222,125 @@ public class ClusterInfoTests extends AbstractWireSerializingTestCase<ClusterInf
         assertThat(preSearchLoadCopy.getShardSearchLoads(), equalTo(Map.of()));
     }
 
+    /**
+     * Node heap metrics survive a round trip on a transport version that supports them, and are read back empty on an older one.
+     */
+    public void testNodeHeapMetricsAreTransportVersionGated() throws Exception {
+        final Map<String, NodeHeapMetrics> nodeHeapMetrics = randomNodeHeapUsageWithTotalOnly();
+        final var clusterInfo = randomClusterInfo().toBuilder().nodeHeapMetrics(nodeHeapMetrics).build();
+
+        final var supportedVersion = TransportVersionUtils.randomVersionSupporting(ClusterInfo.HEAP_USAGE_IN_CLUSTER_INFO);
+        assertThat(copyInstance(clusterInfo, supportedVersion).getNodeHeapMetrics(), equalTo(nodeHeapMetrics));
+
+        final var preHeapUsageVersion = TransportVersionUtils.randomVersionNotSupporting(ClusterInfo.HEAP_USAGE_IN_CLUSTER_INFO);
+        assertThat(copyInstance(clusterInfo, preHeapUsageVersion).getNodeHeapMetrics(), equalTo(Map.of()));
+    }
+
+    /**
+     * Thread-pool usage stats survive a round trip on a transport version that supports them, and are read back empty on an older one.
+     */
+    public void testNodeUsageStatsForThreadPoolsAreTransportVersionGated() throws Exception {
+        final Map<String, NodeUsageStatsForThreadPools> nodeUsageStatsForThreadPools = randomNodeUsageStatsForThreadPools();
+        final var clusterInfo = randomClusterInfo().toBuilder().nodeUsageStatsForThreadPools(nodeUsageStatsForThreadPools).build();
+
+        final var supportedVersion = TransportVersionUtils.randomVersionSupporting(
+            ClusterInfo.NODE_USAGE_STATS_FOR_THREAD_POOLS_IN_CLUSTER_INFO
+        );
+        assertThat(copyInstance(clusterInfo, supportedVersion).getNodeUsageStatsForThreadPools(), equalTo(nodeUsageStatsForThreadPools));
+
+        final var preThreadPoolStatsVersion = TransportVersionUtils.randomVersionNotSupporting(
+            ClusterInfo.NODE_USAGE_STATS_FOR_THREAD_POOLS_IN_CLUSTER_INFO
+        );
+        assertThat(copyInstance(clusterInfo, preThreadPoolStatsVersion).getNodeUsageStatsForThreadPools(), equalTo(Map.of()));
+    }
+
+    /**
+     * Shard write loads survive a round trip on a transport version that supports them, and are read back empty on an older one.
+     */
+    public void testShardWriteLoadsAreTransportVersionGated() throws Exception {
+        final Map<ShardId, Double> shardWriteLoads = randomPerShardDoubles();
+        final var clusterInfo = randomClusterInfo().toBuilder().shardWriteLoads(shardWriteLoads).build();
+
+        final var supportedVersion = TransportVersionUtils.randomVersionSupporting(ClusterInfo.SHARD_WRITE_LOAD_IN_CLUSTER_INFO);
+        assertThat(copyInstance(clusterInfo, supportedVersion).getShardWriteLoads(), equalTo(shardWriteLoads));
+
+        final var preWriteLoadVersion = TransportVersionUtils.randomVersionNotSupporting(ClusterInfo.SHARD_WRITE_LOAD_IN_CLUSTER_INFO);
+        assertThat(copyInstance(clusterInfo, preWriteLoadVersion).getShardWriteLoads(), equalTo(Map.of()));
+    }
+
+    /**
+     * The max heap size per node survives a round trip on a transport version that supports it, and is read back empty on an older one.
+     */
+    public void testMaxHeapSizePerNodeIsTransportVersionGated() throws Exception {
+        final Map<String, ByteSizeValue> maxHeapSizePerNode = randomMaxHeapSizes();
+        final var clusterInfo = randomClusterInfo().toBuilder().maxHeapSizePerNode(maxHeapSizePerNode).build();
+
+        final var supportedVersion = TransportVersionUtils.randomVersionSupporting(ClusterInfo.MAX_HEAP_SIZE_PER_NODE_IN_CLUSTER_INFO);
+        assertThat(copyInstance(clusterInfo, supportedVersion).getMaxHeapSizePerNode(), equalTo(maxHeapSizePerNode));
+
+        final var preMaxHeapVersion = TransportVersionUtils.randomVersionNotSupporting(ClusterInfo.MAX_HEAP_SIZE_PER_NODE_IN_CLUSTER_INFO);
+        assertThat(copyInstance(clusterInfo, preMaxHeapVersion).getMaxHeapSizePerNode(), equalTo(Map.of()));
+    }
+
+    /**
+     * The write-load hotspotting node IDs survive a round trip on a transport version that supports them, and are read back empty
+     * on an older one.
+     */
+    public void testNodeIdsWriteLoadHotspottingIsTransportVersionGated() throws Exception {
+        final Set<String> nodeIdsWriteLoadHotspotting = randomNodeIdsWriteLoadHotspottingSet();
+        final var clusterInfo = randomClusterInfo().toBuilder().nodeIdsWriteLoadHotspotting(nodeIdsWriteLoadHotspotting).build();
+
+        final var supportedVersion = TransportVersionUtils.randomVersionSupporting(
+            ClusterInfo.NODES_WRITE_LOAD_HOTSPOTTING_IN_CLUSTER_INFO
+        );
+        assertThat(copyInstance(clusterInfo, supportedVersion).nodeIdsWriteLoadHotspotting, equalTo(nodeIdsWriteLoadHotspotting));
+
+        final var preHotspottingVersion = TransportVersionUtils.randomVersionNotSupporting(
+            ClusterInfo.NODES_WRITE_LOAD_HOTSPOTTING_IN_CLUSTER_INFO
+        );
+        assertThat(copyInstance(clusterInfo, preHotspottingVersion).nodeIdsWriteLoadHotspotting, equalTo(Set.of()));
+    }
+
+    /**
+     * Estimated shard heap usages survive a round trip on a transport version that supports them, and are read back empty on an older
+     * one.
+     */
+    public void testEstimatedShardHeapUsagesAreTransportVersionGated() throws Exception {
+        final Map<ShardId, ShardAndIndexHeapUsage> estimatedShardHeapUsages = randomShardHeapUsagesWithoutPostings();
+        final var clusterInfo = randomClusterInfo().toBuilder().estimatedShardHeapUsages(estimatedShardHeapUsages).build();
+
+        final var supportedVersion = TransportVersionUtils.randomVersionSupporting(ClusterInfo.SHARD_HEAP_USAGE_IN_CLUSTER_INFO);
+        assertThat(copyInstance(clusterInfo, supportedVersion).getEstimatedShardHeapUsages(), equalTo(estimatedShardHeapUsages));
+
+        final var preShardHeapVersion = TransportVersionUtils.randomVersionNotSupporting(ClusterInfo.SHARD_HEAP_USAGE_IN_CLUSTER_INFO);
+        assertThat(copyInstance(clusterInfo, preShardHeapVersion).getEstimatedShardHeapUsages(), equalTo(Map.of()));
+    }
+
+    /**
+     * The default heap usage for shards without metrics survives a round trip on a transport version that supports it, and is read back
+     * as zero on an older one.
+     */
+    public void testDefaultShardHeapUsageForShardsWithoutMetricsIsTransportVersionGated() throws Exception {
+        final var defaultShardHeapUsage = randomShardAndIndexHeapUsageWithoutPostings();
+        final var clusterInfo = randomClusterInfo().toBuilder().defaultShardHeapUsageForShardsWithoutMetrics(defaultShardHeapUsage).build();
+
+        final var supportedVersion = TransportVersionUtils.randomVersionSupporting(
+            ClusterInfo.DEFAULT_SHARD_HEAP_USAGE_WHEN_MISSING_IN_CLUSTER_INFO
+        );
+        assertThat(
+            copyInstance(clusterInfo, supportedVersion).getDefaultShardHeapUsageForShardsWithoutMetrics(),
+            equalTo(defaultShardHeapUsage)
+        );
+
+        final var preDefaultShardHeapVersion = TransportVersionUtils.randomVersionNotSupporting(
+            ClusterInfo.DEFAULT_SHARD_HEAP_USAGE_WHEN_MISSING_IN_CLUSTER_INFO
+        );
+        assertThat(
+            copyInstance(clusterInfo, preDefaultShardHeapVersion).getDefaultShardHeapUsageForShardsWithoutMetrics(),
+            equalTo(ShardAndIndexHeapUsage.ZERO)
+        );
+    }
+
     @Override
     protected Writeable.Reader<ClusterInfo> instanceReader() {
         return ClusterInfo::new;
@@ -450,6 +569,40 @@ public class ClusterInfoTests extends AbstractWireSerializingTestCase<ClusterInf
             nodeHeapUsage.put(key, nodeHeapMetrics);
         }
         return nodeHeapUsage;
+    }
+
+    /**
+     * Node heap metrics whose only estimate is the total heap usage, because the other estimates are dropped on the wire by older
+     * transport versions that still carry node heap metrics.
+     */
+    private static Map<String, NodeHeapMetrics> randomNodeHeapUsageWithTotalOnly() {
+        int numEntries = randomIntBetween(0, 128);
+        Map<String, NodeHeapMetrics> nodeHeapUsage = new HashMap<>(numEntries);
+        for (int i = 0; i < numEntries; i++) {
+            final long maxHeapSize = randomIntBetween(0, Integer.MAX_VALUE);
+            nodeHeapUsage.put(
+                randomAlphaOfLength(32),
+                new NodeHeapMetrics(randomAlphaOfLength(4), maxHeapSize, new NodeHeapEstimates(randomLongBetween(0, maxHeapSize), 0L, 0L))
+            );
+        }
+        return nodeHeapUsage;
+    }
+
+    /**
+     * Shard heap usages without a postings estimate, because postings are dropped on the wire by older transport versions that still
+     * carry shard heap usages.
+     */
+    private static Map<ShardId, ShardAndIndexHeapUsage> randomShardHeapUsagesWithoutPostings() {
+        int numEntries = randomIntBetween(0, 128);
+        Map<ShardId, ShardAndIndexHeapUsage> shardHeapUsages = new HashMap<>(numEntries);
+        for (int i = 0; i < numEntries; i++) {
+            shardHeapUsages.put(randomShardId(), randomShardAndIndexHeapUsageWithoutPostings());
+        }
+        return shardHeapUsages;
+    }
+
+    private static ShardAndIndexHeapUsage randomShardAndIndexHeapUsageWithoutPostings() {
+        return new ShardAndIndexHeapUsage(randomNonNegativeLong(), randomNonNegativeLong(), 0L);
     }
 
     private static Map<String, NodeUsageStatsForThreadPools> randomNodeUsageStatsForThreadPools() {

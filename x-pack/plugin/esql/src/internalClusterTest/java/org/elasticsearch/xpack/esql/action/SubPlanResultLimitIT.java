@@ -144,9 +144,9 @@ public class SubPlanResultLimitIT extends AbstractPausableIntegTestCase {
         );
         setLimitBelowOnePage();
         assertFailsWhileCollecting(
-            "PROMQL index=metrics step=1m ratio=(sum by (host) (cpu) / on (host) sum by (host) (cpu))",
-            "1:1",
-            "PROMQL"
+            "PROMQL index=metrics step=1m ratio=(sum by (host) (cpu) / on (host) (sum by (host) (cpu) + on (host) sum by (host) (cpu)))",
+            "1:70",
+            "sum by (host) (cpu) + on (host) sum by (host) (cpu)"
         );
     }
 

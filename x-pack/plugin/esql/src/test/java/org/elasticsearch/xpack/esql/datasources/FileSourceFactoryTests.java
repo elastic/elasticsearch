@@ -67,6 +67,7 @@ import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equ
 import java.io.InputStream;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
@@ -308,6 +309,70 @@ public class FileSourceFactoryTests extends ESTestCase {
         SplitDiscoveryResult limit = FileSourceFactory.coalesceRefillPage(page, 0);
         assertEquals("paged LIMIT keeps listing order and count", splits.size(), limit.splits().size());
         assertSame(page, limit);
+    }
+
+    public void testRefillPageCoalescesWithinAffinityOwnerBuckets() throws Exception {
+        List<String> nodeIds = List.of("node-c", "node-a", "node-b");
+        List<ExternalSplit> splits = new ArrayList<>();
+        Set<String> inputOwners = new HashSet<>();
+        for (int i = 0; i < SplitCoalescer.COALESCING_THRESHOLD + 64; i++) {
+            FileSplit split = new FileSplit(
+                "file",
+                StoragePath.of("s3://bucket/refill/part-" + i + ".parquet"),
+                0L,
+                1024L,
+                ".parquet",
+                Map.of(),
+                Map.of()
+            );
+            splits.add(split);
+            inputOwners.add(RendezvousSplitAssigner.preferredNodeId(split, nodeIds));
+        }
+        assertTrue("refill page must span multiple owners, got " + inputOwners, inputOwners.size() > 1);
+
+        SplitDiscoveryResult page = new SplitDiscoveryResult(splits, splits.size(), false, 0L);
+        SplitDiscoveryResult direct = FileSourceFactory.coalesceRefillPage(page, 4, nodeIds);
+        assertSingleOwnerPerCoalescedGroup(direct.splits(), nodeIds);
+
+        SplitDiscoveryContext seed = new SplitDiscoveryContext(
+            new SimpleSourceMetadata(List.of(), "parquet", "s3://bucket/refill/*.parquet"),
+            FileList.EMPTY,
+            Map.of(),
+            PartitionMetadata.EMPTY,
+            List.of()
+        ).withPagedListing(true);
+        ListingContinuation cont = new ListingContinuation(seed, new ListingResume("tok-2", 2, 2));
+        ExternalSliceQueue queue = new ExternalSliceQueue(List.of(), cont, 4, 4);
+        queue.setAffinityNodeIds(nodeIds);
+        assertEquals(List.of("node-a", "node-b", "node-c"), queue.affinityNodeIds());
+
+        PlainActionFuture<SplitDiscoveryResult> future = new PlainActionFuture<>();
+        ActionListener<SplitDiscoveryResult> adapter = FileSourceFactory.coalescingRefillListener(cont, queue, future);
+        adapter.onResponse(page);
+        SplitDiscoveryResult viaListener = future.actionGet(5, TimeUnit.SECONDS);
+        assertSingleOwnerPerCoalescedGroup(viaListener.splits(), nodeIds);
+    }
+
+    private static void assertSingleOwnerPerCoalescedGroup(List<ExternalSplit> coalescedSplits, List<String> nodeIds) {
+        int multiChildGroups = 0;
+        for (ExternalSplit split : coalescedSplits) {
+            if (split instanceof CoalescedSplit coalesced) {
+                assertFalse("coalesced split must not be empty", coalesced.children().isEmpty());
+                if (coalesced.children().size() > 1) {
+                    multiChildGroups++;
+                }
+                String expectedOwner = RendezvousSplitAssigner.preferredNodeId(coalesced.children().getFirst(), nodeIds);
+                assertNotNull(expectedOwner);
+                for (ExternalSplit child : coalesced.children()) {
+                    assertEquals(
+                        "every child in a coalesced refill group must share one preferred owner",
+                        expectedOwner,
+                        RendezvousSplitAssigner.preferredNodeId(child, nodeIds)
+                    );
+                }
+            }
+        }
+        assertTrue("expected at least one multi-child coalesced group", multiChildGroups > 0);
     }
 
     public void testPrefetchCapPriorIsCumulativeForLimitAndZeroForReducers() {

@@ -55,7 +55,14 @@ public class UsageRecordsParserTests extends ESTestCase {
 
     /** As by the Usage API: no field is nullable, optional ones are omitted instead. */
     public void testOptionalFieldsMustNotBeNull() {
-        for (String path : List.of("usage.metadata", "source.metadata", "source.account", "source.provider", "source.region")) {
+        for (String path : List.of(
+            "usage.sub_type",
+            "usage.metadata",
+            "source.metadata",
+            "source.account",
+            "source.provider",
+            "source.region"
+        )) {
             Map<String, Object> record = record("id-1");
             put(record, path, null);
             assertInvalid(List.of(record), fieldFailure(path), unsupported(path));
@@ -92,6 +99,26 @@ public class UsageRecordsParserTests extends ESTestCase {
         }
     }
 
+    /** The one optional field that is passed through, not discarded; absent stays absent ({@code null}, never {@code ""}). */
+    public void testSubTypeIsOptionalAndPassedThrough() throws IOException {
+        Map<String, Object> withSubType = record("id-1");
+        usage(withSubType).put("sub_type", "managed");
+        assertThat(
+            parse(List.of(withSubType, record("id-2"))),
+            contains(parsed("workflows", "managed", "id-1", NOW, 3), parsed("workflows", null, "id-2", NOW, 3))
+        );
+    }
+
+    public void testSubTypeMustBeANonEmptyString() {
+        Map<String, Object> record = record("id-1");
+        put(record, "usage.sub_type", "");
+        assertInvalid(List.of(record), fieldFailure("usage.sub_type"), "failed to parse field [sub_type]", "must not be empty");
+        for (Object notAString : Arrays.asList(1, true, List.of("a"), Map.of("a", "b"), null)) {
+            put(record, "usage.sub_type", notAString);
+            assertInvalid(List.of(record), unsupported("usage.sub_type"));
+        }
+    }
+
     public void testOptionalStringsMustBeStrings() {
         for (String path : List.of("source.account", "source.provider", "source.region")) {
             Map<String, Object> record = record("id-1");
@@ -105,7 +132,6 @@ public class UsageRecordsParserTests extends ESTestCase {
             "exemption",
             "unknown",
             "usage.exemption",
-            "usage.sub_type",
             "usage.period_seconds",
             "usage.cause",
             "source.associated_resources",
@@ -173,9 +199,13 @@ public class UsageRecordsParserTests extends ESTestCase {
     }
 
     /** Validation is up to {@link RestStoreUsageAction.RecordValidator}: JSON escapes can produce control characters and surrogates. */
-    public void testIdAndTypeAreKeptAsSent() throws IOException {
-        String json = json(List.of(record("id-1"))).replace("\"id-1\"", "\"id-\\u0000\"").replace("\"workflows\"", "\"wf-\\ude00\"");
-        assertThat(parse(json), contains(parsed("wf-\ude00", "id-\u0000", NOW, 3)));
+    public void testIdTypeAndSubTypeAreKeptAsSent() throws IOException {
+        Map<String, Object> record = record("id-1");
+        usage(record).put("sub_type", "managed");
+        String json = json(List.of(record)).replace("\"id-1\"", "\"id-\\u0000\"")
+            .replace("\"workflows\"", "\"wf-\\ude00\"")
+            .replace("\"managed\"", "\"man-\\u001F\"");
+        assertThat(parse(json), contains(parsed("wf-\ude00", "man-\u001F", "id-\u0000", NOW, 3)));
     }
 
     /** Each record is validated once parsed, in order, and replaced by what the validator returns. */
@@ -183,11 +213,14 @@ public class UsageRecordsParserTests extends ESTestCase {
         List<Integer> indices = new ArrayList<>();
         String json = json(List.of(record("id-0"), record("id-1"), record("id-2")));
         try (XContentParser parser = JsonXContent.jsonXContent.createParser(XContentParserConfiguration.EMPTY, json)) {
-            List<StoreUsageAction.UsageRecord> records = UsageRecordsParser.parse(parser, (index, id, usageTimestamp, type, quantity) -> {
-                assertThat(parsed(type, id, usageTimestamp, quantity), equalTo(parsed("workflows", "id-" + index, NOW, 3)));
-                indices.add(index);
-                return parsed("validated", id, NOW, 3);
-            });
+            List<StoreUsageAction.UsageRecord> records = UsageRecordsParser.parse(
+                parser,
+                (index, id, usageTimestamp, type, subType, quantity) -> {
+                    assertThat(parsed(type, subType, id, usageTimestamp, quantity), equalTo(parsed("workflows", "id-" + index, NOW, 3)));
+                    indices.add(index);
+                    return parsed("validated", id, NOW, 3);
+                }
+            );
             assertThat(
                 records,
                 contains(parsed("validated", "id-0", NOW, 3), parsed("validated", "id-1", NOW, 3), parsed("validated", "id-2", NOW, 3))
@@ -203,7 +236,7 @@ public class UsageRecordsParserTests extends ESTestCase {
         try (XContentParser parser = JsonXContent.jsonXContent.createParser(XContentParserConfiguration.EMPTY, json)) {
             IllegalArgumentException e = expectThrows(
                 IllegalArgumentException.class,
-                () -> UsageRecordsParser.parse(parser, (index, id, usageTimestamp, type, quantity) -> {
+                () -> UsageRecordsParser.parse(parser, (index, id, usageTimestamp, type, subType, quantity) -> {
                     indices.add(index);
                     if (index == 1) {
                         throw new IllegalArgumentException("invalid");
@@ -296,12 +329,23 @@ public class UsageRecordsParserTests extends ESTestCase {
     }
 
     /** The record as the parser builds it, with the id as sent. */
-    private static StoreUsageAction.UsageRecord parsed(int index, String id, Instant usageTimestamp, String type, long quantity) {
-        return parsed(type, id, usageTimestamp, quantity);
+    private static StoreUsageAction.UsageRecord parsed(
+        int index,
+        String id,
+        Instant usageTimestamp,
+        String type,
+        String subType,
+        long quantity
+    ) {
+        return parsed(type, subType, id, usageTimestamp, quantity);
     }
 
     private static StoreUsageAction.UsageRecord parsed(String type, String id, Instant usageTimestamp, long quantity) {
-        return new StoreUsageAction.UsageRecord(type, id, usageTimestamp, quantity);
+        return parsed(type, null, id, usageTimestamp, quantity);
+    }
+
+    private static StoreUsageAction.UsageRecord parsed(String type, String subType, String id, Instant usageTimestamp, long quantity) {
+        return new StoreUsageAction.UsageRecord(id, usageTimestamp, type, subType, quantity);
     }
 
     private static List<StoreUsageAction.UsageRecord> parse(String json) throws IOException {

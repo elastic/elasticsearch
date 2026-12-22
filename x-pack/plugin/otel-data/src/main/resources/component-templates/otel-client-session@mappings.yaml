@@ -10,6 +10,7 @@ template:
       # instead of replacing them, so these two fields stay scoped to the client datasets.
       resource.attributes.service.name:
         type: keyword
+        ignore_above: 1024
       attributes.session.id:
         type: keyword
         ignore_above: 1024

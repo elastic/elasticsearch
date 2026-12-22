@@ -643,12 +643,14 @@ setup:
       indices.simulate_index_template:
         name: logs-browser.otel-production
   - match: { template.mappings.properties.resource.properties.attributes.properties.service\.name.type: keyword }
+  - match: { template.mappings.properties.resource.properties.attributes.properties.service\.name.ignore_above: 1024 }
   - match: { template.mappings.properties.attributes.properties.session\.id.type: keyword }
   - match: { template.mappings.properties.attributes.properties.session\.id.ignore_above: 1024 }
   - do:
       indices.simulate_index_template:
         name: traces-android.otel-production
   - match: { template.mappings.properties.resource.properties.attributes.properties.service\.name.type: keyword }
+  - match: { template.mappings.properties.resource.properties.attributes.properties.service\.name.ignore_above: 1024 }
   - match: { template.mappings.properties.attributes.properties.session\.id.type: keyword }
   - match: { template.mappings.properties.attributes.properties.session\.id.ignore_above: 1024 }
   # The shared templates must keep mapping these fields dynamically

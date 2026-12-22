@@ -67,12 +67,6 @@ final class EscfDoubleColumn extends AbstractFixed64Column {
         return lexicalForms.getStringValue(row);
     }
 
-    /** The stored spelling of the value at {@code row}, or {@code null} when its canonical rendering is its spelling. */
-    @Nullable
-    BytesRef lexicalForm(int row) {
-        return hasLexicalForm(row) ? lexicalForms.getBinaryValue(row) : null;
-    }
-
     private boolean hasLexicalForm(int row) {
         return lexicalForms != null && lexicalForms.valueLength(row) > 0;
     }
@@ -80,6 +74,15 @@ final class EscfDoubleColumn extends AbstractFixed64Column {
     @Override
     public EscfColumnCursor cursor() {
         return new DoubleCursor(this);
+    }
+
+    /**
+     * A cursor over the stored spellings alone, row for row with the values, for a caller that reads the values some other way; a
+     * row without a stored spelling has a zero {@link EscfColumnCursor#valueLength()}. {@code null} when no row has one.
+     */
+    @Nullable
+    EscfColumnCursor lexicalFormsCursor() {
+        return lexicalForms == null ? null : lexicalForms.cursor();
     }
 
     /**

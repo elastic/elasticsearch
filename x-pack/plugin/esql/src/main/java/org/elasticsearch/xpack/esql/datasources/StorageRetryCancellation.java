@@ -16,6 +16,8 @@ import org.elasticsearch.core.Releasable;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.tasks.TaskCancelledException;
+import org.elasticsearch.xpack.esql.datasources.spi.ExternalPlanningIo;
+import org.elasticsearch.xpack.esql.datasources.spi.StorageIoAffinity;
 
 import java.util.List;
 import java.util.concurrent.CancellationException;
@@ -108,6 +110,86 @@ public final class StorageRetryCancellation {
     private StorageRetryCancellation() {}
 
     /**
+     * Captures the issuing thread's ES|QL storage context (cancellation, speculation, cancel hooks,
+     * warming gates, planning I/O accounting, and row-group affinity) so worker threads can restore
+     * it around callbacks, allocations, and fallback initiation.
+     */
+    public static ContextSnapshot captureContext() {
+        return new ContextSnapshot(
+            CURRENT.get(),
+            SPECULATION.get(),
+            CANCEL_HOOKS.get(),
+            StorageRequestGate.currentAsyncGate(),
+            BudgetedStorageProvider.currentGate(),
+            StorageIoAffinity.current(),
+            ExternalPlanningIo.current()
+        );
+    }
+
+    /** Immutable snapshot of ambient ES|QL storage thread-locals captured on an issuing thread. */
+    public static final class ContextSnapshot {
+        @Nullable
+        private final BooleanSupplier cancelled;
+        @Nullable
+        private final Speculation speculation;
+        @Nullable
+        private final List<Releasable> cancelHooks;
+        @Nullable
+        private final StorageRequestGate.AsyncGate asyncGate;
+        @Nullable
+        private final FileSplitProvider.WarmingGate warmingGate;
+        @Nullable
+        private final StorageIoAffinity.Scope affinity;
+        @Nullable
+        private final ExternalPlanningIo planningIo;
+
+        private ContextSnapshot(
+            @Nullable BooleanSupplier cancelled,
+            @Nullable Speculation speculation,
+            @Nullable List<Releasable> cancelHooks,
+            @Nullable StorageRequestGate.AsyncGate asyncGate,
+            @Nullable FileSplitProvider.WarmingGate warmingGate,
+            @Nullable StorageIoAffinity.Scope affinity,
+            @Nullable ExternalPlanningIo planningIo
+        ) {
+            this.cancelled = cancelled;
+            this.speculation = speculation;
+            this.cancelHooks = cancelHooks;
+            this.asyncGate = asyncGate;
+            this.warmingGate = warmingGate;
+            this.affinity = affinity;
+            this.planningIo = planningIo;
+        }
+
+        /** Runs {@code action} with every captured thread-local installed, restoring prior values on exit. */
+        public void run(Runnable action) {
+            Speculation prevSpeculation = SPECULATION.get();
+            if (speculation == null) {
+                SPECULATION.remove();
+            } else {
+                SPECULATION.set(speculation);
+            }
+            try (
+                Releasable ignoredAsync = StorageRequestGate.activateAsync(asyncGate);
+                Releasable ignoredGate = BudgetedStorageProvider.activateGate(warmingGate);
+                Releasable ignoredAffinity = StorageIoAffinity.activate(affinity);
+                Releasable ignoredIo = ExternalPlanningIo.activate(planningIo)
+            ) {
+                runWithCancellation(cancelled, () -> callWithCancelHooks(cancelHooks, () -> {
+                    action.run();
+                    return null;
+                }));
+            } finally {
+                if (prevSpeculation == null) {
+                    SPECULATION.remove();
+                } else {
+                    SPECULATION.set(prevSpeculation);
+                }
+            }
+        }
+    }
+
+    /**
      * Runs {@code body} with {@code isCancelled} installed as the ambient cancellation signal for the
      * current thread, restoring any previously installed supplier on exit (so nested scopes compose).
      */
@@ -155,6 +237,12 @@ public final class StorageRetryCancellation {
      */
     public static BooleanSupplier current() {
         return CURRENT.get();
+    }
+
+    /** Returns the ambient cancel-hook list on this thread, or {@code null} when no scope is installed. */
+    @Nullable
+    public static List<Releasable> currentCancelHooks() {
+        return CANCEL_HOOKS.get();
     }
 
     /** Whether the read can be abandoned rather than waiting for node-local I/O admission. */

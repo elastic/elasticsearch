@@ -37,6 +37,31 @@ public class LogicalPlanOptimizerGoldenTests extends UnmappedGoldenTestCase {
             """, STAGES);
     }
 
+    /**
+     * The runtime {@code MATCH} on a column of the lookup index stays above the join and adds to {@code _score} there, so the
+     * {@code _score} filter stays above the join with it to see that score.
+     */
+    public void testScoreFilterStaysAboveLookupJoinWithSearch() {
+        runGoldenTest("""
+            FROM employees METADATA _score
+            | EVAL language_code = languages
+            | LOOKUP JOIN languages_lookup ON language_code
+            | WHERE MATCH(TO_TEXT(language_name), "French") AND _score > 0
+            """, STAGES);
+    }
+
+    /**
+     * Without a search above the join, nothing adds to {@code _score} there, so the {@code _score} filter is still pushed below it.
+     */
+    public void testScoreFilterIsPushedBelowLookupJoinWithoutSearch() {
+        runGoldenTest("""
+            FROM employees METADATA _score
+            | EVAL language_code = languages
+            | LOOKUP JOIN languages_lookup ON language_code
+            | WHERE language_name == "French" AND _score > 0
+            """, STAGES);
+    }
+
     public void testEnrichNullMatchField() throws Exception {
         runTestsNullifyOnly("""
             FROM employees

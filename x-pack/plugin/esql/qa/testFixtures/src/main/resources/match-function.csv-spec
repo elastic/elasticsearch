@@ -3153,6 +3153,49 @@ book_no:keyword | _score:double
 7350            | 2.0
 ;
 
+matchOnRuntimeLookupJoinColumnWithScore
+required_capability: match_function
+required_capability: metadata_score
+required_capability: fn_match_runtime_score
+required_capability: join_lookup_v12
+
+// the match on a column of the lookup index runs above the join and scores its point there
+FROM employees METADATA _score
+| WHERE emp_no <= 10010
+| EVAL language_code = languages
+| LOOKUP JOIN languages_lookup ON language_code
+| WHERE MATCH(TO_TEXT(language_name), "French")
+| KEEP emp_no, language_name, _score
+| SORT emp_no
+;
+
+emp_no:integer | language_name:keyword | _score:double
+10001          | French                | 1.0
+10008          | French                | 1.0
+;
+
+matchOnRuntimeLookupJoinColumnAndScoreFilterInOneWhere
+required_capability: match_function
+required_capability: metadata_score
+required_capability: fn_match_runtime_score
+required_capability: join_lookup_v12
+required_capability: fix_score_predicate_pushed_below_join
+
+// the _score filter stays above the join with the match, so it sees the match's score, not the 0.0 baseline
+FROM employees METADATA _score
+| WHERE emp_no <= 10010
+| EVAL language_code = languages
+| LOOKUP JOIN languages_lookup ON language_code
+| WHERE MATCH(TO_TEXT(language_name), "French") AND _score > 0
+| KEEP emp_no, language_name, _score
+| SORT emp_no
+;
+
+emp_no:integer | language_name:keyword | _score:double
+10001          | French                | 1.0
+10008          | French                | 1.0
+;
+
 matchTwiceOnRuntimeTextWithScoreFilterBetween
 required_capability: match_function
 required_capability: metadata_score

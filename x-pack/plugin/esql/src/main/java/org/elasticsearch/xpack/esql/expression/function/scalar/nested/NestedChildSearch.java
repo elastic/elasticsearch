@@ -7,7 +7,6 @@
 
 package org.elasticsearch.xpack.esql.expression.function.scalar.nested;
 
-import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.Page;
@@ -240,22 +239,7 @@ public final class NestedChildSearch {
         }
 
         private ToEvaluator onChildDocuments(ToEvaluator parents) {
-            SingleFieldFullTextFunction search = search();
-            String name = ((FieldAttribute) search.field()).fieldName().string();
-            NestedPredicate.checkSearchesIndexedChildren("NESTED_EXPAND", search, parents.shardContexts());
-            for (EsPhysicalOperationProviders.ShardContext shard : parents.shardContexts().iterable()) {
-                if (shard instanceof EsPhysicalOperationProviders.DefaultShardContext context && context.readsKey(name)) {
-                    throw NestedPredicate.cannotSearch(
-                        "NESTED_EXPAND",
-                        search,
-                        name,
-                        Strings.format(
-                            "it is a key of a flattened field in [%s], which the expansion reads as a converted value",
-                            shard.shardIdentifier()
-                        )
-                    );
-                }
-            }
+            NestedPredicate.checkSearchesIndexedChildren("NESTED_EXPAND", path, search(), parents.shardContexts());
             return NestedPredicate.onChildDocuments(parents, path);
         }
     }

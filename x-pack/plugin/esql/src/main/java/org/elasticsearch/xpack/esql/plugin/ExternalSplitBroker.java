@@ -139,6 +139,7 @@ final class ExternalSplitBroker implements Releasable {
                         : new TaskCancelledException("cancelled");
                 } else {
                     waitingPulls.add(listener);
+                    queue.recordEmptyWait();
                 }
             }
             if (parkedReject != null) {

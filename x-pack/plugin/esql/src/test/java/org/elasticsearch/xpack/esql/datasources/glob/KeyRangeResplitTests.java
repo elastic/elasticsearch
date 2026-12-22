@@ -31,6 +31,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -659,8 +660,25 @@ public class KeyRangeResplitTests extends ESTestCase {
         List<String[]> initialRanges = new ArrayList<>();
         Set<String> resplitStarts = ConcurrentHashMap.newKeySet();
         AtomicInteger r0Pages = new AtomicInteger();
-        CountDownLatch fourthResplitReturned = new CountDownLatch(1);
-        CountDownLatch extraResplitSeen = new CountDownLatch(1);
+        AtomicBoolean capReached = new AtomicBoolean();
+        AtomicBoolean extraResplitSubmitted = new AtomicBoolean();
+        ThreadLocal<Boolean> isFourthResplitTask = new ThreadLocal<>();
+        CountDownLatch fourthResplitRedispatched = new CountDownLatch(1);
+        Executor trackingExecutor = task -> {
+            if (capReached.get()) {
+                extraResplitSubmitted.set(true);
+            }
+            executor.execute(() -> {
+                try {
+                    task.run();
+                } finally {
+                    if (Boolean.TRUE.equals(isFourthResplitTask.get())) {
+                        isFourthResplitTask.remove();
+                        fourthResplitRedispatched.countDown();
+                    }
+                }
+            });
+        };
 
         StorageProvider spy = new DelegatingStorageProvider() {
             @Override
@@ -678,7 +696,6 @@ public class KeyRangeResplitTests extends ESTestCase {
                 int maxKeys,
                 @Nullable String token
             ) throws IOException {
-                boolean isFourthResplit = false;
                 if (maxKeys != 1) {
                     if (token == null) {
                         synchronized (rangeLock) {
@@ -694,9 +711,8 @@ public class KeyRangeResplitTests extends ESTestCase {
                                 if (isResplit) {
                                     resplitStarts.add(startAfter);
                                     if (resplitStarts.size() == 4) {
-                                        isFourthResplit = true;
-                                    } else if (resplitStarts.size() > 4) {
-                                        extraResplitSeen.countDown();
+                                        capReached.set(true);
+                                        isFourthResplitTask.set(Boolean.TRUE);
                                     }
                                 } else {
                                     initialRanges.add(new String[] { startAfter, endInclusive });
@@ -707,24 +723,20 @@ public class KeyRangeResplitTests extends ESTestCase {
                         distinctStarts.add(startAfter);
                     }
                     if (token != null && startAfter.startsWith("data/a-00") && r0Pages.incrementAndGet() == 2) {
-                        // This is R0's 3rd page call (pagesRead == 2); keep it splittable while the idle
-                        // worker exhausts the remaining 4 dynamic slots and re-checks dispatchHolder.
+                        // This is R0's 3rd page call (pagesRead == 2); stay parked until the 4th dynamic
+                        // child's worker task has completed its finally/dispatchHolder cap check.
                         try {
-                            assertTrue("4th dynamic resplit never completed", fourthResplitReturned.await(10, TimeUnit.SECONDS));
-                            extraResplitSeen.await(50, TimeUnit.MILLISECONDS);
+                            assertTrue(
+                                "4th dynamic resplit worker never completed redispatch",
+                                fourthResplitRedispatched.await(10, TimeUnit.SECONDS)
+                            );
                         } catch (InterruptedException e) {
                             Thread.currentThread().interrupt();
                             throw new AssertionError(e);
                         }
                     }
                 }
-                try {
-                    return provider.listObjectsRangePage(dir, namePrefix, recursive, startAfter, endInclusive, maxKeys, token);
-                } finally {
-                    if (isFourthResplit) {
-                        fourthResplitReturned.countDown();
-                    }
-                }
+                return provider.listObjectsRangePage(dir, namePrefix, recursive, startAfter, endInclusive, maxKeys, token);
             }
 
             @Override
@@ -733,11 +745,12 @@ public class KeyRangeResplitTests extends ESTestCase {
 
         String pattern = "s3://bucket/data/**";
         FileList serial = runSerial(pattern, provider);
-        FileList parallel = runAsync(pattern, spy, concurrency, concurrency);
+        FileList parallel = runAsync(pattern, spy, concurrency, concurrency, trackingExecutor);
         assertExactFileListParity(serial, parallel);
         assertEquals("expected 4 initial Slot.Range roots", 4, initialRanges.size());
         assertEquals("expected dynamic resplits to fill remaining 4 * concurrency budget", 4, resplitStarts.size());
         assertEquals("total Slot.Range slices (initial + dynamic) must cap at 4 * concurrency", totalCap, distinctStarts.size());
+        assertFalse("no 5th dynamic resplit may be submitted after total cap reached", extraResplitSubmitted.get());
     }
 
     public void testFlatNonRecursiveGlobResplitsAndMatchesSerial() throws Exception {
@@ -873,6 +886,16 @@ public class KeyRangeResplitTests extends ESTestCase {
     }
 
     private FileList runAsync(String pattern, StorageProvider provider, int concurrency, int keyRangeConcurrency) throws Exception {
+        return runAsync(pattern, provider, concurrency, keyRangeConcurrency, executor);
+    }
+
+    private FileList runAsync(
+        String pattern,
+        StorageProvider provider,
+        int concurrency,
+        int keyRangeConcurrency,
+        Executor taskExecutor
+    ) throws Exception {
         CompletableFuture<FileList> future = new CompletableFuture<>();
         GlobExpander.expandAndCompactAsync(
             pattern,
@@ -887,7 +910,7 @@ public class KeyRangeResplitTests extends ESTestCase {
             PlanningMemory.NONE,
             concurrency,
             () -> false,
-            executor,
+            taskExecutor,
             ActionListener.wrap(future::complete, future::completeExceptionally),
             null,
             3_000,

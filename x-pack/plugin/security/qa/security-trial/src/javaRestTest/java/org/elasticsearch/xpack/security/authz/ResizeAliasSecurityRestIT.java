@@ -21,6 +21,7 @@ import java.util.Map;
 import java.util.Set;
 
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.equalTo;
 
 /**
  * Verifies that the clone, shrink and split APIs authorize the aliases carried in their request body, so that a caller scoped to
@@ -94,6 +95,55 @@ public class ResizeAliasSecurityRestIT extends SecurityOnTrialLicenseRestTestCas
         assertThat(e.getMessage(), containsString("action [indices:admin/aliases] is unauthorized"));
         // the denied clone must not have created the index
         expectThrows(ResponseException.class, () -> adminClient().performRequest(new Request("GET", "/my-copy-restricted")));
+    }
+
+    public void testResizeCannotCreateIndexOutsideTheRolePattern() throws IOException {
+        upsertRole("""
+            {"indices":[{"names":["tenant-a-*"],"privileges":["manage","write"]}]}""", "tenant_a_role");
+        createUser("tenant_a_user", PASSWORD, List.of("tenant_a_role"));
+        assertOK(adminClient().performRequest(new Request("PUT", "/tenant-a-src")));
+        final Request blockWrites = new Request("PUT", "/tenant-a-src/_settings");
+        blockWrites.setJsonEntity("""
+            {"index.blocks.write":true}""");
+        assertOK(adminClient().performRequest(blockWrites));
+
+        // another tenant's namespace, and an ordinary name that no pattern of the role covers
+        for (String operation : List.of("_clone", "_shrink", "_split")) {
+            final Request request = new Request("POST", "/tenant-a-src/" + operation + "/tenant-b-orders-" + operation.substring(1));
+            request.setJsonEntity(operation.equals("_split") ? """
+                {"settings":{"index.number_of_shards":2}}""" : "{}");
+            final ResponseException e = expectThrows(ResponseException.class, () -> performRequestAsUser("tenant_a_user", request));
+            assertEquals(operation, 403, e.getResponse().getStatusLine().getStatusCode());
+            assertThat(operation, e.getMessage(), containsString("action [indices:admin/create] is unauthorized"));
+            expectThrows(
+                ResponseException.class,
+                () -> adminClient().performRequest(new Request("GET", "/tenant-b-orders-" + operation.substring(1)))
+            );
+        }
+
+        // a target inside the role's pattern still works
+        assertOK(performRequestAsUser("tenant_a_user", new Request("POST", "/tenant-a-src/_clone/tenant-a-copy")));
+    }
+
+    public void testCloneCannotCreateRestrictedTargetName() throws IOException {
+        upsertRole("""
+            {"cluster":["monitor"],"indices":[{"names":["lab-*"],"privileges":["manage","write"]}]}""", "lab_writer");
+        createUser("lab_user", PASSWORD, List.of("lab_writer"));
+        assertOK(adminClient().performRequest(new Request("PUT", "/lab-src")));
+        final Request blockWrites = new Request("PUT", "/lab-src/_settings");
+        blockWrites.setJsonEntity("""
+            {"index.blocks.write":true}""");
+        assertOK(adminClient().performRequest(blockWrites));
+
+        // the target is the restricted name itself, with no alias in the body
+        final Request clone = new Request("POST", "/lab-src/_clone/.logstash");
+        clone.setJsonEntity("{}");
+        final ResponseException e = expectThrows(ResponseException.class, () -> performRequestAsUser("lab_user", clone));
+        assertThat(e.getMessage(), e.getResponse().getStatusLine().getStatusCode(), equalTo(403));
+        assertThat(e.getMessage(), containsString("action [indices:admin/create] is unauthorized"));
+        // a target name inside the role's pattern is allowed
+        assertOK(performRequestAsUser("lab_user", new Request("POST", "/lab-src/_clone/lab-ok")));
+        expectThrows(ResponseException.class, () -> adminClient().performRequest(new Request("GET", "/.logstash")));
     }
 
     /**

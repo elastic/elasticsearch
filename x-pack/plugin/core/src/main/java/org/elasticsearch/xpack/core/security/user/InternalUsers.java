@@ -178,7 +178,9 @@ public class InternalUsers {
                             TransportAddIndexBlockAction.TYPE.name(),
                             IndicesSegmentsAction.NAME,
                             ModifyDataStreamsAction.NAME,
-                            TransportResizeAction.TYPE.name()
+                            TransportResizeAction.TYPE.name(),
+                            // a resize creates its target, and the target may not hold more privileges than the source of the resize
+                            TransportCreateIndexAction.TYPE.name()
                         )
                     )
                     .allowRestrictedIndices(false)

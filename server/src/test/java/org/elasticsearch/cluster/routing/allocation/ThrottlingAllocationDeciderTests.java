@@ -10,10 +10,17 @@
 package org.elasticsearch.cluster.routing.allocation;
 
 import org.elasticsearch.action.support.replication.ClusterStateCreationUtils;
+import org.elasticsearch.cluster.ClusterName;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.ESAllocationTestCase;
+import org.elasticsearch.cluster.TestShardRoutingRoleStrategies;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
+import org.elasticsearch.cluster.metadata.Metadata;
 import org.elasticsearch.cluster.metadata.ProjectId;
+import org.elasticsearch.cluster.node.DiscoveryNodes;
+import org.elasticsearch.cluster.routing.IndexRoutingTable;
+import org.elasticsearch.cluster.routing.RecoveryPriority;
+import org.elasticsearch.cluster.routing.RecoverySource.SnapshotRecoverySource;
 import org.elasticsearch.cluster.routing.RoutingChangesObserver;
 import org.elasticsearch.cluster.routing.RoutingNode;
 import org.elasticsearch.cluster.routing.RoutingNodes;
@@ -21,10 +28,20 @@ import org.elasticsearch.cluster.routing.RoutingTable;
 import org.elasticsearch.cluster.routing.ShardRouting;
 import org.elasticsearch.cluster.routing.allocation.decider.Decision;
 import org.elasticsearch.cluster.routing.allocation.decider.ThrottlingAllocationDecider;
+import org.elasticsearch.common.UUIDs;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.unit.RatioValue;
 import org.elasticsearch.index.Index;
+import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.shard.ShardId;
+import org.elasticsearch.repositories.IndexId;
+import org.elasticsearch.snapshots.Snapshot;
+import org.elasticsearch.snapshots.SnapshotId;
+
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
 
 import static org.elasticsearch.cluster.routing.allocation.AllocationDecisionMatcher.isNoDecision;
 import static org.hamcrest.Matchers.equalTo;
@@ -236,5 +253,212 @@ public class ThrottlingAllocationDeciderTests extends ESAllocationTestCase {
             0,
             RoutingChangesObserver.NOOP
         );
+    }
+
+    /**
+     * Restoring primaries are not critical, so they may only take their share of the initial primary recoveries on a node. The rest
+     * of the limit stays free for primaries whose recovery is critical, such as those of a new index.
+     */
+    public void testNonCriticalPrimariesAreLimitedToTheirShareOfInitialPrimariesRecoveries() {
+        final int limit = between(2, 16);
+        final String proportion = randomFrom("25%", "50%", "75%");
+        final int nonCriticalLimit = (int) Math.ceil(limit * RatioValue.parseRatioValue(proportion).getAsRatio());
+        final ClusterState clusterState = stateWithUnassignedRestoringAndNewPrimaries(limit + 1);
+        final RoutingNodes routingNodes = clusterState.mutableRoutingNodes();
+        final RoutingNode node = routingNodes.iterator().next();
+        final RoutingAllocation routingAllocation = TestRoutingAllocationFactory.forClusterState(clusterState)
+            .routingNodes(routingNodes)
+            .mutable();
+        final ThrottlingAllocationDecider decider = new ThrottlingAllocationDecider(
+            ClusterSettings.createBuiltInClusterSettings(
+                Settings.builder()
+                    .put(ThrottlingAllocationDecider.CLUSTER_ROUTING_ALLOCATION_NODE_INITIAL_PRIMARIES_RECOVERIES_SETTING.getKey(), limit)
+                    .put(
+                        ThrottlingAllocationDecider.CLUSTER_ROUTING_ALLOCATION_NODE_INITIAL_PRIMARIES_RECOVERIES_MAX_NON_CRITICAL_PROPORTION_SETTING
+                            .getKey(),
+                        proportion
+                    )
+                    .build()
+            )
+        );
+        final List<ShardRouting> restoringPrimaries = unassignedPrimaries(clusterState, RESTORED_INDEX);
+        final List<ShardRouting> newPrimaries = unassignedPrimaries(clusterState, NEW_INDEX);
+
+        // Restoring primaries are assigned up to their share of the limit, and no further
+        for (int i = 0; i < nonCriticalLimit; i++) {
+            assertThat(decider.canAllocate(restoringPrimaries.get(i), node, routingAllocation), equalTo(Decision.YES));
+            routingNodes.initializeShard(restoringPrimaries.get(i), node.nodeId(), null, 0, RoutingChangesObserver.NOOP);
+        }
+        assertThat(decider.canAllocate(restoringPrimaries.get(nonCriticalLimit), node, routingAllocation), equalTo(Decision.THROTTLE));
+
+        // New primaries take what is left of the limit
+        for (int i = 0; i < limit - nonCriticalLimit; i++) {
+            assertThat(decider.canAllocate(newPrimaries.get(i), node, routingAllocation), equalTo(Decision.YES));
+            routingNodes.initializeShard(newPrimaries.get(i), node.nodeId(), null, 0, RoutingChangesObserver.NOOP);
+        }
+        assertThat(decider.canAllocate(newPrimaries.get(limit - nonCriticalLimit), node, routingAllocation), equalTo(Decision.THROTTLE));
+        assertThat(decider.canAllocate(restoringPrimaries.get(nonCriticalLimit), node, routingAllocation), equalTo(Decision.THROTTLE));
+    }
+
+    /**
+     * Primaries whose recovery is critical may take the whole limit, whatever share of it non-critical ones are allowed. Once they
+     * have, a restoring primary is throttled even though no restore is running.
+     */
+    public void testCriticalPrimariesMayUseAllInitialPrimariesRecoveries() {
+        final int limit = between(2, 16);
+        final ClusterState clusterState = stateWithUnassignedRestoringAndNewPrimaries(limit + 1);
+        final RoutingNodes routingNodes = clusterState.mutableRoutingNodes();
+        final RoutingNode node = routingNodes.iterator().next();
+        final RoutingAllocation routingAllocation = TestRoutingAllocationFactory.forClusterState(clusterState)
+            .routingNodes(routingNodes)
+            .mutable();
+        final ThrottlingAllocationDecider decider = new ThrottlingAllocationDecider(
+            ClusterSettings.createBuiltInClusterSettings(
+                Settings.builder()
+                    .put(ThrottlingAllocationDecider.CLUSTER_ROUTING_ALLOCATION_NODE_INITIAL_PRIMARIES_RECOVERIES_SETTING.getKey(), limit)
+                    .put(
+                        ThrottlingAllocationDecider.CLUSTER_ROUTING_ALLOCATION_NODE_INITIAL_PRIMARIES_RECOVERIES_MAX_NON_CRITICAL_PROPORTION_SETTING
+                            .getKey(),
+                        randomFrom("25%", "50%", "75%")
+                    )
+                    .build()
+            )
+        );
+        final List<ShardRouting> newPrimaries = unassignedPrimaries(clusterState, NEW_INDEX);
+
+        for (int i = 0; i < limit; i++) {
+            assertThat(decider.canAllocate(newPrimaries.get(i), node, routingAllocation), equalTo(Decision.YES));
+            routingNodes.initializeShard(newPrimaries.get(i), node.nodeId(), null, 0, RoutingChangesObserver.NOOP);
+        }
+        assertThat(decider.canAllocate(newPrimaries.get(limit), node, routingAllocation), equalTo(Decision.THROTTLE));
+        assertThat(
+            decider.canAllocate(unassignedPrimaries(clusterState, RESTORED_INDEX).get(0), node, routingAllocation),
+            equalTo(Decision.THROTTLE)
+        );
+    }
+
+    /**
+     * By default non-critical primaries have no limit of their own, so restoring primaries can take every initial primary recovery
+     * on a node and a new primary is then throttled.
+     */
+    public void testNonCriticalPrimariesMayUseAllInitialPrimariesRecoveriesByDefault() {
+        final int limit = between(2, 16);
+        final ClusterState clusterState = stateWithUnassignedRestoringAndNewPrimaries(limit + 1);
+        final RoutingNodes routingNodes = clusterState.mutableRoutingNodes();
+        final RoutingNode node = routingNodes.iterator().next();
+        final RoutingAllocation routingAllocation = TestRoutingAllocationFactory.forClusterState(clusterState)
+            .routingNodes(routingNodes)
+            .mutable();
+        final ThrottlingAllocationDecider decider = new ThrottlingAllocationDecider(
+            ClusterSettings.createBuiltInClusterSettings(
+                Settings.builder()
+                    .put(ThrottlingAllocationDecider.CLUSTER_ROUTING_ALLOCATION_NODE_INITIAL_PRIMARIES_RECOVERIES_SETTING.getKey(), limit)
+                    .build()
+            )
+        );
+        final List<ShardRouting> restoringPrimaries = unassignedPrimaries(clusterState, RESTORED_INDEX);
+
+        for (int i = 0; i < limit; i++) {
+            assertThat(decider.canAllocate(restoringPrimaries.get(i), node, routingAllocation), equalTo(Decision.YES));
+            routingNodes.initializeShard(restoringPrimaries.get(i), node.nodeId(), null, 0, RoutingChangesObserver.NOOP);
+        }
+        assertThat(decider.canAllocate(restoringPrimaries.get(limit), node, routingAllocation), equalTo(Decision.THROTTLE));
+        assertThat(
+            decider.canAllocate(unassignedPrimaries(clusterState, NEW_INDEX).get(0), node, routingAllocation),
+            equalTo(Decision.THROTTLE)
+        );
+    }
+
+    public void testNonCriticalLimitExplanation() {
+        final ClusterState clusterState = stateWithUnassignedRestoringAndNewPrimaries(3);
+        final RoutingNodes routingNodes = clusterState.mutableRoutingNodes();
+        final RoutingNode node = routingNodes.iterator().next();
+        final RoutingAllocation routingAllocation = TestRoutingAllocationFactory.forClusterState(clusterState)
+            .routingNodes(routingNodes)
+            .mutable();
+        routingAllocation.debugDecision(true);
+        final ThrottlingAllocationDecider decider = new ThrottlingAllocationDecider(
+            ClusterSettings.createBuiltInClusterSettings(
+                Settings.builder()
+                    .put(ThrottlingAllocationDecider.CLUSTER_ROUTING_ALLOCATION_NODE_INITIAL_PRIMARIES_RECOVERIES_SETTING.getKey(), 4)
+                    .put(
+                        ThrottlingAllocationDecider.CLUSTER_ROUTING_ALLOCATION_NODE_INITIAL_PRIMARIES_RECOVERIES_MAX_NON_CRITICAL_PROPORTION_SETTING
+                            .getKey(),
+                        "50%"
+                    )
+                    .build()
+            )
+        );
+        final List<ShardRouting> restoringPrimaries = unassignedPrimaries(clusterState, RESTORED_INDEX);
+        routingNodes.initializeShard(restoringPrimaries.get(0), node.nodeId(), null, 0, RoutingChangesObserver.NOOP);
+        routingNodes.initializeShard(restoringPrimaries.get(1), node.nodeId(), null, 0, RoutingChangesObserver.NOOP);
+
+        final Decision decision = decider.canAllocate(restoringPrimaries.get(2), node, routingAllocation);
+        assertThat(decision.type(), equalTo(Decision.Type.THROTTLE));
+        assertThat(
+            decision.getExplanation(),
+            equalTo(
+                "reached the limit of ongoing non-critical initial primary recoveries [2], which is [2] with cluster settings "
+                    + "[cluster.routing.allocation.node_initial_primaries_recoveries=4] and "
+                    + "[cluster.routing.allocation.node_initial_primaries_recoveries_max_non_critical_proportion=50%]; "
+                    + "this primary has recovery priority [UNASSIGNED_RESTORING]"
+            )
+        );
+    }
+
+    private static final String RESTORED_INDEX = "restored-index";
+    private static final String NEW_INDEX = "new-index";
+
+    /**
+     * A cluster of one node with two indices whose primaries are all unassigned: {@link #RESTORED_INDEX}, which is being restored
+     * from a snapshot, and {@link #NEW_INDEX}, which was just created.
+     */
+    private ClusterState stateWithUnassignedRestoringAndNewPrimaries(int shardsPerIndex) {
+        final IndexMetadata restoredIndex = IndexMetadata.builder(RESTORED_INDEX)
+            .settings(settings(IndexVersion.current()))
+            .numberOfShards(shardsPerIndex)
+            .numberOfReplicas(0)
+            .build();
+        final IndexMetadata newIndex = IndexMetadata.builder(NEW_INDEX)
+            .settings(settings(IndexVersion.current()))
+            .numberOfShards(shardsPerIndex)
+            .numberOfReplicas(0)
+            .build();
+        final RoutingTable routingTable = RoutingTable.builder(TestShardRoutingRoleStrategies.DEFAULT_ROLE_ONLY)
+            .addAsNewRestore(
+                restoredIndex,
+                new SnapshotRecoverySource(
+                    UUIDs.randomBase64UUID(random()),
+                    new Snapshot("repo", new SnapshotId("snap", UUIDs.randomBase64UUID(random()))),
+                    IndexVersion.current(),
+                    new IndexId(RESTORED_INDEX, UUIDs.randomBase64UUID(random()))
+                ),
+                new HashSet<>()
+            )
+            .addAsNew(newIndex)
+            .build();
+        final ClusterState clusterState = ClusterState.builder(ClusterName.DEFAULT)
+            .nodes(DiscoveryNodes.builder().add(newNode("node1")))
+            .metadata(Metadata.builder().put(restoredIndex, false).put(newIndex, false))
+            .routingTable(routingTable)
+            .build();
+        for (ShardRouting primary : unassignedPrimaries(clusterState, RESTORED_INDEX)) {
+            assertThat(primary.recoveryPriority(), equalTo(RecoveryPriority.UNASSIGNED_RESTORING));
+        }
+        for (ShardRouting primary : unassignedPrimaries(clusterState, NEW_INDEX)) {
+            assertThat(primary.recoveryPriority(), equalTo(RecoveryPriority.UNASSIGNED_NEW_PRIMARY));
+        }
+        return clusterState;
+    }
+
+    private static List<ShardRouting> unassignedPrimaries(ClusterState clusterState, String index) {
+        final IndexRoutingTable indexRoutingTable = clusterState.routingTable(ProjectId.DEFAULT).index(index);
+        final List<ShardRouting> primaries = new ArrayList<>();
+        for (int shard = 0; shard < indexRoutingTable.size(); shard++) {
+            final ShardRouting primary = indexRoutingTable.shard(shard).primaryShard();
+            assertTrue(primary.toString(), primary.unassigned());
+            primaries.add(primary);
+        }
+        return primaries;
     }
 }

@@ -312,7 +312,7 @@ steps:
         timeout_in_minutes: 300
         matrix:
           setup:
-            BWC_VERSION: ["9.5.10"]
+            BWC_VERSION: ["8.19.28", "9.5.10"]
         agents:
           provider: gcp
           image: family/elasticsearch-ubuntu-2404

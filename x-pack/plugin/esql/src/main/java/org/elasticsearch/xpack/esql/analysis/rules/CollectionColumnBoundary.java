@@ -8,7 +8,6 @@
 package org.elasticsearch.xpack.esql.analysis.rules;
 
 import org.elasticsearch.core.Nullable;
-import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.analysis.AnalyzerContext;
 import org.elasticsearch.xpack.esql.common.Failure;
@@ -31,6 +30,7 @@ import org.elasticsearch.xpack.esql.plan.logical.Into;
 import org.elasticsearch.xpack.esql.plan.logical.LeafPlan;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.MergePlan;
+import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.join.Join;
 import org.elasticsearch.xpack.esql.rule.ParameterizedRule;
@@ -50,8 +50,9 @@ import java.util.TreeMap;
  * <p>
  * Where every node reads the value at {@link NestedEsField#ESQL_NESTED_CONTAINER}, the parent of an index's nested objects and its
  * copies hold the nested objects of their row, which the data node reads from the child documents: the result returns them, and
- * {@code DEDUP} compares them. The other collection columns hold no value yet: those of a merge, of a {@code LOOKUP JOIN} index, of a
- * dataset, an expanded one, the rows {@code INTO} writes, and all of them on an older cluster. The result shows them as unsupported
+ * {@code DEDUP} compares them, as does the parent of a {@code LOOKUP JOIN} index, which the lookup node reads. The other collection
+ * columns hold no value yet: those of a merge, of a dataset, one an index's {@code NESTED_EXPAND} expanded, the rows {@code INTO}
+ * writes, and all of them on an older cluster. The result shows them as unsupported
  * columns of nulls, see {@link Attribute#isAlwaysNull}.
  * <p>
  * The children a collection column carries are read while the plan is analyzed and, for the value, by the data node. This is the last
@@ -85,9 +86,10 @@ public final class CollectionColumnBoundary extends ParameterizedRule<LogicalPla
 
     /**
      * The ids of the columns that hold the nested objects of their row: the parent of an index's nested objects as the index maps it,
-     * and its copies by {@code EVAL} or {@code RENAME}. The parent of a {@code LOOKUP JOIN} index is not one, nor one of a relation
-     * below a merge, whose columns have no value yet, or below {@code INTO}, which writes no collection. Above a {@code NESTED_EXPAND}
-     * the column it expanded stands for the current nested object, and has no value either.
+     * and its copies by {@code EVAL} or {@code RENAME}, also of a {@code LOOKUP JOIN} index, whose lookup node reads it. The parent of
+     * a relation below a merge is not one, as its columns have no value yet, nor one below {@code INTO}, which writes no collection.
+     * Above a {@code NESTED_EXPAND} of an index's own rows the column it expanded stands for the current nested object, and has no
+     * value either. One that reads a lookup document's objects from the column's value leaves it.
      */
     private static Set<NameId> valueColumns(LogicalPlan plan) {
         Set<EsRelation> withoutValues = Collections.newSetFromMap(new IdentityHashMap<>());
@@ -98,7 +100,7 @@ public final class CollectionColumnBoundary extends ParameterizedRule<LogicalPla
         });
         Set<NameId> ids = new HashSet<>();
         plan.forEachUp(p -> {
-            if (p instanceof AbstractNestedExpand expand) {
+            if (p instanceof AbstractNestedExpand expand && readsAValue(expand) == false) {
                 Set<String> expanded = expandedColumns(expand);
                 for (Attribute column : expand.child().output()) {
                     if (expanded.contains(column.name())) {
@@ -106,7 +108,7 @@ public final class CollectionColumnBoundary extends ParameterizedRule<LogicalPla
                     }
                 }
             }
-            if (p instanceof EsRelation relation && relation.indexMode() != IndexMode.LOOKUP && withoutValues.contains(relation) == false) {
+            if (p instanceof EsRelation relation && withoutValues.contains(relation) == false) {
                 for (Attribute column : relation.output()) {
                     if (isMappedParent(column) && column.dataType() == DataType.NESTED) {
                         ids.add(column.id());
@@ -120,6 +122,11 @@ public final class CollectionColumnBoundary extends ParameterizedRule<LogicalPla
             });
         });
         return ids;
+    }
+
+    /** Whether {@code expand} reads the nested objects from the value of a column, which it then leaves in place. */
+    private static boolean readsAValue(AbstractNestedExpand expand) {
+        return expand instanceof NestedExpand indexExpand && indexExpand.container() != null;
     }
 
     /** Whether {@code plan} reads a source that has a collection column, whichever source it is. */

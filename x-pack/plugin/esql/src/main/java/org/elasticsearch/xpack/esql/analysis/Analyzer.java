@@ -2128,13 +2128,10 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 && CollectionColumnBoundary.mapsACollection(expand.child())) {
                 throw nestedExpandError(target, NestedRowChecks.afterAMerge(name));
             }
-            if (column != null && NestedRowChecks.collectionOfALookupIndex(expand.child(), column)) {
-                throw nestedExpandError(
-                    target,
-                    "NESTED_EXPAND cannot read [" + name + "] from a LOOKUP JOIN index; that index's documents are not the rows being read"
-                );
-            }
             IndexNestedAttribute collection = column == null ? null : NestedRowChecks.collectionOfTheRows(expand.child(), column);
+            if (column != null && NestedRowChecks.collectionOfALookupIndex(expand.child(), column)) {
+                return expandLookupCollection(expand, column, collection, context);
+            }
             if (collection == null) {
                 if (readsDataset(expand.child())) {
                     checkNotADatasetColumn(expand, childrenOutput);
@@ -2142,6 +2139,38 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 failForANonCollection(expand, childrenOutput);
                 return resolveExpressions(expand, childrenOutput);
             }
+            return bindIndexExpansion(expand, collection);
+        }
+
+        /**
+         * Binds the expansion of the collection of a {@code LOOKUP JOIN} index. Its nested objects belong to the matched lookup
+         * document, not to the rows being read, so the expansion reads them from the value of {@code column}, which the lookup node
+         * packs where every node reads that value. The column keeps its value above the expansion.
+         */
+        private static LogicalPlan expandLookupCollection(
+            NestedExpand expand,
+            Attribute column,
+            @Nullable IndexNestedAttribute collection,
+            AnalyzerContext context
+        ) {
+            NamedExpression target = expand.target();
+            if (collection == null
+                || context.minimumVersion().supports(NestedEsField.ESQL_NESTED_CONTAINER) == false
+                || readsDataset(expand.child())) {
+                throw nestedExpandError(
+                    target,
+                    "NESTED_EXPAND cannot read ["
+                        + target.name()
+                        + "] from a LOOKUP JOIN index; that index's documents are not the rows being read"
+                );
+            }
+            return bindIndexExpansion(expand, collection).withContainer(column);
+        }
+
+        private static NestedExpand bindIndexExpansion(NestedExpand expand, IndexNestedAttribute collection) {
+            NamedExpression target = expand.target();
+            String name = target.name();
+            List<Attribute> childrenOutput = expand.child().output();
             String path = collection.fieldPath();
             NestedScopeField scope = collection.field().scope();
             if (scope != null && scope.conflict() != null) {

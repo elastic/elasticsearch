@@ -5297,6 +5297,12 @@ public class EsqlCapabilities {
         NESTED_COLLECTION_VALUE(NESTED_EXPAND.isEnabled()),
 
         /**
+         * The nested parent of the lookup index of a {@code LOOKUP JOIN} holds the nested objects of the matched lookup document,
+         * which the lookup node reads. The result returns it, and {@code NESTED_EXPAND} and {@code NESTED_ANY} read them from it.
+         */
+        NESTED_EXPAND_LOOKUP_JOIN(NESTED_EXPAND.isEnabled()),
+
+        /**
          * A full-text function over a child of {@code NESTED_EXPAND} searches, and scores, the child documents with the mapping of the
          * field, as it does inside {@code NESTED_ANY}. Nodes without this reject it, so a mixed cluster must not run tests of the
          * new behavior.

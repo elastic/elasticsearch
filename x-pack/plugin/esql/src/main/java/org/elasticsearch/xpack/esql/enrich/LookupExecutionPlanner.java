@@ -51,7 +51,11 @@ import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.type.EsField;
+import org.elasticsearch.xpack.esql.core.type.NestedEsField;
 import org.elasticsearch.xpack.esql.evaluator.EvalMapper;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedChildren;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedContainerPackOperator;
 import org.elasticsearch.xpack.esql.plan.physical.BulkLookupMvFilterExec;
 import org.elasticsearch.xpack.esql.plan.physical.EvalExec;
 import org.elasticsearch.xpack.esql.plan.physical.FieldExtractExec;
@@ -74,6 +78,7 @@ import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
 
@@ -364,6 +369,82 @@ public class LookupExecutionPlanner {
     }
 
     private PhysicalOperation planFieldExtractExec(
+        PlannerSettings plannerSettings,
+        FieldExtractExec fieldExtractExec,
+        PhysicalOperation source
+    ) {
+        List<FieldAttribute> nested = new ArrayList<>();
+        List<Attribute> others = new ArrayList<>();
+        for (Attribute attribute : fieldExtractExec.attributesToExtract()) {
+            if (attribute instanceof FieldAttribute field && field.dataType() == DataType.NESTED) {
+                nested.add(field);
+            } else {
+                others.add(attribute);
+            }
+        }
+        if (nested.isEmpty()) {
+            return planValuesSourceReader(plannerSettings, fieldExtractExec, source);
+        }
+        PhysicalOperation plan = source;
+        if (others.isEmpty() == false) {
+            plan = planValuesSourceReader(plannerSettings, fieldExtractExec.withAttributesToExtract(others), source);
+        }
+        int docChannel = plan.layout().get(fieldExtractExec.sourceAttribute().id()).channel();
+        for (FieldAttribute parent : nested) {
+            plan = planNestedValue(plannerSettings, parent, docChannel, plan);
+        }
+        return plan;
+    }
+
+    /**
+     * Reads the value of the nested parent of the lookup index: for each matched lookup document, its nested objects with the fields
+     * the column carries, packed by {@link NestedContainerPackOperator} as the index's data node packs those of its own rows.
+     */
+    private static PhysicalOperation planNestedValue(
+        PlannerSettings plannerSettings,
+        FieldAttribute parent,
+        int docChannel,
+        PhysicalOperation source
+    ) {
+        List<String> names = new ArrayList<>();
+        List<DataType> types = new ArrayList<>();
+        if (parent.field() instanceof NestedEsField field) {
+            for (Map.Entry<String, EsField> child : field.childFields().entrySet()) {
+                names.add(child.getKey());
+                types.add(child.getValue().getDataType());
+            }
+        }
+        String path = parent.fieldName().string();
+        return source.with(new OperatorFactory() {
+            @Override
+            public Operator get(DriverContext driverContext) {
+                // The shard context is read from the driver context for the same reason the field extraction below reads it.
+                LookupDriverContext lookupDriverContext = (LookupDriverContext) driverContext;
+                EsPhysicalOperationProviders.ShardContext shard = lookupDriverContext.lookupShardContext().context();
+                // The value holds the fields the mapping gives, none of which is the key of a flattened field, the only child that
+                // reads with the query's configuration, which a lookup does not have.
+                NestedChildren.Factory children = names.isEmpty()
+                    ? null
+                    : NestedChildren.factory(
+                        new IndexedByShardIdFromSingleton<>(shard),
+                        path,
+                        names,
+                        types,
+                        Collections.nCopies(names.size(), null),
+                        plannerSettings,
+                        null
+                    );
+                return new NestedContainerPackOperator.Factory(docChannel, children, names, types).get(driverContext);
+            }
+
+            @Override
+            public String describe() {
+                return "NestedContainerPackOperator[columns=" + names.size() + "]";
+            }
+        }, source.layout().builder().append(parent).build());
+    }
+
+    private PhysicalOperation planValuesSourceReader(
         PlannerSettings plannerSettings,
         FieldExtractExec fieldExtractExec,
         PhysicalOperation source

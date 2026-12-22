@@ -172,9 +172,25 @@ public class IndexResolver {
         TransportVersion minimumVersion,
         ActionListener<IndexResolution> listener
     ) {
+        resolveLookupIndices(indexPattern, fieldNames, needsFieldSemantics, false, minimumVersion, listener);
+    }
+
+    /**
+     * Like {@link #resolveLookupIndices(String, Set, boolean, TransportVersion, ActionListener)}, also discovering the nested
+     * parents and their fields when {@code nestedScope}, as the main indices do: the value of the parent of a lookup index holds the
+     * nested objects of the matched lookup document, and {@code NESTED_EXPAND} and {@code NESTED_ANY} read them from it.
+     */
+    public void resolveLookupIndices(
+        String indexPattern,
+        Set<String> fieldNames,
+        boolean needsFieldSemantics,
+        boolean nestedScope,
+        TransportVersion minimumVersion,
+        ActionListener<IndexResolution> listener
+    ) {
         doResolveIndices(
-            createResolveFieldRequest(DEFAULT_OPTIONS, indexPattern, null, fieldNames, null, false, false, false, false),
-            false, /* lookup indices never read nested fields */
+            createResolveFieldRequest(DEFAULT_OPTIONS, indexPattern, null, fieldNames, null, false, nestedScope, false, false),
+            nestedScope,
             indexPattern,
             false, /* lookup indices should do not be empty */
             minimumVersion,

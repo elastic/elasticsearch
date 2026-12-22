@@ -161,11 +161,10 @@ public class AnalyzerNestedParentColumnTests extends AnalyzerTestCase {
         assertThat(columnsOfNulls(nestedAnalyzerWithoutValues().statement("FROM ne")), hasItems("items", "events"));
     }
 
-    public void testTheCollectionsOfAMergeOrALookupIndexAreColumnsOfNullsYet() {
+    public void testTheCollectionsOfAMergeAreColumnsOfNullsYet() {
         for (String query : List.of(
             "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | KEEP id, items",
-            "FROM (FROM ne), (FROM ne) | KEEP id, items",
-            "FROM ne_orders | LOOKUP JOIN ne_lookup ON id | KEEP id, items"
+            "FROM (FROM ne), (FROM ne) | KEEP id, items"
         )) {
             LogicalPlan plan = nestedAnalyzerWithValues().statement(query);
             assertThat(query, names(plan), equalTo(List.of("id", "items")));
@@ -830,7 +829,7 @@ public class AnalyzerNestedParentColumnTests extends AnalyzerTestCase {
     }
 
     /** An analyzer for a cluster with a node that cannot read the value of a nested parent, which is then a column of nulls. */
-    private static TestAnalyzer nestedAnalyzerWithoutValues() {
+    static TestAnalyzer nestedAnalyzerWithoutValues() {
         return nestedAnalyzer(TransportVersionUtils.getPreviousVersion(NestedEsField.ESQL_NESTED_CONTAINER));
     }
 
@@ -934,7 +933,7 @@ public class AnalyzerNestedParentColumnTests extends AnalyzerTestCase {
     }
 
     /** The names of the output columns of {@code plan} that are collection columns of nulls. */
-    private static List<String> columnsOfNulls(LogicalPlan plan) {
+    static List<String> columnsOfNulls(LogicalPlan plan) {
         return plan.output().stream().filter(a -> a.dataType() == DataType.NESTED && a.isAlwaysNull()).map(Attribute::name).toList();
     }
 

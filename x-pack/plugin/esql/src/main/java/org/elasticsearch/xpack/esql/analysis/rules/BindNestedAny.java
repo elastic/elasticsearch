@@ -181,9 +181,6 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
         if (mapped == null) {
             return null;
         }
-        if (NestedRowChecks.collectionOfALookupIndex(input, column)) {
-            throw lookupError(attribute, attribute.name());
-        }
         NestedScopeField scope = (NestedScopeField) mapped.withWidenedSmallNumeric();
         if (scope.leaf() instanceof UnsupportedEsField unsupported) {
             return new UnsupportedAttribute(attribute.source(), attribute.name(), unsupported);
@@ -236,9 +233,28 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
                 if (aggregate != null) {
                     throw error(any, "NESTED_ANY reads each row's nested documents, so it cannot follow [" + aggregate.sourceText() + "]");
                 }
-                return any.resolved() ? bind(any, input, context.configuration()) : any;
+                boolean readsValues = context.minimumVersion().supports(NestedEsField.ESQL_NESTED_CONTAINER);
+                return any.resolved() ? bind(any, input, readsValues, context.configuration()) : any;
             });
         });
+    }
+
+    /** The collection column whose nested objects {@code nested} reads, or {@code null} if no column of the input holds them. */
+    @Nullable
+    private static Attribute container(NestedAny nested, Reads reads, LogicalPlan input) {
+        if (nested.collection() instanceof Attribute argument) {
+            return argument;
+        }
+        for (Attribute child : reads.children().values()) {
+            String name = child.name();
+            for (int end = name.lastIndexOf('.'); end > 0; end = name.lastIndexOf('.', end - 1)) {
+                Attribute column = collectionColumn(name.substring(0, end), input.output(), Map.of());
+                if (column != null) {
+                    return column;
+                }
+            }
+        }
+        return null;
     }
 
     private static NestedAny find(LogicalPlan plan) {
@@ -254,7 +270,11 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
      * TODO: One path. The two still bind apart, see {@link #bindDataset} and {@link #checkSearchesChildren}, and
      * elastic/esql-planning#3239.
      */
-    private static Expression bind(NestedAny nested, LogicalPlan input, Configuration configuration) {
+    /**
+     * @param readsValues whether every node reads the value of a nested parent, so the nested objects of a {@code LOOKUP JOIN} index
+     *                    can be read from it
+     */
+    private static Expression bind(NestedAny nested, LogicalPlan input, boolean readsValues, Configuration configuration) {
         Expression body = nested.body();
         if (readsDataset(nested, input)) {
             return bindDataset(nested, input, configuration);
@@ -267,9 +287,34 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
         }
         rejectRuntimeFields(nested, reads, schema);
         Inputs inputs = inputs(nested, reads, schema);
-        checkSearchesChildren(nested, body);
+        Attribute read = container(nested, reads, input);
+        Attribute container = null;
+        if (read != null && NestedRowChecks.collectionOfALookupIndex(input, read)) {
+            if (readsValues == false) {
+                String named = nested.collection() instanceof Attribute argument
+                    ? argument.name()
+                    : reads.children().values().iterator().next().name();
+                throw lookupError(nested, named);
+            }
+            if (NestedRowChecks.mergeBelow(input) != null) {
+                throw error(nested, NestedRowChecks.afterAMerge(reads.path()));
+            }
+            checkSearchesNoLookupChildren(nested, body);
+            container = read;
+        } else {
+            checkSearchesChildren(nested, body);
+        }
         Expression bound = body.transformUp(Attribute.class, attribute -> inputs.replacement().getOrDefault(attribute.id(), attribute));
-        return new NestedPredicate(nested.source(), reads.path(), bound, inputs.channels(), inputs.relativePaths(), null, configuration);
+        return new NestedPredicate(
+            nested.source(),
+            reads.path(),
+            bound,
+            inputs.channels(),
+            inputs.relativePaths(),
+            null,
+            container,
+            configuration
+        );
     }
 
     /**
@@ -280,6 +325,20 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
      * path, whether a child can be searched is a question for the source of the {@link NestedAttribute}, see
      * elastic/esql-planning#3239.
      */
+    /** The nested objects of a lookup document are read from a value, which has no documents a full-text function could search. */
+    private static void checkSearchesNoLookupChildren(NestedAny nested, Expression body) {
+        body.forEachDown(SingleFieldFullTextFunction.class, function -> {
+            throw error(
+                nested,
+                "NESTED_ANY cannot search ["
+                    + function.field().sourceText()
+                    + "] of a LOOKUP JOIN index with ["
+                    + function.functionName()
+                    + "]: its nested objects are no documents of the index the query reads"
+            );
+        });
+    }
+
     private static void checkSearchesChildren(NestedAny nested, Expression body) {
         body.forEachDown(SingleFieldFullTextFunction.class, function -> {
             if (function.field() instanceof FieldAttribute child && child.field() instanceof NestedScopeField) {
@@ -430,9 +489,6 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
         Expression named = nested.collection();
         if (named == null) {
             return null;
-        }
-        if (named instanceof Attribute column && NestedRowChecks.collectionOfALookupIndex(input, column)) {
-            throw lookupError(nested, column.name());
         }
         IndexNestedAttribute collection = named instanceof Attribute column ? NestedRowChecks.collectionOfTheRows(input, column) : null;
         if (collection != null) {

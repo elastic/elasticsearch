@@ -301,6 +301,7 @@ public class Version implements VersionId<Version>, ToXContentFragment {
     public static final Version V_9_5_7 = new Version(9_05_07_99);
     public static final Version V_9_5_8 = new Version(9_05_08_99);
     public static final Version V_9_5_9 = new Version(9_05_09_99);
+    public static final Version V_9_5_10 = new Version(9_05_10_99);
     public static final Version V_9_6_0 = new Version(9_06_00_99);
     public static final Version V_9_6_1 = new Version(9_06_01_99);
     public static final Version CURRENT = V_9_6_1;

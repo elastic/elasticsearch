@@ -14,6 +14,7 @@ module org.elasticsearch.xcore {
     requires org.elasticsearch.sslconfig;
     requires org.elasticsearch.xcontent;
     requires org.apache.logging.log4j;
+    requires org.apache.lucene.analysis.common;
     requires org.apache.lucene.core;
     requires org.apache.lucene.join;
     requires unboundid.ldapsdk;
@@ -90,6 +91,7 @@ module org.elasticsearch.xcore {
     exports org.elasticsearch.xpack.core.inference;
     exports org.elasticsearch.xpack.core.logstash;
     exports org.elasticsearch.xpack.core.ml.action;
+    exports org.elasticsearch.xpack.core.ml.aggs.categorization;
     exports org.elasticsearch.xpack.core.ml.annotations;
     exports org.elasticsearch.xpack.core.ml.autoscaling;
     exports org.elasticsearch.xpack.core.ml.calendars;
@@ -121,6 +123,7 @@ module org.elasticsearch.xcore {
     exports org.elasticsearch.xpack.core.ml.inference.trainedmodel;
     exports org.elasticsearch.xpack.core.ml.inference.utils;
     exports org.elasticsearch.xpack.core.ml.inference;
+    exports org.elasticsearch.xpack.core.ml.job.categorization;
     exports org.elasticsearch.xpack.core.ml.job.config;
     exports org.elasticsearch.xpack.core.ml.job.groups;
     exports org.elasticsearch.xpack.core.ml.job.messages;

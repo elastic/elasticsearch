@@ -59,6 +59,7 @@ import java.util.ArrayList;
 import java.util.BitSet;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -5431,6 +5432,12 @@ public final class GlobExpander {
     }
 
     /**
+     * Bounds consecutive empty continuation pages per {@code maxKeys=1} probe so a provider that
+     * emits unbounded fresh tokens falls back to serial instead of growing memory or looping.
+     */
+    private static final int MAX_EMPTY_PROBE_PAGES = 64;
+
+    /**
      * Fetches the first key strictly after {@code bound} using {@code maxKeys=1}, following
      * continuation tokens across empty pages (for example, GCS filtering out an object equal to
      * its inclusive {@code startOffset}). Returns {@code null} when no key exists or aborted.
@@ -5446,6 +5453,8 @@ public final class GlobExpander {
         AtomicReference<Exception> failure
     ) throws IOException {
         String token = null;
+        Set<String> seenTokens = null;
+        int emptyPages = 0;
         while (true) {
             if (failure.get() != null || isCancelled.getAsBoolean()) {
                 failure.compareAndSet(null, new TaskCancelledException("listing cancelled"));
@@ -5462,8 +5471,15 @@ public final class GlobExpander {
             if (nextToken == null || nextToken.isEmpty()) {
                 return null;
             }
-            if (nextToken.equals(token)) {
+            if (seenTokens == null) {
+                seenTokens = new HashSet<>();
+            }
+            if (seenTokens.add(nextToken) == false) {
                 throw new KeyRangeUnsupportedException("Provider repeated continuation token during key-range probe");
+            }
+            emptyPages++;
+            if (emptyPages >= MAX_EMPTY_PROBE_PAGES) {
+                throw new KeyRangeUnsupportedException("Exceeded empty-page limit during key-range probe");
             }
             token = nextToken;
             PlanningCpuTracker.checkpointCurrentThread();

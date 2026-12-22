@@ -5,12 +5,12 @@
  * 2.0.
  */
 
-package org.elasticsearch.compute.operator;
+package org.elasticsearch.xpack.esql.action;
 
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.common.xcontent.ChunkedToXContent;
+import org.elasticsearch.compute.operator.DriverCompletionInfo;
 import org.elasticsearch.core.Nullable;
-import org.elasticsearch.xcontent.ToXContent;
 
 import java.util.List;
 
@@ -18,14 +18,13 @@ import java.util.List;
  * @param failedPeakMemoryBytes The most memory a failed query held at once on one of its nodes, as far as it is known. A
  *                              footer with {@code completionInfo} reports the peak from there.
  */
-// TODO: move to org.elasticsearch.xpack.esql.action next to StreamHeader. It is here because PageStreamPublisher stores it.
 public record StreamFooter(
     int status,
     long tookMillis,
     boolean isPartial,
     List<String> warnings,
     DriverCompletionInfo completionInfo,
-    @Nullable ToXContent clusters,
+    @Nullable EsqlExecutionInfo executionInfo,
     Exception error,
     @Nullable ChunkedToXContent profile,
     boolean complete,
@@ -33,7 +32,7 @@ public record StreamFooter(
 ) {
     /**
      * Turns a success footer into a failure footer for a stream that failed after the footer was published,
-     * keeping its timing, warnings, completion info, clusters and profile.
+     * keeping its timing, warnings, completion info, execution info and profile.
      */
     public StreamFooter withError(Exception e) {
         return new StreamFooter(
@@ -42,7 +41,7 @@ public record StreamFooter(
             isPartial,
             warnings,
             completionInfo,
-            clusters,
+            executionInfo,
             e,
             profile,
             false,

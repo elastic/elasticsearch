@@ -12,6 +12,7 @@ import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.index.IndexRequestBuilder;
 import org.elasticsearch.action.search.TransportSearchShardsAction;
 import org.elasticsearch.client.internal.Client;
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.search.SearchService;
@@ -59,17 +60,21 @@ public class CrossClusterQuerySnapshotIT extends AbstractCrossClusterTestCase {
     public void createIndices() {
         assumeTrue("needs the query snapshot", EsqlFlags.QUERY_SNAPSHOT_FEATURE_FLAG.isEnabled());
         for (String cluster : List.of(LOCAL_CLUSTER, REMOTE_CLUSTER_1)) {
-            Client client = client(cluster);
-            assertAcked(client.admin().indices().prepareCreate(INDEX).setSettings(indexSettings(1, 0)).setMapping("v", "type=long"));
-            List<IndexRequestBuilder> docs = new ArrayList<>();
-            for (int i = 0; i < DOCS; i++) {
-                docs.add(client.prepareIndex(INDEX).setSource("v", i));
-            }
-            for (IndexRequestBuilder doc : docs) {
-                doc.get();
-            }
-            client.admin().indices().prepareRefresh(INDEX).get();
+            createIndex(cluster);
         }
+    }
+
+    private void createIndex(String cluster) {
+        Client client = client(cluster);
+        assertAcked(client.admin().indices().prepareCreate(INDEX).setSettings(indexSettings(1, 0)).setMapping("v", "type=long"));
+        List<IndexRequestBuilder> docs = new ArrayList<>();
+        for (int i = 0; i < DOCS; i++) {
+            docs.add(client.prepareIndex(INDEX).setSource("v", i));
+        }
+        for (IndexRequestBuilder doc : docs) {
+            doc.get();
+        }
+        client.admin().indices().prepareRefresh(INDEX).get();
     }
 
     public void testInlineStatsOnARemoteClusterReadsOneVersion() {
@@ -159,6 +164,93 @@ public class CrossClusterQuerySnapshotIT extends AbstractCrossClusterTestCase {
         assertNoSnapshotLeft();
     }
 
+    /**
+     * A remote cluster that caps keep-alives below the one this cluster asks for is still read in full, with and without
+     * partial results. Every shard of the remote refuses the first open, which without partial results fails the query, and
+     * with them skips the remote.
+     */
+    public void testRemoteClusterWithALowerMaxKeepAlive() {
+        setKeepAlives(REMOTE_CLUSTER_1, "15s", "30s");
+        try {
+            assertReadInFull(List.of(REMOTE_CLUSTER_1));
+        } finally {
+            resetKeepAlives(REMOTE_CLUSTER_1);
+        }
+    }
+
+    /**
+     * Two remote clusters cap keep-alives below the one this cluster asks for, each at another value. The lower cap is
+     * {@code 20500ms}, which a refusal prints as {@code 20.5s}. Both remotes are read in full.
+     */
+    public void testRemoteClustersWithDifferentMaxKeepAlives() {
+        createIndex(REMOTE_CLUSTER_2);
+        setKeepAlives(REMOTE_CLUSTER_1, "15s", "30s");
+        setKeepAlives(REMOTE_CLUSTER_2, "10s", "20500ms");
+        try {
+            assertReadInFull(List.of(REMOTE_CLUSTER_1, REMOTE_CLUSTER_2));
+        } finally {
+            resetKeepAlives(REMOTE_CLUSTER_1);
+            resetKeepAlives(REMOTE_CLUSTER_2);
+        }
+    }
+
+    /**
+     * Runs an INLINE STATS on the local cluster and {@code remotes}, which reads them through a snapshot, with and without
+     * partial results. Expects every row of every cluster and no snapshot left.
+     */
+    private void assertReadInFull(List<String> remotes) {
+        StringBuilder from = new StringBuilder("FROM ").append(INDEX);
+        remotes.forEach(remote -> from.append(',').append(remote).append(':').append(INDEX));
+        long rows = (remotes.size() + 1L) * DOCS;
+        for (boolean allowPartialResults : new boolean[] { false, true }) {
+            EsqlQueryRequest request = EsqlQueryRequest.syncEsqlQueryRequest(
+                from + " | INLINE STATS c = COUNT(*) | STATS rows = COUNT(*), c = MAX(c)"
+            );
+            request.allowPartialResults(allowPartialResults);
+            request.includeCCSMetadata(true);
+            String reason = "allow_partial_results [" + allowPartialResults + "]";
+            try (var response = runQuery(request)) {
+                assertThat(reason, EsqlTestUtils.getValuesList(response).getFirst(), equalTo(List.of(rows, rows)));
+                assertFalse(reason, response.isPartial());
+                for (String remote : remotes) {
+                    assertThat(
+                        reason,
+                        response.getExecutionInfo().getCluster(remote).getStatus(),
+                        equalTo(EsqlExecutionInfo.Cluster.Status.SUCCESSFUL)
+                    );
+                }
+            }
+            assertNoSnapshotLeft();
+        }
+    }
+
+    private void setKeepAlives(String cluster, String defaultKeepAlive, String maxKeepAlive) {
+        updateClusterSettings(
+            cluster,
+            Settings.builder()
+                .put(SearchService.DEFAULT_KEEPALIVE_SETTING.getKey(), defaultKeepAlive)
+                .put(SearchService.MAX_KEEPALIVE_SETTING.getKey(), maxKeepAlive)
+        );
+    }
+
+    private void resetKeepAlives(String cluster) {
+        updateClusterSettings(
+            cluster,
+            Settings.builder()
+                .putNull(SearchService.DEFAULT_KEEPALIVE_SETTING.getKey())
+                .putNull(SearchService.MAX_KEEPALIVE_SETTING.getKey())
+        );
+    }
+
+    private void updateClusterSettings(String cluster, Settings.Builder settings) {
+        assertAcked(
+            client(cluster).admin()
+                .cluster()
+                .prepareUpdateSettings(TEST_REQUEST_TIMEOUT, TEST_REQUEST_TIMEOUT)
+                .setPersistentSettings(settings)
+        );
+    }
+
     private List<Object> values(String fromAndCommands) {
         try (var response = runQuery("FROM " + fromAndCommands, randomBoolean())) {
             return EsqlTestUtils.getValuesList(response).getFirst();
@@ -194,7 +286,7 @@ public class CrossClusterQuerySnapshotIT extends AbstractCrossClusterTestCase {
     private void assertNoSnapshotLeft() {
         try {
             assertBusy(() -> {
-                for (String cluster : List.of(LOCAL_CLUSTER, REMOTE_CLUSTER_1)) {
+                for (String cluster : List.of(LOCAL_CLUSTER, REMOTE_CLUSTER_1, REMOTE_CLUSTER_2)) {
                     for (SearchService searchService : cluster(cluster).getInstances(SearchService.class)) {
                         assertThat("the snapshot was freed on " + cluster, searchService.getActiveContexts(), equalTo(0));
                     }

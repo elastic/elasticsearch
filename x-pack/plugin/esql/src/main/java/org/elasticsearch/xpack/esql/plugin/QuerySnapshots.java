@@ -17,6 +17,7 @@ import org.elasticsearch.action.search.OpenPointInTimeResponse;
 import org.elasticsearch.action.search.RenewPointInTimeRequest;
 import org.elasticsearch.action.search.RenewPointInTimeResponse;
 import org.elasticsearch.action.search.SearchContextId;
+import org.elasticsearch.action.search.SearchPhaseExecutionException;
 import org.elasticsearch.action.search.SearchRequest;
 import org.elasticsearch.action.search.SearchResponse;
 import org.elasticsearch.action.search.ShardSearchFailure;
@@ -26,6 +27,7 @@ import org.elasticsearch.action.search.TransportRenewPointInTimeAction;
 import org.elasticsearch.action.support.ListenerTimeouts;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.client.internal.ParentTaskAssigningClient;
+import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
@@ -48,12 +50,17 @@ import org.elasticsearch.xpack.esql.plan.logical.join.SubPlanJoin;
 import org.elasticsearch.xpack.esql.planner.PlannerUtils;
 import org.elasticsearch.xpack.esql.session.Configuration;
 
+import java.math.BigDecimal;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Opens, renews and closes the snapshot of a query, see {@link QuerySnapshot}.
@@ -66,10 +73,41 @@ public final class QuerySnapshots {
      */
     static final TimeValue KEEP_ALIVE = TimeValue.timeValueMinutes(1);
 
+    /**
+     * The message of a shard that refuses a keep-alive above its {@link SearchService#MAX_KEEPALIVE_SETTING}, see
+     * {@link #refusedCap}.
+     */
+    private static final Pattern REFUSED_KEEP_ALIVE = Pattern.compile(
+        "is too large\\. It must be less than \\((\\d+(?:\\.\\d+)?)([a-z]+)\\)\\. This limit can be set by changing the \\["
+            + Pattern.quote(SearchService.MAX_KEEPALIVE_SETTING.getKey())
+            + "\\]"
+    );
+
+    /**
+     * The units {@link TimeValue#toString} prints.
+     */
+    private static final Map<String, TimeUnit> TIME_UNITS = Map.of(
+        "nanos",
+        TimeUnit.NANOSECONDS,
+        "micros",
+        TimeUnit.MICROSECONDS,
+        "ms",
+        TimeUnit.MILLISECONDS,
+        "s",
+        TimeUnit.SECONDS,
+        "m",
+        TimeUnit.MINUTES,
+        "h",
+        TimeUnit.HOURS,
+        "d",
+        TimeUnit.DAYS
+    );
+
     private QuerySnapshots() {}
 
     /**
-     * The keep-alive of the snapshot's readers, {@link #KEEP_ALIVE} unless the cluster caps keep-alives lower.
+     * The keep-alive the snapshot's readers first ask for, {@link #KEEP_ALIVE} unless this cluster caps keep-alives lower. A remote
+     * cluster that caps them lower still lowers it when the snapshot opens.
      */
     public static TimeValue keepAlive(ClusterSettings settings) {
         TimeValue max = settings.get(SearchService.MAX_KEEPALIVE_SETTING);
@@ -197,27 +235,129 @@ public final class QuerySnapshots {
     ) {
         Supplier<ThreadContext.StoredContext> owner = client.threadPool().getThreadContext().newRestorableContext(false);
         TaskId parent = new TaskId(localNodeId, task.getId());
-        new ParentTaskAssigningClient(client, parent).execute(
-            TransportOpenPointInTimeAction.TYPE,
-            request,
-            listener.delegateFailureAndWrap((l, response) -> {
-                SearchContextId id = SearchContextId.decode(registry, response.getPointInTimeId());
-                QuerySnapshot snapshot = new QuerySnapshot(response.getPointInTimeId(), id.shards(), skippedClusters(response), owner);
-                if (task.notifyIfCancelled(l)) {
-                    close(client, snapshot);
+        openWithinEveryCap(client, parent, owner, request, listener.delegateFailureAndWrap((l, response) -> {
+            SearchContextId id = SearchContextId.decode(registry, response.getPointInTimeId());
+            QuerySnapshot snapshot = new QuerySnapshot(response.getPointInTimeId(), id.shards(), skippedClusters(response), owner);
+            if (task.notifyIfCancelled(l)) {
+                close(client, snapshot);
+                return;
+            }
+            scheduleRenewal(
+                client,
+                taskManager,
+                task,
+                parent,
+                snapshot,
+                new RenewPointInTimeRequest(response.getPointInTimeId(), request.keepAlive())
+            );
+            l.onResponse(snapshot);
+        }));
+    }
+
+    /**
+     * Opens the point in time of {@code request}, and opens it again with a lower keep-alive while a shard refuses the one it
+     * asks for. The keep-alive comes from the settings of this cluster, but each shard checks it against the
+     * {@link SearchService#MAX_KEEPALIVE_SETTING} of its own cluster, and a remote cluster may cap it lower. One open may not
+     * show the lowest cap: without partial results, the first shard that refuses cancels the others. Each open asks for a lower
+     * keep-alive than the one before, so this ends. Lowers the keep-alive of {@code request}, which the renewals then use.
+     */
+    private static void openWithinEveryCap(
+        Client client,
+        TaskId parent,
+        Supplier<ThreadContext.StoredContext> owner,
+        OpenPointInTimeRequest request,
+        ActionListener<OpenPointInTimeResponse> listener
+    ) {
+        new ParentTaskAssigningClient(client, parent).execute(TransportOpenPointInTimeAction.TYPE, request, new ActionListener<>() {
+            @Override
+            public void onResponse(OpenPointInTimeResponse response) {
+                TimeValue cap = lowestRefusedCap(shardFailures(response), request.keepAlive());
+                if (cap == null) {
+                    listener.onResponse(response);
                     return;
                 }
-                scheduleRenewal(
-                    client,
-                    taskManager,
-                    task,
-                    parent,
-                    snapshot,
-                    new RenewPointInTimeRequest(response.getPointInTimeId(), request.keepAlive())
-                );
-                l.onResponse(snapshot);
-            })
-        );
+                // the shards that refused hold no reader, and reading without them would drop their rows
+                closePointInTime(client, owner, response.getPointInTimeId());
+                openAgain(client, parent, owner, request, cap, listener);
+            }
+
+            @Override
+            public void onFailure(Exception e) {
+                TimeValue cap = ExceptionsHelper.unwrap(e, SearchPhaseExecutionException.class) instanceof SearchPhaseExecutionException f
+                    ? lowestRefusedCap(f.shardFailures(), request.keepAlive())
+                    : null;
+                if (cap == null) {
+                    listener.onFailure(e);
+                    return;
+                }
+                // a failed open released the readers it opened
+                openAgain(client, parent, owner, request, cap, listener);
+            }
+        });
+    }
+
+    private static void openAgain(
+        Client client,
+        TaskId parent,
+        Supplier<ThreadContext.StoredContext> owner,
+        OpenPointInTimeRequest request,
+        TimeValue cap,
+        ActionListener<OpenPointInTimeResponse> listener
+    ) {
+        logger.debug("a shard refused the keep-alive [{}] of a query's snapshot, opening it again with [{}]", request.keepAlive(), cap);
+        try (ThreadContext.StoredContext ignored = owner.get()) {
+            openWithinEveryCap(client, parent, owner, request.keepAlive(cap), listener);
+        }
+    }
+
+    private static List<ShardSearchFailure> shardFailures(OpenPointInTimeResponse response) {
+        List<ShardSearchFailure> failures = new ArrayList<>();
+        SearchResponse.Clusters clusters = response.getClusters();
+        if (clusters != null) {
+            for (String alias : clusters.getClusterAliases()) {
+                failures.addAll(clusters.getCluster(alias).getFailures());
+            }
+        }
+        return failures;
+    }
+
+    /**
+     * The lowest cap below {@code keepAlive} that one of {@code failures} names because its shard refused {@code keepAlive},
+     * or {@code null} if none does. A cap below a millisecond lets no reader live, so it's left out.
+     */
+    @Nullable
+    static TimeValue lowestRefusedCap(List<ShardSearchFailure> failures, TimeValue keepAlive) {
+        TimeValue lowest = null;
+        for (ShardSearchFailure failure : failures) {
+            TimeValue cap = refusedCap(failure.getCause());
+            if (cap != null && cap.millis() > 0 && cap.compareTo(keepAlive) < 0 && (lowest == null || cap.compareTo(lowest) < 0)) {
+                lowest = cap;
+            }
+        }
+        return lowest;
+    }
+
+    /**
+     * The {@link SearchService#MAX_KEEPALIVE_SETTING} that {@code e} names if a shard refused a keep-alive above it, or
+     * {@code null}. {@link SearchService} names the cap only in its message, printed by {@link TimeValue#toString}. That
+     * truncates the cap to one decimal of its unit, so the value read is never above the cap.
+     */
+    @Nullable
+    static TimeValue refusedCap(Throwable e) {
+        Throwable cause = ExceptionsHelper.unwrapCause(e);
+        if (cause instanceof IllegalArgumentException == false || cause.getMessage() == null) {
+            return null;
+        }
+        Matcher matcher = REFUSED_KEEP_ALIVE.matcher(cause.getMessage());
+        if (matcher.find() == false) {
+            return null;
+        }
+        TimeUnit unit = TIME_UNITS.get(matcher.group(2));
+        if (unit == null) {
+            return null;
+        }
+        long nanos = new BigDecimal(matcher.group(1)).multiply(BigDecimal.valueOf(unit.toNanos(1))).longValue();
+        return TimeValue.timeValueMillis(TimeUnit.NANOSECONDS.toMillis(nanos));
     }
 
     private static Map<String, Exception> skippedClusters(OpenPointInTimeResponse response) {
@@ -296,10 +436,14 @@ public final class QuerySnapshots {
         if (snapshot.markClosed() == false) {
             return;
         }
-        try (ThreadContext.StoredContext ignored = snapshot.owner().get()) {
+        closePointInTime(client, snapshot.owner(), snapshot.pointInTimeId());
+    }
+
+    private static void closePointInTime(Client client, Supplier<ThreadContext.StoredContext> owner, BytesReference pointInTimeId) {
+        try (ThreadContext.StoredContext ignored = owner.get()) {
             client.execute(
                 TransportClosePointInTimeAction.TYPE,
-                new ClosePointInTimeRequest(snapshot.pointInTimeId()),
+                new ClosePointInTimeRequest(pointInTimeId),
                 ActionListener.wrap(r -> {}, e -> logger.debug("failed to close the point in time of a query's snapshot", e))
             );
         }

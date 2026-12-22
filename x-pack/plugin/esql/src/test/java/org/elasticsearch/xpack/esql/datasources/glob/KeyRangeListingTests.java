@@ -1040,6 +1040,62 @@ public class KeyRangeListingTests extends ESTestCase {
         assertThat("expected fallback to serial pagination", pageCalls.get(), greaterThan(2));
     }
 
+    public void testProbeEmptyPageLimitFallsBackToSerial() throws Exception {
+        String pattern = "s3://bucket/mlhd/*";
+        StoragePath storagePath = StoragePath.of(pattern);
+        InMemoryRangeStorageProvider provider = new InMemoryRangeStorageProvider("s3", "bucket", 200);
+        for (int i = 0; i < 1_000; i++) {
+            provider.put(String.format(Locale.ROOT, "mlhd/%04x-%04x.parquet", i / 256, i), 32L);
+        }
+
+        FileList serial = GlobExpander.expandGlob(pattern, provider, List.of(), Map.of(), 1_000_000, 100, 1_000_000);
+
+        AtomicInteger pageCalls = new AtomicInteger();
+        AtomicReference<String> cappedBound = new AtomicReference<>();
+        AtomicInteger cappedCalls = new AtomicInteger();
+        StorageProvider endlessEmptyProbe = new DelegatingStorageProvider() {
+            @Override
+            protected StorageProvider delegate() {
+                return provider;
+            }
+
+            @Override
+            public ListingPage listObjectsPage(StoragePath dir, String namePrefix, boolean recursive, @Nullable String token)
+                throws IOException {
+                pageCalls.incrementAndGet();
+                return super.listObjectsPage(dir, namePrefix, recursive, token);
+            }
+
+            @Override
+            public ListingPage listObjectsRangePage(
+                StoragePath dir,
+                String namePrefix,
+                boolean recursive,
+                String startAfter,
+                @Nullable String endInclusive,
+                int maxKeys,
+                @Nullable String token
+            ) throws IOException {
+                if (maxKeys == 1) {
+                    cappedBound.compareAndSet(null, startAfter);
+                    if (startAfter.equals(cappedBound.get())) {
+                        int call = cappedCalls.incrementAndGet();
+                        return new ListingPage(List.of(), "fresh-empty-token-" + call);
+                    }
+                }
+                return super.listObjectsRangePage(dir, namePrefix, recursive, startAfter, endInclusive, maxKeys, token);
+            }
+
+            @Override
+            public void close() {}
+        };
+
+        FileList fallback = runAsyncForPattern(pattern, storagePath, endlessEmptyProbe, 4, 4, 1_000_000, 1_000_000, () -> false);
+        assertExactFileListParity(serial, fallback);
+        assertEquals("expected exactly 64 range calls on capped probe bound", 64, cappedCalls.get());
+        assertThat("expected fallback to serial pagination", pageCalls.get(), greaterThan(2));
+    }
+
     private static void assertExactFileListParity(FileList expected, FileList actual) {
         assertEquals("file count mismatch", expected.fileCount(), actual.fileCount());
         assertEquals("FileSetFingerprint mismatch", expected.fileSetFingerprint(), actual.fileSetFingerprint());

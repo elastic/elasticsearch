@@ -66,11 +66,13 @@ tasks.register("generateDependenciesReport", ConcatFilesTask) {
   doFirst {
     // The view is lenient so projects without dependency info drop out: they either have no matching variant or only
     // variants that say nothing about the requested attributes (e.g. test cluster variants), which makes the selection
-    // ambiguous. A failure that involves the dependenciesInfoFiles variant itself, or any other kind of resolution
+    // ambiguous, or whose artifacts don't match the requested artifact type (e.g. directory artifacts of the archive
+    // projects). A failure that involves the dependenciesInfoFiles variant itself, or any other kind of resolution
     // failure, must not silently remove a project's rows from the report.
     def unexpected = dependencyInfoArtifacts.failures.findAll { failure ->
       String message = failure.cause?.message ?: failure.message
-      boolean noDependencyInfo = message.contains('No matching variant') || message.contains('cannot choose between') || message.contains('several available matching variants')
+      boolean noDependencyInfo = message.contains('No matching variant') || message.contains('cannot choose between') || message.contains('several available matching variants') ||
+        message.contains('match the consumer attributes')
       !noDependencyInfo || message.contains('dependenciesInfoFiles')
     }
     if (unexpected) {

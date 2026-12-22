@@ -28,6 +28,7 @@ import org.elasticsearch.test.InternalTestCluster;
 import org.elasticsearch.test.MockHttpTransport;
 import org.elasticsearch.test.NodeConfigurationSource;
 
+import java.io.Closeable;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -42,6 +43,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
@@ -49,6 +51,7 @@ import static org.elasticsearch.discovery.DiscoveryModule.DISCOVERY_SEED_PROVIDE
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertFileExists;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertFileNotExists;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.not;
 
 /**
@@ -245,6 +248,69 @@ public class InternalTestClusterTests extends ESTestCase {
         } finally {
             IOUtils.close(CloseableTestClusterWrapper.wrap(List.of(cluster0, cluster1)));
         }
+    }
+
+    /**
+     * The entitled paths of a node must stay until its cluster closes, even if the node stopped or restarted earlier, since the cluster
+     * can still wipe its data directories. They must all be released when the cluster closes, so they do not pile up over a test suite.
+     */
+    public void testEntitledNodePathsReleasedWhenClusterCloses() throws Exception {
+        AtomicInteger added = new AtomicInteger();
+        AtomicInteger released = new AtomicInteger();
+        InternalTestCluster.EntitledNodePathsProvider countingProvider = (settings, configPath) -> {
+            added.incrementAndGet();
+            Closeable delegate = TEST_ENTITLEMENTS.addEntitledNodePaths(settings, configPath);
+            return () -> {
+                released.incrementAndGet();
+                delegate.close();
+            };
+        };
+        NodeConfigurationSource nodeConfigurationSource = new NodeConfigurationSource() {
+            @Override
+            public Settings nodeSettings(int nodeOrdinal, Settings otherSettings) {
+                return Settings.builder()
+                    .put(NetworkModule.TRANSPORT_TYPE_KEY, getTestTransportType())
+                    .putList(DISCOVERY_SEED_PROVIDERS_SETTING.getKey(), "file")
+                    .putList(SettingsBasedSeedHostsProvider.DISCOVERY_SEED_HOSTS_SETTING.getKey())
+                    .build();
+            }
+
+            @Override
+            public Path nodeConfigPath(int nodeOrdinal) {
+                return null;
+            }
+        };
+        InternalTestCluster cluster = new InternalTestCluster(
+            randomLong(),
+            createTempDir(),
+            true,
+            true,
+            2,
+            2,
+            "entitled-paths",
+            nodeConfigurationSource,
+            0,
+            "test",
+            mockPlugins(),
+            Function.identity(),
+            countingProvider
+        );
+        try {
+            cluster.beforeTest(random());
+            int initialNodes = cluster.size(); // can include randomly added dedicated masters
+            assertThat(added.get(), equalTo(initialNodes));
+
+            cluster.startNode();
+            cluster.restartRandomDataNode(); // registers the paths of the recreated node again
+            assertThat(added.get(), equalTo(initialNodes + 2));
+            assertTrue(cluster.stopRandomDataNode());
+            cluster.beforeTest(random()); // wipes the data directory of the stopped node, may restart shared nodes
+            assertThat(added.get(), greaterThanOrEqualTo(initialNodes + 2));
+            assertThat("node paths released before the cluster closed", released.get(), equalTo(0));
+        } finally {
+            cluster.close();
+        }
+        assertThat(released.get(), equalTo(added.get()));
     }
 
     public void testDataFolderAssignmentAndCleaning() throws IOException, InterruptedException {

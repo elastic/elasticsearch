@@ -1,7 +1,7 @@
 {
   "indices.forcemerge": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-forcemerge",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-forcemerge",
       "description": "Force a merge"
     },
     "stability": "stable",

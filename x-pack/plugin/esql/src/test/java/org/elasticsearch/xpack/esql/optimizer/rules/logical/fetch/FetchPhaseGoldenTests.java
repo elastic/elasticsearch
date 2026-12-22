@@ -78,6 +78,32 @@ public class FetchPhaseGoldenTests extends GoldenTestCase {
         withoutFetchPhase(query, EsqlTestUtils.TEST_SEARCH_STATS).stages(FORK_STAGES).singleConcreteIndex().run();
     }
 
+    /**
+     * {@code FUSE} keeps the first {@code _doc} of each document instead of the {@code FIRST} of each column, and the
+     * fetch loads those columns for the ten documents of the cut after it, from the readers of the query's snapshot.
+     */
+    public void testFuse() {
+        assumeTrue("the fetch of a FUSE reads the query snapshot", EsqlFlags.QUERY_SNAPSHOT_FEATURE_FLAG.isEnabled());
+        String query = """
+            FROM employees METADATA _id, _index, _score
+            | FORK ( WHERE salary > 50000 | SORT hire_date DESC | LIMIT 20 )
+                   ( WHERE languages > 2 | SORT hire_date DESC | LIMIT 20 )
+            | FUSE
+            | SORT _score DESC
+            | LIMIT 10
+            | KEEP first_name, last_name, _score
+            """;
+        withFetchPhase(query, EsqlTestUtils.TEST_SEARCH_STATS).stages(FORK_STAGES)
+            .singleConcreteIndex()
+            .since(PlanFetch.SNAPSHOT_MINIMUM)
+            .run();
+        // the eager plan covers the versions the fetch plan covers. Below them, SUM plans another overflow mode.
+        withoutFetchPhase(query, EsqlTestUtils.TEST_SEARCH_STATS).stages(FORK_STAGES)
+            .singleConcreteIndex()
+            .since(PlanFetch.PLANNER_MINIMUM)
+            .run();
+    }
+
     /** The sort key crosses the exchange, the kept columns are fetched for the ten winners, the filter field stays local. */
     public void testTopN() {
         runBoth("""

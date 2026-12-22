@@ -1,7 +1,7 @@
 {
   "connector.sync_job_list": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-connector-sync-job-list",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-connector-sync-job-list",
       "description": "Get all connector sync jobs"
     },
     "stability": "beta",

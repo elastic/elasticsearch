@@ -15,11 +15,13 @@ import org.apache.hc.core5.http.nio.ssl.TlsStrategy;
 import org.apache.hc.core5.http2.HttpVersionPolicy;
 import org.apache.hc.core5.pool.PoolStats;
 import org.apache.hc.core5.util.Timeout;
+import org.apache.lucene.util.SetOnce;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.Releasables;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
@@ -92,6 +94,7 @@ public class HttpClientManager implements Closeable {
     private final PoolingAsyncClientConnectionManager connectionManager;
     private IdleConnectionEvictor connectionEvictor;
     private final HttpClient httpClient;
+    private final SetOnce<HttpConnectionPoolMetrics.PoolRegistration> poolMetricsRegistration = new SetOnce<>();
     private final AtomicBoolean isClosed = new AtomicBoolean(false);
 
     private volatile TimeValue evictionInterval;
@@ -162,7 +165,8 @@ public class HttpClientManager implements Closeable {
         this.httpClient = HttpClient.create(
             new HttpSettings(settings, clusterService),
             threadPool,
-            connectionManager,
+            // Wrapped so that the time each request waits for a pooled connection can be recorded
+            new LeaseTimingConnectionManager(connectionManager, this::recordLeaseTime),
             throttlerManager,
             circuitBreaker
         );
@@ -246,12 +250,38 @@ public class HttpClientManager implements Closeable {
         return connectionManager.getTotalStats();
     }
 
+    /**
+     * Starts reporting this manager's connection pool to telemetry, until the manager is closed. A manager that this is not
+     * called for reports nothing.
+     *
+     * @param poolName the name identifying this manager's connection pool in {@code poolMetrics}
+     */
+    public void reportPoolMetrics(HttpConnectionPoolMetrics poolMetrics, String poolName) {
+        poolMetricsRegistration.set(
+            poolMetrics.register(
+                poolName,
+                connectionManager::getTotalStats,
+                connectionManager::getMaxTotal,
+                connectionManager::getDefaultMaxPerRoute
+            )
+        );
+    }
+
+    private void recordLeaseTime(HttpConnectionPoolMetrics.LeaseOutcome outcome, long elapsedMillis) {
+        var registration = poolMetricsRegistration.get();
+        if (registration != null) {
+            registration.record(outcome, elapsedMillis);
+        }
+    }
+
     @Override
     public void close() throws IOException {
         // Make sure closing the client manager is idempotent
         if (isClosed.compareAndSet(false, true)) {
             httpClient.close();
             connectionEvictor.close();
+            // Stop the gauges from reading the closed pool
+            Releasables.close(poolMetricsRegistration.get());
         }
     }
 

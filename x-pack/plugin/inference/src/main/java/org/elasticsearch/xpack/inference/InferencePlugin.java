@@ -131,6 +131,7 @@ import org.elasticsearch.xpack.inference.common.oauth2.OAuth2ClusterSettings;
 import org.elasticsearch.xpack.inference.common.oauth2.OAuth2TokenCache;
 import org.elasticsearch.xpack.inference.common.oauth2.TokenCache;
 import org.elasticsearch.xpack.inference.external.http.HttpClientManager;
+import org.elasticsearch.xpack.inference.external.http.HttpConnectionPoolMetrics;
 import org.elasticsearch.xpack.inference.external.http.HttpSettings;
 import org.elasticsearch.xpack.inference.external.http.retry.RetrySettings;
 import org.elasticsearch.xpack.inference.external.http.sender.HttpRequestSender;
@@ -332,6 +333,7 @@ public class InferencePlugin extends Plugin
      *  (e.g. {@link org.elasticsearch.xpack.inference.external.http.sender.UnifiedChatInput} can allocate.
       */
     private final SetOnce<CircuitBreaker> inferenceCircuitBreaker = new SetOnce<>();
+    private final SetOnce<HttpConnectionPoolMetrics> httpConnectionPoolMetrics = new SetOnce<>();
 
     public InferencePlugin(Settings settings) {
         this.settings = settings;
@@ -508,6 +510,10 @@ public class InferencePlugin extends Plugin
         var meterRegistry = services.telemetryProvider().getMeterRegistry();
         var nodeAttributes = NodeTelemetryAttributes.from(Build.current(), settings);
         var inferenceStats = InferenceStats.create(meterRegistry, nodeAttributes);
+        var connectionPoolMetrics = new HttpConnectionPoolMetrics(meterRegistry, nodeAttributes.asMap());
+        httpConnectionPoolMetrics.set(connectionPoolMetrics);
+        httpClientManager.reportPoolMetrics(connectionPoolMetrics, HttpConnectionPoolMetrics.EXTERNAL_POOL);
+        elasticInferenceServiceHttpClientManager.reportPoolMetrics(connectionPoolMetrics, HttpConnectionPoolMetrics.EIS_POOL);
         var inferenceStatsBinding = new PluginComponentBinding<>(InferenceStats.class, inferenceStats);
 
         var factoryContext = new InferenceServiceExtension.InferenceServiceFactoryContext(
@@ -942,7 +948,9 @@ public class InferencePlugin extends Plugin
         var serviceComponentsRef = serviceComponents.get();
         var throttlerToClose = serviceComponentsRef != null ? serviceComponentsRef.throttlerManager() : null;
 
-        IOUtils.closeWhileHandlingException(inferenceServiceRegistry.get(), throttlerToClose);
+        // The services close the http client managers, which stops the connection pools from being reported. The pool metrics are
+        // closed after them to remove the gauges from the meter registry.
+        IOUtils.closeWhileHandlingException(inferenceServiceRegistry.get(), throttlerToClose, httpConnectionPoolMetrics.get());
     }
 
     @Override

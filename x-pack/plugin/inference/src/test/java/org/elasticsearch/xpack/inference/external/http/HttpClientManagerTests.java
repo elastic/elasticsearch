@@ -18,6 +18,11 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.ssl.SslConfiguration;
 import org.elasticsearch.common.util.concurrent.UncategorizedExecutionException;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.telemetry.InstrumentType;
+import org.elasticsearch.telemetry.Measurement;
+import org.elasticsearch.telemetry.MetricRecorder;
+import org.elasticsearch.telemetry.RecordingMeterRegistry;
+import org.elasticsearch.telemetry.metric.Instrument;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.http.MockResponse;
 import org.elasticsearch.test.http.MockWebServer;
@@ -38,8 +43,10 @@ import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
 import javax.net.ssl.SSLPeerUnverifiedException;
@@ -51,11 +58,15 @@ import static org.elasticsearch.xpack.inference.Utils.mockClusterService;
 import static org.elasticsearch.xpack.inference.Utils.mockClusterServiceEmpty;
 import static org.elasticsearch.xpack.inference.external.http.HttpClientTests.createHttpPost;
 import static org.elasticsearch.xpack.inference.services.elastic.ElasticInferenceServiceSettings.ELASTIC_INFERENCE_SERVICE_SSL_CONFIGURATION_PREFIX;
+import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
@@ -145,6 +156,123 @@ public class HttpClientManagerTests extends ESTestCase {
                 assertThat(exception.getCause().getCause(), instanceOf(SocketTimeoutException.class));
             }
         }
+    }
+
+    /**
+     * Given a pool that leases a single connection per host and a server that holds back its first response
+     * When a second request is sent while the first one is in flight
+     * Then the gauges report one leased connection and one pending request, and the lease time of the second request covers the
+     * time it queued for the connection.
+     *
+     * The standard MockWebServer cannot hold back a response and closes the connection after each one, so this uses a raw socket
+     * server that answers both requests on the same connection.
+     */
+    public void testReportsConnectionPoolMetrics() throws Exception {
+        var firstRequestReceived = new CountDownLatch(1);
+        var releaseFirstResponse = new CountDownLatch(1);
+        try (var server = new HttpClientTests.RawHttpServer((socket, serverDone) -> {
+            var okResponse = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".getBytes(StandardCharsets.US_ASCII);
+
+            HttpClientTests.drainHttpRequestHeaders(socket.getInputStream());
+            firstRequestReceived.countDown();
+            releaseFirstResponse.await(TEST_REQUEST_TIMEOUT.seconds(), TimeUnit.SECONDS);
+            socket.getOutputStream().write(okResponse);
+            socket.getOutputStream().flush();
+
+            HttpClientTests.drainHttpRequestHeaders(socket.getInputStream());
+            socket.getOutputStream().write(okResponse);
+            socket.getOutputStream().flush();
+
+            // keep the connection open so that it goes back to the pool
+            serverDone.await(TEST_REQUEST_TIMEOUT.seconds(), TimeUnit.SECONDS);
+        })) {
+            var meterRegistry = new RecordingMeterRegistry();
+            var recorder = meterRegistry.getRecorder();
+            var leasedAttributes = Map.<String, Object>of(
+                HttpConnectionPoolMetrics.POOL_ATTRIBUTE,
+                HttpConnectionPoolMetrics.EIS_POOL,
+                HttpConnectionPoolMetrics.LEASE_OUTCOME_ATTRIBUTE,
+                "leased"
+            );
+            var settings = Settings.builder()
+                .put(HttpClientManager.MAX_TOTAL_CONNECTIONS.getKey(), 5)
+                .put(HttpClientManager.MAX_ROUTE_CONNECTIONS.getKey(), 1)
+                .build();
+
+            try (
+                var poolMetrics = new HttpConnectionPoolMetrics(meterRegistry, Map.of());
+                var manager = HttpClientManager.create(
+                    settings,
+                    threadPool,
+                    mockClusterService(settings),
+                    mock(ThrottlerManager.class),
+                    new TestCircuitBreaker()
+                )
+            ) {
+                manager.reportPoolMetrics(poolMetrics, HttpConnectionPoolMetrics.EIS_POOL);
+                manager.start();
+
+                PlainActionFuture<HttpResult> firstListener = new PlainActionFuture<>();
+                manager.getHttpClient().send(createHttpPost(server.port(), "a", "b"), HttpClientContext.create(), firstListener);
+                assertTrue(firstRequestReceived.await(TEST_REQUEST_TIMEOUT.seconds(), TimeUnit.SECONDS));
+
+                PlainActionFuture<HttpResult> secondListener = new PlainActionFuture<>();
+                manager.getHttpClient().send(createHttpPost(server.port(), "a", "b"), HttpClientContext.create(), secondListener);
+                assertBusy(() -> assertThat(manager.getPoolStats().getPending(), equalTo(1)));
+                // the second request is waiting for the connection since before this point
+                long queuedSinceNanos = System.nanoTime();
+
+                recorder.collect();
+                assertGauge(recorder, HttpConnectionPoolMetrics.LEASED_CONNECTIONS, 1);
+                assertGauge(recorder, HttpConnectionPoolMetrics.PENDING_CONNECTIONS, 1);
+                assertGauge(recorder, HttpConnectionPoolMetrics.AVAILABLE_CONNECTIONS, 0);
+                assertGauge(recorder, HttpConnectionPoolMetrics.MAX_TOTAL_CONNECTIONS, 5);
+                assertGauge(recorder, HttpConnectionPoolMetrics.MAX_ROUTE_CONNECTIONS, 1);
+
+                // Not waiting for a condition: this only makes the queuing time long enough to tell it apart from no wait at all
+                safeSleep(50);
+                long minimumQueuedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - queuedSinceNanos);
+                releaseFirstResponse.countDown();
+
+                assertThat(firstListener.actionGet(TIMEOUT).response().getCode(), equalTo(200));
+                assertThat(secondListener.actionGet(TIMEOUT).response().getCode(), equalTo(200));
+
+                var leaseTimes = recorder.getMeasurements(InstrumentType.LONG_HISTOGRAM, HttpConnectionPoolMetrics.LEASE_TIME);
+                assertThat(leaseTimes, hasSize(2));
+                assertThat(leaseTimes.get(0).attributes(), equalTo(leasedAttributes));
+                assertThat(leaseTimes.get(1).attributes(), equalTo(leasedAttributes));
+                // the first request got its connection right away, the second one had to wait for the first to finish
+                assertThat(leaseTimes.get(0).getLong(), lessThan(minimumQueuedMillis));
+                assertThat(leaseTimes.get(1).getLong(), greaterThanOrEqualTo(minimumQueuedMillis));
+
+                // the connection is returned to the pool shortly after the response was delivered
+                assertBusy(() -> {
+                    recorder.resetCalls();
+                    recorder.collect();
+                    assertGauge(recorder, HttpConnectionPoolMetrics.LEASED_CONNECTIONS, 0);
+                    assertGauge(recorder, HttpConnectionPoolMetrics.PENDING_CONNECTIONS, 0);
+                    assertGauge(recorder, HttpConnectionPoolMetrics.AVAILABLE_CONNECTIONS, 1);
+                });
+
+                // a closed manager no longer reports its pool
+                manager.close();
+                recorder.resetCalls();
+                recorder.collect();
+                assertThat(
+                    recorder.getMeasurements(InstrumentType.LONG_ASYNC_GAUGE, HttpConnectionPoolMetrics.LEASED_CONNECTIONS),
+                    empty()
+                );
+            }
+        }
+    }
+
+    private static void assertGauge(MetricRecorder<Instrument> recorder, String name, long expected) {
+        var attributes = Map.<String, Object>of(HttpConnectionPoolMetrics.POOL_ATTRIBUTE, HttpConnectionPoolMetrics.EIS_POOL);
+        assertThat(
+            name,
+            recorder.getMeasurements(InstrumentType.LONG_ASYNC_GAUGE, name),
+            contains(new Measurement(expected, attributes, false))
+        );
     }
 
     public void testCreateWithSslServiceSendsRequestOverHttps() throws Exception {

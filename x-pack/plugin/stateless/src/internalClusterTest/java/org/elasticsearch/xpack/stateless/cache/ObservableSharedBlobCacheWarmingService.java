@@ -156,7 +156,7 @@ public class ObservableSharedBlobCacheWarmingService extends SharedBlobCacheWarm
         WarmingRatioProvider warmingRatioProvider,
         @Nullable Map<BccBlob, WarmTarget> endTargetsToWarm,
         Runnable onShardOpenReady,
-        SubscribableListener<Map<String, Object>> warmDurationAttributes,
+        SubscribableListener<SearchRecoveryMetricAttributes> warmDurationAttributes,
         BooleanSupplier recoveryCancelled,
         ActionListener<Void> fullWarmingListener
     ) {
@@ -242,7 +242,7 @@ public class ObservableSharedBlobCacheWarmingService extends SharedBlobCacheWarm
                 warmingRatioProvider,
                 endTargetsToWarm,
                 () -> {},
-                SubscribableListener.newSucceeded(Map.of()),
+                SubscribableListener.newSucceeded(SearchRecoveryMetricAttributes.noWait(TimeoutContext.SKIP, 0L)),
                 recoveryCancelled::get,
                 recoveryWaitService.registerRecoveryWait(
                     new SearchRecoveryTimeout(TimeValue.timeValueMinutes(1), TimeoutContext.RESHARD_SPLIT_TARGET),

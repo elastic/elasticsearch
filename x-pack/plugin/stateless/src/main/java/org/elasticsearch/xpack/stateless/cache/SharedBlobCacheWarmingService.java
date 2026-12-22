@@ -932,7 +932,7 @@ public class SharedBlobCacheWarmingService {
             assert endTargetsToWarm != null;
             final var shardOpenReady = new SubscribableListener<Void>();
             final var fullWarmingDone = new SubscribableListener<Void>();
-            final var metricAttributes = new SubscribableListener<Map<String, Object>>();
+            final var metricAttributes = new SubscribableListener<SearchRecoveryMetricAttributes>();
             // Set when the recovery's wait on this warming ends because the recovery was cancelled: the recovery fails right after, so
             // the warming that the wait covered stops early instead of reading from the object store for nothing.
             final var recoveryCancelled = new AtomicBoolean();
@@ -966,7 +966,7 @@ public class SharedBlobCacheWarmingService {
                 )
             );
         } else {
-            final var metricAttributes = SearchRecoveryMetricAttributes.noWaitAsMap(
+            final var metricAttributes = SearchRecoveryMetricAttributes.noWait(
                 plan.timeoutContext(),
                 directory.estimateDataSetSizeInBytes()
             );
@@ -999,12 +999,12 @@ public class SharedBlobCacheWarmingService {
         WarmingRatioProvider warmingRatioProvider,
         @Nullable Map<BccBlob, WarmTarget> endTargetsToWarm,
         Runnable onShardOpenReady,
-        SubscribableListener<Map<String, Object>> warmDurationAttributes,
+        SubscribableListener<SearchRecoveryMetricAttributes> warmDurationAttributes,
         BooleanSupplier recoveryCancelled,
         ActionListener<Void> fullWarmingListener
     ) {
-        final var timedFullWarmingListener = timeSearchRecoveryWarming(
-            threadPool.relativeTimeInMillis(),
+        final var timedFullWarmingListener = searchRecoveryMetrics.recordWarmDurationOnCompletion(
+            threadPool::relativeTimeInMillis,
             warmDurationAttributes,
             fullWarmingListener
         );
@@ -1031,23 +1031,6 @@ public class SharedBlobCacheWarmingService {
                 refs.acquire()
             );
         }
-    }
-
-    /**
-     * Wraps {@code listener} (the one passed to {@link #warmSearchCacheAndTimeIt}) so that
-     * {@link SearchRecoveryMetrics#WARM_DURATION_METRIC} records how long warming took, irrespective of whether recovery itself resumed
-     * earlier due to a timeout. Recording waits for {@code attributes}, because the timeout may still win the recovery wait after warming
-     * completed.
-     */
-    private ActionListener<Void> timeSearchRecoveryWarming(
-        long startedMillis,
-        SubscribableListener<Map<String, Object>> attributes,
-        ActionListener<Void> listener
-    ) {
-        return ActionListener.runBefore(listener, () -> {
-            final double durationSeconds = (threadPool.relativeTimeInMillis() - startedMillis) / 1000.0;
-            attributes.andThenAccept(attributesMap -> searchRecoveryMetrics.recordWarmDuration(durationSeconds, attributesMap));
-        });
     }
 
     protected void warmCacheForShardOpen(

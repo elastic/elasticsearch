@@ -37,9 +37,9 @@ public record SearchRecoveryMetricAttributes(SearchRecoveryWaitOutcome outcome, 
     private static final long SHARD_SIZE_10GIB = ByteSizeUnit.GB.toBytes(10);
     private static final long SHARD_SIZE_50GIB = ByteSizeUnit.GB.toBytes(50);
 
-    /// The attributes of a search recovery that does not wait for warming, as the map that the metrics are recorded with.
-    static Map<String, Object> noWaitAsMap(TimeoutContext context, long dataSetSizeInBytes) {
-        return new SearchRecoveryMetricAttributes(SearchRecoveryWaitOutcome.NO_WAIT, context, shardSizeBucket(dataSetSizeInBytes)).toMap();
+    /// The attributes of a search recovery that does not wait for warming.
+    static SearchRecoveryMetricAttributes noWait(TimeoutContext context, long dataSetSizeInBytes) {
+        return new SearchRecoveryMetricAttributes(SearchRecoveryWaitOutcome.NO_WAIT, context, shardSizeBucket(dataSetSizeInBytes));
     }
 
     /// Buckets the data set size of a shard, rather than reporting it as is, to keep the number of distinct attribute values small.

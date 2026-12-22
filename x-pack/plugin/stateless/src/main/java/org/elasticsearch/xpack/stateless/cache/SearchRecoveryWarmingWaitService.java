@@ -24,7 +24,6 @@ import org.elasticsearch.threadpool.Scheduler;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.stateless.lucene.BlobStoreCacheDirectory;
 
-import java.util.Map;
 import java.util.concurrent.ConcurrentMap;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
@@ -90,7 +89,7 @@ public final class SearchRecoveryWarmingWaitService {
         IndexShard shard,
         BlobStoreCacheDirectory directory,
         long bytesToWarm,
-        ActionListener<Map<String, Object>> metricAttributesListener,
+        ActionListener<SearchRecoveryMetricAttributes> metricAttributesListener,
         Runnable onRecoveryCancelled,
         ActionListener<Void> resumeRecoveryListener
     ) {
@@ -125,7 +124,7 @@ public final class SearchRecoveryWarmingWaitService {
         final Consumer<SearchRecoveryWaitOutcome> endWait = outcome -> recoveryWait.onResponse(timeoutTask.waitResult(outcome, null));
         shardsAwaitingRecoveryWarming.put(shard, endWait);
         recoveryWait.addListener(ActionListener.running(() -> shardsAwaitingRecoveryWarming.remove(shard, endWait)));
-        recoveryWait.addListener(metricAttributesListener.map(result -> result.metricAttributes().toMap()));
+        recoveryWait.addListener(metricAttributesListener.map(SearchRecoveryWaitResult::metricAttributes));
         recoveryWait.addListener(ActionListener.wrap(result -> {
             if (result.metricAttributes().outcome() == SearchRecoveryWaitOutcome.RECOVERY_CANCELLED) {
                 onRecoveryCancelled.run();

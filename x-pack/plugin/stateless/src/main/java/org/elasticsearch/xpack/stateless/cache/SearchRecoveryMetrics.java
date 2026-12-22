@@ -7,10 +7,12 @@
 
 package org.elasticsearch.xpack.stateless.cache;
 
+import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.telemetry.metric.DoubleHistogram;
 import org.elasticsearch.telemetry.metric.MeterRegistry;
 
-import java.util.Map;
+import java.util.function.LongSupplier;
 
 /// Metrics describing how a search shard recovery relates to the cache warming it triggers.
 public record SearchRecoveryMetrics(DoubleHistogram waitDurationHistogram, DoubleHistogram warmDurationHistogram) {
@@ -50,12 +52,34 @@ public record SearchRecoveryMetrics(DoubleHistogram waitDurationHistogram, Doubl
     }
 
     /// Records a search recovery that did not wait for warming, so its wait lasted no time.
-    void recordNoWait(Map<String, Object> attributes) {
-        waitDurationHistogram.record(0.0, attributes);
+    void recordNoWait(SearchRecoveryMetricAttributes attributes) {
+        waitDurationHistogram.record(0.0, attributes.toMap());
     }
 
-    /// Records that warming took `durationSeconds`.
-    void recordWarmDuration(double durationSeconds, Map<String, Object> attributes) {
-        warmDurationHistogram.record(durationSeconds, attributes);
+    /// Records that warming took from `startedMillis` until `endedMillis` (on the thread pool's relative clock).
+    void recordWarmDuration(long startedMillis, long endedMillis, SearchRecoveryMetricAttributes attributes) {
+        warmDurationHistogram.record((endedMillis - startedMillis) / 1000.0, attributes.toMap());
+    }
+
+    /// Wraps `listener` (the one passed to [SharedBlobCacheWarmingService#warmSearchCacheAndTimeIt]) so that [#WARM_DURATION_METRIC]
+    /// records how long warming took, measured from this call (warming starts right after it) until `listener` completes, irrespective of
+    /// whether recovery itself resumed earlier due to a timeout.
+    ///
+    /// The metric is broken down by the attributes of the recovery wait, which are only known once the wait has ended. That may be after
+    /// warming completed, because the timeout may still win the wait, so recording waits for `metricAttributesListener`. The end time is
+    /// still read when `listener` completes, so that waiting for the attributes does not lengthen the recorded duration.
+    ///
+    /// @param relativeTimeInMillis the thread pool's relative clock
+    /// @param metricAttributesListener completed with the metric attributes of the recovery wait
+    ActionListener<Void> recordWarmDurationOnCompletion(
+        LongSupplier relativeTimeInMillis,
+        SubscribableListener<SearchRecoveryMetricAttributes> metricAttributesListener,
+        ActionListener<Void> listener
+    ) {
+        final long startedMillis = relativeTimeInMillis.getAsLong();
+        return ActionListener.runBefore(listener, () -> {
+            final long endedMillis = relativeTimeInMillis.getAsLong();
+            metricAttributesListener.andThenAccept(attributes -> recordWarmDuration(startedMillis, endedMillis, attributes));
+        });
     }
 }

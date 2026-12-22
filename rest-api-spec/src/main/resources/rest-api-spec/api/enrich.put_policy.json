@@ -1,7 +1,7 @@
 {
   "enrich.put_policy": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-enrich-put-policy",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-enrich-put-policy",
       "description": "Create an enrich policy"
     },
     "stability": "stable",

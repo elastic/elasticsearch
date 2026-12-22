@@ -17,7 +17,8 @@ import org.elasticsearch.xcontent.XContentString;
  * wherever the object goes: to a column for each field, or into the payload of one object.
  *
  * <p>A field is written at most once for an object. A field that is not written is absent from it. The fields that one
- * sink is given are those of one field type, as their {@link ObjectField#id() ids} tell them apart.
+ * sink is given are those of one field type, as their {@link ObjectField#id() ids} tell them apart: the fields of the objects
+ * within the object have ids of their own.
  */
 public interface ObjectFieldSink {
 
@@ -37,4 +38,14 @@ public interface ObjectFieldSink {
      * values are copied, so the caller may reuse the array.
      */
     void doubleArrayField(ObjectField field, long[] rawBits, int count);
+
+    /**
+     * Starts the object that is the field {@code field}: the fields that are written until {@link #endObject()} are those whose
+     * {@link ObjectField#parent() parent} it is. An object that no field is written to is absent, or empty, depending on the
+     * sink.
+     */
+    void startObject(ObjectField field);
+
+    /** Ends the object that the last {@link #startObject} without an end started. */
+    void endObject();
 }

@@ -811,7 +811,7 @@ public class LongLongSwissHash extends SwissHash implements LongLongHashTable, P
 
     @Override
     public long ramBytesUsed() {
-        return BASE_RAM_BYTES_USED + (smallCore != null ? smallCore.ramBytesUsed() : bigCore.ramBytesUsed());
+        return BASE_RAM_BYTES_USED + usedBytesByKeyPages + (smallCore != null ? smallCore.ramBytesUsed() : bigCore.ramBytesUsed());
     }
 
     static final class LongLongPartitionedHashKeys implements PartitionedHashKeys {

@@ -65,7 +65,8 @@ public class ResolveIndexResponseTests extends AbstractXContentSerializingTestCa
             dataStreams.add(createTestResolvedDataStreamInstance());
         }
 
-        return new Response(indices, aliases, dataStreams);
+        List<String> skippedClusters = randomList(0, 3, () -> randomAlphaOfLength(6));
+        return new Response(indices, aliases, dataStreams, null, skippedClusters);
     }
 
     @Override
@@ -119,7 +120,13 @@ public class ResolveIndexResponseTests extends AbstractXContentSerializingTestCa
     @SuppressWarnings("unchecked")
     private static final ConstructingObjectParser<Response, Void> RESPONSE_PARSER = new ConstructingObjectParser<>(
         "resolve_index_response",
-        args -> new Response((List<ResolvedIndex>) args[0], (List<ResolvedAlias>) args[1], (List<ResolvedDataStream>) args[2])
+        args -> new Response(
+            (List<ResolvedIndex>) args[0],
+            (List<ResolvedAlias>) args[1],
+            (List<ResolvedDataStream>) args[2],
+            null,
+            args[3] == null ? List.of() : (List<String>) args[3]
+        )
     );
     @SuppressWarnings("unchecked")
     private static final ConstructingObjectParser<ResolvedAlias, Void> ALIAS_PARSER = new ConstructingObjectParser<>(
@@ -147,6 +154,7 @@ public class ResolveIndexResponseTests extends AbstractXContentSerializingTestCa
             (p, c) -> dataStreamFromXContent(p),
             DATA_STREAMS_FIELD
         );
+        RESPONSE_PARSER.declareStringArray(ConstructingObjectParser.optionalConstructorArg(), Response.SKIPPED_CLUSTERS_FIELD);
         DATA_STREAM_PARSER.declareString(ConstructingObjectParser.constructorArg(), NAME_FIELD);
         DATA_STREAM_PARSER.declareStringArray(ConstructingObjectParser.constructorArg(), BACKING_INDICES_FIELD);
         DATA_STREAM_PARSER.declareString(ConstructingObjectParser.constructorArg(), TIMESTAMP_FIELD);

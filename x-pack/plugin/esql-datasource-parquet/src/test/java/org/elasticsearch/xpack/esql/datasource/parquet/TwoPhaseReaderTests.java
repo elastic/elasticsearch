@@ -4673,7 +4673,8 @@ public class TwoPhaseReaderTests extends ESTestCase {
         );
         try {
             assertEquals(0L, iterRef.get().rowGroupsWithTrivialFilter());
-            assertEquals(rowCount, pages.stream().mapToInt(Page::getPositionCount).sum());
+            // ts >= baseMillis is YES and ts is null-filled for this drifted file, so SQL NULL >= x = UNKNOWN drops all rows.
+            assertEquals(0, pages.stream().mapToInt(Page::getPositionCount).sum());
             assertFalse(warnings.isEmpty());
         } finally {
             pages.forEach(Page::releaseBlocks);
@@ -5089,7 +5090,7 @@ public class TwoPhaseReaderTests extends ESTestCase {
             null,
             FoldContext.small(),
             null,
-            new ExternalOptimizerContext(registry)
+            new ExternalOptimizerContext(registry, false)
         );
         ExternalSourceExec sourceExec = new ExternalSourceExec(
             Source.EMPTY,
@@ -5102,8 +5103,8 @@ public class TwoPhaseReaderTests extends ESTestCase {
             null
         );
         PhysicalPlan pushedPlan = new PushFiltersToSource().apply(new FilterExec(Source.EMPTY, sourceExec, filter), optCtx);
-        assertTrue("RECHECK IN must retain FilterExec", pushedPlan instanceof FilterExec);
-        ExternalSourceExec plannedSource = (ExternalSourceExec) ((FilterExec) pushedPlan).child();
+        assertTrue("YES IN must drop FilterExec", pushedPlan instanceof ExternalSourceExec);
+        ExternalSourceExec plannedSource = (ExternalSourceExec) pushedPlan;
         List<String> plannedColumns = plannedSource.output().stream().map(Attribute::name).toList();
         assertEquals(List.of("code", "payload"), plannedColumns);
 

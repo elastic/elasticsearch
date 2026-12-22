@@ -33,10 +33,8 @@ import org.elasticsearch.index.merge.OnGoingMerge;
 import org.elasticsearch.index.shard.ShardId;
 
 import java.io.IOException;
-import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
-import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.PriorityQueue;
@@ -802,25 +800,36 @@ public class ThreadPoolMergeScheduler extends MergeScheduler implements Elastics
     /// throttling lock and, for some engines, the monitor of this scheduler (see [#checkMergeTaskThrottling()]). Taking the monitor first
     /// would invert that lock order. Only removing tasks from the backlog needs the monitor. No other thread can run or abort a task that
     /// was removed from the backlog or from the queue.
+    ///
+    /// The merge tasks are removed and aborted one at a time. A merge can fail with a tragic event while this runs, which aborts the
+    /// merge tasks that are still in the backlog and in the queue, and then closes the IndexWriter. Aborting a merge after that can also
+    /// close the IndexWriter, on this thread, which waits for every merge pulled from it to be done. So this thread must not hold other
+    /// merge tasks that it removed but did not abort yet, or closing would wait for them forever.
     private void abortNonRunningMerges() {
-        final List<MergeTask> backlogged = new ArrayList<>();
-        synchronized (this) {
-            MergeTask mergeTask;
-            while ((mergeTask = backloggedMergeTasks.poll()) != null) {
-                backlogged.add(mergeTask);
+        while (true) {
+            final MergeTask mergeTask;
+            synchronized (this) {
+                mergeTask = backloggedMergeTasks.poll();
+            }
+            if (mergeTask == null) {
+                break;
+            }
+            try {
+                threadPoolMergeExecutorService.abortBackloggedMergeTask(mergeTask);
+            } catch (Exception e) {
+                assert false : e;
+                logger.warn("exception when aborting backlogged merge task", e);
             }
         }
-        try {
-            threadPoolMergeExecutorService.abortBackloggedMergeTasks(backlogged);
-        } catch (Exception e) {
-            assert false : e;
-            logger.warn("exception when aborting backlogged merge tasks", e);
-        }
-        try {
-            threadPoolMergeExecutorService.abortQueuedMergeTasks(mergeTask -> mergeTask.owner == this);
-        } catch (Exception e) {
-            assert false : e;
-            logger.warn("exception when aborting queued merge tasks", e);
+        while (true) {
+            try {
+                if (threadPoolMergeExecutorService.abortQueuedMergeTask(mergeTask -> mergeTask.owner == this) == false) {
+                    break;
+                }
+            } catch (Exception e) {
+                assert false : e;
+                logger.warn("exception when aborting queued merge task", e);
+            }
         }
     }
 

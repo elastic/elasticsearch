@@ -52,6 +52,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.hamcrest.Matchers.contains;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.instanceOf;
@@ -1331,6 +1332,71 @@ public class ThreadPoolMergeSchedulerTests extends ESTestCase {
                 assertTrue(executor.allDone());
             });
         }
+    }
+
+    /// A merge of the shard can fail while pending merges are being aborted. The failure is a tragic event, which first aborts the merges
+    /// that the scheduler still has, and then closes the IndexWriter. Closing waits for every merge that was pulled from the IndexWriter
+    /// to be done. The IndexWriter can be closed by the thread that aborts pending merges, if it aborts a merge after the tragic event.
+    /// That thread must then not hold merges that are not done, or closing waits for them forever.
+    public void testAbortPendingMerges_holdsNoOtherMergesWhenTragicEventClosesWriter() throws Exception {
+        final var taskQueue = new DeterministicTaskQueue();
+        final var executor = newExecutor(taskQueue);
+        final var scheduler = newScheduler(
+            executor,
+            Settings.builder()
+                .put(MergeSchedulerConfig.MAX_THREAD_COUNT_SETTING.getKey(), 1)
+                .put(MergeSchedulerConfig.MAX_MERGE_COUNT_SETTING.getKey(), 100)
+                .build(),
+            MergeMetrics.NOOP
+        );
+
+        final var running = new TestMerge();
+        assertThat(
+            scheduler.schedule(scheduler.newMergeTask(running.source, running.oneMerge, MergeTrigger.SEGMENT_FLUSH)),
+            is(Schedule.RUN)
+        );
+        // the pending merges are either backlogged, as one merge already runs, or queued in the executor, as the task queue does not
+        // run anything
+        final boolean backlogged = randomBoolean();
+        final List<TestMerge> pending = new ArrayList<>();
+        for (int i = 0; i < randomIntBetween(2, 4); i++) {
+            final var merge = new TestMerge();
+            if (backlogged) {
+                assertThat(
+                    scheduler.schedule(scheduler.newMergeTask(merge.source, merge.oneMerge, MergeTrigger.SEGMENT_FLUSH)),
+                    is(Schedule.BACKLOG)
+                );
+            } else {
+                scheduler.merge(merge.source, MergeTrigger.SEGMENT_FLUSH);
+            }
+            pending.add(merge);
+        }
+
+        final List<OneMerge> done = Collections.synchronizedList(new ArrayList<>());
+        final var tragicEventHappened = new AtomicBoolean();
+        final var notDoneWhenWriterCloses = new AtomicReference<List<OneMerge>>();
+        for (var merge : pending) {
+            doAnswer(invocation -> {
+                if (tragicEventHappened.compareAndSet(false, true)) {
+                    // the running merge fails on its own thread, just before this merge is aborted
+                    final var mergeThread = new Thread(() -> scheduler.onTragicEvent(new IOException("simulated merge failure")));
+                    mergeThread.start();
+                    mergeThread.join();
+                    // this abort sees the tragic event, and closes the IndexWriter, which waits for the other pending merges
+                    notDoneWhenWriterCloses.set(
+                        pending.stream().map(m -> m.oneMerge).filter(m -> m != merge.oneMerge && done.contains(m) == false).toList()
+                    );
+                }
+                done.add(merge.oneMerge);
+                return null;
+            }).when(merge.source).merge(merge.oneMerge);
+        }
+
+        scheduler.abortPendingMerges();
+
+        assertTrue(tragicEventHappened.get());
+        assertThat("merges that closing the IndexWriter would wait for forever", notDoneWhenWriterCloses.get(), empty());
+        assertThat(done.size(), equalTo(pending.size()));
     }
 
     private ThreadPoolMergeExecutorService newExecutor(DeterministicTaskQueue taskQueue) {

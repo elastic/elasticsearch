@@ -445,15 +445,28 @@ public class ThreadPoolMergeExecutorService implements Closeable {
         }
     }
 
-    /// Aborts [MergeTask]s that were backlogged by their scheduler, and so are not in the queue. The thread pool executions that were
-    /// submitted for these merge tasks are cancelled, so that they do not wait in the thread pool for the tasks to be enqueued again.
+    /// Removes one [MergeTask] that matches the predicate from the queue, if there is one, and aborts it. The thread pool execution
+    /// that was submitted for the removed merge task is cancelled, so that it does not wait in the thread pool for other merge tasks.
     ///
-    /// @param mergeTasks backlogged merge tasks, which must not be enqueued again
-    void abortBackloggedMergeTasks(Collection<MergeTask> mergeTasks) {
-        if (mergeTasks.isEmpty() == false) {
-            queuedMergeTasks.cancelTakes(mergeTasks.size());
-            abortMergeTasks(mergeTasks);
+    /// @param predicate the predicate to filter the merge task to be aborted
+    /// @return whether a merge task was removed and aborted
+    boolean abortQueuedMergeTask(Predicate<MergeTask> predicate) {
+        final MergeTask mergeTask = queuedMergeTasks.removeFirstMatchingElement(predicate);
+        if (mergeTask == null) {
+            return false;
         }
+        queuedMergeTasks.cancelTakes(1);
+        abortMergeTask(mergeTask);
+        return true;
+    }
+
+    /// Aborts a [MergeTask] that was backlogged by its scheduler, and so is not in the queue. The thread pool execution that was
+    /// submitted for this merge task is cancelled, so that it does not wait in the thread pool for the task to be enqueued again.
+    ///
+    /// @param mergeTask a backlogged merge task, which must not be enqueued again
+    void abortBackloggedMergeTask(MergeTask mergeTask) {
+        queuedMergeTasks.cancelTakes(1);
+        abortMergeTask(mergeTask);
     }
 
     /**
@@ -766,6 +779,25 @@ public class ThreadPoolMergeExecutorService implements Closeable {
                     }
                 }
                 return removed;
+            } finally {
+                lock.unlock();
+            }
+        }
+
+        /// Removes the first element found that matches the predicate from the queue, and returns it, or returns null if none does.
+        @Nullable
+        E removeFirstMatchingElement(Predicate<E> predicate) {
+            final ReentrantLock lock = this.lock;
+            lock.lock();
+            try {
+                for (Iterator<Tuple<E, Long>> iterator = enqueuedByBudget.iterator(); iterator.hasNext();) {
+                    E item = iterator.next().v1();
+                    if (predicate.test(item)) {
+                        iterator.remove();
+                        return item;
+                    }
+                }
+                return null;
             } finally {
                 lock.unlock();
             }

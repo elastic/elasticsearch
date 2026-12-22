@@ -1102,12 +1102,13 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
             long maxEntry = service.listingMaxEntryBytes();
             StoragePath path = StoragePath.of("s3://bucket/lru/a.csv");
             String pattern = "s3://bucket/lru/*.csv";
-            long baseBytes = GlobExpander.compactedListingOf(List.of(new StorageEntry(path, 10, Instant.EPOCH, "")), pattern, HIVE_ON)
+            long baseBytes = GlobExpander.compactedListingOf(List.of(new StorageEntry(path, 10, Instant.EPOCH)), pattern, HIVE_ON)
                 .estimatedBytes();
             LongFunction<FileList> weightedList = targetBytes -> {
                 int padChars = Math.toIntExact((targetBytes - baseBytes) / Character.BYTES);
+                StoragePath paddedPath = StoragePath.of("s3://bucket/lru/a" + "p".repeat(padChars) + ".csv");
                 FileList built = GlobExpander.compactedListingOf(
-                    List.of(new StorageEntry(path, 10, Instant.EPOCH, "v".repeat(padChars))),
+                    List.of(new StorageEntry(paddedPath, 10, Instant.EPOCH)),
                     pattern,
                     HIVE_ON
                 );
@@ -1306,7 +1307,7 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
             long maxEntry = service.listingMaxEntryBytes();
             StoragePath path = StoragePath.of("s3://bucket/boundary/a.csv");
             String pattern = "s3://bucket/boundary/*.csv";
-            long baseBytes = GlobExpander.compactedListingOf(List.of(new StorageEntry(path, 10, Instant.EPOCH, "")), pattern, HIVE_ON)
+            long baseBytes = GlobExpander.compactedListingOf(List.of(new StorageEntry(path, 10, Instant.EPOCH)), pattern, HIVE_ON)
                 .estimatedBytes();
             long boundaryBytes = maxEntry & ~1L;
             assertTrue(
@@ -1314,8 +1315,9 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
                 maxEntry - boundaryBytes < ExternalSourceCacheService.LISTING_ENTRY_SHALLOW_BYTES
             );
             int padChars = Math.toIntExact((boundaryBytes - baseBytes) / Character.BYTES);
+            StoragePath paddedPath = StoragePath.of("s3://bucket/boundary/a" + "p".repeat(padChars) + ".csv");
             FileList boundaryList = GlobExpander.compactedListingOf(
-                List.of(new StorageEntry(path, 10, Instant.EPOCH, "v".repeat(padChars))),
+                List.of(new StorageEntry(paddedPath, 10, Instant.EPOCH)),
                 pattern,
                 HIVE_ON
             );
@@ -6456,5 +6458,135 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
         // percent-decoding rather than the on-disk spelling a hand-built PartitionMetadata would carry.
         PartitionMetadata pm = HivePartitionDetector.INSTANCE.detect(entries, WarningSinks.FAILING);
         return GlobExpander.fileListOf(entries, "s3://bucket/data/*" + "*/*.parquet", pm);
+    }
+
+    public void testOccupancyAccessorsEnabledDisabledAndZeroBudget() throws Exception {
+        try (ExternalSourceCacheService service = new ExternalSourceCacheService(defaultSettings())) {
+            assertTrue(service.listingBudgetBytes() > 0L);
+            assertTrue(service.schemaBudget() > 0L);
+            assertEquals(0L, service.listingWeightBytes());
+            assertEquals(0L, service.schemaWeightBytes());
+
+            ListingCacheKey listingKey = ListingCacheKey.build("s3", "bucket", "/data/*.parquet", "", "", Map.of(), "");
+            service.getOrComputeListing(listingKey, k -> testCompactFileList());
+            SchemaCacheKey schemaKey = SchemaCacheKey.build(
+                "s3://bucket/data/file.parquet",
+                1000L,
+                TestDatasetIdentities.identity(".parquet", "", Map.of()),
+                false
+            );
+            service.putSchema(schemaKey, testSchemaEntry());
+
+            assertTrue(service.listingWeightBytes() > 0L);
+            assertTrue(service.schemaWeightBytes() > 0L);
+
+            service.setEnabled(false);
+            assertEquals(0L, service.listingWeightBytes());
+            assertEquals(0L, service.listingBudgetBytes());
+            assertEquals(0L, service.schemaWeightBytes());
+            assertEquals(0L, service.schemaBudget());
+        }
+
+        Settings zeroBudget = Settings.builder().put("esql.external.cache.size", "0b").put("esql.external.cache.enabled", true).build();
+        try (ExternalSourceCacheService zero = new ExternalSourceCacheService(zeroBudget)) {
+            assertEquals(0L, zero.listingBudgetBytes());
+            assertEquals(0L, zero.listingWeightBytes());
+            assertEquals(0L, zero.schemaBudget());
+            assertEquals(0L, zero.schemaWeightBytes());
+        }
+    }
+
+    public void testGetListingIfMatchingReturnsNullWhenPromotedEntryExpiresDuringPredicate() throws Exception {
+        AtomicLong clockNanos = new AtomicLong(0L);
+        Settings settings = Settings.builder()
+            .put("esql.external.cache.enabled", true)
+            .put("esql.external.cache.size", "10mb")
+            .put("esql.external.cache.listing.ttl", "10s")
+            .build();
+        try (ExternalSourceCacheService service = new ExternalSourceCacheService(settings, clockNanos::get)) {
+            String pattern = "s3://bucket/expiring/*.parquet";
+            ListingCacheKey key = ListingCacheKey.build("s3", "bucket", "/expiring/*.parquet", "ep1", "", Map.of(), "unbounded");
+            List<StorageEntry> p1 = List.of(new StorageEntry(StoragePath.of("s3://bucket/expiring/p=1/a.parquet"), 10, Instant.EPOCH));
+            List<StorageEntry> p2 = List.of(new StorageEntry(StoragePath.of("s3://bucket/expiring/p=2/b.parquet"), 10, Instant.EPOCH));
+
+            long gen = service.captureListingGeneration(key);
+            long chain = service.publishPrefixListingIfLonger(key, p1, "t1", 1, gen);
+            assertTrue(chain > 0);
+
+            clockNanos.set(TimeUnit.SECONDS.toNanos(7));
+            assertTrue(
+                service.promotePrefixToCompleteListing(
+                    key,
+                    "t1",
+                    p2,
+                    chain,
+                    2L,
+                    100,
+                    1000,
+                    entries -> GlobExpander.compactedListingOf(entries, pattern, HIVE_ON)
+                )
+            );
+            long hitsBefore = (Long) service.usageStats().get("listing_cache.hits");
+            AtomicBoolean predicateRan = new AtomicBoolean();
+            FileList result = service.getListingIfMatching(key, fileList -> {
+                predicateRan.set(true);
+                clockNanos.set(TimeUnit.SECONDS.toNanos(10));
+                return true;
+            });
+            assertTrue(predicateRan.get());
+            assertNull("entry whose inherited deadline elapsed during predicate must miss", result);
+            assertEquals(
+                "expired entry must not record a cache hit or touch LRU",
+                hitsBefore,
+                service.usageStats().get("listing_cache.hits")
+            );
+            assertNull(service.getListingIfPresent(key));
+        }
+    }
+
+    public void testGetListingIfMatchingReturnsNullWhenPromotedEntryExpiresDuringCacheGet() throws Exception {
+        AtomicLong clockNanos = new AtomicLong(0L);
+        AtomicBoolean predicateRan = new AtomicBoolean();
+        AtomicLong postPredicateReads = new AtomicLong();
+        Settings settings = Settings.builder()
+            .put("esql.external.cache.enabled", true)
+            .put("esql.external.cache.size", "10mb")
+            .put("esql.external.cache.listing.ttl", "10s")
+            .build();
+        try (ExternalSourceCacheService service = new ExternalSourceCacheService(settings, () -> {
+            if (predicateRan.get() && postPredicateReads.incrementAndGet() >= 2L) {
+                return TimeUnit.SECONDS.toNanos(10);
+            }
+            return clockNanos.get();
+        })) {
+            String pattern = "s3://bucket/expiring-get/*.parquet";
+            ListingCacheKey key = ListingCacheKey.build("s3", "bucket", "/expiring-get/*.parquet", "ep1", "", Map.of(), "unbounded");
+            List<StorageEntry> p1 = List.of(new StorageEntry(StoragePath.of("s3://bucket/expiring-get/p=1/a.parquet"), 10, Instant.EPOCH));
+            List<StorageEntry> p2 = List.of(new StorageEntry(StoragePath.of("s3://bucket/expiring-get/p=2/b.parquet"), 10, Instant.EPOCH));
+
+            long gen = service.captureListingGeneration(key);
+            long chain = service.publishPrefixListingIfLonger(key, p1, "t1", 1, gen);
+            assertTrue(chain > 0);
+
+            clockNanos.set(TimeUnit.SECONDS.toNanos(7));
+            assertTrue(
+                service.promotePrefixToCompleteListing(
+                    key,
+                    "t1",
+                    p2,
+                    chain,
+                    2L,
+                    100,
+                    1000,
+                    entries -> GlobExpander.compactedListingOf(entries, pattern, HIVE_ON)
+                )
+            );
+            FileList result = service.getListingIfMatching(key, fileList -> {
+                predicateRan.set(true);
+                return true;
+            });
+            assertTrue(predicateRan.get());
+            assertNull("entry whose inherited deadline elapsed during listingStore.get must miss", result);
+        }
     }
 }

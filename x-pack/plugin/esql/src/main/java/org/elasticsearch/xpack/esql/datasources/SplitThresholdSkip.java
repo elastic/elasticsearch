@@ -73,10 +73,14 @@ final class SplitThresholdSkip {
             // All-null only when every row is a recorded null, not when min/max are unusable.
             return nullCount == stats.rowCount() && threshold.dominatesNulls(nullCount);
         }
-        if (min == null || max == null) {
+        // Only the directional endpoint is needed: ascending checks min, descending checks max.
+        // A poisoned opposite bound (e.g. exact ASCII min with an unsafe UTF-8 max) leaves the
+        // safe directional bound usable for pruning.
+        Object directional = threshold.ascending() ? min : max;
+        if (directional == null) {
             return false;
         }
-        return rangeDominated(min, max, nullCount, threshold);
+        return rangeDominated(directional, directional, nullCount, threshold);
     }
 
     private static boolean partitionDominated(FileSplit split, DynamicThreshold threshold, String column) {
@@ -84,11 +88,20 @@ final class SplitThresholdSkip {
         if (value == null) {
             return false;
         }
+        if (threshold.elementType() == ElementType.BYTES_REF) {
+            BytesRef bytes = toBytesRef(value);
+            return bytes != null && threshold.dominatesExact(bytes);
+        }
         return rangeDominated(value, value, 0L, threshold);
     }
 
     private static boolean rangeDominated(Object min, Object max, long nullCount, DynamicThreshold threshold) {
         if (threshold.elementType() == ElementType.BYTES_REF) {
+            // SplitStats may hold bounds decoded via UTF-8 replacement (toStringUsingUTF8); if
+            // either bound contains U+FFFD, the decoded bound may not preserve raw byte order.
+            if (containsReplacementChar(min) || containsReplacementChar(max)) {
+                return false;
+            }
             BytesRef minBytes = toBytesRef(min);
             BytesRef maxBytes = toBytesRef(max);
             return minBytes != null && maxBytes != null && threshold.dominates(minBytes, maxBytes, nullCount);
@@ -96,6 +109,10 @@ final class SplitThresholdSkip {
         Long rawMin = toRawLong(min, threshold.elementType());
         Long rawMax = toRawLong(max, threshold.elementType());
         return rawMin != null && rawMax != null && threshold.dominates(rawMin, rawMax, nullCount);
+    }
+
+    private static boolean containsReplacementChar(Object value) {
+        return value instanceof String string && string.indexOf('\uFFFD') >= 0;
     }
 
     @Nullable

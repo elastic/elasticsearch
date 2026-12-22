@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 171003
+summary: Cap sync Parquet footer whole-file reads
+type: bug

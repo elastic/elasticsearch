@@ -37,6 +37,7 @@ import org.elasticsearch.compute.data.ElementType;
 import org.elasticsearch.compute.data.IntBlock;
 import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.compute.data.Utf8Sanitizer;
 import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.core.Booleans;
 import org.elasticsearch.core.IOUtils;
@@ -63,6 +64,7 @@ import org.elasticsearch.xpack.esql.datasources.cache.StripeStatsHarvester;
 import org.elasticsearch.xpack.esql.datasources.cache.TextFormatStats;
 import org.elasticsearch.xpack.esql.datasources.spi.AggregatePushdownSupport;
 import org.elasticsearch.xpack.esql.datasources.spi.BufferingPageIterator;
+import org.elasticsearch.xpack.esql.datasources.spi.ByteRegionInputStream;
 import org.elasticsearch.xpack.esql.datasources.spi.Configured;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.DeclaredTypeCoercions;
@@ -87,11 +89,13 @@ import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.datasources.spi.StripeColumnScope;
 import org.elasticsearch.xpack.esql.datasources.spi.StripeStatsSink;
+import org.elasticsearch.xpack.esql.datasources.spi.TextObjectCheck;
 import org.elasticsearch.xpack.esql.datasources.spi.WidenedColumn;
 import org.elasticsearch.xpack.esql.datasources.spi.WithinFileWideningWarnings;
 import org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter;
 
 import java.io.BufferedReader;
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
@@ -1842,7 +1846,9 @@ public class CsvFormatReader implements SegmentableFormatReader {
         // past the pool threshold is dropped. A typed header, and a failed sample, abort.
         boolean drain = false;
         try {
-            CsvLogicalRecordReader recordReader = openLeadingRecords(stream);
+            // Before anything is taken for a header: an object that is not text is reported as such, not as bad data.
+            InputStream checked = requireText(stream, object, schemaSampleBytes);
+            CsvLogicalRecordReader recordReader = openLeadingRecords(checked);
             if (options.headerRow() == false) {
                 InferredSchema inferred = inferSchemaWithSyntheticNames(recordReader, sourceLocation, warningSink, widenedColumnSink);
                 drain = true;
@@ -2596,56 +2602,160 @@ public class CsvFormatReader implements SegmentableFormatReader {
     @Override
     public CloseableIterator<Page> read(StorageObject object, FormatReadContext context) throws IOException {
         InputStream rawStream = object.newStream();
+        boolean useBracketAware = options.multiValueSyntax() == CsvFormatOptions.MultiValueSyntax.BRACKETS && options.delimiter() == ',';
+        boolean rowPositionProjected = SyntheticColumns.rowPositionIndexInNames(context.projectedColumns()) >= 0;
+        boolean directEligible = directBlockEnabled
+            && useBracketAware == false
+            && rowPositionProjected == false
+            && options.multiValueSyntax() == CsvFormatOptions.MultiValueSyntax.NONE
+            && options.decodesEscapes() == false
+            && context.statsColumnScope() != StripeColumnScope.ALL;
+        boolean useDirectBlockPlain = directEligible && options.quoting() == false;
+        boolean useDirectBlockQuoted = directEligible && options.quoting();
+        boolean useDirectBlock = useDirectBlockPlain || useDirectBlockQuoted;
+        boolean readsLeadingRecordsHere = context.firstSplit() && context.readSchema() != null && options.headerRow();
+        boolean leadingPass = readsLeadingRecordsHere && headerBindingByProvenance == false;
+        boolean recordEscapeAware = options.quoting()
+            && options.escaping()
+            && useBracketAware == false
+            && (useDirectBlockQuoted || rowPositionProjected || jacksonGrammarApplies() == false);
+
+        // Validated UTF-8 byte[] fast path for record-aligned ByteRegionInputStream chunks.
+        // Inspect ByteRegionInputStream BEFORE wrapping rawStream in CountingInputStream.
+        if (directEligible
+            && context.recordAligned()
+            && context.readSchema() != null
+            && leadingPass == false
+            && (context.firstSplit() == false || (options.skipRows() == 0 && options.headerRow() == false))
+            && rawStream instanceof ByteRegionInputStream bris
+            && CsvByteRecordReader.isEligible(options)) {
+            byte[] chunkBuf = bris.array();
+            int chunkOff = bris.position();
+            int chunkLim = bris.limit();
+            int rawOff = chunkOff;
+            int bomBytes = 0;
+            if (context.firstSplit()
+                && chunkLim - chunkOff >= 3
+                && (chunkBuf[chunkOff] & 0xFF) == 0xEF
+                && (chunkBuf[chunkOff + 1] & 0xFF) == 0xBB
+                && (chunkBuf[chunkOff + 2] & 0xFF) == 0xBF) {
+                chunkOff += 3;
+                bomBytes = 3;
+            }
+            if (Utf8Sanitizer.isWellFormed(chunkBuf, chunkOff, chunkLim - chunkOff)) {
+                // Run the same first-split text probe as checkedFirstSplit on the raw bytes (including any BOM)
+                // without wrapping or advancing bris.
+                if (context.firstSplit()) {
+                    try {
+                        requireText(new ByteArrayInputStream(chunkBuf, rawOff, chunkLim - rawOff), object, TextObjectCheck.PROBE_BYTES);
+                    } catch (IOException | RuntimeException e) {
+                        abortRead(rawStream, e);
+                        throw e;
+                    }
+                }
+                CsvByteRecordReader byteReader = new CsvByteRecordReader(
+                    chunkBuf,
+                    chunkOff,
+                    chunkLim,
+                    options.quoteChar(),
+                    options.delimiter(),
+                    options.escapeChar(),
+                    context.maxRecordBytes(),
+                    options.quoting(),
+                    recordEscapeAware
+                );
+                if (bomBytes > 0) {
+                    byteReader.setInitialByteOffset(bomBytes);
+                }
+                if (newlineSplitting()) {
+                    byteReader.failOnLineSpan();
+                }
+                ErrorPolicy effective = context.errorPolicy() != null ? context.errorPolicy() : effectivePolicy;
+                List<DatasetField> readSchema = context.readSchema();
+                HeaderBinding headerBinding = null;
+                boolean headeredByName = options.headerRow() && (headerBindingByProvenance == false || declaredProvenanceBinding);
+                try {
+                    if (headeredByName && readSchema != null) {
+                        headerBinding = bindHeaderedColumns(context.fileHeaderColumns(), context, object);
+                    } else if (options.headerRow() == false && declaredProvenanceBinding && readSchema != null) {
+                        headerBinding = HeaderBinding.withoutFileWidth(fieldIndexes(readSchema, null, object));
+                    } else if (options.headerRow() && readSchema != null) {
+                        List<String> fileHeader = context.fileHeaderColumns();
+                        if (fileHeader != null) {
+                            headerBinding = HeaderBinding.fileWidthOnly(fileHeader.size());
+                        }
+                    }
+                } catch (Exception e) {
+                    abortRead(rawStream, e);
+                    throw e;
+                }
+                if (headeredByName
+                    && context.firstSplit() == false
+                    && context.fileHeaderColumns() != null
+                    && context.fileHeaderColumns().isEmpty()) {
+                    return closeAndReturnEmpty(rawStream);
+                }
+                warnAbsentColumns(headerBinding, readSchema, context.informationalWarningSink());
+                boolean cacheable = context.statsColumnScope() != StripeColumnScope.NONE;
+                long pinnedMtimeMillis = -1L;
+                if (cacheable) {
+                    try {
+                        Instant openMtime = object.lastModified();
+                        if (openMtime != null) {
+                            pinnedMtimeMillis = openMtime.toEpochMilli();
+                        } else {
+                            cacheable = false;
+                        }
+                    } catch (IOException e) {
+                        logger.debug(
+                            "no last-modified for [{}]; statistics for this read are uncacheable: {}",
+                            ExternalFailures.redactHttpUrl(object.path().toString()),
+                            e.getClass().getSimpleName()
+                        );
+                        cacheable = false;
+                    }
+                }
+                return new CsvBatchIterator(
+                    null,
+                    null,
+                    byteReader,
+                    rawStream,
+                    context.projectedColumns(),
+                    context.batchSize(),
+                    readSchema,
+                    headerBinding,
+                    readSchema != null,
+                    effective,
+                    object.path().toString(),
+                    object.path(),
+                    cacheable ? object : null,
+                    null,
+                    pinnedMtimeMillis,
+                    true,
+                    context.readCounters() instanceof CsvReaderCounters c ? c : null,
+                    useDirectBlockPlain,
+                    useDirectBlockQuoted,
+                    context.splitStartByte(),
+                    cacheable ? context.statsStripeSize() : -1L,
+                    context.statsFileFinal(),
+                    context.statsColumnScope(),
+                    context.statsMaxExtremumBytes(),
+                    context.statsStripeSink(),
+                    context.informationalWarningSink()
+                );
+            }
+        }
+
         // CountingInputStream tracks decompressed-byte consumption for stream-only sources whose
         // length() throws UnsupportedOperationException. The byte count flows through {@link
         // ExternalStats} as sizeInBytes when the file lacks a publishable length.
-        CountingInputStream stream = new CountingInputStream(rawStream);
+        CountingInputStream stream = new CountingInputStream(checkedFirstSplit(rawStream, object, context));
         // Scope the byte-level cap wrap to the Jackson bulk path. Bracket-aware parsing relies on
         // CsvLogicalRecordReader.addBytes for a recoverable per-record cap; wrapping the underlying
         // stream would let the cap fire mid-{@link BufferedReader#fill}, leaving the reader at an
         // undefined offset and turning a per-row recovery into a stream-fatal abort. When bracket
         // mode is enabled the data path goes through CsvLogicalRecordReader and never reaches the
         // Jackson bulk iterator, so the wrap brings no defense-in-depth there either.
-        boolean useBracketAware = options.multiValueSyntax() == CsvFormatOptions.MultiValueSyntax.BRACKETS && options.delimiter() == ',';
-        // _rowPosition projected (_file.record_ref requested) forces the same CsvLogicalRecordReader
-        // data path as bracket mode: the Jackson bulk iterator bypasses recordReader's per-record byte
-        // accounting, so the composed file-global offset would stay pinned at the header boundary for every
-        // data row. That path enforces external_max_record_size per record (char-decoded), so it must not also carry
-        // the byte-level cap wrap, for the same mid-fill desync reason as bracket mode.
-        boolean rowPositionProjected = SyntheticColumns.rowPositionIndexInNames(context.projectedColumns()) >= 0;
-        // Direct-to-block path: non-bracket, non-escaped-mode reads parse logical records straight into
-        // typed Block builders, skipping the Jackson tokenizer. PLAIN (unquoted) takes the simplest
-        // walk; QUOTED (RFC 4180, with or without backslash escapes) takes the quote/escape-aware walk.
-        // Like the bracket-aware path both rely on CsvLogicalRecordReader.addBytes for a recoverable
-        // per-record cap, so the byte-level cap wrap is skipped here too (wrapping the underlying stream
-        // would let the cap fire mid-fill, leaving the reader at an undefined offset). _rowPosition
-        // projection is excluded: the bulk record walk does not advance recordReader's byte accounting,
-        // so those reads route through the recordReader-backed offset path below instead.
-        boolean directEligible = directBlockEnabled
-            && useBracketAware == false
-            && rowPositionProjected == false
-            && options.multiValueSyntax() == CsvFormatOptions.MultiValueSyntax.NONE
-            && options.decodesEscapes() == false
-            // ALL scope harvests EVERY file column (incl. unprojected) from the raw String[] via
-            // harvestAllColumns; the direct path stages only projected typed values (no String[]), so ALL
-            // routes to the String[]-materialising path instead — matching the fused bracket path's ALL exclusion.
-            && context.statsColumnScope() != StripeColumnScope.ALL;
-        boolean useDirectBlockPlain = directEligible && options.quoting() == false;
-        boolean useDirectBlockQuoted = directEligible && options.quoting();
-        boolean useDirectBlock = useDirectBlockPlain || useDirectBlockQuoted;
-        // The quoted walk decodes escapes (Jackson's quoted-escape rule), so the record reader must carry escaped
-        // terminators/quotes verbatim to match Jackson's record boundaries (see CsvLogicalRecordReader).
-        // This is needed on every recordReader-backed data path for a QUOTED + escaping dialect — the
-        // direct quoted walk, the _rowPosition per-record read, and the no-trim reroute onto the house
-        // tokenizer — otherwise a `\`-escaped newline would terminate the record early and split one
-        // logical row in two. The Jackson bulk path (trim on, quoted/plain) installs the escape char in
-        // its own schema when quoting is on, so it does not need the recordReader escape-aware. Bracket
-        // mode scans its own boundaries and is excluded. Escaped mode keeps recordEscapeAware off: an
-        // in-field newline is the two bytes {@code \}+{@code n}, and a raw newline ends the record.
-        boolean recordEscapeAware = options.quoting()
-            && options.escaping()
-            && useBracketAware == false
-            && (useDirectBlockQuoted || rowPositionProjected || jacksonGrammarApplies() == false);
         // The recordReader-backed path (bracket mode, _rowPosition projection, or the no-trim reroute onto
         // the house per-record tokenizer) and the direct-to-block path all enforce the per-record cap via
         // CsvLogicalRecordReader.addBytes, so none carry the byte-level cap wrap (wrapping the underlying
@@ -2679,10 +2789,8 @@ public class CsvFormatReader implements SegmentableFormatReader {
             }
         }
         // A headerless file's names are positions and need no header read.
-        boolean readsLeadingRecordsHere = context.firstSplit() && context.readSchema() != null && options.headerRow();
         // Under headerBindingByProvenance the first split reads its header through the escape-aware data reader, as main does
         // (see the header step in the schema block below), so the leading pass is only for the default gate.
-        boolean leadingPass = readsLeadingRecordsHere && headerBindingByProvenance == false;
         InputStream capped = (useRecordReaderPath || useDirectBlock)
             ? streamAfterBom
             : new CsvRecordCappingInputStream(streamAfterBom, context.maxRecordBytes());
@@ -2822,25 +2930,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
                 if (context.fileHeaderColumns().isEmpty()) {
                     // The file has no header record anywhere, so it has no rows to bind and this split holds only the
                     // comment, blank or skipped lines that precede one. Reading them positionally would emit them as rows.
-                    try {
-                        rawStream.close();
-                    } catch (IOException e) {
-                        logger.debug("failed to abort the stream of a split of a file without columns", e);
-                    }
-                    return new CloseableIterator<>() {
-                        @Override
-                        public boolean hasNext() {
-                            return false;
-                        }
-
-                        @Override
-                        public Page next() {
-                            throw new NoSuchElementException();
-                        }
-
-                        @Override
-                        public void close() {}
-                    };
+                    return closeAndReturnEmpty(rawStream);
                 }
             }
             warnAbsentColumns(headerBinding, readSchema, context.informationalWarningSink());
@@ -2911,6 +3001,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
         return new CsvBatchIterator(
             reader,
             recordReader,
+            null,
             stream,
             context.projectedColumns(),
             context.batchSize(),
@@ -2935,6 +3026,29 @@ public class CsvFormatReader implements SegmentableFormatReader {
             context.statsStripeSink(),
             context.informationalWarningSink()
         );
+    }
+
+    /** Closes {@code rawStream} best-effort and returns an empty page iterator for a headerless sibling split. */
+    private static CloseableIterator<Page> closeAndReturnEmpty(InputStream rawStream) {
+        try {
+            rawStream.close();
+        } catch (IOException e) {
+            logger.debug("failed to abort the stream of a split of a file without columns", e);
+        }
+        return new CloseableIterator<>() {
+            @Override
+            public boolean hasNext() {
+                return false;
+            }
+
+            @Override
+            public Page next() {
+                throw new NoSuchElementException();
+            }
+
+            @Override
+            public void close() {}
+        };
     }
 
     /** Discards the leading partial record of a byte-range split; an oversized one fails only a strict read. */
@@ -3077,6 +3191,47 @@ public class CsvFormatReader implements SegmentableFormatReader {
     }
 
     /**
+     * The first split owns the object's first bytes, so it is where a declared-mapping read, which never sampled the body,
+     * learns that the object is not text. Later splits can start inside a multi-byte sequence and are not checked.
+     * The stream is released here when the check fails.
+     */
+    private InputStream checkedFirstSplit(InputStream rawStream, StorageObject object, FormatReadContext context) throws IOException {
+        if (context.firstSplit() == false) {
+            return rawStream;
+        }
+        try {
+            return requireText(rawStream, object, TextObjectCheck.PROBE_BYTES);
+        } catch (IOException | RuntimeException e) {
+            abortRead(rawStream, e);
+            throw e;
+        }
+    }
+
+    /**
+     * Refuses an object whose leading bytes are not text, naming the object rather than the data. The configured delimiter,
+     * quote and escape characters are part of the text even when they are control characters, and a control delimiter is the
+     * Hive convention, whose nested collection and map separators are the control characters {@code \u0001} to
+     * {@code \u0008}.
+     */
+    private InputStream requireText(InputStream stream, StorageObject object, long maxProbeBytes) throws IOException {
+        return TextObjectCheck.require(
+            stream,
+            options.encoding(),
+            object.path(),
+            format.toUpperCase(Locale.ROOT),
+            maxProbeBytes,
+            allowedControls(),
+            true
+        );
+    }
+
+    private String allowedControls() {
+        String configured = new String(new char[] { options.delimiter(), options.quoteChar(), options.escapeChar() });
+        boolean hive = options.delimiter() >= 0x01 && options.delimiter() <= 0x08;
+        return hive ? configured + "\u0001\u0002\u0003\u0004\u0005\u0006\u0007\u0008" : configured;
+    }
+
+    /**
      * Releases a read's stream after it failed before the returned iterator took ownership of it.
      * Does not close the file-level {@link StorageObject}: a split parse error must not cancel
      * sibling GETs. The leaf decides drain vs drop on stream close.
@@ -3144,7 +3299,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
         }
         InputStream stream = file.newStream();
         try (stream) {
-            CsvLogicalRecordReader leading = openLeadingRecords(stream);
+            CsvLogicalRecordReader leading = openLeadingRecords(requireText(stream, file, TextObjectCheck.PROBE_BYTES));
             List<String> columns = leadingColumns(leading);
             return columns.isEmpty() || leading.lastRecordTerminated() ? columns : List.of();
         }
@@ -4408,6 +4563,8 @@ public class CsvFormatReader implements SegmentableFormatReader {
     private class CsvBatchIterator extends BufferingPageIterator {
         private final BufferedReader reader;
         private final CsvLogicalRecordReader recordReader;
+        @Nullable
+        private final CsvByteRecordReader byteReader;
         private final InputStream stream;
         private final List<String> projectedColumns;
         private final int batchSize;
@@ -4763,10 +4920,26 @@ public class CsvFormatReader implements SegmentableFormatReader {
         private MappingIterator<List<?>> bulkRows;
         /** Last bulk-path char offset queried, to enforce the tracker's non-decreasing contract / detect anomalies. */
         private long bulkLastCharOffset = 0L;
+        /** Byte-path scratch and pre-encoded option bytes (initialized only when {@link #byteReader} != null). */
+        @Nullable
+        private final byte[] nullValueUtf8;
+        @Nullable
+        private final byte[] commentPrefixUtf8;
+        private final boolean structuralFastPathAllowed;
+        private byte[] dateScratch;
+        private char[] asciiScratch;
+        private byte[] directByteRecBuf;
+        private int directByteRecFrom;
+        private int directByteRecTo;
+        private int maxProjectedColumnIndex = -1;
+        private int directStopAfterFieldIndex = Integer.MAX_VALUE;
+        private int directKnownTotalFields = -1;
+        private BytesRef[] quotedByteScratch;
 
         CsvBatchIterator(
             BufferedReader reader,
             CsvLogicalRecordReader recordReader,
+            @Nullable CsvByteRecordReader byteReader,
             InputStream stream,
             List<String> projectedColumns,
             int batchSize,
@@ -4793,6 +4966,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
         ) {
             this.reader = reader;
             this.recordReader = recordReader;
+            this.byteReader = byteReader;
             this.stream = stream;
             this.projectedColumns = projectedColumns;
             this.batchSize = batchSize;
@@ -4804,8 +4978,11 @@ public class CsvFormatReader implements SegmentableFormatReader {
             this.modeOrdinal = errorPolicy.mode().ordinal();
             this.logErrors = errorPolicy.logErrors();
             this.hasCommentFilter = options.commentPrefix().isEmpty() == false;
+            this.commentPrefixUtf8 = hasCommentFilter ? options.commentPrefix().getBytes(StandardCharsets.UTF_8) : null;
             this.hasCustomNullValue = options.nullValue() != null;
             this.nullValueStr = options.nullValue();
+            this.nullValueUtf8 = hasCustomNullValue ? nullValueStr.getBytes(StandardCharsets.UTF_8) : null;
+            this.structuralFastPathAllowed = options.quoting() == false || options.quoteChar() > ' ';
             this.emptyCellIsEmptyString = "".equals(options.nullValue()) == false;
             this.datetimeFormatter = options.datetimeFormatter();
             this.bracketMultiValues = options.multiValueSyntax() == CsvFormatOptions.MultiValueSyntax.BRACKETS;
@@ -4993,7 +5170,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
             // chunkAbsEnd is in the same (decompressed) coordinate as the per-record offsets: compression is
             // a delegating layer (DecompressingStorageObject), so byteCounter counts decompressed bytes. The
             // byte-range cover loop itself lives in the shared StripeStatsHarvester.
-            long chunkBytes = byteCounter != null ? byteCounter.getBytesRead() : -1L;
+            long chunkBytes = byteReader != null ? byteReader.bytesRead() : (byteCounter != null ? byteCounter.getBytesRead() : -1L);
             // Byte-exactness tripwire for the tracked-Jackson path. The tracker INFERS byte widths from
             // decoded chars, which assumes well-formed UTF-8: a malformed sequence the decoder replaced with
             // U+FFFD is counted at the replacement's width, skewing every subsequent record offset -- and
@@ -5010,9 +5187,9 @@ public class CsvFormatReader implements SegmentableFormatReader {
             // recordReader read everything, so its bytesRead() is the whole chunk's inferred end. Either way,
             // after this clean full drain the inferred end must equal the actual bytes the CountingInputStream
             // saw; a mismatch means malformed UTF-8 skewed the offsets -- safe-miss.
-            long inferredEndOffset = bulkByteTracker != null
-                ? bulkByteTracker.inferredEndOffset()
-                : splitStartByte + recordReader.bytesRead();
+            long inferredEndOffset = byteReader != null
+                ? splitStartByte + byteReader.bytesRead()
+                : (bulkByteTracker != null ? bulkByteTracker.inferredEndOffset() : splitStartByte + recordReader.bytesRead());
             if (chunkBytes >= 0 && inferredEndOffset != splitStartByte + chunkBytes) {
                 stripeCaptureDisabled = true;
                 return;
@@ -5120,9 +5297,9 @@ public class CsvFormatReader implements SegmentableFormatReader {
                                 columnStats,
                                 allFileColumnStats
                             );
-                            OptionalLong bytesRead = byteCounter == null
-                                ? OptionalLong.empty()
-                                : OptionalLong.of(byteCounter.getBytesRead());
+                            OptionalLong bytesRead = byteReader != null
+                                ? OptionalLong.of(byteReader.bytesRead())
+                                : (byteCounter == null ? OptionalLong.empty() : OptionalLong.of(byteCounter.getBytesRead()));
                             String fingerprint = computeConfigFingerprint();
                             ExternalStats.Stats statsRecord = new ExternalStats.Stats(rowsEmittedForCache, bytesRead, cols);
                             // Whole-file publishes carry no partial marker; per-chunk publishes carry one, and
@@ -5921,15 +6098,25 @@ public class CsvFormatReader implements SegmentableFormatReader {
             projectedFieldSet = new BitSet(sourceIndexBound);
             sourceToBufferIndex = new int[sourceIndexBound];
             Arrays.fill(sourceToBufferIndex, -1);
+            int maxProj = -1;
             for (int i = 0; i < columnCount; i++) {
                 if (projectedIdx[i] < 0) {
                     continue;
                 }
                 projectedFieldSet.set(projectedIdx[i]);
                 sourceToBufferIndex[projectedIdx[i]] = i;
+                if (projectedIdx[i] > maxProj) {
+                    maxProj = projectedIdx[i];
+                }
             }
+            maxProjectedColumnIndex = maxProj;
             if ((directBlockPlain || directBlockQuoted) && columnCount > 0) {
                 keywordScratch = new BytesRef[columnCount];
+                if (byteReader != null) {
+                    quotedByteScratch = new BytesRef[columnCount];
+                    dateScratch = new byte[MAX_ISO_DATE_LENGTH];
+                    asciiScratch = new char[64];
+                }
                 directElements = new ElementType[columnCount];
                 for (int i = 0; i < columnCount; i++) {
                     directElements[i] = DeclaredTypeCoercions.elementTypeFor(projectedTypes[i]);
@@ -6375,6 +6562,9 @@ public class CsvFormatReader implements SegmentableFormatReader {
         }
 
         private Page convertDirectBatchToPage(int batchSize, boolean captureStripeOffsets) throws IOException {
+            if (byteReader != null) {
+                return convertDirectByteBatchToPage(batchSize, captureStripeOffsets);
+            }
             directBatchRecordsRead = 0;
             lastBatchAccumulatedStats = accumulateDirectStats;
             // Stripe capture on the direct path: record each data record's file-global byte start (the same
@@ -6825,6 +7015,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
          * can lazily build the raw row String without allocating one when the row is accepted.
          */
         private boolean splitAndConvertDirect(char[] buf, int from, int to) {
+            directByteRecBuf = null;
             directRecBuf = buf;
             directRecFrom = from;
             directRecTo = to;
@@ -6907,6 +7098,9 @@ public class CsvFormatReader implements SegmentableFormatReader {
 
         /** Lazily materializes the current direct-path record as a String, for cold error/warning paths only. */
         private String directRawLine() {
+            if (directByteRecBuf != null) {
+                return new String(directByteRecBuf, directByteRecFrom, directByteRecTo - directByteRecFrom, StandardCharsets.UTF_8);
+            }
             return new String(directRecBuf, directRecFrom, directRecTo - directRecFrom);
         }
 
@@ -7568,6 +7762,741 @@ public class CsvFormatReader implements SegmentableFormatReader {
                 quotedBuf.setLength(0);
             }
             return quotedBuf;
+        }
+
+        // -----------------------------------------------------------------------------------------
+        // Validated UTF-8 byte[] direct-to-block path
+        // -----------------------------------------------------------------------------------------
+
+        private Page convertDirectByteBatchToPage(int batchSize, boolean captureStripeOffsets) throws IOException {
+            directBatchRecordsRead = 0;
+            lastBatchAccumulatedStats = accumulateDirectStats;
+            final long[] directOffsets = captureStripeOffsets ? new long[batchSize] : null;
+            final boolean[] directSurvived = captureStripeOffsets ? new boolean[batchSize] : null;
+            final boolean allowStructSkip = structuralFastPathAllowed && maxFieldChars == Integer.MAX_VALUE;
+            if (columnCount == 0) {
+                int acceptedRows = 0;
+                while (directBatchRecordsRead < batchSize) {
+                    int status = advanceDirectByteRecord();
+                    if (status == DIRECT_EOF) {
+                        break;
+                    }
+                    if (status == DIRECT_SKIP) {
+                        continue;
+                    }
+                    int dataIdx = directBatchRecordsRead;
+                    directBatchRecordsRead++;
+                    totalRowCount++;
+                    if (captureStripeOffsets) {
+                        directOffsets[dataIdx] = splitStartByte + byteReader.bytesRead() - byteReader.lastRecordBytes();
+                    }
+                    int recFrom = byteReader.recordStart();
+                    int recTo = byteReader.recordEnd();
+                    boolean withinRecordCap = allowStructSkip || (recTo - recFrom) <= maxFieldChars;
+                    boolean accepted;
+                    if (structuralFastPathAllowed && withinRecordCap && byteReader.isStructurallySimple()) {
+                        accepted = finishDirectByteCountRow(byteReader.buffer(), recFrom, recTo, byteReader.fieldCount());
+                    } else {
+                        accepted = splitAndConvertDirectBytes(byteReader.buffer(), recFrom, recTo);
+                    }
+                    if (accepted) {
+                        if (captureStripeOffsets) {
+                            directSurvived[dataIdx] = true;
+                        }
+                        acceptedRows++;
+                    }
+                }
+                if (captureStripeOffsets) {
+                    setDirectStripeOffsets(directOffsets, directSurvived, directBatchRecordsRead);
+                }
+                return acceptedRows == 0 ? null : new Page(acceptedRows);
+            }
+            final boolean useByteHint = byteHintColumns.length > 0;
+            BlockUtils.BuilderWrapper[] builders = new BlockUtils.BuilderWrapper[columnCount];
+            try {
+                for (int i = 0; i < columnCount; i++) {
+                    if (useByteHint && columnToByteHintSlot[i] >= 0) {
+                        continue;
+                    }
+                    builders[i] = BlockUtils.wrapperFor(blockFactory, DeclaredTypeCoercions.elementTypeFor(projectedTypes[i]), batchSize);
+                }
+                if (useByteHint) {
+                    resetByteHintRetain();
+                }
+                int acceptedRows = 0;
+                while (directBatchRecordsRead < batchSize) {
+                    int status = advanceDirectByteRecord();
+                    if (status == DIRECT_EOF) {
+                        break;
+                    }
+                    if (status == DIRECT_SKIP) {
+                        continue;
+                    }
+                    int dataIdx = directBatchRecordsRead;
+                    directBatchRecordsRead++;
+                    totalRowCount++;
+                    if (captureStripeOffsets) {
+                        directOffsets[dataIdx] = splitStartByte + byteReader.bytesRead() - byteReader.lastRecordBytes();
+                    }
+                    int recFrom = byteReader.recordStart();
+                    int recTo = byteReader.recordEnd();
+                    boolean withinRecordCap = allowStructSkip || (recTo - recFrom) <= maxFieldChars;
+                    if (structuralFastPathAllowed && withinRecordCap && byteReader.isStructurallySimple()) {
+                        directStopAfterFieldIndex = maxProjectedColumnIndex;
+                        directKnownTotalFields = byteReader.fieldCount();
+                    } else {
+                        directStopAfterFieldIndex = Integer.MAX_VALUE;
+                        directKnownTotalFields = -1;
+                    }
+                    if (splitAndConvertDirectBytes(byteReader.buffer(), recFrom, recTo)) {
+                        if (useByteHint) {
+                            appendStagedRowDeferringByteHint(builders);
+                        } else {
+                            appendStagedRow(builders);
+                        }
+                        if (captureStripeOffsets) {
+                            directSurvived[dataIdx] = true;
+                        }
+                        acceptedRows++;
+                    }
+                }
+                if (captureStripeOffsets) {
+                    setDirectStripeOffsets(directOffsets, directSurvived, directBatchRecordsRead);
+                }
+                if (acceptedRows == 0) {
+                    return null;
+                }
+                if (useByteHint) {
+                    buildRetainedByteHintColumns(builders, acceptedRows);
+                }
+                Block[] blocks = new Block[columnCount];
+                for (int i = 0; i < columnCount; i++) {
+                    blocks[i] = builders[i].builder().build();
+                }
+                return new Page(acceptedRows, blocks);
+            } finally {
+                directStopAfterFieldIndex = Integer.MAX_VALUE;
+                directKnownTotalFields = -1;
+                Releasables.closeExpectNoException(builders);
+            }
+        }
+
+        private int advanceDirectByteRecord() throws IOException {
+            try {
+                if (byteReader.nextRecord() == false) {
+                    return DIRECT_EOF;
+                }
+            } catch (CsvRecordTooLargeException e) {
+                totalRowCount++;
+                onRowError(e.getMessage(), e, EMPTY_ROW, RowFault.STRUCTURAL);
+                recordCapDropped = true;
+                return DIRECT_SKIP;
+            }
+            byte[] recBuf = byteReader.buffer();
+            int from = byteReader.recordStart();
+            int to = byteReader.recordEnd();
+            if (isBlankOrCommentFirstCellBytes(recBuf, from, to, commentPrefixUtf8, (byte) options.delimiter())) {
+                return DIRECT_SKIP;
+            }
+            if (directBlockQuoted && hasCommentFilter && firstCellMayDecodeToCommentBytes(recBuf, from, to)) {
+                char[] recChars = new String(recBuf, from, to - from, StandardCharsets.UTF_8).toCharArray();
+                if (decodedFirstCellIsComment(recChars, recChars.length)) {
+                    return DIRECT_SKIP;
+                }
+            }
+            return DIRECT_DATA;
+        }
+
+        private boolean firstCellMayDecodeToCommentBytes(byte[] buf, int from, int to) {
+            final int delim = options.delimiter() & 0xFF;
+            final int quote = options.quoteChar() & 0xFF;
+            int p = from;
+            while (p < to && (buf[p] & 0xFF) <= ' ' && (buf[p] & 0xFF) != delim) {
+                p++;
+            }
+            if (p >= to) {
+                return false;
+            }
+            if ((buf[p] & 0xFF) == quote) {
+                return true;
+            }
+            if (options.escaping()) {
+                final int esc = options.escapeChar() & 0xFF;
+                for (int k = p; k < to && (buf[k] & 0xFF) != delim; k++) {
+                    if ((buf[k] & 0xFF) == esc) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        private boolean finishDirectByteCountRow(byte[] buf, int from, int to, int totalFields) {
+            directByteRecBuf = buf;
+            directByteRecFrom = from;
+            directByteRecTo = to;
+            clearPendingErrors();
+            RowWidthFault widthFault = checkRowWidth(totalFields);
+            if (widthFault != null) {
+                onRowError(widthFault.message(), null, rowExcerptIfRead(), widthFault.fault());
+                return false;
+            }
+            flushPadNotice();
+            return true;
+        }
+
+        private boolean splitAndConvertDirectBytes(byte[] buf, int from, int to) {
+            directByteRecBuf = buf;
+            directByteRecFrom = from;
+            directByteRecTo = to;
+            if (directBlockQuoted) {
+                return splitAndConvertOptimisticQuotedBytes(buf, from, to);
+            }
+            return splitAndConvertPlainBytes(buf, from, to);
+        }
+
+        private boolean splitAndConvertOptimisticQuotedBytes(byte[] buf, int from, int to) {
+            clearPendingErrors();
+            final int delim = options.delimiter() & 0xFF;
+            final int quote = options.quoteChar() & 0xFF;
+            final boolean escaping = options.escaping();
+            final int esc = escaping ? (options.escapeChar() & 0xFF) : -1;
+            final int stopAfter = directStopAfterFieldIndex;
+            final int knownTotal = directKnownTotalFields;
+
+            int fieldIndex = 0;
+            int fieldStart = from;
+            for (int i = from; i <= to; i++) {
+                if (i < to) {
+                    int b = buf[i] & 0xFF;
+                    if (b != delim) {
+                        if (escaping && b == esc) {
+                            directStopAfterFieldIndex = Integer.MAX_VALUE;
+                            directKnownTotalFields = -1;
+                            try {
+                                return splitAndConvertQuotedBytes(buf, from, to);
+                            } catch (MalformedRowException e) {
+                                onRowError(rowErrorReason(e.getMessage()), e, EMPTY_ROW, RowFault.STRUCTURAL);
+                                return false;
+                            }
+                        }
+                        continue;
+                    }
+                }
+                int p = fieldStart;
+                while (p < i && (buf[p] & 0xFF) <= ' ' && (buf[p] & 0xFF) != delim) {
+                    p++;
+                }
+                if (p < i && (buf[p] & 0xFF) == quote) {
+                    if (knownTotal >= 0) {
+                        try {
+                            return splitAndConvertQuotedBytes(buf, from, to);
+                        } catch (MalformedRowException e) {
+                            onRowError(rowErrorReason(e.getMessage()), e, EMPTY_ROW, RowFault.STRUCTURAL);
+                            return false;
+                        }
+                    }
+                    directStopAfterFieldIndex = Integer.MAX_VALUE;
+                    directKnownTotalFields = -1;
+                    try {
+                        return splitAndConvertQuotedBytes(buf, from, to);
+                    } catch (MalformedRowException e) {
+                        onRowError(rowErrorReason(e.getMessage()), e, EMPTY_ROW, RowFault.STRUCTURAL);
+                        return false;
+                    }
+                }
+                if (fieldIndex < sourceIndexBound && projectedFieldSet.get(fieldIndex)) {
+                    int bufIdx = sourceToBufferIndex[fieldIndex];
+                    if (emitPlainByteField(buf, fieldStart, i, bufIdx, projectedTypes[bufIdx]) == false) {
+                        return false;
+                    }
+                } else if (checkUnprojectedByteFieldCap(buf, fieldStart, i) == false) {
+                    return false;
+                }
+                if (fieldIndex >= stopAfter && knownTotal >= 0) {
+                    return finishDirectRow(knownTotal);
+                }
+                fieldIndex++;
+                fieldStart = i + 1;
+            }
+            return finishDirectRow(fieldIndex);
+        }
+
+        private boolean splitAndConvertPlainBytes(byte[] buf, int from, int to) {
+            clearPendingErrors();
+            final int delim = options.delimiter() & 0xFF;
+            final int stopAfter = directStopAfterFieldIndex;
+            final int knownTotal = directKnownTotalFields;
+            int fieldIndex = 0;
+            int fieldStart = from;
+            for (int i = from; i <= to; i++) {
+                if (i == to || (buf[i] & 0xFF) == delim) {
+                    if (fieldIndex < sourceIndexBound && projectedFieldSet.get(fieldIndex)) {
+                        int bufIdx = sourceToBufferIndex[fieldIndex];
+                        if (emitPlainByteField(buf, fieldStart, i, bufIdx, projectedTypes[bufIdx]) == false) {
+                            return false;
+                        }
+                    } else if (checkUnprojectedByteFieldCap(buf, fieldStart, i) == false) {
+                        return false;
+                    }
+                    if (fieldIndex >= stopAfter && knownTotal >= 0) {
+                        return finishDirectRow(knownTotal);
+                    }
+                    fieldIndex++;
+                    fieldStart = i + 1;
+                }
+            }
+            return finishDirectRow(fieldIndex);
+        }
+
+        private boolean splitAndConvertQuotedBytes(byte[] buf, int from, int to) {
+            clearPendingErrors();
+            final byte delimByte = (byte) options.delimiter();
+            final int delimInt = delimByte & 0xFF;
+            final byte quoteByte = (byte) options.quoteChar();
+            final int quoteInt = quoteByte & 0xFF;
+            final byte escByte = (byte) options.escapeChar();
+            final long quoteB = CsvSwar.broadcast(quoteByte);
+            final long escB = CsvSwar.broadcast(escByte);
+            final boolean escapeAware = options.escaping();
+            final boolean bytesBoundCap = (to - from) <= maxFieldChars;
+            final int stopAfter = directStopAfterFieldIndex;
+            final int knownTotal = directKnownTotalFields;
+
+            int fieldIndex = 0;
+            int i = from;
+            while (true) {
+                boolean projected = fieldIndex < sourceIndexBound && projectedFieldSet.get(fieldIndex);
+                int bufIdx = projected ? sourceToBufferIndex[fieldIndex] : -1;
+                DataType dt = projected ? projectedTypes[bufIdx] : null;
+
+                int p = i;
+                while (p < to && (buf[p] & 0xFF) <= ' ' && (buf[p] & 0xFF) != delimInt) {
+                    p++;
+                }
+
+                int next;
+                boolean lastField;
+                if (p < to && (buf[p] & 0xFF) == quoteInt) {
+                    int cleanLen = -1;
+                    BytesRef value = null;
+                    int r;
+                    if (projected || bytesBoundCap) {
+                        long sr = CsvTokenizerKernel.scanQuotedBody(buf, p + 1, to, quoteByte, escByte, escapeAware, quoteB, escB);
+                        if (sr == CsvTokenizerKernel.UNCLOSED_QUOTED_FIELD) {
+                            throw MalformedRowException.unclosedQuotedField(
+                                directRawLine(),
+                                CsvTokenizerKernel.countUtf16Chars(buf, from, p, -1)
+                            );
+                        }
+                        int endPos = CsvTokenizerKernel.quotedBodyEndPos(sr);
+                        if (projected == false) {
+                            r = endPos;
+                        } else if ((sr & CsvTokenizerKernel.QUOTED_DIRTY) == 0) {
+                            int start = p + 1;
+                            cleanLen = endPos - 1 - start;
+                            if (cleanLen > maxFieldChars) {
+                                int charLen = CsvTokenizerKernel.countUtf16Chars(buf, start, start + cleanLen, maxFieldChars);
+                                if (charLen > maxFieldChars) {
+                                    return rejectFieldTooLarge(charLen);
+                                }
+                            }
+                            r = endPos;
+                        } else {
+                            value = resetQuotedByteRef(bufIdx);
+                            long qr = CsvTokenizerKernel.decodeQuotedBody(buf, p + 1, to, quoteByte, escByte, escapeAware, value);
+                            int decodedLen = CsvTokenizerKernel.quotedBodyDecodedLen(qr);
+                            if (decodedLen > maxFieldChars) {
+                                return rejectFieldTooLarge(decodedLen);
+                            }
+                            r = CsvTokenizerKernel.quotedBodyEndPos(qr);
+                        }
+                    } else {
+                        long qr = CsvTokenizerKernel.decodeQuotedBody(buf, p + 1, to, quoteByte, escByte, escapeAware, null);
+                        if (qr == CsvTokenizerKernel.UNCLOSED_QUOTED_FIELD) {
+                            throw MalformedRowException.unclosedQuotedField(
+                                directRawLine(),
+                                CsvTokenizerKernel.countUtf16Chars(buf, from, p, -1)
+                            );
+                        }
+                        int decodedLen = CsvTokenizerKernel.quotedBodyDecodedLen(qr);
+                        if (decodedLen > maxFieldChars) {
+                            return rejectFieldTooLarge(decodedLen);
+                        }
+                        r = CsvTokenizerKernel.quotedBodyEndPos(qr);
+                    }
+                    while (r < to && (buf[r] & 0xFF) <= ' ' && (buf[r] & 0xFF) != delimInt) {
+                        r++;
+                    }
+                    if (r < to && (buf[r] & 0xFF) != delimInt) {
+                        onRowError("unexpected content after a closing quote", null, EMPTY_ROW, RowFault.STRUCTURAL);
+                        return false;
+                    }
+                    if (projected) {
+                        if (cleanLen >= 0) {
+                            int start = p + 1;
+                            if (cleanLen == 0) {
+                                stagePresentEmptyValue(bufIdx, dt);
+                            } else if (dt == DataType.KEYWORD || dt == DataType.TEXT) {
+                                if (hasCustomNullValue
+                                    && cleanLen == nullValueUtf8.length
+                                    && regionEqualsBytes(buf, start, nullValueUtf8)) {
+                                    stageNullValue(bufIdx);
+                                } else {
+                                    stageRefValue(bufIdx, byteSliceRef(bufIdx, buf, start, cleanLen));
+                                }
+                            } else if (emitConvertedStageField(
+                                new String(buf, start, cleanLen, StandardCharsets.UTF_8),
+                                bufIdx,
+                                dt
+                            ) == false) {
+                                return false;
+                            }
+                        } else if (value.length == 0) {
+                            stagePresentEmptyValue(bufIdx, dt);
+                        } else if (dt == DataType.KEYWORD || dt == DataType.TEXT) {
+                            if (hasCustomNullValue
+                                && value.length == nullValueUtf8.length
+                                && regionEqualsBytes(value.bytes, 0, nullValueUtf8)) {
+                                stageNullValue(bufIdx);
+                            } else {
+                                stageRefValue(bufIdx, value);
+                            }
+                        } else if (emitConvertedStageField(value.utf8ToString(), bufIdx, dt) == false) {
+                            return false;
+                        }
+                    }
+                    lastField = r >= to;
+                    next = r + 1;
+                } else {
+                    long scan = CsvTokenizerKernel.scanUnquotedField(buf, i, to, delimByte, escByte, escapeAware);
+                    boolean hasEsc = CsvTokenizerKernel.scanHasEscape(scan);
+                    int fieldEnd = CsvTokenizerKernel.scanFieldEnd(scan);
+                    if (projected) {
+                        if (hasEsc) {
+                            if (emitUnquotedEscapedByteField(buf, i, fieldEnd, bufIdx, dt) == false) {
+                                return false;
+                            }
+                        } else if (emitPlainByteField(buf, i, fieldEnd, bufIdx, dt) == false) {
+                            return false;
+                        }
+                    } else {
+                        boolean within = hasEsc
+                            ? checkUnprojectedEscapedByteFieldCap(buf, i, fieldEnd)
+                            : checkUnprojectedByteFieldCap(buf, i, fieldEnd);
+                        if (within == false) {
+                            return false;
+                        }
+                    }
+                    lastField = fieldEnd >= to;
+                    next = fieldEnd + 1;
+                }
+
+                if (fieldIndex >= stopAfter && knownTotal >= 0) {
+                    return finishDirectRow(knownTotal);
+                }
+                fieldIndex++;
+                if (lastField) {
+                    break;
+                }
+                i = next;
+            }
+            return finishDirectRow(fieldIndex);
+        }
+
+        private boolean emitPlainByteField(byte[] buf, int start, int end, int bufIdx, DataType dt) {
+            final boolean trimSpaces = options.trimSpaces();
+            if (trimSpaces) {
+                while (start < end && (buf[start] & 0xFF) <= ' ') {
+                    start++;
+                }
+                while (end > start && (buf[end - 1] & 0xFF) <= ' ') {
+                    end--;
+                }
+                if (end - start > maxFieldChars) {
+                    int charLen = CsvTokenizerKernel.countUtf16Chars(buf, start, end, maxFieldChars);
+                    if (charLen > maxFieldChars) {
+                        return rejectFieldTooLarge(charLen);
+                    }
+                }
+            } else {
+                if (end - start > maxFieldChars) {
+                    int charLen = CsvTokenizerKernel.countUtf16Chars(buf, start, end, maxFieldChars);
+                    if (charLen > maxFieldChars) {
+                        return rejectFieldTooLarge(charLen);
+                    }
+                }
+                if (DataType.isString(dt) == false) {
+                    if (hasCustomNullValue && end - start == nullValueUtf8.length && regionEqualsBytes(buf, start, nullValueUtf8)) {
+                        stageNullValue(bufIdx);
+                        return true;
+                    }
+                    while (start < end && (buf[start] & 0xFF) <= ' ') {
+                        start++;
+                    }
+                    while (end > start && (buf[end - 1] & 0xFF) <= ' ') {
+                        end--;
+                    }
+                }
+            }
+            int len = end - start;
+            if (len == 0) {
+                stagePresentEmptyValue(bufIdx, dt);
+                return true;
+            }
+            if (DataType.isString(dt) == false && len == 4 && regionEqualsIgnoreCaseAscii(buf, start, "null")) {
+                stageNullValue(bufIdx);
+                return true;
+            }
+            if (hasCustomNullValue && len == nullValueUtf8.length && regionEqualsBytes(buf, start, nullValueUtf8)) {
+                stageNullValue(bufIdx);
+                return true;
+            }
+            switch (dt) {
+                case LONG -> {
+                    int p = start;
+                    boolean neg = buf[p] == '-';
+                    if (neg) p++;
+                    long acc = parseUnsignedDecimalBytes(buf, p, end);
+                    if (acc >= 0) {
+                        stageLongValue(bufIdx, neg ? -acc : acc);
+                        return true;
+                    }
+                    return emitConvertedStageField(new String(buf, start, len, StandardCharsets.UTF_8), bufIdx, dt);
+                }
+                case INTEGER -> {
+                    int p = start;
+                    boolean neg = buf[p] == '-';
+                    if (neg) p++;
+                    long acc = parseUnsignedDecimalBytes(buf, p, end);
+                    if (acc >= 0) {
+                        long val = neg ? -acc : acc;
+                        if (val >= Integer.MIN_VALUE && val <= Integer.MAX_VALUE) {
+                            stageIntValue(bufIdx, (int) val);
+                            return true;
+                        }
+                    }
+                    return emitConvertedStageField(new String(buf, start, len, StandardCharsets.UTF_8), bufIdx, dt);
+                }
+                case KEYWORD, TEXT -> {
+                    stageRefValue(bufIdx, byteSliceRef(bufIdx, buf, start, len));
+                    return true;
+                }
+                case DOUBLE -> {
+                    if (widenAsciiIfAllAscii(buf, start, len) == false
+                        || DeclaredTypeCoercions.isPlainNumberText(asciiScratch, 0, len) == false) {
+                        return emitConvertedStageField(new String(buf, start, len, StandardCharsets.UTF_8), bufIdx, dt);
+                    }
+                    try {
+                        stageDoubleValue(bufIdx, NumberInput.parseDouble(asciiScratch, 0, len, true));
+                        return true;
+                    } catch (NumberFormatException e) {
+                        return emitConvertedStageField(new String(buf, start, len, StandardCharsets.UTF_8), bufIdx, dt);
+                    }
+                }
+                case DATETIME, DATE_NANOS -> {
+                    boolean nanos = dt == DataType.DATE_NANOS;
+                    if (datetimeFormatter == null
+                        && (declaredFormatters == null || declaredFormatters[bufIdx] == null)
+                        && len >= 10
+                        && len <= MAX_ISO_DATE_LENGTH
+                        && widenAsciiIfAllAscii(buf, start, len)
+                        && isIsoDateShaped(asciiScratch, 0, len, nanos)) {
+                        System.arraycopy(buf, start, dateScratch, 0, len);
+                        long epoch = tryParseIsoDate(dateScratch, len, nanos);
+                        if (epoch != DateFormatter.DECLINED) {
+                            stageLongValue(bufIdx, epoch);
+                            return true;
+                        }
+                    }
+                    return emitConvertedStageField(new String(buf, start, len, StandardCharsets.UTF_8), bufIdx, dt);
+                }
+                case UNSIGNED_LONG, BOOLEAN, IP, VERSION, NULL -> {
+                    return emitConvertedStageField(new String(buf, start, len, StandardCharsets.UTF_8), bufIdx, dt);
+                }
+                default -> throw new IllegalArgumentException("Unsupported data type: " + dt);
+            }
+        }
+
+        private boolean emitUnquotedEscapedByteField(byte[] buf, int start, int end, int bufIdx, DataType dt) {
+            final byte esc = (byte) options.escapeChar();
+            final boolean trimSpaces = options.trimSpaces();
+            if (trimSpaces) {
+                while (start < end && (buf[start] & 0xFF) <= ' ') {
+                    start++;
+                }
+                if (start == end) {
+                    stagePresentEmptyValue(bufIdx, dt);
+                    return true;
+                }
+            }
+            BytesRef value = resetQuotedByteRef(bufIdx);
+            int trimmedChars = CsvTokenizerKernel.decodeUnquotedEscapedBody(buf, start, end, esc, trimSpaces, value);
+            if (trimmedChars == 0) {
+                stagePresentEmptyValue(bufIdx, dt);
+                return true;
+            }
+            if (trimmedChars > maxFieldChars) {
+                return rejectFieldTooLarge(trimmedChars);
+            }
+            if (dt == DataType.KEYWORD || dt == DataType.TEXT) {
+                if (hasCustomNullValue && value.length == nullValueUtf8.length && regionEqualsBytes(value.bytes, 0, nullValueUtf8)) {
+                    stageNullValue(bufIdx);
+                    return true;
+                }
+                stageRefValue(bufIdx, value);
+                return true;
+            }
+            return emitConvertedStageField(value.utf8ToString(), bufIdx, dt);
+        }
+
+        private boolean checkUnprojectedByteFieldCap(byte[] buf, int start, int end) {
+            if (end - start <= maxFieldChars) {
+                return true;
+            }
+            if (options.trimSpaces()) {
+                while (start < end && (buf[start] & 0xFF) <= ' ') {
+                    start++;
+                }
+                while (end > start && (buf[end - 1] & 0xFF) <= ' ') {
+                    end--;
+                }
+            }
+            int charLen = CsvTokenizerKernel.countUtf16Chars(buf, start, end, maxFieldChars);
+            if (charLen > maxFieldChars) {
+                return rejectFieldTooLarge(charLen);
+            }
+            return true;
+        }
+
+        private boolean checkUnprojectedEscapedByteFieldCap(byte[] buf, int start, int end) {
+            if (end - start <= maxFieldChars) {
+                return true;
+            }
+            int trimmedChars = CsvTokenizerKernel.decodeUnquotedEscapedBody(
+                buf,
+                start,
+                end,
+                (byte) options.escapeChar(),
+                options.trimSpaces(),
+                null
+            );
+            if (trimmedChars > maxFieldChars) {
+                return rejectFieldTooLarge(trimmedChars);
+            }
+            return true;
+        }
+
+        private BytesRef byteSliceRef(int bufIdx, byte[] buf, int start, int len) {
+            BytesRef ref = keywordScratch[bufIdx];
+            if (ref == null) {
+                ref = new BytesRef();
+                keywordScratch[bufIdx] = ref;
+            }
+            ref.bytes = buf;
+            ref.offset = start;
+            ref.length = len;
+            return ref;
+        }
+
+        private BytesRef resetQuotedByteRef(int bufIdx) {
+            BytesRef ref = quotedByteScratch[bufIdx];
+            if (ref == null) {
+                ref = new BytesRef(64);
+                quotedByteScratch[bufIdx] = ref;
+            }
+            ref.offset = 0;
+            ref.length = 0;
+            return ref;
+        }
+
+        private boolean widenAsciiIfAllAscii(byte[] buf, int start, int len) {
+            if (asciiScratch.length < len) {
+                asciiScratch = new char[Math.max(len, asciiScratch.length * 2)];
+            }
+            for (int i = 0; i < len; i++) {
+                byte b = buf[start + i];
+                if (b < 0) {
+                    return false;
+                }
+                asciiScratch[i] = (char) b;
+            }
+            return true;
+        }
+
+        private static long parseUnsignedDecimalBytes(byte[] buf, int p, int end) {
+            if (p == end) {
+                return Long.MIN_VALUE;
+            }
+            long acc = 0;
+            for (; p < end; p++) {
+                int c = buf[p] & 0xFF;
+                if (c < '0' || c > '9') {
+                    return Long.MIN_VALUE;
+                }
+                long nv = acc * 10 + (c - '0');
+                if (acc != 0 && nv / 10 != acc) {
+                    return Long.MIN_VALUE;
+                }
+                acc = nv;
+            }
+            return acc;
+        }
+
+        private static boolean regionEqualsBytes(byte[] buf, int start, byte[] target) {
+            for (int k = 0; k < target.length; k++) {
+                if (buf[start + k] != target[k]) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private static boolean regionEqualsIgnoreCaseAscii(byte[] buf, int start, String asciiTarget) {
+            for (int k = 0; k < asciiTarget.length(); k++) {
+                int a = buf[start + k] & 0xFF;
+                int b = asciiTarget.charAt(k);
+                if (a != b && (a < 'A' || a > 'Z' || a + 32 != b)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private static boolean isBlankOrCommentFirstCellBytes(byte[] buf, int from, int to, @Nullable byte[] commentPrefix, byte delim) {
+            final int delimInt = delim & 0xFF;
+            int pos = from;
+            boolean seenNonDelimWs = pos == to; // empty span is blank
+            boolean seenDelim = false;
+            while (pos < to) {
+                int b = buf[pos] & 0xFF;
+                if (b > ' ') {
+                    break;
+                }
+                if (b == delimInt) {
+                    seenDelim = true;
+                } else {
+                    seenNonDelimWs = true;
+                }
+                pos++;
+            }
+            if (pos == to) {
+                return seenNonDelimWs;
+            }
+            if (seenDelim || (buf[pos] & 0xFF) == delimInt || commentPrefix == null || commentPrefix.length == 0) {
+                return false;
+            }
+            int cellEnd = to;
+            for (int k = pos + 1; k < to; k++) {
+                if ((buf[k] & 0xFF) == delimInt) {
+                    cellEnd = k;
+                    break;
+                }
+            }
+            if (pos + commentPrefix.length > cellEnd) {
+                return false;
+            }
+            return regionEqualsBytes(buf, pos, commentPrefix);
         }
 
         /**

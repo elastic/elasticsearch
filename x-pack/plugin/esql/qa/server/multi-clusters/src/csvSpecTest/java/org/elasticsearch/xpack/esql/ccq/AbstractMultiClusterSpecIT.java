@@ -36,6 +36,7 @@ import org.junit.rules.TestRule;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.nio.file.Path;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
@@ -333,14 +334,7 @@ public abstract class AbstractMultiClusterSpecIT extends EsqlSpecTestCase {
             bothClustersAtCurrentVersion() == false && testCase.requiredCapabilities.contains(DECISION_COMMAND.capabilityName())
         );
 
-        // This harness rewrites a FROM command's index pattern to the remote (*:index) form, but does not rewrite the
-        // EQL command's leading index pattern the same way, so its specs cannot target the remote here. The EQL command
-        // itself supports CCS (a remote:pattern in its leading argument, see CrossClusterEqlCommandIT); this is only a
-        // spec-harness limitation. Skip in CCS.
-        assumeFalse(
-            "EQL command specs are not rewritten for CCS by this harness",
-            testCase.requiredCapabilities.contains(EQL_COMMAND.capabilityName())
-        );
+        assumeFalse("the subquery rewrite of this harness does not rewrite EQL sources for CCS", hasEqlAndSubqueries(testCase));
     }
 
     private TestFeatureService remoteFeaturesService() throws IOException {
@@ -516,15 +510,11 @@ public abstract class AbstractMultiClusterSpecIT extends EsqlSpecTestCase {
         if (dataLocation == null) {
             dataLocation = randomFrom(DataLocation.values());
         }
-        if (hasParamsInSourceCommand(testCase)) {
+        if (hasParamsInSourceCommand(testCase) || hasEqlAndSubqueries(testCase)) {
             // skipped in shouldSkipTest
             return testCase;
         }
-        if (testCase.requiredCapabilities.contains(WHERE_IN_SUBQUERY_WITHOUT_VIEW.capabilityName())
-            || testCase.requiredCapabilities.contains(WHERE_IN_SUBQUERY_WITH_VIEW.capabilityName())
-            || testCase.requiredCapabilities.contains(SUBQUERY_IN_FROM_COMMAND.capabilityName())
-            || testCase.requiredCapabilities.contains(JOIN_ON_SUBQUERY.capabilityName())
-            || testCase.requiredCapabilities.contains(NAMED_SUBQUERY_LET.capabilityName())) {
+        if (hasSubqueries(testCase)) {
             return convertSubqueryToRemoteIndices(testCase);
         }
         String query = testCase.query;
@@ -542,13 +532,25 @@ public abstract class AbstractMultiClusterSpecIT extends EsqlSpecTestCase {
         if (offset != 0) {
             final String pattern = "\\b1:(\\d+)\\b";
             final Pattern regex = Pattern.compile(pattern);
+            int rewrittenFrom = Arrays.mismatch(query.toCharArray(), testCase.query.toCharArray());
             testCase.adjustExpectedWarnings(warning -> regex.matcher(warning).replaceAll(match -> {
                 int position = Integer.parseInt(match.group(1));
-                int newPosition = position + offset;
-                return "1:" + newPosition;
+                return "1:" + (position - 1 > rewrittenFrom ? position + offset : position);
             }));
         }
         return testCase;
+    }
+
+    private static boolean hasSubqueries(CsvSpecReader.CsvTestCase testCase) {
+        return testCase.requiredCapabilities.contains(WHERE_IN_SUBQUERY_WITHOUT_VIEW.capabilityName())
+            || testCase.requiredCapabilities.contains(WHERE_IN_SUBQUERY_WITH_VIEW.capabilityName())
+            || testCase.requiredCapabilities.contains(SUBQUERY_IN_FROM_COMMAND.capabilityName())
+            || testCase.requiredCapabilities.contains(JOIN_ON_SUBQUERY.capabilityName())
+            || testCase.requiredCapabilities.contains(NAMED_SUBQUERY_LET.capabilityName());
+    }
+
+    private static boolean hasEqlAndSubqueries(CsvSpecReader.CsvTestCase testCase) {
+        return testCase.requiredCapabilities.contains(EQL_COMMAND.capabilityName()) && hasSubqueries(testCase);
     }
 
     static boolean canUseRemoteIndicesOnly() {

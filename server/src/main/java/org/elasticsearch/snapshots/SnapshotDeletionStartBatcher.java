@@ -208,9 +208,10 @@ final class SnapshotDeletionStartBatcher {
      * "If possible" because deletions only run when there's no snapshots being taken - otherwise, the {@link SnapshotDeletionsInProgress}
      * entry is left in state {@link SnapshotDeletionsInProgress.State#WAITING} and will be picked up when a snapshot finalization
      * removes the last entry from {@link SnapshotsInProgress}.
-     * <p>
-     * The {@code timeout} bounds only the time that the request spends queued, up to the point that the cluster state update which starts
-     * the deletion is computed.
+     *
+     * @param timeout bounds the time the start-deletion task spends on the master-service queue. Note that starting the deletion may
+     *                involve other delays, including other waits to execute cluster state updates, and this timeout does not apply to
+     *                those tasks.
      */
     void startDeletion(
         ProjectId projectId,

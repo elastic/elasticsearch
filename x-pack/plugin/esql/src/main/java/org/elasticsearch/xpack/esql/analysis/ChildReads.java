@@ -23,7 +23,8 @@ import java.util.List;
  * {@code host} of {@code a}.
  * <p>
  * {@link Analyzer.ResolveRefs} asks for the read where a command takes an expression and no column has the name. A command that
- * takes the name of a column, such as {@code KEEP}, does not take a child, and the name stays an unknown column there.
+ * takes the name of a column, such as {@code KEEP}, does not take a child, and the name stays an unknown column there, in every
+ * mode of {@code unmapped_fields}: a name that a map-like column answers is never an unmapped field.
  */
 public final class ChildReads {
 
@@ -57,13 +58,33 @@ public final class ChildReads {
      */
     @Nullable
     public static Attribute mapColumn(UnresolvedAttribute name, List<Attribute> scope) {
+        Attribute answer = answer(name, scope);
+        return answer == null || answer instanceof UnresolvedAttribute || answer.name().equals(name.name()) ? null : answer;
+    }
+
+    /**
+     * Whether {@code name} is the child of a map-like column of {@code scope}, or may turn out to be one. Unlike for
+     * {@link #mapColumn}, {@code scope} may hold names that are not resolved yet, as {@link UnresolvedAttribute}s: what such a name
+     * is, or what is under it, is only known once it is resolved, so it may be a child until then.
+     */
+    public static boolean mayBeChild(UnresolvedAttribute name, List<Attribute> scope) {
+        Attribute answer = answer(name, scope);
+        return answer != null && (answer instanceof UnresolvedAttribute || answer.name().equals(name.name()) == false);
+    }
+
+    /**
+     * What answers {@code name} in {@code scope}: the column of that name, or else the most specific column whose name is a prefix
+     * of it and that is map-like with such a child, or not resolved yet. {@code null} if nothing does.
+     */
+    @Nullable
+    private static Attribute answer(UnresolvedAttribute name, List<Attribute> scope) {
         String full = name.name();
         if (full.indexOf('.') < 0 || name.qualifier() != null) {
             return null;
         }
         for (Attribute column : scope) {
             if (column.synthetic() == false && column.name().equals(full)) {
-                return null;
+                return column;
             }
         }
         for (int dot = full.lastIndexOf('.'); dot > 0; dot = full.lastIndexOf('.', dot - 1)) {
@@ -73,7 +94,8 @@ public final class ChildReads {
                 if (column.synthetic() || column.name().equals(prefix) == false) {
                     continue;
                 }
-                if (MapLike.isMapLike(column.dataType()) && MapLike.of(column.dataType()).childType(path) != null) {
+                if (column instanceof UnresolvedAttribute
+                    || MapLike.isMapLike(column.dataType()) && MapLike.of(column.dataType()).childType(path) != null) {
                     return column;
                 }
             }

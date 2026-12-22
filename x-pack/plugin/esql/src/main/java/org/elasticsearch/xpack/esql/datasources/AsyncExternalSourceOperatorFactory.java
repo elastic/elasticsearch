@@ -1709,7 +1709,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
      * reader if no adaptation is needed. The mapping must already be query-width (as
      * {@link ColumnMapping#mapFilters} indexes {@code queryDataSchema} by mapping slot).
      */
-    private FormatReader readerForMapping(@Nullable ColumnMapping mapping) {
+    FormatReader readerForMapping(@Nullable ColumnMapping mapping) {
         FormatReader reader = formatReader;
         if (pushedExpressions.isEmpty() == false && pushdownSupport != null && mapping != null) {
             List<Expression> adapted = mapping.mapFilters(pushedExpressions, queryDataSchema);
@@ -1717,14 +1717,15 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
                 if (adapted.isEmpty()) {
                     // Every adapted conjunct was dropped — typically because this file has a one-way
                     // widening cast (e.g. int32→KEYWORD) and every conjunct referenced that column.
-                    // Do NOT clear the filter entirely: YES-pushed conjuncts (LIKE-family) were
-                    // removed from FilterExec and must still be enforced by the reader. Re-push only
-                    // the YES conjuncts from the original list so they reach the evaluator, while the
-                    // RECHECK conjuncts remain in FilterExec. (A YES conjunct on the cast column itself
-                    // is the one case the reader cannot answer here; PushFiltersToSource keeps those in
-                    // the FilterExec as well, so the reader's "no constraint" answer is re-checked.)
+                    // Do NOT clear the filter entirely: YES-pushed conjuncts on non-cast (including
+                    // missing) columns were removed from FilterExec and must still be enforced by
+                    // the reader. YES conjuncts that reference a cast column of this file cannot be
+                    // evaluated against pre-cast physical blocks and are already retained in
+                    // FilterExec via castConjuncts, so exclude them here.
+                    Set<String> castColumns = mapping.castColumnNames(queryDataSchema);
                     List<Expression> yesConjuncts = pushedExpressions.stream()
-                        .filter(e -> pushdownSupport.canPush(e) == FilterPushdownSupport.Pushability.YES)
+                        .filter(e -> pushdownSupport.canPush(physicalForCanPush(e)) == FilterPushdownSupport.Pushability.YES)
+                        .filter(e -> castColumns.isEmpty() || e.references().stream().noneMatch(r -> castColumns.contains(r.name())))
                         .toList();
                     reader = applyPushedFilter(yesConjuncts);
                 } else {
@@ -1742,6 +1743,13 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
      * returns a reader variant carrying the resulting pushed filter, or one with no filter when
      * nothing pushes. Shared by both branches of {@link #readerForMapping}.
      */
+    private Expression physicalForCanPush(Expression logicalExpr) {
+        if (renames.isEmpty()) {
+            return logicalExpr;
+        }
+        return PhysicalNames.translateExpressionNames(List.of(logicalExpr), renames).get(0);
+    }
+
     private FormatReader applyPushedFilter(List<Expression> logicalExprs) {
         if (logicalExprs.isEmpty()) {
             return formatReader.withPushedFilter(null);
@@ -1910,6 +1918,22 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
     }
 
     /**
+     * Checks {@link #noFurtherCandidates()} and closes any paged {@link ExternalSliceQueue}
+     * immediately so TopN dominance or satisfied LIMIT drops prefetches and refunds page leases
+     * without waiting for the last driver operator close. Must not be called while holding
+     * {@code sliceQueue}'s monitor or {@code this} monitor.
+     */
+    private boolean stopIfNoFurtherCandidates() {
+        if (noFurtherCandidates() == false) {
+            return false;
+        }
+        if (sliceQueue != null) {
+            sliceQueue.close();
+        }
+        return true;
+    }
+
+    /**
      * Row cap to hand a reader that is about to open a unit already gated by
      * {@link #noFurtherCandidates()}. Strict pushed LIMIT may prefetch-clip at
      * {@code remaining()}. Non-strict policies ({@code skip_row}) pass
@@ -2009,7 +2033,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         }
         ActionListener<Void> started = ActionListener.runAfter(finishBuffer, this::onFilteredLimitProducerFinished);
         ParkedProducer candidate = new ParkedProducer(state, finishBuffer);
-        FilteredLimitReaderRamp.Submit submit = readerRamp.submit(candidate, noFurtherCandidates() || state.buffer.noMoreInputs());
+        FilteredLimitReaderRamp.Submit submit = readerRamp.submit(candidate, stopIfNoFurtherCandidates() || state.buffer.noMoreInputs());
         switch (submit) {
             case START -> {
                 try {
@@ -2049,7 +2073,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
      * accept no new hits start the rest at once.
      */
     private void maybeRampAfterUnit(ProducerState state) {
-        if (filteredLimitRamp() == false || noFurtherCandidates()) {
+        if (filteredLimitRamp() == false || stopIfNoFurtherCandidates()) {
             return;
         }
         // A pushed LIMIT is charged in deliverPage. An observed one is not until LimitOperator sees the page:
@@ -2322,6 +2346,8 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         /** Set when {@link ExternalSliceQueue#nextSplit()} is null but a listing page may still arrive. */
         @Nullable
         SubscribableListener<Void> refillSignal;
+        /** True only when {@link #refillSignal} is an unfinished {@link ExternalSliceQueue#refill} wait. */
+        boolean refillFromQueue;
 
         ProducerState(
             @Nullable ExternalSliceQueue queue,
@@ -2417,14 +2443,19 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
                             break;
                         }
                         SubscribableListener<Void> refill = state.refillSignal;
+                        boolean refillFromQueue = state.refillFromQueue;
                         state.refillSignal = null;
-                        if (refill == null || noFurtherCandidates() || state.buffer.noMoreInputs()) {
+                        state.refillFromQueue = false;
+                        if (refill == null || stopIfNoFurtherCandidates() || state.buffer.noMoreInputs()) {
                             state.buffer.commitInFlightBytes();
                             snapshotFormatReaderStatus(state);
                             completeProducer(state, completionListener);
                             return;
                         }
                         if (refill.isDone() == false) {
+                            if (refillFromQueue) {
+                                state.queue.recordEmptyWait();
+                            }
                             state.opening.set(false);
                             handedOff = true;
                             parkUntilReady(refill, state, completionListener);
@@ -2641,7 +2672,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
             if (state.producerFinished.get()) {
                 return DrainResult.DONE;
             }
-            if (noFurtherCandidates()) {
+            if (stopIfNoFurtherCandidates()) {
                 return DrainResult.DONE;
             }
             if (buffer.noMoreInputs()) {
@@ -2687,7 +2718,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
                 pages.revokeOvershootOnPark();
                 return parkUntilReadyWithPage(space, page, state, completionListener);
             }
-            if (buffer.noMoreInputs() || noFurtherCandidates()) {
+            if (buffer.noMoreInputs() || stopIfNoFurtherCandidates()) {
                 page.releaseBlocks();
                 return DrainResult.DONE;
             }
@@ -2769,7 +2800,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         state.buffer.waitForReadyOrFinished(signal).addListener(ActionListener.wrap(v -> {
             boolean consumed = false;
             try {
-                if (state.buffer.noMoreInputs() || noFurtherCandidates()) {
+                if (state.buffer.noMoreInputs() || stopIfNoFurtherCandidates()) {
                     consumed = true;
                     page.releaseBlocks();
                 } else {
@@ -2959,7 +2990,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
 
     private boolean advanceToNextUnitUnguarded(ProducerState state) throws IOException {
         while (true) {
-            if (noFurtherCandidates()) {
+            if (stopIfNoFurtherCandidates()) {
                 return false;
             }
             if (state.buffer.noMoreInputs()) {
@@ -2996,7 +3027,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
      * disagree. Always calling {@link ExternalSliceQueue#refill} here would skip the quiesce wait.
      */
     private void maybeStartRefill(ProducerState state) {
-        if (noFurtherCandidates() || state.buffer.noMoreInputs()) {
+        if (stopIfNoFurtherCandidates() || state.buffer.noMoreInputs()) {
             return;
         }
         ExternalSliceQueue.ListingState listing = state.queue.listingState();
@@ -3004,6 +3035,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         // a sibling would claim them and this producer would sleep through the whole page.
         if (listing.remaining() > 0) {
             state.refillSignal = SubscribableListener.nullSuccess();
+            state.refillFromQueue = false;
             return;
         }
         if (listing.needsRefill() == false) {
@@ -3011,6 +3043,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         }
         if (shouldQuiesceBeforeRefill() && isCaughtUp() == false) {
             state.refillSignal = quiesceThenRefill(state);
+            state.refillFromQueue = false;
             return;
         }
         SubscribableListener<Void> refill = state.queue.refill(this::refillCancelled);
@@ -3019,6 +3052,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
             refill.addListener(ActionListener.wrap(v -> {}, failure::set));
             if (failure.get() != null) {
                 state.refillSignal = refill;
+                state.refillFromQueue = false;
                 return;
             }
             // Listing exhausted: do not set refillSignal or the open loop retries forever.
@@ -3029,6 +3063,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
             }
         }
         state.refillSignal = refill;
+        state.refillFromQueue = refill.isDone() == false;
         state.buffer.setSplitsTotal(state.queue.totalSlices());
     }
 
@@ -3049,7 +3084,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         class Arm implements ActionListener<Void> {
             @Override
             public void onResponse(Void ignored) {
-                if (state.buffer.noMoreInputs() || noFurtherCandidates()) {
+                if (state.buffer.noMoreInputs() || stopIfNoFurtherCandidates()) {
                     done.onResponse(null);
                     return;
                 }
@@ -3064,7 +3099,11 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
                 // refill() re-checks pending/continuation under the lock. Do not gate on
                 // needsRefill() here: a concurrent append between that check and refill()
                 // would complete the producer while splits sit in pending.
-                state.queue.refill(AsyncExternalSourceOperatorFactory.this::refillCancelled).addListener(ActionListener.wrap(v -> {
+                SubscribableListener<Void> refill = state.queue.refill(AsyncExternalSourceOperatorFactory.this::refillCancelled);
+                if (refill.isDone() == false) {
+                    state.queue.recordEmptyWait();
+                }
+                refill.addListener(ActionListener.wrap(v -> {
                     state.buffer.setSplitsTotal(state.queue.totalSlices());
                     done.onResponse(null);
                 }, done::onFailure));
@@ -3109,20 +3148,22 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
      */
     private boolean openNextSliceQueueLeaf(ProducerState state) throws IOException {
         if (batchReadCapable && state.leaves == null) {
-            if (noFurtherCandidates()) {
+            if (stopIfNoFurtherCandidates()) {
                 return false;
             }
             return openNextBatch(state);
         }
         ExternalSplit leaf;
         while (true) {
-            if (noFurtherCandidates()) {
+            if (stopIfNoFurtherCandidates()) {
                 return false;
             }
             if (state.leaves == null || state.leafIndex >= state.leaves.size()) {
                 releaseQueueClaim(state);
                 ExternalSplit split = state.queue.nextSplit();
                 if (split == null) {
+                    state.leaves = null;
+                    state.leafIndex = 0;
                     maybeStartRefill(state);
                     return false;
                 }
@@ -3407,7 +3448,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
      * this method is currently never entered.
      */
     private boolean openNextBatch(ProducerState state) throws IOException {
-        if (noFurtherCandidates()) {
+        if (stopIfNoFurtherCandidates()) {
             return false;
         }
         int remaining = state.queue.remaining();

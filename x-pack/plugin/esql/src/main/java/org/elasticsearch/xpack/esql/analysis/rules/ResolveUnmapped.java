@@ -102,7 +102,7 @@ import static org.elasticsearch.xpack.esql.core.util.CollectionUtils.combine;
  * null ({@link #nullFillViewBoundaries}) — the virtual index has no {@code _source} to load from.
  * Re-enabled inside a body only by a future SET unmapped_fields in the view definition itself.
  * <p>
- * A name that may still turn out to be the child of a map-like column is left to ResolveRefs, see {@link #mayBeChild}.
+ * A name that a map-like column answers is the child of that column and never an unmapped field, see {@link #isChild}.
  * <p>
  * The subquery of a {@link SubqueryJoin} is a scope of its own too, but under the same setting: a reference written in it is
  * nullified or loaded in its own sources, while a reference after the join that neither side outputs is nullified or loaded on
@@ -254,7 +254,7 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
         // All UAs (multiple per name) for refreshPlan (which needs to refresh every occurrence in the plan).
         Set<UnresolvedAttribute> allUnresolved = new HashSet<>();
         for (List<UnresolvedAttribute> uas : unresolvedByName.values()) {
-            List<UnresolvedAttribute> unmapped = uas.stream().filter(ua -> mayBeChild(plan, ua, context) == false).toList();
+            List<UnresolvedAttribute> unmapped = uas.stream().filter(ua -> isChild(plan, ua, context) == false).toList();
             if (unmapped.isEmpty() == false) {
                 unresolved.add(unmapped.getFirst());
                 allUnresolved.addAll(unmapped);
@@ -271,20 +271,81 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
     }
 
     /**
-     * Whether {@code name} may still turn out to be the child of a map-like column of the input of {@code plan}, see
-     * {@link ChildReads}: it is under one, and ResolveRefs has not been at {@code plan} since its input resolved. Only a name
-     * that ResolveRefs found no column and no child for is unmapped.
+     * Whether {@code name} is the child of a map-like column, see {@link ChildReads}, in the scope that {@code plan} resolves it
+     * in. A child comes before an unmapped field. This does not depend on whether ResolveRefs has been at {@code plan} yet, nor on
+     * whether {@code plan} takes a child where the name is: where it does not, the name stays an unknown column.
      */
-    private static boolean mayBeChild(LogicalPlan plan, UnresolvedAttribute name, AnalyzerContext context) {
+    private static boolean isChild(LogicalPlan plan, UnresolvedAttribute name, AnalyzerContext context) {
         if (ChildReads.enabled(context) == false) {
             return false;
         }
-        for (LogicalPlan child : plan.children()) {
-            if (ChildReads.mapColumn(name, child.output()) != null) {
-                return Analyzer.ResolveRefs.resolves(plan, context);
+        // Only a name with a dot can be under a map; checked first, as building the scope is not free
+        if (name.name().indexOf('.') < 0 || name.qualifier() != null) {
+            return false;
+        }
+        if (plan instanceof UnaryPlan unary) {
+            return ChildReads.mayBeChild(name, scopeOf(unary, name));
+        }
+        // A join asks each of its sides on its own: a map on either one makes the name a child. A column of that name on the
+        // other side does not hide the map, as it would in the merged output of both sides.
+        for (int i = 0; i < plan.children().size(); i++) {
+            if (isOtherScope(plan, i) == false && ChildReads.mayBeChild(name, plan.children().get(i).output())) {
+                return true;
             }
         }
         return false;
+    }
+
+    /**
+     * The columns that ResolveRefs resolves {@code name} against in {@code plan}: the output of the child and, in the commands
+     * that define names for the rest of themselves, those names. One that is not resolved yet is an {@link UnresolvedAttribute}.
+     */
+    private static List<Attribute> scopeOf(UnaryPlan plan, UnresolvedAttribute name) {
+        List<Attribute> scope = new ArrayList<>(plan.child().output());
+        if (plan instanceof Eval eval) {
+            // A field sees the names of the fields before it: stop at the field that the name is written in
+            for (Alias field : eval.fields()) {
+                if (isWrittenIn(field, name)) {
+                    break;
+                }
+                define(scope, field.toAttribute());
+            }
+        } else if (plan instanceof Aggregate aggregate) {
+            // An aggregate sees the groupings, a grouping does not
+            if (aggregate.groupings().stream().noneMatch(grouping -> isWrittenIn(grouping, name))) {
+                for (Expression grouping : aggregate.groupings()) {
+                    if (grouping instanceof NamedExpression named) {
+                        define(scope, named.toAttribute());
+                    }
+                }
+            }
+        } else if (plan instanceof ResolvingProject project && project.kind() == ResolvingProject.Kind.RENAME) {
+            // A renaming sees the renamings before it
+            for (NamedExpression renaming : project.writtenProjections()) {
+                if (renaming instanceof Alias alias && alias.child() instanceof UnresolvedAttribute from) {
+                    if (from.name().equals(name.name())) {
+                        break;
+                    }
+                    Attribute renamed = scope.stream().filter(column -> column.name().equals(from.name())).findFirst().orElse(null);
+                    scope.remove(renamed);
+                    // A renamed name that is not resolved yet stays one under its new name
+                    boolean pending = renamed == null || renamed instanceof UnresolvedAttribute;
+                    define(scope, pending ? new UnresolvedAttribute(alias.source(), alias.name()) : renamed.withName(alias.name()));
+                }
+            }
+        }
+        return scope;
+    }
+
+    /** Whether this very occurrence of {@code name} is in {@code expression}; another name spelled the same does not count. */
+    private static boolean isWrittenIn(Expression expression, UnresolvedAttribute name) {
+        return expression.anyMatch(e -> e == name);
+    }
+
+    /** Adds {@code column} to {@code scope}, where it hides a column of the same name. */
+    private static void define(List<Attribute> scope, Attribute column) {
+        scope.removeIf(hidden -> hidden.name().equals(column.name()));
+        scope.add(column);
     }
 
     /**
@@ -767,35 +828,42 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
     }
 
     /**
-     * @return the {@link UnresolvedAttribute}s, by identity, in the aggregates of an Aggregate found in the plan outside view bodies that
-     * name one of its own aliased groupings. {@code STATS ... BY alias = expression} adds a reference to {@code alias} to the
-     * aggregates, which is the output of the grouping and not an input field, and an aggregate may use it too, as in
-     * {@code STATS s = SUM(x) + alias BY alias = expression}. A grouping that is also one of the aggregates is left out, as its references
-     * are input references: that is a bare grouping, which is the same reference in both, and the groupings of an INLINE STATS, which
-     * are in the aggregates themselves. So are the references of other nodes, even when they have the name of an alias that an Aggregate
-     * exports: they are looked for in the output of their own children.
+     * The names in the aggregates of an Aggregate, outside view bodies, that refer to one of its own aliased groupings and so are no
+     * input fields. They are returned by identity.
+     * <p>
+     * In {@code STATS s = SUM(x) + g BY g = TO_UPPER(y)}, the {@code g} in {@code SUM(x) + g} is the grouping. So is the reference to
+     * {@code g} that the aggregates get for the grouping itself.
+     * <p>
+     * A name inside a grouping is an input field, also when it has the name of the grouping: in {@code BY y = TO_UPPER(y)}, the
+     * {@code y} in {@code TO_UPPER(y)} is the field. The aggregates can hold such a name too: an {@code INLINE STATS} has the grouping
+     * {@code y = TO_UPPER(y)} in its aggregates a second time, and a bare grouping {@code BY y} is the same reference in both. These
+     * are input fields as well and are not returned. They are recognized as the very references that the groupings hold: while it is
+     * not resolved, the copy of a grouping can be another {@link Alias} than the grouping, as each is rewritten on its own, but it
+     * still holds the same {@link UnresolvedAttribute}.
+     * <p>
+     * The names of other nodes are not returned either, even when they have the name of a grouping alias: they are looked for in
+     * the output of their own children.
      */
     private static Set<UnresolvedAttribute> exportedGroupingAliases(LogicalPlan plan) {
         Set<UnresolvedAttribute> exported = Collections.newSetFromMap(new IdentityHashMap<>());
         ViewUtils.forEachOutsideViews(plan, p -> {
             if (p instanceof Aggregate agg) {
                 Set<String> aliasNames = new HashSet<>();
-                Set<Expression> groupings = Collections.newSetFromMap(new IdentityHashMap<>());
+                // The references inside the groupings, by identity: they read the input wherever the plan holds them
+                Set<UnresolvedAttribute> inputReferencesOfGroupings = Collections.newSetFromMap(new IdentityHashMap<>());
                 for (var grouping : agg.groupings()) {
-                    groupings.add(grouping);
+                    grouping.forEachDown(UnresolvedAttribute.class, inputReferencesOfGroupings::add);
                     if (grouping instanceof Alias alias) {
                         aliasNames.add(alias.name());
                     }
                 }
                 if (aliasNames.isEmpty() == false) {
                     for (NamedExpression aggregate : agg.aggregates()) {
-                        if (groupings.contains(aggregate) == false) {
-                            aggregate.forEachDown(UnresolvedAttribute.class, ua -> {
-                                if (aliasNames.contains(ua.name())) {
-                                    exported.add(ua);
-                                }
-                            });
-                        }
+                        aggregate.forEachDown(UnresolvedAttribute.class, ua -> {
+                            if (aliasNames.contains(ua.name()) && inputReferencesOfGroupings.contains(ua) == false) {
+                                exported.add(ua);
+                            }
+                        });
                     }
                 }
             }

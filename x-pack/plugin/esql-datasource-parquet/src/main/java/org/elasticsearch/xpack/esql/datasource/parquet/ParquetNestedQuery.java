@@ -41,8 +41,6 @@ record ParquetNestedQuery(String path, List<Field> fields, List<Expression> conj
         private static final Translation NO = new Translation(Pushability.NO, null);
     }
 
-    private static final ParquetFilterPushdownSupport PUSHDOWN = new ParquetFilterPushdownSupport();
-
     /**
      * Takes the top-level conjuncts of the predicate that read only element fields and that pushdown of ordinary columns converts.
      * A conjunct that pushdown calls a recheck, or that is left out, makes the translation a {@link Pushability#RECHECK}, and a
@@ -70,7 +68,7 @@ record ParquetNestedQuery(String path, List<Field> fields, List<Expression> conj
                 continue;
             }
             Expression rewritten = PushdownLiteralConversion.rewrite(conjunct);
-            Pushability pushability = PUSHDOWN.canPush(rewritten);
+            Pushability pushability = ParquetFilterPushdownSupport.canPushForNested(rewritten);
             if (pushability == Pushability.NO) {
                 continue;
             }

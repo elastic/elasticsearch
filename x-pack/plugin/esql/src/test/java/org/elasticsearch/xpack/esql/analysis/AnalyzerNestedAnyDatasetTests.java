@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.analysis;
 
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.Build;
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.cluster.metadata.DataSourceReference;
 import org.elasticsearch.cluster.metadata.Dataset;
 import org.elasticsearch.cluster.metadata.ProjectId;
@@ -22,6 +23,7 @@ import org.elasticsearch.xpack.esql.TestAnalyzer;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.DatasetNestedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
@@ -37,6 +39,8 @@ import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.AbstractNestedPredicate;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.DatasetNestedPredicate;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedAny;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
 import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
@@ -70,12 +74,13 @@ import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.startsWith;
 
 /**
- * Analysis of {@code NESTED_ANY} over a dataset whose column {@code answers} is a list of structs. The column stays an
- * unsupported column that carries its dataset field, and the predicate reads the element fields from it. {@link #bind} stops
+ * Analysis of {@code NESTED_ANY} over a dataset whose column {@code answers} is a list of structs. The column is a nested column
+ * that carries its dataset field, and the predicate reads the element fields from it. {@link #bind} stops
  * before the verifier, which refuses the bound predicate until a dataset can run it.
  */
 public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
     private static final String S3_PATH = "s3://bucket/dns.parquet";
+    private static final TransportVersion NESTED_TYPE = TransportVersion.fromName("esql_nested_data_type");
     private static final String DATASET = "dns";
     private static final String REFUSAL = "NESTED_ANY is not supported over a dataset";
 
@@ -90,9 +95,92 @@ public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
         return withDefaultLimitWarning(super.filteredWarnings());
     }
 
+    /** A dataset binds its own form of the predicate, carrying the list the body reads from. */
+    public void testWhereBindsToTheDatasetForm() {
+        DatasetNestedPredicate predicate = datasetPredicate(bind("FROM dns | WHERE NESTED_ANY(answers, answers.ttl < 60)"));
+        assertThat(predicate.path(), equalTo("answers"));
+        assertThat(predicate.list(), equalTo(answers().withChildFields(Set.of("ttl")::contains)));
+        assertThat(predicate.dataType(), equalTo(DataType.BOOLEAN));
+    }
+
+    /** The list is the dataset's own field, with the element fields the body reads and nothing else. */
+    public void testTheListIsTheDatasetFieldRestrictedToWhatTheBodyReads() {
+        DatasetField answers = answers();
+        DatasetNestedPredicate predicate = datasetPredicate(
+            bind("FROM dns | WHERE NESTED_ANY(answers, answers.type == \"CNAME\" AND answers.meta.src == \"x\")")
+        );
+        assertThat(predicate.list().name(), equalTo("answers"));
+        assertThat(predicate.list().kind(), equalTo(DatasetField.Kind.LIST));
+        assertThat(predicate.list().nullable(), equalTo(answers.nullable()));
+        assertThat(predicate.list().element().children().keySet(), containsInAnyOrder("type", "meta"));
+        assertThat(predicate.list().childFields().keySet(), contains("meta.src", "type"));
+        assertThat(predicate.list().childFields().get("type"), contains(answers.element().children().get("type")));
+        assertThat(predicate.list().element().children().get("meta").nullable(), equalTo(true));
+    }
+
+    /** A predicate that reads no element field keeps the list, with an element that has no fields. */
+    public void testTheListOfAPredicateThatReadsNothingHasNoElementFields() {
+        DatasetNestedPredicate predicate = datasetPredicate(bind("FROM dns | EVAL hit = NESTED_ANY(answers, true)"));
+        assertThat(predicate.inputs(), hasSize(0));
+        assertThat(predicate.list().name(), equalTo("answers"));
+        assertThat(predicate.list().element().children().keySet(), equalTo(Set.of()));
+    }
+
+    /**
+     * The path is where the list is in the dataset, not the name the list has in its own parent: a list below an element is
+     * read through the list that holds it, and another column may have the same name.
+     */
+    public void testPathOfAListBelowAnElementIsItsFieldPath() {
+        assumeTrue("NESTED_EXPAND needs the nested feature flag", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
+        DatasetField parts = DatasetField.list(
+            "parts",
+            true,
+            DatasetField.struct("p", true, Map.of("pn", DatasetField.value("pn", KEYWORD, true)))
+        );
+        DatasetField items = DatasetField.list(
+            "items",
+            true,
+            DatasetField.struct("e", true, Map.of("sku", DatasetField.value("sku", KEYWORD, true), "parts", parts))
+        );
+        List<DatasetField> columns = List.of(DatasetField.value("question", KEYWORD, true), items, parts);
+
+        DatasetNestedPredicate predicate = datasetPredicate(
+            bind(columns, "FROM dns | NESTED_EXPAND items | WHERE NESTED_ANY(items.parts.pn == \"x\")", TransportVersion.current())
+        );
+        assertThat(predicate.path(), equalTo("items.parts"));
+        assertThat(predicate.relativePaths(), contains("pn"));
+        assertThat(names(predicate.inputs()), contains("items.parts.pn"));
+        assertThat(predicate.list(), equalTo(parts));
+    }
+
+    /** The list is the dataset's own field: expanding the column that holds it does not make it nullable here. */
+    public void testListBelowAnElementKeepsTheNullabilityTheDatasetGivesIt() {
+        assumeTrue("NESTED_EXPAND needs the nested feature flag", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
+        DatasetField parts = DatasetField.list(
+            "parts",
+            false,
+            DatasetField.struct("p", false, Map.of("pn", DatasetField.value("pn", KEYWORD, false)))
+        );
+        DatasetField items = DatasetField.list(
+            "items",
+            true,
+            DatasetField.struct("e", true, Map.of("sku", DatasetField.value("sku", KEYWORD, true), "parts", parts))
+        );
+        List<DatasetField> columns = List.of(DatasetField.value("question", KEYWORD, true), items);
+
+        DatasetNestedPredicate predicate = datasetPredicate(
+            bind(columns, "FROM dns | NESTED_EXPAND items | WHERE NESTED_ANY(items.parts.pn == \"x\")", TransportVersion.current())
+        );
+        assertThat(predicate.path(), equalTo("items.parts"));
+        assertThat(predicate.list(), equalTo(parts));
+        assertFalse(predicate.list().nullable());
+        assertFalse(predicate.list().element().nullable());
+        assertFalse(predicate.list().element().children().get("pn").nullable());
+    }
+
     public void testWhereBindsToANestedPredicate() {
         LogicalPlan plan = bind("FROM dns | WHERE NESTED_ANY(answers, answers.type == \"CNAME\" AND answers.ttl < 60) | KEEP question");
-        NestedPredicate predicate = predicate(plan);
+        AbstractNestedPredicate predicate = predicate(plan);
         assertThat(predicate.path(), equalTo("answers"));
         assertThat(predicate.dataType(), equalTo(DataType.BOOLEAN));
         assertThat(predicate.relativePaths(), contains("type", "ttl"));
@@ -114,7 +202,7 @@ public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
     }
 
     public void testChildrenAreReferencesWithTheElementFieldTypes() {
-        NestedPredicate predicate = predicate(
+        AbstractNestedPredicate predicate = predicate(
             bind("FROM dns | WHERE NESTED_ANY(answers, answers.type == \"A\" AND answers.ttl < 60 AND answers.meta.src == \"x\")")
         );
         assertThat(predicate.inputs(), hasSize(3));
@@ -132,7 +220,7 @@ public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
     }
 
     public void testAFieldReadTwiceIsOneInput() {
-        NestedPredicate predicate = predicate(bind("FROM dns | WHERE NESTED_ANY(answers, answers.ttl > 10 AND answers.ttl < 60)"));
+        AbstractNestedPredicate predicate = predicate(bind("FROM dns | WHERE NESTED_ANY(answers, answers.ttl > 10 AND answers.ttl < 60)"));
         assertThat(predicate.inputs(), hasSize(1));
         assertThat(predicate.relativePaths(), contains("ttl"));
         Set<NameId> ids = new HashSet<>();
@@ -155,7 +243,7 @@ public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
             project(),
             S3_PATH,
             List.of(DatasetField.value("question", KEYWORD, true), DatasetField.list("answers", false, element))
-        ).minimumTransportVersion(NestedPredicate.VERSION);
+        ).minimumTransportVersion(NESTED_TYPE);
         LogicalPlan plan = new UnverifiedAnalyzer(analyzer.buildContext()).bind(
             rewrite("FROM dns | WHERE NESTED_ANY(answers, answers.ttl < 60 AND answers.meta.src == \"x\")")
         );
@@ -173,7 +261,7 @@ public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
         );
         for (List<DatasetField> columns : List.of(List.of(a, ab), List.of(ab, a))) {
             for (String query : List.of("FROM dns | WHERE NESTED_ANY(a.b.ttl < 60)", "FROM dns | WHERE NESTED_ANY(a.b, a.b.ttl < 60)")) {
-                NestedPredicate predicate = predicate(bind(columns, query));
+                AbstractNestedPredicate predicate = predicate(bind(columns, query));
                 assertThat(predicate.path(), equalTo("a.b"));
                 assertThat(predicate.relativePaths(), contains("ttl"));
             }
@@ -196,7 +284,7 @@ public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
             DatasetField.struct("e", true, Map.of("ttl", DatasetField.value("ttl", LONG, true)))
         );
         for (List<DatasetField> columns : List.of(List.of(a, ab), List.of(ab, a))) {
-            NestedPredicate predicate = predicate(bind(columns, "FROM dns | WHERE NESTED_ANY(a.b.ttl < 60)"));
+            AbstractNestedPredicate predicate = predicate(bind(columns, "FROM dns | WHERE NESTED_ANY(a.b.ttl < 60)"));
             assertThat(predicate.path(), equalTo("a.b"));
             assertThat(predicate.relativePaths(), contains("ttl"));
         }
@@ -247,7 +335,7 @@ public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
             DatasetField.struct("e", true, Map.of("ttl", DatasetField.value("ttl", LONG, true)))
         );
         for (List<DatasetField> columns : List.of(List.of(a, ab), List.of(ab, a))) {
-            NestedPredicate predicate = predicate(bind(columns, "FROM dns | WHERE NESTED_ANY(a.b.ttl < 60)"));
+            AbstractNestedPredicate predicate = predicate(bind(columns, "FROM dns | WHERE NESTED_ANY(a.b.ttl < 60)"));
             assertThat(predicate.path(), equalTo("a.b"));
             assertThat(predicate.relativePaths(), contains("ttl"));
         }
@@ -269,7 +357,7 @@ public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
             DatasetField.struct("e", true, Map.of("ttl", DatasetField.value("ttl", LONG, true)))
         );
         for (List<DatasetField> columns : List.of(List.of(a, ab), List.of(ab, a))) {
-            NestedPredicate predicate = predicate(bind(columns, "FROM dns | WHERE NESTED_ANY(a.b, a.b.ttl < 60)"));
+            AbstractNestedPredicate predicate = predicate(bind(columns, "FROM dns | WHERE NESTED_ANY(a.b, a.b.ttl < 60)"));
             assertThat(predicate.path(), equalTo("a.b"));
             assertThat(predicate.relativePaths(), contains("ttl"));
         }
@@ -283,7 +371,7 @@ public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
             DatasetField.struct("e", true, Map.of("ttl", DatasetField.value("ttl", LONG, true)))
         );
         TestAnalyzer analyzer = analyzer().externalSourceUnresolvedFields(project(), S3_PATH, List.of(a, ab))
-            .minimumTransportVersion(NestedPredicate.VERSION);
+            .minimumTransportVersion(NESTED_TYPE);
         error(analyzer, "FROM dns | WHERE NESTED_ANY(a.b.ttl < 60 AND a.x == 1)", containsString("NESTED_ANY requires one nested path"));
     }
 
@@ -295,7 +383,7 @@ public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
             DatasetField.struct("e", true, Map.of("ttl", DatasetField.value("ttl", LONG, true)))
         );
         TestAnalyzer analyzer = analyzer().externalSourceUnresolvedFields(project(), S3_PATH, List.of(a, ab))
-            .minimumTransportVersion(NestedPredicate.VERSION);
+            .minimumTransportVersion(NESTED_TYPE);
         error(
             analyzer,
             "FROM dns | WHERE NESTED_ANY(a, a.b.ttl < 60)",
@@ -313,12 +401,12 @@ public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
         columns.add(authorities);
         LogicalPlan plan = bind(columns, "FROM dns | WHERE NESTED_ANY(answers.ttl < 60) AND NESTED_ANY(authorities.ttl > 1)");
         List<String> paths = new ArrayList<>();
-        plan.forEachExpressionDown(NestedPredicate.class, predicate -> paths.add(predicate.path()));
+        plan.forEachExpressionDown(AbstractNestedPredicate.class, predicate -> paths.add(predicate.path()));
         assertThat(paths, containsInAnyOrder("answers", "authorities"));
     }
 
     public void testPredicateOverAListWithoutReadingAFieldBinds() {
-        NestedPredicate predicate = predicate(bind("FROM dns | WHERE NESTED_ANY(answers, true)"));
+        AbstractNestedPredicate predicate = predicate(bind("FROM dns | WHERE NESTED_ANY(answers, true)"));
         assertThat(predicate.path(), equalTo("answers"));
         assertThat(predicate.inputs(), hasSize(0));
     }
@@ -330,8 +418,7 @@ public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
             DatasetField.list("lists", true, DatasetField.list("e", true, struct)),
             DatasetField.list("maps", true, DatasetField.map("e", true, DatasetField.value("k", KEYWORD, true), struct))
         );
-        TestAnalyzer analyzer = analyzer().externalSourceUnresolvedFields(project(), S3_PATH, columns)
-            .minimumTransportVersion(NestedPredicate.VERSION);
+        TestAnalyzer analyzer = analyzer().externalSourceUnresolvedFields(project(), S3_PATH, columns).minimumTransportVersion(NESTED_TYPE);
         error(analyzer, "FROM dns | WHERE NESTED_ANY(lists._element.ttl < 60)", containsString("Unknown column [lists._element.ttl]"));
         error(analyzer, "FROM dns | WHERE NESTED_ANY(maps._value.ttl < 60)", containsString("Unknown column [maps._value.ttl]"));
         error(
@@ -365,7 +452,7 @@ public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
             project(),
             S3_PATH,
             List.of(DatasetField.value("question", KEYWORD, true), DatasetField.list("tags", true, DatasetField.value("e", KEYWORD, true)))
-        ).minimumTransportVersion(NestedPredicate.VERSION);
+        ).minimumTransportVersion(NESTED_TYPE);
         error(analyzer, "FROM dns | WHERE NESTED_ANY(tags, true)", containsString("NESTED_ANY requires a nested collection first"));
     }
 
@@ -373,7 +460,7 @@ public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
         DatasetField a = DatasetField.list("a", true, DatasetField.struct("e", true, Map.of("x", DatasetField.value("x", LONG, true))));
         DatasetField q = DatasetField.list("q", true, DatasetField.struct("e", true, Map.of("ttl", DatasetField.value("ttl", LONG, true))));
         for (List<DatasetField> columns : List.of(List.of(a, q), List.of(q, a))) {
-            NestedPredicate predicate = predicate(bind(columns, "FROM dns | RENAME q AS a.b | WHERE NESTED_ANY(a.b.ttl < 60)"));
+            AbstractNestedPredicate predicate = predicate(bind(columns, "FROM dns | RENAME q AS a.b | WHERE NESTED_ANY(a.b.ttl < 60)"));
             assertThat(predicate.path(), equalTo("q"));
             assertThat(predicate.relativePaths(), contains("ttl"));
         }
@@ -412,13 +499,38 @@ public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
         );
     }
 
-    public void testListColumnStaysAnUnsupportedColumn() {
+    /** The list is a nested column, as an index's nested parent is, and the result shows it as an unsupported column of nulls. */
+    public void testListColumnIsANestedColumnOfNullsInTheResult() {
         LogicalPlan plan = analyze("FROM dns");
-        Attribute answers = plan.output().stream().filter(a -> a.name().equals("answers")).findFirst().orElseThrow();
-        assertThat(answers, instanceOf(ReferenceAttribute.class));
-        assertThat(answers.dataType(), equalTo(UNSUPPORTED));
+        Attribute answers = plan.collect(ExternalRelation.class)
+            .getFirst()
+            .output()
+            .stream()
+            .filter(a -> a.name().equals("answers"))
+            .findFirst()
+            .orElseThrow();
+        assertThat(answers, instanceOf(DatasetNestedAttribute.class));
+        assertThat(answers.dataType(), equalTo(DataType.NESTED));
         assertThat(answers.synthetic(), equalTo(false));
+        assertThat(answers.isAlwaysNull(), equalTo(true));
         assertThat(names(plan.output()), contains("question", "ttl_cap", "answers"));
+    }
+
+    /** Where a node does not know the nested type, the list stays an unsupported column, and the predicate binds the same. */
+    public void testListColumnStaysAnUnsupportedColumnWhereANodeDoesNotKnowTheNestedType() {
+        TestAnalyzer analyzer = datasetAnalyzer().minimumTransportVersion(NestedPredicate.VERSION);
+        LogicalPlan plan = analyze(analyzer, "FROM dns");
+        Attribute answers = plan.output().stream().filter(a -> a.name().equals("answers")).findFirst().orElseThrow();
+        assertThat(answers.dataType(), equalTo(UNSUPPORTED));
+        assertThat(names(plan.output()), contains("question", "ttl_cap", "answers"));
+        for (String query : List.of(
+            "FROM dns | WHERE NESTED_ANY(answers.ttl < 60)",
+            "FROM dns | WHERE NESTED_ANY(answers, answers.ttl < 60 AND answers.type == \"A\")",
+            "FROM dns | EVAL hit = NESTED_ANY(answers, answers.ttl < 60) | KEEP question, hit"
+        )) {
+            LogicalPlan bound = new UnverifiedAnalyzer(analyzer.buildContext()).bind(rewrite(query));
+            assertThat(query, predicate(bound).path(), equalTo("answers"));
+        }
     }
 
     public void testScopeIsNotInDescribe() {
@@ -491,7 +603,7 @@ public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
     }
 
     public void testRenamedListColumnKeepsThePredicateBoundToTheFieldsName() {
-        NestedPredicate predicate = predicate(bind("FROM dns | RENAME answers AS a | WHERE NESTED_ANY(a, a.ttl < 60)"));
+        AbstractNestedPredicate predicate = predicate(bind("FROM dns | RENAME answers AS a | WHERE NESTED_ANY(a, a.ttl < 60)"));
         assertThat(predicate.path(), equalTo("answers"));
         assertThat(predicate.relativePaths(), contains("ttl"));
         assertThat(names(predicate.inputs()), contains("answers.ttl"));
@@ -614,7 +726,7 @@ public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
         files.put(StoragePath.of("s3://bucket/b.parquet"), new SimpleSourceMetadata(schema(), "parquet", "s3://bucket/b.parquet"));
         ExternalSchema merged = SchemaReconciliation.reconcileUnionByName(files, WarningSinks.FAILING).unifiedSchema();
         TestAnalyzer analyzer = analyzer().externalSourceUnresolvedFields(project(), S3_PATH, merged.attributes())
-            .minimumTransportVersion(NestedPredicate.VERSION);
+            .minimumTransportVersion(NESTED_TYPE);
 
         LogicalPlan plan = analyze(analyzer, "FROM dns");
         assertNoScope(plan);
@@ -659,7 +771,7 @@ public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
             project(),
             S3_PATH,
             List.of(DatasetField.value("question", KEYWORD, true), DatasetField.list("answers", true, element))
-        ).minimumTransportVersion(NestedPredicate.VERSION);
+        ).minimumTransportVersion(NESTED_TYPE);
 
         error(
             analyzer,
@@ -686,7 +798,7 @@ public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
             "FROM dns | WHERE NESTED_ANY(answers, answers.c < 60)",
             "FROM dns | WHERE NESTED_ANY(answers.c < 60)"
         )) {
-            NestedPredicate predicate = predicate(bind(columns, query));
+            AbstractNestedPredicate predicate = predicate(bind(columns, query));
             assertThat(predicate.path(), equalTo("answers"));
             assertThat(predicate.relativePaths(), contains("c"));
         }
@@ -701,7 +813,7 @@ public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
                 DatasetField.list("answers", true, DatasetField.value("e", LONG, true)),
                 DatasetField.map("attrs", true, DatasetField.value("k", KEYWORD, true), DatasetField.value("v", LONG, true))
             )
-        ).minimumTransportVersion(NestedPredicate.VERSION);
+        ).minimumTransportVersion(NESTED_TYPE);
 
         assertNoScope(analyze(analyzer, "FROM dns"));
         error(analyzer, "FROM dns | WHERE NESTED_ANY(answers.ttl < 60)", containsString("Unknown column [answers.ttl]"));
@@ -715,10 +827,15 @@ public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
                 DatasetField.value("question", KEYWORD, true),
                 DatasetField.struct("answers", true, Map.of("ttl", DatasetField.value("ttl", LONG, true)))
             )
-        ).minimumTransportVersion(NestedPredicate.VERSION);
+        ).minimumTransportVersion(NESTED_TYPE);
 
         assertNoScope(analyze(analyzer, "FROM dns"));
         error(analyzer, "FROM dns | WHERE NESTED_ANY(answers.ttl < 60)", containsString("Unknown column [answers.ttl]"));
+    }
+
+    /** The {@code answers} list of {@link #schema}. */
+    private static DatasetField answers() {
+        return schema().get(2);
     }
 
     private static List<DatasetField> schema() {
@@ -755,7 +872,7 @@ public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
     }
 
     private static TestAnalyzer datasetAnalyzer() {
-        return analyzer().externalSourceUnresolvedFields(project(), S3_PATH, schema()).minimumTransportVersion(NestedPredicate.VERSION);
+        return analyzer().externalSourceUnresolvedFields(project(), S3_PATH, schema()).minimumTransportVersion(NESTED_TYPE);
     }
 
     private static LogicalPlan analyze(TestAnalyzer analyzer, String query) {
@@ -778,12 +895,16 @@ public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
     }
 
     private static TestAnalyzer datasetAnalyzer(List<DatasetField> columns) {
-        return analyzer().externalSourceUnresolvedFields(project(), S3_PATH, columns).minimumTransportVersion(NestedPredicate.VERSION);
+        return analyzer().externalSourceUnresolvedFields(project(), S3_PATH, columns).minimumTransportVersion(NESTED_TYPE);
     }
 
     private static LogicalPlan bind(List<DatasetField> columns, String query) {
+        return bind(columns, query, NESTED_TYPE);
+    }
+
+    private static LogicalPlan bind(List<DatasetField> columns, String query, TransportVersion minimumVersion) {
         TestAnalyzer analyzer = analyzer().externalSourceUnresolvedFields(project(), S3_PATH, columns)
-            .minimumTransportVersion(NestedPredicate.VERSION);
+            .minimumTransportVersion(minimumVersion);
         return new UnverifiedAnalyzer(analyzer.buildContext()).bind(rewrite(query));
     }
 
@@ -819,11 +940,18 @@ public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
             .build();
     }
 
-    private static NestedPredicate predicate(LogicalPlan plan) {
-        List<NestedPredicate> found = new ArrayList<>();
-        plan.forEachExpressionDown(NestedPredicate.class, found::add);
+    private static AbstractNestedPredicate predicate(LogicalPlan plan) {
+        List<AbstractNestedPredicate> found = new ArrayList<>();
+        plan.forEachExpressionDown(AbstractNestedPredicate.class, found::add);
         assertThat(found, hasSize(1));
         return found.getFirst();
+    }
+
+    /** The one predicate of the plan, which a dataset binds to its own form. */
+    private static DatasetNestedPredicate datasetPredicate(LogicalPlan plan) {
+        AbstractNestedPredicate predicate = predicate(plan);
+        assertThat(predicate, instanceOf(DatasetNestedPredicate.class));
+        return (DatasetNestedPredicate) predicate;
     }
 
     private static boolean anyNestedAny(LogicalPlan plan) {

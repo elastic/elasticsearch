@@ -31,6 +31,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
@@ -156,6 +157,7 @@ public class ObservableSharedBlobCacheWarmingService extends SharedBlobCacheWarm
         @Nullable Map<BccBlob, WarmTarget> endTargetsToWarm,
         Runnable onShardOpenReady,
         SubscribableListener<Map<String, Object>> warmDurationAttributes,
+        BooleanSupplier recoveryCancelled,
         ActionListener<Void> fullWarmingListener
     ) {
         final var gate = searchWarmingCompletionGate.get();
@@ -179,6 +181,7 @@ public class ObservableSharedBlobCacheWarmingService extends SharedBlobCacheWarm
             endTargetsToWarm,
             onShardOpenReady,
             warmDurationAttributes,
+            recoveryCancelled,
             wrapWarmingListener(Type.SEARCH, commit, effectiveListener)
         );
         var callback = warmCacheReturnedCallback;
@@ -231,6 +234,7 @@ public class ObservableSharedBlobCacheWarmingService extends SharedBlobCacheWarm
             // Deliberately hold shardOpenReadyListener until all warming (and warmingCompletedListeners) finish so tests
             // can install an object-store ban before recovery resumes; with onShardOpenReady disabled, runBefore
             // serializes both listeners on a single generic thread.
+            final var recoveryCancelled = new AtomicBoolean();
             warmSearchCacheAndTimeIt(
                 indexShard,
                 commit,
@@ -239,12 +243,14 @@ public class ObservableSharedBlobCacheWarmingService extends SharedBlobCacheWarm
                 endTargetsToWarm,
                 () -> {},
                 SubscribableListener.newSucceeded(Map.of()),
+                recoveryCancelled::get,
                 searchRecoveryWarmingListener(
                     new SearchRecoveryTimeout(TimeValue.timeValueMinutes(1), TimeoutContext.RESHARD_SPLIT_TARGET),
                     clusterStateSupplier,
                     indexShard,
                     directory,
                     totalBytesToWarm(endTargetsToWarm),
+                    () -> recoveryCancelled.set(true),
                     ActionListener.runBefore(fullWarmingListener, () -> shardOpenReadyListener.onResponse(null))
                 )
             );

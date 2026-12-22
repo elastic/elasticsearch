@@ -718,6 +718,14 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
     }
 
     /**
+     * Names of columns that are physically multivalued / list-backed in at least one file of the
+     * source, read from {@link #sourceMetadata()}. Empty when no multivalued columns were observed.
+     */
+    public Set<String> multivaluedColumnNames() {
+        return SourceStatisticsSerializer.multivaluedColumnNames(sourceMetadata);
+    }
+
+    /**
      * The subset of {@code candidates} that at least one file read by this exec stores at a type other than the
      * query's, i.e. columns whose values a reconciliation cast ({@code union_by_name} widening) produces
      * <em>above</em> the reader, in {@code SchemaAdaptingIterator}. A reader sees such a column at the file's
@@ -1066,6 +1074,38 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             matchInitialPage,
             newListingContinuation,
             pagedListing || newListingContinuation != null,
+            pruningConditions,
+            expandedColumns
+        );
+    }
+
+    /** Returns a copy with both {@code listingContinuation} and {@code pagedListing} cleared. */
+    public ExternalSourceExec withoutPagedListing() {
+        if (listingContinuation == null && pagedListing == false) {
+            return this;
+        }
+        return new ExternalSourceExec(
+            source(),
+            sourcePath,
+            sourceType,
+            attributes,
+            config,
+            sourceMetadata,
+            pushedFilter,
+            pushedExpressions,
+            pushedLimit,
+            pushedTopN,
+            estimatedRowSize,
+            fileList,
+            schemaMap,
+            unifiedSchema,
+            splits,
+            datasetName,
+            deferredExtraction,
+            declaredReadSpec,
+            matchInitialPage,
+            null,
+            false,
             pruningConditions,
             expandedColumns
         );
@@ -1688,6 +1728,9 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
         }
         if (matchInitialPage != null) {
             sb.append("[matchInitial]");
+        }
+        if (listingContinuation != null && listingContinuation.pagedStatsFoldSpec() != null) {
+            sb.append("[pagedStatsFold]");
         }
         if (datasetName != null) {
             sb.append("[dataset=").append(mapper.location(datasetName)).append("]");

@@ -374,7 +374,19 @@ public final class DatasetListingService {
                 listener.onFailure(e);
                 return;
             }
-            listener.onResponse(listing);
+            // Tag only bounded async results using the pre-probe startGeneration so a concurrent invalidation
+            // leaves the listing untagged rather than stamping a fresher epoch onto stale data. Both listingKey
+            // and canonicalKey share the same partition (datasetId excludes extents), so startGeneration applies
+            // to canonicalKey.
+            FileList delivered = extents.boundsFileSet()
+                && DatasetDiscovery.shared(listing).schemaListingIsComplete()
+                && cacheService.captureListingGeneration(canonicalKey) == startGeneration
+                    ? FileList.withCanonicalListingProvenance(
+                        listing,
+                        new FileList.CanonicalListingProvenance(canonicalKey, startGeneration)
+                    )
+                    : listing;
+            listener.onResponse(delivered);
             Consumer<RefreshedListing> observer = listingRefreshObserver;
             if (observer != null && computedHere.get() && DatasetDiscovery.shared(listing).schemaListingIsComplete()) {
                 try {

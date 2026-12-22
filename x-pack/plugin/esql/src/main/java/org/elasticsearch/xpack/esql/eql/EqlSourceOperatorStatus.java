@@ -25,11 +25,20 @@ import java.io.IOException;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
-import java.util.Objects;
 
-// A top-level class rather than nested in EqlSourceOperator: registering it must not load EQL engine classes, which are absent from the
+// A top-level type rather than nested in EqlSourceOperator: registering it must not load EQL engine classes, which are absent from the
 // classpath of the profile schema generator.
-public final class EqlSourceOperatorStatus implements Operator.Status {
+public record EqlSourceOperatorStatus(
+    String mode,
+    List<String> indices,
+    int size,
+    boolean fieldCapsReused,
+    @Nullable Search search,
+    long processNanos,
+    int pagesEmitted,
+    long rowsEmitted,
+    @Nullable String failure
+) implements Operator.Status {
     public static final NamedWriteableRegistry.Entry ENTRY = new NamedWriteableRegistry.Entry(
         Operator.Status.class,
         "eql_source",
@@ -114,50 +123,22 @@ public final class EqlSourceOperatorStatus implements Operator.Status {
         }
     }
 
-    private final String mode;
-    private final List<String> indices;
-    private final int size;
-    private final boolean fieldCapsReused;
-    @Nullable
-    private final Search search;
-    private final long processNanos;
-    private final int pagesEmitted;
-    private final long rowsEmitted;
-    @Nullable
-    private final String failure;
-
-    public EqlSourceOperatorStatus(
-        String mode,
-        List<String> indices,
-        int size,
-        boolean fieldCapsReused,
-        @Nullable Search search,
-        long processNanos,
-        int pagesEmitted,
-        long rowsEmitted,
-        @Nullable String failure
-    ) {
-        this.mode = mode;
-        this.indices = List.copyOf(indices);
-        this.size = size;
-        this.fieldCapsReused = fieldCapsReused;
-        this.search = search;
-        this.processNanos = processNanos;
-        this.pagesEmitted = pagesEmitted;
-        this.rowsEmitted = rowsEmitted;
-        this.failure = failure;
+    public EqlSourceOperatorStatus {
+        indices = List.copyOf(indices);
     }
 
     EqlSourceOperatorStatus(StreamInput in) throws IOException {
-        this.mode = in.readString();
-        this.indices = in.readStringCollectionAsImmutableList();
-        this.size = in.readVInt();
-        this.fieldCapsReused = in.readBoolean();
-        this.search = in.readOptionalWriteable(Search::new);
-        this.processNanos = in.readVLong();
-        this.pagesEmitted = in.readVInt();
-        this.rowsEmitted = in.readVLong();
-        this.failure = in.readOptionalString();
+        this(
+            in.readString(),
+            in.readStringCollectionAsImmutableList(),
+            in.readVInt(),
+            in.readBoolean(),
+            in.readOptionalWriteable(Search::new),
+            in.readVLong(),
+            in.readVInt(),
+            in.readVLong(),
+            in.readOptionalString()
+        );
     }
 
     @Override
@@ -178,73 +159,9 @@ public final class EqlSourceOperatorStatus implements Operator.Status {
         return ENTRY.name;
     }
 
-    public String mode() {
-        return mode;
-    }
-
-    public List<String> indices() {
-        return indices;
-    }
-
-    public int size() {
-        return size;
-    }
-
-    public boolean fieldCapsReused() {
-        return fieldCapsReused;
-    }
-
-    @Nullable
-    public Search search() {
-        return search;
-    }
-
-    public long processNanos() {
-        return processNanos;
-    }
-
-    public int pagesEmitted() {
-        return pagesEmitted;
-    }
-
-    @Override
-    public long rowsEmitted() {
-        return rowsEmitted;
-    }
-
-    @Nullable
-    public String failure() {
-        return failure;
-    }
-
     @Override
     public XContentBuilder toXContent(XContentBuilder builder, Params params) throws IOException {
         return PROFILE_SCHEMA.write(builder, this, params);
-    }
-
-    @Override
-    public boolean equals(Object o) {
-        if (this == o) {
-            return true;
-        }
-        if (o == null || getClass() != o.getClass()) {
-            return false;
-        }
-        EqlSourceOperatorStatus that = (EqlSourceOperatorStatus) o;
-        return size == that.size
-            && fieldCapsReused == that.fieldCapsReused
-            && processNanos == that.processNanos
-            && pagesEmitted == that.pagesEmitted
-            && rowsEmitted == that.rowsEmitted
-            && mode.equals(that.mode)
-            && indices.equals(that.indices)
-            && Objects.equals(search, that.search)
-            && Objects.equals(failure, that.failure);
-    }
-
-    @Override
-    public int hashCode() {
-        return Objects.hash(mode, indices, size, fieldCapsReused, search, processNanos, pagesEmitted, rowsEmitted, failure);
     }
 
     @Override

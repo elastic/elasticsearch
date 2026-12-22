@@ -4791,6 +4791,9 @@ public final class GlobExpander {
         }
 
         int acceptAllBounded(List<StorageEntry> entries, BooleanSupplier isCancelled, BooleanSupplier isObsolete) {
+            if (localKept >= maxSliceKept || (sliceTargetKept != null && localKept >= sliceTargetKept.get())) {
+                return ACCEPT_SLICE_CAP;
+            }
             for (StorageEntry entry : entries) {
                 if (isObsolete.getAsBoolean()) {
                     return ACCEPT_OBSOLETE;
@@ -4915,7 +4918,9 @@ public final class GlobExpander {
 
     /**
      * Tracks bytes reserved against {@code delegate} during a speculative parallel attempt so a
-     * retry fallback can reuse those already-reserved bytes instead of double-charging the breaker.
+     * retry fallback can reuse those non-refundable bytes instead of double-charging the breaker.
+     * Refundable {@link #reservePage(long)} leases delegate directly and are never added to
+     * {@code totalReserved}, so already-refunded slice charges can never be reused as fallback credit.
      */
     private static final class CreditPlanningMemory implements PlanningMemory {
         private final PlanningMemory delegate;
@@ -4950,7 +4955,21 @@ public final class GlobExpander {
             }
         }
 
-        /** Moves bytes reserved during the discarded parallel attempt into credit for the fallback. */
+        @Override
+        public Releasable reservePage(long bytes) {
+            if (bytes <= 0) {
+                return () -> {};
+            }
+            Releasable lease = delegate.reservePage(bytes);
+            AtomicBoolean closed = new AtomicBoolean();
+            return () -> {
+                if (closed.compareAndSet(false, true)) {
+                    lease.close();
+                }
+            };
+        }
+
+        /** Moves non-refundable bytes reserved during the discarded parallel attempt into credit for the fallback. */
         void creditReservedForFallback() {
             credit.set(totalReserved.get());
         }
@@ -4958,7 +4977,7 @@ public final class GlobExpander {
 
     /**
      * Tracks page-scoped reservations for a single speculative bounded slice so bytes can be
-     * refunded immediately if an earlier key-ordered prefix satisfies {@code maxFiles + 1}.
+     * refunded immediately if an earlier key-ordered prefix satisfies {@code maxFiles}.
      */
     private static final class SlicePlanningMemory implements PlanningMemory, Releasable {
         private final PlanningMemory delegate;
@@ -5169,22 +5188,35 @@ public final class GlobExpander {
                 postFilter,
                 drainMaxDiscovered,
                 maxListedObjects,
+                bounded ? maxFiles : Integer.MAX_VALUE,
                 warmListedCount,
                 warmKeptCount,
+                null,
+                null,
+                null,
                 memory
             );
-            warmAcc.acceptAll(page1.entries(), isCancelled);
-
-            boolean warmSatisfiedBound = bounded && warmKeptCount.get() > maxFiles;
+            boolean warmSatisfiedBound;
+            if (bounded) {
+                int outcome = warmAcc.acceptAllBounded(page1.entries(), isCancelled, () -> false);
+                warmSatisfiedBound = outcome == SlotAccumulator.ACCEPT_SLICE_CAP || warmKeptCount.get() >= maxFiles;
+            } else {
+                warmAcc.acceptAll(page1.entries(), isCancelled);
+                warmSatisfiedBound = false;
+            }
             if (warmNextToken != null && warmSatisfiedBound == false && isCancelled.getAsBoolean() == false) {
                 StorageProvider.ListingPage page2 = provider.listObjectsPage(prefix, namePrefix, recursive, warmNextToken);
                 if (page2 == null) {
                     throw new IllegalStateException("Provider returned null for listObjectsPage with non-null continuation token");
                 }
                 warmEntries.addAll(page2.entries());
-                warmAcc.acceptAll(page2.entries(), isCancelled);
+                if (bounded) {
+                    int outcome = warmAcc.acceptAllBounded(page2.entries(), isCancelled, () -> false);
+                    warmSatisfiedBound = outcome == SlotAccumulator.ACCEPT_SLICE_CAP || warmKeptCount.get() >= maxFiles;
+                } else {
+                    warmAcc.acceptAll(page2.entries(), isCancelled);
+                }
                 warmNextToken = page2.nextToken();
-                warmSatisfiedBound = bounded && warmKeptCount.get() > maxFiles;
             }
             if (isCancelled.getAsBoolean()) {
                 listener.onFailure(new TaskCancelledException("listing cancelled"));
@@ -5197,7 +5229,7 @@ public final class GlobExpander {
             SlotResult warmResult = warmAcc.finish(isCancelled);
 
             if (warmNextToken == null || warmSatisfiedBound) {
-                // Dataset fit in <= 2 warm-start pages (or bounded sample already exceeded): finish with 0 extra requests.
+                // Dataset fit in <= 2 warm-start pages (or bounded walk reached maxFiles): finish with 0 extra requests.
                 listener.onResponse(
                     finishFromSlotResult(
                         pattern,
@@ -5211,7 +5243,7 @@ public final class GlobExpander {
                         fileOrder,
                         memory,
                         isCancelled,
-                        warmNextToken != null && warmSatisfiedBound,
+                        warmSatisfiedBound,
                         maxFiles
                     )
                 );
@@ -5649,6 +5681,8 @@ public final class GlobExpander {
         runOnExecutor(req.fanOutExecutor(), req.listener(), () -> {
             AtomicInteger sharedListed = new AtomicInteger(req.warmListedBaseline());
             AtomicInteger sharedKept = new AtomicInteger(req.warmKeptBaseline());
+            boolean bounded = req.maxFiles() < Integer.MAX_VALUE;
+            int remainingBound = bounded ? Math.max(0, req.maxFiles() - req.warmKeptBaseline()) : Integer.MAX_VALUE;
             SlotAccumulator tailAcc = new SlotAccumulator(
                 req.rootPrefixStr(),
                 req.matcher(),
@@ -5657,26 +5691,38 @@ public final class GlobExpander {
                 req.postFilter(),
                 req.maxDiscoveredFiles(),
                 req.maxListedObjects(),
+                remainingBound,
                 sharedListed,
                 sharedKept,
+                null,
+                null,
+                null,
                 fallbackMemory
             );
             String token = req.warmNextToken();
-            boolean bounded = req.maxFiles() < Integer.MAX_VALUE;
             boolean drainTruncated = false;
             while (token != null) {
                 if (req.isCancelled().getAsBoolean()) {
                     throw new TaskCancelledException("listing cancelled");
                 }
+                if (bounded && sharedKept.get() >= req.maxFiles()) {
+                    drainTruncated = true;
+                    break;
+                }
                 StorageProvider.ListingPage page = req.provider().listObjectsPage(req.prefix(), req.namePrefix(), req.recursive(), token);
                 if (page == null) {
                     throw new IllegalStateException("Provider returned null for listObjectsPage with non-null continuation token");
                 }
-                tailAcc.acceptAll(page.entries(), req.isCancelled());
-                token = page.nextToken();
-                if (bounded && sharedKept.get() > req.maxFiles()) {
-                    drainTruncated = token != null;
-                    break;
+                if (bounded) {
+                    int outcome = tailAcc.acceptAllBounded(page.entries(), req.isCancelled(), () -> false);
+                    token = page.nextToken();
+                    if (outcome == SlotAccumulator.ACCEPT_SLICE_CAP || sharedKept.get() >= req.maxFiles()) {
+                        drainTruncated = true;
+                        break;
+                    }
+                } else {
+                    tailAcc.acceptAll(page.entries(), req.isCancelled());
+                    token = page.nextToken();
                 }
             }
             SlotResult merged = req.warmResult().merge(tailAcc.finish(req.isCancelled()));
@@ -6178,7 +6224,7 @@ public final class GlobExpander {
         // Cap only dynamically split slices so large folder layouts never starve giant-leaf promotion.
         int maxSplitSlices = 4 * maxActive;
         boolean bounded = maxFiles < Integer.MAX_VALUE;
-        int maxSliceKept = bounded ? maxFiles + 1 : Integer.MAX_VALUE;
+        int maxSliceKept = bounded ? maxFiles : Integer.MAX_VALUE;
         int leadingListed = bounded ? sharedListedCount.get() : 0;
         int leadingKept = bounded ? sharedKeptCount.get() : 0;
         FolderPostFilter postFilter = FolderPostFilter.forGlob(glob, hints, partitionConfig);
@@ -6232,7 +6278,7 @@ public final class GlobExpander {
         }
 
         // Must be called while holding schedLock. For bounded _file.* scans, marks slices past the
-        // first key-ordered prefix holding > maxFiles kept entries obsolete and enforces
+        // first key-ordered prefix holding >= maxFiles kept entries obsolete and enforces
         // maxListedObjects against the contiguous needed prefix only.
         Runnable refreshBoundedPrefixLocked = bounded ? () -> {
             int prefixKept = leadingKept;
@@ -6259,14 +6305,14 @@ public final class GlobExpander {
                         curListed = hasResult ? cur.listedCount : cur.liveListed.get();
                         curListedAtKept = hasResult ? cur.listedAtKept : null;
                     }
-                    int remaining = (maxFiles + 1) - prefixKept;
+                    int remaining = maxFiles - prefixKept;
                     if (contiguous && hasResult == false && remaining > 0) {
                         int prevTarget = cur.targetKept.get();
                         if (remaining < prevTarget) {
                             cur.targetKept.compareAndSet(prevTarget, remaining);
                         }
                     }
-                    if (prefixKept + curKept > maxFiles) {
+                    if (prefixKept + curKept >= maxFiles) {
                         if (contiguous && hasResult) {
                             int listedAtMatch = curListedAtKept != null && remaining >= 0 && remaining < curListedAtKept.length
                                 ? curListedAtKept[remaining]
@@ -6342,7 +6388,7 @@ public final class GlobExpander {
                     sliceResults.add(cur.result);
                     if (bounded) {
                         prefixKept += cur.keptCount;
-                        if (prefixKept > maxFiles) {
+                        if (prefixKept >= maxFiles) {
                             drainTruncated = true;
                             pastCutoff = true;
                         }
@@ -6596,49 +6642,74 @@ public final class GlobExpander {
             bounded ? slice.targetKept : null,
             memory
         );
+        BooleanSupplier sliceCancelled = bounded ? () -> isCancelled.getAsBoolean() || slice.obsolete.get() : isCancelled;
         String token = null;
         while (isCancelled.getAsBoolean() == false) {
             if (bounded && slice.obsolete.get()) {
                 slice.releaseMemory();
                 return;
             }
-            StorageProvider.ListingPage page;
+            String currentToken = token;
+            StorageProvider.ListingPage[] pageHolder = new StorageProvider.ListingPage[1];
+            SlotResult[] fallbackHolder = new SlotResult[1];
+            try {
+                StorageRetryCancellation.runWithCancellation(sliceCancelled, () -> {
+                    if (slice.isFolderPage) {
+                        pageHolder[0] = provider.listObjectsPage(slice.dir, slice.namePrefix, recursive, currentToken);
+                        if (pageHolder[0] == null && currentToken == null) {
+                            // Provider does not support paging: fall back to full folder stream (only possible on page 1).
+                            fallbackHolder[0] = drainFolderSlot(
+                                slice.dir,
+                                slice.namePrefix,
+                                rootPrefixStr,
+                                provider,
+                                matcher,
+                                nameFilter,
+                                fileHints,
+                                postFilter,
+                                maxDiscoveredFiles,
+                                maxListedObjects,
+                                recursive,
+                                sharedListedCount,
+                                sharedKeptCount,
+                                memory,
+                                sliceCancelled
+                            );
+                        }
+                    } else {
+                        pageHolder[0] = provider.listObjectsRangePage(
+                            slice.dir,
+                            slice.namePrefix,
+                            recursive,
+                            slice.startAfter,
+                            slice.originalHi,
+                            0,
+                            currentToken
+                        );
+                    }
+                });
+            } catch (TaskCancelledException cancelledEx) {
+                if (bounded && slice.obsolete.get()) {
+                    slice.releaseMemory();
+                    return;
+                }
+                throw cancelledEx;
+            }
+            StorageProvider.ListingPage page = pageHolder[0];
             if (slice.isFolderPage) {
-                page = provider.listObjectsPage(slice.dir, slice.namePrefix, recursive, token);
                 if (page == null) {
-                    if (token != null) {
+                    if (currentToken != null) {
                         throw new IllegalStateException("Provider returned null for listObjectsPage with non-null continuation token");
                     }
-                    // Provider does not support paging: fall back to full folder stream (only possible on page 1).
-                    SlotResult fallback = drainFolderSlot(
-                        slice.dir,
-                        slice.namePrefix,
-                        rootPrefixStr,
-                        provider,
-                        matcher,
-                        nameFilter,
-                        fileHints,
-                        postFilter,
-                        maxDiscoveredFiles,
-                        maxListedObjects,
-                        recursive,
-                        sharedListedCount,
-                        sharedKeptCount,
-                        memory,
-                        isCancelled
-                    );
                     synchronized (slice.lock) {
                         slice.nextToken = null;
                         slice.done = true;
-                        slice.result = fallback;
+                        slice.result = fallbackHolder[0];
                     }
                     return;
                 }
-            } else {
-                page = provider.listObjectsRangePage(slice.dir, slice.namePrefix, recursive, slice.startAfter, slice.originalHi, 0, token);
-                if (page == null) {
-                    throw new KeyRangeUnsupportedException("Provider returned null for listObjectsRangePage");
-                }
+            } else if (page == null) {
+                throw new KeyRangeUnsupportedException("Provider returned null for listObjectsRangePage");
             }
 
             List<StorageEntry> rawEntries = page.entries();

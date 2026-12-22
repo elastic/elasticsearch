@@ -20,6 +20,7 @@ import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.core.Releasable;
+import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.MockLog;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
@@ -33,6 +34,7 @@ import org.elasticsearch.xpack.esql.datasources.PartitionFilterHintExtractor.Par
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalSourceCacheService;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalSourceCacheSettings;
 import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
+import org.elasticsearch.xpack.esql.datasources.glob.KeyRangeUnsupportedException;
 import org.elasticsearch.xpack.esql.datasources.glob.ListedObjectsLimitException;
 import org.elasticsearch.xpack.esql.datasources.glob.ListingExtents;
 import org.elasticsearch.xpack.esql.datasources.glob.PlanningMemory;
@@ -71,6 +73,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -356,6 +359,7 @@ public class KeyRangeListingEndToEndTests extends ESTestCase {
                 + ")",
             parallelProvider.entriesReturned() <= maxExpectedListed
         );
+        assertThat("expected discarded slice page reservations to be refunded", refundedBytes.get(), greaterThan(0L));
         // Prefix-only failure parity: when maxListedObjects is strictly below what serial needs, parallel must also fail.
         InMemoryRangeStorageProvider tooTightRaw = buildMlhdSparseProvider(totalKeys, 25);
         CountingStorageProvider tooTightProvider = new CountingStorageProvider(tooTightRaw);
@@ -367,6 +371,219 @@ public class KeyRangeListingEndToEndTests extends ESTestCase {
             "expected ListedObjectsLimitException cause, got " + failure.getCause(),
             failure.getCause() instanceof ListedObjectsLimitException
         );
+    }
+
+    /**
+     * When a bounded parallel fan-out falls back to serial pagination after slices have reserved
+     * page leases, {@code CreditPlanningMemory#reservePage} must refund those leases to the delegate
+     * and must never reuse refunded bytes as fallback credit.
+     */
+    public void testBoundedFallbackRefundsPageLeasesAndMatchesSerialReservation() throws Exception {
+        int totalKeys = 50_000;
+        int maxFiles = 100;
+        List<PartitionFilterHint> sparseHit = List.of(
+            new PartitionFilterHint(FileMetadataColumns.NAME, Operator.LIKE, List.of("*-hit.txt.zst"))
+        );
+        InMemoryRangeStorageProvider serialRaw = buildMlhdSparseProvider(totalKeys, 25);
+        AtomicLong serialReserved = new AtomicLong();
+        FileList serialResult = expandWithKeyRangeFlag(
+            serialRaw,
+            sparseHit,
+            new ListingExtents(maxFiles),
+            50_000,
+            false,
+            serialReserved::addAndGet
+        );
+
+        InMemoryRangeStorageProvider parallelRaw = buildMlhdSparseProvider(totalKeys, 25);
+        AtomicLong netReserved = new AtomicLong();
+        AtomicLong pageReserved = new AtomicLong();
+        AtomicLong refundedBytes = new AtomicLong();
+        PlanningMemory trackingMemory = new PlanningMemory() {
+            @Override
+            public void reserve(long bytes) {
+                netReserved.addAndGet(bytes);
+            }
+
+            @Override
+            public Releasable reservePage(long bytes) {
+                netReserved.addAndGet(bytes);
+                pageReserved.addAndGet(bytes);
+                AtomicBoolean closed = new AtomicBoolean();
+                return () -> {
+                    if (closed.compareAndSet(false, true)) {
+                        netReserved.addAndGet(-bytes);
+                        refundedBytes.addAndGet(bytes);
+                    }
+                };
+            }
+        };
+        AtomicBoolean injectedFailure = new AtomicBoolean();
+        StorageProvider flaky = new DelegatingStorageProvider() {
+            @Override
+            protected StorageProvider delegate() {
+                return parallelRaw;
+            }
+
+            @Override
+            public StorageProvider.ListingPage listObjectsRangePage(
+                StoragePath dir,
+                String namePrefix,
+                boolean recursive,
+                String startAfter,
+                String endInclusive,
+                int maxKeys,
+                String token
+            ) throws IOException {
+                if (maxKeys != 1 && pageReserved.get() > 0L && injectedFailure.compareAndSet(false, true)) {
+                    throw new KeyRangeUnsupportedException("reject after slice reserved page");
+                }
+                return super.listObjectsRangePage(dir, namePrefix, recursive, startAfter, endInclusive, maxKeys, token);
+            }
+
+            @Override
+            public void close() {}
+        };
+
+        FileList fallbackResult = expandWithKeyRangeFlag(flaky, sparseHit, new ListingExtents(maxFiles), 50_000, true, trackingMemory);
+        assertTrue("expected fan-out to fail after reserving a page lease", injectedFailure.get());
+        assertThat("expected slice page leases to be refunded before fallback", refundedBytes.get(), greaterThan(0L));
+        assertEquals(serialResult.fileCount(), fallbackResult.fileCount());
+        assertEquals(serialResult.isTruncated(), fallbackResult.isTruncated());
+        assertEquals(serialReserved.get(), netReserved.get());
+    }
+
+    /**
+     * A single early exact-name match followed by a long unmatched tail on the same page must stop
+     * at {@code maxFiles} (matching the serial walk's stop and truncation rules) without scanning
+     * past the hit and tripping a tight {@code maxListedObjects} budget.
+     */
+    public void testBoundedSingleExactEarlyMatchWithLongUnmatchedTail() throws Exception {
+        List<PartitionFilterHint> exactHit = List.of(
+            new PartitionFilterHint(FileMetadataColumns.NAME, Operator.EQUALS, List.of("00000000-hit.txt.zst"))
+        );
+        InMemoryRangeStorageProvider warmRaw = new InMemoryRangeStorageProvider("s3", "bucket", 1000);
+        warmRaw.put("mlhd/00000000-hit.txt.zst", 64L);
+        for (int i = 1; i < 2_500; i++) {
+            warmRaw.put(String.format(Locale.ROOT, "mlhd/%08x-miss.txt.zst", i), 64L);
+        }
+        FileList warmResult = expandWithKeyRangeFlag(warmRaw, exactHit, new ListingExtents(1), 10, true, PlanningMemory.NONE);
+        assertEquals(1, warmResult.fileCount());
+        assertTrue(warmResult.isTruncated());
+        assertEquals(StoragePath.of("s3://bucket/mlhd/00000000-hit.txt.zst"), warmResult.path(0));
+
+        // Sticky fallback case: hit is entry 0 of page 3, followed by 999 unmatched entries on the same page.
+        List<PartitionFilterHint> page3Hit = List.of(
+            new PartitionFilterHint(FileMetadataColumns.NAME, Operator.EQUALS, List.of("000007d0-hit.txt.zst"))
+        );
+        InMemoryRangeStorageProvider fallbackRaw = new InMemoryRangeStorageProvider("s3", "bucket", 1000);
+        for (int i = 0; i < 3_000; i++) {
+            String suffix = i == 2_000 ? "-hit.txt.zst" : "-miss.txt.zst";
+            fallbackRaw.put(String.format(Locale.ROOT, "mlhd/%08x%s", i, suffix), 64L);
+        }
+        StorageProvider noRange = new DelegatingStorageProvider() {
+            @Override
+            protected StorageProvider delegate() {
+                return fallbackRaw;
+            }
+
+            @Override
+            public StorageProvider.ListingPage listObjectsRangePage(
+                StoragePath dir,
+                String namePrefix,
+                boolean recursive,
+                String startAfter,
+                String endInclusive,
+                int maxKeys,
+                String token
+            ) throws IOException {
+                throw new KeyRangeUnsupportedException("force sticky serial fallback");
+            }
+
+            @Override
+            public void close() {}
+        };
+        FileList fallbackResult = expandWithKeyRangeFlag(noRange, page3Hit, new ListingExtents(1), 2_010, true, PlanningMemory.NONE);
+        assertEquals(1, fallbackResult.fileCount());
+        assertTrue(fallbackResult.isTruncated());
+        assertEquals(StoragePath.of("s3://bucket/mlhd/000007d0-hit.txt.zst"), fallbackResult.path(0));
+    }
+
+    /**
+     * When a leading slice satisfies {@code maxFiles} while a trailing slice is parked inside a
+     * retry/throttle backoff, the trailing slice's retry cancellation scope must observe cancellation
+     * promptly rather than waiting out its backoff delay.
+     */
+    public void testBoundedObsoleteTrailingSliceCancelsRetryScope() throws Exception {
+        int totalKeys = 50_000;
+        int maxFiles = 100;
+        List<PartitionFilterHint> sparseHit = List.of(
+            new PartitionFilterHint(FileMetadataColumns.NAME, Operator.LIKE, List.of("*-hit.txt.zst"))
+        );
+        InMemoryRangeStorageProvider raw = buildMlhdSparseProvider(totalKeys, 25);
+        CountDownLatch trailingEntered = new CountDownLatch(1);
+        AtomicBoolean parkedTrailing = new AtomicBoolean();
+        AtomicBoolean sawSliceCancel = new AtomicBoolean();
+        StorageProvider throttledTrailing = new DelegatingStorageProvider() {
+            @Override
+            protected StorageProvider delegate() {
+                return raw;
+            }
+
+            @Override
+            public StorageProvider.ListingPage listObjectsRangePage(
+                StoragePath dir,
+                String namePrefix,
+                boolean recursive,
+                String startAfter,
+                String endInclusive,
+                int maxKeys,
+                String token
+            ) throws IOException {
+                if (maxKeys != 1 && startAfter != null) {
+                    if (startAfter.compareTo("mlhd/8") >= 0 && parkedTrailing.compareAndSet(false, true)) {
+                        trailingEntered.countDown();
+                        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                        while (System.nanoTime() < deadline) {
+                            if (StorageRetryCancellation.isCancelled()) {
+                                sawSliceCancel.set(true);
+                                throw new TaskCancelledException(StorageRetryCancellation.CANCELLED_MESSAGE);
+                            }
+                            try {
+                                Thread.sleep(10L);
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                                throw new TaskCancelledException(StorageRetryCancellation.CANCELLED_MESSAGE);
+                            }
+                        }
+                        throw new AssertionError("trailing slice retry scope was never cancelled after prefix satisfied");
+                    }
+                    if (startAfter.compareTo("mlhd/3") < 0) {
+                        try {
+                            trailingEntered.await(1, TimeUnit.SECONDS);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
+                }
+                return super.listObjectsRangePage(dir, namePrefix, recursive, startAfter, endInclusive, maxKeys, token);
+            }
+
+            @Override
+            public void close() {}
+        };
+
+        FileList result = expandWithKeyRangeFlag(
+            throttledTrailing,
+            sparseHit,
+            new ListingExtents(maxFiles),
+            50_000,
+            true,
+            PlanningMemory.NONE
+        );
+        assertEquals(maxFiles, result.fileCount());
+        assertTrue(result.isTruncated());
+        assertTrue("expected trailing slice to enter retry scope and observe cancellation", sawSliceCancel.get());
     }
 
     private FileList expandWithKeyRangeFlag(

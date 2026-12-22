@@ -537,11 +537,6 @@ public class MachineLearning extends Plugin
         License.OperationMode.PLATINUM
     );
 
-    public static final LicensedFeature.Momentary CATEGORIZE_TEXT_AGG_FEATURE = LicensedFeature.momentary(
-        MachineLearningField.ML_FEATURE_FAMILY,
-        "categorize-text-agg",
-        License.OperationMode.PLATINUM
-    );
     private static final LicensedFeature.Momentary FREQUENT_ITEM_SETS_AGG_FEATURE = LicensedFeature.momentary(
         MachineLearningField.ML_FEATURE_FAMILY,
         "frequent-items-agg",
@@ -550,11 +545,6 @@ public class MachineLearning extends Plugin
     public static final LicensedFeature.Momentary INFERENCE_AGG_FEATURE = LicensedFeature.momentary(
         MachineLearningField.ML_FEATURE_FAMILY,
         "inference-agg",
-        License.OperationMode.PLATINUM
-    );
-    public static final LicensedFeature.Momentary CHANGE_POINT_AGG_FEATURE = LicensedFeature.momentary(
-        MachineLearningField.ML_FEATURE_FAMILY,
-        "change-point-agg",
         License.OperationMode.PLATINUM
     );
     private static final LicensedFeature.Momentary BUCKET_CORRELATION_AGG_FEATURE = LicensedFeature.momentary(
@@ -2028,7 +2018,7 @@ public class MachineLearning extends Plugin
             new SearchPlugin.PipelineAggregationSpec(
                 ChangePointAggregationBuilder.NAME,
                 ChangePointAggregationBuilder::new,
-                checkAggLicense(ChangePointAggregationBuilder.PARSER, CHANGE_POINT_AGG_FEATURE)
+                checkAggLicense(ChangePointAggregationBuilder.PARSER, MachineLearningField.CHANGE_POINT_AGG_FEATURE)
             ).addResultReader(InternalChangePointAggregation::new)
         );
     }
@@ -2064,7 +2054,7 @@ public class MachineLearning extends Plugin
             new AggregationSpec(
                 CategorizeTextAggregationBuilder.NAME,
                 CategorizeTextAggregationBuilder::new,
-                checkAggLicense(CategorizeTextAggregationBuilder.PARSER, CATEGORIZE_TEXT_AGG_FEATURE)
+                checkAggLicense(CategorizeTextAggregationBuilder.PARSER, MachineLearningField.CATEGORIZE_TEXT_AGG_FEATURE)
             ).addResultReader(InternalCategorizationAggregation::new)
                 .setAggregatorRegistrar(s -> s.registerUsage(CategorizeTextAggregationBuilder.NAME)),
             new AggregationSpec(

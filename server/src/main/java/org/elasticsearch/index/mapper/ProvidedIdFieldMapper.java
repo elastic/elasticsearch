@@ -9,6 +9,9 @@
 
 package org.elasticsearch.index.mapper;
 
+import org.apache.lucene.analysis.Analyzer;
+import org.apache.lucene.analysis.TokenStream;
+import org.apache.lucene.codecs.perfield.PerFieldPostingsFormat;
 import org.apache.lucene.document.BinaryDocValuesField;
 import org.apache.lucene.document.Field;
 import org.apache.lucene.document.FieldType;
@@ -20,6 +23,7 @@ import org.apache.lucene.index.IndexOptions;
 import org.apache.lucene.index.IndexableField;
 import org.apache.lucene.index.IndexableFieldType;
 import org.apache.lucene.index.LeafReaderContext;
+import org.apache.lucene.search.Query;
 import org.apache.lucene.search.SortField;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.columnar.string.StringColumnOptions;
@@ -29,6 +33,7 @@ import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.xcontent.support.XContentMapValues;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.IndexSettings;
+import org.elasticsearch.index.codec.columnar.ColumnarIdPostingsFormat;
 import org.elasticsearch.index.fielddata.FieldData;
 import org.elasticsearch.index.fielddata.FieldDataContext;
 import org.elasticsearch.index.fielddata.IndexFieldData;
@@ -41,6 +46,7 @@ import org.elasticsearch.index.fielddata.plain.BinaryIndexFieldData;
 import org.elasticsearch.index.fielddata.plain.PagedBytesIndexFieldData;
 import org.elasticsearch.index.query.SearchExecutionContext;
 import org.elasticsearch.indices.IndicesService;
+import org.elasticsearch.lucene.queries.BinaryDocValuesQueries;
 import org.elasticsearch.script.field.DelegateDocValuesField;
 import org.elasticsearch.script.field.DocValuesScriptFieldFactory;
 import org.elasticsearch.search.DocValueFormat;
@@ -52,6 +58,8 @@ import org.elasticsearch.search.sort.SortOrder;
 import org.elasticsearch.sourcebatch.MappedColumns;
 
 import java.io.IOException;
+import java.util.Collection;
+import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.function.BooleanSupplier;
@@ -71,6 +79,8 @@ public class ProvidedIdFieldMapper extends IdFieldMapper {
 
     public static final ProvidedIdFieldMapper DOCUMENT_ID = new ProvidedIdFieldMapper(Mode.DOCUMENT);
     static final ProvidedIdFieldMapper COLUMNAR_ID = new ProvidedIdFieldMapper(Mode.COLUMNAR);
+    /** Columnar, with no inverted index: the Bloom filters of the doc values column answer id lookups. */
+    static final ProvidedIdFieldMapper COLUMNAR_BLOOM_ID = new ProvidedIdFieldMapper(Mode.COLUMNAR, null, true);
 
     /**
      * Builder for {@link ProvidedIdFieldMapper} that supports the {@code mode} and {@code bloom_filter} mapping parameters.
@@ -89,8 +99,11 @@ public class ProvidedIdFieldMapper extends IdFieldMapper {
         ).setSerializerCheck((includeDefaults, isConfigured, value) -> value != null)
             .requiresFeatures(MapperFeatures.ID_FIELD_BLOOM_FILTER_MAPPING_ATTRIBUTE);
 
-        Builder(boolean columnarIdByDefault) {
+        private final boolean columnarBloomId;
+
+        Builder(boolean columnarIdByDefault, boolean columnarBloomId) {
             super(NAME);
+            this.columnarBloomId = columnarBloomId;
             mode = Parameter.enumParam(
                 "mode",
                 false,
@@ -121,6 +134,9 @@ public class ProvidedIdFieldMapper extends IdFieldMapper {
         public MetadataFieldMapper build() {
             var mode = this.mode.getValue();
             var bloomFilter = this.bloomFilter.getValue();
+            if (columnarBloomId && mode == Mode.COLUMNAR) {
+                return COLUMNAR_BLOOM_ID;
+            }
             if (bloomFilter != null) {
                 return new ProvidedIdFieldMapper(mode, bloomFilter);
             }
@@ -211,8 +227,24 @@ public class ProvidedIdFieldMapper extends IdFieldMapper {
 
     static final class ColumnarIdFieldType extends AbstractIdFieldType {
 
-        ColumnarIdFieldType() {
+        private final boolean noInvertedIndex;
+
+        ColumnarIdFieldType(boolean noInvertedIndex) {
             super(true);
+            this.noInvertedIndex = noInvertedIndex;
+        }
+
+        @Override
+        public Query termsQuery(Collection<?> values, @Nullable SearchExecutionContext context) {
+            if (noInvertedIndex == false) {
+                return super.termsQuery(values, context);
+            }
+            // No terms to seek: the column answers, through its Bloom filters.
+            final List<BytesRef> terms = values.stream()
+                .map(v -> Uid.encodeId(v instanceof BytesRef bytes ? bytes.utf8ToString() : v.toString()))
+                .toList();
+            final BinaryDocValuesQueries queries = BinaryDocValuesQueries.forFormat(BinaryDocValuesFormat.PLAIN);
+            return terms.size() == 1 ? queries.term(name(), terms.getFirst()) : queries.terms(name(), terms);
         }
 
         @Override
@@ -340,15 +372,23 @@ public class ProvidedIdFieldMapper extends IdFieldMapper {
     private final Mode mode;
     @Nullable
     private final Boolean bloomFilter;
+    /** Whether the columnar {@code _id} has no inverted index, so lookups go through the Bloom filters of its column. */
+    private final boolean columnarBloomId;
 
     public ProvidedIdFieldMapper(Mode mode) {
-        this(mode, null);
+        this(mode, null, false);
     }
 
     private ProvidedIdFieldMapper(Mode mode, @Nullable Boolean bloomFilter) {
-        super(mode == Mode.COLUMNAR ? new ColumnarIdFieldType() : new IdFieldType());
+        this(mode, bloomFilter, false);
+    }
+
+    private ProvidedIdFieldMapper(Mode mode, @Nullable Boolean bloomFilter, boolean columnarBloomId) {
+        super(mode == Mode.COLUMNAR ? new ColumnarIdFieldType(columnarBloomId) : new IdFieldType());
+        assert columnarBloomId == false || mode == Mode.COLUMNAR;
         this.mode = mode;
         this.bloomFilter = bloomFilter;
+        this.columnarBloomId = columnarBloomId;
     }
 
     @Override
@@ -375,12 +415,33 @@ public class ProvidedIdFieldMapper extends IdFieldMapper {
     public void preColumnarParse(BatchMappingContext context) {
         // Mirror preParse: in columnar storage mode _id is indexed + BINARY doc values; otherwise it
         // is indexed + stored.
+        if (columnarBloomId) {
+            // Doc values plus an index that produces no terms, as for the synthetic _id of time series indices.
+            context.addColumn(MappedColumns.binaryDvOnlyColumn(context.uids(), NAME, ColumnarBloomIdField.DV_ONLY_TYPE));
+            context.addColumn(
+                new IdTokenStreamColumn(context.uids(), 0, context.docCount(), ColumnarBloomIdField.INDEXED_TYPE, ColumnarBloomIdField::new)
+            );
+            return;
+        }
         final IndexableFieldType idFieldType = mode == Mode.COLUMNAR ? ColumnarIdField.TYPE : StringField.TYPE_STORED;
         context.addColumn(MappedColumns.binaryColumn(context.uids(), NAME, idFieldType));
     }
 
     @Override
     public void postColumnarParseNested(BatchMappingContext nestedChildren) {
+        if (columnarBloomId) {
+            nestedChildren.addColumn(MappedColumns.binaryDvOnlyColumn(nestedChildren.uids(), NAME, ColumnarBloomIdField.DV_ONLY_TYPE));
+            nestedChildren.addColumn(
+                new IdTokenStreamColumn(
+                    nestedChildren.uids(),
+                    0,
+                    nestedChildren.docCount(),
+                    ColumnarBloomIdField.INDEXED_TYPE,
+                    ColumnarBloomIdField::new
+                )
+            );
+            return;
+        }
         // Mirror createNestedContext and postParse: a nested document has the id as an indexed term, so that an update or a delete of
         // the root document by _id reaches its children, and in columnar mode also as binary doc values, as Lucene needs the same
         // fields in all the documents of a block.
@@ -396,7 +457,9 @@ public class ProvidedIdFieldMapper extends IdFieldMapper {
             throw new IllegalStateException("_id should have been set on the coordinating node");
         }
         context.id(context.sourceToParse().id());
-        if (mode == Mode.COLUMNAR) {
+        if (columnarBloomId) {
+            context.doc().add(columnarBloomIdField(Uid.encodeId(context.id())));
+        } else if (mode == Mode.COLUMNAR) {
             context.doc().add(columnarIdField(context.id()));
         } else {
             context.doc().add(standardIdField(context.id()));
@@ -405,7 +468,8 @@ public class ProvidedIdFieldMapper extends IdFieldMapper {
 
     @Override
     public void postParse(DocumentParserContext context) {
-        if (mode == Mode.COLUMNAR) {
+        // Nested children of a bloom _id got their doc values with the field itself, see nestedIdentityField.
+        if (mode == Mode.COLUMNAR && columnarBloomId == false) {
             // Nested child documents are in the same Lucene updateDocuments batch as the root document.
             // Lucene requires all documents in a batch to have a consistent field schema, so nested
             // children must also carry the binary doc values field for _id.
@@ -428,6 +492,16 @@ public class ProvidedIdFieldMapper extends IdFieldMapper {
     @Override
     public String documentDescription(ParsedDocument parsedDocument) {
         return "[" + parsedDocument.id() + "]";
+    }
+
+    @Override
+    Field nestedIdentityField(BytesRef identityTerm) {
+        return columnarBloomId ? columnarBloomIdField(identityTerm) : super.nestedIdentityField(identityTerm);
+    }
+
+    /** {@code _id} of a columnar index without an inverted index, for an already-encoded uid. */
+    public static Field columnarBloomIdField(BytesRef uid) {
+        return new ColumnarBloomIdField(uid);
     }
 
     public static IndexableField columnarIdField(String id) {
@@ -489,5 +563,66 @@ public class ProvidedIdFieldMapper extends IdFieldMapper {
             return null;
         }
 
+    }
+
+    /**
+     * The {@code _id} of a columnar index without an inverted index: binary doc values, and an index that holds no terms. It is
+     * indexed only so that the segment reads its terms through {@link ColumnarIdPostingsFormat}, which Lucene finds by the
+     * attributes, as it does not write them for a field with no terms.
+     */
+    static final class ColumnarBloomIdField extends Field {
+
+        static final FieldType TYPE = new FieldType();
+        /** The doc values of the field alone, for the batch path, which adds an {@link IdTokenStreamColumn} for the index. */
+        static final FieldType DV_ONLY_TYPE = new FieldType();
+        /** The index of the field alone: it has no terms. */
+        static final FieldType INDEXED_TYPE = new FieldType();
+
+        static {
+            TYPE.putAttribute(PerFieldPostingsFormat.PER_FIELD_FORMAT_KEY, ColumnarIdPostingsFormat.FORMAT_NAME);
+            TYPE.putAttribute(PerFieldPostingsFormat.PER_FIELD_SUFFIX_KEY, ColumnarIdPostingsFormat.SUFFIX);
+            TYPE.setIndexOptions(IndexOptions.DOCS);
+            TYPE.setTokenized(false);
+            TYPE.setOmitNorms(true);
+            TYPE.setStored(false);
+            TYPE.setDocValuesType(DocValuesType.BINARY);
+            TYPE.freeze();
+
+            DV_ONLY_TYPE.setIndexOptions(IndexOptions.NONE);
+            DV_ONLY_TYPE.setDocValuesType(DocValuesType.BINARY);
+            DV_ONLY_TYPE.freeze();
+
+            INDEXED_TYPE.putAttribute(PerFieldPostingsFormat.PER_FIELD_FORMAT_KEY, ColumnarIdPostingsFormat.FORMAT_NAME);
+            INDEXED_TYPE.putAttribute(PerFieldPostingsFormat.PER_FIELD_SUFFIX_KEY, ColumnarIdPostingsFormat.SUFFIX);
+            INDEXED_TYPE.setIndexOptions(IndexOptions.DOCS);
+            INDEXED_TYPE.setTokenized(true);
+            INDEXED_TYPE.setOmitNorms(true);
+            INDEXED_TYPE.setStored(false);
+            INDEXED_TYPE.freeze();
+        }
+
+        ColumnarBloomIdField(BytesRef uid) {
+            super(NAME, uid, TYPE);
+        }
+
+        @Override
+        public TokenStream tokenStream(Analyzer analyzer, TokenStream reuse) {
+            if (reuse != null) {
+                assert reuse instanceof SyntheticIdField.EmptyTokenStream : reuse;
+                return reuse; // will be reset before reuse
+            }
+            return new SyntheticIdField.EmptyTokenStream();
+        }
+
+        @Override
+        public void setTokenStream(TokenStream tokenStream) {
+            assert false : "this should never be called";
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public StoredValue storedValue() {
+            return null;
+        }
     }
 }

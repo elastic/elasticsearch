@@ -32,12 +32,17 @@ public final class MembershipFilterBuilder {
 
     /** The bytes a filter takes for {@code capacity} values at {@code bitsPerValue} bits each: whole buckets, at least one. */
     public static int filterBytes(long capacity, int bitsPerValue) {
+        return filterBytes(capacity, bitsPerValue, MAX_FILTER_BYTES);
+    }
+
+    /** As {@link #filterBytes(long, int)}, but a filter takes up to {@code maxBytes} bytes, rounded down to whole buckets. */
+    public static int filterBytes(long capacity, int bitsPerValue, int maxBytes) {
         if (capacity < 0 || bitsPerValue < 1) {
             throw new IllegalArgumentException("capacity [" + capacity + "] and bits per value [" + bitsPerValue + "] must be positive");
         }
         final long bits = capacity * bitsPerValue;
         final long buckets = Math.max(1, (bits + SplitBlock.BUCKET_BITS - 1) / SplitBlock.BUCKET_BITS);
-        return (int) Math.min(buckets * SplitBlock.BUCKET_BYTES, MAX_FILTER_BYTES);
+        return (int) Math.min(buckets * SplitBlock.BUCKET_BYTES, (long) maxBytes / SplitBlock.BUCKET_BYTES * SplitBlock.BUCKET_BYTES);
     }
 
     /** A builder of filters of {@code filterBytes} bytes, a multiple of the bucket size, that holds {@code capacity} values. */

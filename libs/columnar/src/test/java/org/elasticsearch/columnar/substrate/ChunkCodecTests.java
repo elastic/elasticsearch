@@ -36,6 +36,91 @@ public class ChunkCodecTests extends ESTestCase {
         }
     }
 
+    public void testDeltaChunksOfEqualWidthValuesRoundTrip() throws IOException {
+        for (int width = 1; width <= 16; width++) {
+            for (int pattern = 0; pattern < 4; pattern++) {
+                final byte[] chunk = fixedWidthValues(width, between(2, 700), pattern);
+                try (Directory dir = newDirectory()) {
+                    final int stored;
+                    try (IndexOutput out = dir.createOutput("chunk.bin", IOContext.DEFAULT)) {
+                        stored = ChunkCodec.DELTA_ZSTD.newCompressor(width).write(chunk, chunk.length, out);
+                    }
+                    try (IndexInput in = dir.openInput("chunk.bin", IOContext.DEFAULT)) {
+                        final byte[] read = new byte[chunk.length];
+                        ChunkCodec.DELTA_ZSTD.newDecompressor().read(in, stored, read, chunk.length);
+                        assertArrayEquals("width " + width + " pattern " + pattern, chunk, read);
+                    }
+                }
+            }
+        }
+    }
+
+    public void testDeltaChunksShrinkValuesInRuns() throws IOException {
+        final int width = 15;
+        final byte[] chunk = fixedWidthValues(width, 546, 0);
+        try (Directory dir = newDirectory()) {
+            final int delta = writeWidth(dir, ChunkCodec.DELTA_ZSTD, width, chunk);
+            final int plain = writeWidth(dir, ChunkCodec.ZSTD, width, chunk);
+            assertTrue("delta " + delta + " plain " + plain, delta * 2 < plain);
+        }
+    }
+
+    public void testDeltaChunksOfRandomValuesCostNoMoreThanZstd() throws IOException {
+        final byte[] chunk = incompressible(15 * 546);
+        try (Directory dir = newDirectory()) {
+            final int delta = writeWidth(dir, ChunkCodec.DELTA_ZSTD, 15, chunk);
+            final int plain = writeWidth(dir, ChunkCodec.ZSTD, 15, chunk);
+            assertTrue("delta " + delta + " plain " + plain, delta <= plain + 1);
+        }
+    }
+
+    public void testDeltaChunkWithPartialValueFallsBackToZstd() throws IOException {
+        final byte[] chunk = fixedWidthValues(15, 100, 0);
+        final byte[] partial = Arrays.copyOf(chunk, chunk.length - 3);
+        assertRoundTrip(ChunkCodec.DELTA_ZSTD, partial);
+        try (Directory dir = newDirectory()) {
+            final int stored = writeWidth(dir, ChunkCodec.DELTA_ZSTD, 15, partial);
+            try (IndexInput in = dir.openInput("chunk-DELTA_ZSTD.bin", IOContext.DEFAULT)) {
+                final byte[] read = new byte[partial.length];
+                ChunkCodec.DELTA_ZSTD.newDecompressor().read(in, stored, read, partial.length);
+                assertArrayEquals(partial, read);
+            }
+        }
+    }
+
+    private int writeWidth(Directory dir, ChunkCodec codec, int width, byte[] chunk) throws IOException {
+        try (IndexOutput out = dir.createOutput("chunk-" + codec + ".bin", IOContext.DEFAULT)) {
+            return codec.newCompressor(width).write(chunk, chunk.length, out);
+        }
+    }
+
+    /** Pattern 0 counts down in small steps, 1 counts up, 2 is random, 3 jumps between the extremes of the width. */
+    private byte[] fixedWidthValues(int width, int count, int pattern) {
+        final byte[] bytes = new byte[width * count];
+        final byte[] value = new byte[width];
+        random().nextBytes(value);
+        for (int i = 0; i < count; i++) {
+            switch (pattern) {
+                case 0 -> step(value, -between(1, 5));
+                case 1 -> step(value, between(1, 5));
+                case 2 -> random().nextBytes(value);
+                case 3 -> Arrays.fill(value, randomBoolean() ? (byte) 0 : (byte) 0xff);
+                default -> throw new AssertionError();
+            }
+            System.arraycopy(value, 0, bytes, i * width, width);
+        }
+        return bytes;
+    }
+
+    private static void step(byte[] value, int delta) {
+        int carry = delta;
+        for (int i = value.length - 1; i >= 0 && carry != 0; i--) {
+            final int sum = (value[i] & 0xff) + carry;
+            value[i] = (byte) sum;
+            carry = sum >> 8;
+        }
+    }
+
     /**
      * The read path takes the compressed bytes as a slice of the mapped file when the input can hand one
      * out, which {@link MMapDirectory} can and the wrapping directories used elsewhere in these tests

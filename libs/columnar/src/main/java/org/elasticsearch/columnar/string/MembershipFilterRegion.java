@@ -13,9 +13,13 @@ public final class MembershipFilterRegion {
 
     private MembershipFilterRegion() {}
 
-    /** The bytes of the Bloom filters of the column, or zero for a column that has none. */
+    /** The bytes of the Bloom filters of the column, or of the intervals that stand for them, or zero for a column that has none. */
     public static long bytes(StringColumnMetadata metadata) {
-        if (metadata instanceof StringColumnMetadata.Plain plain && plain.skipper() != null && plain.skipper().kind() == BloomSkip.ID) {
+        if (metadata instanceof StringColumnMetadata.Plain plain
+            && plain.skipper() != null
+            && (plain.skipper().kind() == BloomSkip.ID
+                || plain.skipper().kind() == BloomSkip.SEGMENT_ID
+                || IntervalSkip.isIntervals(plain.skipper().kind()))) {
             return plain.skipper().regionLength();
         }
         if (metadata instanceof StringColumnMetadata.Dictionary dictionary && dictionary.escapeFilters() != null) {

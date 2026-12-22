@@ -144,6 +144,9 @@ final class ColumNARDocValuesConsumer extends DocValuesConsumer {
         if (options.membershipBitsPerValue() > 0 && writeVersion.onOrAfter(FormatVersion.VERSION_MEMBERSHIP_FILTER) == false) {
             options = options.withMembershipFilter(0);
         }
+        if (options.membershipSegmentFilter() && writeVersion.onOrAfter(FormatVersion.VERSION_MEMBERSHIP_SEGMENT_FILTER) == false) {
+            options = options.withMembershipSegmentFilter(false);
+        }
         return options;
     }
 

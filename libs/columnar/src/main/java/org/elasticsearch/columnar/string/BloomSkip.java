@@ -24,6 +24,14 @@ import java.io.IOException;
  * writer stages both in temporary files and appends the region to the skip index in {@code finish}. The values are in no
  * order, so the entries say nothing about a range or a prefix. A column whose values ascend takes no region.
  *
+ * <p>A region of {@link #SEGMENT_ID} has two more levels after the filters of the chunks, so a term that is not in a large
+ * column is ruled out without a probe of each chunk. First the groups: the offsets of the filters of {@link #GROUP_SIZE}
+ * consecutive entries, then those filters, each of the union of its entries. Then one filter of all the values. A trailer
+ * ends the region with the group size, the bytes of the groups, and the bytes of the filter of all values. A column of
+ * fewer entries than a group has no groups, and a group size of 0 says so.
+ *
+ * <p>The group offsets are longs, as the groups of a large column may total more than an int holds.
+ *
  * <p>The escaped values of a dictionary column take the same region as {@link #ESCAPES_ID}: an entry is
  * the escapes of a chunk, and the slots are the escapes. Such a region is always wanted, even of one entry,
  * and the column's documents say which entries an interval of them reaches.
@@ -35,11 +43,29 @@ final class BloomSkip implements PlainSkipKind {
     /** The id of the region of the escaped values of a dictionary column. */
     static final byte ESCAPES_ID = 3;
 
+    /** The id of the region of a plain column that ends with a filter of all its values, after those of its chunks. */
+    static final byte SEGMENT_ID = 4;
+
+    /** The most bytes of the filter of all the values of a column. */
+    static final int SEGMENT_MAX_BYTES = 1 << 26;
+
+    /** The bytes that end such a region: the group size, the bytes of the group filters and the bytes of the filter of all values. */
+    static final int SEGMENT_TRAILER_BYTES = 2 * Integer.BYTES + Long.BYTES;
+
+    /** The chunks that share a group filter, which a query tests before the filters of its chunks. */
+    static final int GROUP_SIZE = 32;
+
+    /** The bits for each distinct value of a group filter. */
+    static final int GROUP_BITS = 16;
+
     /** The most terms of a set query that are put to the filters of the chunks, whatever the column holds. */
     static final int ANY_OF_MAX_TERMS = 256;
 
     /** Reads any region of a plain column; it has no bits per value, so it cannot write. */
     static final BloomSkip INSTANCE = new BloomSkip(ID, 0);
+
+    /** Reads a region that ends with a filter of all values; it has no bits per value, so it cannot write. */
+    static final BloomSkip SEGMENT = new BloomSkip(SEGMENT_ID, 0);
 
     /** Reads any region of escapes; it has no bits per value, so it cannot write. */
     static final BloomSkip ESCAPES = new BloomSkip(ESCAPES_ID, 0);
@@ -61,12 +87,17 @@ final class BloomSkip implements PlainSkipKind {
 
     /** Whether {@code kind} is one of the regions of filters. */
     static boolean isBloom(byte kind) {
-        return kind == ID || kind == ESCAPES_ID;
+        return kind == ID || kind == ESCAPES_ID || kind == SEGMENT_ID;
     }
 
     /** The kind that writes each filter with {@code bitsPerValue} bits for each distinct value of its entry. */
     static BloomSkip forWriting(int bitsPerValue) {
         return new BloomSkip(ID, bitsPerValue);
+    }
+
+    /** The kind that writes each filter with {@code bitsPerValue} bits, then one more of all the values of the column. */
+    static BloomSkip forWritingWithSegmentFilter(int bitsPerValue) {
+        return new BloomSkip(SEGMENT_ID, bitsPerValue);
     }
 
     /** The kind that writes the filters of the escaped values of a dictionary column. */
@@ -84,7 +115,7 @@ final class BloomSkip implements PlainSkipKind {
         if (bitsPerValue == 0) {
             throw new IllegalStateException("a kind made for reading has no bits per value to write with");
         }
-        return new BloomSkipWriter(directory, context, dataName, bitsPerValue, numValues, id == ESCAPES_ID);
+        return new BloomSkipWriter(directory, context, dataName, bitsPerValue, numValues, id == ESCAPES_ID, id == SEGMENT_ID);
     }
 
     @Override

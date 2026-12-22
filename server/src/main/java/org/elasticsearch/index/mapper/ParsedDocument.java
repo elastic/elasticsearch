@@ -93,6 +93,22 @@ public class ParsedDocument {
         String id,
         BytesRef uid
     ) {
+        return deleteTombstone(seqNoIndexOptions, useDocValuesSkipper, useSyntheticId, useColumnarId, false, id, uid);
+    }
+
+    /**
+     * Same as above, where {@code useColumnarIdBloomFilter} says the columnar {@code _id} has no inverted index, so the tombstone
+     * must not produce a term for it.
+     */
+    public static ParsedDocument deleteTombstone(
+        SeqNoFieldMapper.SeqNoIndexOptions seqNoIndexOptions,
+        boolean useDocValuesSkipper,
+        boolean useSyntheticId,
+        boolean useColumnarId,
+        boolean useColumnarIdBloomFilter,
+        String id,
+        BytesRef uid
+    ) {
         LuceneDocument document = new LuceneDocument();
         SeqNoFieldMapper.SequenceIDFields seqIdFields = SeqNoFieldMapper.SequenceIDFields.tombstone(seqNoIndexOptions);
         seqIdFields.addFields(document);
@@ -122,6 +138,8 @@ public class ParsedDocument {
             );
             document.add(field);
 
+        } else if (useColumnarId && useColumnarIdBloomFilter) {
+            document.add(ProvidedIdFieldMapper.columnarBloomIdField(uid != null ? uid : Uid.encodeId(id)));
         } else if (useColumnarId) {
             // When uid is provided (slice-enabled indices) the tombstone identity is the compound (slice, id) term, so store that
             document.add(uid != null ? ProvidedIdFieldMapper.columnarIdField(uid) : ProvidedIdFieldMapper.columnarIdField(id));

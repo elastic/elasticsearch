@@ -10,6 +10,7 @@
 package org.elasticsearch.benchmark.index.mapper.batch;
 
 import org.apache.lucene.document.Document;
+import org.apache.lucene.index.BinaryDocValues;
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.DocValues;
 import org.apache.lucene.index.DocValuesType;
@@ -306,6 +307,16 @@ public class ShardIndexingBenchmarkTests extends ESTestCase {
 
     private static String[] ids(LeafReader reader) throws IOException {
         String[] ids = new String[reader.maxDoc()];
+        FieldInfo idInfo = reader.getFieldInfos().fieldInfo(IdFieldMapper.NAME);
+        assertThat(idInfo, notNullValue());
+        if (idInfo.getDocValuesType() == DocValuesType.BINARY) {
+            // The terms of a columnar _id are not enumerable, so read the ids from the column.
+            BinaryDocValues dv = DocValues.getBinary(reader, IdFieldMapper.NAME);
+            for (int d = dv.nextDoc(); d != DocIdSetIterator.NO_MORE_DOCS; d = dv.nextDoc()) {
+                ids[d] = Uid.decodeId(dv.binaryValue());
+            }
+            return ids;
+        }
         Terms terms = reader.terms(IdFieldMapper.NAME);
         assertThat(terms, notNullValue());
         TermsEnum termsEnum = terms.iterator();

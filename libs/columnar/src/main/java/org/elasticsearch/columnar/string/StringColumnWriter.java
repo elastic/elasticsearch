@@ -391,7 +391,12 @@ public final class StringColumnWriter {
      * or filters of them, which serve a term query on any other.
      */
     private static PlainSkipKind plainSkipKind(StringColumnOptions options, boolean filtersChunks) {
-        return filtersChunks ? BloomSkip.forWriting(options.membershipBitsPerValue()) : PlainSkipKind.forWriting();
+        if (filtersChunks == false) {
+            return PlainSkipKind.forWriting();
+        }
+        return options.membershipSegmentFilter()
+            ? BloomSkip.forWritingWithSegmentFilter(options.membershipBitsPerValue())
+            : BloomSkip.forWriting(options.membershipBitsPerValue());
     }
 
     /**

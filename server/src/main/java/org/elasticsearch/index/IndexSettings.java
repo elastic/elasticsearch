@@ -32,6 +32,7 @@ import org.elasticsearch.common.util.FeatureFlag;
 import org.elasticsearch.core.Booleans;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.codec.CodecService;
+import org.elasticsearch.index.codec.PerFieldFormatSupplier;
 import org.elasticsearch.index.codec.bloomfilter.SyntheticIdBloomFilterSettings;
 import org.elasticsearch.index.mapper.IgnoredSourceFieldMapper;
 import org.elasticsearch.index.mapper.Mapper;
@@ -945,6 +946,15 @@ public final class IndexSettings {
                     || indexVersion.equals(IndexVersions.ZERO)));
     }
 
+    /** Whether the codec writes fields as their mappers ask. The others, such as lucene_default, know nothing of the mapping. */
+    private static boolean usesMapperAwareCodec(String codecName) {
+        return switch (codecName) {
+            case CodecService.DEFAULT_CODEC, CodecService.LEGACY_DEFAULT_CODEC, CodecService.BEST_COMPRESSION_CODEC,
+                CodecService.LEGACY_BEST_COMPRESSION_CODEC -> true;
+            default -> false;
+        };
+    }
+
     public static final Setting<Boolean> USE_DOC_VALUES_SKIPPER = Setting.boolSetting("index.mapping.use_doc_values_skipper", s -> {
         IndexVersion iv = SETTING_INDEX_VERSION_CREATED.get(s);
         var indexMode = MODE.get(s);
@@ -1285,6 +1295,9 @@ public final class IndexSettings {
 
     /** Gates {@link #BINARY_NUMERIC_DOC_VALUES_ENABLED_SETTING} while the numeric doc values layout it opts into is under development. */
     public static final FeatureFlag BINARY_NUMERIC_DOC_VALUES_FEATURE_FLAG = new FeatureFlag("binary_numeric_doc_values");
+
+    /** Gates dropping the inverted index of {@code _id} in strict columnar indices, which Bloom filters of the column serve instead. */
+    public static final FeatureFlag COLUMNAR_ID_BLOOM_FILTER_FEATURE_FLAG = new FeatureFlag("columnar_id_bloom_filter");
 
     /**
      * Opts the numeric fields of a strict columnar index into binary doc values, which the ColumNAR codec stores as numeric
@@ -1733,6 +1746,7 @@ public final class IndexSettings {
     private final boolean disableSequenceNumbers;
     private final boolean indexDisabledByDefault;
     private final boolean useColumnarIdByDefault;
+    private final boolean useColumnarIdBloomFilter;
 
     /**
      * The maximum number of refresh listeners allows on this shard.
@@ -1814,6 +1828,13 @@ public final class IndexSettings {
 
     public boolean isSliceEnabled() {
         return sliceEnabled;
+    }
+
+    /**
+     * Whether {@code _id} has no inverted index, and its doc values column answers id lookups through Bloom filters instead.
+     */
+    public boolean useColumnarIdBloomFilter() {
+        return useColumnarIdBloomFilter;
     }
 
     /**
@@ -1960,6 +1981,14 @@ public final class IndexSettings {
             : version.onOrAfter(IndexVersions.SKIPPERS_ENABLED_BY_DEFAULT) && version.before(IndexVersions.SKIPPER_DEFAULTS_ONLY_ON_TSDB);
         indexDisabledByDefault = scopedSettings.get(INDEX_DISABLED_BY_DEFAULT);
         useColumnarIdByDefault = scopedSettings.get(USE_COLUMNAR_ID_BY_DEFAULT);
+        useColumnarIdBloomFilter = COLUMNAR_ID_BLOOM_FILTER_FEATURE_FLAG.isEnabled()
+            && PerFieldFormatSupplier.COLUMNAR_MEMBERSHIP_FILTER_FEATURE_FLAG.isEnabled()
+            && mode.isStrictColumnar()
+            && mode != IndexMode.VECTORDB_COLUMNAR // it reads _id a few documents at a time from small chunks
+            && useColumnarIdByDefault
+            && usesMapperAwareCodec(scopedSettings.get(INDEX_CODEC_SETTING))
+            && sliceEnabled == false
+            && version.onOrAfter(IndexVersions.COLUMNAR_ID_BLOOM_FILTER);
         seqNoIndexOptions = scopedSettings.get(SEQ_NO_INDEX_OPTIONS_SETTING);
         useTimeSeriesDocValuesFormat = scopedSettings.get(USE_TIME_SERIES_DOC_VALUES_FORMAT_SETTING);
         useTimeSeriesDocValuesFormatLargeNumericBlockSize = scopedSettings.get(USE_TIME_SERIES_DOC_VALUES_FORMAT_LARGE_BLOCK_SIZE);

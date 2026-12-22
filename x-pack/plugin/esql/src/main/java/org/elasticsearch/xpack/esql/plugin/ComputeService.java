@@ -48,7 +48,6 @@ import org.elasticsearch.compute.operator.Driver;
 import org.elasticsearch.compute.operator.DriverCompletionInfo;
 import org.elasticsearch.compute.operator.DriverTaskRunner;
 import org.elasticsearch.compute.operator.FailureCollector;
-import org.elasticsearch.compute.operator.PageStreamPublisher;
 import org.elasticsearch.compute.operator.PlanTimeProfile;
 import org.elasticsearch.compute.operator.ThreadCpuTimer;
 import org.elasticsearch.compute.operator.exchange.ExchangeService;
@@ -88,6 +87,7 @@ import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.useragent.api.UserAgentParserRegistry;
 import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo;
 import org.elasticsearch.xpack.esql.action.EsqlQueryAction;
+import org.elasticsearch.xpack.esql.action.EsqlQueryProfile;
 import org.elasticsearch.xpack.esql.action.EsqlQueryTask;
 import org.elasticsearch.xpack.esql.action.ExternalPlanningReservation;
 import org.elasticsearch.xpack.esql.action.QueryCpuCap;
@@ -166,6 +166,7 @@ import org.elasticsearch.xpack.esql.session.EsqlCCSUtils;
 import org.elasticsearch.xpack.esql.session.Result;
 import org.elasticsearch.xpack.esql.stats.SearchContextStats;
 import org.elasticsearch.xpack.esql.stats.SearchStats;
+import org.elasticsearch.xpack.esql.streaming.PageStreamPublisher;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -656,14 +657,9 @@ public class ComputeService {
                 DiscoveryNodes nodes = clusterService.state().nodes();
                 DiscoveryNode localNode = clusterService.localNode();
                 QueryPragmas pragmas = configuration.pragmas();
-                boolean allowSpeculativeLookAhead = multiNodePagedReducer(
-                    plan,
-                    pragmas,
-                    nodes,
-                    localNode,
-                    formatReaderRegistry,
-                    plannedFor
-                ) == false;
+                boolean multiNodePaged = multiNodePagedReducer(plan, pragmas, nodes, localNode, formatReaderRegistry, plannedFor);
+                boolean allowSpeculativeLookAhead = multiNodePaged == false;
+                boolean pagedListing = requestPagedListing(plan, pragmas, nodes, localNode, formatReaderRegistry, plannedFor);
                 SplitDiscoveryPhase.resolveExternalSplitsWithStatsAsync(
                     plan,
                     operatorFactoryRegistry.sourceFactories(),
@@ -675,7 +671,7 @@ public class ComputeService {
                     pragmas.taskConcurrency(clusterService.getSettings()),
                     plannedFor,
                     false,
-                    requestPagedListing(plan, pragmas, nodes, localNode, formatReaderRegistry, plannedFor),
+                    pagedListing,
                     ExternalDistributionStrategy.hasReducingOperator(plan),
                     allowSpeculativeLookAhead,
                     ioExecutor,
@@ -727,6 +723,14 @@ public class ComputeService {
      */
     private static void recordExternalScanStats(EsqlExecutionInfo execInfo, SplitDiscoveryPhase.Result result) {
         raiseDiscoveryWarnings(result);
+        if (execInfo != null && result.hasExternalScan()) {
+            execInfo.queryProfile()
+                .recordExternalListingMode(
+                    result.usedPagedListing()
+                        ? EsqlQueryProfile.ExternalListingMode.PAGED_LOCAL
+                        : EsqlQueryProfile.ExternalListingMode.EAGER
+                );
+        }
         if (execInfo != null && result.splitsScanned() > 0) {
             execInfo.queryProfile().addExternalScanStats(result.filesScanned(), result.splitsScanned(), result.bytesPlanned());
         }
@@ -2635,6 +2639,9 @@ public class ComputeService {
                     externalSplitBrokerRegistry,
                     splitBrokerRef
                 );
+                if (execInfo != null) {
+                    execInfo.queryProfile().recordExternalListingMode(EsqlQueryProfile.ExternalListingMode.PAGED_BROKER);
+                }
                 splitSourceRef = brokerSetup.splitSourceRef();
                 Releasable rawFirstPage = brokerSetup.firstPageReservation();
                 if (rawFirstPage != null) {

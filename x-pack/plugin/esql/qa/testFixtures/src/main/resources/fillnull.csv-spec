@@ -2002,6 +2002,7 @@ fillNullCounterLongIsLeftUnchanged
 required_capability: fillnull
 required_capability: counter_types
 required_capability: fillnull_default_advice_only_when_fillable
+skip_columnar: field caps report the counter metric type only for time_series indices
 
 FROM k8s
 | WHERE cluster == "prod" AND pod == "two"
@@ -2023,6 +2024,7 @@ fillNullCounterDoubleIsLeftUnchanged
 required_capability: fillnull
 required_capability: counter_types
 required_capability: fillnull_default_advice_only_when_fillable
+skip_columnar: field caps report the counter metric type only for time_series indices
 
 FROM k8s
 | WHERE cluster == "prod" AND pod == "two"

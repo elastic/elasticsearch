@@ -490,6 +490,7 @@ final class FileSourceFactory implements ExternalSourceFactory {
             } else {
                 provider = storageRegistry.provider(storagePath);
             }
+            provider = BudgetedStorageProvider.wrap(provider, BudgetedStorageProvider.currentGate());
 
             StorageObject storageObject = provider.newObject(storagePath);
             if (storageObject.exists() == false) {
@@ -545,6 +546,7 @@ final class FileSourceFactory implements ExternalSourceFactory {
             } else {
                 provider = storageRegistry.provider(storagePath);
             }
+            provider = BudgetedStorageProvider.wrap(provider, BudgetedStorageProvider.currentGate());
             int schemaSampleShare = hint != null ? hint.schemaSampleShare() : 1;
             prototype = unwrappedDatasetReader(location, config);
             reader = readerForListedObject(location, storagePath.objectName(), config).withSchemaSampleShare(schemaSampleShare);
@@ -613,7 +615,8 @@ final class FileSourceFactory implements ExternalSourceFactory {
             settings,
             splitDiscoveryExecutor,
             listingService,
-            warnings
+            warnings,
+            null
         );
     }
 

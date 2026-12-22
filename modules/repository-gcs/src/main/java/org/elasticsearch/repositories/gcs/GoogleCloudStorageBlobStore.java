@@ -114,9 +114,12 @@ class GoogleCloudStorageBlobStore implements BlobStore {
      * <p>
      * This is a limit on heap usage rather than a limit of GCS: each part is read into the heap before it is uploaded, and several parts
      * are uploaded at the same time, so an upload holds this many bytes for each of its concurrent parts. The value is a trade-off
-     * between that and the size of the largest blob that can be uploaded, which is 10,000 parts of 160mb, or 1562.5gb.
+     * between that and the size of the largest blob that can be uploaded, which is 10,000 parts of 52mb, or about 507gb. That is
+     * enough, with a little room to spare, for the largest blob that a stateless node uploads: the first commit of a shard restored
+     * from a snapshot contains the whole shard, and the largest shard that is allocated to an indexing node to be restored is about
+     * 472gb. If larger shards become restorable, for instance because indexing nodes get larger disks, this limit must be raised too.
      */
-    static final long MAX_GROWN_MULTIPART_UPLOAD_PART_SIZE = ByteSizeValue.ofMb(160).getBytes();
+    static final long MAX_GROWN_MULTIPART_UPLOAD_PART_SIZE = ByteSizeValue.ofMb(52).getBytes();
 
     // MAX deletes per batch is 100 https://docs.cloud.google.com/storage/docs/batch#overview
     public static final int MAX_DELETES_PER_BATCH = 100;

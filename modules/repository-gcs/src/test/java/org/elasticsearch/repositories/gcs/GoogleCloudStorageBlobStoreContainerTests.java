@@ -277,10 +277,15 @@ public class GoogleCloudStorageBlobStoreContainerTests extends ESTestCase {
             chunkSize + 1,
             GoogleCloudStorageBlobStore.multipartUploadPartSize(ByteSizeValue.ofMb(320_000).getBytes() + 1, chunkSize)
         );
-        // the largest blob that can be uploaded, in 10,000 parts of 160mb
+        // the largest shard that can be restored on a stateless indexing node, about 472gb, fits
+        assertThat(
+            GoogleCloudStorageBlobStore.multipartUploadPartSize(ByteSizeValue.ofGb(472).getBytes(), chunkSize),
+            lessThanOrEqualTo(GoogleCloudStorageBlobStore.MAX_GROWN_MULTIPART_UPLOAD_PART_SIZE)
+        );
+        // the largest blob that can be uploaded, in 10,000 parts of 52mb
         assertEquals(
-            ByteSizeValue.ofMb(160).getBytes(),
-            GoogleCloudStorageBlobStore.multipartUploadPartSize(ByteSizeValue.ofMb(1_600_000).getBytes(), chunkSize)
+            ByteSizeValue.ofMb(52).getBytes(),
+            GoogleCloudStorageBlobStore.multipartUploadPartSize(ByteSizeValue.ofMb(520_000).getBytes(), chunkSize)
         );
     }
 

@@ -110,7 +110,8 @@ public class TransportValidateQueryAction extends TransportBroadcastAction<
 
         ActionListener<org.elasticsearch.index.query.QueryBuilder> rewriteListener = ActionListener.wrap(rewrittenQuery -> {
             request.query(rewrittenQuery);
-            super.doExecute(task, request, listener);
+            // Construction throws on cluster blocks; convert to listener failure.
+            ActionListener.run(listener, l -> super.doExecute(task, request, l));
         }, ex -> {
             if (ex instanceof IndexNotFoundException || ex instanceof IndexClosedException) {
                 listener.onFailure(ex);
@@ -262,6 +263,9 @@ public class TransportValidateQueryAction extends TransportBroadcastAction<
             request.sliceRouting()
         );
         try (SearchContext searchContext = searchService.createSearchContext(shardSearchLocalRequest, SearchService.NO_TIMEOUT)) {
+            if (request.rewrite() == false) {
+                searchContext.getSearchExecutionContext().setValidatingWithoutRewrite();
+            }
             ParsedQuery parsedQuery = searchContext.getSearchExecutionContext().toQuery(request.query());
             searchContext.parsedQuery(parsedQuery);
             searchContext.preProcess();
@@ -279,9 +283,6 @@ public class TransportValidateQueryAction extends TransportBroadcastAction<
     }
 
     static String validateAndResolveSliceRouting(ValidateQueryRequest request, ProjectMetadata projectMetadata, String[] concreteIndices) {
-        if (SliceIndexing.SLICE_FEATURE_FLAG.isEnabled() == false) {
-            return request.routing();
-        }
         final boolean fromSlice = request.isRoutingFromSlice();
         final String requestedSlice = fromSlice ? request.searchSlice() : null;
         final boolean anySliceEnabled = Arrays.stream(concreteIndices)

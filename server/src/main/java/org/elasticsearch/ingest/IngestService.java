@@ -60,6 +60,7 @@ import org.elasticsearch.common.regex.Regex;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.streams.StreamType;
 import org.elasticsearch.common.unit.ByteSizeValue;
+import org.elasticsearch.common.util.CollectionUtils;
 import org.elasticsearch.common.util.Maps;
 import org.elasticsearch.common.util.concurrent.AbstractRunnable;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
@@ -1051,35 +1052,44 @@ public class IngestService implements ClusterStateApplier, ReportingService<Inge
         ExceptionsHelper.rethrowAndSuppress(exceptions);
     }
 
+    /**
+     * @param writtenSourceLength the size that the source writer returned for a document that succeeded and is kept, otherwise zero
+     */
     private record IngestPipelinesExecutionResult(
         boolean success,
         boolean shouldKeep,
         Exception exception,
         String failedIndex,
-        IndexDocFailureStoreStatus failureStoreStatus
+        IndexDocFailureStoreStatus failureStoreStatus,
+        long writtenSourceLength
     ) {
 
-        private static final IngestPipelinesExecutionResult SUCCESSFUL_RESULT = new IngestPipelinesExecutionResult(
-            true,
-            true,
-            null,
-            null,
-            IndexDocFailureStoreStatus.NOT_APPLICABLE_OR_UNKNOWN
-        );
         private static final IngestPipelinesExecutionResult DISCARD_RESULT = new IngestPipelinesExecutionResult(
             true,
             false,
             null,
             null,
-            IndexDocFailureStoreStatus.NOT_APPLICABLE_OR_UNKNOWN
+            IndexDocFailureStoreStatus.NOT_APPLICABLE_OR_UNKNOWN,
+            0
         );
 
+        private static IngestPipelinesExecutionResult successful(long writtenSourceLength) {
+            return new IngestPipelinesExecutionResult(
+                true,
+                true,
+                null,
+                null,
+                IndexDocFailureStoreStatus.NOT_APPLICABLE_OR_UNKNOWN,
+                writtenSourceLength
+            );
+        }
+
         private static IngestPipelinesExecutionResult failAndStoreFor(String index, Exception e) {
-            return new IngestPipelinesExecutionResult(false, true, e, index, IndexDocFailureStoreStatus.USED);
+            return new IngestPipelinesExecutionResult(false, true, e, index, IndexDocFailureStoreStatus.USED, 0);
         }
 
         private static IngestPipelinesExecutionResult failWithoutStoringIn(String index, Exception e) {
-            return new IngestPipelinesExecutionResult(false, true, e, index, IndexDocFailureStoreStatus.NOT_ENABLED);
+            return new IngestPipelinesExecutionResult(false, true, e, index, IndexDocFailureStoreStatus.NOT_ENABLED, 0);
         }
     }
 
@@ -1112,6 +1122,38 @@ public class IngestService implements ClusterStateApplier, ReportingService<Inge
         final TriConsumer<Integer, String, Exception> onStoreFailure,
         final TriConsumer<Integer, Exception, IndexDocFailureStoreStatus> onFailure,
         final IngestMemoryAccountant memoryAccountant,
+        final ActionListener<Void> listener
+    ) {
+        executeBulkRequest(
+            projectId,
+            numberOfActionRequests,
+            actionRequests,
+            onDropped,
+            resolveFailureStore,
+            onStoreFailure,
+            onFailure,
+            memoryAccountant,
+            IngestedSourceWriter.SERIALIZE,
+            listener
+        );
+    }
+
+    /**
+     * As {@link #executeBulkRequest(ProjectId, int, Iterable, IntConsumer, Function, TriConsumer, TriConsumer, IngestMemoryAccountant,
+     * ActionListener)}, with a say in the form that the source of a document takes once its pipelines have finished.
+     *
+     * @param sourceWriter Takes the source that the pipelines left of a document, by default to put it back on its request.
+     */
+    public void executeBulkRequest(
+        final ProjectId projectId,
+        final int numberOfActionRequests,
+        final Iterable<DocWriteRequest<?>> actionRequests,
+        final IntConsumer onDropped,
+        final Function<String, Boolean> resolveFailureStore,
+        final TriConsumer<Integer, String, Exception> onStoreFailure,
+        final TriConsumer<Integer, Exception, IndexDocFailureStoreStatus> onFailure,
+        final IngestMemoryAccountant memoryAccountant,
+        final IngestedSourceWriter sourceWriter,
         final ActionListener<Void> listener
     ) {
         assert numberOfActionRequests > 0 : "numberOfActionRequests must be greater than 0 but was [" + numberOfActionRequests + "]";
@@ -1179,7 +1221,11 @@ public class IngestService implements ClusterStateApplier, ReportingService<Inge
                                             onDropped.accept(slot);
                                         } else {
                                             assert firstPipeline != null;
-                                            firstPipeline.getMetrics().postIngestBytes(indexRequest.ramBytesUsed());
+                                            // The size that the source writer returned rather than the size of the source of
+                                            // the request, which a writer that keeps the source in a form of its own leaves as
+                                            // it was before the pipelines ran.
+                                            final long requestBytes = indexRequest.ramBytesUsed() - indexRequest.indexSource().byteLength();
+                                            firstPipeline.getMetrics().postIngestBytes(requestBytes + result.writtenSourceLength);
                                         }
                                     } else {
                                         totalMetrics.ingestFailed();
@@ -1219,6 +1265,7 @@ public class IngestService implements ClusterStateApplier, ReportingService<Inge
                             ingestDocument,
                             adaptedResolveFailureStore,
                             memoryAccountant,
+                            sourceWriter,
                             documentListener
                         );
                         assert actionRequest.index() != null;
@@ -1340,6 +1387,7 @@ public class IngestService implements ClusterStateApplier, ReportingService<Inge
         final IngestDocument ingestDocument,
         final Function<String, Boolean> resolveFailureStore,
         final IngestMemoryAccountant memoryAccountant,
+        final IngestedSourceWriter sourceWriter,
         final ActionListener<IngestPipelinesExecutionResult> listener
     ) {
         assert pipelines.hasNext();
@@ -1531,7 +1579,15 @@ public class IngestService implements ClusterStateApplier, ReportingService<Inge
                 }
 
                 if (newPipelines.hasNext()) {
-                    executePipelines(newPipelines, indexRequest, ingestDocument, resolveFailureStore, memoryAccountant, listener);
+                    executePipelines(
+                        newPipelines,
+                        indexRequest,
+                        ingestDocument,
+                        resolveFailureStore,
+                        memoryAccountant,
+                        sourceWriter,
+                        listener
+                    );
                 } else {
                     /*
                      * At this point, all pipelines have been executed, and we are about to overwrite ingestDocument with the results.
@@ -1540,25 +1596,38 @@ public class IngestService implements ClusterStateApplier, ReportingService<Inge
                     final BytesReference originalSource = indexRequest.indexSource().bytes();
                     final XContentType originalContentType = indexRequest.getContentType();
                     final long originalSourceLength = indexRequest.indexSource().byteLength();
-                    updateIndexRequestSource(indexRequest, ingestDocument);
+                    final long writtenSourceLength;
+                    try {
+                        writtenSourceLength = updateIndexRequestSource(indexRequest, ingestDocument, sourceWriter);
+                    } catch (Exception ex) {
+                        // e.g. the document holds a value that cannot be serialized. Fail the document here rather than throw: an async
+                        // processor that called back on this thread (like a pipeline processor) would treat the exception as its own
+                        // failure, finishing its metrics a second time and invoking this handler again.
+                        // The writer may have set the source before it failed, so give the request the source that it had.
+                        indexRequest.source(originalSource, originalContentType);
+                        exceptionHandler.accept(ex);
+                        return; // document failed!
+                    }
                     /*
                      * Charge how much the pipelines grew the source.
                      * The original source is already accounted for in the admitted size and retained until the bulk completes. Not
                      * charging for the original size twice (the full expanded copy) is a compromise to not risk rejecting too aggressively.
                      */
-                    final long growth = indexRequest.indexSource().byteLength() - originalSourceLength;
+                    assert writtenSourceLength >= 0 : "a source writer returned the size [" + writtenSourceLength + "]";
+                    final long growth = writtenSourceLength - originalSourceLength;
                     if (growth > 0) {
                         try {
                             memoryAccountant.add(growth);
                         } catch (EsRejectedExecutionException rejection) {
-                            // revert the updated source to the original one to stop referencing the rejected expanded source
+                            // revert the updated source to the original one to stop referencing the rejected expanded source, if the
+                            // writer put it on the request
                             indexRequest.source(originalSource, originalContentType);
                             exceptionHandler.accept(rejection);
                             return; // document failed!
                         }
                     }
                     cacheRawTimestamp(indexRequest, ingestDocument);
-                    listener.onResponse(IngestPipelinesExecutionResult.SUCCESSFUL_RESULT); // document succeeded!
+                    listener.onResponse(IngestPipelinesExecutionResult.successful(writtenSourceLength)); // document succeeded!
                 }
             });
         } catch (Exception e) {
@@ -1699,14 +1768,25 @@ public class IngestService implements ClusterStateApplier, ReportingService<Inge
     }
 
     /**
-     * Updates an index request based on the source of an ingest document, guarding against self-references if necessary.
+     * Updates an index request based on the source of an ingest document, in the form that the writer gives it.
+     *
+     * @return the size in bytes of the source as the writer wrote it
      */
-    private static void updateIndexRequestSource(final IndexRequest request, final IngestDocument document) {
+    private static long updateIndexRequestSource(
+        final IndexRequest request,
+        final IngestDocument document,
+        final IngestedSourceWriter sourceWriter
+    ) {
         boolean ensureNoSelfReferences = document.doNoSelfReferencesCheck();
         // we already check for self references elsewhere (and clear the bit), so this should always be false,
         // keeping the check and assert as a guard against extraordinarily surprising circumstances
         assert ensureNoSelfReferences == false;
-        request.source(document.getSource(), request.getContentType(), ensureNoSelfReferences);
+        if (ensureNoSelfReferences) {
+            // the writer is promised a source without self references, so check here rather than rely on how a particular
+            // writer serializes
+            CollectionUtils.ensureNoSelfReferences(document.getSource(), "source document");
+        }
+        return sourceWriter.write(request, document.getSource());
     }
 
     /**

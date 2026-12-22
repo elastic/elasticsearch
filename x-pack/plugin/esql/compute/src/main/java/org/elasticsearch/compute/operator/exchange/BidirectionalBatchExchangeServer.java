@@ -27,6 +27,7 @@ import org.elasticsearch.compute.operator.SinkOperator;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.search.scheduling.QueryLoad;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.transport.TransportChannel;
 import org.elasticsearch.transport.TransportService;
@@ -336,11 +337,16 @@ public final class BidirectionalBatchExchangeServer extends BidirectionalBatchEx
                 BatchExchangeStatusResponse response;
                 if (failure == null) {
                     DriverCompletionInfo completionInfo = batchDriver != null
-                        ? DriverCompletionInfo.excludingProfiles(List.of(batchDriver), 0L, false)
+                        ? DriverCompletionInfo.excludingProfiles(List.of(batchDriver), 0L, new QueryLoad(), 0L, false)
                         : DriverCompletionInfo.EMPTY;
-                    response = new BatchExchangeStatusResponse(completionInfo.bytesRead(), completionInfo.warnings());
+                    response = new BatchExchangeStatusResponse(
+                        completionInfo.bytesRead(),
+                        completionInfo.cpuNanos(),
+                        completionInfo.warnings()
+                    );
                 } else {
-                    response = new BatchExchangeStatusResponse(failure);
+                    // The response is sent once the driver is done, so its status has the CPU time it used before it failed.
+                    response = new BatchExchangeStatusResponse(failure, batchDriver != null ? batchDriver.status().cpuNanos() : 0L);
                 }
                 listener.onResponse(response);
                 // Clear the listener after sending response to prevent duplicate replies

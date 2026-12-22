@@ -30,7 +30,6 @@ import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
 import java.util.NavigableMap;
 import java.util.concurrent.ExecutionException;
 import java.util.function.Supplier;
@@ -353,8 +352,9 @@ public class ParquetStorageObjectAdapter implements org.apache.parquet.io.InputF
      * {@code computeSurvivingRowGroups()}: the caller batches dictionary/bloom byte ranges via
      * {@link CoalescedRangeReader} and installs the result here, so parquet-mr's per-row-group
      * dictionary and bloom reads are served from memory instead of issuing N synchronous GETs.
-     * Dictionary pages that are absent from this map are not read synchronously either: the caller
-     * drops parquet-mr's DICTIONARY filter level for the affected row groups.
+     * Dictionary pages and bloom filters that are absent from this map are not read synchronously
+     * either: the caller drops parquet-mr's DICTIONARY and BLOOMFILTER filter levels for the
+     * affected row groups.
      *
      * <p>Already-open streams observe the new map immediately on their next cache-miss fetch
      * because they re-read the {@code volatile} field through a supplier. Pass {@code null} or
@@ -669,15 +669,11 @@ public class ParquetStorageObjectAdapter implements org.apache.parquet.io.InputF
             if (chunks == null) {
                 return false;
             }
-            Map.Entry<Long, ColumnChunkPrefetcher.PrefetchedChunk> entry = chunks.floorEntry(pos);
-            if (entry == null) {
+            ColumnChunkPrefetcher.PrefetchedChunk chunk = ColumnChunkPrefetcher.findCoveringChunk(chunks, pos, 1);
+            if (chunk == null) {
                 return false;
             }
-            ColumnChunkPrefetcher.PrefetchedChunk chunk = entry.getValue();
             long chunkEnd = chunk.offset() + chunk.length();
-            if (pos >= chunkEnd) {
-                return false;
-            }
             long availableInChunk = chunkEnd - pos;
             int copyLen = (int) Math.min(toRead, availableInChunk);
 

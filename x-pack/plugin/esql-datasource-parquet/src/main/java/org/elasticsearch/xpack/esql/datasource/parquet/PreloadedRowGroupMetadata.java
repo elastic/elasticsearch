@@ -12,6 +12,9 @@ import org.apache.parquet.format.converter.ParquetMetadataConverter;
 import org.apache.parquet.hadoop.ParquetFileReader;
 import org.apache.parquet.hadoop.metadata.BlockMetaData;
 import org.apache.parquet.hadoop.metadata.ColumnChunkMetaData;
+import org.apache.parquet.hadoop.metadata.ColumnPath;
+import org.apache.parquet.hadoop.metadata.FileMetaData;
+import org.apache.parquet.hadoop.metadata.ParquetMetadata;
 import org.apache.parquet.internal.column.columnindex.ColumnIndex;
 import org.apache.parquet.internal.column.columnindex.OffsetIndex;
 import org.apache.parquet.internal.hadoop.metadata.IndexReference;
@@ -28,7 +31,12 @@ import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
+import org.elasticsearch.tasks.TaskCancelledException;
+import org.elasticsearch.xpack.esql.datasource.parquet.CoalescedRangeReader.ByteRange;
+import org.elasticsearch.xpack.esql.datasource.parquet.ParquetBloomProbe.ProbeResult;
+import org.elasticsearch.xpack.esql.datasource.parquet.ParquetBloomProbe.SpeculativeLayout;
 import org.elasticsearch.xpack.esql.datasources.InlineCompletionDrain;
+import org.elasticsearch.xpack.esql.datasources.StorageRetryCancellation;
 import org.elasticsearch.xpack.esql.datasources.cache.FooterByteCache;
 import org.elasticsearch.xpack.esql.datasources.spi.HeapFootprint;
 import org.elasticsearch.xpack.esql.datasources.spi.QueryAdmission;
@@ -100,13 +108,15 @@ final class PreloadedRowGroupMetadata implements Releasable {
      * that never ran. Never null; {@link #empty()} uses a no-op releasable.
      */
     private final Releasable releasable;
+    @Nullable
+    private final ProbeResult[] selectiveBloomResults;
 
     private final AtomicBoolean closed = new AtomicBoolean();
 
     private static final MessageType EMPTY_SCHEMA = new MessageType("empty");
 
     PreloadedRowGroupMetadata(Map<String, ColumnIndex> columnIndexes, Map<String, OffsetIndex> offsetIndexes, MessageType schema) {
-        this(columnIndexes, offsetIndexes, new TreeMap<>(), schema, () -> {});
+        this(columnIndexes, offsetIndexes, new TreeMap<>(), schema, () -> {}, null);
     }
 
     PreloadedRowGroupMetadata(
@@ -116,16 +126,289 @@ final class PreloadedRowGroupMetadata implements Releasable {
         MessageType schema,
         Releasable releasable
     ) {
+        this(columnIndexes, offsetIndexes, preWarmedChunks, schema, releasable, null);
+    }
+
+    PreloadedRowGroupMetadata(
+        Map<String, ColumnIndex> columnIndexes,
+        Map<String, OffsetIndex> offsetIndexes,
+        NavigableMap<Long, ColumnChunkPrefetcher.PrefetchedChunk> preWarmedChunks,
+        MessageType schema,
+        Releasable releasable,
+        @Nullable ProbeResult[] selectiveBloomResults
+    ) {
         this.columnIndexes = Map.copyOf(columnIndexes);
         this.offsetIndexes = Map.copyOf(offsetIndexes);
         // Defensive copy: the caller's map is no longer referenced after construction.
         this.preWarmedChunks = preWarmedChunks.isEmpty() ? new TreeMap<>() : new TreeMap<>(preWarmedChunks);
         this.schema = schema;
         this.releasable = releasable;
+        this.selectiveBloomResults = selectiveBloomResults;
     }
 
     static PreloadedRowGroupMetadata empty() {
         return new PreloadedRowGroupMetadata(Map.of(), Map.of(), EMPTY_SCHEMA);
+    }
+
+    /**
+     * Maximum aggregate heap footprint allowed for a single deferred {@link OffsetIndex} preload
+     * batch. Larger requests fail open to whole-chunk extraction rather than retaining unbounded
+     * metadata buffers.
+     */
+    static final long MAX_DEFERRED_OFFSET_INDEX_PRELOAD_BYTES = 16L * 1024 * 1024;
+
+    /**
+     * Validates a footer {@link IndexReference} for an {@link OffsetIndex} before constructing a
+     * {@link ByteRange}, rejecting negative offsets, non-positive lengths, overflow, and ranges
+     * extending past {@code fileLength} (when positive).
+     */
+    static boolean isValidOffsetIndexReference(@Nullable IndexReference oiRef, long fileLength) {
+        if (oiRef == null) {
+            return false;
+        }
+        long offset = oiRef.getOffset();
+        int length = oiRef.getLength();
+        if (offset < 0 || length <= 0 || Long.MAX_VALUE - offset < length) {
+            return false;
+        }
+        return fileLength <= 0 || offset + length <= fileLength;
+    }
+
+    /**
+     * Validates a parsed {@link OffsetIndex} against its row group and column chunk bounds:
+     * non-empty page list, starts at row 0, strictly increasing {@code firstRowIndex} values
+     * below {@code rowGroupRowCount}, page 0 aligned with {@code col.getFirstDataPageOffset()},
+     * and positive non-overlapping page offsets/compressed sizes contained within the column
+     * chunk (and file length when positive) with the final page ending at the column chunk end.
+     */
+    static boolean isValidOffsetIndex(@Nullable OffsetIndex oi, ColumnChunkMetaData col, long rowGroupRowCount, long fileLength) {
+        if (oi == null || OptimizedParquetColumnIterator.isValidOffsetIndex(oi, rowGroupRowCount) == false) {
+            return false;
+        }
+        long chunkStart = col.getStartingPos();
+        long chunkSize = col.getTotalSize();
+        long chunkEnd = chunkSize > 0 ? chunkStart + chunkSize : -1L;
+        long firstDataPageOffset = col.getFirstDataPageOffset();
+        if (chunkStart < 0 || chunkSize <= 0 || chunkEnd < chunkStart || firstDataPageOffset <= 0) {
+            return false;
+        }
+        if (fileLength > 0 && chunkEnd > fileLength) {
+            return false;
+        }
+        if (oi.getOffset(0) != firstDataPageOffset) {
+            return false;
+        }
+        long prevEnd = firstDataPageOffset;
+        int pageCount = oi.getPageCount();
+        for (int p = 0; p < pageCount; p++) {
+            long offset = oi.getOffset(p);
+            long size = oi.getCompressedPageSize(p);
+            if (offset < 0 || size <= 0) {
+                return false;
+            }
+            long pageEnd = offset + size;
+            if (pageEnd < offset || offset < prevEnd || pageEnd > chunkEnd) {
+                return false;
+            }
+            prevEnd = pageEnd;
+        }
+        return prevEnd == chunkEnd;
+    }
+
+    /**
+     * Loads {@link OffsetIndex} entries for {@code visitedRowGroups} × {@code flatProjectedColumns}
+     * in one waste-bounded coalesced read for deferred page-filtered extraction. Returns
+     * {@code null} immediately (zero GETs) when no matching column advertises an offset index, when
+     * the merged preload exceeds admission bounds, or when a non-cancellation read failure occurs
+     * so callers fail open to whole-chunk prefetch. Invalid footer references and parsed indexes
+     * failing row-coverage, first-page alignment, or byte-bounds validation are dropped per column.
+     * The raw fetched buffers are released before this method returns; only the validated
+     * {@link OffsetIndex} objects are retained.
+     */
+    @Nullable
+    static PreloadedRowGroupMetadata preloadOffsetIndexes(
+        ParquetMetadata footer,
+        Set<Integer> visitedRowGroups,
+        Set<String> flatProjectedColumns,
+        @Nullable StorageObject storageObject,
+        CircuitBreaker breaker,
+        @Nullable ParquetIoWatermark ioWatermark,
+        @Nullable FooterByteCache footerBytes
+    ) {
+        if (storageObject == null || visitedRowGroups.isEmpty() || flatProjectedColumns.isEmpty()) {
+            return null;
+        }
+        List<BlockMetaData> rowGroups = footer.getBlocks();
+        record CandidateRef(int rowGroupIdx, ColumnChunkMetaData col, IndexReference ref) {}
+        List<CandidateRef> candidates = new ArrayList<>();
+        for (int rgIdx : visitedRowGroups) {
+            if (rgIdx < 0 || rgIdx >= rowGroups.size()) {
+                continue;
+            }
+            for (ColumnChunkMetaData col : rowGroups.get(rgIdx).getColumns()) {
+                String path = col.getPath().toDotString();
+                if (flatProjectedColumns.contains(path) == false) {
+                    continue;
+                }
+                IndexReference oiRef = col.getOffsetIndexReference();
+                if (isValidOffsetIndexReference(oiRef, -1L)) {
+                    candidates.add(new CandidateRef(rgIdx, col, oiRef));
+                } else if (oiRef != null) {
+                    logger.debug(
+                        "Dropping invalid [OFFSET_INDEX] reference for [{}] in row group [{}]: offset={}, length={}",
+                        col.getPath(),
+                        rgIdx,
+                        oiRef.getOffset(),
+                        oiRef.getLength()
+                    );
+                }
+            }
+        }
+        if (candidates.isEmpty()) {
+            return null;
+        }
+        if (StorageRetryCancellation.isCancelled()) {
+            throw new TaskCancelledException(StorageRetryCancellation.CANCELLED_MESSAGE);
+        }
+        long fileLength = -1L;
+        try {
+            fileLength = storageObject.length();
+        } catch (IOException e) {
+            logger.debug("Unable to read length for OffsetIndex bounds check: {}", e.getMessage());
+        }
+        if (StorageRetryCancellation.isCancelled()) {
+            throw new TaskCancelledException(StorageRetryCancellation.CANCELLED_MESSAGE);
+        }
+        List<ByteRange> ranges = new ArrayList<>(candidates.size());
+        List<RangeMeta> rangeMetas = new ArrayList<>(candidates.size());
+        for (CandidateRef candidate : candidates) {
+            if (isValidOffsetIndexReference(candidate.ref(), fileLength)) {
+                addRange(
+                    ranges,
+                    rangeMetas,
+                    candidate.ref().getOffset(),
+                    candidate.ref().getLength(),
+                    candidate.rowGroupIdx(),
+                    candidate.col(),
+                    RangeKind.OFFSET_INDEX
+                );
+            } else {
+                logger.debug(
+                    "Dropping out-of-bounds [OFFSET_INDEX] reference for [{}] in row group [{}]: offset={}, length={}, fileLength={}",
+                    candidate.col().getPath(),
+                    candidate.rowGroupIdx(),
+                    candidate.ref().getOffset(),
+                    candidate.ref().getLength(),
+                    fileLength
+                );
+            }
+        }
+        if (ranges.isEmpty()) {
+            return null;
+        }
+        List<CoalescedRangeReader.MergedRange> merged = CoalescedRangeReader.mergeRanges(
+            ranges,
+            CoalescedRangeReader.DEFAULT_MAX_COALESCE_GAP,
+            true
+        );
+        long mergedBytes = 0L;
+        for (CoalescedRangeReader.MergedRange mr : merged) {
+            long bytes = HeapFootprint.byteArrayBytes(mr.length());
+            if (bytes < 0L || Long.MAX_VALUE - mergedBytes < bytes) {
+                return null;
+            }
+            mergedBytes += bytes;
+        }
+        long maxPreloadBytes = ioWatermark != null
+            ? Math.min(MAX_DEFERRED_OFFSET_INDEX_PRELOAD_BYTES, ioWatermark.limit())
+            : MAX_DEFERRED_OFFSET_INDEX_PRELOAD_BYTES;
+        if (mergedBytes > maxPreloadBytes) {
+            logger.debug(
+                "Deferred OffsetIndex preload size [{}] exceeds limit [{}], falling back to whole-chunk extraction",
+                mergedBytes,
+                maxPreloadBytes
+            );
+            return null;
+        }
+        ParquetIoWatermark.AdmitHold hold = null;
+        if (ioWatermark != null) {
+            hold = ioWatermark.tryAdmit(mergedBytes);
+            if (hold == null) {
+                logger.debug("Deferred OffsetIndex preload [{}] bytes denied by IO watermark, falling back", mergedBytes);
+                return null;
+            }
+        }
+        CoalescedRangeReader.CoalescedRangeResult fetched;
+        try {
+            StartedCoalescedRead started = startCoalescedRead(
+                storageObject,
+                ranges,
+                breaker,
+                ioWatermark,
+                footerBytes,
+                /* boundWasteToUseful = */ true,
+                hold
+            );
+            fetched = awaitCoalescedCancellable(started, QueryAdmission.DEFAULT_ACQUIRE_TIMEOUT_MS);
+        } catch (TaskCancelledException | CancellationException e) {
+            if (hold != null) {
+                hold.drop();
+            }
+            throw e;
+        } catch (Exception e) {
+            if (hold != null) {
+                hold.drop();
+            }
+            if (Thread.currentThread().isInterrupted() || StorageRetryCancellation.isCancelled()) {
+                throw e;
+            }
+            if (e instanceof ElasticsearchTimeoutException && InlineCompletionDrain.draining()) {
+                throw e;
+            }
+            logger.debug("Deferred OffsetIndex preload failed, falling back to whole-chunk extraction: {}", e.getMessage());
+            return null;
+        }
+        Map<String, OffsetIndex> offsetIndexes = new HashMap<>();
+        try (Releasable ignored = fetched.release()) {
+            for (RangeMeta meta : rangeMetas) {
+                ByteBuffer buf = fetched.ranges().get(meta.range());
+                if (buf == null) {
+                    continue;
+                }
+                try {
+                    byte[] bytes = toByteArray(buf);
+                    org.apache.parquet.format.OffsetIndex thriftOI = Util.readOffsetIndex(new ByteArrayInputStream(bytes));
+                    if (thriftOI != null) {
+                        OffsetIndex oi = ParquetMetadataConverter.fromParquetOffsetIndex(thriftOI);
+                        long rgRowCount = rowGroups.get(meta.rowGroupIdx()).getRowCount();
+                        if (oi != null && isValidOffsetIndex(oi, meta.col(), rgRowCount, fileLength)) {
+                            offsetIndexes.put(key(meta.rowGroupIdx(), meta.col()), oi);
+                        } else if (oi != null) {
+                            logger.debug(
+                                "Dropping invalid [OFFSET_INDEX] for [{}] in row group [{}]",
+                                meta.col().getPath(),
+                                meta.rowGroupIdx()
+                            );
+                        }
+                    }
+                } catch (Exception e) {
+                    logger.debug(
+                        "Failed to parse [OFFSET_INDEX] for [{}] in row group [{}]: {}",
+                        meta.col().getPath(),
+                        meta.rowGroupIdx(),
+                        e.getMessage()
+                    );
+                }
+            }
+        } finally {
+            if (hold != null) {
+                hold.drop();
+            }
+        }
+        if (offsetIndexes.isEmpty()) {
+            return null;
+        }
+        return new PreloadedRowGroupMetadata(Map.of(), offsetIndexes, footer.getFileMetaData().getSchema());
     }
 
     /**
@@ -366,10 +649,98 @@ final class PreloadedRowGroupMetadata implements Releasable {
         long coalescedJoinTimeoutMs,
         int externalIoThreads
     ) {
+        return preload(
+            reader,
+            storageObject,
+            predicateColumnPaths,
+            columnIndexPaths,
+            offsetIndexPaths,
+            offsetIndexRowGroupLimit,
+            breaker,
+            ioWatermark,
+            footerBytes,
+            coalescedJoinTimeoutMs,
+            externalIoThreads,
+            null,
+            null,
+            null
+        );
+    }
+
+    static PreloadedRowGroupMetadata preload(
+        ParquetFileReader reader,
+        StorageObject storageObject,
+        Set<String> predicateColumnPaths,
+        Set<String> columnIndexPaths,
+        Set<String> offsetIndexPaths,
+        int offsetIndexRowGroupLimit,
+        CircuitBreaker breaker,
+        @Nullable ParquetIoWatermark ioWatermark,
+        @Nullable FooterByteCache footerBytes,
+        long coalescedJoinTimeoutMs,
+        int externalIoThreads,
+        @Nullable boolean[] dictUseful,
+        @Nullable boolean[] bloomUseful,
+        @Nullable List<Set<String>> dictionaryColumns
+    ) {
+        return preload(
+            reader,
+            storageObject,
+            predicateColumnPaths,
+            columnIndexPaths,
+            offsetIndexPaths,
+            offsetIndexRowGroupLimit,
+            breaker,
+            ioWatermark,
+            footerBytes,
+            coalescedJoinTimeoutMs,
+            externalIoThreads,
+            dictUseful,
+            bloomUseful,
+            dictionaryColumns,
+            null,
+            null
+        );
+    }
+
+    /**
+     * Same as the no-mask preload, with per-row-group flags for dictionary and bloom pre-warm
+     * and for the page indexes. A {@code null} mask means every row group (today's behaviour).
+     * A {@code false} bit in {@code dictUseful} / {@code bloomUseful} skips dictionary / bloom
+     * ranges for that group. A {@code false} bit in {@code rowGroupSurvives} skips every range for
+     * that group, ColumnIndex and OffsetIndex included: the group was already dropped by
+     * STATISTICS or footer pruning, so nothing reads its page indexes.
+     *
+     * @param dictUseful  per-row-group dictionary pre-warm, or {@code null} for every group
+     * @param bloomUseful per-row-group bloom pre-warm, or {@code null} for every group
+     * @param dictionaryColumns per-row-group columns whose dictionary pages are fetched, or
+     *                          {@code null} for every predicate column. An empty set fetches none.
+     * @param rowGroupSurvives per-row-group survivor mask (STATISTICS / footer pruning), or {@code null} for every group
+     */
+    static PreloadedRowGroupMetadata preload(
+        ParquetFileReader reader,
+        StorageObject storageObject,
+        Set<String> predicateColumnPaths,
+        Set<String> columnIndexPaths,
+        Set<String> offsetIndexPaths,
+        int offsetIndexRowGroupLimit,
+        CircuitBreaker breaker,
+        @Nullable ParquetIoWatermark ioWatermark,
+        @Nullable FooterByteCache footerBytes,
+        long coalescedJoinTimeoutMs,
+        int externalIoThreads,
+        @Nullable boolean[] dictUseful,
+        @Nullable boolean[] bloomUseful,
+        @Nullable List<Set<String>> dictionaryColumns,
+        @Nullable boolean[] rowGroupSurvives,
+        @Nullable ParquetBloomProbe.Request selectiveBloom
+    ) {
         List<BlockMetaData> rowGroups = reader.getRowGroups();
         if (rowGroups.isEmpty()) {
             return empty();
         }
+        assert rowGroupSurvives == null || rowGroupSurvives.length == rowGroups.size()
+            : "survivor mask length [" + rowGroupSurvives.length + "] != row groups [" + rowGroups.size() + "]";
 
         if (storageObject != null) {
             try {
@@ -385,7 +756,12 @@ final class PreloadedRowGroupMetadata implements Releasable {
                     ioWatermark,
                     footerBytes,
                     coalescedJoinTimeoutMs,
-                    externalIoThreads
+                    externalIoThreads,
+                    dictUseful,
+                    bloomUseful,
+                    dictionaryColumns,
+                    rowGroupSurvives,
+                    selectiveBloom
                 );
             } catch (ElasticsearchTimeoutException e) {
                 throw e;
@@ -393,7 +769,7 @@ final class PreloadedRowGroupMetadata implements Releasable {
                 logger.debug("Coalesced metadata preload failed, falling back to sequential: {}", e.getMessage());
             }
         }
-        return preloadSequential(reader, rowGroups, columnIndexPaths, offsetIndexPaths, offsetIndexRowGroupLimit);
+        return preloadSequential(reader, rowGroups, columnIndexPaths, offsetIndexPaths, offsetIndexRowGroupLimit, rowGroupSurvives);
     }
 
     /**
@@ -425,7 +801,7 @@ final class PreloadedRowGroupMetadata implements Releasable {
      * storage the dispatch is sequential on the calling thread, but local reads are microseconds
      * so the lack of parallelism is moot.
      */
-    private static PreloadedRowGroupMetadata preloadCoalesced(
+    static PreloadedRowGroupMetadata preloadCoalesced(
         ParquetFileReader reader,
         List<BlockMetaData> rowGroups,
         StorageObject storageObject,
@@ -437,14 +813,28 @@ final class PreloadedRowGroupMetadata implements Releasable {
         @Nullable ParquetIoWatermark ioWatermark,
         @Nullable FooterByteCache footerBytes,
         long coalescedJoinTimeoutMs,
-        int externalIoThreads
+        int externalIoThreads,
+        @Nullable boolean[] dictUseful,
+        @Nullable boolean[] bloomUseful,
+        @Nullable List<Set<String>> dictionaryColumns,
+        @Nullable boolean[] rowGroupSurvives,
+        @Nullable ParquetBloomProbe.Request selectiveBloom
     ) {
-        List<CoalescedRangeReader.ByteRange> ranges = new ArrayList<>();
+        List<ByteRange> ranges = new ArrayList<>();
         List<RangeMeta> rangeMetas = new ArrayList<>();
+        List<SelectivePlan> selectivePlans = new ArrayList<>();
 
         boolean fetchPreWarm = predicateColumnPaths != null && predicateColumnPaths.isEmpty() == false;
+        boolean selectiveEligible = selectiveBloom != null
+            && storageObject.supportsNativeAsync()
+            && reader.getFileMetaData().getEncryptionType() == FileMetaData.EncryptionType.UNENCRYPTED;
         for (int rgIdx = 0; rgIdx < rowGroups.size(); rgIdx++) {
+            if (maskAllows(rowGroupSurvives, rgIdx) == false) {
+                continue;
+            }
             BlockMetaData block = rowGroups.get(rgIdx);
+            boolean dictForRg = maskAllows(dictUseful, rgIdx);
+            boolean bloomForRg = maskAllows(bloomUseful, rgIdx);
             for (ColumnChunkMetaData col : block.getColumns()) {
                 String path = col.getPath().toDotString();
                 IndexReference ciRef = col.getColumnIndexReference();
@@ -457,7 +847,9 @@ final class PreloadedRowGroupMetadata implements Releasable {
                 IndexReference oiRef = col.getOffsetIndexReference();
                 // Omitted dictionary_page_offset needs OffsetIndex[0] as the data-page bound.
                 // Include that index in the first batch even when the column is predicate-only.
+                boolean dictForColumn = dictForRg && dictionaryColumnSelected(dictionaryColumns, rgIdx, path);
                 boolean needOiForOmittedDict = fetchPreWarm
+                    && dictForColumn
                     && predicateColumnPaths.contains(path)
                     && col.hasDictionaryPage()
                     && col.getDictionaryPageOffset() <= 0;
@@ -468,17 +860,34 @@ final class PreloadedRowGroupMetadata implements Releasable {
                     addRange(ranges, rangeMetas, oiRef.getOffset(), oiRef.getLength(), rgIdx, col, RangeKind.OFFSET_INDEX);
                 }
                 if (fetchPreWarm && predicateColumnPaths.contains(path)) {
-                    addDictionaryRange(ranges, rangeMetas, rgIdx, col);
-                    addBloomFilterRange(ranges, rangeMetas, rgIdx, col);
+                    if (dictForColumn) {
+                        addDictionaryRange(ranges, rangeMetas, rgIdx, col);
+                    }
+                    if (bloomForRg) {
+                        ParquetBloomProbe.PlannedProbe planned = selectiveEligible
+                            && selectivePlans.size() < ParquetBloomProbe.MAX_SELECTIVE_BLOOM_PROBES
+                                ? ParquetBloomProbe.tryPlan(storageObject, footerBytes, block, col, selectiveBloom)
+                                : null;
+                        if (planned != null) {
+                            long off = col.getBloomFilterOffset();
+                            SpeculativeLayout layout = planned.layout();
+                            var hdr = new ByteRange(off, layout.headerLength());
+                            var blk = new ByteRange(off + layout.blockRelativeOffset(), 32);
+                            selectivePlans.add(new SelectivePlan(rgIdx, layout, planned.candidate().hash(), hdr, blk, false));
+                        } else {
+                            addBloomFilterRange(ranges, rangeMetas, rgIdx, col);
+                        }
+                    }
                 }
             }
         }
 
-        // No byte ranges to fetch. For a full scan this is the expected, optimized outcome (no
-        // plan consumes the page indexes), so return empty metadata directly rather than falling
-        // back to the sequential reader — that fallback would re-fetch every column's indexes
+        // No byte ranges to fetch. This is the expected, optimized outcome for a full scan (no
+        // plan consumes the page indexes) and when statistics dropped every row group (the
+        // survivor mask skips them all), so return empty metadata directly rather than falling
+        // back to the sequential reader — that fallback would re-fetch the indexes
         // synchronously, defeating the gating.
-        if (ranges.isEmpty()) {
+        if (ranges.isEmpty() && selectivePlans.isEmpty()) {
             return new PreloadedRowGroupMetadata(Map.of(), Map.of(), reader.getFileMetaData().getSchema());
         }
 
@@ -499,7 +908,7 @@ final class PreloadedRowGroupMetadata implements Releasable {
         // Floor first so VPC-sized opens never take the budget lock to count waiters.
         boolean singleBatch = span > 0L && span <= ParquetFormatReader.FOOTER_TAIL_PREFETCH_BYTES;
         ParquetIoWatermark.AdmitHold hold = null;
-        if (singleBatch == false && preWarmRanges.isEmpty() == false) {
+        if (selectivePlans.isEmpty() && singleBatch == false && preWarmRanges.isEmpty() == false) {
             long allowance = singleBatchAllowance(ioWatermark, externalIoThreads);
             hold = tryAdmitSingleBatch(ioWatermark, span, allowance, preWarmRanges.isEmpty() == false);
             singleBatch = hold != null;
@@ -512,43 +921,68 @@ final class PreloadedRowGroupMetadata implements Releasable {
         );
         CoalescedRangeReader.CoalescedRangeResult indexFetched = null;
         CoalescedRangeReader.CoalescedRangeResult preWarmFetched = null;
+        ProbeResult[] selectiveBloomResults = null;
+        StartedCoalescedRead indexStarted = null, preWarmStarted = null, selectiveStarted = null;
         try {
             if (singleBatch) {
-                StartedCoalescedRead allStarted = startCoalescedRead(storageObject, ranges, breaker, ioWatermark, footerBytes, false, hold);
-                indexFetched = awaitStartedCoalescedRead(allStarted, remainingMs(deadlineNanos));
-                preWarmFetched = new CoalescedRangeReader.CoalescedRangeResult(Map.of(), () -> {});
-            } else {
-                StartedCoalescedRead indexStarted = startCoalescedRead(
-                    storageObject,
-                    indexRanges,
-                    breaker,
-                    ioWatermark,
-                    footerBytes,
-                    false
-                );
-                StartedCoalescedRead preWarmStarted;
-                try {
-                    preWarmStarted = startCoalescedRead(storageObject, preWarmRanges, breaker, ioWatermark, footerBytes, true);
-                } catch (Throwable t) {
-                    abandonCoalescedRead(indexStarted);
-                    throw t;
+                List<ByteRange> selRanges = selectivePlans.isEmpty()
+                    ? List.of()
+                    : collectUncoveredSelectiveRanges(
+                        selectivePlans,
+                        CoalescedRangeReader.mergeRanges(ranges, CoalescedRangeReader.DEFAULT_MAX_COALESCE_GAP, false),
+                        List.of()
+                    );
+                indexStarted = startCoalescedRead(storageObject, ranges, breaker, ioWatermark, footerBytes, false, hold);
+                if (selRanges.isEmpty() == false) {
+                    selectiveStarted = startCoalescedRead(storageObject, selRanges, breaker, ioWatermark, footerBytes, true);
                 }
+                indexFetched = awaitCoalesced(indexStarted.future(), remainingMs(deadlineNanos));
+                preWarmFetched = CoalescedRangeReader.CoalescedRangeResult.empty();
+            } else {
+                var idxMerged = selectivePlans.isEmpty() || indexRanges.isEmpty()
+                    ? List.<CoalescedRangeReader.MergedRange>of()
+                    : CoalescedRangeReader.mergeRanges(indexRanges, CoalescedRangeReader.DEFAULT_MAX_COALESCE_GAP, false);
+                var pwMerged = selectivePlans.isEmpty() || preWarmRanges.isEmpty()
+                    ? List.<CoalescedRangeReader.MergedRange>of()
+                    : CoalescedRangeReader.mergeRanges(preWarmRanges, CoalescedRangeReader.DEFAULT_MAX_COALESCE_GAP, true);
+                List<ByteRange> selRanges = selectivePlans.isEmpty()
+                    ? List.of()
+                    : collectUncoveredSelectiveRanges(selectivePlans, idxMerged, pwMerged);
+                indexStarted = startCoalescedRead(storageObject, indexRanges, breaker, ioWatermark, footerBytes, false);
+                preWarmStarted = startCoalescedRead(storageObject, preWarmRanges, breaker, ioWatermark, footerBytes, true);
+                if (selRanges.isEmpty() == false) {
+                    selectiveStarted = startCoalescedRead(storageObject, selRanges, breaker, ioWatermark, footerBytes, true);
+                }
+                indexFetched = awaitCoalesced(indexStarted.future(), remainingMs(deadlineNanos));
+                preWarmFetched = awaitCoalesced(preWarmStarted.future(), remainingMs(deadlineNanos));
+            }
+            CoalescedRangeReader.CoalescedRangeResult sf = null;
+            if (selectiveStarted != null) {
                 try {
-                    indexFetched = awaitStartedCoalescedRead(indexStarted, remainingMs(deadlineNanos));
-                    preWarmFetched = awaitStartedCoalescedRead(preWarmStarted, remainingMs(deadlineNanos));
-                } catch (Throwable t) {
-                    if (indexFetched != null) {
-                        try {
-                            indexFetched.release().close();
-                        } catch (Throwable closeFailure) {
-                            t.addSuppressed(closeFailure);
-                        }
-                    } else {
-                        abandonCoalescedRead(preWarmStarted);
+                    sf = awaitCoalesced(selectiveStarted.future(), remainingMs(deadlineNanos));
+                    selectiveStarted = null;
+                } catch (ElasticsearchTimeoutException timeoutOrDrain) {
+                    throw timeoutOrDrain;
+                } catch (Exception selectiveFailure) {
+                    if (Thread.currentThread().isInterrupted()) {
+                        throw selectiveFailure;
                     }
-                    throw t;
+                    logger.debug("Selective Bloom preload failed, keeping groups eligible", selectiveFailure);
+                    StartedCoalescedRead s = selectiveStarted;
+                    selectiveStarted = null;
+                    releaseOrAbandon(s, null, selectiveFailure);
                 }
             }
+            if (selectivePlans.isEmpty() == false) {
+                try (Releasable r = sf != null ? sf.release() : () -> {}) {
+                    selectiveBloomResults = probeSelective(selectivePlans, indexFetched, preWarmFetched, sf, rowGroups.size());
+                }
+            }
+        } catch (Throwable t) {
+            releaseOrAbandon(indexStarted, indexFetched, t);
+            releaseOrAbandon(preWarmStarted, preWarmFetched, t);
+            releaseOrAbandon(selectiveStarted, null, t);
+            throw t;
         } finally {
             if (hold != null) {
                 try {
@@ -560,9 +994,19 @@ final class PreloadedRowGroupMetadata implements Releasable {
                 }
             }
         }
-        Map<CoalescedRangeReader.ByteRange, ByteBuffer> fetched = new HashMap<>(indexFetched.ranges());
-        fetched.putAll(preWarmFetched.ranges());
         Releasable readRelease = Releasables.wrap(indexFetched.release(), preWarmFetched.release());
+        Map<CoalescedRangeReader.ByteRange, ByteBuffer> fetched;
+        try {
+            fetched = new HashMap<>(indexFetched.ranges());
+            fetched.putAll(preWarmFetched.ranges());
+        } catch (Throwable t) {
+            try {
+                readRelease.close();
+            } catch (Throwable closeFailure) {
+                t.addSuppressed(closeFailure);
+            }
+            throw t;
+        }
 
         Map<String, ColumnIndex> columnIndexes = new HashMap<>();
         Map<String, OffsetIndex> offsetIndexes = new HashMap<>();
@@ -634,6 +1078,9 @@ final class PreloadedRowGroupMetadata implements Releasable {
                 omittedDictRelease = fetchOmittedDictionaryPages(
                     rowGroups,
                     predicateColumnPaths,
+                    dictUseful,
+                    dictionaryColumns,
+                    rowGroupSurvives,
                     offsetIndexes,
                     preWarmedChunks,
                     storageObject,
@@ -657,8 +1104,98 @@ final class PreloadedRowGroupMetadata implements Releasable {
             offsetIndexes,
             preWarmedChunks,
             reader.getFileMetaData().getSchema(),
-            Releasables.wrap(readRelease, omittedDictRelease)
+            Releasables.wrap(readRelease, omittedDictRelease),
+            selectiveBloomResults
         );
+    }
+
+    ProbeResult selectiveBloomResult(int rowGroupOrdinal) {
+        return selectiveBloomResults == null || rowGroupOrdinal < 0 || rowGroupOrdinal >= selectiveBloomResults.length
+            ? ProbeResult.NOT_APPLICABLE
+            : selectiveBloomResults[rowGroupOrdinal];
+    }
+
+    private static void releaseOrAbandon(StartedCoalescedRead s, @Nullable CoalescedRangeReader.CoalescedRangeResult f, Throwable t) {
+        if (f != null) {
+            closeFetched(f, t);
+        } else if (s != null) {
+            try {
+                abandonCoalescedRead(s);
+            } catch (Throwable cf) {
+                t.addSuppressed(cf);
+            }
+        }
+    }
+
+    private record SelectivePlan(int rgIdx, SpeculativeLayout layout, long hash, ByteRange hdr, ByteRange blk, boolean inMeta) {}
+
+    private static List<ByteRange> collectUncoveredSelectiveRanges(
+        List<SelectivePlan> selectivePlans,
+        List<CoalescedRangeReader.MergedRange> firstMerged,
+        List<CoalescedRangeReader.MergedRange> secondMerged
+    ) {
+        List<ByteRange> selRanges = new ArrayList<>();
+        for (int i = 0; i < selectivePlans.size(); i++) {
+            SelectivePlan sp = selectivePlans.get(i);
+            boolean covered = (isCovered(firstMerged, sp.hdr()) && isCovered(firstMerged, sp.blk()))
+                || (isCovered(secondMerged, sp.hdr()) && isCovered(secondMerged, sp.blk()));
+            if (covered) {
+                selectivePlans.set(i, new SelectivePlan(sp.rgIdx(), sp.layout(), sp.hash(), sp.hdr(), sp.blk(), true));
+            } else {
+                selRanges.add(sp.hdr());
+                selRanges.add(sp.blk());
+            }
+        }
+        return selRanges;
+    }
+
+    private static boolean isCovered(List<CoalescedRangeReader.MergedRange> merged, ByteRange r) {
+        for (var mr : merged) {
+            if (r.offset() >= mr.offset() && r.offset() + r.length() <= mr.offset() + mr.length()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static ProbeResult[] probeSelective(
+        List<SelectivePlan> plans,
+        CoalescedRangeReader.CoalescedRangeResult indexFetched,
+        CoalescedRangeReader.CoalescedRangeResult preWarmFetched,
+        @Nullable CoalescedRangeReader.CoalescedRangeResult sf,
+        int rowGroupCount
+    ) {
+        ProbeResult[] res = new ProbeResult[rowGroupCount];
+        java.util.Arrays.fill(res, ProbeResult.NOT_APPLICABLE);
+        var selMap = sf != null ? sf.ranges() : Map.<ByteRange, ByteBuffer>of();
+        for (SelectivePlan sp : plans) {
+            ByteBuffer hb = sp.inMeta() ? sliceCovered(indexFetched, preWarmFetched, sp.hdr()) : selMap.get(sp.hdr());
+            ByteBuffer bb = sp.inMeta() ? sliceCovered(indexFetched, preWarmFetched, sp.blk()) : selMap.get(sp.blk());
+            if (hb != null && bb != null) {
+                res[sp.rgIdx()] = ParquetBloomProbe.probe(hb, sp.layout(), bb, sp.hash());
+            }
+        }
+        return res;
+    }
+
+    @Nullable
+    private static ByteBuffer sliceCovered(
+        CoalescedRangeReader.CoalescedRangeResult first,
+        CoalescedRangeReader.CoalescedRangeResult second,
+        ByteRange r
+    ) {
+        for (var res : List.of(first, second)) {
+            for (var mb : res.mergedRanges()) {
+                long off = mb.range().offset();
+                if (r.offset() >= off && r.offset() + r.length() <= off + mb.range().length()) {
+                    ByteBuffer dup = mb.data().duplicate();
+                    int rel = dup.position() + (int) (r.offset() - off);
+                    dup.position(rel).limit(rel + (int) r.length());
+                    return dup.slice();
+                }
+            }
+        }
+        return null;
     }
 
     private enum RangeKind {
@@ -702,6 +1239,25 @@ final class PreloadedRowGroupMetadata implements Releasable {
     }
 
     /**
+     * {@code true} when {@code mask} is {@code null} (today: preload every row group) or
+     * {@code mask[rgIdx]} is {@code true}. A {@code false} bit skips that group's ranges: dictionary
+     * or bloom ranges for {@code dictUseful} / {@code bloomUseful}, every range for
+     * {@code rowGroupSurvives}.
+     */
+    private static boolean maskAllows(@Nullable boolean[] mask, int rgIdx) {
+        return mask == null || mask[rgIdx];
+    }
+
+    /** {@code null} selects every column. An empty set selects none. */
+    private static boolean dictionaryColumnSelected(@Nullable List<Set<String>> dictionaryColumns, int rgIdx, String path) {
+        if (dictionaryColumns == null) {
+            return true;
+        }
+        Set<String> columns = dictionaryColumns.get(rgIdx);
+        return columns != null && columns.contains(path);
+    }
+
+    /**
      * Dictionary ranges for predicate columns whose {@code dictionary_page_offset} was omitted.
      * Uses OffsetIndex page 0 as the first data-page bound. Empty when every dictionary was
      * already collected in the first coalesced batch.
@@ -712,10 +1268,55 @@ final class PreloadedRowGroupMetadata implements Releasable {
         Map<String, OffsetIndex> offsetIndexes,
         Set<Long> alreadyCoveredOffsets
     ) {
+        return omittedDictionaryRanges(rowGroups, predicateColumnPaths, null, offsetIndexes, alreadyCoveredOffsets);
+    }
+
+    static List<CoalescedRangeReader.ByteRange> omittedDictionaryRanges(
+        List<BlockMetaData> rowGroups,
+        Set<String> predicateColumnPaths,
+        @Nullable boolean[] dictUseful,
+        Map<String, OffsetIndex> offsetIndexes,
+        Set<Long> alreadyCoveredOffsets
+    ) {
+        return omittedDictionaryRanges(rowGroups, predicateColumnPaths, dictUseful, null, offsetIndexes, alreadyCoveredOffsets);
+    }
+
+    static List<CoalescedRangeReader.ByteRange> omittedDictionaryRanges(
+        List<BlockMetaData> rowGroups,
+        Set<String> predicateColumnPaths,
+        @Nullable boolean[] dictUseful,
+        @Nullable List<Set<String>> dictionaryColumns,
+        Map<String, OffsetIndex> offsetIndexes,
+        Set<Long> alreadyCoveredOffsets
+    ) {
+        return omittedDictionaryRanges(
+            rowGroups,
+            predicateColumnPaths,
+            dictUseful,
+            dictionaryColumns,
+            null,
+            offsetIndexes,
+            alreadyCoveredOffsets
+        );
+    }
+
+    static List<CoalescedRangeReader.ByteRange> omittedDictionaryRanges(
+        List<BlockMetaData> rowGroups,
+        Set<String> predicateColumnPaths,
+        @Nullable boolean[] dictUseful,
+        @Nullable List<Set<String>> dictionaryColumns,
+        @Nullable boolean[] rowGroupMask,
+        Map<String, OffsetIndex> offsetIndexes,
+        Set<Long> alreadyCoveredOffsets
+    ) {
         List<CoalescedRangeReader.ByteRange> ranges = new ArrayList<>();
         for (int rgIdx = 0; rgIdx < rowGroups.size(); rgIdx++) {
+            if (maskAllows(rowGroupMask, rgIdx) == false || maskAllows(dictUseful, rgIdx) == false) {
+                continue;
+            }
             for (ColumnChunkMetaData col : rowGroups.get(rgIdx).getColumns()) {
-                if (predicateColumnPaths.contains(col.getPath().toDotString()) == false) {
+                String path = col.getPath().toDotString();
+                if (predicateColumnPaths.contains(path) == false || dictionaryColumnSelected(dictionaryColumns, rgIdx, path) == false) {
                     continue;
                 }
                 if (col.getDictionaryPageOffset() > 0) {
@@ -743,6 +1344,9 @@ final class PreloadedRowGroupMetadata implements Releasable {
     private static Releasable fetchOmittedDictionaryPages(
         List<BlockMetaData> rowGroups,
         Set<String> predicateColumnPaths,
+        @Nullable boolean[] dictUseful,
+        @Nullable List<Set<String>> dictionaryColumns,
+        @Nullable boolean[] rowGroupMask,
         Map<String, OffsetIndex> offsetIndexes,
         NavigableMap<Long, ColumnChunkPrefetcher.PrefetchedChunk> preWarmedChunks,
         StorageObject storageObject,
@@ -754,6 +1358,9 @@ final class PreloadedRowGroupMetadata implements Releasable {
         List<CoalescedRangeReader.ByteRange> ranges = omittedDictionaryRanges(
             rowGroups,
             predicateColumnPaths,
+            dictUseful,
+            dictionaryColumns,
+            rowGroupMask,
             offsetIndexes,
             preWarmedChunks.keySet()
         );
@@ -792,9 +1399,10 @@ final class PreloadedRowGroupMetadata implements Releasable {
     /**
      * Adds the bloom filter byte range for {@code col} when one is present and its length is
      * known up front. parquet-mr allows bloom filter length to be omitted from the column chunk
-     * metadata; in that case the length must be discovered by reading the bloom-filter header
-     * from the file, which would defeat the point of pre-fetching. We skip those filters here
-     * and let parquet-mr fall back to its existing synchronous read path.
+     * metadata; discovering it would require reading the bloom-filter header from the file,
+     * which defeats pre-fetching. Those filters are skipped here, and
+     * {@code computeSurvivingRowGroups} drops the BLOOMFILTER level so parquet-mr does not
+     * issue a synchronous read for them.
      */
     private static void addBloomFilterRange(
         List<CoalescedRangeReader.ByteRange> ranges,
@@ -823,18 +1431,27 @@ final class PreloadedRowGroupMetadata implements Releasable {
      * column-path and OffsetIndex row-group cap as {@link #preloadCoalesced}. Intentional: a
      * coalesced-preload failure must not silently re-fetch every page index (that used to undo
      * {@code computeIndexColumnPaths} gating, including the full-scan zero-index-GET path).
+     *
+     * <p>Does not fetch dictionary pages or bloom filters. {@code computeSurvivingRowGroups} then
+     * drops those levels because {@code preWarmedChunks} is empty, so the unhappy path cannot
+     * reintroduce dict/bloom GETs. Only {@code rowGroupSurvives} is honoured here, so a group
+     * STATISTICS already dropped does not get its page indexes read either.
      */
     private static PreloadedRowGroupMetadata preloadSequential(
         ParquetFileReader reader,
         List<BlockMetaData> rowGroups,
         Set<String> columnIndexPaths,
         Set<String> offsetIndexPaths,
-        int offsetIndexRowGroupLimit
+        int offsetIndexRowGroupLimit,
+        @Nullable boolean[] rowGroupSurvives
     ) {
         Map<String, ColumnIndex> columnIndexes = new HashMap<>();
         Map<String, OffsetIndex> offsetIndexes = new HashMap<>();
 
         for (int rgIdx = 0; rgIdx < rowGroups.size(); rgIdx++) {
+            if (maskAllows(rowGroupSurvives, rgIdx) == false) {
+                continue;
+            }
             BlockMetaData block = rowGroups.get(rgIdx);
             for (ColumnChunkMetaData col : block.getColumns()) {
                 String path = col.getPath().toDotString();
@@ -873,11 +1490,32 @@ final class PreloadedRowGroupMetadata implements Releasable {
         return schema;
     }
 
+    private ColumnPath resolveColumnPath(String columnPath) {
+        String[] resolved = ExpansionPlan.findColumn(schema, columnPath);
+        return resolved != null ? ColumnPath.get(resolved) : ColumnPath.fromDotString(columnPath);
+    }
+
     ColumnIndex getColumnIndex(int rowGroupOrdinal, String columnPath) {
+        ColumnIndex exact = columnIndexes.get(key(rowGroupOrdinal, ColumnPath.get(columnPath)));
+        if (exact != null || columnPath.indexOf('.') < 0 || schema.containsField(columnPath)) {
+            return exact;
+        }
+        return columnIndexes.get(key(rowGroupOrdinal, resolveColumnPath(columnPath)));
+    }
+
+    ColumnIndex getColumnIndex(int rowGroupOrdinal, ColumnPath columnPath) {
         return columnIndexes.get(key(rowGroupOrdinal, columnPath));
     }
 
     OffsetIndex getOffsetIndex(int rowGroupOrdinal, String columnPath) {
+        OffsetIndex exact = offsetIndexes.get(key(rowGroupOrdinal, ColumnPath.get(columnPath)));
+        if (exact != null || columnPath.indexOf('.') < 0 || schema.containsField(columnPath)) {
+            return exact;
+        }
+        return offsetIndexes.get(key(rowGroupOrdinal, resolveColumnPath(columnPath)));
+    }
+
+    OffsetIndex getOffsetIndex(int rowGroupOrdinal, ColumnPath columnPath) {
         return offsetIndexes.get(key(rowGroupOrdinal, columnPath));
     }
 
@@ -905,12 +1543,21 @@ final class PreloadedRowGroupMetadata implements Releasable {
         return Collections.unmodifiableNavigableMap(preWarmedChunks);
     }
 
-    private static String key(int rowGroupOrdinal, String columnPath) {
-        return rowGroupOrdinal + ":" + columnPath;
+    static String key(int rowGroupOrdinal, ColumnPath path) {
+        String[] segments = path.toArray();
+        if (segments.length == 1) {
+            return rowGroupOrdinal + ":" + segments[0];
+        }
+        StringBuilder sb = new StringBuilder();
+        sb.append(rowGroupOrdinal).append('\0');
+        for (String segment : segments) {
+            sb.append(segment.length()).append(':').append(segment);
+        }
+        return sb.toString();
     }
 
     static String key(int rowGroupOrdinal, ColumnChunkMetaData column) {
-        return key(rowGroupOrdinal, column.getPath().toDotString());
+        return key(rowGroupOrdinal, column.getPath());
     }
 
     private static CoalescedRangeReader.CoalescedRangeResult awaitCoalescedRead(
@@ -956,10 +1603,7 @@ final class PreloadedRowGroupMetadata implements Releasable {
         @Nullable ParquetIoWatermark.AdmitHold admitHold
     ) {
         if (ranges.isEmpty()) {
-            return new StartedCoalescedRead(
-                CompletableFuture.completedFuture(new CoalescedRangeReader.CoalescedRangeResult(Map.of(), () -> {})),
-                () -> {}
-            );
+            return new StartedCoalescedRead(CompletableFuture.completedFuture(CoalescedRangeReader.CoalescedRangeResult.empty()), () -> {});
         }
         if (InlineCompletionDrain.draining()) {
             throw new ElasticsearchTimeoutException("awaitCoalesced from a grant continuation; the nested ticket is not done yet");
@@ -1001,6 +1645,48 @@ final class PreloadedRowGroupMetadata implements Releasable {
     private static CoalescedRangeReader.CoalescedRangeResult awaitStartedCoalescedRead(StartedCoalescedRead started, long timeoutMs) {
         try {
             return awaitCoalesced(started.future(), timeoutMs);
+        } catch (Throwable t) {
+            abandonCoalescedRead(started);
+            throw t;
+        }
+    }
+
+    private static CoalescedRangeReader.CoalescedRangeResult awaitCoalescedCancellable(StartedCoalescedRead started, long timeoutMs) {
+        try {
+            if (InlineCompletionDrain.draining()) {
+                throw new ElasticsearchTimeoutException("awaitCoalesced from a grant continuation; the nested ticket is not done yet");
+            }
+            long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+            while (true) {
+                if (StorageRetryCancellation.isCancelled()) {
+                    throw new TaskCancelledException(StorageRetryCancellation.CANCELLED_MESSAGE);
+                }
+                long remainingMs = remainingMs(deadlineNanos);
+                long waitMs = remainingMs <= 0L ? 0L : Math.min(50L, remainingMs);
+                try {
+                    return started.future().get(waitMs, TimeUnit.MILLISECONDS);
+                } catch (TimeoutException e) {
+                    if (remainingMs <= 0L) {
+                        throw new ElasticsearchTimeoutException(
+                            "timed out after [{}]ms waiting for coalesced parquet metadata",
+                            e,
+                            timeoutMs
+                        );
+                    }
+                    // loop to re-check ambient cancellation and overall deadline
+                } catch (CancellationException e) {
+                    throw new TaskCancelledException(StorageRetryCancellation.CANCELLED_MESSAGE);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new TaskCancelledException(StorageRetryCancellation.CANCELLED_MESSAGE);
+                } catch (ExecutionException e) {
+                    Throwable cause = e.getCause() == null ? e : e.getCause();
+                    if (cause instanceof RuntimeException runtime) {
+                        throw runtime;
+                    }
+                    throw new ElasticsearchException("coalesced parquet metadata failed", cause);
+                }
+            }
         } catch (Throwable t) {
             abandonCoalescedRead(started);
             throw t;

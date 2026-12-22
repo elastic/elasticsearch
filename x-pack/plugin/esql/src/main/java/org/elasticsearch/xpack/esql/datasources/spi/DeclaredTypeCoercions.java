@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.esql.datasources.spi;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.time.DateFormatter;
 import org.elasticsearch.common.time.DateUtils;
+import org.elasticsearch.common.util.ByteUtils;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BooleanBlock;
@@ -17,7 +18,9 @@ import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.DoubleBlock;
 import org.elasticsearch.compute.data.ElementType;
 import org.elasticsearch.compute.data.IntBlock;
+import org.elasticsearch.compute.data.IntVector;
 import org.elasticsearch.compute.data.LongBlock;
+import org.elasticsearch.compute.data.LongVector;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.mapper.NumberFieldMapper;
 import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
@@ -32,9 +35,11 @@ import org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.time.DateTimeException;
+import java.util.function.BiPredicate;
 import java.util.function.Function;
 import java.util.function.IntConsumer;
 import java.util.function.IntFunction;
+import java.util.function.IntToLongFunction;
 
 /**
  * The single source of truth for declared-type coercion on external datasets: which
@@ -106,8 +111,12 @@ import java.util.function.IntFunction;
  *       when no format is declared — the same widen as a {@code datetime} source). An instant before
  *       the epoch or after 2262 has no {@code date_nanos} representation (the {@code TO_DATE_NANOS}
  *       range rule) and fails per value — never a negative or wrapped nanos long;</li>
- *   <li><b>{@code ip}</b>: string sources only, parsed with the same underlying primitive the ip
- *       mapper delegates to ({@code InetAddresses} parse + the 16-byte doc-values encoding).</li>
+ *   <li><b>{@code ip}</b>: string sources in the shared predicate, parsed with the same underlying
+ *       primitive the ip mapper delegates to ({@code InetAddresses} parse + the 16-byte doc-values
+ *       encoding); individual formats may widen this via {@link FormatReader#supportsDeclaredCoercion}
+ *       (e.g., Parquet admits {@code LONG} values — from {@code INT64} or widened {@code UINT_32} — in
+ *       {@code [0..4294967295]} as IPv4-mapped IPv6; signed 32-bit Parquet values map to
+ *       {@code INTEGER} and remain rejected).</li>
  * </ul>
  *
  * <h2>The unit rule: what a raw number in a temporal column means</h2>
@@ -143,7 +152,8 @@ import java.util.function.IntFunction;
  * <h2>Where the conversion runs — same predicate, different timing</h2>
  * <ul>
  *   <li><b>Columnar formats</b> (Parquet, ORC) know the physical type upfront from the file
- *       footer, so {@code ExternalSourceResolver} runs {@link #supports} once at resolution and
+ *       footer, so {@code ExternalSourceResolver} runs the effective format coercion predicate
+ *       ({@link #coercionSupport}) once at resolution and
  *       fails fast. The readers fuse a handful of pairs directly into their decode loops
  *       ({@link #fusedInDecode}); every other supported pair decodes the column at the file's
  *       own type and coerces it with {@link #castBlock}. Per-value failures (numeric overflow,
@@ -157,7 +167,7 @@ import java.util.function.IntFunction;
  *       {@link #onCoercionFailure} chokepoint so the two paths cannot disagree. A value of a
  *       multi-valued cell that fails under {@code null_field} is removed from the cell and the
  *       readable values are kept; the cell nulls only when none survives. Readers also
- *       re-check {@link #supports} per file for a <b>declared</b> column, since a multi-file glob
+ *       re-check the effective coercion predicate ({@link #coercionSupport}) per file for a <b>declared</b> column, since a multi-file glob
  *       can drift from the anchor footer; a declared column a file cannot supply is a read failure
  *       of the whole column in that file and follows the {@link ErrorPolicy} through
  *       {@link #onUncoercibleColumn}. An <b>inferred</b> column may only widen, so a drifted
@@ -184,14 +194,15 @@ public final class DeclaredTypeCoercions {
 
     /**
      * Whether an external reader can coerce a value physically stored as {@code from} into the
-     * declared type {@code to} at read time: exactly the pairs the field mappers coerce at
-     * ingest (see the class Javadoc for the set). Equal types trivially return {@code true};
-     * {@code NULL} and {@code UNSUPPORTED} always return {@code false} (the readers cannot
-     * decode such a column, so there is no value to coerce). This is THE castability predicate:
-     * resolution-time rejects consult it directly; the reader-side per-file null-fill validation
-     * consults it only for a <b>declared</b> column (an inferred cross-file clash widens-or-nulls,
-     * never narrows — see {@code ParquetFormatReader.validatePlannerTypesAgainstFile}), so a lossy
-     * narrowing is admitted exactly where a declaration licenses it.
+     * declared type {@code to} at read time: the shared mapper-parity baseline (see the class
+     * Javadoc for the set). Equal types trivially return {@code true}; {@code NULL} and
+     * {@code UNSUPPORTED} always return {@code false} (the readers cannot decode such a column,
+     * so there is no value to coerce). Together with per-format overrides in
+     * {@link FormatReader#supportsDeclaredCoercion}, this gates declared-type coercions:
+     * resolution-time rejects consult the effective predicate directly; the reader-side per-file
+     * null-fill validation consults it only for a <b>declared</b> column (an inferred cross-file
+     * clash widens-or-nulls, never narrows — see {@code ParquetFormatReader.validatePlannerTypesAgainstFile}),
+     * so a lossy narrowing is admitted exactly where a declaration licenses it.
      */
     public static boolean supports(DataType from, DataType to) {
         if (from == to) {
@@ -243,6 +254,14 @@ public final class DeclaredTypeCoercions {
 
     private static boolean isDecodable(DataType type) {
         return type != DataType.NULL && type != DataType.UNSUPPORTED;
+    }
+
+    /**
+     * Returns {@code reader}'s {@link FormatReader#supportsDeclaredCoercion} predicate, falling
+     * back to {@link #supports} when {@code reader} is {@code null}.
+     */
+    public static BiPredicate<DataType, DataType> coercionSupport(@Nullable FormatReader reader) {
+        return reader != null ? reader::supportsDeclaredCoercion : DeclaredTypeCoercions::supports;
     }
 
     /**
@@ -305,10 +324,23 @@ public final class DeclaredTypeCoercions {
      * @param fileType the stored type, or {@code null} from a caller with no stored type, which declines
      */
     public static boolean needsBlockCast(@Nullable DataType fileType, DataType declared, boolean hasDeclaredFormat) {
+        return needsBlockCast(fileType, declared, hasDeclaredFormat, supports(fileType, declared));
+    }
+
+    /**
+     * Format-aware overload of {@link #needsBlockCast(DataType, DataType, boolean)} where {@code coercionSupported}
+     * supplies the format reader's {@link FormatReader#supportsDeclaredCoercion(DataType, DataType)} decision.
+     */
+    public static boolean needsBlockCast(
+        @Nullable DataType fileType,
+        DataType declared,
+        boolean hasDeclaredFormat,
+        boolean coercionSupported
+    ) {
         return fileType != null
             && declared != fileType
             && fusedInDecode(fileType, declared, hasDeclaredFormat) == false
-            && supports(fileType, declared);
+            && coercionSupported;
     }
 
     /**
@@ -370,6 +402,20 @@ public final class DeclaredTypeCoercions {
         }
         if (source.areAllValuesNull()) {
             return blockFactory.newConstantNullBlock(positions);
+        }
+        // INTEGER/LONG + a pure epoch format (epoch_second / epoch_millis) is an exact linear scale, already
+        // named by declaredEpochFormatScale. Scaling the primitive in place avoids boxing every cell and
+        // parsing String.valueOf(v) through the date formatter. UNSIGNED_LONG, DOUBLE, calendar formats and
+        // compound patterns (epoch_second||epoch_millis) stay on the boxed parse arm below. fusedInDecode is
+        // unchanged: a format-carrying whole-number column still defuses onto this method.
+        if ((from == DataType.INTEGER || from == DataType.LONG) && declaredFormat != null) {
+            Long scale = declaredEpochFormatScale(declaredFormat.pattern(), to);
+            if (scale != null) {
+                return castEpochIntegral(source, from, to, scale, blockFactory, columnName, warnings, failedPositionSink);
+            }
+        }
+        if (from == DataType.LONG && to == DataType.IP) {
+            return castLongToIp((LongBlock) source, blockFactory, columnName, warnings, failedPositionSink);
         }
         Function<Object, Object> coercer = scalarCoercer(from, to, declaredFormat);
         IntFunction<Object> read = valueReader(source, from);
@@ -501,7 +547,12 @@ public final class DeclaredTypeCoercions {
      * deferred extractor, for declared and inferred columns alike, so the message cannot drift between them.
      */
     public static String uncoercibleColumnDetail(String columnName, DataType fileType, DataType queryType) {
-        return "column [" + columnName + "]: [" + fileType.typeName() + "] in the file, [" + queryType.typeName() + "] in the query";
+        return uncoercibleColumnDetail(columnName, fileType.typeName(), queryType.typeName());
+    }
+
+    /** The same detail where one side is no single type, such as a list of structs. */
+    public static String uncoercibleColumnDetail(String columnName, String inFile, String inQuery) {
+        return "column [" + columnName + "]: [" + inFile + "] in the file, [" + inQuery + "] in the query";
     }
 
     /** The summary for {@link #uncoercibleColumnDetail} when the columns read as null for the file. */
@@ -635,6 +686,8 @@ public final class DeclaredTypeCoercions {
                     // Whole-number source with a declared format: the format is the parse dialect / epoch unit,
                     // exactly as the text readers already treat it (NdJsonPageDecoder.decodeDatetimeValue,
                     // CsvFormatReader.tryParseDatetime): epoch_second reads seconds, yyyyMMdd reads 20260101.
+                    // INTEGER and LONG with a pure epoch format never reach here: castBlock scales them
+                    // arithmetically. UNSIGNED_LONG, calendar formats and compound patterns stay on this parse.
                     yield v -> parseDatetimeMillis(String.valueOf(v), declaredFormat);
                 }
                 // Whole-number source, no format: epoch-millis reinterpret; the mapper coercion supplies the range check.
@@ -657,6 +710,8 @@ public final class DeclaredTypeCoercions {
                         // The unit rule, same as the DATETIME arm: a declared format names the unit / parse
                         // dialect of the number, overriding the type's default. Without this a column declared
                         // {date_nanos, format: epoch_second} would silently reinterpret seconds as nanos.
+                        // INTEGER and LONG with a pure epoch format never reach here: castBlock scales them
+                        // arithmetically. UNSIGNED_LONG and calendar / compound formats stay on this parse.
                         yield v -> EsqlDataTypeConverter.dateNanosToLong(String.valueOf(v), declaredFormat);
                     }
                     // No format: the number is epoch millis (the unit rule), widened to nanos exactly like a
@@ -668,14 +723,119 @@ public final class DeclaredTypeCoercions {
                     yield v -> DateUtils.toNanoSeconds(v instanceof BigInteger ? exactToLong(v) : ((Number) v).longValue());
                 }
                 throw new IllegalArgumentException(
-                    "cannot coerce from [" + from.typeName() + "] to [" + to.typeName() + "]; supports() must gate castBlock callers"
+                    "cannot coerce from ["
+                        + from.typeName()
+                        + "] to ["
+                        + to.typeName()
+                        + "]; supports() or FormatReader#supportsDeclaredCoercion() must gate castBlock callers"
                 );
             }
-            case IP -> v -> StringUtils.parseIP((String) v);
+            case IP -> {
+                if (fromString) {
+                    yield v -> StringUtils.parseIP((String) v);
+                }
+                throw new IllegalArgumentException(
+                    "cannot coerce from ["
+                        + from.typeName()
+                        + "] to ["
+                        + to.typeName()
+                        + "]; supports() or FormatReader#supportsDeclaredCoercion() must gate castBlock callers"
+                );
+            }
             default -> throw new IllegalArgumentException(
-                "cannot coerce from [" + from.typeName() + "] to [" + to.typeName() + "]; supports() must gate castBlock callers"
+                "cannot coerce from ["
+                    + from.typeName()
+                    + "] to ["
+                    + to.typeName()
+                    + "]; supports() or FormatReader#supportsDeclaredCoercion() must gate castBlock callers"
             );
         };
+    }
+
+    /**
+     * Unboxed fast path for {@code LONG -> IP} in {@link #castBlock}: reuses one 16-byte
+     * IPv4-mapped IPv6 buffer and {@link BytesRef} scratch across the whole block instead of
+     * boxing each {@code long} and allocating {@code byte[16]} + {@code BytesRef} per cell.
+     */
+    private static Block castLongToIp(
+        LongBlock longs,
+        BlockFactory blockFactory,
+        @Nullable String columnName,
+        @Nullable SkipWarnings warnings,
+        @Nullable IntConsumer failedPositionSink
+    ) {
+        int positions = longs.getPositionCount();
+        boolean skipRow = failedPositionSink != null;
+        byte[] ipv4Mapped = new byte[16];
+        ipv4Mapped[10] = (byte) 0xFF;
+        ipv4Mapped[11] = (byte) 0xFF;
+        BytesRef scratch = new BytesRef(ipv4Mapped);
+        LongVector vector = longs.asVector();
+        try (BytesRefBlock.Builder builder = (BytesRefBlock.Builder) builderFor(DataType.IP, blockFactory, positions)) {
+            if (vector != null) {
+                for (int pos = 0; pos < positions; pos++) {
+                    long value = vector.getLong(pos);
+                    if (value < 0 || value > 0xFFFF_FFFFL) {
+                        onCoercionFailure(columnName, DataType.LONG, DataType.IP, ipv4LongOutOfRange(value), warnings);
+                        if (skipRow) failedPositionSink.accept(pos);
+                        builder.appendNull();
+                    } else {
+                        ByteUtils.writeIntBE((int) value, ipv4Mapped, 12);
+                        builder.appendBytesRef(scratch);
+                    }
+                }
+                return builder.build();
+            }
+            for (int pos = 0; pos < positions; pos++) {
+                int count = longs.getValueCount(pos);
+                if (longs.isNull(pos) || count == 0) {
+                    builder.appendNull();
+                    continue;
+                }
+                int first = longs.getFirstValueIndex(pos);
+                if (count == 1) {
+                    long value = longs.getLong(first);
+                    if (value < 0 || value > 0xFFFF_FFFFL) {
+                        onCoercionFailure(columnName, DataType.LONG, DataType.IP, ipv4LongOutOfRange(value), warnings);
+                        if (skipRow) failedPositionSink.accept(pos);
+                        builder.appendNull();
+                    } else {
+                        ByteUtils.writeIntBE((int) value, ipv4Mapped, 12);
+                        builder.appendBytesRef(scratch);
+                    }
+                } else {
+                    boolean open = false;
+                    for (int v = 0; v < count; v++) {
+                        long value = longs.getLong(first + v);
+                        if (value < 0 || value > 0xFFFF_FFFFL) {
+                            if (skipRow) {
+                                onCoercionFailure(columnName, DataType.LONG, DataType.IP, ipv4LongOutOfRange(value), warnings);
+                                failedPositionSink.accept(pos);
+                                break;
+                            }
+                            onCoercionFailure(columnName, DataType.LONG, DataType.IP, ipv4LongOutOfRange(value), warnings, true);
+                            continue;
+                        }
+                        if (open == false) {
+                            builder.beginPositionEntry();
+                            open = true;
+                        }
+                        ByteUtils.writeIntBE((int) value, ipv4Mapped, 12);
+                        builder.appendBytesRef(scratch);
+                    }
+                    if (open) {
+                        builder.endPositionEntry();
+                    } else {
+                        builder.appendNull();
+                    }
+                }
+            }
+            return builder.build();
+        }
+    }
+
+    private static InvalidArgumentException ipv4LongOutOfRange(long value) {
+        return new InvalidArgumentException("Cannot convert [{}] to ip; value must be an unsigned 32-bit integer [0..4294967295]", value);
     }
 
     /**
@@ -894,13 +1054,15 @@ public final class DeclaredTypeCoercions {
             } else if (value instanceof Number number) {
                 big = BigInteger.valueOf(number.longValue());
             } else {
-                big = new BigDecimal(value.toString()).toBigInteger();
+                BigDecimal decimal = new BigDecimal(value.toString());
+                // A magnitude below one truncates to zero. Short-circuit it: for a huge negative exponent such as
+                // "1e-999999999", toBigInteger() throws on JDKs up to 27 but returns zero on later ones.
+                big = (long) decimal.precision() - decimal.scale() <= 0 ? BigInteger.ZERO : decimal.toBigInteger();
             }
         } catch (ArithmeticException e) {
             // BigDecimal.toBigInteger() throws (rather than returning a value we could range-check) when the
             // decimal exponent is large enough that materializing the integer would overflow BigInteger's supported
-            // range -- e.g. "1e999999999", or "1e-999999999" which mathematically truncates to 0 but cannot be
-            // computed to get there. Such a token cannot be materialized and so cannot be range-checked; treat it as
+            // range -- e.g. "1e999999999". Such a token cannot be materialized and so cannot be range-checked; treat it as
             // the same failure as any other unrepresentable value and reach callers as the same exception type. It is
             // remapped here, at the one place that parses, rather than in each caller's catch clause: an
             // ArithmeticException escaping this method would bypass every reader's per-cell error policy and hard-
@@ -1256,5 +1418,243 @@ public final class DeclaredTypeCoercions {
         // A format is only legal on a declared date/date_nanos (DeclaredSchemaValidator.validateFormat), so any
         // other declared type never reaches a scale question.
         return null;
+    }
+
+    /**
+     * Scales an INTEGER or LONG block through a pure epoch format without boxing or parsing.
+     * Range is checked against the raw input <em>before</em> multiplying so an overflowing
+     * {@code Long.MAX_VALUE} epoch-second cannot escape as {@link ArithmeticException} and abort
+     * the page; the failure is {@link IllegalArgumentException} and rides {@link #onCoercionFailure}
+     * like every other per-cell error.
+     */
+    private static Block castEpochIntegral(
+        Block source,
+        DataType from,
+        DataType to,
+        long scale,
+        BlockFactory blockFactory,
+        @Nullable String columnName,
+        @Nullable SkipWarnings warnings,
+        @Nullable IntConsumer failedPositionSink
+    ) {
+        long minRaw = epochMinRaw(to, scale);
+        long maxRaw = epochMaxRaw(to, scale);
+        if (from == DataType.INTEGER) {
+            IntBlock ints = (IntBlock) source;
+            IntVector vector = ints.asVector();
+            if (vector != null) {
+                return castEpochDense(
+                    i -> vector.getInt(i),
+                    source.getPositionCount(),
+                    scale,
+                    minRaw,
+                    maxRaw,
+                    from,
+                    to,
+                    blockFactory,
+                    columnName,
+                    warnings,
+                    failedPositionSink
+                );
+            }
+            return castEpochPositions(
+                ints,
+                i -> ints.getInt(i),
+                scale,
+                minRaw,
+                maxRaw,
+                from,
+                to,
+                blockFactory,
+                columnName,
+                warnings,
+                failedPositionSink
+            );
+        }
+        LongBlock longs = (LongBlock) source;
+        LongVector vector = longs.asVector();
+        if (vector != null) {
+            return castEpochDense(
+                vector::getLong,
+                source.getPositionCount(),
+                scale,
+                minRaw,
+                maxRaw,
+                from,
+                to,
+                blockFactory,
+                columnName,
+                warnings,
+                failedPositionSink
+            );
+        }
+        return castEpochPositions(
+            longs,
+            i -> longs.getLong(i),
+            scale,
+            minRaw,
+            maxRaw,
+            from,
+            to,
+            blockFactory,
+            columnName,
+            warnings,
+            failedPositionSink
+        );
+    }
+
+    private static Block castEpochDense(
+        IntToLongFunction readRaw,
+        int positions,
+        long scale,
+        long minRaw,
+        long maxRaw,
+        DataType from,
+        DataType to,
+        BlockFactory blockFactory,
+        @Nullable String columnName,
+        @Nullable SkipWarnings warnings,
+        @Nullable IntConsumer failedPositionSink
+    ) {
+        boolean skipRow = failedPositionSink != null;
+        try (LongBlock.Builder builder = (LongBlock.Builder) builderFor(to, blockFactory, positions)) {
+            for (int pos = 0; pos < positions; pos++) {
+                try {
+                    builder.appendLong(scaleEpoch(readRaw.applyAsLong(pos), scale, minRaw, maxRaw));
+                } catch (IllegalArgumentException | DateTimeException | InvalidArgumentException e) {
+                    onCoercionFailure(columnName, from, to, e, warnings);
+                    if (skipRow) failedPositionSink.accept(pos);
+                    builder.appendNull();
+                }
+            }
+            return builder.build();
+        }
+    }
+
+    private static Block castEpochPositions(
+        Block source,
+        IntToLongFunction readRaw,
+        long scale,
+        long minRaw,
+        long maxRaw,
+        DataType from,
+        DataType to,
+        BlockFactory blockFactory,
+        @Nullable String columnName,
+        @Nullable SkipWarnings warnings,
+        @Nullable IntConsumer failedPositionSink
+    ) {
+        int positions = source.getPositionCount();
+        boolean skipRow = failedPositionSink != null;
+        try (LongBlock.Builder builder = (LongBlock.Builder) builderFor(to, blockFactory, positions)) {
+            for (int pos = 0; pos < positions; pos++) {
+                int count = source.getValueCount(pos);
+                if (source.isNull(pos) || count == 0) {
+                    builder.appendNull();
+                    continue;
+                }
+                int first = source.getFirstValueIndex(pos);
+                if (count == 1) {
+                    try {
+                        builder.appendLong(scaleEpoch(readRaw.applyAsLong(first), scale, minRaw, maxRaw));
+                    } catch (IllegalArgumentException | DateTimeException | InvalidArgumentException e) {
+                        onCoercionFailure(columnName, from, to, e, warnings);
+                        if (skipRow) failedPositionSink.accept(pos);
+                        builder.appendNull();
+                    }
+                } else {
+                    boolean open = false;
+                    for (int v = 0; v < count; v++) {
+                        long scaled;
+                        try {
+                            scaled = scaleEpoch(readRaw.applyAsLong(first + v), scale, minRaw, maxRaw);
+                        } catch (IllegalArgumentException | DateTimeException | InvalidArgumentException e) {
+                            if (skipRow) {
+                                onCoercionFailure(columnName, from, to, e, warnings);
+                                failedPositionSink.accept(pos);
+                                break;
+                            }
+                            onCoercionFailure(columnName, from, to, e, warnings, true);
+                            continue;
+                        }
+                        if (open == false) {
+                            builder.beginPositionEntry();
+                            open = true;
+                        }
+                        builder.appendLong(scaled);
+                    }
+                    if (open) {
+                        builder.endPositionEntry();
+                    } else {
+                        builder.appendNull();
+                    }
+                }
+            }
+            return builder.build();
+        }
+    }
+
+    /**
+     * Inclusive minimum raw tick that {@code raw * scale} can store in {@code to}. DATE_NANOS rejects
+     * pre-epoch (the {@link DateUtils#toLong} / {@code TO_DATE_NANOS} floor). DATETIME identity
+     * ({@code epoch_millis}) admits every long; {@code epoch_second} is bounded so {@code * 1000}
+     * cannot overflow.
+     */
+    private static long epochMinRaw(DataType to, long scale) {
+        if (to == DataType.DATE_NANOS) {
+            return 0L;
+        }
+        if (scale == 1L) {
+            // Identity. Long.MIN_VALUE is a valid epoch-millis instant; the string parser cannot
+            // round-trip it (unsigned magnitude is Long.MAX_VALUE+1), so this path is strictly more
+            // complete than parseDatetimeMillis(String.valueOf(Long.MIN_VALUE)).
+            return Long.MIN_VALUE;
+        }
+        return Math.ceilDiv(Long.MIN_VALUE, scale);
+    }
+
+    /**
+     * Inclusive maximum raw tick that {@code raw * scale} can store in {@code to}. DATE_NANOS is
+     * capped at {@link DateUtils#MAX_NANOSECOND} (year 2262); DATETIME {@code epoch_second} at the
+     * last seconds value whose millis still fit in a long.
+     */
+    private static long epochMaxRaw(DataType to, long scale) {
+        if (to == DataType.DATE_NANOS) {
+            return DateUtils.MAX_NANOSECOND / scale;
+        }
+        if (scale == 1L) {
+            return Long.MAX_VALUE;
+        }
+        return Long.MAX_VALUE / scale;
+    }
+
+    /** Range-check {@code raw} then multiply. Never {@link Math#multiplyExact}: overflow is a per-cell IAE. */
+    private static long scaleEpoch(long raw, long scale, long minRaw, long maxRaw) {
+        if (raw < minRaw || raw > maxRaw) {
+            throw new IllegalArgumentException("epoch value [" + raw + "] is out of range for the declared date type");
+        }
+        return raw * scale;
+    }
+
+    /**
+     * Footer-stats twin of {@link #scaleEpoch}: range-check {@code raw} against the same
+     * {@link #epochMinRaw}/{@link #epochMaxRaw} bounds {@link #castEpochIntegral} uses, then multiply.
+     * Returns {@code null} when the raw tick cannot be stored in {@code to} — callers poison rather than
+     * serving a truncated extremum. Does not use {@link #rawStatToDecoded}: that {@code multiplyExact}s and
+     * DATE_NANOS decode rejects pre-epoch ({@code epochMinRaw} is 0) while a negative raw second would
+     * still decode-fail in the scan.
+     *
+     * @param raw   the file's physical min or max tick (INTEGER/LONG footer value, already {@code longValue()}d)
+     * @param to    declared {@code datetime} or {@code date_nanos}
+     * @param scale units-per-tick from {@link #declaredEpochFormatScale}
+     */
+    @Nullable
+    public static Long scaleEpochExtremum(long raw, DataType to, long scale) {
+        long minRaw = epochMinRaw(to, scale);
+        long maxRaw = epochMaxRaw(to, scale);
+        if (raw < minRaw || raw > maxRaw) {
+            return null;
+        }
+        return raw * scale;
     }
 }

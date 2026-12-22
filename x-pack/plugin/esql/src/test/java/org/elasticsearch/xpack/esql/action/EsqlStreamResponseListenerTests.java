@@ -13,10 +13,12 @@ import org.elasticsearch.ElasticsearchSecurityException;
 import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.bytes.CompositeBytesReference;
 import org.elasticsearch.common.bytes.ReleasableBytesReference;
 import org.elasticsearch.common.logging.HeaderWarning;
+import org.elasticsearch.common.recycler.Recycler;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.MockBigArrays;
@@ -27,21 +29,33 @@ import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.Page;
-import org.elasticsearch.compute.operator.PageStreamPublisher;
+import org.elasticsearch.core.Nullable;
+import org.elasticsearch.http.HttpChannel;
 import org.elasticsearch.rest.AbstractRestChannel;
 import org.elasticsearch.rest.ChunkedRestResponseBodyPart;
+import org.elasticsearch.rest.RestChannel;
+import org.elasticsearch.rest.RestRequest;
 import org.elasticsearch.rest.RestResponse;
 import org.elasticsearch.rest.RestStatus;
+import org.elasticsearch.tasks.TaskCancelledException;
+import org.elasticsearch.telemetry.InstrumentType;
+import org.elasticsearch.telemetry.Measurement;
+import org.elasticsearch.telemetry.RecordingMeterRegistry;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.rest.FakeRestChannel;
 import org.elasticsearch.test.rest.FakeRestRequest;
 import org.elasticsearch.transport.BytesRefRecycler;
+import org.elasticsearch.transport.RemoteClusterService;
 import org.elasticsearch.transport.RemoteTransportException;
 import org.elasticsearch.xcontent.NamedXContentRegistry;
 import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xcontent.XContentParserConfiguration;
 import org.elasticsearch.xcontent.json.JsonXContent;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.streaming.PageStreamPublisher;
+import org.elasticsearch.xpack.esql.streaming.StreamId;
+import org.elasticsearch.xpack.esql.streaming.StreamIdTests;
+import org.elasticsearch.xpack.esql.telemetry.StreamMetrics;
 import org.junit.After;
 import org.junit.Before;
 
@@ -52,27 +66,51 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Iterator;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
+import java.util.function.LongSupplier;
+import java.util.function.Supplier;
 
+import static org.elasticsearch.xpack.esql.telemetry.StreamMetrics.MAX_BYTES_SET;
+import static org.elasticsearch.xpack.esql.telemetry.StreamMetrics.MAX_ROWS_SET;
+import static org.elasticsearch.xpack.esql.telemetry.StreamMetrics.STORE;
+import static org.elasticsearch.xpack.esql.telemetry.StreamMetrics.TERMINATION;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasKey;
+import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.not;
 
 public class EsqlStreamResponseListenerTests extends ESTestCase {
 
+    private static final StreamedQueryStats NO_STATS = new StreamedQueryStats(false, 0L, List.of());
+
     private BlockFactory blockFactory;
+    private RecordingMeterRegistry meterRegistry;
+    private StreamMetrics streamMetrics;
+
+    private final StreamId storedStreamId = StreamIdTests.randomStreamId();
 
     @Before
     public void newBlockFactory() {
         blockFactory = BlockFactory.builder(
             new MockBigArrays(PageCacheRecycler.NON_RECYCLING_INSTANCE, ByteSizeValue.ofGb(1)).withCircuitBreaking()
         ).build();
+    }
+
+    @Before
+    public void newStreamMetrics() {
+        meterRegistry = new RecordingMeterRegistry();
+        streamMetrics = new StreamMetrics(meterRegistry);
     }
 
     @After
@@ -98,7 +136,7 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
 
         assertThat(
             drained.footer(),
-            equalTo(Map.of("status", 200, "took", 100, "is_partial", false, "warnings", List.of(), "complete", true, "next_offset", 1))
+            equalTo(Map.of("status", 200, "took", 100, "is_partial", false, "warnings", List.of(), "complete", true))
         );
     }
 
@@ -108,7 +146,7 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
         Drained drained = drainStream(s, pages, 50L, List.of());
 
         assertThat(drained.rows(), equalTo(List.of(List.of(1, "a"), List.of(2, "b"), List.of(3, "c"))));
-        assertThat(drained.footer().get("next_offset"), equalTo(3));
+        assertThat(drained.footer(), not(hasKey("next_offset")));
     }
 
     public void testEachRowIsOneLine() throws IOException {
@@ -126,17 +164,26 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
     }
 
     public void testNextOffsetCountsRowsAcrossPages() throws IOException {
-        Subscribed s = subscribe(simpleColumns(), null);
-        Drained drained = drainStream(s, List.of(buildLargePage(3, 1), buildLargePage(2, 1)), 5L, List.of());
+        Subscribed s = subscribeStored(StreamOptions.NONE, 0);
+        Drained drained = drainStream(s, List.of(buildLargePage(3, 1), buildLargePage(2, 1)), incompleteStoredFooter());
 
         assertThat(drained.rows().size(), equalTo(5));
         assertThat(drained.footer().get("next_offset"), equalTo(5));
-        assertThat(drained.footer().get("complete"), equalTo(true));
+        assertThat(drained.footer().get("complete"), equalTo(false));
     }
 
     /** The bytes of the columns line for {@link #simpleColumns()}, measured rather than hard-coded. */
     private int columnsLineBytes() throws IOException {
         Subscribed probe = subscribe(StreamOptions.NONE);
+        probe.producer().addPage(buildSimplePage(0, "x"));
+        int bytes = encodeBodyPart(probe.response().chunkedContent()).length();
+        probe.response().close();
+        return bytes;
+    }
+
+    /** The size of the first line of the read of a stored stream, which has the id of the stream as well as the columns. */
+    private int storedColumnsLineBytes() throws IOException {
+        Subscribed probe = subscribeStored(StreamOptions.NONE, 0);
         probe.producer().addPage(buildSimplePage(0, "x"));
         int bytes = encodeBodyPart(probe.response().chunkedContent()).length();
         probe.response().close();
@@ -164,11 +211,90 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
         return new Drained(Map.of(), rows, footer);
     }
 
-    private static void assertLimitFooter(Map<String, Object> footer, int nextOffset) {
+    public void testStoreFailureReplacesTheFooter() throws IOException {
+        Subscribed s = subscribe(new StreamOptions(StreamOptions.Store.NONE, 3, StreamOptions.NO_LIMIT));
+        s.listener().onStoreFailure(new IllegalStateException("store failed"));
+
+        Drained drained = drainStream(s, List.of(buildSimplePage(1, "a")), 100L, List.of());
+
+        assertThat(drained.rows(), equalTo(List.of(List.of(1, "a"))));
+        assertThat(drained.footer().get("complete"), equalTo(false));
+        assertThat(drained.footer(), hasKey("error"));
+    }
+
+    public void testStoreFailureReplacesTheLimitFooter() throws IOException {
+        Subscribed s = subscribe(new StreamOptions(StreamOptions.Store.NONE, 3, StreamOptions.NO_LIMIT));
+        s.listener().onStoreFailure(new IllegalStateException("store failed"));
+        ChunkedRestResponseBodyPart pagePart = sendFirstPage(s, buildLargePage(5, 1));
+        assertThat(decodeRows(pagePart).size(), equalTo(3));
+
+        Map<String, Object> footer = decodeLine(nextPart(pagePart, () -> {}));
+
+        assertThat(footer.get("complete"), equalTo(false));
+        assertThat(footer, hasKey("error"));
+        s.response().close();
+    }
+
+    public void testStoreFailureWithMaxRowsZeroStillSendsTheResponse() throws IOException {
+        Subscribed s = subscribe(new StreamOptions(StreamOptions.Store.NONE, 0, StreamOptions.NO_LIMIT));
+
+        s.listener().onStoreFailure(new IllegalStateException("store failed"));
+
+        RestResponse response = s.response();
+        assertNotNull("the response must be sent even though the query was stopped", response);
+        ChunkedRestResponseBodyPart columnsPart = response.chunkedContent();
+        assertThat(decodeLine(columnsPart), hasKey("columns"));
+        ChunkedRestResponseBodyPart footerPart = nextPart(columnsPart, () -> {});
+        assertTrue(footerPart.isLastPart());
+        Map<String, Object> footer = decodeLine(footerPart);
+        assertThat(footer.get("complete"), equalTo(false));
+        assertThat(footer, hasKey("error"));
+        response.close();
+        assertTrue(s.publisher().isClosed());
+    }
+
+    public void testStoreFailureWhenAPageFillsTheLimitExactlyStillSendsTheLastLine() throws IOException {
+        Subscribed s = subscribe(new StreamOptions(StreamOptions.Store.NONE, 2, StreamOptions.NO_LIMIT));
+        ChunkedRestResponseBodyPart pagePart = sendFirstPage(s, buildLargePage(2, 1));
+        assertThat(decodeRows(pagePart).size(), equalTo(2));
+
+        s.listener().onStoreFailure(new IllegalStateException("store failed"));
+
+        ChunkedRestResponseBodyPart footerPart = nextPart(pagePart, () -> {});
+        assertTrue(footerPart.isLastPart());
+        Map<String, Object> footer = decodeLine(footerPart);
+        assertThat(footer.get("complete"), equalTo(false));
+        assertThat(footer, hasKey("error"));
+        s.response().close();
+        assertTrue(s.publisher().isClosed());
+    }
+
+    public void testStoreFailureAfterTheLimitStopsTheQuery() throws IOException {
+        Subscribed s = subscribe(new StreamOptions(StreamOptions.Store.NONE, 3, StreamOptions.NO_LIMIT));
+        decodeRows(sendFirstPage(s, buildLargePage(5, 1)));
+        assertFalse(s.publisher().isClosed());
+
+        s.listener().onStoreFailure(new RuntimeException("store failed"));
+
+        assertTrue(s.publisher().isClosed());
+        s.response().close();
+    }
+
+    public void testStoreFailureBeforeTheLimitKeepsTheQueryRunning() throws IOException {
+        Subscribed s = subscribe(new StreamOptions(StreamOptions.Store.NONE, 100, StreamOptions.NO_LIMIT));
+        decodeRows(sendFirstPage(s, buildLargePage(5, 1)));
+
+        s.listener().onStoreFailure(new RuntimeException("store failed"));
+
+        assertFalse(s.publisher().isClosed());
+        s.response().close();
+    }
+
+    private static void assertLimitFooter(Map<String, Object> footer) {
         assertThat(footer.get("status"), equalTo(200));
         assertThat(footer.get("is_partial"), equalTo(false));
         assertThat("a response that ended at a limit is not complete", footer.get("complete"), equalTo(false));
-        assertThat(footer.get("next_offset"), equalTo(nextOffset));
+        assertThat("the rows that were not sent are not stored, so they cannot be read", footer, not(hasKey("next_offset")));
         assertThat(footer, hasKey("took"));
         assertThat(footer, not(hasKey("error")));
         assertThat("the query did not finish, so there are no statistics", footer, not(hasKey("documents_found")));
@@ -177,7 +303,7 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
     public void testMaxRowsInsideAPage() throws IOException {
         Drained drained = sendOnePageEndingAtLimit(new StreamOptions(StreamOptions.Store.NONE, 3, StreamOptions.NO_LIMIT), 5);
         assertThat(drained.rows(), equalTo(List.of(List.of(0, "x"), List.of(1, "x"), List.of(2, "x"))));
-        assertLimitFooter(drained.footer(), 3);
+        assertLimitFooter(drained.footer());
     }
 
     /** The last line of a response that ended at a limit reports the failures the query recorded, not a fixed false. */
@@ -192,16 +318,68 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
         s.response().close();
     }
 
-    /** The flag is read when the last line is built, so a failure recorded after the stream started still shows. */
-    public void testLimitFooterReadsIsPartialAtFooterTime() throws IOException {
+    /**
+     * An earlier phase's warnings are not in the response headers, so the last line must take them from the completed work.
+     * Otherwise it says {@code is_partial: true} without the warning that explains why.
+     */
+    public void testLimitFooterReportsCompletedPhaseWarnings() throws IOException {
+        Set<String> completedWarnings = new LinkedHashSet<>();
+        Subscribed s = subscribe(
+            simpleColumns(),
+            null,
+            ZoneOffset.UTC,
+            new StreamOptions(StreamOptions.Store.NONE, 2, StreamOptions.NO_LIMIT),
+            () -> true,
+            () -> Set.copyOf(completedWarnings),
+            new ThreadContext(Settings.EMPTY)
+        );
+        ChunkedRestResponseBodyPart pagePart = sendFirstPage(s, buildLargePage(2, 1));
+        // Reported by an earlier phase after the stream started: the next page brings it.
+        completedWarnings.add("Line 1:1: skipped a row; results are partial");
+        decodeRows(pagePart);
+        ChunkedRestResponseBodyPart footerPart = nextPart(pagePart, () -> s.producer().addPage(buildLargePage(2, 1)));
+        Map<String, Object> footer = decodeLine(footerPart);
+        assertThat(footer.get("is_partial"), equalTo(true));
+        assertThat(footer.get("warnings"), equalTo(List.of("Line 1:1: skipped a row; results are partial")));
+        s.response().close();
+    }
+
+    /** The flag comes with each page, so a failure recorded after the stream started still shows. */
+    public void testLimitFooterReadsIsPartialOfTheLastPage() throws IOException {
         AtomicBoolean partial = new AtomicBoolean(false);
-        Subscribed s = subscribe(new StreamOptions(StreamOptions.Store.NONE, 3, StreamOptions.NO_LIMIT), partial::get);
-        ChunkedRestResponseBodyPart pagePart = sendFirstPage(s, buildLargePage(5, 1));
+        Subscribed s = subscribe(new StreamOptions(StreamOptions.Store.NONE, 2, StreamOptions.NO_LIMIT), partial::get);
+        ChunkedRestResponseBodyPart pagePart = sendFirstPage(s, buildLargePage(2, 1));
         partial.set(true);
         decodeRows(pagePart);
-        ChunkedRestResponseBodyPart footerPart = nextPart(pagePart, () -> {});
+        ChunkedRestResponseBodyPart footerPart = nextPart(pagePart, () -> s.producer().addPage(buildLargePage(2, 1)));
         assertThat(decodeLine(footerPart).get("is_partial"), equalTo(true));
         s.response().close();
+    }
+
+    public void testLimitFooterReportsTheTookOfTheQuery() throws IOException {
+        AtomicLong clock = new AtomicLong();
+        AtomicLong queryTook = new AtomicLong(7);
+        Subscribed s = subscribeWithStats(
+            new StreamOptions(StreamOptions.Store.NONE, 2, StreamOptions.NO_LIMIT),
+            clock::get,
+            () -> new StreamedQueryStats(false, queryTook.get(), List.of())
+        );
+        ChunkedRestResponseBodyPart pagePart = sendFirstPage(s, buildLargePage(2, 1));
+        decodeRows(pagePart);
+        queryTook.set(42);
+        clock.addAndGet(TimeUnit.SECONDS.toNanos(5));
+        ChunkedRestResponseBodyPart footerPart = nextPart(pagePart, () -> s.producer().addPage(buildLargePage(2, 1)));
+        assertThat(decodeLine(footerPart).get("took"), equalTo(42));
+        s.response().close();
+    }
+
+    public void testFailureBeforeTheFirstPageReportsTheStatsOfTheStart() throws IOException {
+        Subscribed s = subscribeWithStats(StreamOptions.NONE, System::nanoTime, () -> new StreamedQueryStats(true, 17L, List.of("w1")));
+        s.publisher().failStream(new ElasticsearchStatusException("boom", RestStatus.BAD_REQUEST));
+        Map<String, Object> line = decodeLine(s.response().chunkedContent());
+        assertThat(line.get("took"), equalTo(17));
+        assertThat(line.get("is_partial"), equalTo(true));
+        assertThat(line.get("warnings"), equalTo(List.of("w1")));
     }
 
     /**
@@ -217,7 +395,7 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
             ChunkedRestResponseBodyPart pagePart = sendFirstPage(inside, buildLargePage(5, 1));
             assertThat(decodeRows(pagePart).size(), equalTo(3));
             Map<String, Object> footer = decodeLine(nextPart(pagePart, () -> {}));
-            assertLimitFooter(footer, 3);
+            assertLimitFooter(footer);
             assertThat(footer.get("warnings"), equalTo(List.of("limit added")));
         }
         inside.response().close();
@@ -230,7 +408,7 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
             ChunkedRestResponseBodyPart pagePart = sendFirstPage(boundary, buildLargePage(2, 1));
             assertThat(decodeRows(pagePart).size(), equalTo(2));
             Map<String, Object> footer = decodeLine(nextPart(pagePart, () -> boundary.producer().addPage(buildLargePage(2, 1))));
-            assertLimitFooter(footer, 2);
+            assertLimitFooter(footer);
             assertThat(footer.get("warnings"), equalTo(List.of("limit added")));
         }
         boundary.response().close();
@@ -243,7 +421,7 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
         // The limit is filled exactly, so whether the result goes on is only known when the next signal arrives.
         ChunkedRestResponseBodyPart footerPart = nextPart(pagePart, () -> s.producer().addPage(buildLargePage(2, 1)));
         assertTrue(footerPart.isLastPart());
-        assertLimitFooter(decodeLine(footerPart), 2);
+        assertLimitFooter(decodeLine(footerPart));
         s.response().close();
         assertTrue(s.publisher().isClosed());
     }
@@ -255,7 +433,7 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
 
         assertThat(drained.rows().size(), equalTo(3));
         assertThat(drained.footer().get("complete"), equalTo(true));
-        assertThat(drained.footer().get("next_offset"), equalTo(3));
+        assertThat(drained.footer(), not(hasKey("next_offset")));
     }
 
     public void testMaxRowsLargerThanTheResultIsComplete() throws IOException {
@@ -264,7 +442,7 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
 
         assertThat(drained.rows().size(), equalTo(5));
         assertThat(drained.footer().get("complete"), equalTo(true));
-        assertThat(drained.footer().get("next_offset"), equalTo(5));
+        assertThat(drained.footer(), not(hasKey("next_offset")));
     }
 
     /** With {@code max_rows: 0} the response is the columns line and the last line, and no row is written. */
@@ -279,7 +457,7 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
         assertThat(decodeLine(columnsPart), hasKey("columns"));
         ChunkedRestResponseBodyPart footerPart = nextPart(columnsPart, () -> {});
         assertTrue(footerPart.isLastPart());
-        assertLimitFooter(decodeLine(footerPart), 0);
+        assertLimitFooter(decodeLine(footerPart));
         response.close();
         assertTrue(s.publisher().isClosed());
     }
@@ -291,7 +469,7 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
 
         assertThat(drained.rows(), equalTo(List.of()));
         assertThat(drained.footer().get("complete"), equalTo(true));
-        assertThat(drained.footer().get("next_offset"), equalTo(0));
+        assertThat(drained.footer(), not(hasKey("next_offset")));
     }
 
     public void testMaxBytesStopsBetweenRows() throws IOException {
@@ -304,7 +482,7 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
         Drained drained = sendOnePageEndingAtLimit(options, 5);
 
         assertThat(drained.rows(), equalTo(List.of(List.of(0, "x"), List.of(1, "x"))));
-        assertLimitFooter(drained.footer(), 2);
+        assertLimitFooter(drained.footer());
     }
 
     public void testMaxBytesAlwaysWritesTheFirstRow() throws IOException {
@@ -312,7 +490,7 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
         Drained drained = sendOnePageEndingAtLimit(new StreamOptions(StreamOptions.Store.NONE, StreamOptions.NO_LIMIT, 1), 5);
 
         assertThat(drained.rows(), equalTo(List.of(List.of(0, "x"))));
-        assertLimitFooter(drained.footer(), 1);
+        assertLimitFooter(drained.footer());
     }
 
     public void testMaxBytesAcrossPages() throws IOException {
@@ -329,21 +507,21 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
         assertThat("the third row fits; the fourth does not and is not written", decodeRows(pagePart).size(), equalTo(1));
         ChunkedRestResponseBodyPart footerPart = nextPart(pagePart, () -> {});
         assertTrue(footerPart.isLastPart());
-        assertLimitFooter(decodeLine(footerPart), 3);
+        assertLimitFooter(decodeLine(footerPart));
         s.response().close();
     }
 
     public void testTheFirstLimitReachedWins() throws IOException {
         Drained byRows = sendOnePageEndingAtLimit(new StreamOptions(StreamOptions.Store.NONE, 1, ByteSizeValue.ofGb(1).getBytes()), 5);
         assertThat(byRows.rows().size(), equalTo(1));
-        assertLimitFooter(byRows.footer(), 1);
+        assertLimitFooter(byRows.footer());
 
         Drained byBytes = sendOnePageEndingAtLimit(
             new StreamOptions(StreamOptions.Store.NONE, 4, columnsLineBytes() + 2 * ROW_LINE_BYTES),
             5
         );
         assertThat(byBytes.rows().size(), equalTo(2));
-        assertLimitFooter(byBytes.footer(), 2);
+        assertLimitFooter(byBytes.footer());
     }
 
     /** Only one last line is ever written: a failure that arrives after the response ended at a limit is dropped. */
@@ -355,7 +533,7 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
 
         ChunkedRestResponseBodyPart footerPart = nextPart(pagePart, () -> {});
         assertTrue(footerPart.isLastPart());
-        assertLimitFooter(decodeLine(footerPart), 2);
+        assertLimitFooter(decodeLine(footerPart));
         s.response().close();
     }
 
@@ -365,22 +543,7 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
 
         assertThat(
             drained.footer(),
-            equalTo(
-                Map.of(
-                    "status",
-                    200,
-                    "took",
-                    42,
-                    "is_partial",
-                    false,
-                    "warnings",
-                    List.of("warning1", "warning2"),
-                    "complete",
-                    true,
-                    "next_offset",
-                    0
-                )
-            )
+            equalTo(Map.of("status", 200, "took", 42, "is_partial", false, "warnings", List.of("warning1", "warning2"), "complete", true))
         );
     }
 
@@ -389,7 +552,7 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
         Subscribed s = subscribe(simpleColumns(), null);
 
         // Build a minimal profile stub: a ChunkedToXContent that renders {"profile":{"k":"v"}}.
-        PageStreamPublisher.StreamFooter footer = new PageStreamPublisher.StreamFooter(
+        StreamFooter footer = new StreamFooter(
             200,
             10L,
             false,
@@ -397,7 +560,9 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
             null,
             null,
             null,
-            params -> List.<ToXContent>of((b, p) -> b.startObject("profile").field("k", "v").endObject()).iterator()
+            params -> List.<ToXContent>of((b, p) -> b.startObject("profile").field("k", "v").endObject()).iterator(),
+            true,
+            0L
         );
 
         // The response is only sent once the footer arrives, so complete the publisher first and then drain.
@@ -422,38 +587,29 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
         assertThat(footerLine.get("took"), equalTo(10));
         assertThat(footerLine.get("is_partial"), equalTo(false));
         assertThat(footerLine.get("complete"), equalTo(true));
-        assertThat(footerLine.get("next_offset"), equalTo(0));
+        assertThat(footerLine, not(hasKey("next_offset")));
     }
 
     public void testLargeFooterSplitsAcrossChunks() throws IOException {
         // Build a profile stub that produces many small chunks.
         final int chunkCount = 100;
-        PageStreamPublisher.StreamFooter footer = new PageStreamPublisher.StreamFooter(
-            200,
-            0L,
-            false,
-            List.of(),
-            null,
-            null,
-            null,
-            params -> new Iterator<ToXContent>() {
-                private int remaining = chunkCount;
+        StreamFooter footer = new StreamFooter(200, 0L, false, List.of(), null, null, null, params -> new Iterator<ToXContent>() {
+            private int remaining = chunkCount;
 
-                @Override
-                public boolean hasNext() {
-                    return remaining > 0;
-                }
-
-                @Override
-                public ToXContent next() {
-                    if (remaining-- <= 0) {
-                        throw new java.util.NoSuchElementException();
-                    }
-                    final int idx = chunkCount - remaining;
-                    return (b, p) -> b.field("f" + idx, idx);
-                }
+            @Override
+            public boolean hasNext() {
+                return remaining > 0;
             }
-        );
+
+            @Override
+            public ToXContent next() {
+                if (remaining-- <= 0) {
+                    throw new java.util.NoSuchElementException();
+                }
+                final int idx = chunkCount - remaining;
+                return (b, p) -> b.field("f" + idx, idx);
+            }
+        }, true, 0L);
 
         Subscribed s = subscribe(simpleColumns(), null);
         // The response is only sent once the footer arrives, so complete the publisher first.
@@ -509,7 +665,7 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
         assertThat(drained.rows().size(), equalTo(0));
         assertThat(drained.footer().get("took"), equalTo(10));
         assertThat(drained.footer().get("complete"), equalTo(true));
-        assertThat(drained.footer().get("next_offset"), equalTo(0));
+        assertThat(drained.footer(), not(hasKey("next_offset")));
     }
 
     @SuppressWarnings("unchecked")
@@ -550,31 +706,31 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
             s.producer().finish();
             s.publisher().completeWithFooter(0L, List.of(), false);
         });
-        assertThat(decodeLine(footerPart).get("next_offset"), equalTo(1));
+        assertThat(decodeLine(footerPart), not(hasKey("next_offset")));
     }
 
     public void testOnFailureRuntimeException() throws IOException {
         FakeRestChannel channel = new FakeRestChannel(new FakeRestRequest(), true);
-        EsqlStreamResponseListener listener = new EsqlStreamResponseListener(channel, new ThreadContext(Settings.EMPTY));
+        EsqlStreamResponseListener listener = newResponseListener(channel);
         listener.onFailure(new RuntimeException("exception"));
 
         RestResponse restResponse = channel.capturedResponse();
         assertThat(restResponse.status(), equalTo(RestStatus.INTERNAL_SERVER_ERROR));
         assertThat(channel.errors().get(), equalTo(1));
 
-        assertErrorLine(restResponse.chunkedContent(), 500, "runtime_exception", "exception", 0);
+        assertErrorLine(restResponse.chunkedContent(), 500, "runtime_exception", "exception", null);
         assertTrue("error part should be the last part", restResponse.chunkedContent().isLastPart());
     }
 
     public void testOnFailureElasticsearchStatusException() throws IOException {
         FakeRestChannel channel = new FakeRestChannel(new FakeRestRequest(), true);
-        EsqlStreamResponseListener listener = new EsqlStreamResponseListener(channel, new ThreadContext(Settings.EMPTY));
+        EsqlStreamResponseListener listener = newResponseListener(channel);
         listener.onFailure(new ElasticsearchStatusException("not allowed", RestStatus.FORBIDDEN));
 
         RestResponse restResponse = channel.capturedResponse();
         assertThat(restResponse.status(), equalTo(RestStatus.FORBIDDEN));
 
-        assertErrorLine(restResponse.chunkedContent(), 403, "status_exception", null, 0);
+        assertErrorLine(restResponse.chunkedContent(), 403, "status_exception", null, null);
     }
 
     public void testErrorTypeIsCanonicalExceptionNameAfterUnwrapping() throws IOException {
@@ -582,14 +738,14 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
         RemoteTransportException wrapper = new RemoteTransportException("node/action", cause);
 
         FakeRestChannel channel = new FakeRestChannel(new FakeRestRequest(), true);
-        EsqlStreamResponseListener listener = new EsqlStreamResponseListener(channel, new ThreadContext(Settings.EMPTY));
+        EsqlStreamResponseListener listener = newResponseListener(channel);
         listener.onFailure(wrapper);
 
         RestResponse restResponse = channel.capturedResponse();
         assertThat(restResponse.status(), equalTo(RestStatus.FORBIDDEN));
 
         String expectedType = ElasticsearchException.getExceptionName(ExceptionsHelper.unwrapCause(wrapper));
-        assertErrorLine(restResponse.chunkedContent(), 403, expectedType, null, 0);
+        assertErrorLine(restResponse.chunkedContent(), 403, expectedType, null, null);
     }
 
     public void testFailStreamMidStream() throws IOException {
@@ -598,12 +754,30 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
         encodeBodyPart(pagePart);
         ChunkedRestResponseBodyPart errorPart = nextPart(pagePart, () -> s.publisher().failStream(new RuntimeException("compute failed")));
 
-        assertErrorLine(errorPart, 500, "runtime_exception", "compute failed", 1);
+        assertErrorLine(errorPart, 500, "runtime_exception", "compute failed", null);
         assertTrue("error part should be the last part", errorPart.isLastPart());
     }
 
-    public void testFailStreamMidStreamReportsTheRowsAlreadyWritten() throws IOException {
+    /**
+     * The last line of a failed stream reports the peak memory of the query, without the other stats.
+     */
+    public void testFailStreamReportsThePeakMemory() throws IOException {
         Subscribed s = subscribe(simpleColumns(), null);
+        ChunkedRestResponseBodyPart pagePart = sendFirstPage(s, buildSimplePage(1, "first"));
+        encodeBodyPart(pagePart);
+        RuntimeException failure = new RuntimeException("compute failed");
+        long peakMemoryBytes = randomLongBetween(1, Integer.MAX_VALUE);
+        StreamFooter footer = new StreamFooter(500, 1, false, List.of(), null, null, failure, null, false, peakMemoryBytes);
+        ChunkedRestResponseBodyPart errorPart = nextPart(pagePart, () -> s.publisher().failStream(failure, footer));
+
+        Map<String, Object> line = decodeLine(errorPart);
+        assertThat(line, hasKey("error"));
+        assertThat(((Number) line.get("search_peak_memory_bytes")).longValue(), equalTo(peakMemoryBytes));
+        assertThat(line, not(hasKey("documents_found")));
+    }
+
+    public void testFailStreamMidStreamReportsTheRowsAlreadyWritten() throws IOException {
+        Subscribed s = subscribeStored(StreamOptions.NONE, 0);
         ChunkedRestResponseBodyPart pagePart = sendFirstPage(s, buildLargePage(3, 1));
         encodeBodyPart(pagePart);
         ChunkedRestResponseBodyPart errorPart = nextPart(pagePart, () -> s.publisher().failStream(new RuntimeException("compute failed")));
@@ -619,7 +793,7 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
         assertFalse("page part must still not be the last part after failStream", pagePart.isLastPart());
         encodeBodyPart(pagePart);
         ChunkedRestResponseBodyPart errorPart = nextPart(pagePart, () -> {});
-        assertErrorLine(errorPart, 500, "runtime_exception", "compute failed mid-write", 1);
+        assertErrorLine(errorPart, 500, "runtime_exception", "compute failed mid-write", null);
         assertTrue("error part should be the last part", errorPart.isLastPart());
     }
 
@@ -635,10 +809,10 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
         s.producer().finish();
         s.publisher().completeWithFooter(0L, List.of(), false);
         s.publisher().failStream(new RuntimeException("post-footer failure"));
-        encodeBodyPart(pagePart);
+        assertThat("only the first page is written", decodeRows(pagePart).size(), equalTo(1));
         ChunkedRestResponseBodyPart errorPart = nextPart(pagePart, () -> {});
 
-        assertErrorLine(errorPart, 500, "runtime_exception", "post-footer failure", 1);
+        assertErrorLine(errorPart, 500, "runtime_exception", "post-footer failure", null);
         assertTrue("error part should be the last part", errorPart.isLastPart());
     }
 
@@ -647,7 +821,7 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
         ChunkedRestResponseBodyPart pagePart = sendFirstPage(s, buildSimplePage(1, "first"));
         encodeBodyPart(pagePart);
         ChunkedRestResponseBodyPart errorPart = nextPart(pagePart, () -> s.publisher().failStream(new RuntimeException("first failure")));
-        assertErrorLine(errorPart, 500, "runtime_exception", "first failure", 1);
+        assertErrorLine(errorPart, 500, "runtime_exception", "first failure", null);
         assertTrue("error part should be the last part", errorPart.isLastPart());
         s.listener().onFailure(new RuntimeException("second failure"));
         assertThat(s.channel().capturedResponse().status(), equalTo(RestStatus.OK));
@@ -701,7 +875,7 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
             s.producer().finish();
             s.publisher().completeWithFooter(0L, List.of(), false);
         });
-        assertThat(decodeLine(footerPart).get("next_offset"), equalTo(rowCount));
+        assertThat(decodeLine(footerPart), not(hasKey("next_offset")));
         s.response().close();
     }
 
@@ -726,10 +900,13 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
         PageStreamPublisher publisher = new PageStreamPublisher();
         PageStreamPublisher.Producer producer = publisher.registerProducer();
         EarlyGetNextPartChannel channel = new EarlyGetNextPartChannel();
-        EsqlStreamResponseListener listener = new EsqlStreamResponseListener(channel, new ThreadContext(Settings.EMPTY));
+        EsqlStreamResponseListener listener = newResponseListener(channel);
 
-        listener.resultStreamListener()
-            .onResponse(new EsqlStreamQueryAction.ResultStream(simpleColumns(), publisher, null, ZoneOffset.UTC, () -> false));
+        new StreamListenerSubscriber(listener).start(
+            new StreamHeader(simpleColumns(), null, ZoneOffset.UTC, null, NO_STATS, Map.of(), writerCompletion -> {}),
+            () -> NO_STATS,
+            publisher
+        );
         assertThat("no response before the first page", channel.okResponses, equalTo(0));
         assertThat(channel.errorResponses, equalTo(0));
         assertTrue("publisher should be unblocked after early demand", publisher.waitForWriting().listener().isDone());
@@ -748,16 +925,19 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
         PageStreamPublisher publisher = new PageStreamPublisher();
         PageStreamPublisher.Producer producer = publisher.registerProducer();
         ThrowingOkChannel channel = new ThrowingOkChannel();
-        EsqlStreamResponseListener listener = new EsqlStreamResponseListener(channel, new ThreadContext(Settings.EMPTY));
+        EsqlStreamResponseListener listener = newResponseListener(channel);
 
-        listener.resultStreamListener()
-            .onResponse(new EsqlStreamQueryAction.ResultStream(simpleColumns(), publisher, null, ZoneOffset.UTC, () -> false));
+        new StreamListenerSubscriber(listener).start(
+            new StreamHeader(simpleColumns(), null, ZoneOffset.UTC, null, NO_STATS, Map.of(), writerCompletion -> {}),
+            () -> NO_STATS,
+            publisher
+        );
         assertThat("no 200 OK before the first page", channel.okAttempts, equalTo(0));
 
         producer.addPage(buildSimplePage(1, "first"));
         assertThat("the 200 OK write must be attempted exactly once", channel.okAttempts, equalTo(1));
         assertThat("exactly one error response must be sent", channel.errorResponses, equalTo(1));
-        assertNotNull("publisher must be terminalized after a failed send", publisher.failure());
+        assertThat(publisher.failure().getMessage(), equalTo("simulated channel failure on 200 OK write"));
         assertTrue(
             "publisher gate must be open after a failed send so the driver is not stuck",
             publisher.waitForWriting().listener().isDone()
@@ -768,18 +948,152 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
         assertThat(channel.errorResponses, equalTo(1));
     }
 
+    /** The outcome of an empty result is decided before it is sent, but the send fails, so the response is a failure. */
+    public void testMetricsForAFailedSendOfAnEmptyResult() {
+        PageStreamPublisher publisher = new PageStreamPublisher();
+        PageStreamPublisher.Producer producer = publisher.registerProducer();
+        ThrowingOkChannel channel = new ThrowingOkChannel();
+        EsqlStreamResponseListener listener = new EsqlStreamResponseListener(
+            channel,
+            new ThreadContext(Settings.EMPTY),
+            null,
+            null,
+            null,
+            null,
+            StreamOptions.NONE,
+            EsqlQueryRequest.DEFAULT_KEEP_ALIVE,
+            streamMetrics
+        );
+        new StreamListenerSubscriber(listener).start(
+            new StreamHeader(simpleColumns(), null, ZoneOffset.UTC, null, NO_STATS, Map.of(), writerCompletion -> {}),
+            () -> NO_STATS,
+            publisher
+        );
+
+        producer.finish();
+        publisher.completeWithFooter(0L, List.of(), false);
+
+        assertThat(channel.okAttempts, equalTo(1));
+        assertThat(channel.errorResponses, equalTo(1));
+        assertResponseRecorded(StreamMetrics.Termination.FAILED, false, false, 0);
+    }
+
+    /**
+     * The send fails after the response is released, and the time the listener spends handling that failure must not count toward the
+     * duration. The clock is moved forward right after the close, so a duration that ended at the later metric recording would be
+     * a second longer.
+     */
+    public void testDurationOfAFailedSendEndsAtTheRelease() {
+        AtomicLong clock = new AtomicLong();
+        PageStreamPublisher publisher = new PageStreamPublisher();
+        PageStreamPublisher.Producer producer = publisher.registerProducer();
+        ThrowingOkChannel channel = new ThrowingOkChannel(() -> clock.addAndGet(TimeUnit.SECONDS.toNanos(1)));
+        EsqlStreamResponseListener listener = new EsqlStreamResponseListener(
+            channel,
+            new ThreadContext(Settings.EMPTY),
+            null,
+            null,
+            null,
+            null,
+            StreamOptions.NONE,
+            EsqlQueryRequest.DEFAULT_KEEP_ALIVE,
+            streamMetrics,
+            clock::get
+        );
+        new StreamListenerSubscriber(listener).start(
+            new StreamHeader(simpleColumns(), null, ZoneOffset.UTC, null, NO_STATS, Map.of(), writerCompletion -> {}),
+            () -> NO_STATS,
+            publisher
+        );
+
+        clock.addAndGet(TimeUnit.MILLISECONDS.toNanos(5));
+        producer.finish();
+        publisher.completeWithFooter(0L, List.of(), false);
+
+        assertThat(channel.okAttempts, equalTo(1));
+        assertThat(channel.errorResponses, equalTo(1));
+        assertResponseRecorded(StreamMetrics.Termination.FAILED, false, false, 0);
+        assertThat(onlyMeasurement(InstrumentType.LONG_HISTOGRAM, StreamMetrics.RESPONSE_DURATION_HISTOGRAM).getLong(), equalTo(5L));
+    }
+
+    /** The limit is decided before the columns line is sent, but the send fails, so the response is a failure and not a limit. */
+    public void testMetricsForAFailedSendWithMaxRowsZero() {
+        PageStreamPublisher publisher = new PageStreamPublisher();
+        PageStreamPublisher.Producer producer = publisher.registerProducer();
+        ThrowingOkChannel channel = new ThrowingOkChannel();
+        EsqlStreamResponseListener listener = new EsqlStreamResponseListener(
+            channel,
+            new ThreadContext(Settings.EMPTY),
+            null,
+            null,
+            null,
+            null,
+            new StreamOptions(StreamOptions.Store.NONE, 0, StreamOptions.NO_LIMIT),
+            EsqlQueryRequest.DEFAULT_KEEP_ALIVE,
+            streamMetrics
+        );
+        new StreamListenerSubscriber(listener).start(
+            new StreamHeader(simpleColumns(), null, ZoneOffset.UTC, null, NO_STATS, Map.of(), writerCompletion -> {}),
+            () -> NO_STATS,
+            publisher
+        );
+
+        producer.addPage(buildLargePage(2, 1));
+
+        assertThat(channel.okAttempts, equalTo(1));
+        assertThat(channel.errorResponses, equalTo(1));
+        assertResponseRecorded(StreamMetrics.Termination.FAILED, true, false, 0);
+    }
+
+    /** The first page's send fails: the response is a failure, not a client that went away. */
+    public void testMetricsForAFailedSendOfTheFirstPage() {
+        PageStreamPublisher publisher = new PageStreamPublisher();
+        PageStreamPublisher.Producer producer = publisher.registerProducer();
+        ThrowingOkChannel channel = new ThrowingOkChannel();
+        EsqlStreamResponseListener listener = newResponseListener(channel);
+        new StreamListenerSubscriber(listener).start(
+            new StreamHeader(simpleColumns(), null, ZoneOffset.UTC, null, NO_STATS, Map.of(), writerCompletion -> {}),
+            () -> NO_STATS,
+            publisher
+        );
+
+        producer.addPage(buildSimplePage(1, "first"));
+
+        assertThat(channel.okAttempts, equalTo(1));
+        assertThat(channel.errorResponses, equalTo(1));
+        assertResponseRecorded(StreamMetrics.Termination.FAILED, false, false, 0);
+    }
+
+    /**
+     * Fails every 200 OK write. Like {@code DefaultRestChannel}, it closes the response before it throws, which runs the listener's
+     * release inside {@code sendResponse}, before the listener has seen the exception.
+     *
+     * <p>Unlike the real {@code RestController} channel, which refuses a second response for a request, it accepts the error send
+     * that follows. So {@code errorResponses} shows that the listener attempts that send, not that a client would receive it.</p>
+     *
+     * <p>{@code afterClose} runs between the close and the throw, which is where the listener handles the failure after the response
+     * is already released.</p>
+     */
     private static class ThrowingOkChannel extends AbstractRestChannel {
+        private final Runnable afterClose;
         int okAttempts;
         int errorResponses;
 
         ThrowingOkChannel() {
+            this(() -> {});
+        }
+
+        ThrowingOkChannel(Runnable afterClose) {
             super(new FakeRestRequest(), true);
+            this.afterClose = afterClose;
         }
 
         @Override
         public void sendResponse(RestResponse response) {
             if (response.status() == RestStatus.OK) {
                 okAttempts++;
+                response.close();
+                afterClose.run();
                 throw new RuntimeException("simulated channel failure on 200 OK write");
             } else {
                 errorResponses++;
@@ -807,6 +1121,39 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
                 response.chunkedContent().getNextPart(ActionListener.wrap(earlyPart::set, e -> fail("unexpected failure: " + e)));
             }
         }
+    }
+
+    /**
+     * {@link FakeRestRequest.FakeHttpChannel} always reports itself open. The listener reads {@link HttpChannel#isOpen()} to tell
+     * whether the client went away before an outcome was picked, so these tests need a channel that is closed after {@link #close()},
+     * as a real one is.
+     */
+    private static class ClosableHttpChannel extends FakeRestRequest.FakeHttpChannel {
+        private volatile boolean open = true;
+
+        ClosableHttpChannel() {
+            super(null);
+        }
+
+        @Override
+        public boolean isOpen() {
+            return open;
+        }
+
+        @Override
+        public void close() {
+            open = false;
+            super.close();
+        }
+    }
+
+    /** The same request as {@code new FakeRestRequest()}, on a channel that reports closed once it is closed. */
+    private static RestRequest requestWithClosableChannel() {
+        return RestRequest.requestWithoutParameters(
+            XContentParserConfiguration.EMPTY,
+            new FakeRestRequest.FakeHttpRequest(RestRequest.Method.GET, "", BytesArray.EMPTY, new HashMap<>()),
+            new ClosableHttpChannel()
+        );
     }
 
     private record Subscribed(
@@ -851,6 +1198,24 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
         return subscribe(columns, nullColumns, zoneId, options, isPartial, new ThreadContext(Settings.EMPTY));
     }
 
+    private EsqlStreamResponseListener newResponseListener(RestChannel channel) {
+        return newResponseListener(channel, new ThreadContext(Settings.EMPTY));
+    }
+
+    private EsqlStreamResponseListener newResponseListener(RestChannel channel, ThreadContext threadContext) {
+        return new EsqlStreamResponseListener(
+            channel,
+            threadContext,
+            null,
+            null,
+            null,
+            null,
+            StreamOptions.NONE,
+            EsqlQueryRequest.DEFAULT_KEEP_ALIVE,
+            streamMetrics
+        );
+    }
+
     private Subscribed subscribe(StreamOptions options, ThreadContext threadContext) {
         return subscribe(simpleColumns(), null, ZoneOffset.UTC, options, () -> false, threadContext);
     }
@@ -863,12 +1228,64 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
         BooleanSupplier isPartial,
         ThreadContext threadContext
     ) {
+        return subscribe(columns, nullColumns, zoneId, options, isPartial, Set::of, threadContext);
+    }
+
+    private Subscribed subscribe(
+        List<ColumnInfoImpl> columns,
+        boolean[] nullColumns,
+        ZoneId zoneId,
+        StreamOptions options,
+        BooleanSupplier isPartial,
+        Supplier<Set<String>> completedWarnings,
+        ThreadContext threadContext
+    ) {
+        Supplier<StreamedQueryStats> stats = () -> new StreamedQueryStats(
+            isPartial.getAsBoolean(),
+            0L,
+            List.copyOf(completedWarnings.get())
+        );
+        return subscribe(columns, nullColumns, zoneId, options, stats, threadContext, System::nanoTime);
+    }
+
+    /** Subscribes a listener that reads the given clock, so a test controls the durations the listener reports. */
+    private Subscribed subscribe(LongSupplier nanoTime) {
+        return subscribeWithStats(StreamOptions.NONE, nanoTime, () -> NO_STATS);
+    }
+
+    private Subscribed subscribeWithStats(StreamOptions options, LongSupplier nanoTime, Supplier<StreamedQueryStats> stats) {
+        return subscribe(simpleColumns(), null, ZoneOffset.UTC, options, stats, new ThreadContext(Settings.EMPTY), nanoTime);
+    }
+
+    private Subscribed subscribe(
+        List<ColumnInfoImpl> columns,
+        boolean[] nullColumns,
+        ZoneId zoneId,
+        StreamOptions options,
+        Supplier<StreamedQueryStats> stats,
+        ThreadContext threadContext,
+        LongSupplier nanoTime
+    ) {
         PageStreamPublisher publisher = new PageStreamPublisher();
         PageStreamPublisher.Producer producer = publisher.registerProducer();
-        FakeRestChannel channel = new FakeRestChannel(new FakeRestRequest(), true);
-        EsqlStreamResponseListener listener = new EsqlStreamResponseListener(channel, threadContext, options);
-        listener.resultStreamListener()
-            .onResponse(new EsqlStreamQueryAction.ResultStream(columns, publisher, nullColumns, zoneId, isPartial));
+        FakeRestChannel channel = new FakeRestChannel(requestWithClosableChannel(), true);
+        EsqlStreamResponseListener listener = new EsqlStreamResponseListener(
+            channel,
+            threadContext,
+            null,
+            null,
+            null,
+            null,
+            options,
+            EsqlQueryRequest.DEFAULT_KEEP_ALIVE,
+            streamMetrics,
+            nanoTime
+        );
+        new StreamListenerSubscriber(listener).start(
+            new StreamHeader(columns, nullColumns, zoneId, null, stats.get(), Map.of(), writerCompletion -> {}),
+            stats,
+            publisher
+        );
         return new Subscribed(publisher, producer, channel, listener);
     }
 
@@ -906,12 +1323,16 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
         return rows;
     }
 
-    private void assertErrorLine(ChunkedRestResponseBodyPart part, int status, String type, String reason, int nextOffset)
+    private void assertErrorLine(ChunkedRestResponseBodyPart part, int status, String type, String reason, @Nullable Integer nextOffset)
         throws IOException {
         Map<String, Object> line = decodeLine(part);
         assertThat(line.get("status"), equalTo(status));
         assertThat("a failed response is never complete", line.get("complete"), equalTo(false));
-        assertThat("next_offset must be the number of rows already written", line.get("next_offset"), equalTo(nextOffset));
+        if (nextOffset == null) {
+            assertThat("the rows that were not sent are not stored, so they cannot be read", line, not(hasKey("next_offset")));
+        } else {
+            assertThat("next_offset must be the number of rows already written", line.get("next_offset"), equalTo(nextOffset));
+        }
         @SuppressWarnings("unchecked")
         Map<String, Object> error = (Map<String, Object>) line.get("error");
         assertThat(error.get("type"), equalTo(type));
@@ -935,14 +1356,14 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
         assertNotNull(response);
         assertThat(response.status(), equalTo(RestStatus.FORBIDDEN));
         assertThat(s.channel().responses().get(), equalTo(0));
-        assertErrorLine(response.chunkedContent(), 403, "status_exception", null, 0);
+        assertErrorLine(response.chunkedContent(), 403, "status_exception", null, null);
         assertTrue("the error footer must be the only part", response.chunkedContent().isLastPart());
     }
 
     public void testFailStreamBeforeFirstPageUsesTransportFooter() throws IOException {
         Subscribed s = subscribe(simpleColumns(), null);
         ElasticsearchStatusException e = new ElasticsearchStatusException("too many", RestStatus.TOO_MANY_REQUESTS);
-        s.publisher().failStream(e, new PageStreamPublisher.StreamFooter(429, 17L, false, List.of("w1"), null, null, e, null));
+        s.publisher().failStream(e, new StreamFooter(429, 17L, false, List.of("w1"), null, null, e, null, false, 0L));
         RestResponse response = s.response();
         assertThat(response.status(), equalTo(RestStatus.TOO_MANY_REQUESTS));
         Map<String, Object> line = decodeLine(response.chunkedContent());
@@ -963,7 +1384,7 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
         ChunkedRestResponseBodyPart pagePart = nextPart(columnsPart, () -> {});
         assertThat(decodeRows(pagePart), equalTo(List.of(List.of(1, "first"))));
         ChunkedRestResponseBodyPart errorPart = nextPart(pagePart, () -> {});
-        assertErrorLine(errorPart, 500, "runtime_exception", "compute failed", 1);
+        assertErrorLine(errorPart, 500, "runtime_exception", "compute failed", null);
         assertTrue(errorPart.isLastPart());
     }
 
@@ -976,16 +1397,19 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
 
     @SuppressWarnings("unchecked")
     public void testFooterWithClusters() throws IOException {
-        ToXContent clusters = (builder, params) -> {
-            builder.startObject();
-            builder.field("total", 1);
-            builder.endObject();
-            return builder;
-        };
+        EsqlExecutionInfo executionInfo = new EsqlExecutionInfo(alias -> false, EsqlExecutionInfo.IncludeExecutionMetadata.ALWAYS);
+        executionInfo.swapCluster(
+            RemoteClusterService.LOCAL_CLUSTER_GROUP_KEY,
+            (k, v) -> new EsqlExecutionInfo.Cluster(
+                RemoteClusterService.LOCAL_CLUSTER_GROUP_KEY,
+                RemoteClusterService.LOCAL_CLUSTER_GROUP_KEY,
+                "test"
+            )
+        );
 
         Subscribed s = subscribe(simpleColumns(), null);
         s.producer().finish();
-        s.publisher().completeWithFooter(new PageStreamPublisher.StreamFooter(200, 50L, false, List.of(), null, clusters, null, null));
+        s.publisher().completeWithFooter(new StreamFooter(200, 50L, false, List.of(), null, executionInfo, null, null, true, 0L));
         ChunkedRestResponseBodyPart columnsPart = s.response().chunkedContent();
         encodeBodyPart(columnsPart);
 
@@ -1003,6 +1427,30 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
         Subscribed s = subscribe(simpleColumns(), null);
         Map<String, Object> footer = drainStream(s, List.of(), 5L, List.of()).footer();
         assertThat("footer must not contain _clusters when metadata is absent", footer, not(hasKey("_clusters")));
+    }
+
+    public void testFooterWithoutReportableClusters() throws IOException {
+        EsqlExecutionInfo executionInfo = new EsqlExecutionInfo(alias -> false, EsqlExecutionInfo.IncludeExecutionMetadata.CCS_ONLY);
+        executionInfo.swapCluster(
+            RemoteClusterService.LOCAL_CLUSTER_GROUP_KEY,
+            (k, v) -> new EsqlExecutionInfo.Cluster(
+                RemoteClusterService.LOCAL_CLUSTER_GROUP_KEY,
+                RemoteClusterService.LOCAL_CLUSTER_GROUP_KEY,
+                "test"
+            )
+        );
+
+        Subscribed s = subscribe(simpleColumns(), null);
+        s.producer().finish();
+        s.publisher().completeWithFooter(new StreamFooter(200, 50L, false, List.of(), null, executionInfo, null, null, true, 0L));
+        ChunkedRestResponseBodyPart columnsPart = s.response().chunkedContent();
+        encodeBodyPart(columnsPart);
+
+        ChunkedRestResponseBodyPart footerPart = nextPart(columnsPart, () -> {});
+        assertTrue("footer must be the last part", footerPart.isLastPart());
+        Map<String, Object> footer = decodeLine(footerPart);
+
+        assertThat("footer must not contain _clusters when metadata is not reportable", footer, not(hasKey("_clusters")));
     }
 
     public void testFailStreamBeforeFirstPageCopiesHeaders() {
@@ -1087,15 +1535,377 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
     /** What a client sees on the wire: the columns line, every row, and the last line. */
     private record Drained(Map<String, Object> columns, List<List<Object>> rows, Map<String, Object> footer) {}
 
+    private List<Measurement> measurements(InstrumentType type, String name) {
+        return meterRegistry.getRecorder().getMeasurements(type, name);
+    }
+
+    private Measurement onlyMeasurement(InstrumentType type, String name) {
+        List<Measurement> measurements = measurements(type, name);
+        assertThat(name, measurements, hasSize(1));
+        return measurements.getFirst();
+    }
+
+    /**
+     * Asserts that exactly one response was recorded, that it ended as {@code termination} with the given limits set by the request
+     * and {@code rowsSent} rows sent, and that its histograms carry the same attributes.
+     */
+    private void assertResponseRecorded(StreamMetrics.Termination termination, boolean maxRowsSet, boolean maxBytesSet, long rowsSent) {
+        Measurement count = onlyMeasurement(InstrumentType.LONG_COUNTER, StreamMetrics.REQUESTS_TOTAL);
+        assertThat(count.getLong(), equalTo(1L));
+        assertThat(
+            count.attributes(),
+            equalTo(Map.of(STORE, "none", TERMINATION, termination.toString(), MAX_ROWS_SET, maxRowsSet, MAX_BYTES_SET, maxBytesSet))
+        );
+        Map<String, Object> attributes = Map.of(STORE, "none", TERMINATION, termination.toString());
+        Measurement duration = onlyMeasurement(InstrumentType.LONG_HISTOGRAM, StreamMetrics.RESPONSE_DURATION_HISTOGRAM);
+        assertThat(duration.attributes(), equalTo(attributes));
+        assertThat(duration.getLong(), greaterThanOrEqualTo(0L));
+        Measurement rows = onlyMeasurement(InstrumentType.LONG_HISTOGRAM, StreamMetrics.ROWS_SENT_HISTOGRAM);
+        assertThat(rows.attributes(), equalTo(attributes));
+        assertThat(rows.getLong(), equalTo(rowsSent));
+        Measurement bytes = onlyMeasurement(InstrumentType.LONG_HISTOGRAM, StreamMetrics.BYTES_SENT_HISTOGRAM);
+        assertThat(bytes.attributes(), equalTo(attributes));
+        assertThat(bytes.getLong(), greaterThanOrEqualTo(0L));
+    }
+
+    /**
+     * The time to first row ends when the first row is encoded. The clock moves by a different amount before the columns line, the
+     * first row, the remaining rows and the footer plus release, so a measurement taken at any of the other events gives a different
+     * value than the one asserted.
+     */
+    public void testMetricsForACompletedResponse() throws IOException {
+        AtomicLong clock = new AtomicLong();
+        Subscribed s = subscribe(clock::get);
+        s.producer().addPage(buildLargePage(3, 1));
+        ChunkedRestResponseBodyPart columnsPart = s.response().chunkedContent();
+
+        clock.addAndGet(TimeUnit.MILLISECONDS.toNanos(1)); // the columns line is encoded at 1 ms
+        encodeBodyPart(columnsPart);
+        ChunkedRestResponseBodyPart pagePart = nextPart(columnsPart, () -> {});
+
+        clock.addAndGet(TimeUnit.MILLISECONDS.toNanos(10)); // the first row is encoded at 11 ms
+        pagePart.encodeChunk(1, BytesRefRecycler.NON_RECYCLING_INSTANCE); // a size hint of 1 stops after one row
+        assertFalse("the chunk must have left rows for the next chunk", pagePart.isPartComplete());
+
+        clock.addAndGet(TimeUnit.MILLISECONDS.toNanos(100)); // the remaining rows are encoded at 111 ms
+        encodeBodyPart(pagePart);
+        ChunkedRestResponseBodyPart footerPart = nextPart(pagePart, () -> {
+            s.producer().finish();
+            s.publisher().completeWithFooter(5L, List.of(), false);
+        });
+
+        clock.addAndGet(TimeUnit.MILLISECONDS.toNanos(1000)); // the footer is encoded and the response released at 1111 ms
+        encodeBodyPart(footerPart);
+        assertThat(
+            "nothing is recorded until the response is released",
+            measurements(InstrumentType.LONG_COUNTER, StreamMetrics.REQUESTS_TOTAL),
+            empty()
+        );
+
+        s.response().close();
+
+        assertResponseRecorded(StreamMetrics.Termination.COMPLETED, false, false, 3);
+        Measurement firstRow = onlyMeasurement(InstrumentType.LONG_HISTOGRAM, StreamMetrics.TIME_TO_FIRST_ROW_HISTOGRAM);
+        assertThat(firstRow.attributes(), equalTo(Map.of(STORE, "none")));
+        assertThat(firstRow.getLong(), equalTo(11L));
+        assertThat(onlyMeasurement(InstrumentType.LONG_HISTOGRAM, StreamMetrics.RESPONSE_DURATION_HISTOGRAM).getLong(), equalTo(1111L));
+        assertThat(onlyMeasurement(InstrumentType.LONG_HISTOGRAM, StreamMetrics.BYTES_SENT_HISTOGRAM).getLong(), greaterThan(0L));
+    }
+
+    public void testMetricsForAnEmptyResult() throws IOException {
+        Subscribed s = subscribe(simpleColumns(), null);
+        drainStream(s, List.of(), 5L, List.of());
+        s.response().close();
+
+        assertResponseRecorded(StreamMetrics.Termination.COMPLETED, false, false, 0);
+        assertThat(
+            "a response that sent no rows has no time to first row",
+            measurements(InstrumentType.LONG_HISTOGRAM, StreamMetrics.TIME_TO_FIRST_ROW_HISTOGRAM),
+            empty()
+        );
+    }
+
+    public void testMetricsForAResponseThatEndsAtMaxRows() throws IOException {
+        sendOnePageEndingAtLimit(new StreamOptions(StreamOptions.Store.NONE, 2, StreamOptions.NO_LIMIT), 5);
+
+        assertResponseRecorded(StreamMetrics.Termination.LIMIT_ROWS, true, false, 2);
+        assertThat(measurements(InstrumentType.LONG_HISTOGRAM, StreamMetrics.TIME_TO_FIRST_ROW_HISTOGRAM), hasSize(1));
+    }
+
+    public void testMetricsForAResponseThatEndsAtMaxBytes() throws IOException {
+        long maxBytes = columnsLineBytes() + 2 * ROW_LINE_BYTES;
+        // columnsLineBytes() sends and releases a response of its own, which is recorded as well
+        meterRegistry.getRecorder().resetCalls();
+
+        sendOnePageEndingAtLimit(new StreamOptions(StreamOptions.Store.NONE, StreamOptions.NO_LIMIT, maxBytes), 5);
+
+        assertResponseRecorded(StreamMetrics.Termination.LIMIT_BYTES, false, true, 2);
+        assertThat(
+            onlyMeasurement(InstrumentType.LONG_HISTOGRAM, StreamMetrics.BYTES_SENT_HISTOGRAM).getLong(),
+            greaterThanOrEqualTo(maxBytes)
+        );
+    }
+
+    /**
+     * The cancellation a closed connection requests is asynchronous, so a page can reach the listener after the connection closed
+     * and before the query is cancelled. The client went away before the limit was picked, so this is not a limit outcome.
+     */
+    public void testMetricsForADisconnectBeforeAMaxRowsLimitOfZero() throws IOException {
+        Subscribed s = subscribe(new StreamOptions(StreamOptions.Store.NONE, 0, StreamOptions.NO_LIMIT));
+        s.channel().request().getHttpChannel().close();
+        s.producer().addPage(buildLargePage(2, 1));
+        ChunkedRestResponseBodyPart columnsPart = s.response().chunkedContent();
+        encodeBodyPart(columnsPart);
+        assertTrue(nextPart(columnsPart, () -> {}).isLastPart());
+        s.response().close();
+
+        assertResponseRecorded(StreamMetrics.Termination.CLIENT_CLOSED, true, false, 0);
+    }
+
+    /** A connection that closes after the limit was picked does not change the outcome. */
+    public void testMetricsForADisconnectAfterAMaxRowsLimitOfZero() throws IOException {
+        Subscribed s = subscribe(new StreamOptions(StreamOptions.Store.NONE, 0, StreamOptions.NO_LIMIT));
+        s.producer().addPage(buildLargePage(2, 1));
+        s.channel().request().getHttpChannel().close();
+        ChunkedRestResponseBodyPart columnsPart = s.response().chunkedContent();
+        encodeBodyPart(columnsPart);
+        assertTrue(nextPart(columnsPart, () -> {}).isLastPart());
+        s.response().close();
+
+        assertResponseRecorded(StreamMetrics.Termination.LIMIT_ROWS, true, false, 0);
+    }
+
+    /** A result that completes after the connection closed, and before the query is cancelled, was not completed for its client. */
+    public void testMetricsForADisconnectBeforeTheResultCompletes() throws IOException {
+        Subscribed s = subscribe(simpleColumns(), null);
+        s.channel().request().getHttpChannel().close();
+        s.producer().finish();
+        s.publisher().completeWithFooter(0L, List.of(), false);
+        ChunkedRestResponseBodyPart columnsPart = s.response().chunkedContent();
+        encodeBodyPart(columnsPart);
+        assertTrue(nextPart(columnsPart, () -> {}).isLastPart());
+        s.response().close();
+
+        assertResponseRecorded(StreamMetrics.Termination.CLIENT_CLOSED, false, false, 0);
+    }
+
+    public void testMetricsForAMaxRowsLimitOfZero() throws IOException {
+        Subscribed s = subscribe(new StreamOptions(StreamOptions.Store.NONE, 0, StreamOptions.NO_LIMIT));
+        s.producer().addPage(buildLargePage(2, 1));
+        ChunkedRestResponseBodyPart columnsPart = s.response().chunkedContent();
+        encodeBodyPart(columnsPart);
+        assertTrue(nextPart(columnsPart, () -> {}).isLastPart());
+        s.response().close();
+
+        assertResponseRecorded(StreamMetrics.Termination.LIMIT_ROWS, true, false, 0);
+        assertThat(
+            "no row was written, so there is no time to first row",
+            measurements(InstrumentType.LONG_HISTOGRAM, StreamMetrics.TIME_TO_FIRST_ROW_HISTOGRAM),
+            empty()
+        );
+    }
+
+    /** When both limits are set, the one that ends the response is the one that is recorded, and a row limit wins a tie. */
+    public void testMetricsRecordTheLimitThatEndedTheResponse() throws IOException {
+        long bytesFor2Rows = columnsLineBytes() + 2 * ROW_LINE_BYTES;
+        meterRegistry.getRecorder().resetCalls();
+
+        sendOnePageEndingAtLimit(new StreamOptions(StreamOptions.Store.NONE, 1, ByteSizeValue.ofGb(1).getBytes()), 5);
+        assertResponseRecorded(StreamMetrics.Termination.LIMIT_ROWS, true, true, 1);
+        meterRegistry.getRecorder().resetCalls();
+
+        sendOnePageEndingAtLimit(new StreamOptions(StreamOptions.Store.NONE, 4, bytesFor2Rows), 5);
+        assertResponseRecorded(StreamMetrics.Termination.LIMIT_BYTES, true, true, 2);
+        meterRegistry.getRecorder().resetCalls();
+
+        // Both limits are filled by the same row, so the row limit is the one recorded.
+        sendOnePageEndingAtLimit(new StreamOptions(StreamOptions.Store.NONE, 2, bytesFor2Rows), 5);
+        assertResponseRecorded(StreamMetrics.Termination.LIMIT_ROWS, true, true, 2);
+    }
+
+    /** The query is cancelled once the response ends at a limit; that failure must not replace the limit as the way it ended. */
+    public void testMetricsKeepTheLimitWhenTheQueryIsCancelledAfterIt() throws IOException {
+        Subscribed s = subscribe(new StreamOptions(StreamOptions.Store.NONE, 2, StreamOptions.NO_LIMIT));
+        ChunkedRestResponseBodyPart pagePart = sendFirstPage(s, buildLargePage(5, 1));
+        assertThat(decodeRows(pagePart).size(), equalTo(2));
+        s.publisher().failStream(new TaskCancelledException("the streaming response ended before the query finished"));
+        assertTrue(nextPart(pagePart, () -> {}).isLastPart());
+        s.response().close();
+
+        assertResponseRecorded(StreamMetrics.Termination.LIMIT_ROWS, true, false, 2);
+    }
+
+    /** A store failure turns the last line of a response that hit a limit into an error, so it is recorded as a failure. */
+    public void testMetricsForAStoreFailureThatEndsAtALimit() throws IOException {
+        Subscribed s = subscribe(new StreamOptions(StreamOptions.Store.NONE, 3, StreamOptions.NO_LIMIT));
+        s.listener().onStoreFailure(new IllegalStateException("store failed"));
+        ChunkedRestResponseBodyPart pagePart = sendFirstPage(s, buildLargePage(5, 1));
+        assertThat(decodeRows(pagePart).size(), equalTo(3));
+        assertThat(decodeLine(nextPart(pagePart, () -> {})), hasKey("error"));
+        s.response().close();
+
+        assertResponseRecorded(StreamMetrics.Termination.FAILED, true, false, 3);
+    }
+
+    /** Same as above when the response ends before any row is sent, which takes the other branch of the response. */
+    public void testMetricsForAStoreFailureWithMaxRowsZero() throws IOException {
+        Subscribed s = subscribe(new StreamOptions(StreamOptions.Store.NONE, 0, StreamOptions.NO_LIMIT));
+        s.listener().onStoreFailure(new IllegalStateException("store failed"));
+        RestResponse response = s.response();
+        ChunkedRestResponseBodyPart columnsPart = response.chunkedContent();
+        encodeBodyPart(columnsPart);
+        assertTrue(nextPart(columnsPart, () -> {}).isLastPart());
+        response.close();
+
+        assertResponseRecorded(StreamMetrics.Termination.FAILED, true, false, 0);
+    }
+
+    public void testMetricsForAFailureAfterRowsWereSent() throws IOException {
+        Subscribed s = subscribe(simpleColumns(), null);
+        ChunkedRestResponseBodyPart pagePart = sendFirstPage(s, buildLargePage(3, 1));
+        encodeBodyPart(pagePart);
+        ChunkedRestResponseBodyPart errorPart = nextPart(pagePart, () -> s.publisher().failStream(new RuntimeException("compute failed")));
+        assertTrue(errorPart.isLastPart());
+        s.response().close();
+
+        assertResponseRecorded(StreamMetrics.Termination.FAILED, false, false, 3);
+    }
+
+    public void testMetricsForAFailureBeforeTheFirstRow() {
+        FakeRestChannel channel = new FakeRestChannel(new FakeRestRequest(), true);
+        newResponseListener(channel).onFailure(new RuntimeException("exception"));
+        channel.capturedResponse().close();
+
+        assertResponseRecorded(StreamMetrics.Termination.FAILED, false, false, 0);
+        assertThat(measurements(InstrumentType.LONG_HISTOGRAM, StreamMetrics.TIME_TO_FIRST_ROW_HISTOGRAM), empty());
+    }
+
+    /** A cancelled query is a client that went away, whether it was cancelled before the response started or after. */
+    public void testMetricsForACancelledQuery() throws IOException {
+        FakeRestChannel channel = new FakeRestChannel(new FakeRestRequest(), true);
+        newResponseListener(channel).onFailure(new TaskCancelledException("cancelled"));
+        channel.capturedResponse().close();
+        assertResponseRecorded(StreamMetrics.Termination.CLIENT_CLOSED, false, false, 0);
+        meterRegistry.getRecorder().resetCalls();
+
+        Subscribed s = subscribe(simpleColumns(), null);
+        ChunkedRestResponseBodyPart pagePart = sendFirstPage(s, buildLargePage(3, 1));
+        encodeBodyPart(pagePart);
+        ChunkedRestResponseBodyPart errorPart = nextPart(pagePart, () -> s.publisher().failStream(new TaskCancelledException("cancelled")));
+        assertTrue(errorPart.isLastPart());
+        s.response().close();
+        assertResponseRecorded(StreamMetrics.Termination.CLIENT_CLOSED, false, false, 3);
+    }
+
+    /** A response that is released before any outcome was decided, such as when the connection closes, was cut off by the client. */
+    public void testMetricsForAResponseReleasedBeforeItsOutcome() throws IOException {
+        Subscribed s = subscribe(simpleColumns(), null);
+        ChunkedRestResponseBodyPart pagePart = sendFirstPage(s, buildLargePage(3, 1));
+        encodeBodyPart(pagePart);
+        s.response().close();
+
+        assertResponseRecorded(StreamMetrics.Termination.CLIENT_CLOSED, false, false, 3);
+    }
+
+    /**
+     * A server-side failure while encoding the columns line is a failed response, not a client that went away. The recycler
+     * stub is needed because the real recyclers never fail.
+     */
+    public void testMetricsForAColumnsEncodingFailure() throws IOException {
+        Subscribed s = subscribe(simpleColumns(), null);
+        s.producer().addPage(buildLargePage(3, 100));
+        ChunkedRestResponseBodyPart columnsPart = s.response().chunkedContent();
+
+        expectThrows(IllegalStateException.class, () -> columnsPart.encodeChunk(1024, new FailingRecycler()));
+        s.response().close();
+
+        assertResponseRecorded(StreamMetrics.Termination.FAILED, false, false, 0);
+        assertThat("all page blocks must be released after close", blockFactory.breaker().getUsed(), equalTo(0L));
+    }
+
+    /** A server-side failure while encoding a row is a failed response, not a client that went away. */
+    public void testMetricsForARowEncodingFailure() throws IOException {
+        Subscribed s = subscribe(simpleColumns(), null);
+        ChunkedRestResponseBodyPart pagePart = sendFirstPage(s, buildLargePage(3, 100));
+
+        expectThrows(IllegalStateException.class, () -> pagePart.encodeChunk(1024, new FailingRecycler()));
+        s.response().close();
+
+        assertResponseRecorded(StreamMetrics.Termination.FAILED, false, false, 0);
+        assertThat("all page blocks must be released after close", blockFactory.breaker().getUsed(), equalTo(0L));
+    }
+
+    /**
+     * A success footer that fails to encode is a failed response even though the stream completed: the outcome decided when the
+     * footer was published must not stand, because the client never got a valid last line.
+     */
+    public void testMetricsForAFooterEncodingFailureAfterCompletion() throws IOException {
+        Subscribed s = subscribe(simpleColumns(), null);
+        ChunkedRestResponseBodyPart pagePart = sendFirstPage(s, buildLargePage(3, 1));
+        encodeBodyPart(pagePart);
+        ChunkedRestResponseBodyPart footerPart = nextPart(pagePart, () -> {
+            s.producer().finish();
+            s.publisher().completeWithFooter(0L, List.of(), false);
+        });
+        assertTrue(footerPart.isLastPart());
+
+        expectThrows(IllegalStateException.class, () -> footerPart.encodeChunk(1024, new FailingRecycler()));
+        s.response().close();
+
+        assertResponseRecorded(StreamMetrics.Termination.FAILED, false, false, 3);
+        assertThat("all page blocks must be released after close", blockFactory.breaker().getUsed(), equalTo(0L));
+    }
+
+    /**
+     * Test stub: a recycler with tiny pages that hands out its first page, which a {@code RecyclerBytesStreamOutput} takes when it
+     * is created, and throws on the next. Any line wider than a page therefore fails while it is being encoded. The real
+     * recyclers never fail, so there is no other way to make encoding throw.
+     */
+    private static final class FailingRecycler implements Recycler<BytesRef> {
+        private static final int PAGE_SIZE = 32;
+        private int obtained = 0;
+
+        @Override
+        public Recycler.V<BytesRef> obtain() {
+            if (obtained++ > 0) {
+                throw new IllegalStateException("simulated failure while encoding a chunk");
+            }
+            BytesRef page = new BytesRef(new byte[PAGE_SIZE]);
+            return new Recycler.V<>() {
+                @Override
+                public BytesRef v() {
+                    return page;
+                }
+
+                @Override
+                public boolean isRecycled() {
+                    return false;
+                }
+
+                @Override
+                public void close() {}
+            };
+        }
+
+        @Override
+        public int pageSize() {
+            return PAGE_SIZE;
+        }
+    }
+
     private Drained drainStream(Subscribed s, List<Page> pages, long tookMillis, List<String> warnings) throws IOException {
         return drainStream(s, pages, tookMillis, warnings, false);
     }
 
     private Drained drainStream(Subscribed s, List<Page> pages, long tookMillis, List<String> warnings, boolean isPartial)
         throws IOException {
+        return drainStream(s, pages, new StreamFooter(200, tookMillis, isPartial, warnings, null, null, null, null, true, 0L));
+    }
+
+    private Drained drainStream(Subscribed s, List<Page> pages, StreamFooter footer) throws IOException {
         Runnable finish = () -> {
             s.producer().finish();
-            s.publisher().completeWithFooter(tookMillis, warnings, isPartial);
+            s.publisher().completeWithFooter(footer);
         };
         if (pages.isEmpty()) {
             finish.run();
@@ -1128,22 +1938,14 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
     }
 
     @SuppressWarnings("unchecked")
-    public void testOnFailureUsesPreHeaderFooterWhenProvided() throws IOException {
+    public void testOnErrorBeforeStartUsesTheGivenFooter() throws IOException {
         FakeRestChannel channel = new FakeRestChannel(new FakeRestRequest(), true);
-        EsqlStreamResponseListener listener = new EsqlStreamResponseListener(channel, new ThreadContext(Settings.EMPTY));
+        EsqlStreamResponseListener listener = newResponseListener(channel);
 
         RuntimeException cause = new RuntimeException("injected");
-        PageStreamPublisher.StreamFooter footer = new PageStreamPublisher.StreamFooter(
-            500,
-            12345L,
-            false,
-            List.of("warning from sub-plan"),
-            null,
-            null,
-            cause,
-            null
-        );
-        listener.setPreHeaderFailureFooter(footer);
+        StreamFooter footer = new StreamFooter(500, 12345L, false, List.of("warning from sub-plan"), null, null, cause, null, false, 0L);
+        listener.onError(footer, new ElasticsearchStatusException("other", RestStatus.BAD_REQUEST));
+        assertNull("the response must wait for the failure of the action", channel.capturedResponse());
         listener.onFailure(new ElasticsearchStatusException("other", RestStatus.BAD_REQUEST));
 
         RestResponse restResponse = channel.capturedResponse();
@@ -1167,7 +1969,7 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
         threadContext.addResponseHeader("Warning", HeaderWarning.formatWarning("limit added"));
 
         FakeRestChannel channel = new FakeRestChannel(new FakeRestRequest(), true);
-        EsqlStreamResponseListener listener = new EsqlStreamResponseListener(channel, threadContext);
+        EsqlStreamResponseListener listener = newResponseListener(channel, threadContext);
         listener.onFailure(new RuntimeException("boom"));
 
         RestResponse restResponse = channel.capturedResponse();
@@ -1187,9 +1989,7 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
     @SuppressWarnings("unchecked")
     public void testErrorTraceAddsStackTrace() throws IOException {
         FakeRestChannel channel = new FakeRestChannel(requestWithParams(Map.of("error_trace", "true")), true);
-        new EsqlStreamResponseListener(channel, new ThreadContext(Settings.EMPTY)).onFailure(
-            new ElasticsearchStatusException("bad", RestStatus.BAD_REQUEST)
-        );
+        newResponseListener(channel).onFailure(new ElasticsearchStatusException("bad", RestStatus.BAD_REQUEST));
         Map<String, Object> error = (Map<String, Object>) decodeLine(channel.capturedResponse().chunkedContent()).get("error");
         assertThat(error, hasKey("stack_trace"));
     }
@@ -1199,7 +1999,7 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
         FakeRestChannel channel = new FakeRestChannel(requestWithParams(Map.of("error_trace", "true")), true);
         ElasticsearchSecurityException e = new ElasticsearchSecurityException("no", RestStatus.UNAUTHORIZED);
         e.addBodyHeader("WWW-Authenticate", "Basic realm=\"security\"");
-        new EsqlStreamResponseListener(channel, new ThreadContext(Settings.EMPTY)).onFailure(e);
+        newResponseListener(channel).onFailure(e);
 
         RestResponse response = channel.capturedResponse();
         assertThat(response.status(), equalTo(RestStatus.UNAUTHORIZED));
@@ -1211,9 +2011,7 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
     @SuppressWarnings("unchecked")
     public void testNonDetailedErrorsRenderTypeAndReasonOnly() throws IOException {
         FakeRestChannel channel = new FakeRestChannel(new FakeRestRequest(), false);
-        new EsqlStreamResponseListener(channel, new ThreadContext(Settings.EMPTY)).onFailure(
-            new ElasticsearchException("wrapper", new ElasticsearchException("root"))
-        );
+        newResponseListener(channel).onFailure(new ElasticsearchException("wrapper", new ElasticsearchException("root")));
         Map<String, Object> error = (Map<String, Object>) decodeLine(channel.capturedResponse().chunkedContent()).get("error");
         assertThat(error.keySet(), equalTo(Set.of("type", "reason")));
     }
@@ -1224,7 +2022,7 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
         ElasticsearchException wrapper = new ElasticsearchException("wrapper message", root);
 
         FakeRestChannel channel = new FakeRestChannel(new FakeRestRequest(), true);
-        EsqlStreamResponseListener listener = new EsqlStreamResponseListener(channel, new ThreadContext(Settings.EMPTY));
+        EsqlStreamResponseListener listener = newResponseListener(channel);
         listener.onFailure(wrapper);
 
         RestResponse restResponse = channel.capturedResponse();
@@ -1247,5 +2045,151 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
         try (var parser = JsonXContent.jsonXContent.createParser(XContentParserConfiguration.EMPTY, json)) {
             return parser.map();
         }
+    }
+
+    public void testStoredStreamHeaderCarriesTheStreamId() throws IOException {
+        Subscribed s = subscribeStored(StreamOptions.NONE, 0);
+        Drained drained = drainStream(s, List.of(buildSimplePage(1, "a")), 5L, List.of());
+        assertThat(drained.columns().get("stream_id"), equalTo(storedStreamId.encoded()));
+        assertThat(drained.columns(), hasKey("columns"));
+    }
+
+    public void testRunningQueryThatIsNotStoredHasNoStreamId() throws IOException {
+        PageStreamPublisher publisher = new PageStreamPublisher();
+        PageStreamPublisher.Producer producer = publisher.registerProducer();
+        FakeRestChannel channel = new FakeRestChannel(new FakeRestRequest(), true);
+        EsqlStreamResponseListener listener = newResponseListener(channel);
+        // the task of a query always holds a stream id, whether the result is stored or not
+        new StreamListenerSubscriber(listener).start(
+            new StreamHeader(simpleColumns(), null, ZoneOffset.UTC, storedStreamId, NO_STATS, Map.of(), writerCompletion -> {}),
+            () -> NO_STATS,
+            publisher
+        );
+        Subscribed s = new Subscribed(publisher, producer, channel, listener);
+        Drained drained = drainStream(s, List.of(buildSimplePage(1, "a")), 5L, List.of());
+        assertFalse("only a stored stream has an id to show", drained.columns().containsKey("stream_id"));
+    }
+
+    public void testStoredStreamNextOffsetCountsFromTheFirstRow() throws IOException {
+        Subscribed s = subscribeStored(StreamOptions.NONE, 100);
+        Drained drained = drainStream(s, List.of(buildSimplePage(1, "a"), buildSimplePage(2, "b")), incompleteStoredFooter());
+        assertThat(drained.rows().size(), equalTo(2));
+        assertThat("the offset is the position in the whole result", drained.footer().get("next_offset"), equalTo(102));
+    }
+
+    public void testStoredStreamWithoutRowsReportsTheFirstRowAsNextOffset() throws IOException {
+        Subscribed s = subscribeStored(StreamOptions.NONE, 7);
+        s.producer().finish();
+        s.publisher().completeWithFooter(new StreamFooter(200, 5L, false, List.of(), null, null, null, null, false, 0L));
+        ChunkedRestResponseBodyPart columnsPart = s.response().chunkedContent();
+        decodeLine(columnsPart);
+        Map<String, Object> footer = decodeLine(nextPart(columnsPart, () -> {}));
+        assertThat(footer.get("next_offset"), equalTo(7));
+        assertThat("the stream says it is not complete", footer.get("complete"), equalTo(false));
+    }
+
+    public void testCompleteStoredStreamReadToTheLastRowHasNoNextOffset() throws IOException {
+        Subscribed s = subscribeStored(StreamOptions.NONE, 4);
+        Drained drained = drainStream(s, List.of(buildSimplePage(5, "e")), 5L, List.of());
+        assertThat(drained.rows(), equalTo(List.of(List.of(5, "e"))));
+        assertThat(drained.footer().get("complete"), equalTo(true));
+        assertThat("no row is left to read", drained.footer(), not(hasKey("next_offset")));
+    }
+
+    public void testCompleteStoredStreamReadPastTheLastRowHasNoNextOffset() throws IOException {
+        Subscribed s = subscribeStored(StreamOptions.NONE, 5);
+        Drained drained = drainStream(s, List.of(), 5L, List.of());
+        assertThat(drained.rows(), equalTo(List.of()));
+        assertThat(drained.footer().get("complete"), equalTo(true));
+        assertThat("no row is left to read", drained.footer(), not(hasKey("next_offset")));
+    }
+
+    public void testFailureBeforeAStoredStreamStartsHasNoNextOffset() throws IOException {
+        FakeRestChannel channel = new FakeRestChannel(new FakeRestRequest(), true);
+        EsqlStreamResponseListener listener = new EsqlStreamResponseListener(
+            channel,
+            new ThreadContext(Settings.EMPTY),
+            StreamOptions.NONE,
+            500
+        );
+        listener.onFailure(new ElasticsearchStatusException("not found", RestStatus.NOT_FOUND));
+        RestResponse response = channel.capturedResponse();
+        assertThat(response.status(), equalTo(RestStatus.NOT_FOUND));
+        assertErrorLine(response.chunkedContent(), 404, "status_exception", "not found", null);
+    }
+
+    public void testStoredStreamFailureAfterRowsCountsFromTheFirstRow() throws IOException {
+        Subscribed s = subscribeStored(StreamOptions.NONE, 40);
+        ChunkedRestResponseBodyPart pagePart = sendFirstPage(s, buildSimplePage(1, "first"));
+        encodeBodyPart(pagePart);
+        ChunkedRestResponseBodyPart errorPart = nextPart(pagePart, () -> s.publisher().failStream(new RuntimeException("read failed")));
+        assertErrorLine(errorPart, 500, "runtime_exception", "read failed", 41);
+        assertTrue("error part should be the last part", errorPart.isLastPart());
+    }
+
+    public void testStoredStreamCompleteComesFromTheFooter() throws IOException {
+        boolean complete = randomBoolean();
+        Subscribed s = subscribeStored(StreamOptions.NONE, 0);
+        ChunkedRestResponseBodyPart pagePart = sendFirstPage(s, buildSimplePage(1, "a"));
+        decodeRows(pagePart);
+        ChunkedRestResponseBodyPart footerPart = nextPart(pagePart, () -> {
+            s.producer().finish();
+            s.publisher().completeWithFooter(new StreamFooter(200, 5L, false, List.of(), null, null, null, null, complete, 0L));
+        });
+        assertThat(decodeLine(footerPart).get("complete"), equalTo(complete));
+        s.response().close();
+    }
+
+    public void testMaxRowsInsideAPageOfAStoredStreamCountsFromTheFirstRow() throws IOException {
+        Subscribed s = subscribeStored(new StreamOptions(StreamOptions.Store.NONE, 3, StreamOptions.NO_LIMIT), 10);
+        ChunkedRestResponseBodyPart pagePart = sendFirstPage(s, buildLargePage(5, 1));
+        assertThat(decodeRows(pagePart).size(), equalTo(3));
+        Map<String, Object> footer = decodeLine(nextPart(pagePart, () -> {}));
+        assertThat("the limit counts the rows of this response, not the offset", footer.get("next_offset"), equalTo(13));
+        assertThat(footer.get("complete"), equalTo(false));
+        s.response().close();
+        assertTrue("ending at a limit stops the producer", s.publisher().isClosed());
+    }
+
+    public void testLimitFooterOfAStoredStreamHasTheStoredValues() throws IOException {
+        // The first line and exactly two row lines fill the limit, so a third row is not written.
+        StreamOptions options = new StreamOptions(
+            StreamOptions.Store.NONE,
+            StreamOptions.NO_LIMIT,
+            storedColumnsLineBytes() + 2 * ROW_LINE_BYTES
+        );
+        Subscribed s = subscribeStored(options, 10, new StreamedQueryStats(true, 1234L, List.of("w3", "w1", "w2")));
+        ChunkedRestResponseBodyPart pagePart = sendFirstPage(s, buildLargePage(20, 1));
+        assertThat(decodeRows(pagePart), equalTo(List.of(List.of(0, "x"), List.of(1, "x"))));
+        Map<String, Object> footer = decodeLine(nextPart(pagePart, () -> {}));
+        assertThat(footer.get("status"), equalTo(200));
+        assertThat("the time the query took, as stored", footer.get("took"), equalTo(1234));
+        assertThat(footer.get("is_partial"), equalTo(true));
+        assertThat("the stored warnings, in their order", footer.get("warnings"), equalTo(List.of("w3", "w1", "w2")));
+        assertThat("the response ended at a limit", footer.get("complete"), equalTo(false));
+        assertThat(footer.get("next_offset"), equalTo(12));
+        s.response().close();
+    }
+
+    private static StreamFooter incompleteStoredFooter() {
+        return new StreamFooter(200, 5L, false, List.of(), null, null, null, null, false, 0L);
+    }
+
+    /** A listener that reads a stored stream from {@code firstRow}: it has no writer, and the stream brings its own id. */
+    private Subscribed subscribeStored(StreamOptions options, long firstRow) {
+        return subscribeStored(options, firstRow, NO_STATS);
+    }
+
+    private Subscribed subscribeStored(StreamOptions options, long firstRow, StreamedQueryStats stats) {
+        PageStreamPublisher publisher = new PageStreamPublisher();
+        PageStreamPublisher.Producer producer = publisher.registerProducer();
+        FakeRestChannel channel = new FakeRestChannel(new FakeRestRequest(), true);
+        EsqlStreamResponseListener listener = new EsqlStreamResponseListener(channel, new ThreadContext(Settings.EMPTY), options, firstRow);
+        new StreamListenerSubscriber(listener).start(
+            new StreamHeader(simpleColumns(), null, ZoneOffset.UTC, storedStreamId, stats, Map.of(), writerCompletion -> {}),
+            () -> stats,
+            publisher
+        );
+        return new Subscribed(publisher, producer, channel, listener);
     }
 }

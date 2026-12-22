@@ -9,10 +9,13 @@ package org.elasticsearch.xpack.stateless.cache;
 
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.core.LogEvent;
-import org.apache.lucene.index.SegmentCommitInfo;
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.search.ClosePointInTimeRequest;
+import org.elasticsearch.action.search.OpenPointInTimeRequest;
+import org.elasticsearch.action.search.TransportClosePointInTimeAction;
+import org.elasticsearch.action.search.TransportOpenPointInTimeAction;
 import org.elasticsearch.action.support.ChannelActionListener;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.action.support.RefCountingListener;
@@ -21,7 +24,6 @@ import org.elasticsearch.action.support.UnsafePlainActionFuture;
 import org.elasticsearch.blobcache.BlobCacheMetrics;
 import org.elasticsearch.blobcache.common.ByteRange;
 import org.elasticsearch.blobcache.shared.SharedBlobCacheService;
-import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.action.shard.FailedShardEntry;
 import org.elasticsearch.cluster.action.shard.ShardStateAction;
 import org.elasticsearch.cluster.coordination.Coordinator;
@@ -31,13 +33,13 @@ import org.elasticsearch.cluster.routing.IndexShardRoutingTable;
 import org.elasticsearch.cluster.routing.allocation.decider.MaxRetryAllocationDecider;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.Strings;
+import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.regex.Regex;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.core.CheckedRunnable;
-import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.env.NodeEnvironment;
@@ -49,14 +51,16 @@ import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.index.shard.IndexShardState;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.index.store.PluggableDirectoryMetricsHolder;
-import org.elasticsearch.index.store.Store;
 import org.elasticsearch.indices.IndicesService;
 import org.elasticsearch.indices.recovery.CancelRecoveriesAction;
 import org.elasticsearch.indices.recovery.RecoveryCancelledException;
 import org.elasticsearch.indices.recovery.ShardRecoveryCancellation;
+import org.elasticsearch.indices.recovery.StatelessUnpromotableRelocationAction;
 import org.elasticsearch.monitor.jvm.JvmInfo;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.plugins.PluginsService;
+import org.elasticsearch.search.SearchService;
+import org.elasticsearch.search.builder.PointInTimeBuilder;
 import org.elasticsearch.snapshots.mockstore.MockRepository;
 import org.elasticsearch.telemetry.Measurement;
 import org.elasticsearch.telemetry.TelemetryProvider;
@@ -86,19 +90,21 @@ import org.elasticsearch.xpack.stateless.action.NewCommitNotificationRequest;
 import org.elasticsearch.xpack.stateless.action.TransportGetVirtualBatchedCompoundCommitChunkAction;
 import org.elasticsearch.xpack.stateless.action.TransportNewCommitNotificationAction;
 import org.elasticsearch.xpack.stateless.cache.SearchRecoveryTimeout.TimeoutContext;
+import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService.AbstractWarmer.WarmSearchBlobByteRangeTask;
 import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService.Type;
 import org.elasticsearch.xpack.stateless.commits.BccBlob;
-import org.elasticsearch.xpack.stateless.commits.BlobLocation;
 import org.elasticsearch.xpack.stateless.commits.HollowShardsService;
 import org.elasticsearch.xpack.stateless.commits.StatelessCommitService;
-import org.elasticsearch.xpack.stateless.commits.StatelessCompoundCommit;
 import org.elasticsearch.xpack.stateless.engine.HollowIndexEngine;
 import org.elasticsearch.xpack.stateless.engine.IndexEngine;
+import org.elasticsearch.xpack.stateless.engine.SearchEngine;
+import org.elasticsearch.xpack.stateless.engine.SearchEngineTestUtils;
 import org.elasticsearch.xpack.stateless.lucene.BlobStoreCacheDirectory;
 import org.elasticsearch.xpack.stateless.lucene.BlobStoreCacheDirectoryMetrics;
 import org.elasticsearch.xpack.stateless.lucene.FileCacheKey;
 import org.elasticsearch.xpack.stateless.lucene.IndexBlobStoreCacheDirectory;
 import org.elasticsearch.xpack.stateless.lucene.IndexDirectory;
+import org.elasticsearch.xpack.stateless.lucene.SearchDirectory;
 import org.elasticsearch.xpack.stateless.objectstore.ObjectStoreService;
 import org.elasticsearch.xpack.stateless.recovery.TransportRegisterCommitForRecoveryAction;
 import org.elasticsearch.xpack.stateless.recovery.metering.StatelessPrimaryRelocationMetricsCollector.PrewarmWaitOutcome;
@@ -108,17 +114,13 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
+import java.util.Objects;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.function.BooleanSupplier;
-import java.util.function.Consumer;
-import java.util.function.Function;
-import java.util.function.Supplier;
 
 import static java.util.stream.Collectors.counting;
 import static java.util.stream.Collectors.groupingBy;
@@ -133,6 +135,7 @@ import static org.elasticsearch.test.MockLog.assertThatLogger;
 import static org.elasticsearch.test.MockLog.awaitLogger;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertHitCount;
+import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertResponse;
 import static org.elasticsearch.xpack.stateless.cache.SearchCommitPrefetcherDynamicSettings.STATELESS_SEARCH_USE_INTERNAL_FILES_REPLICATED_CONTENT;
 import static org.elasticsearch.xpack.stateless.cache.reader.CacheBlobReaderService.TRANSPORT_BLOB_READER_CHUNK_SIZE_SETTING;
 import static org.elasticsearch.xpack.stateless.commits.HollowShardsService.SETTING_HOLLOW_INGESTION_TTL;
@@ -146,6 +149,7 @@ import static org.elasticsearch.xpack.stateless.recovery.TransportStatelessPrima
 import static org.elasticsearch.xpack.stateless.recovery.TransportStatelessPrimaryRelocationPrewarmAction.PREWARM_RELOCATION_ACTION_NAME;
 import static org.elasticsearch.xpack.stateless.recovery.metering.StatelessPrimaryRelocationMetricsCollector.PREWARM_WAIT_OUTCOME_ATTRIBUTE_KEY;
 import static org.elasticsearch.xpack.stateless.recovery.metering.StatelessPrimaryRelocationMetricsCollector.RELOCATION_SOURCE_PREWARM_WAIT_TIME_METRIC_IN_SECONDS;
+import static org.hamcrest.Matchers.anEmptyMap;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.everyItem;
@@ -617,10 +621,6 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
         ensureSearchHits(indexName, totalDocs);
     }
 
-    @TestLogging(
-        value = "org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService:DEBUG",
-        reason = "the timeout extension is logged at DEBUG"
-    )
     public void testSearchRecoveryWarmingTimeoutReevaluationWhenSourceStartsShuttingDown() throws Exception {
         final var relocationTimeoutSlice = TimeValue.timeValueMillis(200);
         final var gracePeriodCap = TimeValue.timeValueSeconds(4);
@@ -635,7 +635,6 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
             .put(SharedBlobCacheService.SHARED_CACHE_RANGE_SIZE_SETTING.getKey(), REGION_SIZE.getStringRep())
             // the timeout race only exists on the internal replicated-files path, where recovery computes end targets to warm
             .put(STATELESS_SEARCH_USE_INTERNAL_FILES_REPLICATED_CONTENT.getKey(), true)
-            .put(SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_ENABLED_SETTING.getKey(), true)
             // Warm the whole of each compound commit, so recovery is really waiting on bytes coming off the object store rather than on
             // an empty warming run
             .put(DefaultWarmingRatioProviderFactory.SEARCH_RECOVERY_WARMING_RATIO_SETTING.getKey(), 1.0d)
@@ -684,11 +683,11 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
 
         final var warmingServiceOnTargetNode = getSharedBlobCacheWarmingService(targetSearchNode);
         warmingServiceOnTargetNode.holdSearchWarmingCompletion();
-        try (var mockLog = MockLog.capture(SharedBlobCacheWarmingService.class)) {
+        try (var mockLog = MockLog.capture(SearchRecoveryWarmingWaitService.class)) {
             mockLog.addExpectation(
                 new MockLog.SeenEventExpectation(
                     "timeout extended while the relocation source is still healthy",
-                    SharedBlobCacheWarmingService.class.getCanonicalName(),
+                    SearchRecoveryWarmingWaitService.class.getCanonicalName(),
                     Level.INFO,
                     "*cache warming timeout extended by ["
                         + relocationTimeoutSlice.getStringRep()
@@ -699,7 +698,7 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
             mockLog.addExpectation(
                 new MockLog.SeenEventExpectation(
                     "timeout extended after the relocation source started shutting down",
-                    SharedBlobCacheWarmingService.class.getCanonicalName(),
+                    SearchRecoveryWarmingWaitService.class.getCanonicalName(),
                     Level.INFO,
                     "*cache warming timeout extended by*-> relocation source shutting down*"
                 )
@@ -707,7 +706,7 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
             mockLog.addExpectation(
                 new MockLog.PatternSeenEventExpectation(
                     "timed out under the shutdown plan, having warmed real bytes",
-                    SharedBlobCacheWarmingService.class.getCanonicalName(),
+                    SearchRecoveryWarmingWaitService.class.getCanonicalName(),
                     Level.WARN,
                     ".*cache warming timed out after.*\\(relocation source shutting down.*"
                         + "bytes to warm \\[[1-9][^]]*\\], bytes warmed \\[[1-9][^]]*\\].*"
@@ -759,10 +758,6 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
         assertThat(evaluationsPerShard(warmingServiceOnTargetNode).values(), hasItem(greaterThan(2L)));
     }
 
-    @TestLogging(
-        value = "org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService:DEBUG",
-        reason = "the timeout extension is logged at DEBUG"
-    )
     public void testSearchRecoveryWarmingTimeoutIsNotReevaluatedWhenDisabled() {
         final var relocationTimeoutSlice = TimeValue.timeValueMillis(200);
         final int numberOfShards = randomIntBetween(1, 3);
@@ -772,7 +767,6 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
             .put(SharedBlobCacheService.SHARED_CACHE_REGION_SIZE_SETTING.getKey(), REGION_SIZE.getStringRep())
             .put(SharedBlobCacheService.SHARED_CACHE_RANGE_SIZE_SETTING.getKey(), REGION_SIZE.getStringRep())
             .put(STATELESS_SEARCH_USE_INTERNAL_FILES_REPLICATED_CONTENT.getKey(), true)
-            .put(SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_ENABLED_SETTING.getKey(), true)
             .put(DefaultWarmingRatioProviderFactory.SEARCH_RECOVERY_WARMING_RATIO_SETTING.getKey(), 1.0d)
             .put(SharedBlobCacheWarmingService.SEARCH_RECOVERY_WARMING_TIMEOUT_RELOCATION_SETTING.getKey(), relocationTimeoutSlice)
             .put(SearchRecoveryTimeoutCalculationService.OFFLINE_WARMING_TIMEOUT_REEVALUATION_ENABLED_SETTING.getKey(), false)
@@ -803,11 +797,11 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
 
         final var warmingServiceOnTargetNode = getSharedBlobCacheWarmingService(targetSearchNode);
         warmingServiceOnTargetNode.holdSearchWarmingCompletion();
-        try (var mockLog = MockLog.capture(SharedBlobCacheWarmingService.class)) {
+        try (var mockLog = MockLog.capture(SearchRecoveryWarmingWaitService.class)) {
             mockLog.addExpectation(
                 new MockLog.PatternSeenEventExpectation(
                     "timed out after the initial slice",
-                    SharedBlobCacheWarmingService.class.getCanonicalName(),
+                    SearchRecoveryWarmingWaitService.class.getCanonicalName(),
                     Level.WARN,
                     ".*cache warming timed out after \\[[^]]+\\] \\(relocation source not shutting down, no cluster shutdown\\).*"
                 )
@@ -815,7 +809,7 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
             mockLog.addExpectation(
                 new MockLog.UnseenEventExpectation(
                     "timeout never extended",
-                    SharedBlobCacheWarmingService.class.getCanonicalName(),
+                    SearchRecoveryWarmingWaitService.class.getCanonicalName(),
                     Level.INFO,
                     "*cache warming timeout extended*"
                 )
@@ -854,7 +848,6 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
             .put(SharedBlobCacheService.SHARED_CACHE_REGION_SIZE_SETTING.getKey(), REGION_SIZE.getStringRep())
             .put(SharedBlobCacheService.SHARED_CACHE_RANGE_SIZE_SETTING.getKey(), REGION_SIZE.getStringRep())
             .put(STATELESS_SEARCH_USE_INTERNAL_FILES_REPLICATED_CONTENT.getKey(), true)
-            .put(SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_ENABLED_SETTING.getKey(), true)
             .put(DefaultWarmingRatioProviderFactory.SEARCH_RECOVERY_WARMING_RATIO_SETTING.getKey(), 1.0d)
             .put(SearchRecoveryTimeoutCalculationService.SEARCH_OFFLINE_WARMING_SOURCE_WARMING_INFO_ENABLED_SETTING.getKey(), true)
             .put(SharedBlobCacheWarmingService.SEARCH_RECOVERY_WARMING_SOURCE_SHUTDOWN_SHARE_FACTOR_SETTING.getKey(), 0.25d)
@@ -1118,9 +1111,7 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
         final var flushCountdown = new CountDownLatch(1);
         MockTransportService.getInstance(searchNode).addSendBehavior((connection, requestId, action, request, options) -> {
             if (action.equals(TransportGetVirtualBatchedCompoundCommitChunkAction.NAME + "[p]")) {
-                assert SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_PREFETCH_COMMITS_ENABLED_SETTING.get(nodeSettings)
-                    && ThreadPool.assertCurrentThreadPool(ThreadPool.Names.GENERIC, StatelessThreadPools.PREWARM_THREAD_POOL)
-                    || ThreadPool.assertCurrentThreadPool(StatelessThreadPools.PREWARM_THREAD_POOL);
+                assert ThreadPool.assertCurrentThreadPool(ThreadPool.Names.GENERIC, StatelessThreadPools.PREWARM_THREAD_POOL);
                 if (flushed.compareAndExchange(false, true) == false) {
                     // Spawn a new thread to avoid using flush with the prewarm thread pool which could trigger a false assertion
                     final Thread thread = new Thread(() -> {
@@ -1140,6 +1131,7 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
             connection.sendRequest(requestId, action, request, options);
         });
 
+        final var recoveryVerified = new AtomicBoolean(false);
         MockTransportService.getInstance(indexNode)
             .addRequestHandlingBehavior(
                 TransportGetVirtualBatchedCompoundCommitChunkAction.NAME + "[p]",
@@ -1158,7 +1150,8 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
                     public void sendResponse(TransportResponse response) {
                         // With immediateVbccRelease the VBCC is gone before the first chunk request arrives, so the handler
                         // must never reach a success response. With the default timeout the VBCC is still alive, so it can.
-                        assert immediateVbccRelease == false : "unexpectedly trying to send response " + response;
+                        // Once recovery is verified, later commits (e.g. the cleanup flush) may legitimately be served.
+                        assert recoveryVerified.get() || immediateVbccRelease == false : "unexpectedly trying to send response " + response;
                         channel.sendResponse(response);
                     }
                 }, task)
@@ -1176,6 +1169,7 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
         assertTrue(flushed.get());
         assertHitCount(prepareSearch(indexName).setSize(0), totalDocs);
 
+        recoveryVerified.set(true);
         stopFailingObjectStore(searchNode);
         disableTransportBlocking(searchNode);
         ensureSearchHits(indexName, totalDocs);
@@ -1424,10 +1418,10 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
     }
 
     /**
-     * Verifies that the store ref acquired inside {@code warmCache} is released as soon as all warming tasks are enqueued,
-     * so the shard store can close promptly without waiting for queued tasks to drain.
+     * Verifies that the store ref acquired inside {@code warmCacheForShardOpen} / {@code warmSearchCacheOffline} is released as soon as all
+     * warming tasks are enqueued, so the shard store can close promptly without waiting for queued tasks to drain.
      *
-     * <p>Before the fix, {@code warmCache} held the store ref until all tasks completed via
+     * <p>Before the fix, warming held the store ref until all tasks completed via
      * {@code ActionListener.runAfter(listener, store::decRef)}, preventing the shard from closing
      * while tasks were still in the throttled-task-runner queue. This caused issues during
      * search-recovery timeout in that relocating a shard to the node could time out.
@@ -1437,7 +1431,7 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
      * and skip all blob I/O, completing their listener chains without errors.
      *
      * <p>This test intercepts {@code scheduleWarmingTask} to capture tasks without running them,
-     * waits for {@code warmCache} to return (= ref released), then removes the replica to trigger
+     * waits for {@code warmSearchCacheAndTimeIt} to return (= ref released), then removes the replica to trigger
      * {@code store.close()}, asserts the store closes immediately, reestablishes the shard and
      * releases the captured tasks, and verifies no {@code "failed to warm blob"} log messages appear.
      */
@@ -1461,7 +1455,7 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
         indexDocs(indexName, randomIntBetween(1, 100));
         refresh(indexName);
 
-        // Capture warming tasks without running them; count down the latch after warmCache returns
+        // Capture warming tasks without running them; count down the latch after warmSearchCacheAndTimeIt returns
         // (= after the store ref is released in the finally block).
         final var capturedTasks = new CopyOnWriteArrayList<ActionListener<Releasable>>();
         final var warmCacheReturnedLatch = new CountDownLatch(1);
@@ -1469,10 +1463,10 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
         warmingService.setScheduleWarmingTaskInterceptor(capturedTasks::add);
         warmingService.setWarmCacheReturnedCallback(warmCacheReturnedLatch::countDown);
 
-        // Bootstrap the search shard: triggers warmCacheForSearchShardRecovery → warmCache.
+        // Bootstrap the search shard: triggers warmCacheForSearchShardRecovery → warmSearchCacheAndTimeIt.
         setReplicaCount(1, indexName);
 
-        // Wait for warmCache to return — at this point tasks are enqueued and the store ref is released.
+        // Wait for warmSearchCacheAndTimeIt to return — at this point tasks are enqueued and the store ref is released.
         safeAwait(warmCacheReturnedLatch);
         assertThat("expect at least one warming task to have been enqueued", capturedTasks.size(), greaterThan(0));
 
@@ -1523,7 +1517,6 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
             // Offline warming only happens on the internal replicated-files path, and the suite randomises it, so force it on. The
             // warming ratio defaults to zero, which would leave nothing for the byte-range warmer to warm.
             .put(STATELESS_SEARCH_USE_INTERNAL_FILES_REPLICATED_CONTENT.getKey(), true)
-            .put(SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_ENABLED_SETTING.getKey(), true)
             .put(DefaultWarmingRatioProviderFactory.SEARCH_RECOVERY_WARMING_RATIO_SETTING.getKey(), 1.0d)
             .put(disableIndexingDiskAndMemoryControllersNodeSettings())
             .build();
@@ -1548,7 +1541,7 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
         safeAwait(warmCacheReturnedLatch);
         assertTrue(
             "expect at least one offline byte-range warming task to have been enqueued, got " + capturedTasks,
-            capturedTasks.stream().anyMatch(task -> task instanceof SharedBlobCacheWarmingService.AbstractWarmer.WarmBlobByteRangeTask)
+            capturedTasks.stream().anyMatch(task -> task instanceof WarmSearchBlobByteRangeTask)
         );
 
         final var shardId = new ShardId(resolveIndex(indexName), 0);
@@ -1576,17 +1569,382 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
             )
         ).get();
 
-        // The requested cancellation does not complete the recovery itself: it is stuck waiting for warming. Releasing the warming
-        // tasks lets them see the cancellation and skip their work, and then the recovery has to notice the cancellation, instead of
-        // going on to start the shard with a partially warmed cache.
+        // The requested cancellation ends the recovery's wait on warming at once, so the recovery has to notice the cancellation and
+        // fail even though none of the held back warming tasks has run: it is not left waiting for warming to complete or time out.
+        try {
+            safeAwait(shardFailureReceived);
+            assertThat(searchShard.state(), equalTo(IndexShardState.CLOSED));
+        } finally {
+            warmingService.setScheduleWarmingTaskInterceptor(null);
+            warmingService.setAwaitWarmingForSearchRecovery(false);
+            for (var task : capturedTasks) {
+                task.onResponse(() -> {});
+            }
+        }
+    }
+
+    public void testEarlyEngineOpenDuringRelocationProcessesCommitNotificationsAndRefreshWhileOfflineWarmingBlocked() throws Exception {
+        assertEarlyEngineOpenProcessesCommitNotificationsAndRefreshWhileOfflineWarmingBlocked(true);
+    }
+
+    public void testEarlyEngineOpenDuringInitialRecoveryProcessesCommitNotificationsAndRefreshWhileOfflineWarmingBlocked()
+        throws Exception {
+        assertEarlyEngineOpenProcessesCommitNotificationsAndRefreshWhileOfflineWarmingBlocked(false);
+    }
+
+    private void assertEarlyEngineOpenProcessesCommitNotificationsAndRefreshWhileOfflineWarmingBlocked(boolean relocation)
+        throws Exception {
+        final var nodeSettings = Settings.builder()
+            .put(SharedBlobCacheService.SHARED_CACHE_SIZE_SETTING.getKey(), CACHE_SIZE.getStringRep())
+            .put(SharedBlobCacheService.SHARED_CACHE_REGION_SIZE_SETTING.getKey(), REGION_SIZE.getStringRep())
+            .put(SharedBlobCacheService.SHARED_CACHE_RANGE_SIZE_SETTING.getKey(), REGION_SIZE.getStringRep())
+            .put(STATELESS_SEARCH_USE_INTERNAL_FILES_REPLICATED_CONTENT.getKey(), true)
+            .put(SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_OPEN_ENGINE_DURING_WARMING_ENABLED_SETTING.getKey(), true)
+            .put(DefaultWarmingRatioProviderFactory.SEARCH_RECOVERY_WARMING_RATIO_SETTING.getKey(), 1.0d)
+            // Speed up search context keepalive checks so the relocated PIT context on sourceSearchNode reaps before teardown.
+            .put(SearchService.KEEPALIVE_INTERVAL_SETTING.getKey(), TimeValue.timeValueSeconds(1))
+            .put(disableIndexingDiskAndMemoryControllersNodeSettings())
+            .build();
+        startMasterAndIndexNode(nodeSettings);
+        final var sourceSearchNode = startSearchNode(nodeSettings);
+        ensureStableCluster(2);
+
+        final String indexName = randomIdentifier();
+        assertAcked(
+            prepareCreate(
+                indexName,
+                Settings.builder()
+                    .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 1)
+                    .put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 1)
+                    .put(IndexSettings.INDEX_REFRESH_INTERVAL_SETTING.getKey(), TimeValue.MINUS_ONE)
+            )
+        );
+        final int initialDocs = randomIntBetween(50, 100);
+        indexDocs(indexName, initialDocs);
+        flushAndRefresh(indexName);
+        ensureGreen(indexName);
+        BytesReference pitId = null;
+        if (relocation) {
+            // Open a PIT against the initial commit to verify PIT handoff still sees the original commit after early commits are applied.
+            assertHitCount(client(sourceSearchNode).prepareSearch(indexName).setSize(0), initialDocs);
+            pitId = safeGet(
+                client(sourceSearchNode).execute(
+                    TransportOpenPointInTimeAction.TYPE,
+                    new OpenPointInTimeRequest(indexName).keepAlive(TimeValue.timeValueMinutes(5))
+                )
+            ).getPointInTimeId();
+        }
+
+        final var targetSearchNode = startSearchNode(nodeSettings);
+        ensureStableCluster(3);
+
+        final var warmingServiceOnTargetNode = getSharedBlobCacheWarmingService(targetSearchNode);
+        final var offlineWarmingCompleted = new PlainActionFuture<CompletedWarmingDetails>();
+        warmingServiceOnTargetNode.holdSearchWarmingCompletion();
+        warmingServiceOnTargetNode.addWarmingCompletedListener(ActionListener.wrap(details -> {
+            if (details.type() == Type.SEARCH) {
+                offlineWarmingCompleted.onResponse(details);
+            }
+        }, offlineWarmingCompleted::onFailure));
+        try {
+            if (relocation) {
+                updateIndexSettings(Settings.builder().put("index.routing.allocation.exclude._name", sourceSearchNode), indexName);
+            } else {
+                setReplicaCount(2, indexName);
+            }
+
+            final var index = resolveIndex(indexName);
+            final var targetShardRef = new AtomicReference<IndexShard>();
+            assertBusy(() -> {
+                final var shard = findSearchShard(index, 0, targetSearchNode);
+                assertThat(shard.state(), equalTo(IndexShardState.RECOVERING));
+                getShardEngine(shard, SearchEngine.class);
+                targetShardRef.set(shard);
+            });
+
+            safeGet(offlineWarmingCompleted);
+
+            final IndexShard targetShard = targetShardRef.get();
+            final SearchEngine targetEngine = getShardEngine(targetShard, SearchEngine.class);
+            final SearchDirectory targetDirectory = SearchDirectory.unwrapDirectory(targetShard.store().directory());
+            final long generationBeforeCommits = targetDirectory.getCurrentCommit().generation();
+            final long checkpointBeforeCommits = targetEngine.getLastSyncedGlobalCheckpoint();
+
+            // searchReadyGate must stay closed to live queries while offline warming is still held.
+            final var searchReady = new PlainActionFuture<Void>();
+            targetShard.waitForSearchReady(searchReady);
+            assertFalse("searchReadyGate must stay closed during offline warming", searchReady.isDone());
+
+            // Index new docs and refresh/flush while target shard is STILL RECOVERING during offline warming.
+            // Use the admin client directly because ESIntegTestCase#refresh waits for relocations to finish first.
+            final int docsDuringWarming = randomIntBetween(20, 50);
+            indexDocs(indexName, docsDuringWarming);
+            safeGet(client().admin().indices().prepareRefresh(indexName).execute());
+            safeGet(client().admin().indices().prepareFlush(indexName).execute());
+
+            // Commit notifications and _refresh must have advanced the recovering SearchEngine without waiting on offline warming.
+            assertBusy(() -> {
+                assertThat(targetDirectory.getCurrentCommit().generation(), greaterThan(generationBeforeCommits));
+                assertThat(targetEngine.getLastSyncedGlobalCheckpoint(), greaterThan(checkpointBeforeCommits));
+            });
+            assertThat(targetShard.state(), equalTo(IndexShardState.RECOVERING));
+            assertFalse("searchReadyGate must still be closed before offline warming finishes", searchReady.isDone());
+            assertFalse(
+                "reshard warming must stay disabled during offline warming",
+                SearchEngineTestUtils.isReshardWarmingEnabled(targetEngine)
+            );
+
+            // Release offline warming and verify cutover completes cleanly: normal search sees all docs and, for relocation,
+            // the relocated PIT still sees only the original commit from before relocation.
+            warmingServiceOnTargetNode.releaseSearchWarmingCompletion();
+            ensureGreen(indexName);
+            safeGet(searchReady);
+            assertTrue(
+                "reshard warming must be enabled once recovery completes",
+                SearchEngineTestUtils.isReshardWarmingEnabled(targetEngine)
+            );
+            assertHitCount(
+                client(targetSearchNode).prepareSearch(indexName).setPreference("_local").setSize(0),
+                initialDocs + docsDuringWarming
+            );
+            if (pitId != null) {
+                assertResponse(
+                    client(targetSearchNode).prepareSearch().setPointInTime(new PointInTimeBuilder(pitId)).setSize(0),
+                    pitResp -> {
+                        assertHitCount(pitResp, initialDocs);
+                        safeGet(
+                            client(targetSearchNode).execute(
+                                TransportClosePointInTimeAction.TYPE,
+                                new ClosePointInTimeRequest(pitResp.pointInTimeId())
+                            )
+                        );
+                    }
+                );
+            }
+        } finally {
+            warmingServiceOnTargetNode.releaseSearchWarmingCompletion();
+        }
+    }
+
+    // TODO: remove once the setting is enabled by default
+    public void testOpenEngineDuringWarmingDisabledWaitsForOfflineWarming() {
+        final var nodeSettings = Settings.builder()
+            .put(SharedBlobCacheService.SHARED_CACHE_SIZE_SETTING.getKey(), CACHE_SIZE.getStringRep())
+            .put(SharedBlobCacheService.SHARED_CACHE_REGION_SIZE_SETTING.getKey(), REGION_SIZE.getStringRep())
+            .put(SharedBlobCacheService.SHARED_CACHE_RANGE_SIZE_SETTING.getKey(), REGION_SIZE.getStringRep())
+            .put(STATELESS_SEARCH_USE_INTERNAL_FILES_REPLICATED_CONTENT.getKey(), true)
+            .put(SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_OPEN_ENGINE_DURING_WARMING_ENABLED_SETTING.getKey(), false)
+            .put(DefaultWarmingRatioProviderFactory.SEARCH_RECOVERY_WARMING_RATIO_SETTING.getKey(), 1.0d)
+            .put(disableIndexingDiskAndMemoryControllersNodeSettings())
+            .build();
+        startMasterAndIndexNode(nodeSettings);
+        final var sourceSearchNode = startSearchNode(nodeSettings);
+        ensureStableCluster(2);
+
+        final String indexName = randomIdentifier();
+        createIndex(indexName, indexSettings(1, 1).build());
+        indexDocs(indexName, randomIntBetween(20, 50));
+        flushAndRefresh(indexName);
+        ensureGreen(indexName);
+
+        final var targetSearchNode = startSearchNode(nodeSettings);
+        ensureStableCluster(3);
+
+        final var warmingServiceOnTargetNode = getSharedBlobCacheWarmingService(targetSearchNode);
+        final var warmingEntered = new PlainActionFuture<CompletedWarmingDetails>();
+        warmingServiceOnTargetNode.holdSearchWarmingCompletion();
+        warmingServiceOnTargetNode.addWarmingCompletedListener(ActionListener.wrap(details -> {
+            if (details.type() == Type.SEARCH) {
+                warmingEntered.onResponse(details);
+            }
+        }, warmingEntered::onFailure));
+        try {
+            updateIndexSettings(Settings.builder().put("index.routing.allocation.exclude._name", sourceSearchNode), indexName);
+            safeGet(warmingEntered);
+
+            final var targetShard = findSearchShard(resolveIndex(indexName), 0, targetSearchNode);
+            assertThat(targetShard.state(), equalTo(IndexShardState.RECOVERING));
+            assertFalse(
+                "with open_engine_during_warming disabled, SearchEngine must not open before offline warming finishes",
+                targetShard.withEngineOrNull(Objects::nonNull)
+            );
+            assertThat(
+                "with open_engine_during_warming disabled, pendingOfflineWarmings must stay empty",
+                warmingServiceOnTargetNode.pendingOfflineWarmings,
+                anEmptyMap()
+            );
+
+            // With open_engine_during_warming disabled, waitForEngineOrClosedShard must also stay pending until postRecovery
+            // (i.e. not fire early before PIT handoff).
+            final var engineOpened = new AtomicBoolean(false);
+            targetShard.waitForEngineOrClosedShard(ActionListener.running(() -> engineOpened.set(true)));
+            final var handoffObserved = new CountDownLatch(1);
+            final var engineOpenedAtHandoff = new AtomicBoolean(true);
+            MockTransportService.getInstance(sourceSearchNode)
+                .addRequestHandlingBehavior(
+                    StatelessUnpromotableRelocationAction.TYPE.name() + "/start_handoff",
+                    (handler, request, channel, task) -> {
+                        engineOpenedAtHandoff.set(engineOpened.get());
+                        handoffObserved.countDown();
+                        handler.messageReceived(request, channel, task);
+                    }
+                );
+
+            warmingServiceOnTargetNode.releaseSearchWarmingCompletion();
+            ensureGreen(indexName);
+            safeAwait(handoffObserved);
+            assertFalse(
+                "with open_engine_during_warming disabled, waitForEngineOrClosedShard must not fire before PIT handoff",
+                engineOpenedAtHandoff.get()
+            );
+            assertTrue("waitForEngineOrClosedShard must fire once recovery completes", engineOpened.get());
+        } finally {
+            warmingServiceOnTargetNode.releaseSearchWarmingCompletion();
+        }
+    }
+
+    public void testEarlyEngineOpenDirectCancellationDuringOfflineWarmingFailsRecoveryCleanly() throws Exception {
+        final var nodeSettings = Settings.builder()
+            .put(SharedBlobCacheService.SHARED_CACHE_SIZE_SETTING.getKey(), CACHE_SIZE.getStringRep())
+            .put(SharedBlobCacheService.SHARED_CACHE_REGION_SIZE_SETTING.getKey(), REGION_SIZE.getStringRep())
+            .put(SharedBlobCacheService.SHARED_CACHE_RANGE_SIZE_SETTING.getKey(), REGION_SIZE.getStringRep())
+            .put(STATELESS_SEARCH_USE_INTERNAL_FILES_REPLICATED_CONTENT.getKey(), true)
+            .put(SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_OPEN_ENGINE_DURING_WARMING_ENABLED_SETTING.getKey(), true)
+            .put(DefaultWarmingRatioProviderFactory.SEARCH_RECOVERY_WARMING_RATIO_SETTING.getKey(), 1.0d)
+            .put(disableIndexingDiskAndMemoryControllersNodeSettings())
+            .build();
+        final var masterNode = startMasterAndIndexNode(nodeSettings);
+        startSearchNode(nodeSettings);
+        ensureStableCluster(2);
+
+        final String indexName = randomIdentifier();
+        createIndex(indexName, indexSettings(1, 1).build());
+        indexDocs(indexName, randomIntBetween(20, 50));
+        flushAndRefresh(indexName);
+        ensureGreen(indexName);
+
+        final var targetSearchNode = startSearchNode(nodeSettings);
+        ensureStableCluster(3);
+
+        final var warmingService = getSharedBlobCacheWarmingService(targetSearchNode);
+        warmingService.holdSearchWarmingCompletion();
+        try {
+            setReplicaCount(2, indexName);
+
+            final var index = resolveIndex(indexName);
+            final var shardId = new ShardId(index, 0);
+            final var targetShardRef = new AtomicReference<IndexShard>();
+            assertBusy(() -> {
+                final var shard = findSearchShard(index, 0, targetSearchNode);
+                assertThat(shard.state(), equalTo(IndexShardState.RECOVERING));
+                getShardEngine(shard, SearchEngine.class);
+                targetShardRef.set(shard);
+            });
+            final IndexShard targetShard = targetShardRef.get();
+
+            final var shardFailureReceived = new CountDownLatch(1);
+            MockTransportService.getInstance(masterNode)
+                .addRequestHandlingBehavior(ShardStateAction.SHARD_FAILED_ACTION_NAME, (handler, request, channel, task) -> {
+                    if (request instanceof FailedShardEntry failedShard
+                        && failedShard.getShardId().equals(shardId)
+                        && ExceptionsHelper.unwrap(failedShard.getFailure(), RecoveryCancelledException.class) != null) {
+                        shardFailureReceived.countDown();
+                    }
+                    handler.messageReceived(request, channel, task);
+                });
+
+            final var clusterService = internalCluster().getInstance(ClusterService.class, targetSearchNode);
+            safeGet(
+                client(targetSearchNode).execute(
+                    CancelRecoveriesAction.TYPE,
+                    new CancelRecoveriesAction.Request(
+                        clusterService.state().term(),
+                        clusterService.state().version(),
+                        List.of(new ShardRecoveryCancellation(shardId, targetShard.routingEntry().allocationId().getId(), true))
+                    )
+                )
+            );
+
+            warmingService.releaseSearchWarmingCompletion();
+
+            safeAwait(shardFailureReceived);
+            assertBusy(() -> {
+                assertThat(targetShard.state(), equalTo(IndexShardState.CLOSED));
+                assertFalse(warmingService.pendingOfflineWarmings.containsKey(targetShard));
+            });
+        } finally {
+            warmingService.releaseSearchWarmingCompletion();
+        }
+    }
+
+    /// A search shard that is closed while its recovery waits on offline warming releases its shard lock at once, without waiting for the
+    /// warming to drain.
+    public void testShardLockIsReleasedWithoutWaitingForWarmingToDrainOnceShardIsClosed() throws Exception {
+        startMasterOnlyNode();
+
+        final Settings nodeSettings = Settings.builder()
+            .put(SharedBlobCacheService.SHARED_CACHE_SIZE_SETTING.getKey(), CACHE_SIZE.getStringRep())
+            .put(SharedBlobCacheService.SHARED_CACHE_REGION_SIZE_SETTING.getKey(), REGION_SIZE.getStringRep())
+            .put(SharedBlobCacheService.SHARED_CACHE_RANGE_SIZE_SETTING.getKey(), REGION_SIZE.getStringRep())
+            // Offline warming only happens on the internal replicated-files path, and the suite randomises it, so force it on. The
+            // warming ratio defaults to zero, which would leave nothing for the byte-range warmer to warm.
+            .put(STATELESS_SEARCH_USE_INTERNAL_FILES_REPLICATED_CONTENT.getKey(), true)
+            .put(DefaultWarmingRatioProviderFactory.SEARCH_RECOVERY_WARMING_RATIO_SETTING.getKey(), 1.0d)
+            .put(disableIndexingDiskAndMemoryControllersNodeSettings())
+            .build();
+        startIndexNode(nodeSettings);
+        final String searchNode = startSearchNode(nodeSettings);
+        ensureStableCluster(3);
+
+        final String indexName = randomIdentifier();
+        createIndex(indexName, indexSettings(1, 0).build());
+        indexDocs(indexName, randomIntBetween(1, 100));
+        refresh(indexName);
+
+        // Hold the offline warming tasks back so that the recovery stays blocked waiting for warming, and make sure it does wait.
+        final var capturedTasks = new CopyOnWriteArrayList<ActionListener<Releasable>>();
+        final var warmCacheReturnedLatch = new CountDownLatch(1);
+        final var warmingService = getSharedBlobCacheWarmingService(searchNode);
+        warmingService.setAwaitWarmingForSearchRecovery(true);
+        warmingService.setScheduleWarmingTaskInterceptor(capturedTasks::add);
+        warmingService.setWarmCacheReturnedCallback(warmCacheReturnedLatch::countDown);
+
+        setReplicaCount(1, indexName);
+        safeAwait(warmCacheReturnedLatch);
+        assertTrue(
+            "expect at least one offline byte-range warming task to have been enqueued, got " + capturedTasks,
+            capturedTasks.stream().anyMatch(task -> task instanceof WarmSearchBlobByteRangeTask)
+        );
+
+        final var searchShard = findSearchShard(indexName);
+        final var store = searchShard.store();
+        assertThat(searchShard.state(), equalTo(IndexShardState.RECOVERING));
+        assertTrue("the shard is expected to hold its lock while it recovers", isShardLocked(searchNode, indexName));
+
+        // Remove the copy while its recovery waits on the warming. The warming tasks are still held back, yet the recovery lets go of the
+        // store, and with it of the shard lock: taking the lock waits until it is released, and fails if that takes too long.
+        setReplicaCount(0, indexName);
+        internalCluster().getInstance(NodeEnvironment.class, searchNode)
+            .shardLock(searchShard.shardId(), "test: the shard lock is released", TimeUnit.SECONDS.toMillis(30))
+            .close();
+        assertThat(searchShard.state(), equalTo(IndexShardState.CLOSED));
+        assertTrue(store.isClosing());
+        assertFalse("the recovery must not keep a reference to the store", store.hasReferences());
+
+        // The tasks that were held back can still be let go afterwards: the store is closed, so they skip their work.
         warmingService.setScheduleWarmingTaskInterceptor(null);
-        warmingService.setAwaitWarmingForSearchRecovery(false);
         for (var task : capturedTasks) {
             task.onResponse(() -> {});
         }
+    }
 
-        safeAwait(shardFailureReceived);
-        assertThat(searchShard.state(), equalTo(IndexShardState.CLOSED));
+    /// Whether the node holds the lock of shard 0 of the index. The shard ids that the node environment returns carry no valid index UUID,
+    /// so the shard is matched on the index name.
+    private static boolean isShardLocked(String node, String indexName) {
+        return internalCluster().getInstance(NodeEnvironment.class, node)
+            .lockedShards()
+            .stream()
+            .anyMatch(shardId -> shardId.getIndexName().equals(indexName) && shardId.id() == 0);
     }
 
     public void testRelocateIndexingShardWithMultipleBlobsPrewarmsRegionZero() throws Exception {
@@ -2079,379 +2437,6 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
                     awaitPendingFill,
                     listener
                 );
-            }
-        }
-    }
-
-    /** A {@link TimeoutEvaluation} is recorded for every {@code searchRecoveryTimeout} call: the initial plan and each re-evaluation. */
-    private static class RecordingSearchRecoveryTimeoutCalculationService extends SearchRecoveryTimeoutCalculationService {
-
-        private final List<TimeoutEvaluation> evaluations = new CopyOnWriteArrayList<>();
-
-        RecordingSearchRecoveryTimeoutCalculationService(
-            StatelessSharedBlobCacheService cacheService,
-            ThreadPool threadPool,
-            ClusterSettings clusterSettings,
-            Settings nodeSettings,
-            ByteSizeValue maxHeap
-        ) {
-            super(cacheService, threadPool, clusterSettings, nodeSettings, maxHeap, TelemetryProvider.NOOP);
-        }
-
-        @Override
-        public SearchRecoveryTimeout searchRecoveryTimeout(
-            ClusterState state,
-            IndexShard indexShard,
-            long bytesToWarm,
-            @Nullable SearchRecoveryTimeout previous,
-            SourceShardWarmingInfo sourceShardWarmingInfo
-        ) {
-            final var plan = super.searchRecoveryTimeout(state, indexShard, bytesToWarm, previous, sourceShardWarmingInfo);
-            evaluations.add(
-                new TimeoutEvaluation(
-                    indexShard.shardId(),
-                    bytesToWarm,
-                    plan,
-                    sourceShardWarmingInfo.get(sourceShardWarmingInfo.shutdownSignalTimestamp()).orElse(null)
-                )
-            );
-            return plan;
-        }
-    }
-
-    /**
-     * A single {@link SearchRecoveryTimeoutCalculationService#searchRecoveryTimeout} call, tagged with the shard, data volume and the
-     * source's shard warming info as it was when the plan was computed ({@code null} if none had arrived).
-     */
-    private record TimeoutEvaluation(
-        ShardId shardId,
-        long totalBytesToWarm,
-        SearchRecoveryTimeout plan,
-        @Nullable SourceShardWarmingInfo.WarmingInfo sourceShardWarmingInfo
-    ) {}
-
-    /**
-     * The details of the warming that just completed
-     */
-    private record CompletedWarmingDetails(Type type, StatelessCompoundCommit commit) {}
-
-    /**
-     * Test subclass of {@link SharedBlobCacheWarmingService} that exposes listener-based hooks for observing warming start and
-     * completion. By default this subclass mirrors production's async semantics: {@link #warmCache} and {@link #warmCacheMerge}
-     * do not await warming, and callers that pass {@link ActionListener#noop()} (e.g. the fire-and-forget branch of
-     * {@code warmCacheForSearchShardRecovery}) are not converted into blocking calls. Tests that need "warming done" as a
-     * precondition must explicitly await via {@link #addWarmingCompletedListener} or {@link #addMergeWarmingCompletedListener}.
-     *
-     * <p>Specific recovery paths can be opted into await-warming semantics via {@link #setAwaitWarmingForSearchRecovery(boolean)}
-     * and {@link #setAwaitWarmingForIndexingRecovery(boolean)}. Both ensure that any registered {@code warmingCompletedListeners}
-     * fire before recovery resumes, which lets tests install an object-store ban before the engine opens. They differ in how:
-     * <ul>
-     *   <li>{@link #warmCacheForShardRecoveryOrUnhollowing} (indexing) blocks the calling thread until warming completes, because
-     *   in production the recovery thread immediately reads {@code segments_N} after kicking off fire-and-forget warming.</li>
-     *   <li>{@link #warmCacheForSearchShardRecovery} (search) does not block the caller. It routes warming through
-     *   {@link #warmCache} so {@code resumeRecoveryListener} is invoked only after warming (and any
-     *   {@code warmingCompletedListeners}) have completed, deferring the resume step rather than blocking the caller.</li>
-     * </ul>
-     */
-    private static class ObservableSharedBlobCacheWarmingService extends SharedBlobCacheWarmingService {
-
-        private final ThreadPool threadPool;
-        private final CopyOnWriteArrayList<ActionListener<Void>> mergeWarmingCompleteListeners = new CopyOnWriteArrayList<>();
-        private final CopyOnWriteArrayList<ActionListener<CompletedWarmingDetails>> warmingCompletedListeners =
-            new CopyOnWriteArrayList<>();
-        private final CopyOnWriteArrayList<Consumer<Type>> beforeWarmingStartsListeners = new CopyOnWriteArrayList<>();
-
-        private final CopyOnWriteArrayList<Set<BccBlob>> bccHeaderReadWarmedBlobs = new CopyOnWriteArrayList<>();
-
-        private volatile boolean awaitWarmingForSearchRecovery = false;
-        private volatile boolean awaitWarmingForIndexingRecovery = false;
-        private volatile CountDownLatch sourceWarmingInfoBarrier;
-
-        private final RecordingSearchRecoveryTimeoutCalculationService recordingTimeoutCalculationService;
-
-        /** Non-null while the completion signal of search recovery warming is withheld from the timeout race. */
-        private final AtomicReference<SubscribableListener<Void>> searchWarmingCompletionGate = new AtomicReference<>();
-
-        /** When set, captures warming tasks instead of scheduling them. */
-        private volatile Consumer<ActionListener<Releasable>> scheduleWarmingTaskInterceptor = null;
-
-        /** Fired synchronously after each {@code warmCache} call returns (i.e. after the store ref is released). */
-        private volatile Runnable warmCacheReturnedCallback = null;
-
-        void setScheduleWarmingTaskInterceptor(Consumer<ActionListener<Releasable>> interceptor) {
-            this.scheduleWarmingTaskInterceptor = interceptor;
-        }
-
-        void setWarmCacheReturnedCallback(Runnable callback) {
-            this.warmCacheReturnedCallback = callback;
-        }
-
-        ObservableSharedBlobCacheWarmingService(
-            StatelessSharedBlobCacheService cacheService,
-            ThreadPool threadPool,
-            TelemetryProvider telemetryProvider,
-            ClusterSettings clusterSettings,
-            RecordingSearchRecoveryTimeoutCalculationService searchRecoveryTimeoutCalculationService
-        ) {
-            super(cacheService, threadPool, telemetryProvider, clusterSettings, searchRecoveryTimeoutCalculationService);
-            this.threadPool = threadPool;
-            this.recordingTimeoutCalculationService = searchRecoveryTimeoutCalculationService;
-        }
-
-        /** The blobs whose region 0 was prewarmed before reading BCC headers, one entry per prewarm. */
-        List<Set<BccBlob>> bccHeaderReadWarmedBlobs() {
-            return List.copyOf(bccHeaderReadWarmedBlobs);
-        }
-
-        @Override
-        public void warmCacheForBCCHeadersRead(
-            IndexShard indexShard,
-            BlobStoreCacheDirectory directory,
-            Set<BccBlob> lastCommitBlobs,
-            ActionListener<Void> listener
-        ) {
-            bccHeaderReadWarmedBlobs.add(lastCommitBlobs);
-            super.warmCacheForBCCHeadersRead(indexShard, directory, lastCommitBlobs, listener);
-        }
-
-        void setAwaitWarmingForSearchRecovery(boolean await) {
-            this.awaitWarmingForSearchRecovery = await;
-        }
-
-        void setAwaitWarmingForIndexingRecovery(boolean await) {
-            this.awaitWarmingForIndexingRecovery = await;
-        }
-
-        List<TimeoutEvaluation> searchRecoveryTimeoutEvaluations() {
-            return List.copyOf(recordingTimeoutCalculationService.evaluations);
-        }
-
-        /**
-         * Withholds the completion signal of search recovery warming so that the timeout side of the race in
-         * {@link #searchRecoveryWarmingListener} wins deterministically, without having to slow warming down. Warming itself still runs
-         * for real; only the notification that it finished is deferred until {@link #releaseSearchWarmingCompletion()}.
-         */
-        void holdSearchWarmingCompletion() {
-            assertTrue(searchWarmingCompletionGate.compareAndSet(null, new SubscribableListener<>()));
-        }
-
-        /** Idempotent, so tests can also release the gate from a {@code finally} block. */
-        void releaseSearchWarmingCompletion() {
-            final var gate = searchWarmingCompletionGate.getAndSet(null);
-            if (gate != null) {
-                gate.onResponse(null);
-            }
-        }
-
-        @Override
-        protected void warmCacheAndTimeIt(
-            Type type,
-            IndexShard indexShard,
-            StatelessCompoundCommit commit,
-            BlobStoreCacheDirectory directory,
-            WarmingRatioProvider warmingRatioProvider,
-            @Nullable Map<BccBlob, WarmTarget> endTargetsToWarm,
-            boolean preWarmForIdLookup,
-            ActionListener<Void> listener
-        ) {
-            final var gate = searchWarmingCompletionGate.get();
-            final var effectiveListener = gate != null && type == Type.SEARCH && endTargetsToWarm != null ? new ActionListener<Void>() {
-                @Override
-                public void onResponse(Void unused) {
-                    gate.addListener(listener);
-                }
-
-                @Override
-                public void onFailure(Exception e) {
-                    // warming is not expected to fail here; propagate at once so a test fails fast rather than hanging on the gate
-                    listener.onFailure(e);
-                }
-            } : listener;
-            super.warmCacheAndTimeIt(
-                type,
-                indexShard,
-                commit,
-                directory,
-                warmingRatioProvider,
-                endTargetsToWarm,
-                preWarmForIdLookup,
-                effectiveListener
-            );
-        }
-
-        @Override
-        public void warmCacheForSearchShardRecovery(
-            Supplier<ClusterState> clusterStateSupplier,
-            IndexShard indexShard,
-            StatelessCompoundCommit commit,
-            BlobStoreCacheDirectory directory,
-            WarmingRatioProvider warmingRatioProvider,
-            @Nullable Map<BccBlob, WarmTarget> endTargetsToWarm,
-            SourceShardWarmingInfo sourceShardWarmingInfo,
-            ActionListener<Void> resumeRecoveryListener
-        ) {
-            final var barrier = sourceWarmingInfoBarrier;
-            if (barrier != null && sourceShardWarmingInfo.isRequested()) {
-                // Forked so waiting never blocks the thread delivering the warming info.
-                threadPool.generic().execute(() -> {
-                    try {
-                        final boolean ready = waitUntil(sourceShardWarmingInfo::isDone);
-                        barrier.countDown();
-                        assertTrue("timed out waiting for source shard warming info for " + indexShard.shardId(), ready);
-                        safeAwait(barrier);
-                    } catch (Throwable t) {
-                        resumeRecoveryListener.onResponse(null);
-                        throw t;
-                    }
-                    super.warmCacheForSearchShardRecovery(
-                        clusterStateSupplier,
-                        indexShard,
-                        commit,
-                        directory,
-                        warmingRatioProvider,
-                        endTargetsToWarm,
-                        sourceShardWarmingInfo,
-                        resumeRecoveryListener
-                    );
-                });
-                return;
-            }
-            if (awaitWarmingForSearchRecovery) {
-                // warmCache routes through ObservableSharedBlobCacheWarmingService.warmCache, which fires
-                // warmingCompletedListeners before the original listener, so the object-store block callback
-                // registered via addWarmingCompletedListener fires before resumeRecoveryListener completes.
-                warmCache(
-                    Type.SEARCH,
-                    indexShard,
-                    commit,
-                    directory,
-                    warmingRatioProvider,
-                    endTargetsToWarm,
-                    false,
-                    searchRecoveryWarmingListener(
-                        new SearchRecoveryTimeout(TimeValue.timeValueMinutes(1), TimeoutContext.RESHARD_SPLIT_TARGET),
-                        clusterStateSupplier,
-                        indexShard,
-                        directory,
-                        totalBytesToWarm(endTargetsToWarm),
-                        resumeRecoveryListener
-                    )
-                );
-            } else {
-                super.warmCacheForSearchShardRecovery(
-                    clusterStateSupplier,
-                    indexShard,
-                    commit,
-                    directory,
-                    warmingRatioProvider,
-                    endTargetsToWarm,
-                    sourceShardWarmingInfo,
-                    resumeRecoveryListener
-                );
-            }
-        }
-
-        @Override
-        public void warmCacheForShardRecoveryOrUnhollowing(
-            Type type,
-            IndexShard indexShard,
-            StatelessCompoundCommit commit,
-            BlobStoreCacheDirectory directory,
-            boolean preWarmForIdLookup,
-            ActionListener<Void> listener
-        ) {
-            if (awaitWarmingForIndexingRecovery) {
-                final var latch = new CountDownLatch(1);
-                super.warmCacheForShardRecoveryOrUnhollowing(
-                    type,
-                    indexShard,
-                    commit,
-                    directory,
-                    preWarmForIdLookup,
-                    ActionListener.runBefore(listener, latch::countDown)
-                );
-                safeAwait(latch);
-            } else {
-                super.warmCacheForShardRecoveryOrUnhollowing(type, indexShard, commit, directory, preWarmForIdLookup, listener);
-            }
-        }
-
-        /**
-         * These aren't {@link ActionListener}s because they never fail, and are called repeatedly
-         */
-        void addBeforeWarmingStartsListener(Consumer<Type> actionListener) {
-            beforeWarmingStartsListeners.add(actionListener);
-        }
-
-        void addMergeWarmingCompletedListener(ActionListener<Void> listener) {
-            mergeWarmingCompleteListeners.add(listener);
-        }
-
-        void addWarmingCompletedListener(ActionListener<CompletedWarmingDetails> listener) {
-            warmingCompletedListeners.add(listener);
-        }
-
-        @Override
-        protected void warmCacheMerge(
-            String mergeId,
-            ShardId shardId,
-            Store store,
-            List<SegmentCommitInfo> segmentsToMerge,
-            Function<String, BlobLocation> blobLocationResolver,
-            BooleanSupplier mergeCancelled,
-            ActionListener<Void> listener
-        ) {
-            var wrappedListener = new SubscribableListener<Void>();
-            for (ActionListener<Void> voidActionListener : mergeWarmingCompleteListeners) {
-                wrappedListener.addListener(voidActionListener);
-            }
-            wrappedListener.addListener(listener); // completed last
-            super.warmCacheMerge(mergeId, shardId, store, segmentsToMerge, blobLocationResolver, mergeCancelled, wrappedListener);
-        }
-
-        @Override
-        protected void scheduleWarmingTask(AbstractWarmingTask task) {
-            var interceptor = scheduleWarmingTaskInterceptor;
-            if (interceptor != null) {
-                interceptor.accept(task);
-            } else {
-                super.scheduleWarmingTask(task);
-            }
-        }
-
-        @Override
-        protected void warmCache(
-            Type type,
-            IndexShard indexShard,
-            StatelessCompoundCommit commit,
-            BlobStoreCacheDirectory directory,
-            WarmingRatioProvider warmingRatioProvider,
-            @Nullable Map<BccBlob, WarmTarget> endTargetsToWarm,
-            boolean preWarmForIdLookup,
-            ActionListener<Void> listener
-        ) {
-            var wrappedListener = new SubscribableListener<Void>();
-            CompletedWarmingDetails results = new CompletedWarmingDetails(type, commit);
-            for (ActionListener<CompletedWarmingDetails> voidActionListener : warmingCompletedListeners) {
-                wrappedListener.addListener(voidActionListener.map(nothing -> results));
-            }
-            wrappedListener.addListener(listener); // completed last
-            for (Consumer<Type> beforeWarmingStartsListener : beforeWarmingStartsListeners) {
-                beforeWarmingStartsListener.accept(type);
-            }
-            super.warmCache(
-                type,
-                indexShard,
-                commit,
-                directory,
-                warmingRatioProvider,
-                endTargetsToWarm,
-                preWarmForIdLookup,
-                wrappedListener
-            );
-            var callback = warmCacheReturnedCallback;
-            if (callback != null) {
-                callback.run();
             }
         }
     }

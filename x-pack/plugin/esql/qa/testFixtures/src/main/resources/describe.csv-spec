@@ -2,6 +2,7 @@
 
 describeRoles
 required_capability: describe_command
+skip_columnar: describe reports dimension and metric roles only for time_series indices
 
 // tag::describeRoles[]
 FROM k8s
@@ -45,6 +46,7 @@ network.total_cost      | counter             | usd
 
 describeRolesSummary
 required_capability: describe_command
+skip_columnar: describe reports dimension and metric roles only for time_series indices
 
 // tag::describeRolesSummary[]
 FROM k8s
@@ -86,6 +88,38 @@ pay          | integer      | salary        | renamed        | numeric
 first_name   | keyword      | first_name    | mapped         | attribute
 bonus        | integer      | null          | computed       | null
 // end::describeLineage-result[]
+;
+
+describeConflictingTypes
+required_capability: column_metadata_describe_original_types
+required_capability: union_types
+
+FROM sample_data, sample_data_str
+| DESCRIBE
+| KEEP name, type, origin, original_types, suggested_cast
+| SORT name
+;
+
+name:keyword   | type:keyword | origin:keyword | original_types:keyword | suggested_cast:keyword
+@timestamp     | date         | mapped         | null                   | null
+client_ip      | unsupported  | mapped         | [ip, keyword]          | keyword
+event_duration | long         | mapped         | null                   | null
+message        | keyword      | mapped         | null                   | null
+;
+
+describePartiallyMappedFieldHasNoOriginalTypes
+required_capability: column_metadata_describe_original_types
+required_capability: optional_fields_unmapped_load_null_fallback
+
+SET unmapped_fields="load"\;
+FROM colors, colors_unmapped
+| DESCRIBE
+| WHERE name == "rgb_vector"
+| KEEP name, type, original_types, suggested_cast
+;
+
+name:keyword | type:keyword | original_types:keyword | suggested_cast:keyword
+rgb_vector   | dense_vector | null                   | null
 ;
 
 describeAfterStats
@@ -406,4 +440,20 @@ fields:long | role:keyword | metric_type:keyword
 2           | other        | null
 1           | text         | null
 1           | time         | null
+;
+
+describeImplicitTimeSeriesGrouping
+required_capability: describe_command
+required_capability: metrics_group_by_all
+required_capability: describe_approximation_columns
+
+TS k8s
+| STATS avg = AVG_OVER_TIME(network.cost)
+| DESCRIBE
+| KEEP name, type, origin
+;
+
+name:keyword | type:keyword | origin:keyword
+avg          | double       | computed
+_timeseries  | keyword      | computed
 ;

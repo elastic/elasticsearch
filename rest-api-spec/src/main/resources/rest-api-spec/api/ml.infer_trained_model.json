@@ -1,7 +1,7 @@
 {
   "ml.infer_trained_model": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-ml-infer-trained-model",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-ml-infer-trained-model",
       "description": "Evaluate a trained model"
     },
     "stability": "stable",

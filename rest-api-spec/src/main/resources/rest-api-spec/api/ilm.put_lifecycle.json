@@ -1,7 +1,7 @@
 {
   "ilm.put_lifecycle": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-ilm-put-lifecycle",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-ilm-put-lifecycle",
       "description": "Create or update a lifecycle policy"
     },
     "stability": "stable",

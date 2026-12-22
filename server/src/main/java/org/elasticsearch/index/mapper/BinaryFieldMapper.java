@@ -394,7 +394,7 @@ public class BinaryFieldMapper extends FieldMapper {
      * Only single-valued doc values are mapped in batch: they hold the raw bytes, so the source column is indexed as it is.
      */
     @Override
-    protected boolean doSupportsColumnarParse(IndexSettings indexSettings, Set<String> relativeKeys) {
+    protected boolean doSupportsColumnarParse(IndexSettings indexSettings, Set<SubFieldPath> relativePaths) {
         return fieldType().columnarFormat() == BinaryDocValuesFormat.PLAIN
             && docValues.onFailure() != DocValuesParameter.Values.OnFailure.IGNORE;
     }

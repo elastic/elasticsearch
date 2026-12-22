@@ -44,7 +44,6 @@ import java.util.stream.IntStream;
 
 import static java.util.Collections.emptyMap;
 import static org.hamcrest.Matchers.equalTo;
-import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.sameInstance;
 
@@ -627,24 +626,6 @@ public class ExpandSearchPhaseTests extends ESTestCase {
         assertThat(breaker.getUsed(), equalTo(0L));
     }
 
-    public void testChargedHitsChargeUnchargedInnerHitsWithoutBreaking() {
-        // The inner hits go over the limit, but the inner multi-search has already admitted them, so they must not trip.
-        CircuitBreaker breaker = FetchSearchPhaseTests.requestBreaker("2kb");
-        MockSearchPhaseContext context = new MockSearchPhaseContext(1, breaker);
-        long outerBytes = 1024L;
-        try {
-            runExpand(context, chargedOuterSections(breaker, outerBytes, 1), List.of(ExpandSearchPhaseTests::unchargedInnerItem));
-            context.assertNoFailure();
-            SearchHit innerHit = context.searchResponse.get().getHits().getAt(0).getInnerHits().get("inner").getAt(0);
-            assertThat(breaker.getUsed(), equalTo(outerBytes + innerHit.ramBytesUsed()));
-            assertThat(breaker.getUsed(), greaterThan(breaker.getLimit()));
-        } finally {
-            context.results.close();
-            releaseResponse(context);
-        }
-        assertThat(breaker.getUsed(), equalTo(0L));
-    }
-
     public void testInnerFailureReleasesTakenOverCharges() {
         CircuitBreaker breaker = FetchSearchPhaseTests.requestBreaker("1gb");
         MockSearchPhaseContext context = new MockSearchPhaseContext(1, breaker);
@@ -682,7 +663,8 @@ public class ExpandSearchPhaseTests extends ESTestCase {
     }
 
     public void testUnchargedHitsLeaveInnerSearchCharges() {
-        // Uncharged outer hits have no charge to keep whole, so the inner responses release their own charges.
+        // Not reachable in production, since the fetch phase charges every hit the outer response returns. Uncharged outer hits have no
+        // charge to keep whole, so the inner responses release their own charges.
         CircuitBreaker breaker = FetchSearchPhaseTests.requestBreaker("1gb");
         MockSearchPhaseContext context = new MockSearchPhaseContext(1, breaker);
         try {

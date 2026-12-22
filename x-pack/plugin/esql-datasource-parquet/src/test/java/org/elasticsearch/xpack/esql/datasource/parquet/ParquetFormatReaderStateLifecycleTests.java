@@ -13,8 +13,14 @@ import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.core.expression.Literal;
+import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
+import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.spi.Configured;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
+import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
@@ -47,6 +53,7 @@ public class ParquetFormatReaderStateLifecycleTests extends ESTestCase {
      */
     private static final Set<String> IMMUTABLE_OR_CONFIG_FIELDS = Set.of(
         "parsedFooters",
+        "splitRanges",
         "footerBytes",
         "maxFooterReadBytes",
         "schemaMaxFields",
@@ -55,11 +62,14 @@ public class ParquetFormatReaderStateLifecycleTests extends ESTestCase {
         "blockFactory",
         "pushedFilter",
         "pushedExpressions",
+        "pruningExpressions",
         "forceBaselinePath",
+        "skipFilterLevelUsefulness",
         "optimizedReader",
         "dynamicThreshold",
         "declaredDateFormats",
         "declaredTypeColumns",
+        "expansion",
         "codecFactory",
         "heapBufferPool"
     );
@@ -80,6 +90,8 @@ public class ParquetFormatReaderStateLifecycleTests extends ESTestCase {
 
     private static final Map<String, WitherLifecycle> WITHER_LIFECYCLE = Map.ofEntries(
         Map.entry("withPushedFilter", WitherLifecycle.CREATES_COPY),
+        Map.entry("withPruningConditions", WitherLifecycle.CREATES_COPY),
+        Map.entry("withExpansion", WitherLifecycle.CREATES_COPY),
         Map.entry("withDynamicThreshold", WitherLifecycle.CREATES_COPY),
         Map.entry("withDeclaredDateFormats", WitherLifecycle.CREATES_COPY),
         Map.entry("withDeclaredTypeColumns", WitherLifecycle.CREATES_COPY),
@@ -197,6 +209,11 @@ public class ParquetFormatReaderStateLifecycleTests extends ESTestCase {
                             fieldOf(product, "parsedFooters")
                         );
                         assertSame(
+                            "split range cache stays the node instance",
+                            fieldOf(receiver, "splitRanges"),
+                            fieldOf(product, "splitRanges")
+                        );
+                        assertSame(
                             "I/O watermark stays the node instance",
                             fieldOf(receiver, "ioWatermark"),
                             fieldOf(product, "ioWatermark")
@@ -210,6 +227,29 @@ public class ParquetFormatReaderStateLifecycleTests extends ESTestCase {
                 }
             }
         }
+    }
+
+    public void testExpansionOfNoColumnOrOfTwo() {
+        ParquetFormatReader receiver = new ParquetFormatReader(BLOCK_FACTORY);
+        assertSame(receiver, receiver.withExpansion(List.of()));
+        // An empty list replaces an earlier call, as the interface says.
+        assertFalse(receiver.withExpansion(List.of(items())).withExpansion(List.of()).isExpanded("items"));
+        Exception e = expectThrows(IllegalArgumentException.class, () -> receiver.withExpansion(List.of(items(), items())));
+        assertEquals("cannot expand [items, items]: only one column can be expanded", e.getMessage());
+    }
+
+    public void testExpansionCopyCarriesTheRequest() throws Exception {
+        ParquetFormatReader receiver = new ParquetFormatReader(BLOCK_FACTORY);
+        ParquetFormatReader copy = receiver.withExpansion(List.of(items()));
+        assertTrue(copy.isExpanded("items"));
+        assertFalse(receiver.isExpanded("items"));
+        for (String field : List.of("footerBytes", "parsedFooters", "splitRanges", "ioWatermark", "heapBufferPool")) {
+            assertSame("[" + field + "] stays the node instance", fieldOf(receiver, field), fieldOf(copy, field));
+        }
+    }
+
+    private static DatasetField items() {
+        return DatasetField.list("items", true, DatasetField.struct("e", true, Map.of()));
     }
 
     private static List<Method> witherMethods() {
@@ -245,6 +285,15 @@ public class ParquetFormatReaderStateLifecycleTests extends ESTestCase {
         return switch (wither) {
             // FilterCompat.NOOP is a FilterCompat.Filter instance; passes the instanceof branch and always creates a copy.
             case "withPushedFilter" -> new Object[] { FilterCompat.NOOP };
+            case "withExpansion" -> new Object[] { List.of(items()) };
+            case "withPruningConditions" -> new Object[] {
+                List.of(
+                    new Equals(
+                        Source.EMPTY,
+                        new ReferenceAttribute(Source.EMPTY, "x", DataType.INTEGER),
+                        new Literal(Source.EMPTY, 1, DataType.INTEGER)
+                    )
+                ) };
             // null is accepted by withDynamicThreshold and always produces a copy (no identity shortcut).
             case "withDynamicThreshold" -> new Object[] { null };
             case "withDeclaredDateFormats" -> new Object[] { Map.of("x", "yyyy-MM-dd") };

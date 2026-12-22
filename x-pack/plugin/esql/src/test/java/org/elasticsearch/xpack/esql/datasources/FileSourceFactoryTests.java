@@ -7,8 +7,13 @@
 
 package org.elasticsearch.xpack.esql.datasources;
 
+import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.TransportVersion;
+import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
+import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.compute.data.BlockFactory;
@@ -20,27 +25,44 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
+import org.elasticsearch.xpack.esql.core.expression.Expression;
+import org.elasticsearch.xpack.esql.core.expression.ExternalMetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.Literal;
+import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
+import org.elasticsearch.xpack.esql.core.expression.NameId;
+import org.elasticsearch.xpack.esql.core.expression.Nullability;
+import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalSourceCacheSettings;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.AdmissionTracker;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
+import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.FileDataSourceValidator;
+import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
+import org.elasticsearch.xpack.esql.datasources.spi.ListingResume;
 import org.elasticsearch.xpack.esql.datasources.spi.NoConfigFormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.PassThroughRowPositionStrategy;
 import org.elasticsearch.xpack.esql.datasources.spi.RowPositionStrategy;
+import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceOperatorContext;
+import org.elasticsearch.xpack.esql.datasources.spi.SplitDiscoveryContext;
+import org.elasticsearch.xpack.esql.datasources.spi.SplitDiscoveryResult;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageChildren;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageProvider;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageProviderFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.StripeColumnScope;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.Count;
+import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
 
 import java.io.InputStream;
 import java.time.Instant;
@@ -48,7 +70,14 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
+import java.util.Set;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+
+import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
+import static org.hamcrest.Matchers.hasItem;
 
 /**
  * Regression tests for the wiring inside {@link FileSourceFactory#operatorFactory()}.
@@ -222,6 +251,154 @@ public class FileSourceFactoryTests extends ESTestCase {
         assertEquals("the cache on carries the configured scope", StripeColumnScope.COUNT, on.statsColumnScope());
     }
 
+    /**
+     * The planner hands a LIMIT pushed with a filter to the operator factory as a row limit plus a pushed filter; the
+     * factory built from that context must open splits through the filtered-LIMIT reader ramp, starting at the readers
+     * the planner asked for. Without the pushed filter the same LIMIT bounds the scan and does not ramp.
+     */
+    public void testPushedFilterLimitBuildsARampingFactory() {
+        Settings settings = Settings.EMPTY;
+        FormatReader reader = new StubFormatReader("test-csv", ".csv", new AtomicReference<>());
+        FormatReaderRegistry formatRegistry = new FormatReaderRegistry(new DecompressionCodecRegistry());
+        formatRegistry.registerLazy("test-csv", (s, bf) -> reader, settings, null);
+        formatRegistry.registerExtension(".csv", "test-csv");
+        StorageProviderRegistry storageRegistry = new StorageProviderRegistry(settings);
+        storageRegistry.registerFactory("s3", StorageProviderFactory.noConfigKeys(StubStorageProvider::new));
+        FileSourceFactory factory = new FileSourceFactory(
+            storageRegistry,
+            formatRegistry,
+            new DecompressionCodecRegistry(),
+            settings,
+            null,
+            null,
+            null,
+            null,
+            AdmissionTracker.NOOP,
+            () -> false
+        );
+
+        for (boolean filterPushed : new boolean[] { true, false }) {
+            SourceOperatorContext context = SourceOperatorContext.builder()
+                .sourceType("file")
+                .path(StoragePath.of("s3://bucket/data.csv"))
+                .attributes(List.of(field("value", DataType.INTEGER)))
+                .executor(Runnable::run)
+                .rowLimit(10_000)
+                .pushedFilter(filterPushed ? "pushed-filter" : null)
+                .parallelism(8)
+                .filteredLimitRampStart(3)
+                .build();
+            AsyncExternalSourceOperatorFactory built = (AsyncExternalSourceOperatorFactory) factory.operatorFactory().create(context);
+            assertEquals("filterPushed=" + filterPushed, filterPushed, built.filteredLimitRampEnabled());
+            if (filterPushed) {
+                assertEquals(3, built.filteredLimitRampCap());
+            }
+        }
+    }
+
+    public void testRefillPageCoalescesForAReducerNotForPagedLimit() {
+        List<ExternalSplit> splits = new ArrayList<>();
+        for (int i = 0; i < SplitCoalescer.COALESCING_THRESHOLD + 8; i++) {
+            splits.add(new FileSplit("file", StoragePath.of("s3://bucket/part-" + i + ".csv"), 0, 1024, "csv", Map.of(), Map.of()));
+        }
+        SplitDiscoveryResult page = new SplitDiscoveryResult(splits, splits.size(), false, 0L);
+        SplitDiscoveryResult coalesced = FileSourceFactory.coalesceRefillPage(page, 8);
+        assertTrue("reducer floor coalesces a refill page", coalesced.splits().size() < splits.size());
+        assertThat(coalesced.splits().size(), greaterThanOrEqualTo(8));
+        SplitDiscoveryResult limit = FileSourceFactory.coalesceRefillPage(page, 0);
+        assertEquals("paged LIMIT keeps listing order and count", splits.size(), limit.splits().size());
+        assertSame(page, limit);
+    }
+
+    public void testPrefetchCapPriorIsCumulativeForLimitAndZeroForReducers() {
+        SplitDiscoveryContext seed = new SplitDiscoveryContext(
+            new SimpleSourceMetadata(List.of(), "csv", "s3://bucket/*.csv"),
+            FileList.EMPTY,
+            Map.of(),
+            PartitionMetadata.EMPTY,
+            List.of()
+        ).withPagedListing(true);
+        ListingContinuation continuation = new ListingContinuation(seed, new ListingResume("tok-2", 2, 2));
+        ExternalSliceQueue limit = new ExternalSliceQueue(List.of(), continuation);
+        ExternalSliceQueue reducer = new ExternalSliceQueue(List.of(), continuation, 1, 1);
+        assertEquals(FileSplitProvider.CUMULATIVE_DISCOVERED_CAP, FileSourceFactory.prefetchCapPrior(limit));
+        assertEquals(0, FileSourceFactory.prefetchCapPrior(reducer));
+
+        PagedStatsFoldSpec foldSpec = new PagedStatsFoldSpec(
+            List.of(new Count(Source.EMPTY, Literal.keyword(Source.EMPTY, "*"))),
+            List.of(DataType.LONG),
+            true,
+            Set.of(),
+            AttributeSet.EMPTY
+        );
+        ExternalSliceQueue folded = new ExternalSliceQueue(
+            List.of(
+                new FileSplit("file", StoragePath.of("s3://bucket/a.parquet"), 0, 1024, "parquet", Map.of(), Map.of()),
+                new FileSplit("file", StoragePath.of("s3://bucket/b.parquet"), 0, 1024, "parquet", Map.of(), Map.of())
+            ),
+            continuation.withPagedStatsFoldSpec(foldSpec),
+            1,
+            1
+        );
+        assertEquals(2, FileSourceFactory.prefetchCapPrior(folded));
+        assertNotNull(folded.nextSplit());
+        assertNotNull(folded.nextSplit());
+        assertEquals(0, folded.residentFiles());
+        assertEquals("admittedFiles stays cumulative after unservable splits are claimed", 2, FileSourceFactory.prefetchCapPrior(folded));
+    }
+
+    /**
+     * A refill {@link SplitDiscoveryResult#warnings()} must land in {@link DriverContext} after operator
+     * close. Exclusion notices do not: a listing that still has files logs them and does not carry them.
+     * This stub is the listing-warning source the emit path still has to carry, including
+     * partition-fit warnings a hive page can now produce.
+     */
+    public void testPagedRefillWarningsReachTheDriverSink() {
+        String warning = "paged listing warning from page 2";
+        FileSplit pageTwo = new FileSplit("file", StoragePath.of("s3://bucket/part-0002.csv"), 0, 1024, "csv", Map.of(), Map.of());
+        SplitDiscoveryContext seed = new SplitDiscoveryContext(
+            new SimpleSourceMetadata(List.of(), "csv", "s3://bucket/*.csv"),
+            FileList.EMPTY,
+            Map.of(),
+            PartitionMetadata.EMPTY,
+            List.of()
+        ).withPagedListing(true);
+        ExternalSliceQueue queue = new ExternalSliceQueue(List.of(), new ListingContinuation(seed, new ListingResume("tok-2", 2, 2)));
+        queue.setRefill(
+            (cont, cancelled, listener) -> listener.onResponse(
+                new SplitDiscoveryResult(List.of(pageTwo), 1, false, 0L, null, null, List.of(warning))
+            )
+        );
+
+        FormatReader csvReader = new StubFormatReader("test-csv", ".csv", new AtomicReference<>());
+        AsyncExternalSourceOperatorFactory factory = AsyncExternalSourceOperatorFactory.builder(
+            new StubStorageProvider(),
+            csvReader,
+            StoragePath.of("s3://bucket/*.csv"),
+            List.of(field("value", DataType.INTEGER)),
+            100,
+            10,
+            Runnable::run
+        ).sliceQueue(queue).producerExecutor(Runnable::run).build();
+
+        DriverContext driverContext = new DriverContext(BigArrays.NON_RECYCLING_INSTANCE, BLOCK_FACTORY, null);
+        SourceOperator operator = factory.get(driverContext);
+        try {
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            while (operator.isFinished() == false && System.nanoTime() < deadline) {
+                Page page = operator.getOutput();
+                if (page != null) {
+                    page.releaseBlocks();
+                }
+            }
+            assertTrue("producer must finish after the refill page", operator.isFinished());
+        } finally {
+            operator.close();
+        }
+        driverContext.finish();
+        assertThat(driverContext.warnings(), hasItem(warning));
+    }
+
     /** Opens one read through the whole factory and hands back the context the reader was called with. */
     private static FormatReadContext readContextWithCache(boolean cacheEnabled, Settings settings) {
         AtomicReference<FormatReadContext> captured = new AtomicReference<>();
@@ -269,6 +446,98 @@ public class FileSourceFactoryTests extends ESTestCase {
         return captured.get();
     }
 
+    public void testPruningConditionsBindingAndExclusions() {
+        AtomicReference<List<Expression>> captured = new AtomicReference<>();
+        FormatReaderRegistry formats = new FormatReaderRegistry(new DecompressionCodecRegistry());
+        formats.registerLazy(
+            "test-parquet",
+            (s, bf) -> new StubFormatReader("test-parquet", ".parquet", new AtomicReference<>(), captured),
+            Settings.EMPTY,
+            null
+        );
+        formats.registerExtension(".parquet", "test-parquet");
+        StorageProviderRegistry storages = new StorageProviderRegistry(Settings.EMPTY);
+        storages.registerFactory("s3", StorageProviderFactory.noConfigKeys(StubStorageProvider::new));
+        FileSourceFactory factory = new FileSourceFactory(storages, formats, new DecompressionCodecRegistry(), Settings.EMPTY);
+
+        NameId id1 = new NameId();
+        ReferenceAttribute stale = new ReferenceAttribute(Source.EMPTY, null, "logical_id", DataType.INTEGER, Nullability.TRUE, id1, false);
+        ReferenceAttribute bound = new ReferenceAttribute(Source.EMPTY, null, "renamed_id", DataType.INTEGER, Nullability.TRUE, id1, false);
+        ReferenceAttribute retyped = new ReferenceAttribute(Source.EMPTY, null, "logical_id", DataType.LONG, Nullability.TRUE, id1, false);
+        ReferenceAttribute wrongId = new ReferenceAttribute(Source.EMPTY, "renamed_id", DataType.INTEGER);
+        ReferenceAttribute dropped = new ReferenceAttribute(Source.EMPTY, "dropped", DataType.INTEGER);
+        ReferenceAttribute part = new ReferenceAttribute(Source.EMPTY, "year", DataType.INTEGER);
+        ReferenceAttribute synth = new ReferenceAttribute(
+            Source.EMPTY,
+            null,
+            "synth",
+            DataType.INTEGER,
+            Nullability.TRUE,
+            new NameId(),
+            true
+        );
+        Attribute virt = new ExternalMetadataAttribute(Source.EMPTY, "_file.name", DataType.KEYWORD);
+        Attribute meta = new MetadataAttribute(Source.EMPTY, MetadataAttribute.INDEX, DataType.KEYWORD, true);
+
+        List<Expression> conds = List.of(
+            new Equals(Source.EMPTY, stale, new Literal(Source.EMPTY, 5, DataType.INTEGER)),
+            new Equals(Source.EMPTY, retyped, new Literal(Source.EMPTY, 5L, DataType.LONG)),
+            new Equals(Source.EMPTY, dropped, new Literal(Source.EMPTY, 1, DataType.INTEGER)),
+            new Equals(Source.EMPTY, wrongId, new Literal(Source.EMPTY, 2, DataType.INTEGER)),
+            new Equals(Source.EMPTY, part, new Literal(Source.EMPTY, 2024, DataType.INTEGER)),
+            new Equals(Source.EMPTY, synth, new Literal(Source.EMPTY, 3, DataType.INTEGER)),
+            new Equals(Source.EMPTY, virt, new Literal(Source.EMPTY, new BytesRef("a.parquet"), DataType.KEYWORD)),
+            new Equals(Source.EMPTY, meta, new Literal(Source.EMPTY, new BytesRef("idx"), DataType.KEYWORD))
+        );
+        SourceOperatorContext.Builder ctx = SourceOperatorContext.builder()
+            .sourceType("file")
+            .path(StoragePath.of("s3://bucket/data.parquet"))
+            .partitionColumnNames(Set.of("year"))
+            .declaredReadSpec(DeclaredReadSpec.of(Map.of("renamed_id", "phys_id"), null, null, null))
+            .pruningConditions(conds)
+            .executor(Runnable::run);
+        factory.operatorFactory().create(ctx.attributes(List.of(bound, part, synth, virt, meta)).build());
+        assertEquals(1, captured.get().size());
+        assertEquals("phys_id", captured.get().get(0).references().iterator().next().name());
+
+        // Zero-column projection must drop conditions instead of reviving unifiedSchema by name.
+        captured.set(null);
+        factory.operatorFactory()
+            .create(
+                ctx.attributes(List.of())
+                    .unifiedSchema(new ExternalSchema(List.of(DatasetField.value("logical_id", DataType.INTEGER, true))))
+                    .build()
+            );
+        assertTrue(captured.get() == null || captured.get().isEmpty());
+
+        // Strict DATE_NANOS cross-file adapter cast preserves pruning conditions in readerForFile (Hive row-group contract).
+        DriverContext dc = new DriverContext(BigArrays.NON_RECYCLING_INSTANCE, BLOCK_FACTORY, null);
+        FileSplit nanosSplit = FileSplit.withReadSchema(
+            "file",
+            StoragePath.of("s3://bucket/data.parquet"),
+            0L,
+            10L,
+            "test-parquet",
+            Map.of(),
+            Map.of(),
+            new ColumnMapping(new int[] { 0 }, new DataType[] { DataType.DATE_NANOS }),
+            List.of(DatasetField.value("phys_id", DataType.DATETIME, false))
+        );
+        SourceOperatorContext strictNanos = ctx.attributes(List.of(bound))
+            .unifiedSchema(new ExternalSchema(List.of(DatasetField.value("renamed_id", DataType.DATE_NANOS, false))))
+            .sliceQueue(new ExternalSliceQueue(List.of(nanosSplit)))
+            .build();
+        try (SourceOperator op = factory.operatorFactory().create(strictNanos).get(dc)) {
+            while (op.isFinished() == false) {
+                Page page = op.getOutput();
+                if (page != null) {
+                    page.releaseBlocks();
+                }
+            }
+        }
+        assertEquals(1, captured.get().size());
+    }
+
     private static Attribute field(String name, DataType type) {
         return new FieldAttribute(Source.EMPTY, name, new EsField(name, type, Map.of(), false, EsField.TimeSeriesFieldType.NONE));
     }
@@ -299,15 +568,35 @@ public class FileSourceFactoryTests extends ESTestCase {
         /** Set only by the harvest-scope test, which is the one case that drives a read. */
         @Nullable
         private final AtomicReference<FormatReadContext> captured;
+        @Nullable
+        private final AtomicReference<List<Expression>> capturedPruning;
 
         StubFormatReader(String formatName, String extension) {
-            this(formatName, extension, null);
+            this(formatName, extension, null, null);
         }
 
         StubFormatReader(String formatName, String extension, @Nullable AtomicReference<FormatReadContext> captured) {
+            this(formatName, extension, captured, null);
+        }
+
+        StubFormatReader(
+            String formatName,
+            String extension,
+            @Nullable AtomicReference<FormatReadContext> captured,
+            @Nullable AtomicReference<List<Expression>> capturedPruning
+        ) {
             this.formatName = formatName;
             this.extensions = List.of(extension);
             this.captured = captured;
+            this.capturedPruning = capturedPruning;
+        }
+
+        @Override
+        public FormatReader withPruningConditions(List<Expression> pruningConditions) {
+            if (capturedPruning != null) {
+                capturedPruning.set(pruningConditions);
+            }
+            return this;
         }
 
         @Override
@@ -395,6 +684,55 @@ public class FileSourceFactoryTests extends ESTestCase {
 
         @Override
         public void close() {}
+    }
+
+    public void testCoalescingFailureRefundsPageReservationAndFailsListener() {
+        SplitDiscoveryContext seed = new SplitDiscoveryContext(
+            new SimpleSourceMetadata(List.of(), "csv", "s3://bucket/logs/*.csv"),
+            FileList.EMPTY,
+            Map.of(),
+            PartitionMetadata.EMPTY,
+            List.of()
+        ).withPagedListing(true);
+        ListingContinuation cont = new ListingContinuation(seed, new ListingResume("tok-1", 1, 1));
+        ExternalSliceQueue queue = new ExternalSliceQueue(List.of(), cont, 2, 2);
+        List<ExternalSplit> splits = new ArrayList<>();
+        for (int i = 0; i <= SplitCoalescer.COALESCING_THRESHOLD; i++) {
+            final boolean shouldThrow = i == SplitCoalescer.COALESCING_THRESHOLD;
+            splits.add(new ExternalSplit() {
+                @Override
+                public String sourceType() {
+                    return "file";
+                }
+
+                @Override
+                public long estimatedSizeInBytes() {
+                    if (shouldThrow) {
+                        throw new IllegalStateException("coalesce boom");
+                    }
+                    return 1024L;
+                }
+
+                @Override
+                public void writeTo(StreamOutput out) {}
+
+                @Override
+                public String getWriteableName() {
+                    return "test";
+                }
+            });
+        }
+        AtomicInteger closeCount = new AtomicInteger();
+        SplitDiscoveryResult result = new SplitDiscoveryResult(splits, splits.size(), false, 0L, null, null, List.of())
+            .withPlanningReservation(closeCount::incrementAndGet);
+
+        PlainActionFuture<SplitDiscoveryResult> future = new PlainActionFuture<>();
+        ActionListener<SplitDiscoveryResult> adapter = FileSourceFactory.coalescingRefillListener(cont, queue, future);
+        adapter.onResponse(result);
+
+        ElasticsearchException err = expectThrows(ElasticsearchException.class, () -> future.actionGet(5, TimeUnit.SECONDS));
+        assertThat(err.getMessage(), containsString("coalesce boom"));
+        assertEquals("page reservation must be closed once when coalescing fails", 1, closeCount.get());
     }
 
     private static final class StubStorageObject extends AbstractTestStorageObject {

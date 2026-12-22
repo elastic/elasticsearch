@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.datasources;
 
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.common.breaker.CircuitBreaker;
@@ -22,6 +23,7 @@ import org.elasticsearch.common.util.concurrent.EsThreadPoolExecutor;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BytesRefBlock;
+import org.elasticsearch.compute.data.ConcurrentReservingCircuitBreaker;
 import org.elasticsearch.compute.data.IntBlock;
 import org.elasticsearch.compute.data.LocalCircuitBreaker;
 import org.elasticsearch.compute.data.LongBlock;
@@ -33,6 +35,7 @@ import org.elasticsearch.compute.operator.SourceOperator;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
@@ -51,14 +54,17 @@ import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractMeteredStorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractor;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.DecompressionCodec;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
+import org.elasticsearch.xpack.esql.datasources.spi.ExternalPlanningIo;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.FilterPushdownSupport;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
+import org.elasticsearch.xpack.esql.datasources.spi.ListingResume;
 import org.elasticsearch.xpack.esql.datasources.spi.NoConfigFormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.PassThroughRowPositionStrategy;
 import org.elasticsearch.xpack.esql.datasources.spi.RangeAwareFormatReader;
@@ -69,6 +75,8 @@ import org.elasticsearch.xpack.esql.datasources.spi.SegmentableFormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SkipWarnings;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
+import org.elasticsearch.xpack.esql.datasources.spi.SplitDiscoveryContext;
+import org.elasticsearch.xpack.esql.datasources.spi.SplitDiscoveryResult;
 import org.elasticsearch.xpack.esql.datasources.spi.SplittableDecompressionCodec;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageChildren;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageIdentity;
@@ -76,6 +84,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageProvider;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
+import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThan;
 import org.hamcrest.Matchers;
 
 import java.io.ByteArrayInputStream;
@@ -107,7 +116,9 @@ import java.util.function.LongConsumer;
 import java.util.function.Supplier;
 import java.util.zip.GZIPOutputStream;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 import static org.hamcrest.Matchers.contains;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
@@ -716,10 +727,6 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
         .breaker(NoopCircuitBreaker.INSTANCE)
         .build();
 
-    private static DriverContext openParallelismDriverContext() {
-        return new DriverContext(BigArrays.NON_RECYCLING_INSTANCE, TEST_BLOCK_FACTORY, null);
-    }
-
     public void testProducerBlockFactoryResolvesDriverParent() {
         DriverContext rootContext = new DriverContext(BigArrays.NON_RECYCLING_INSTANCE, TEST_BLOCK_FACTORY, null);
         assertSame(TEST_BLOCK_FACTORY, AsyncExternalSourceOperatorFactory.producerBlockFactory(rootContext));
@@ -742,7 +749,7 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
         assertNull(AsyncExternalSourceOperatorFactory.producerBlockFactory(missingFactory));
     }
 
-    public void testChildDriverContextChargesProducerToRootBreaker() throws Exception {
+    public void testChildDriverContextChargesProducerToOperatorReserve() throws Exception {
         LocalCircuitBreaker local = new LocalCircuitBreaker(TEST_BLOCK_FACTORY.breaker(), 0, 0);
         try {
             BlockFactory child = TEST_BLOCK_FACTORY.newChildFactory(local);
@@ -799,12 +806,15 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
                     }
                 }
                 assertNotNull(page);
-                assertSame("the operator must bind the producer parent factory before read", TEST_BLOCK_FACTORY, seenFactory.get());
-                assertSame(TEST_BLOCK_FACTORY.breaker(), seenBreaker.get());
+                BlockFactory producerFactory = seenFactory.get();
+                assertNotNull("the operator must bind the producer factory before read", producerFactory);
+                assertNotSame(child, producerFactory);
+                assertThat(producerFactory.breaker(), instanceOf(ConcurrentReservingCircuitBreaker.class));
+                assertSame(TEST_BLOCK_FACTORY.breaker(), ((ConcurrentReservingCircuitBreaker) producerFactory.breaker()).parentBreaker());
+                assertSame(producerFactory.breaker(), seenBreaker.get());
                 assertThat(seenBreaker.get(), not(instanceOf(LocalCircuitBreaker.class)));
                 IntBlock yearBlock = page.getBlock(1);
-                assertSame(TEST_BLOCK_FACTORY, yearBlock.blockFactory());
-                assertNotSame(child, yearBlock.blockFactory());
+                assertSame(producerFactory, yearBlock.blockFactory());
             } finally {
                 if (page != null) {
                     page.releaseBlocks();
@@ -997,7 +1007,9 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
         List<Attribute> attributes = List.of(ref("id", DataType.LONG), ref("value", DataType.INTEGER), ref("year", DataType.INTEGER));
 
         // Non-identity, data-only mapping (cast id INT->LONG) so adaptSchema does not short-circuit.
-        ExternalSchema fileSchema = new ExternalSchema(List.of(ref("id", DataType.INTEGER), ref("value", DataType.INTEGER)));
+        ExternalSchema fileSchema = new ExternalSchema(
+            List.of(datasetColumn("id", DataType.INTEGER, false), datasetColumn("value", DataType.INTEGER, false))
+        );
         ColumnMapping mapping = new ColumnMapping(new int[] { 0, 1 }, new DataType[] { DataType.LONG, null });
         Map<StoragePath, SchemaReconciliation.FileSchemaInfo> schemaMap = Map.of(
             filePath,
@@ -1079,7 +1091,11 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
         List<Attribute> attributes = List.of(ref("a", DataType.INTEGER), ref("b", DataType.INTEGER), ref("city", DataType.INTEGER));
 
         ExternalSchema fileSchema = new ExternalSchema(
-            List.of(ref("a", DataType.INTEGER), ref("city", DataType.INTEGER), ref("b", DataType.INTEGER))
+            List.of(
+                datasetColumn("a", DataType.INTEGER, false),
+                datasetColumn("city", DataType.INTEGER, false),
+                datasetColumn("b", DataType.INTEGER, false)
+            )
         );
         // File-natural mapping of data columns [a, b] into physical [a, city, b].
         ColumnMapping mapping = new ColumnMapping(new int[] { 0, 2 }, null);
@@ -1156,7 +1172,9 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
 
         List<Attribute> attributes = List.of(ref("city", DataType.INTEGER));
 
-        ExternalSchema fileSchema = new ExternalSchema(List.of(ref("id", DataType.INTEGER), ref("extra", DataType.INTEGER)));
+        ExternalSchema fileSchema = new ExternalSchema(
+            List.of(datasetColumn("id", DataType.INTEGER, false), datasetColumn("extra", DataType.INTEGER, false))
+        );
         // Unified-width non-identity mapping: id, city (missing), extra. Width 3 vs query width 1.
         ColumnMapping mapping = new ColumnMapping(new int[] { 0, -1, 1 }, new DataType[] { DataType.LONG, null, null });
         Map<StoragePath, SchemaReconciliation.FileSchemaInfo> schemaMap = Map.of(
@@ -1207,6 +1225,51 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
     }
 
     /**
+     * Same zero-split arm, where the files disagree about {@code x} and the query has it as unsupported. This file has it as
+     * a number: the reader is asked for an unsupported column, the rows read null, and nothing says the file lacks it.
+     */
+    public void testZeroSplitTypedColumnTheQueryHasAsUnsupportedReadsNull() throws Exception {
+        StoragePath filePath = StoragePath.of("s3://bucket/data/f1.parquet");
+        List<StorageEntry> entries = List.of(new StorageEntry(filePath, 100, Instant.EPOCH));
+        FileList fileList = GlobExpander.fileListOf(entries, "s3://bucket/data/*.parquet");
+
+        ExternalSchema fileSchema = new ExternalSchema(List.of(datasetColumn("x", DataType.LONG, true)));
+        ColumnMapping mapping = new ColumnMapping(new int[] { -1 }, null);
+        DriverContext driverContext = new DriverContext(BigArrays.NON_RECYCLING_INSTANCE, TEST_BLOCK_FACTORY, null);
+        AsyncExternalSourceOperatorFactory factory = AsyncExternalSourceOperatorFactory.builder(
+            new StubMultiFileStorageProvider(),
+            new SinglePageReader(() -> new Page(TEST_BLOCK_FACTORY.newConstantNullBlock(2))),
+            filePath,
+            List.of(ref("x", DataType.UNSUPPORTED)),
+            100,
+            10,
+            (Runnable r) -> r.run()
+        ).fileList(fileList).schemaMap(Map.of(filePath, new SchemaReconciliation.FileSchemaInfo(fileSchema, mapping, null))).build();
+
+        List<Page> pages = new ArrayList<>();
+        SourceOperator operator = factory.get(driverContext);
+        try {
+            while (operator.isFinished() == false) {
+                Page page = operator.getOutput();
+                if (page != null) {
+                    pages.add(page);
+                }
+            }
+            assertEquals(1, pages.size());
+            assertEquals(2, pages.get(0).getPositionCount());
+            assertTrue(pages.get(0).getBlock(0).areAllValuesNull());
+        } finally {
+            for (Page p : pages) {
+                p.releaseBlocks();
+            }
+            operator.close();
+        }
+        driverContext.finish();
+        assertThat(driverContext.warnings(), empty());
+        Releasables.close(driverContext.getSnapshot());
+    }
+
+    /**
      * Same zero-split arm as {@link #testZeroSplitUnifiedMappingNarrowQueryNullFillsInsteadOfTrippingGuard},
      * but the one projected column is present in the file (the {@code STATS BY city} shape when
      * {@code city} is on disk). The adapter must emit the file values, not trip the width guard.
@@ -1225,7 +1288,11 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
         List<Attribute> attributes = List.of(ref("city", DataType.INTEGER));
 
         ExternalSchema fileSchema = new ExternalSchema(
-            List.of(ref("id", DataType.INTEGER), ref("city", DataType.INTEGER), ref("extra", DataType.INTEGER))
+            List.of(
+                datasetColumn("id", DataType.INTEGER, false),
+                datasetColumn("city", DataType.INTEGER, false),
+                datasetColumn("extra", DataType.INTEGER, false)
+            )
         );
         ColumnMapping mapping = new ColumnMapping(new int[] { 0, 1, 2 }, new DataType[] { DataType.LONG, null, null });
         Map<StoragePath, SchemaReconciliation.FileSchemaInfo> schemaMap = Map.of(
@@ -1403,7 +1470,11 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
      * (an unranged GET from byte 0).
      */
     public void testEmptyProjectionNonLeadingSplitWithReadSchemaSkipsMetadata() throws Exception {
-        List<Attribute> pin = List.of(ref("col0", DataType.KEYWORD), ref("col1", DataType.INTEGER), ref("col2", DataType.DOUBLE));
+        List<DatasetField> pin = List.of(
+            datasetColumn("col0", DataType.KEYWORD, false),
+            datasetColumn("col1", DataType.INTEGER, false),
+            datasetColumn("col2", DataType.DOUBLE, false)
+        );
         CountingBindAndSplitReader formatReader = runEmptyProjectionNonLeadingMacroSplit(pin);
 
         assertEquals("pinned empty-projection split must not re-infer via metadata()", 0, formatReader.metadataCalls());
@@ -1421,7 +1492,7 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
      * {@code withSchema} from that inference. Mixed-version coordinators ship {@code readSchema == null}.
      */
     public void testEmptyProjectionNonLeadingSplitWithoutReadSchemaStillBinds() throws Exception {
-        CountingBindAndSplitReader formatReader = runEmptyProjectionNonLeadingMacroSplit((List<Attribute>) null);
+        CountingBindAndSplitReader formatReader = runEmptyProjectionNonLeadingMacroSplit((List<DatasetField>) null);
 
         assertEquals("unpinned empty-projection split still infers via metadata()", 1, formatReader.metadataCalls());
         assertNotNull(formatReader.withSchemaReceived());
@@ -1455,7 +1526,7 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
         assertEquals("read() still emits a page", 1, formatReader.readCalls());
     }
 
-    private CountingBindAndSplitReader runEmptyProjectionNonLeadingMacroSplit(List<Attribute> readSchema) throws Exception {
+    private CountingBindAndSplitReader runEmptyProjectionNonLeadingMacroSplit(List<DatasetField> readSchema) throws Exception {
         StoragePath path = StoragePath.of("s3://bucket/data.csv");
         FileSplit split = FileSplit.withReadSchema(
             "file",
@@ -2667,6 +2738,7 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
                 new EsField("value", DataType.INTEGER, Map.of(), false, EsField.TimeSeriesFieldType.NONE)
             )
         );
+        List<DatasetField> splitSchema = ExternalSchema.fieldsOf(readSchema);
         List<ExternalSplit> splits = List.of(
             FileSplit.withReadSchema(
                 "test",
@@ -2677,9 +2749,9 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
                 Map.of(FileSplitProvider.FIRST_SPLIT_KEY, "true", FileSplitProvider.RANGE_SPLIT_KEY, "true"),
                 Map.of(),
                 null,
-                readSchema
+                splitSchema
             ),
-            FileSplit.withReadSchema("test", path, 1000, 1000, "csv", Map.of(), Map.of(), null, readSchema),
+            FileSplit.withReadSchema("test", path, 1000, 1000, "csv", Map.of(), Map.of(), null, splitSchema),
             FileSplit.withReadSchema(
                 "test",
                 path,
@@ -2689,7 +2761,7 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
                 Map.of(FileSplitProvider.LAST_SPLIT_KEY, "true"),
                 Map.of(),
                 null,
-                readSchema
+                splitSchema
             )
         );
         HeaderCountingFormatReader formatReader = new HeaderCountingFormatReader(List.of("value"));
@@ -2751,7 +2823,7 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
                 Map.of(FileSplitProvider.FIRST_SPLIT_KEY, "true", FileSplitProvider.LAST_SPLIT_KEY, "true"),
                 Map.of(),
                 null,
-                readSchema
+                ExternalSchema.fieldsOf(readSchema)
             )
         );
         HeaderCountingFormatReader formatReader = new HeaderCountingFormatReader(List.of("value"));
@@ -3107,8 +3179,18 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
         lastCfg.put(FileSplitProvider.FILE_LENGTH_KEY, Long.toString(payload.length));
         lastCfg.put(FileSplitProvider.LAST_SPLIT_KEY, "true");
         List<ExternalSplit> splits = List.of(
-            FileSplit.withReadSchema("test", path, 0, headLen, "csv", firstCfg, Map.of(), null, attributes),
-            FileSplit.withReadSchema("test", path, headLen, payload.length - headLen, "csv", lastCfg, Map.of(), null, attributes)
+            FileSplit.withReadSchema("test", path, 0, headLen, "csv", firstCfg, Map.of(), null, ExternalSchema.fieldsOf(attributes)),
+            FileSplit.withReadSchema(
+                "test",
+                path,
+                headLen,
+                payload.length - headLen,
+                "csv",
+                lastCfg,
+                Map.of(),
+                null,
+                ExternalSchema.fieldsOf(attributes)
+            )
         );
         ExternalSliceQueue sliceQueue = new ExternalSliceQueue(splits);
 
@@ -4935,7 +5017,7 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
                 null,
                 ExternalReadCounters.NOOP,
                 null,
-                openParallelismDriverContext()
+                TEST_BLOCK_FACTORY
             )
         );
     }
@@ -4967,7 +5049,7 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
                 null,
                 ExternalReadCounters.NOOP,
                 null,
-                openParallelismDriverContext()
+                TEST_BLOCK_FACTORY
             );
             assertNotNull(iterator);
             iterator.close();
@@ -4989,7 +5071,7 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
                 dummyFormatReaderForOpenParallelismTests(),
                 exec
             );
-            List<Attribute> schema = List.of(new ReferenceAttribute(Source.EMPTY, "a", DataType.INTEGER));
+            List<DatasetField> schema = List.of(datasetColumn("a", DataType.INTEGER, false));
             CompressionDelegatingFormatReader cdr = new CompressionDelegatingFormatReader(
                 new NdJsonFormatReader(Settings.EMPTY, TEST_BLOCK_FACTORY, schema),
                 new GzipDecompressionCodec()
@@ -5012,7 +5094,7 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
                 null,
                 ExternalReadCounters.NOOP,
                 null,
-                openParallelismDriverContext()
+                TEST_BLOCK_FACTORY
             );
             assertNotNull(iterator);
             try {
@@ -5046,7 +5128,7 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
                 dummyFormatReaderForOpenParallelismTests(),
                 exec
             );
-            List<Attribute> schema = List.of(new ReferenceAttribute(Source.EMPTY, "a", DataType.INTEGER));
+            List<DatasetField> schema = List.of(datasetColumn("a", DataType.INTEGER, false));
             CompressionDelegatingFormatReader cdr = new CompressionDelegatingFormatReader(
                 new NdJsonFormatReader(Settings.EMPTY, TEST_BLOCK_FACTORY, schema),
                 new GzipDecompressionCodec()
@@ -5074,7 +5156,7 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
                 null,
                 ExternalReadCounters.NOOP,
                 null,
-                openParallelismDriverContext()
+                TEST_BLOCK_FACTORY
             );
             assertNotNull(iterator);
             long seen = 0;
@@ -5137,7 +5219,7 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
             null,
             ExternalReadCounters.NOOP,
             null,
-            openParallelismDriverContext()
+            TEST_BLOCK_FACTORY
         );
         assertNotNull(iterator);
         IOException thrown = expectThrows(IOException.class, iterator::hasNext);
@@ -5215,7 +5297,7 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
                 null,
                 ExternalReadCounters.NOOP,
                 null,
-                openParallelismDriverContext()
+                TEST_BLOCK_FACTORY
             )
         );
         assertEquals("simulated parallelRead construction failure", thrown.getMessage());
@@ -5249,7 +5331,7 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
                 null,
                 ExternalReadCounters.NOOP,
                 null,
-                openParallelismDriverContext()
+                TEST_BLOCK_FACTORY
             );
             assertNotNull(iterator);
             iterator.close();
@@ -5296,7 +5378,7 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
                 null,
                 ExternalReadCounters.NOOP,
                 null,
-                openParallelismDriverContext()
+                TEST_BLOCK_FACTORY
             );
             assertNotNull(iterator);
             assertFalse("newStream must not run on the openWithParallelism thread", calledOnOpenThread.get());
@@ -5424,7 +5506,7 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
                 null,
                 ExternalReadCounters.NOOP,
                 null,
-                openParallelismDriverContext()
+                TEST_BLOCK_FACTORY
             )
         );
         assertTrue(
@@ -5760,9 +5842,12 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
      * this narrowing, CsvFormatReader.initProjection throws "Column not found".
      */
     public void testPerFileQueryProjectionDropsColumnsMissingFromFile() {
-        List<Attribute> fileSchema = List.of(attr("name", DataType.KEYWORD), attr("age", DataType.INTEGER));
+        List<DatasetField> fileSchema = List.of(
+            datasetColumn("name", DataType.KEYWORD, true),
+            datasetColumn("age", DataType.INTEGER, true)
+        );
         List<String> queryProjection = List.of("name", "age", "city");
-        List<String> result = AsyncExternalSourceOperatorFactory.perFileQueryProjection(queryProjection, fileSchema);
+        List<String> result = AsyncExternalSourceOperatorFactory.perFileQueryProjection(queryProjection, fileSchema, List.of(), Map.of());
         assertEquals(List.of("name", "age"), result);
     }
 
@@ -5772,9 +5857,13 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
      * the file's natural schema) lines up with the reader's output.
      */
     public void testPerFileQueryProjectionPreservesFileNaturalOrder() {
-        List<Attribute> fileSchema = List.of(attr("age", DataType.LONG), attr("name", DataType.KEYWORD), attr("city", DataType.KEYWORD));
+        List<DatasetField> fileSchema = List.of(
+            datasetColumn("age", DataType.LONG, true),
+            datasetColumn("name", DataType.KEYWORD, true),
+            datasetColumn("city", DataType.KEYWORD, true)
+        );
         List<String> queryProjection = List.of("name", "city");
-        List<String> result = AsyncExternalSourceOperatorFactory.perFileQueryProjection(queryProjection, fileSchema);
+        List<String> result = AsyncExternalSourceOperatorFactory.perFileQueryProjection(queryProjection, fileSchema, List.of(), Map.of());
         assertEquals(List.of("name", "city"), result);
     }
 
@@ -5784,7 +5873,7 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
      */
     public void testPerFileQueryProjectionPassesThroughWhenReadSchemaNull() {
         List<String> queryProjection = List.of("a", "b", "c");
-        assertSame(queryProjection, AsyncExternalSourceOperatorFactory.perFileQueryProjection(queryProjection, null));
+        assertSame(queryProjection, AsyncExternalSourceOperatorFactory.perFileQueryProjection(queryProjection, null, List.of(), Map.of()));
     }
 
     /**
@@ -5792,9 +5881,13 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
      * projection ordered by the file's natural layout. Confirms FFW/STRICT behavior is unchanged.
      */
     public void testPerFileQueryProjectionIdentityWhenFileHasEveryProjectedColumn() {
-        List<Attribute> fileSchema = List.of(attr("name", DataType.KEYWORD), attr("age", DataType.LONG), attr("city", DataType.KEYWORD));
+        List<DatasetField> fileSchema = List.of(
+            datasetColumn("name", DataType.KEYWORD, true),
+            datasetColumn("age", DataType.LONG, true),
+            datasetColumn("city", DataType.KEYWORD, true)
+        );
         List<String> queryProjection = List.of("name", "age", "city");
-        List<String> result = AsyncExternalSourceOperatorFactory.perFileQueryProjection(queryProjection, fileSchema);
+        List<String> result = AsyncExternalSourceOperatorFactory.perFileQueryProjection(queryProjection, fileSchema, List.of(), Map.of());
         assertEquals(List.of("name", "age", "city"), result);
     }
 
@@ -6172,6 +6265,1261 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
         }
     }
 
+    /**
+     * A LIMIT pushed with a filter that matches early. While the first split is still opening, every other driver is
+     * parked by the ramp, not reading; once the first split's first page satisfies the LIMIT the parked drivers are
+     * skipped, no other split is opened, and exactly LIMIT rows come out. No downstream limiter is observed: the pushed
+     * LIMIT alone drives the ramp.
+     */
+    public void testPushedFilterLimitOpensOneSplitWhenMatchesComeEarly() throws Exception {
+        int splitCount = 8;
+        int drivers = 4;
+        List<ExternalSplit> splits = new ArrayList<>();
+        for (int i = 0; i < splitCount; i++) {
+            splits.add(new FileSplit("test", StoragePath.of("s3://bucket/f" + i + ".parquet"), 0, 100, "parquet", Map.of(), Map.of()));
+        }
+        ExternalSliceQueue sliceQueue = new ExternalSliceQueue(splits);
+        AtomicInteger readCount = new AtomicInteger();
+        CountDownLatch firstEntered = new CountDownLatch(1);
+        CountDownLatch releaseUnits = new CountDownLatch(1);
+        CountDownLatch firstOpened = new CountDownLatch(1);
+        FormatReader formatReader = new GatedFirstOpenReader(
+            new HeldOpenPageReader(readCount, firstEntered, null, releaseUnits, null, false),
+            firstOpened
+        );
+        ExecutorService pool = Executors.newCachedThreadPool(EsExecutors.daemonThreadFactory("test", "pushed-filter-limit-early"));
+        try {
+            AsyncExternalSourceOperatorFactory factory = limitBudgetFactory(formatReader, sliceQueue, pool, 1, 10, true);
+            factory.setFilteredLimitRampProgressPages(2);
+            assertTrue(factory.filteredLimitRampEnabled());
+
+            CountDownLatch done = new CountDownLatch(drivers);
+            List<SourceOperator> operators = startRampOperators(factory, drivers, firstEntered, done);
+            assertThat(
+                "drivers wait for the first split instead of opening their own",
+                factory.filteredLimitParkedCount(),
+                equalTo(drivers - 1)
+            );
+            firstOpened.countDown();
+            pollQualifyingPages(operators.get(0), 1);
+            assertThat(factory.filteredLimitRampCap(), equalTo(1));
+            releaseUnits.countDown();
+            int rows = 1;
+            for (SourceOperator op : operators) {
+                rows += drainRemaining(op);
+                op.close();
+            }
+            assertTrue(done.await(30, TimeUnit.SECONDS));
+            assertThat("only the first split is opened", readCount.get(), equalTo(1));
+            assertThat("exactly LIMIT rows come out", rows, equalTo(1));
+        } finally {
+            firstOpened.countDown();
+            releaseUnits.countDown();
+            pool.shutdownNow();
+            assertTrue(pool.awaitTermination(10, TimeUnit.SECONDS));
+        }
+    }
+
+    /**
+     * A large LIMIT pushed with a filter starts as many readers as the same LIMIT without the filter would have started,
+     * then ramps from there.
+     */
+    public void testPushedFilterLimitRampStartsAtTheUnfilteredDriverCount() throws Exception {
+        int splitCount = 8;
+        int drivers = 4;
+        int rampStart = 2;
+        List<ExternalSplit> splits = new ArrayList<>();
+        for (int i = 0; i < splitCount; i++) {
+            splits.add(new FileSplit("test", StoragePath.of("s3://bucket/f" + i + ".parquet"), 0, 100, "parquet", Map.of(), Map.of()));
+        }
+        ExternalSliceQueue sliceQueue = new ExternalSliceQueue(splits);
+        AtomicInteger readCount = new AtomicInteger();
+        CountDownLatch entered = new CountDownLatch(rampStart);
+        CountDownLatch proceed = new CountDownLatch(1);
+        LatchedPageReader formatReader = new LatchedPageReader(readCount, entered, proceed, 1);
+        ExecutorService pool = Executors.newCachedThreadPool(EsExecutors.daemonThreadFactory("test", "pushed-filter-limit-start"));
+        try {
+            AsyncExternalSourceOperatorFactory factory = AsyncExternalSourceOperatorFactory.builder(
+                new StubMultiFileStorageProvider(),
+                formatReader,
+                StoragePath.of("s3://bucket/f0.parquet"),
+                limitBudgetAttributes(),
+                100,
+                10,
+                pool
+            ).sliceQueue(sliceQueue).rowLimit(10_000_000).limitBehindPushedFilter(true).filteredLimitRampStart(rampStart).build();
+            assertThat(factory.filteredLimitRampCap(), equalTo(rampStart));
+
+            CountDownLatch done = new CountDownLatch(drivers);
+            List<SourceOperator> operators = new ArrayList<>(drivers);
+            for (int i = 0; i < drivers; i++) {
+                DriverContext ctx = mockLimitBudgetDriverContext();
+                doAnswer(inv -> {
+                    done.countDown();
+                    return null;
+                }).when(ctx).removeAsyncAction();
+                operators.add(factory.get(ctx));
+            }
+            assertTrue(entered.await(30, TimeUnit.SECONDS));
+            assertThat(readCount.get(), equalTo(rampStart));
+            assertThat(factory.filteredLimitParkedCount(), equalTo(drivers - rampStart));
+            proceed.countDown();
+            for (SourceOperator op : operators) {
+                drainRemaining(op);
+                op.close();
+            }
+            assertTrue(done.await(30, TimeUnit.SECONDS));
+        } finally {
+            proceed.countDown();
+            pool.shutdownNow();
+            assertTrue(pool.awaitTermination(10, TimeUnit.SECONDS));
+        }
+    }
+
+    /**
+     * A LIMIT pushed with a selective filter: pages keep arriving while the LIMIT still wants rows, so the ramp opens
+     * more splits from page progress, as it does for a LIMIT observed above an unpushed filter. The source charges a
+     * pushed LIMIT as it buffers pages, so the LIMIT here is far larger than what the first split buffers.
+     */
+    public void testPushedFilterLimitRampGrowsWhenFilterIsSelective() throws Exception {
+        int splitCount = 8;
+        int drivers = 4;
+        int progressPages = 2;
+        List<ExternalSplit> splits = new ArrayList<>();
+        for (int i = 0; i < splitCount; i++) {
+            splits.add(new FileSplit("test", StoragePath.of("s3://bucket/f" + i + ".parquet"), 0, 100, "parquet", Map.of(), Map.of()));
+        }
+        ExternalSliceQueue sliceQueue = new ExternalSliceQueue(splits);
+        AtomicInteger readCount = new AtomicInteger();
+        CountDownLatch firstEntered = new CountDownLatch(1);
+        CountDownLatch laterStarted = new CountDownLatch(1);
+        CountDownLatch releaseUnits = new CountDownLatch(1);
+        CountDownLatch laterProceed = new CountDownLatch(1);
+        HeldOpenPageReader formatReader = new HeldOpenPageReader(readCount, firstEntered, laterStarted, releaseUnits, laterProceed, false);
+        ExecutorService pool = Executors.newCachedThreadPool(EsExecutors.daemonThreadFactory("test", "pushed-filter-limit-selective"));
+        try {
+            // Far more rows than the first split delivers before the ramp is polled: the LIMIT still wants rows.
+            int limit = 10_000_000;
+            AsyncExternalSourceOperatorFactory factory = limitBudgetFactory(formatReader, sliceQueue, pool, limit, 10, true);
+            factory.setFilteredLimitRampProgressPages(progressPages);
+
+            CountDownLatch done = new CountDownLatch(drivers);
+            List<SourceOperator> operators = startRampOperators(factory, drivers, firstEntered, done);
+            assertThat("the ramp starts with one reader", readCount.get(), equalTo(1));
+            pollQualifyingPages(operators.get(0), progressPages + 1);
+            assertTrue(laterStarted.await(30, TimeUnit.SECONDS));
+            assertThat(readCount.get(), equalTo(2));
+            laterProceed.countDown();
+            finishHeldOpenOperators(operators, releaseUnits, done);
+        } finally {
+            laterProceed.countDown();
+            releaseUnits.countDown();
+            pool.shutdownNow();
+            assertTrue(pool.awaitTermination(10, TimeUnit.SECONDS));
+        }
+    }
+
+    /**
+     * A dense first page fills the observed limiter before K progress polls. Cap stays at 1
+     * and parked producers never open a split, even though the first unit has not EOFed.
+     * Overflow must be queued while remaining &gt; 0: charging first lets the producer discard
+     * the in-flight page and finish empty.
+     */
+    public void testFilteredLimitRampStaysParkedOnDenseFirstPage() throws Exception {
+        int splitCount = 8;
+        int drivers = 4;
+        List<ExternalSplit> splits = new ArrayList<>();
+        for (int i = 0; i < splitCount; i++) {
+            splits.add(new FileSplit("test", StoragePath.of("s3://bucket/f" + i + ".parquet"), 0, 100, "parquet", Map.of(), Map.of()));
+        }
+        ExternalSliceQueue sliceQueue = new ExternalSliceQueue(splits);
+        AtomicInteger readCount = new AtomicInteger();
+        CountDownLatch firstEntered = new CountDownLatch(1);
+        CountDownLatch releaseUnits = new CountDownLatch(1);
+        HeldOpenPageReader formatReader = new HeldOpenPageReader(readCount, firstEntered, null, releaseUnits, null, false);
+        ExecutorService pool = Executors.newCachedThreadPool(EsExecutors.daemonThreadFactory("test", "filtered-limit-dense"));
+        try {
+            AsyncExternalSourceOperatorFactory factory = limitBudgetFactory(formatReader, sliceQueue, pool, FormatReader.NO_LIMIT, 10);
+            Limiter observed = new Limiter(1);
+            factory.setObservedLimiter(observed);
+            factory.setFilteredLimitRampProgressPages(2);
+
+            CountDownLatch done = new CountDownLatch(drivers);
+            List<SourceOperator> operators = startRampOperators(factory, drivers, firstEntered, done);
+            pollQualifyingPages(operators.get(0), 1);
+            waitForBufferedPage(operators.get(0));
+            observed.tryAccumulateHits(1);
+            pollQualifyingPages(operators.get(0), 1);
+            assertRampStayedAtOne(factory);
+            assertThat(readCount.get(), equalTo(1));
+            finishHeldOpenOperators(operators, releaseUnits, done);
+            assertThat(readCount.get(), equalTo(1));
+        } finally {
+            releaseUnits.countDown();
+            pool.shutdownNow();
+            assertTrue(pool.awaitTermination(10, TimeUnit.SECONDS));
+        }
+    }
+
+    /**
+     * Deferred counting makes K=1 valid: the first returned page is counted on the next poll,
+     * after LimitOperator has charged remaining. A dense query must keep the cap at 1.
+     */
+    public void testFilteredLimitRampStaysParkedOnDenseFirstPageWithK1() throws Exception {
+        int splitCount = 8;
+        int drivers = 4;
+        List<ExternalSplit> splits = new ArrayList<>();
+        for (int i = 0; i < splitCount; i++) {
+            splits.add(new FileSplit("test", StoragePath.of("s3://bucket/f" + i + ".parquet"), 0, 100, "parquet", Map.of(), Map.of()));
+        }
+        ExternalSliceQueue sliceQueue = new ExternalSliceQueue(splits);
+        AtomicInteger readCount = new AtomicInteger();
+        CountDownLatch firstEntered = new CountDownLatch(1);
+        CountDownLatch releaseUnits = new CountDownLatch(1);
+        HeldOpenPageReader formatReader = new HeldOpenPageReader(readCount, firstEntered, null, releaseUnits, null, false);
+        ExecutorService pool = Executors.newCachedThreadPool(EsExecutors.daemonThreadFactory("test", "filtered-limit-dense-k1"));
+        try {
+            AsyncExternalSourceOperatorFactory factory = limitBudgetFactory(formatReader, sliceQueue, pool, FormatReader.NO_LIMIT, 10);
+            Limiter observed = new Limiter(1);
+            factory.setObservedLimiter(observed);
+            factory.setFilteredLimitRampProgressPages(1);
+
+            CountDownLatch done = new CountDownLatch(drivers);
+            List<SourceOperator> operators = startRampOperators(factory, drivers, firstEntered, done);
+            pollQualifyingPages(operators.get(0), 1);
+            waitForBufferedPage(operators.get(0));
+            observed.tryAccumulateHits(1);
+            pollQualifyingPages(operators.get(0), 1);
+            assertRampStayedAtOne(factory);
+            assertThat(readCount.get(), equalTo(1));
+            finishHeldOpenOperators(operators, releaseUnits, done);
+            assertThat(readCount.get(), equalTo(1));
+        } finally {
+            releaseUnits.countDown();
+            pool.shutdownNow();
+            assertTrue(pool.awaitTermination(10, TimeUnit.SECONDS));
+        }
+    }
+
+    /**
+     * One unsplittable unit that keeps producing pages must grow the cap from driver-polled
+     * progress, not unit EOF. After K processed pages with remaining &gt; 0 a parked producer
+     * starts. Counting is deferred one poll, so K processed pages needs K+1 returns.
+     */
+    public void testFilteredLimitRampGrowsOnSparsePageProgress() throws Exception {
+        int splitCount = 8;
+        int drivers = 4;
+        int progressPages = 2;
+        List<ExternalSplit> splits = new ArrayList<>();
+        for (int i = 0; i < splitCount; i++) {
+            splits.add(new FileSplit("test", StoragePath.of("s3://bucket/f" + i + ".parquet"), 0, 100, "parquet", Map.of(), Map.of()));
+        }
+        ExternalSliceQueue sliceQueue = new ExternalSliceQueue(splits);
+        AtomicInteger readCount = new AtomicInteger();
+        CountDownLatch firstEntered = new CountDownLatch(1);
+        CountDownLatch laterStarted = new CountDownLatch(1);
+        CountDownLatch releaseUnits = new CountDownLatch(1);
+        CountDownLatch laterProceed = new CountDownLatch(1);
+        HeldOpenPageReader formatReader = new HeldOpenPageReader(readCount, firstEntered, laterStarted, releaseUnits, laterProceed, false);
+        ExecutorService pool = Executors.newCachedThreadPool(EsExecutors.daemonThreadFactory("test", "filtered-limit-sparse"));
+        try {
+            AsyncExternalSourceOperatorFactory factory = limitBudgetFactory(formatReader, sliceQueue, pool, FormatReader.NO_LIMIT, 10);
+            factory.setObservedLimiter(new Limiter(100));
+            factory.setFilteredLimitRampProgressPages(progressPages);
+
+            CountDownLatch done = new CountDownLatch(drivers);
+            List<SourceOperator> operators = startRampOperators(factory, drivers, firstEntered, done);
+            assertThat(readCount.get(), equalTo(1));
+            pollQualifyingPages(operators.get(0), progressPages + 1);
+            assertTrue(laterStarted.await(30, TimeUnit.SECONDS));
+            assertThat(readCount.get(), equalTo(2));
+            laterProceed.countDown();
+            finishHeldOpenOperators(operators, releaseUnits, done);
+        } finally {
+            laterProceed.countDown();
+            releaseUnits.countDown();
+            pool.shutdownNow();
+            assertTrue(pool.awaitTermination(10, TimeUnit.SECONDS));
+        }
+    }
+
+    /**
+     * Two empty page intervals (the limiter never moves) start every parked producer at the second
+     * interval. Eight drivers make that a release: two doublings would stop at cap 4.
+     */
+    public void testFilteredLimitRampReleasesParkedReadersAfterEmptyWaves() throws Exception {
+        int splitCount = 16;
+        int drivers = 8;
+        int progressPages = 2;
+        List<ExternalSplit> splits = new ArrayList<>();
+        for (int i = 0; i < splitCount; i++) {
+            splits.add(new FileSplit("test", StoragePath.of("s3://bucket/f" + i + ".parquet"), 0, 100, "parquet", Map.of(), Map.of()));
+        }
+        ExternalSliceQueue sliceQueue = new ExternalSliceQueue(splits);
+        AtomicInteger readCount = new AtomicInteger();
+        CountDownLatch firstEntered = new CountDownLatch(1);
+        CountDownLatch laterStarted = new CountDownLatch(drivers - 1);
+        CountDownLatch releaseUnits = new CountDownLatch(1);
+        HeldOpenPageReader formatReader = new HeldOpenPageReader(readCount, firstEntered, laterStarted, releaseUnits, null, true);
+        ExecutorService pool = Executors.newCachedThreadPool(EsExecutors.daemonThreadFactory("test", "filtered-limit-release"));
+        try {
+            AsyncExternalSourceOperatorFactory factory = limitBudgetFactory(formatReader, sliceQueue, pool, FormatReader.NO_LIMIT, 10);
+            factory.setObservedLimiter(new Limiter(100));
+            factory.setFilteredLimitRampProgressPages(progressPages);
+
+            CountDownLatch done = new CountDownLatch(drivers);
+            List<SourceOperator> operators = startRampOperators(factory, drivers, firstEntered, done);
+            pollQualifyingPages(operators.get(0), progressPages + 1);
+            assertBusy(() -> assertThat(readCount.get(), equalTo(2)));
+            assertThat(factory.filteredLimitRampCap(), equalTo(2));
+            pollQualifyingPages(operators.get(0), progressPages + 1);
+            assertTrue(laterStarted.await(30, TimeUnit.SECONDS));
+            assertBusy(() -> assertThat(readCount.get(), equalTo(drivers)));
+            assertThat(factory.filteredLimitRampCap(), equalTo(Integer.MAX_VALUE));
+            finishHeldOpenOperators(operators, releaseUnits, done);
+        } finally {
+            releaseUnits.countDown();
+            pool.shutdownNow();
+            assertTrue(pool.awaitTermination(10, TimeUnit.SECONDS));
+        }
+    }
+
+    /**
+     * A needle behind a pushed filter emits no pages, so only unit EOFs can widen. Two empty EOFs start
+     * every parked producer: doubling alone would stop at four readers. Pushed or observed LIMIT.
+     */
+    public void testFilteredLimitRampReleasesParkedReadersAfterEmptyUnits() throws Exception {
+        int splitCount = 16;
+        int drivers = 8;
+        List<ExternalSplit> splits = new ArrayList<>();
+        for (int i = 0; i < splitCount; i++) {
+            splits.add(new FileSplit("test", StoragePath.of("s3://bucket/f" + i + ".parquet"), 0, 100, "parquet", Map.of(), Map.of()));
+        }
+        ExternalSliceQueue sliceQueue = new ExternalSliceQueue(splits);
+        AtomicInteger readCount = new AtomicInteger();
+        CountDownLatch firstEntered = new CountDownLatch(1);
+        CountDownLatch proceed = new CountDownLatch(1);
+        CountDownLatch laterStarted = new CountDownLatch(drivers);
+        CountDownLatch releaseUnits = new CountDownLatch(1);
+        FormatReader formatReader = new GatedFirstOpenReader(
+            new EmptyUnitsReader(readCount, firstEntered, laterStarted, releaseUnits),
+            proceed
+        );
+        ExecutorService pool = Executors.newCachedThreadPool(EsExecutors.daemonThreadFactory("test", "filtered-limit-empty-units"));
+        try {
+            boolean pushed = randomBoolean();
+            AsyncExternalSourceOperatorFactory factory = limitBudgetFactory(
+                formatReader,
+                sliceQueue,
+                pool,
+                pushed ? 100 : FormatReader.NO_LIMIT,
+                10,
+                pushed
+            );
+            if (pushed == false) {
+                factory.setObservedLimiter(new Limiter(100));
+            }
+
+            CountDownLatch done = new CountDownLatch(drivers);
+            List<SourceOperator> operators = startRampOperators(factory, drivers, firstEntered, done);
+            assertThat(factory.filteredLimitParkedCount(), equalTo(drivers - 1));
+            proceed.countDown();
+            assertTrue(laterStarted.await(30, TimeUnit.SECONDS));
+            assertThat(readCount.get(), equalTo(drivers + EmptyUnitsReader.EMPTY_UNITS));
+            assertThat(factory.filteredLimitRampCap(), equalTo(Integer.MAX_VALUE));
+            finishHeldOpenOperators(operators, releaseUnits, done);
+            assertThat(readCount.get(), equalTo(splitCount));
+        } finally {
+            proceed.countDown();
+            releaseUnits.countDown();
+            pool.shutdownNow();
+            assertTrue(pool.awaitTermination(10, TimeUnit.SECONDS));
+        }
+    }
+
+    /**
+     * Two empty page intervals start every parked producer while the first unit is still open.
+     * Four drivers is also what a second doubling would start; the eight-driver test checks the release.
+     */
+    public void testFilteredLimitRampReachesDriverCountOnPageProgress() throws Exception {
+        int splitCount = 8;
+        int drivers = 4;
+        int progressPages = 2;
+        List<ExternalSplit> splits = new ArrayList<>();
+        for (int i = 0; i < splitCount; i++) {
+            splits.add(new FileSplit("test", StoragePath.of("s3://bucket/f" + i + ".parquet"), 0, 100, "parquet", Map.of(), Map.of()));
+        }
+        ExternalSliceQueue sliceQueue = new ExternalSliceQueue(splits);
+        AtomicInteger readCount = new AtomicInteger();
+        CountDownLatch firstEntered = new CountDownLatch(1);
+        CountDownLatch laterStarted = new CountDownLatch(drivers - 1);
+        CountDownLatch releaseUnits = new CountDownLatch(1);
+        CountDownLatch laterProceed = new CountDownLatch(1);
+        HeldOpenPageReader formatReader = new HeldOpenPageReader(readCount, firstEntered, laterStarted, releaseUnits, laterProceed, false);
+        ExecutorService pool = Executors.newCachedThreadPool(EsExecutors.daemonThreadFactory("test", "filtered-limit-cap"));
+        try {
+            AsyncExternalSourceOperatorFactory factory = limitBudgetFactory(formatReader, sliceQueue, pool, FormatReader.NO_LIMIT, 10);
+            factory.setObservedLimiter(new Limiter(100));
+            factory.setFilteredLimitRampProgressPages(progressPages);
+
+            CountDownLatch done = new CountDownLatch(drivers);
+            List<SourceOperator> operators = startRampOperators(factory, drivers, firstEntered, done);
+            pollQualifyingPages(operators.get(0), progressPages + 1);
+            assertBusy(() -> assertThat(readCount.get(), equalTo(2)));
+            pollQualifyingPages(operators.get(0), progressPages + 1);
+            assertTrue(laterStarted.await(30, TimeUnit.SECONDS));
+            assertThat(readCount.get(), equalTo(drivers));
+            laterProceed.countDown();
+            finishHeldOpenOperators(operators, releaseUnits, done);
+        } finally {
+            laterProceed.countDown();
+            releaseUnits.countDown();
+            pool.shutdownNow();
+            assertTrue(pool.awaitTermination(10, TimeUnit.SECONDS));
+        }
+    }
+
+    /**
+     * Once remaining hits 0, further page polls and the eventual unit EOF both skip parked
+     * producers rather than opening them. Overflow is queued before remaining is zeroed so the
+     * producer cannot finish empty between the first poll and the skip check.
+     */
+    public void testFilteredLimitRampSkipsParkedWhenRemainingHitsZero() throws Exception {
+        int splitCount = 8;
+        int drivers = 4;
+        int progressPages = 2;
+        List<ExternalSplit> splits = new ArrayList<>();
+        for (int i = 0; i < splitCount; i++) {
+            splits.add(new FileSplit("test", StoragePath.of("s3://bucket/f" + i + ".parquet"), 0, 100, "parquet", Map.of(), Map.of()));
+        }
+        ExternalSliceQueue sliceQueue = new ExternalSliceQueue(splits);
+        AtomicInteger readCount = new AtomicInteger();
+        CountDownLatch firstEntered = new CountDownLatch(1);
+        CountDownLatch releaseUnits = new CountDownLatch(1);
+        HeldOpenPageReader formatReader = new HeldOpenPageReader(readCount, firstEntered, null, releaseUnits, null, false);
+        ExecutorService pool = Executors.newCachedThreadPool(EsExecutors.daemonThreadFactory("test", "filtered-limit-skip"));
+        try {
+            AsyncExternalSourceOperatorFactory factory = limitBudgetFactory(formatReader, sliceQueue, pool, FormatReader.NO_LIMIT, 10);
+            Limiter observed = new Limiter(100);
+            factory.setObservedLimiter(observed);
+            factory.setFilteredLimitRampProgressPages(progressPages);
+
+            CountDownLatch done = new CountDownLatch(drivers);
+            List<SourceOperator> operators = startRampOperators(factory, drivers, firstEntered, done);
+            pollQualifyingPages(operators.get(0), 1);
+            waitForBufferedPage(operators.get(0));
+            observed.tryAccumulateHits(observed.remaining());
+            pollQualifyingPages(operators.get(0), 1);
+            Page sibling = operators.get(1).getOutput();
+            if (sibling != null) {
+                sibling.releaseBlocks();
+            }
+            assertRampStayedAtOne(factory);
+            finishHeldOpenOperators(operators, releaseUnits, done);
+            assertThat(readCount.get(), equalTo(1));
+        } finally {
+            releaseUnits.countDown();
+            pool.shutdownNow();
+            assertTrue(pool.awaitTermination(10, TimeUnit.SECONDS));
+        }
+    }
+
+    /**
+     * Without an observed limiter the ramp is off, so the page hook is never installed and every
+     * driver starts immediately.
+     */
+    public void testFilteredLimitPageHookNoopsWithoutObservedLimiter() throws Exception {
+        assertPageHookDoesNotPark(FormatReader.NO_LIMIT, false);
+    }
+
+    /**
+     * A pushed source limiter disables the ramp, so the page hook is a no-op and every driver
+     * starts immediately even when an observed limiter is also installed.
+     */
+    public void testFilteredLimitPageHookNoopsWithPushedLimit() throws Exception {
+        assertPageHookDoesNotPark(100, true);
+    }
+
+    /**
+     * {@code Driver.closeEarlyFinishedOperators} closes after the last {@code getOutput} in the same
+     * pass, so {@code isBlocked} never settles {@code pendingPagePolled}. Close must decrement
+     * outstanding or a sibling parked on caught-up waits forever.
+     */
+    public void testCloseSettlesOutstandingEmittedPage() {
+        AsyncExternalSourceBuffer buffer = new AsyncExternalSourceBuffer(1024 * 1024);
+        AtomicInteger outstanding = new AtomicInteger();
+        DriverContext ctx = new DriverContext(BigArrays.NON_RECYCLING_INSTANCE, TEST_BLOCK_FACTORY, null);
+        AsyncExternalSourceOperator op = new AsyncExternalSourceOperator(
+            buffer,
+            ctx,
+            ExternalSourceMetrics.NOOP,
+            "s3",
+            "csv",
+            null,
+            null,
+            outstanding::decrementAndGet,
+            outstanding::incrementAndGet,
+            null
+        );
+        Page page = new Page(TEST_BLOCK_FACTORY.newIntArrayVector(new int[] { 1 }, 1).asBlock());
+        buffer.addPage(page);
+        buffer.finish(false);
+        Page out = op.getOutput();
+        assertNotNull(out);
+        assertThat(outstanding.get(), equalTo(1));
+        out.releaseBlocks();
+        op.close();
+        assertThat(outstanding.get(), equalTo(0));
+    }
+
+    /**
+     * A 0-row page never increments outstanding, so emptying the buffer must still wake caught-up.
+     */
+    public void testZeroRowPageWakesCaughtUp() {
+        AsyncExternalSourceBuffer buffer = new AsyncExternalSourceBuffer(1024 * 1024);
+        AtomicInteger wakes = new AtomicInteger();
+        DriverContext ctx = new DriverContext(BigArrays.NON_RECYCLING_INSTANCE, TEST_BLOCK_FACTORY, null);
+        AsyncExternalSourceOperator op = new AsyncExternalSourceOperator(
+            buffer,
+            ctx,
+            ExternalSourceMetrics.NOOP,
+            "s3",
+            "csv",
+            null,
+            null,
+            null,
+            null,
+            wakes::incrementAndGet
+        );
+        Page page = new Page(TEST_BLOCK_FACTORY.newIntArrayVector(new int[0], 0).asBlock());
+        buffer.addPage(page);
+        buffer.finish(false);
+        Page out = op.getOutput();
+        assertNotNull(out);
+        assertThat(out.getPositionCount(), equalTo(0));
+        out.releaseBlocks();
+        assertThat(wakes.get(), equalTo(1));
+        op.close();
+    }
+
+    /**
+     * Unpushed WHERE | LIMIT must not LIST page N+1 until LimitOperator has charged page N.
+     * {@code getOutput} increments outstanding; {@code isBlocked} is the handshake.
+     */
+    public void testQuiesceThenRefillWaitsUntilPagesCharged() throws Exception {
+        FileSplit first = new FileSplit("test", StoragePath.of("s3://bucket/f0.parquet"), 0, 100, "parquet", Map.of(), Map.of());
+        SplitDiscoveryContext seed = new SplitDiscoveryContext(
+            new SimpleSourceMetadata(List.of(), "parquet", "s3://bucket/*.parquet"),
+            FileList.EMPTY,
+            Map.of(),
+            PartitionMetadata.EMPTY,
+            List.of()
+        ).withPagedListing(true);
+        ExternalSliceQueue queue = new ExternalSliceQueue(List.of(first), new ListingContinuation(seed, new ListingResume("tok-1", 0, 0)));
+        AtomicInteger loads = new AtomicInteger();
+        CountDownLatch refillStarted = new CountDownLatch(1);
+        FileSplit second = new FileSplit("test", StoragePath.of("s3://bucket/f1.parquet"), 0, 100, "parquet", Map.of(), Map.of());
+        queue.setRefill((cont, cancelled, listener) -> {
+            loads.incrementAndGet();
+            refillStarted.countDown();
+            listener.onResponse(new SplitDiscoveryResult(List.of(second), 1, false, 0L, null, null, List.of()));
+        });
+
+        AtomicInteger readCount = new AtomicInteger();
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch proceed = new CountDownLatch(1);
+        LatchedPageReader formatReader = new LatchedPageReader(readCount, entered, proceed, 1);
+        ExecutorService pool = Executors.newCachedThreadPool(EsExecutors.daemonThreadFactory("test", "quiesce-refill"));
+        try {
+            AsyncExternalSourceOperatorFactory factory = limitBudgetFactory(formatReader, queue, pool, FormatReader.NO_LIMIT, 10);
+            factory.setObservedLimiter(new Limiter(100));
+
+            CountDownLatch done = new CountDownLatch(1);
+            DriverContext ctx = mockLimitBudgetDriverContext();
+            doAnswer(inv -> {
+                done.countDown();
+                return null;
+            }).when(ctx).removeAsyncAction();
+            SourceOperator op = factory.get(ctx);
+            assertTrue(entered.await(30, TimeUnit.SECONDS));
+            proceed.countDown();
+
+            AsyncExternalSourceOperator source = (AsyncExternalSourceOperator) op;
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+            while (source.hasQueuedPage() == false) {
+                if (System.nanoTime() > deadline) {
+                    throw new AssertionError("timed out waiting for the first page");
+                }
+                Thread.sleep(10);
+            }
+            Page page = op.getOutput();
+            assertNotNull(page);
+            page.releaseBlocks();
+            long parkedUntil = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(250);
+            while (System.nanoTime() < parkedUntil) {
+                assertThat("LIST must not start before Limit charges the page", loads.get(), equalTo(0));
+                Thread.sleep(10);
+            }
+            op.isBlocked();
+            assertTrue("refill starts after the handshake", refillStarted.await(30, TimeUnit.SECONDS));
+            assertThat(loads.get(), equalTo(1));
+
+            drainRemaining(op);
+            op.close();
+            assertTrue(done.await(30, TimeUnit.SECONDS));
+        } finally {
+            proceed.countDown();
+            pool.shutdownNow();
+            assertTrue(pool.awaitTermination(10, TimeUnit.SECONDS));
+        }
+    }
+
+    /**
+     * Exercises the real {@link AsyncExternalSourceOperatorFactory} producer park path: a
+     * synchronous ready refill records 0 empty waits, whereas an in-flight refill that parks the
+     * producer records 1 empty wait.
+     */
+    public void testEmptyWaitCountedAtProducerParkNotReadyPrefetch() throws Exception {
+        FileSplit first = new FileSplit("test", StoragePath.of("s3://bucket/f0.parquet"), 0, 100, "parquet", Map.of(), Map.of());
+        FileSplit second = new FileSplit("test", StoragePath.of("s3://bucket/f1.parquet"), 0, 100, "parquet", Map.of(), Map.of());
+        SplitDiscoveryContext seed = new SplitDiscoveryContext(
+            new SimpleSourceMetadata(List.of(), "parquet", "s3://bucket/*.parquet"),
+            FileList.EMPTY,
+            Map.of(),
+            PartitionMetadata.EMPTY,
+            List.of()
+        ).withPagedListing(true);
+
+        ExecutorService pool = Executors.newCachedThreadPool(EsExecutors.daemonThreadFactory("test", "empty-wait-producer"));
+        try {
+            // 1. Synchronous ready refill: completes immediately inside refill(), 0 empty waits.
+            ExternalPlanningIo readyIo = new ExternalPlanningIo();
+            ExternalSliceQueue readyQueue = new ExternalSliceQueue(
+                List.of(first),
+                new ListingContinuation(seed, new ListingResume("tok-1", 0, 0), readyIo)
+            );
+            readyQueue.setRefill(
+                (cont, cancelled, listener) -> listener.onResponse(
+                    new SplitDiscoveryResult(List.of(second), 1, false, 0L, null, null, List.of())
+                )
+            );
+            runSingleDriverAndDrain(readyQueue, pool);
+            assertEquals(new ExternalPlanningIo.RefillPagingStats(1, 0), readyIo.snapshotAndResetRefillPagingStats());
+
+            // 2. Genuinely parked async refill: producer parks on in-flight refill, recording 1 empty wait.
+            ExternalPlanningIo parkedIo = new ExternalPlanningIo();
+            ExternalSliceQueue parkedQueue = new ExternalSliceQueue(
+                List.of(first),
+                new ListingContinuation(seed, new ListingResume("tok-1", 0, 0), parkedIo)
+            );
+            CountDownLatch refillStarted = new CountDownLatch(1);
+            AtomicReference<ActionListener<SplitDiscoveryResult>> pending = new AtomicReference<>();
+            parkedQueue.setRefill((cont, cancelled, listener) -> {
+                pending.set(listener);
+                refillStarted.countDown();
+            });
+            AtomicInteger readCount = new AtomicInteger();
+            CountDownLatch entered = new CountDownLatch(1);
+            CountDownLatch proceed = new CountDownLatch(1);
+            LatchedPageReader reader = new LatchedPageReader(readCount, entered, proceed, 1);
+            AsyncExternalSourceOperatorFactory factory = limitBudgetFactory(reader, parkedQueue, pool, FormatReader.NO_LIMIT, 10);
+            CountDownLatch done = new CountDownLatch(1);
+            DriverContext ctx = mockLimitBudgetDriverContext();
+            doAnswer(inv -> {
+                done.countDown();
+                return null;
+            }).when(ctx).removeAsyncAction();
+            SourceOperator op = factory.get(ctx);
+            assertTrue(entered.await(30, TimeUnit.SECONDS));
+            proceed.countDown();
+            assertTrue("producer must start refill after exhausting page 1", refillStarted.await(30, TimeUnit.SECONDS));
+            // Accumulate across retries since snapshotAndResetRefillPagingStats() clears on read.
+            AtomicInteger observedPages = new AtomicInteger();
+            AtomicInteger observedWaits = new AtomicInteger();
+            assertBusy(() -> {
+                Page drained = op.getOutput();
+                if (drained != null) {
+                    drained.releaseBlocks();
+                }
+                assertFalse("producer must park on in-flight refill", op.isBlocked().listener().isDone());
+                ExternalPlanningIo.RefillPagingStats stats = parkedIo.snapshotAndResetRefillPagingStats();
+                observedPages.addAndGet(stats.refillPages());
+                observedWaits.addAndGet(stats.emptyWaits());
+                assertEquals("producer must record empty wait while parked on in-flight refill", 1, observedWaits.get());
+            });
+            assertEquals(0, observedPages.get());
+
+            pending.get().onResponse(new SplitDiscoveryResult(List.of(second), 1, false, 0L, null, null, List.of()));
+            drainRemaining(op);
+            op.close();
+            assertTrue(done.await(30, TimeUnit.SECONDS));
+            assertEquals(new ExternalPlanningIo.RefillPagingStats(1, 0), parkedIo.snapshotAndResetRefillPagingStats());
+        } finally {
+            pool.shutdownNow();
+            assertTrue(pool.awaitTermination(10, TimeUnit.SECONDS));
+        }
+    }
+
+    public void testQuiesceThenRefillEmptyWaitsCountOnlyUnfinishedQueueRefill() throws Exception {
+        ExecutorService pool = Executors.newCachedThreadPool(EsExecutors.daemonThreadFactory("test", "quiesce-empty-waits"));
+        FileSplit first = new FileSplit("ds", StoragePath.of("s3://b/1.csv"), 0, 10, "csv", Map.of(), Map.of());
+        FileSplit second = new FileSplit("ds", StoragePath.of("s3://b/2.csv"), 0, 10, "csv", Map.of(), Map.of());
+        SplitDiscoveryContext seed = new SplitDiscoveryContext(
+            new SimpleSourceMetadata(List.of(), "csv", "s3://b/*.csv"),
+            FileList.EMPTY,
+            Map.of(),
+            PartitionMetadata.EMPTY,
+            List.of()
+        ).withPagedListing(true);
+        try {
+            // 1. Quiesce wait stopped by observed LIMIT: neither empty wait nor refill page recorded.
+            ExternalPlanningIo stoppedIo = new ExternalPlanningIo();
+            ExternalSliceQueue stoppedQueue = new ExternalSliceQueue(
+                List.of(first),
+                new ListingContinuation(seed, new ListingResume("tok-1", 0, 0), stoppedIo)
+            );
+            AtomicInteger stoppedRefills = new AtomicInteger();
+            stoppedQueue.setRefill((cont, cancelled, listener) -> {
+                stoppedRefills.incrementAndGet();
+                listener.onResponse(new SplitDiscoveryResult(List.of(second), 1, false, 0L, null, null, List.of()));
+            });
+            {
+                AtomicInteger readCount = new AtomicInteger();
+                CountDownLatch entered = new CountDownLatch(1);
+                CountDownLatch proceed = new CountDownLatch(1);
+                LatchedPageReader reader = new LatchedPageReader(readCount, entered, proceed, 1);
+                AsyncExternalSourceOperatorFactory factory = limitBudgetFactory(reader, stoppedQueue, pool, FormatReader.NO_LIMIT, 10);
+                Limiter limiter = new Limiter(1);
+                factory.setObservedLimiter(limiter);
+                CountDownLatch done = new CountDownLatch(1);
+                DriverContext ctx = mockLimitBudgetDriverContext();
+                doAnswer(inv -> {
+                    done.countDown();
+                    return null;
+                }).when(ctx).removeAsyncAction();
+                SourceOperator op = factory.get(ctx);
+                assertTrue(entered.await(30, TimeUnit.SECONDS));
+                proceed.countDown();
+                assertBusy(() -> assertTrue("must park on caughtUp inside quiesceThenRefill", factory.hasCaughtUpWaiter()));
+                assertEquals(
+                    "quiesce wait on LIMIT accounting must not record empty wait",
+                    new ExternalPlanningIo.RefillPagingStats(0, 0),
+                    stoppedIo.snapshotAndResetRefillPagingStats()
+                );
+                Page page = op.getOutput();
+                assertNotNull(page);
+                limiter.tryAccumulateHits(page.getPositionCount());
+                page.releaseBlocks();
+                op.isBlocked();
+                drainRemaining(op);
+                op.close();
+                assertTrue(done.await(30, TimeUnit.SECONDS));
+                assertEquals(0, stoppedRefills.get());
+                assertEquals(new ExternalPlanningIo.RefillPagingStats(0, 0), stoppedIo.snapshotAndResetRefillPagingStats());
+            }
+
+            // 2. Quiesce wait followed by synchronous refill: 1 refill page, 0 empty waits.
+            ExternalPlanningIo syncIo = new ExternalPlanningIo();
+            ExternalSliceQueue syncQueue = new ExternalSliceQueue(
+                List.of(first),
+                new ListingContinuation(seed, new ListingResume("tok-1", 0, 0), syncIo)
+            );
+            syncQueue.setRefill(
+                (cont, cancelled, listener) -> listener.onResponse(
+                    new SplitDiscoveryResult(List.of(second), 1, false, 0L, null, null, List.of())
+                )
+            );
+            {
+                AtomicInteger readCount = new AtomicInteger();
+                CountDownLatch entered = new CountDownLatch(1);
+                CountDownLatch proceed = new CountDownLatch(1);
+                LatchedPageReader reader = new LatchedPageReader(readCount, entered, proceed, 1);
+                AsyncExternalSourceOperatorFactory factory = limitBudgetFactory(reader, syncQueue, pool, FormatReader.NO_LIMIT, 10);
+                factory.setObservedLimiter(new Limiter(100));
+                CountDownLatch done = new CountDownLatch(1);
+                DriverContext ctx = mockLimitBudgetDriverContext();
+                doAnswer(inv -> {
+                    done.countDown();
+                    return null;
+                }).when(ctx).removeAsyncAction();
+                SourceOperator op = factory.get(ctx);
+                assertTrue(entered.await(30, TimeUnit.SECONDS));
+                proceed.countDown();
+                assertBusy(() -> assertTrue("must park on caughtUp inside quiesceThenRefill", factory.hasCaughtUpWaiter()));
+                assertEquals(
+                    "quiesce wait on LIMIT accounting must not record empty wait",
+                    new ExternalPlanningIo.RefillPagingStats(0, 0),
+                    syncIo.snapshotAndResetRefillPagingStats()
+                );
+                Page page = op.getOutput();
+                assertNotNull(page);
+                page.releaseBlocks();
+                op.isBlocked();
+                drainRemaining(op);
+                op.close();
+                assertTrue(done.await(30, TimeUnit.SECONDS));
+                assertEquals(new ExternalPlanningIo.RefillPagingStats(1, 0), syncIo.snapshotAndResetRefillPagingStats());
+            }
+
+            // 3. Quiesce wait followed by unfinished async refill: 0 while quiescing, 1 once refill starts.
+            ExternalPlanningIo asyncIo = new ExternalPlanningIo();
+            ExternalSliceQueue asyncQueue = new ExternalSliceQueue(
+                List.of(first),
+                new ListingContinuation(seed, new ListingResume("tok-1", 0, 0), asyncIo)
+            );
+            CountDownLatch refillStarted = new CountDownLatch(1);
+            AtomicReference<ActionListener<SplitDiscoveryResult>> pending = new AtomicReference<>();
+            asyncQueue.setRefill((cont, cancelled, listener) -> {
+                pending.set(listener);
+                refillStarted.countDown();
+            });
+            {
+                AtomicInteger readCount = new AtomicInteger();
+                CountDownLatch entered = new CountDownLatch(1);
+                CountDownLatch proceed = new CountDownLatch(1);
+                LatchedPageReader reader = new LatchedPageReader(readCount, entered, proceed, 1);
+                AsyncExternalSourceOperatorFactory factory = limitBudgetFactory(reader, asyncQueue, pool, FormatReader.NO_LIMIT, 10);
+                factory.setObservedLimiter(new Limiter(100));
+                CountDownLatch done = new CountDownLatch(1);
+                DriverContext ctx = mockLimitBudgetDriverContext();
+                doAnswer(inv -> {
+                    done.countDown();
+                    return null;
+                }).when(ctx).removeAsyncAction();
+                SourceOperator op = factory.get(ctx);
+                assertTrue(entered.await(30, TimeUnit.SECONDS));
+                proceed.countDown();
+                assertBusy(() -> assertTrue("must park on caughtUp inside quiesceThenRefill", factory.hasCaughtUpWaiter()));
+                assertEquals(
+                    "quiesce wait on LIMIT accounting must not record empty wait",
+                    new ExternalPlanningIo.RefillPagingStats(0, 0),
+                    asyncIo.snapshotAndResetRefillPagingStats()
+                );
+                Page page = op.getOutput();
+                assertNotNull(page);
+                page.releaseBlocks();
+                op.isBlocked();
+                assertTrue("refill must start after quiesce clears", refillStarted.await(30, TimeUnit.SECONDS));
+                AtomicInteger observedWaits = new AtomicInteger();
+                assertBusy(() -> {
+                    ExternalPlanningIo.RefillPagingStats stats = asyncIo.snapshotAndResetRefillPagingStats();
+                    observedWaits.addAndGet(stats.emptyWaits());
+                    assertEquals("unfinished refill after quiesce must record 1 empty wait", 1, observedWaits.get());
+                    assertEquals(0, stats.refillPages());
+                });
+                pending.get().onResponse(new SplitDiscoveryResult(List.of(second), 1, false, 0L, null, null, List.of()));
+                drainRemaining(op);
+                op.close();
+                assertTrue(done.await(30, TimeUnit.SECONDS));
+                assertEquals(new ExternalPlanningIo.RefillPagingStats(1, 0), asyncIo.snapshotAndResetRefillPagingStats());
+            }
+        } finally {
+            pool.shutdownNow();
+            assertTrue(pool.awaitTermination(10, TimeUnit.SECONDS));
+        }
+    }
+
+    private void runSingleDriverAndDrain(ExternalSliceQueue queue, ExecutorService pool) throws Exception {
+        AtomicInteger readCount = new AtomicInteger();
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch proceed = new CountDownLatch(1);
+        LatchedPageReader reader = new LatchedPageReader(readCount, entered, proceed, 1);
+        AsyncExternalSourceOperatorFactory factory = limitBudgetFactory(reader, queue, pool, FormatReader.NO_LIMIT, 10);
+        CountDownLatch done = new CountDownLatch(1);
+        DriverContext ctx = mockLimitBudgetDriverContext();
+        doAnswer(inv -> {
+            done.countDown();
+            return null;
+        }).when(ctx).removeAsyncAction();
+        SourceOperator op = factory.get(ctx);
+        assertTrue(entered.await(30, TimeUnit.SECONDS));
+        proceed.countDown();
+        drainRemaining(op);
+        op.close();
+        assertTrue(done.await(30, TimeUnit.SECONDS));
+    }
+
+    /**
+     * Hard-cutting one driver ({@code op0.close()}) while a sibling driver ({@code op1}) is still
+     * running and sharing the in-flight {@link ExternalSliceQueue#refill} must not cancel the
+     * shared refill.
+     */
+    public void testSingleDriverHardCutDoesNotCancelSharedRefill() throws Exception {
+        FileSplit first = new FileSplit("test", StoragePath.of("s3://bucket/f0.parquet"), 0, 100, "parquet", Map.of(), Map.of());
+        FileSplit second = new FileSplit("test", StoragePath.of("s3://bucket/f1.parquet"), 0, 100, "parquet", Map.of(), Map.of());
+        SplitDiscoveryContext seed = new SplitDiscoveryContext(
+            new SimpleSourceMetadata(List.of(), "parquet", "s3://bucket/*.parquet"),
+            FileList.EMPTY,
+            Map.of(),
+            PartitionMetadata.EMPTY,
+            List.of()
+        ).withPagedListing(true);
+        ExternalSliceQueue queue = new ExternalSliceQueue(List.of(first), new ListingContinuation(seed, new ListingResume("tok-1", 0, 0)));
+
+        CountDownLatch refillEntered = new CountDownLatch(1);
+        CountDownLatch releaseRefill = new CountDownLatch(1);
+        CountDownLatch refillFinished = new CountDownLatch(1);
+        AtomicReference<Boolean> sawCancelled = new AtomicReference<>();
+        ExecutorService refillIo = Executors.newSingleThreadExecutor(EsExecutors.daemonThreadFactory("test", "shared-refill-io"));
+        queue.setRefill((cont, cancelled, listener) -> refillIo.execute(() -> {
+            refillEntered.countDown();
+            try {
+                if (releaseRefill.await(30, TimeUnit.SECONDS) == false) {
+                    listener.onFailure(new IllegalStateException("timed out waiting to release refill"));
+                    return;
+                }
+                boolean isCancelled = cancelled.getAsBoolean();
+                sawCancelled.set(isCancelled);
+                if (isCancelled) {
+                    listener.onFailure(new TaskCancelledException("cancelled"));
+                } else {
+                    listener.onResponse(new SplitDiscoveryResult(List.of(second), 1, false, 0L, null, null, List.of()));
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                listener.onFailure(e);
+            } finally {
+                refillFinished.countDown();
+            }
+        }));
+
+        AtomicInteger readCount = new AtomicInteger();
+        LatchedPageReader formatReader = new LatchedPageReader(readCount, new CountDownLatch(1), null, 1);
+        ExecutorService pool = Executors.newCachedThreadPool(EsExecutors.daemonThreadFactory("test", "shared-refill-prod"));
+        SourceOperator op0 = null;
+        SourceOperator op1 = null;
+        boolean op0Closed = false;
+        boolean op1Closed = false;
+        try {
+            AsyncExternalSourceOperatorFactory factory = limitBudgetFactory(formatReader, queue, pool, FormatReader.NO_LIMIT, 10);
+            CountDownLatch op0Done = new CountDownLatch(1);
+            DriverContext ctx0 = mockLimitBudgetDriverContext();
+            doAnswer(inv -> {
+                op0Done.countDown();
+                return null;
+            }).when(ctx0).removeAsyncAction();
+
+            op0 = factory.get(ctx0);
+            assertTrue(refillEntered.await(30, TimeUnit.SECONDS));
+
+            CountDownLatch op1Done = new CountDownLatch(1);
+            DriverContext ctx1 = mockLimitBudgetDriverContext();
+            doAnswer(inv -> {
+                op1Done.countDown();
+                return null;
+            }).when(ctx1).removeAsyncAction();
+            op1 = factory.get(ctx1);
+
+            // Hard-cut op0 while op1 is still alive and sharing the in-flight refill.
+            op0.close();
+            op0Closed = true;
+            assertTrue(op0Done.await(30, TimeUnit.SECONDS));
+
+            releaseRefill.countDown();
+            assertTrue(refillFinished.await(30, TimeUnit.SECONDS));
+            int rows1 = drainRemaining(op1);
+            op1.close();
+            op1Closed = true;
+            assertTrue(op1Done.await(30, TimeUnit.SECONDS));
+
+            assertThat("one driver's hard-cut must not cancel a shared refill", sawCancelled.get(), equalTo(false));
+            assertThat(rows1, equalTo(1));
+        } finally {
+            releaseRefill.countDown();
+            if (op0 != null && op0Closed == false) {
+                op0.close();
+            }
+            if (op1 != null && op1Closed == false) {
+                op1.close();
+            }
+            pool.shutdownNow();
+            refillIo.shutdownNow();
+            assertTrue(pool.awaitTermination(10, TimeUnit.SECONDS));
+            assertTrue(refillIo.awaitTermination(10, TimeUnit.SECONDS));
+        }
+    }
+
+    /**
+     * Hard-cutting the driver whose {@code quiesceThenRefill} started an observed-LIMIT refill
+     * while a sibling driver ({@code op1}) is still open must not cancel the shared refill.
+     */
+    public void testSingleDriverHardCutDoesNotCancelQuiescedRefill() throws Exception {
+        FileSplit first = new FileSplit("test", StoragePath.of("s3://bucket/f0.parquet"), 0, 100, "parquet", Map.of(), Map.of());
+        FileSplit second = new FileSplit("test", StoragePath.of("s3://bucket/f1.parquet"), 0, 100, "parquet", Map.of(), Map.of());
+        SplitDiscoveryContext seed = new SplitDiscoveryContext(
+            new SimpleSourceMetadata(List.of(), "parquet", "s3://bucket/*.parquet"),
+            FileList.EMPTY,
+            Map.of(),
+            PartitionMetadata.EMPTY,
+            List.of()
+        ).withPagedListing(true);
+        ExternalSliceQueue queue = new ExternalSliceQueue(List.of(first), new ListingContinuation(seed, new ListingResume("tok-1", 0, 0)));
+
+        CountDownLatch refillEntered = new CountDownLatch(1);
+        CountDownLatch releaseRefill = new CountDownLatch(1);
+        CountDownLatch refillFinished = new CountDownLatch(1);
+        AtomicReference<Boolean> sawCancelled = new AtomicReference<>();
+        ExecutorService refillIo = Executors.newSingleThreadExecutor(EsExecutors.daemonThreadFactory("test", "quiesced-refill-io"));
+        queue.setRefill((cont, cancelled, listener) -> refillIo.execute(() -> {
+            refillEntered.countDown();
+            try {
+                if (releaseRefill.await(30, TimeUnit.SECONDS) == false) {
+                    listener.onFailure(new IllegalStateException("timed out waiting to release refill"));
+                    return;
+                }
+                boolean isCancelled = cancelled.getAsBoolean();
+                sawCancelled.set(isCancelled);
+                if (isCancelled) {
+                    listener.onFailure(new TaskCancelledException("cancelled"));
+                } else {
+                    listener.onResponse(new SplitDiscoveryResult(List.of(second), 1, false, 0L, null, null, List.of()));
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                listener.onFailure(e);
+            } finally {
+                refillFinished.countDown();
+            }
+        }));
+
+        AtomicInteger readCount = new AtomicInteger();
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch proceed = new CountDownLatch(1);
+        LatchedPageReader formatReader = new LatchedPageReader(readCount, entered, proceed, 1);
+        ExecutorService pool = Executors.newCachedThreadPool(EsExecutors.daemonThreadFactory("test", "quiesced-refill-prod"));
+        SourceOperator op0 = null;
+        SourceOperator op1 = null;
+        boolean op0Closed = false;
+        boolean op1Closed = false;
+        try {
+            AsyncExternalSourceOperatorFactory factory = limitBudgetFactory(formatReader, queue, pool, FormatReader.NO_LIMIT, 10);
+            factory.setObservedLimiter(new Limiter(100));
+
+            CountDownLatch op0Done = new CountDownLatch(1);
+            DriverContext ctx0 = mockLimitBudgetDriverContext();
+            doAnswer(inv -> {
+                op0Done.countDown();
+                return null;
+            }).when(ctx0).removeAsyncAction();
+            op0 = factory.get(ctx0);
+            assertTrue(entered.await(30, TimeUnit.SECONDS));
+            proceed.countDown();
+
+            AsyncExternalSourceOperator source0 = (AsyncExternalSourceOperator) op0;
+            assertBusy(() -> assertTrue("op0 must park on caughtUp inside quiesceThenRefill", factory.hasCaughtUpWaiter()));
+            assertTrue(source0.hasQueuedPage());
+
+            Page page = op0.getOutput();
+            assertNotNull(page);
+            page.releaseBlocks();
+            op0.isBlocked();
+            assertTrue(refillEntered.await(30, TimeUnit.SECONDS));
+
+            // Create op1 only after op0's quiesceThenRefill has started the refill so op1 cannot win
+            // the single-flight refill slot first.
+            CountDownLatch op1Done = new CountDownLatch(1);
+            DriverContext ctx1 = mockLimitBudgetDriverContext();
+            doAnswer(inv -> {
+                op1Done.countDown();
+                return null;
+            }).when(ctx1).removeAsyncAction();
+            op1 = factory.get(ctx1);
+
+            // Hard-cut op0 (whose quiesceThenRefill started the refill) while op1 is still open.
+            op0.close();
+            op0Closed = true;
+            assertTrue(op0Done.await(30, TimeUnit.SECONDS));
+
+            releaseRefill.countDown();
+            assertTrue(refillFinished.await(30, TimeUnit.SECONDS));
+            int rows1 = drainRemaining(op1);
+            op1.close();
+            op1Closed = true;
+            assertTrue(op1Done.await(30, TimeUnit.SECONDS));
+
+            assertThat("hard-cutting one driver must not cancel a quiesced shared refill", sawCancelled.get(), equalTo(false));
+            assertThat(rows1, equalTo(1));
+        } finally {
+            proceed.countDown();
+            releaseRefill.countDown();
+            if (op0 != null && op0Closed == false) {
+                op0.close();
+            }
+            if (op1 != null && op1Closed == false) {
+                op1.close();
+            }
+            pool.shutdownNow();
+            refillIo.shutdownNow();
+            assertTrue(pool.awaitTermination(10, TimeUnit.SECONDS));
+            assertTrue(refillIo.awaitTermination(10, TimeUnit.SECONDS));
+        }
+    }
+
+    /**
+     * Hard-cutting every live driver must cancel an in-flight {@link ExternalSliceQueue#refill}.
+     */
+    public void testAllDriversHardCutCancelsSharedRefill() throws Exception {
+        FileSplit first = new FileSplit("test", StoragePath.of("s3://bucket/f0.parquet"), 0, 100, "parquet", Map.of(), Map.of());
+        SplitDiscoveryContext seed = new SplitDiscoveryContext(
+            new SimpleSourceMetadata(List.of(), "parquet", "s3://bucket/*.parquet"),
+            FileList.EMPTY,
+            Map.of(),
+            PartitionMetadata.EMPTY,
+            List.of()
+        ).withPagedListing(true);
+        ExternalSliceQueue queue = new ExternalSliceQueue(List.of(first), new ListingContinuation(seed, new ListingResume("tok-1", 0, 0)));
+
+        CountDownLatch refillEntered = new CountDownLatch(1);
+        CountDownLatch releaseRefill = new CountDownLatch(1);
+        CountDownLatch refillFinished = new CountDownLatch(1);
+        AtomicReference<Boolean> sawCancelled = new AtomicReference<>();
+        ExecutorService refillIo = Executors.newSingleThreadExecutor(EsExecutors.daemonThreadFactory("test", "all-cut-refill-io"));
+        queue.setRefill((cont, cancelled, listener) -> refillIo.execute(() -> {
+            refillEntered.countDown();
+            try {
+                if (releaseRefill.await(30, TimeUnit.SECONDS) == false) {
+                    listener.onFailure(new IllegalStateException("timed out waiting to release refill"));
+                    return;
+                }
+                boolean isCancelled = cancelled.getAsBoolean();
+                sawCancelled.set(isCancelled);
+                if (isCancelled) {
+                    listener.onFailure(new TaskCancelledException("cancelled"));
+                } else {
+                    listener.onResponse(new SplitDiscoveryResult(List.of(), 0, false, 0L, null, null, List.of()));
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                listener.onFailure(e);
+            } finally {
+                refillFinished.countDown();
+            }
+        }));
+
+        AtomicInteger readCount = new AtomicInteger();
+        LatchedPageReader formatReader = new LatchedPageReader(readCount, new CountDownLatch(1), null, 1);
+        ExecutorService pool = Executors.newCachedThreadPool(EsExecutors.daemonThreadFactory("test", "all-cut-refill-prod"));
+        SourceOperator op0 = null;
+        SourceOperator op1 = null;
+        boolean op0Closed = false;
+        boolean op1Closed = false;
+        try {
+            AsyncExternalSourceOperatorFactory factory = limitBudgetFactory(formatReader, queue, pool, FormatReader.NO_LIMIT, 10);
+            CountDownLatch op0Done = new CountDownLatch(1);
+            DriverContext ctx0 = mockLimitBudgetDriverContext();
+            doAnswer(inv -> {
+                op0Done.countDown();
+                return null;
+            }).when(ctx0).removeAsyncAction();
+            op0 = factory.get(ctx0);
+            assertTrue(refillEntered.await(30, TimeUnit.SECONDS));
+
+            CountDownLatch op1Done = new CountDownLatch(1);
+            DriverContext ctx1 = mockLimitBudgetDriverContext();
+            doAnswer(inv -> {
+                op1Done.countDown();
+                return null;
+            }).when(ctx1).removeAsyncAction();
+            op1 = factory.get(ctx1);
+
+            op0.close();
+            op0Closed = true;
+            op1.close();
+            op1Closed = true;
+            releaseRefill.countDown();
+
+            assertTrue(refillFinished.await(30, TimeUnit.SECONDS));
+            assertTrue(op0Done.await(30, TimeUnit.SECONDS));
+            assertTrue(op1Done.await(30, TimeUnit.SECONDS));
+
+            assertThat("hard-cutting every driver must cancel the refill", sawCancelled.get(), equalTo(true));
+        } finally {
+            releaseRefill.countDown();
+            if (op0 != null && op0Closed == false) {
+                op0.close();
+            }
+            if (op1 != null && op1Closed == false) {
+                op1.close();
+            }
+            pool.shutdownNow();
+            refillIo.shutdownNow();
+            assertTrue(pool.awaitTermination(10, TimeUnit.SECONDS));
+            assertTrue(refillIo.awaitTermination(10, TimeUnit.SECONDS));
+        }
+    }
+
+    /**
+     * After the cap is already 2, two drivers polling at once must double once (2→4), not twice
+     * (2→8). Eight drivers make the extra doubling visible: four readers start, not eight.
+     * One hit is charged after the first interval, so that widening is a decrease. Two empty
+     * intervals would release every parked producer instead.
+     */
+    public void testFilteredLimitRampDoesNotDoubleTwiceWhenTwoDriversPoll() throws Exception {
+        int splitCount = 16;
+        int drivers = 8;
+        int progressPages = 2;
+        List<ExternalSplit> splits = new ArrayList<>();
+        for (int i = 0; i < splitCount; i++) {
+            splits.add(new FileSplit("test", StoragePath.of("s3://bucket/f" + i + ".parquet"), 0, 100, "parquet", Map.of(), Map.of()));
+        }
+        ExternalSliceQueue sliceQueue = new ExternalSliceQueue(splits);
+        AtomicInteger readCount = new AtomicInteger();
+        CountDownLatch firstEntered = new CountDownLatch(1);
+        CountDownLatch laterStarted = new CountDownLatch(drivers - 1);
+        CountDownLatch releaseUnits = new CountDownLatch(1);
+        HeldOpenPageReader formatReader = new HeldOpenPageReader(readCount, firstEntered, laterStarted, releaseUnits, null, true);
+        ExecutorService pool = Executors.newCachedThreadPool(EsExecutors.daemonThreadFactory("test", "filtered-limit-concurrent"));
+        ExecutorService pollers = Executors.newFixedThreadPool(2, EsExecutors.daemonThreadFactory("test", "filtered-limit-poll"));
+        try {
+            AsyncExternalSourceOperatorFactory factory = limitBudgetFactory(formatReader, sliceQueue, pool, FormatReader.NO_LIMIT, 10);
+            Limiter observed = new Limiter(10_000);
+            factory.setObservedLimiter(observed);
+            factory.setFilteredLimitRampProgressPages(progressPages);
+
+            CountDownLatch done = new CountDownLatch(drivers);
+            List<SourceOperator> operators = startRampOperators(factory, drivers, firstEntered, done);
+            pollQualifyingPages(operators.get(0), progressPages + 1);
+            assertBusy(() -> assertThat(readCount.get(), equalTo(2)));
+            observed.tryAccumulateHits(1);
+            assertBusy(() -> {
+                assertTrue("first operator must already have a page", operators.get(0).isBlocked().listener().isDone());
+                assertTrue("second operator must already have a page", operators.get(1).isBlocked().listener().isDone());
+            });
+            pollQualifyingPages(operators.get(1), 1);
+            CountDownLatch startPoll = new CountDownLatch(1);
+            CountDownLatch polled = new CountDownLatch(2);
+            for (int i = 0; i < 2; i++) {
+                SourceOperator operator = operators.get(i);
+                pollers.execute(() -> {
+                    try {
+                        if (startPoll.await(30, TimeUnit.SECONDS) == false) {
+                            throw new AssertionError("timed out waiting to start concurrent poll");
+                        }
+                        pollQualifyingPages(operator, 1);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new AssertionError(e);
+                    } finally {
+                        polled.countDown();
+                    }
+                });
+            }
+            startPoll.countDown();
+            assertTrue(polled.await(30, TimeUnit.SECONDS));
+            assertThat("cap must double once 2→4, not twice 2→8", factory.filteredLimitRampCap(), equalTo(4));
+            assertThat(factory.filteredLimitParkedCount(), equalTo(4));
+            assertBusy(() -> assertThat(readCount.get(), equalTo(4)));
+            assertThat("exactly one doubling 2→4", readCount.get(), equalTo(4));
+            finishHeldOpenOperators(operators, releaseUnits, done);
+        } finally {
+            releaseUnits.countDown();
+            pollers.shutdownNow();
+            pool.shutdownNow();
+            assertTrue(pollers.awaitTermination(10, TimeUnit.SECONDS));
+            assertTrue(pool.awaitTermination(10, TimeUnit.SECONDS));
+        }
+    }
+
     public void testPushedLimiterIgnoresObservedLimiter() throws Exception {
         List<ExternalSplit> splits = List.of(
             new FileSplit("test", StoragePath.of("s3://bucket/f0.parquet"), 0, 100, "parquet", Map.of(), Map.of()),
@@ -6230,6 +7578,17 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
         int rowLimit,
         int maxBufferSize
     ) {
+        return limitBudgetFactory(formatReader, sliceQueue, executor, rowLimit, maxBufferSize, false);
+    }
+
+    private static AsyncExternalSourceOperatorFactory limitBudgetFactory(
+        FormatReader formatReader,
+        ExternalSliceQueue sliceQueue,
+        Executor executor,
+        int rowLimit,
+        int maxBufferSize,
+        boolean limitBehindPushedFilter
+    ) {
         return AsyncExternalSourceOperatorFactory.builder(
             new StubMultiFileStorageProvider(),
             formatReader,
@@ -6238,7 +7597,7 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
             100,
             maxBufferSize,
             executor
-        ).sliceQueue(sliceQueue).rowLimit(rowLimit).build();
+        ).sliceQueue(sliceQueue).rowLimit(rowLimit).limitBehindPushedFilter(limitBehindPushedFilter).build();
     }
 
     private static DriverContext mockLimitBudgetDriverContext() {
@@ -6262,15 +7621,264 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
             if (operator.isFinished()) {
                 return rows;
             }
-            Thread.yield();
             if (System.nanoTime() > deadline) {
                 throw new AssertionError("timed out draining operator");
             }
+            PlainActionFuture<Void> unblocked = new PlainActionFuture<>();
+            operator.isBlocked().listener().addListener(unblocked);
+            unblocked.actionGet(30, TimeUnit.SECONDS);
+        }
+    }
+
+    private void assertPageHookDoesNotPark(int rowLimit, boolean observedLimiter) throws Exception {
+        int splitCount = 4;
+        int drivers = 4;
+        List<ExternalSplit> splits = new ArrayList<>();
+        for (int i = 0; i < splitCount; i++) {
+            splits.add(new FileSplit("test", StoragePath.of("s3://bucket/f" + i + ".parquet"), 0, 100, "parquet", Map.of(), Map.of()));
+        }
+        ExternalSliceQueue sliceQueue = new ExternalSliceQueue(splits);
+        AtomicInteger readCount = new AtomicInteger();
+        CountDownLatch entered = new CountDownLatch(drivers);
+        CountDownLatch proceed = new CountDownLatch(1);
+        LatchedPageReader formatReader = new LatchedPageReader(readCount, entered, proceed, 1);
+        ExecutorService pool = Executors.newCachedThreadPool(EsExecutors.daemonThreadFactory("test", "filtered-limit-noop"));
+        try {
+            AsyncExternalSourceOperatorFactory factory = limitBudgetFactory(formatReader, sliceQueue, pool, rowLimit, 10);
+            if (observedLimiter) {
+                factory.setObservedLimiter(new Limiter(100));
+            }
+            CountDownLatch done = new CountDownLatch(drivers);
+            List<SourceOperator> operators = new ArrayList<>(drivers);
+            for (int i = 0; i < drivers; i++) {
+                DriverContext ctx = mockLimitBudgetDriverContext();
+                doAnswer(inv -> {
+                    done.countDown();
+                    return null;
+                }).when(ctx).removeAsyncAction();
+                operators.add(factory.get(ctx));
+            }
+            assertTrue(entered.await(30, TimeUnit.SECONDS));
+            assertThat(readCount.get(), equalTo(drivers));
+            proceed.countDown();
+            for (SourceOperator op : operators) {
+                drainRemaining(op);
+                op.close();
+            }
+            assertTrue(done.await(30, TimeUnit.SECONDS));
+        } finally {
+            proceed.countDown();
+            pool.shutdownNow();
+            assertTrue(pool.awaitTermination(10, TimeUnit.SECONDS));
+        }
+    }
+
+    private static void finishHeldOpenOperators(List<SourceOperator> operators, CountDownLatch releaseUnits, CountDownLatch done)
+        throws InterruptedException {
+        releaseUnits.countDown();
+        for (SourceOperator op : operators) {
+            drainRemaining(op);
+            op.close();
+        }
+        assertTrue(done.await(30, TimeUnit.SECONDS));
+    }
+
+    private static List<SourceOperator> startRampOperators(
+        AsyncExternalSourceOperatorFactory factory,
+        int drivers,
+        CountDownLatch firstEntered,
+        CountDownLatch done
+    ) throws InterruptedException {
+        List<SourceOperator> operators = new ArrayList<>(drivers);
+        DriverContext first = mockLimitBudgetDriverContext();
+        doAnswer(inv -> {
+            done.countDown();
+            return null;
+        }).when(first).removeAsyncAction();
+        operators.add(factory.get(first));
+        assertTrue(firstEntered.await(30, TimeUnit.SECONDS));
+        for (int i = 1; i < drivers; i++) {
+            DriverContext ctx = mockLimitBudgetDriverContext();
+            doAnswer(inv -> {
+                done.countDown();
+                return null;
+            }).when(ctx).removeAsyncAction();
+            operators.add(factory.get(ctx));
+        }
+        return operators;
+    }
+
+    private static void assertRampStayedAtOne(AsyncExternalSourceOperatorFactory factory) {
+        assertThat("remaining==0 must not double the cap", factory.filteredLimitRampCap(), equalTo(1));
+        assertThat("remaining==0 must skip every parked producer", factory.filteredLimitParkedCount(), equalTo(0));
+    }
+
+    /**
+     * Wait until an overflow page is queued. Must not call {@link SourceOperator#isBlocked()} or
+     * {@link SourceOperator#getOutput()}: both fire the deferred ramp hook. Finished-empty is a
+     * failure, not success — charging remaining after that discards the in-flight page. A pending
+     * producer failure is thrown immediately; {@link AsyncExternalSourceOperator#isFinished()} stays
+     * false while one is stored.
+     */
+    private void waitForBufferedPage(SourceOperator operator) throws Exception {
+        AsyncExternalSourceOperator source = (AsyncExternalSourceOperator) operator;
+        assertBusy(() -> {
+            source.throwIfFailed();
+            assertFalse("source finished before overflow page was buffered", operator.isFinished());
+            assertTrue("expected a queued overflow page", source.hasQueuedPage());
+        });
+    }
+
+    private static void pollQualifyingPages(SourceOperator operator, int pages) {
+        int got = 0;
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+        while (got < pages) {
+            Page page = operator.getOutput();
+            if (page != null) {
+                if (page.getPositionCount() > 0) {
+                    got++;
+                }
+                page.releaseBlocks();
+                continue;
+            }
+            if (operator.isFinished()) {
+                throw new AssertionError("finished after " + got + " of " + pages + " pages");
+            }
+            if (System.nanoTime() > deadline) {
+                throw new AssertionError("timed out polling " + pages + " pages, got " + got);
+            }
+            PlainActionFuture<Void> unblocked = new PlainActionFuture<>();
+            operator.isBlocked().listener().addListener(unblocked);
+            unblocked.actionGet(30, TimeUnit.SECONDS);
         }
     }
 
     private static Attribute attr(String name, DataType type) {
         return new FieldAttribute(Source.EMPTY, name, new EsField(name, type, Map.of(), true, EsField.TimeSeriesFieldType.NONE));
+    }
+
+    /**
+     * One case per path the factory dispatches to.
+     */
+    public void testTheConfiguredExtremumWidthReachesTheSliceQueueLeaf() throws Exception {
+        WidthCapturingReader reader = new WidthCapturingReader(false);
+        FileSplit split = new FileSplit("test", StoragePath.of("s3://bucket/whole.ndjson"), 0, 1024, "ndjson", Map.of(), Map.of());
+
+        AsyncExternalSourceOperatorFactory factory = widthFactory(reader, StoragePath.of("s3://bucket/whole.ndjson")).sliceQueue(
+            new ExternalSliceQueue(List.of(split))
+        ).build();
+
+        drainWidthFactory(factory);
+
+        assertEquals(1, reader.contexts.size());
+        assertEquals(NARROW_EXTREMUM_WIDTH, reader.contexts.get(0).statsMaxExtremumBytes());
+    }
+
+    public void testTheConfiguredExtremumWidthReachesTheNativeAsyncWholeFileRead() throws Exception {
+        WidthCapturingReader reader = new WidthCapturingReader(true);
+
+        drainWidthFactory(widthFactory(reader, StoragePath.of("s3://bucket/whole.test")).build());
+
+        assertEquals(1, reader.contexts.size());
+        assertEquals(NARROW_EXTREMUM_WIDTH, reader.contexts.get(0).statsMaxExtremumBytes());
+    }
+
+    public void testTheConfiguredExtremumWidthReachesTheSyncWrapperWholeFileRead() throws Exception {
+        WidthCapturingReader reader = new WidthCapturingReader(false);
+
+        drainWidthFactory(widthFactory(reader, StoragePath.of("s3://bucket/whole.test")).build());
+
+        assertEquals(1, reader.contexts.size());
+        assertEquals(NARROW_EXTREMUM_WIDTH, reader.contexts.get(0).statsMaxExtremumBytes());
+    }
+
+    public void testTheConfiguredExtremumWidthReachesTheMultiFileRead() throws Exception {
+        WidthCapturingReader reader = new WidthCapturingReader(false);
+        StoragePath path = StoragePath.of("s3://bucket/data/f1.test");
+        FileList fileList = GlobExpander.fileListOf(List.of(new StorageEntry(path, 100, Instant.EPOCH)), "s3://bucket/data/*.test");
+
+        drainWidthFactory(widthFactory(reader, path).fileList(fileList).build());
+
+        assertEquals(1, reader.contexts.size());
+        assertEquals(NARROW_EXTREMUM_WIDTH, reader.contexts.get(0).statsMaxExtremumBytes());
+    }
+
+    /** Nothing like the 1 KB default, so a dropped forward cannot pass for a wired one. */
+    private static final int NARROW_EXTREMUM_WIDTH = 64;
+
+    private static AsyncExternalSourceOperatorFactory.Builder widthFactory(FormatReader reader, StoragePath path) {
+        return AsyncExternalSourceOperatorFactory.builder(
+            new StubMultiFileStorageProvider(),
+            reader,
+            path,
+            List.of(attr("value", DataType.INTEGER)),
+            100,
+            10,
+            (Runnable r) -> r.run()
+        ).statsMaxExtremumBytes(NARROW_EXTREMUM_WIDTH);
+    }
+
+    private static void drainWidthFactory(AsyncExternalSourceOperatorFactory factory) throws Exception {
+        DriverContext driverContext = mock(DriverContext.class);
+        when(driverContext.blockFactory()).thenReturn(TEST_BLOCK_FACTORY);
+        doAnswer(inv -> null).when(driverContext).addAsyncAction();
+        doAnswer(inv -> null).when(driverContext).removeAsyncAction();
+
+        SourceOperator operator = factory.get(driverContext);
+        try {
+            while (operator.isFinished() == false) {
+                Page page = operator.getOutput();
+                if (page != null) {
+                    page.releaseBlocks();
+                }
+            }
+        } finally {
+            operator.close();
+        }
+    }
+
+    /** Records every {@link FormatReadContext} handed to it, and reports the native-async mode that path needs. */
+    private static class WidthCapturingReader implements NoConfigFormatReader {
+        private final List<FormatReadContext> contexts = new ArrayList<>();
+        private final boolean nativeAsync;
+
+        WidthCapturingReader(boolean nativeAsync) {
+            this.nativeAsync = nativeAsync;
+        }
+
+        @Override
+        public RowPositionStrategy rowPositionStrategy() {
+            return PassThroughRowPositionStrategy.INSTANCE;
+        }
+
+        @Override
+        public SourceMetadata metadata(StorageObject object) {
+            return null;
+        }
+
+        @Override
+        public CloseableIterator<Page> read(StorageObject object, FormatReadContext context) {
+            contexts.add(context);
+            return emptyIterator();
+        }
+
+        @Override
+        public boolean supportsNativeAsync() {
+            return nativeAsync;
+        }
+
+        @Override
+        public String formatName() {
+            return "test-width";
+        }
+
+        @Override
+        public List<String> fileExtensions() {
+            return List.of(".test");
+        }
+
+        @Override
+        public void close() {}
     }
 
     private static class LatchedPageReader implements NoConfigFormatReader {
@@ -6347,6 +7955,233 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
 
         @Override
         public void close() {}
+    }
+
+    /**
+     * First split emits 1-row pages until {@code releaseUnits} counts down, so tests can drive
+     * the page-progress ramp without unit EOF. Later splits count down {@code laterStarted} and
+     * either wait on {@code laterProceed} or also stay open when {@code holdLaterOpen} is set.
+     */
+    /** Opens through {@code delegate}, then holds the first open until {@code firstOpened} is released. */
+    private static class GatedFirstOpenReader implements NoConfigFormatReader {
+        private final NoConfigFormatReader delegate;
+        private final CountDownLatch firstOpened;
+        private final AtomicInteger opens = new AtomicInteger();
+
+        GatedFirstOpenReader(NoConfigFormatReader delegate, CountDownLatch firstOpened) {
+            this.delegate = delegate;
+            this.firstOpened = firstOpened;
+        }
+
+        @Override
+        public RowPositionStrategy rowPositionStrategy() {
+            return delegate.rowPositionStrategy();
+        }
+
+        @Override
+        public SourceMetadata metadata(StorageObject object) throws IOException {
+            return delegate.metadata(object);
+        }
+
+        @Override
+        public CloseableIterator<Page> read(StorageObject object, FormatReadContext context) throws IOException {
+            CloseableIterator<Page> iterator = delegate.read(object, context);
+            if (opens.incrementAndGet() == 1) {
+                awaitLatch(firstOpened);
+            }
+            return iterator;
+        }
+
+        @Override
+        public String formatName() {
+            return delegate.formatName();
+        }
+
+        @Override
+        public List<String> fileExtensions() {
+            return delegate.fileExtensions();
+        }
+
+        @Override
+        public void close() throws IOException {
+            delegate.close();
+        }
+    }
+
+    private static class HeldOpenPageReader implements NoConfigFormatReader {
+        private final AtomicInteger readCount;
+        private final CountDownLatch firstEntered;
+        @Nullable
+        private final CountDownLatch laterStarted;
+        private final CountDownLatch releaseUnits;
+        @Nullable
+        private final CountDownLatch laterProceed;
+        private final boolean holdLaterOpen;
+
+        HeldOpenPageReader(
+            AtomicInteger readCount,
+            CountDownLatch firstEntered,
+            @Nullable CountDownLatch laterStarted,
+            CountDownLatch releaseUnits,
+            @Nullable CountDownLatch laterProceed,
+            boolean holdLaterOpen
+        ) {
+            this.readCount = readCount;
+            this.firstEntered = firstEntered;
+            this.laterStarted = laterStarted;
+            this.releaseUnits = releaseUnits;
+            this.laterProceed = laterProceed;
+            this.holdLaterOpen = holdLaterOpen;
+        }
+
+        @Override
+        public RowPositionStrategy rowPositionStrategy() {
+            return PassThroughRowPositionStrategy.INSTANCE;
+        }
+
+        @Override
+        public SourceMetadata metadata(StorageObject object) {
+            return null;
+        }
+
+        @Override
+        public CloseableIterator<Page> read(StorageObject object, FormatReadContext context) {
+            int n = readCount.incrementAndGet();
+            if (n == 1) {
+                firstEntered.countDown();
+                return heldOpenIterator(releaseUnits);
+            }
+            if (laterStarted != null) {
+                laterStarted.countDown();
+            }
+            if (laterProceed != null) {
+                awaitLatch(laterProceed);
+            }
+            if (holdLaterOpen) {
+                return heldOpenIterator(releaseUnits);
+            }
+            return singleRowIterator();
+        }
+
+        @Override
+        public String formatName() {
+            return "held-open-page";
+        }
+
+        @Override
+        public List<String> fileExtensions() {
+            return List.of(".parquet");
+        }
+
+        @Override
+        public void close() {}
+    }
+
+    private static CloseableIterator<Page> heldOpenIterator(CountDownLatch releaseUnits) {
+        return new CloseableIterator<>() {
+            @Override
+            public boolean hasNext() {
+                return releaseUnits.getCount() > 0;
+            }
+
+            @Override
+            public Page next() {
+                // hasNext() is the EOF gate. Always emit so a release between hasNext and next
+                // cannot fail the producer with NoSuchElementException.
+                return new Page(TEST_BLOCK_FACTORY.newIntArrayVector(new int[1], 1).asBlock());
+            }
+
+            @Override
+            public void close() {}
+        };
+    }
+
+    private static CloseableIterator<Page> singleRowIterator() {
+        return new CloseableIterator<>() {
+            private boolean consumed;
+
+            @Override
+            public boolean hasNext() {
+                return consumed == false;
+            }
+
+            @Override
+            public Page next() {
+                if (consumed) {
+                    throw new NoSuchElementException();
+                }
+                consumed = true;
+                return new Page(TEST_BLOCK_FACTORY.newIntArrayVector(new int[1], 1).asBlock());
+            }
+
+            @Override
+            public void close() {}
+        };
+    }
+
+    /**
+     * Every split is empty. Reads past {@link #EMPTY_UNITS} count down {@code laterStarted} and hold their
+     * producer until {@code releaseUnits}, so only the first units EOF.
+     */
+    private static class EmptyUnitsReader implements NoConfigFormatReader {
+        static final int EMPTY_UNITS = 2;
+        private final AtomicInteger readCount;
+        private final CountDownLatch firstEntered;
+        private final CountDownLatch laterStarted;
+        private final CountDownLatch releaseUnits;
+
+        EmptyUnitsReader(AtomicInteger readCount, CountDownLatch firstEntered, CountDownLatch laterStarted, CountDownLatch releaseUnits) {
+            this.readCount = readCount;
+            this.firstEntered = firstEntered;
+            this.laterStarted = laterStarted;
+            this.releaseUnits = releaseUnits;
+        }
+
+        @Override
+        public RowPositionStrategy rowPositionStrategy() {
+            return PassThroughRowPositionStrategy.INSTANCE;
+        }
+
+        @Override
+        public SourceMetadata metadata(StorageObject object) {
+            return null;
+        }
+
+        @Override
+        public CloseableIterator<Page> read(StorageObject object, FormatReadContext context) {
+            int n = readCount.incrementAndGet();
+            if (n == 1) {
+                firstEntered.countDown();
+            } else if (n > EMPTY_UNITS) {
+                laterStarted.countDown();
+                awaitLatch(releaseUnits);
+            }
+            return emptyIterator();
+        }
+
+        @Override
+        public String formatName() {
+            return "empty-units";
+        }
+
+        @Override
+        public List<String> fileExtensions() {
+            return List.of(".parquet");
+        }
+
+        @Override
+        public void close() {}
+    }
+
+    private static void awaitLatch(CountDownLatch latch) {
+        try {
+            if (latch.await(30, TimeUnit.SECONDS) == false) {
+                throw new AssertionError("timed out waiting on held-open reader");
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(e);
+        }
     }
 
     /**
@@ -7278,11 +9113,14 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
      * is identity; this override is required or the pin would never be observed.
      */
     private static class CountingBindAndSplitReader implements NoConfigFormatReader {
-        static final List<Attribute> INFERRED_SCHEMA = List.of(ref("inferred_a", DataType.KEYWORD), ref("inferred_b", DataType.LONG));
+        static final List<DatasetField> INFERRED_SCHEMA = List.of(
+            datasetColumn("inferred_a", DataType.KEYWORD, false),
+            datasetColumn("inferred_b", DataType.LONG, false)
+        );
 
         private final AtomicInteger metadataCalls;
         private final AtomicInteger readCalls;
-        private volatile List<Attribute> withSchemaReceived;
+        private volatile List<DatasetField> withSchemaReceived;
         private volatile boolean replaced;
 
         CountingBindAndSplitReader() {
@@ -7302,7 +9140,7 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
             return readCalls.get();
         }
 
-        List<Attribute> withSchemaReceived() {
+        List<DatasetField> withSchemaReceived() {
             return withSchemaReceived;
         }
 
@@ -7311,7 +9149,7 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
             metadataCalls.incrementAndGet();
             return new SourceMetadata() {
                 @Override
-                public List<Attribute> schema() {
+                public List<DatasetField> schema() {
                     return INFERRED_SCHEMA;
                 }
 
@@ -7328,7 +9166,7 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
         }
 
         @Override
-        public FormatReader withSchema(List<Attribute> schema) {
+        public FormatReader withSchema(List<DatasetField> schema) {
             withSchemaReceived = schema;
             // A distinct instance: production must assign fileReader = withSchema(...). Returning this
             // would let a dropped assignment still pass, because the original would both record and read.
@@ -7801,17 +9639,7 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
         @Override
         public SourceMetadata metadata(StorageObject object) {
             drain(object);
-            return new SimpleSourceMetadata(
-                List.of(
-                    new FieldAttribute(
-                        Source.EMPTY,
-                        "n",
-                        new EsField("n", DataType.INTEGER, Map.of(), false, EsField.TimeSeriesFieldType.NONE)
-                    )
-                ),
-                "ndjson",
-                object.path().toString()
-            );
+            return new SimpleSourceMetadata(List.of(datasetColumn("n", DataType.INTEGER, true)), "ndjson", object.path().toString());
         }
 
         @Override
@@ -8665,5 +10493,87 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
 
         @Override
         public void close() {}
+    }
+
+    public void testReaderForMapping_adaptedEmptyExcludesCastYesKeepsMissingYes() {
+        Attribute castCol = new FieldAttribute(
+            Source.EMPTY,
+            "cast_col",
+            new EsField("cast_col", DataType.KEYWORD, Map.of(), false, EsField.TimeSeriesFieldType.NONE)
+        );
+        Attribute missingCol = new FieldAttribute(
+            Source.EMPTY,
+            "missing_col",
+            new EsField("missing_col", DataType.INTEGER, Map.of(), false, EsField.TimeSeriesFieldType.NONE)
+        );
+        Expression castYes = new Equals(Source.EMPTY, castCol, new Literal(Source.EMPTY, new BytesRef("1"), DataType.KEYWORD), null);
+        Expression missingYes = new GreaterThan(Source.EMPTY, missingCol, new Literal(Source.EMPTY, 10, DataType.INTEGER), null);
+
+        AtomicReference<Object> lastPushed = new AtomicReference<>();
+        FormatReader baseReader = new NoConfigFormatReader() {
+            @Override
+            public RowPositionStrategy rowPositionStrategy() {
+                return PassThroughRowPositionStrategy.INSTANCE;
+            }
+
+            @Override
+            public SourceMetadata metadata(StorageObject object) {
+                return null;
+            }
+
+            @Override
+            public CloseableIterator<Page> read(StorageObject object, FormatReadContext context) {
+                return emptyIterator();
+            }
+
+            @Override
+            public String formatName() {
+                return "test-push";
+            }
+
+            @Override
+            public List<String> fileExtensions() {
+                return List.of(".test");
+            }
+
+            @Override
+            public FormatReader withPushedFilter(Object filter) {
+                lastPushed.set(filter);
+                return this;
+            }
+
+            @Override
+            public void close() {}
+        };
+
+        FilterPushdownSupport support = new FilterPushdownSupport() {
+            @Override
+            public Pushability canPush(Expression filter) {
+                return Pushability.YES;
+            }
+
+            @Override
+            public PushdownResult pushFilters(List<Expression> filters) {
+                return new PushdownResult(List.copyOf(filters), List.of());
+            }
+        };
+
+        AsyncExternalSourceOperatorFactory factory = AsyncExternalSourceOperatorFactory.builder(
+            mock(StorageProvider.class),
+            baseReader,
+            StoragePath.of("file:///data/test.test"),
+            List.of(castCol, missingCol),
+            1000,
+            10,
+            Runnable::run
+        ).pushedExpressions(List.of(castYes, missingYes)).pushdownSupport(support).build();
+
+        // Slot 0 (cast_col) maps with a widening cast; slot 1 (missing_col) is absent (-1).
+        // mapFilters drops both -> adapted.isEmpty(), so readerForMapping must exclude castYes
+        // (handled by castConjuncts in FilterExec) while still pushing missingYes (dropped from FilterExec).
+        ColumnMapping mapping = new ColumnMapping(new int[] { 0, -1 }, new DataType[] { DataType.KEYWORD, null });
+
+        factory.readerForMapping(mapping);
+        assertEquals(List.of(missingYes), lastPushed.get());
     }
 }

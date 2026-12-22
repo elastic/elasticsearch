@@ -447,6 +447,7 @@ FROM airports_mp_filtered, airports METADATA _index
 | WHERE duplications == 2
 | EVAL indexes = MV_SORT(indexes)
 ;
+warningRegex:Column name \[_index\] starts with \[_\], which is reserved for internal columns
 ignoreOrder:true
 
 duplications:long | abbrev:keyword | indexes:keyword
@@ -2737,6 +2738,7 @@ FROM (FROM view_with_fork),
 | KEEP _fork, emp_no
 | SORT _fork, emp_no
 ;
+warningRegex:Column name \[_fork\] starts with \[_\], which is reserved for internal columns
 
 _fork:keyword | emp_no:integer
 fork1         | 10092
@@ -2963,6 +2965,7 @@ FROM (FROM view_with_fork),
 | STATS c = COUNT(*) BY _fork, tag
 | SORT _fork, tag
 ;
+warningRegex:Column name \[_fork\] starts with \[_\], which is reserved for internal columns
 
 c:long | _fork:keyword | tag:keyword
 1      | fork1         | fork1-10091
@@ -2987,6 +2990,7 @@ FROM (FROM view_with_fork),
 | KEEP _fork, emp_no, language_name
 | SORT _fork, emp_no
 ;
+warningRegex:Column name \[_fork\] starts with \[_\], which is reserved for internal columns
 
 _fork:keyword | emp_no:integer | language_name:keyword
 fork1         | 10091          | Spanish
@@ -3609,6 +3613,7 @@ FROM (FROM employees_all | WHERE emp_no >= 10091 AND emp_no < 10093 | FORK (WHER
 | KEEP _fork, emp_no
 | SORT _fork, emp_no
 ;
+warningRegex:Column name \[_fork\] starts with \[_\], which is reserved for internal columns
 
 _fork:keyword | emp_no:integer
 fork1         | 10001
@@ -3657,6 +3662,7 @@ FROM (FROM view_with_fork),
 ;
 warningRegex:SET unmapped_fields.* does not affect the contents of (?=.*\[does_not_exist_field\])(?=.*\[employees_all\])
 warningRegex:SET unmapped_fields.* does not affect the contents of (?=.*\[does_not_exist_field\])(?=.*\[view_with_fork\])
+warningRegex:Column name \[_fork\] starts with \[_\], which is reserved for internal columns
 
 _fork:keyword | emp_no:integer | does_not_exist_field:keyword
 fork1         | 10091          | null
@@ -4041,4 +4047,105 @@ emp_no:integer | m:boolean | _fork:keyword
 10001          | true      | fork1
 10002          | true      | fork1
 10003          | true      | fork1
+;
+
+// A bare name after LEFT JOIN or JOIN is short for (FROM name), so it can name a view.
+leftJoinView
+required_capability: join_on_subquery
+required_capability: join_on_subquery_short_forms
+required_capability: views_with_no_branching
+required_capability: views_crud_as_index_actions
+
+FROM employees
+| WHERE emp_no <= 10005
+| EVAL language_code = languages
+| LEFT JOIN view_languages ON language_code
+| KEEP emp_no, language_code, language_name
+| SORT emp_no
+;
+
+emp_no:integer | language_code:integer | language_name:keyword
+10001          | 2                     | French
+10002          | 5                     | null
+10003          | 4                     | German
+10004          | 5                     | null
+10005          | 1                     | English
+;
+
+joinView
+required_capability: join_on_subquery
+required_capability: join_on_subquery_short_forms
+required_capability: views_with_no_branching
+required_capability: views_crud_as_index_actions
+
+FROM employees
+| WHERE emp_no <= 10005
+| EVAL language_code = languages
+| JOIN view_languages ON language_code
+| KEEP emp_no, language_code, language_name
+| SORT emp_no
+;
+
+emp_no:integer | language_code:integer | language_name:keyword
+10001          | 2                     | French
+10003          | 4                     | German
+10005          | 1                     | English
+;
+
+eqlViewReturnsTheEqlRows
+required_capability: views_with_no_branching
+required_capability: views_crud_as_index_actions
+required_capability: eql_command
+
+FROM eql_test_processes
+| SORT name
+;
+
+name:keyword   | pid:long | @timestamp:datetime
+cmd.exe        | 100      | 2026-07-22T10:00:00.000Z
+powershell.exe | 200      | 2026-07-22T10:00:02.000Z
+;
+
+eqlViewComposesWithDownstreamCommands
+required_capability: views_with_no_branching
+required_capability: views_crud_as_index_actions
+required_capability: eql_command
+
+FROM eql_test_processes
+| WHERE pid > 100
+| EVAL year = DATE_EXTRACT("year", @timestamp)
+| KEEP name, year
+;
+
+name:keyword   | year:long
+powershell.exe | 2026
+;
+
+eqlViewInAUnionWithAnIndex
+required_capability: views_with_branching
+required_capability: views_crud_as_index_actions
+required_capability: eql_command
+
+FROM eql_test_processes, languages
+| STATS rows = COUNT(*), named = COUNT(name), languages = COUNT(language_name)
+;
+
+rows:long | named:long | languages:long
+6         | 2          | 4
+;
+
+eqlViewUnderInlineStats
+required_capability: views_with_no_branching
+required_capability: views_crud_as_index_actions
+required_capability: eql_command
+required_capability: inline_stats
+
+FROM eql_test_processes
+| INLINE STATS total = COUNT(*), latest = MAX(@timestamp)
+| SORT name
+;
+
+name:keyword   | pid:long | @timestamp:datetime      | total:long | latest:datetime
+cmd.exe        | 100      | 2026-07-22T10:00:00.000Z | 2          | 2026-07-22T10:00:02.000Z
+powershell.exe | 200      | 2026-07-22T10:00:02.000Z | 2          | 2026-07-22T10:00:02.000Z
 ;

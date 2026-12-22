@@ -13,7 +13,13 @@ import org.elasticsearch.xpack.core.watcher.common.stats.Counters;
 import org.elasticsearch.xpack.esql.datasources.DataSourceCounters;
 import org.elasticsearch.xpack.esql.datasources.spi.DataSourceTelemetryVocabulary.Type;
 
+import java.util.HashSet;
+import java.util.Map;
+import java.util.Set;
+
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.hasItem;
+import static org.hamcrest.Matchers.not;
 
 public class DataSourceUsageAccumulatorTests extends ESTestCase {
 
@@ -141,7 +147,7 @@ public class DataSourceUsageAccumulatorTests extends ESTestCase {
         // files 5 → lt_10 bucket (index 1)
         assertThat(acc.discoveryFilesScanned(1), equalTo(1L));
         // bytes 512 → lt_1k bucket (index 3)
-        assertThat(acc.discoveryBytesScanned(3), equalTo(1L));
+        assertThat(acc.discoveryBytesListed(3), equalTo(1L));
     }
 
     public void testRecordDiscoveryFailure() {
@@ -291,7 +297,7 @@ public class DataSourceUsageAccumulatorTests extends ESTestCase {
         // verify one populated bucket per histogram family (exact bucket derived from input values above)
         assertThat(counters.get("datasources.storage.requests.duration.lt_10ms"), equalTo(2L)); // two 5ms requests
         assertThat(counters.get("datasources.discovery.files_scanned.lt_10"), equalTo(1L));     // 5 files → index 1
-        assertThat(counters.get("datasources.discovery.bytes_scanned.lt_1k"), equalTo(1L));     // 512 bytes → index 3
+        assertThat(counters.get("datasources.discovery.bytes_listed.lt_1k"), equalTo(1L));     // 512 bytes → index 3
         assertThat(counters.get("datasources.parse.splits_scanned.lt_10"), equalTo(1L));        // 3 splits → index 1
         assertThat(counters.get("datasources.config.datasources.changes.by_op.created"), equalTo(0L));
         assertThat(counters.get("datasources.config.datasets.changes.by_op.rejected"), equalTo(0L));
@@ -303,10 +309,14 @@ public class DataSourceUsageAccumulatorTests extends ESTestCase {
         acc.recordConfigChange("datasources", "updated");
         acc.recordConfigChange("dataset", "deleted");
         acc.recordConfigChange("datasets", "rejected");
+        acc.recordConfigChange("datasource", "opened");
+        acc.recordConfigChange("datasets", "closed");
         assertThat(acc.configChanges(DataSourceUsageAccumulator.KIND_DATASOURCE, DataSourceUsageAccumulator.OP_CREATED), equalTo(1L));
         assertThat(acc.configChanges(DataSourceUsageAccumulator.KIND_DATASOURCE, DataSourceUsageAccumulator.OP_UPDATED), equalTo(1L));
         assertThat(acc.configChanges(DataSourceUsageAccumulator.KIND_DATASET, DataSourceUsageAccumulator.OP_DELETED), equalTo(1L));
         assertThat(acc.configChanges(DataSourceUsageAccumulator.KIND_DATASET, DataSourceUsageAccumulator.OP_REJECTED), equalTo(1L));
+        assertThat(acc.configChanges(DataSourceUsageAccumulator.KIND_DATASOURCE, DataSourceUsageAccumulator.OP_OPENED), equalTo(1L));
+        assertThat(acc.configChanges(DataSourceUsageAccumulator.KIND_DATASET, DataSourceUsageAccumulator.OP_CLOSED), equalTo(1L));
 
         Counters counters = new Counters();
         DataSourceCounters.populate(acc, counters);
@@ -314,6 +324,9 @@ public class DataSourceUsageAccumulatorTests extends ESTestCase {
         assertThat(counters.get("datasources.config.datasources.changes.by_op.updated"), equalTo(1L));
         assertThat(counters.get("datasources.config.datasets.changes.by_op.deleted"), equalTo(1L));
         assertThat(counters.get("datasources.config.datasets.changes.by_op.rejected"), equalTo(1L));
+        assertThat(counters.get("datasources.config.datasources.changes.by_op.opened"), equalTo(1L));
+        assertThat(counters.get("datasources.config.datasets.changes.by_op.closed"), equalTo(1L));
+        assertThat(counters.get("datasources.config.datasources.changes.by_op.closed"), equalTo(0L));
     }
 
     public void testRecordQueryFailureByErrorType() {
@@ -582,6 +595,9 @@ public class DataSourceUsageAccumulatorTests extends ESTestCase {
         Counters counters = new Counters();
         DataSourceCounters.populate(new DataSourceUsageAccumulator(), counters);
         for (String errorType : DataSourceUsageAccumulator.ERROR_TYPE_NAMES) {
+            if (DataSourceUsageAccumulator.ERROR_TYPE_CLOSED.equals(errorType)) {
+                continue; // a query is refused for a closed data source, storage never fails that way: see the test below
+            }
             assertThat(counters.get("datasources.storage.errors.by_error_type." + errorType), equalTo(0L));
         }
         for (String format : DataSourceUsageAccumulator.FORMAT_NAMES) {
@@ -590,6 +606,28 @@ public class DataSourceUsageAccumulatorTests extends ESTestCase {
         assertThat(counters.get("datasources.queries.by_format.mixed.by_outcome.success"), equalTo(0L));
         assertThat(counters.get("datasources.queries.by_type.mixed.by_outcome.success"), equalTo(0L));
         assertThat(counters.get("datasources.queries.by_type.s3.by_outcome.success"), equalTo(0L));
+    }
+
+    /** Only a query is refused because a data source is closed, so {@code closed} is not emitted for storage errors or discovery. */
+    public void testClosedIsOnlyAQueryFailureCategory() {
+        Counters counters = new Counters();
+        DataSourceCounters.populate(new DataSourceUsageAccumulator(), counters);
+        assertThat(counters.get("datasources.queries.failures.by_error_type.closed"), equalTo(0L));
+        Set<String> keys = new HashSet<>();
+        flatten("", counters.toNestedMap(), keys);
+        assertThat(keys, not(hasItem("datasources.storage.errors.by_error_type.closed")));
+        assertThat(keys, not(hasItem("datasources.discovery.failures.by_error_type.closed")));
+    }
+
+    private static void flatten(String prefix, Map<?, ?> map, Set<String> out) {
+        for (Map.Entry<?, ?> entry : map.entrySet()) {
+            String key = prefix.isEmpty() ? entry.getKey().toString() : prefix + "." + entry.getKey();
+            if (entry.getValue() instanceof Map<?, ?> nested) {
+                flatten(key, nested, out);
+            } else {
+                out.add(key);
+            }
+        }
     }
 
     /** Every client key exists even before any query was recorded. */
@@ -607,7 +645,9 @@ public class DataSourceUsageAccumulatorTests extends ESTestCase {
         DataSourceCounters.populate(new DataSourceUsageAccumulator(), counters);
         for (String errorType : DataSourceUsageAccumulator.ERROR_TYPE_NAMES) {
             assertThat(counters.get("datasources.queries.failures.by_error_type." + errorType), equalTo(0L));
-            assertThat(counters.get("datasources.discovery.failures.by_error_type." + errorType), equalTo(0L));
+            if (DataSourceUsageAccumulator.ERROR_TYPE_CLOSED.equals(errorType) == false) {
+                assertThat(counters.get("datasources.discovery.failures.by_error_type." + errorType), equalTo(0L));
+            }
         }
         for (String kind : DataSourceUsageAccumulator.KIND_NAMES) {
             for (String reason : DataSourceUsageAccumulator.REJECT_REASON_NAMES) {
@@ -755,5 +795,43 @@ public class DataSourceUsageAccumulatorTests extends ESTestCase {
             null
         );
         assertNull(ExternalSourceMetrics.NOOP.usageAccumulator());
+    }
+
+    public void testWarmingCountersAndPopulate() {
+        DataSourceUsageAccumulator acc = new DataSourceUsageAccumulator();
+        acc.recordWarmingEntry(DataSourceUsageAccumulator.WARMING_ENTRY_LISTING, 2L);
+        acc.recordWarmingEntry(DataSourceUsageAccumulator.WARMING_ENTRY_FOOTER_BYTES, 5L);
+        acc.recordWarmingEntry(DataSourceUsageAccumulator.WARMING_ENTRY_PARSED_FOOTER, 4L);
+        acc.recordWarmingEntry(DataSourceUsageAccumulator.WARMING_ENTRY_SCHEMA, 1L);
+        acc.recordWarmingEntry(DataSourceUsageAccumulator.WARMING_ENTRY_LISTING, -3L);
+        acc.recordWarmingRun(4096L, 7L, 25L);
+        acc.recordWarmingRun(-10L, -2L, -1L);
+        acc.recordWarmingAborted(DataSourceUsageAccumulator.WARMING_ABORT_DISABLED);
+        acc.recordWarmingAborted(DataSourceUsageAccumulator.WARMING_ABORT_DATASET_CLOSED);
+        acc.recordWarmingAborted(DataSourceUsageAccumulator.WARMING_ABORT_BUDGET);
+        acc.recordWarmingAborted(DataSourceUsageAccumulator.WARMING_ABORT_BREAKER);
+        acc.recordWarmingAborted(DataSourceUsageAccumulator.WARMING_ABORT_TTL);
+        acc.recordWarmingAborted(DataSourceUsageAccumulator.WARMING_ABORT_ERROR);
+
+        expectThrows(IllegalArgumentException.class, () -> acc.recordWarmingEntry(-1, 1L));
+        expectThrows(IllegalArgumentException.class, () -> acc.recordWarmingEntry(DataSourceUsageAccumulator.WARMING_ENTRY_COUNT, 1L));
+        expectThrows(IllegalArgumentException.class, () -> acc.recordWarmingAborted(-1));
+        expectThrows(IllegalArgumentException.class, () -> acc.recordWarmingAborted(DataSourceUsageAccumulator.WARMING_ABORT_COUNT));
+
+        Counters counters = new Counters();
+        DataSourceCounters.populate(acc, counters);
+        assertThat(counters.get("datasources.warming.entries.total.listing"), equalTo(2L));
+        assertThat(counters.get("datasources.warming.entries.total.footer_bytes"), equalTo(5L));
+        assertThat(counters.get("datasources.warming.entries.total.parsed_footer"), equalTo(4L));
+        assertThat(counters.get("datasources.warming.entries.total.schema"), equalTo(1L));
+        assertThat(counters.get("datasources.warming.bytes_read.total"), equalTo(4096L));
+        assertThat(counters.get("datasources.warming.requests.total"), equalTo(7L));
+        assertThat(counters.get("datasources.warming.duration_ms.total"), equalTo(25L));
+        assertThat(counters.get("datasources.warming.aborted.total.disabled"), equalTo(1L));
+        assertThat(counters.get("datasources.warming.aborted.total.dataset_closed"), equalTo(1L));
+        assertThat(counters.get("datasources.warming.aborted.total.budget"), equalTo(1L));
+        assertThat(counters.get("datasources.warming.aborted.total.breaker"), equalTo(1L));
+        assertThat(counters.get("datasources.warming.aborted.total.ttl"), equalTo(1L));
+        assertThat(counters.get("datasources.warming.aborted.total.error"), equalTo(1L));
     }
 }

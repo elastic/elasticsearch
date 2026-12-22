@@ -17,6 +17,7 @@ import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.inference.services.settings.DefaultSecretSettings;
 import org.elasticsearch.xpack.inference.services.settings.RateLimitSettings;
 
+import java.net.URI;
 import java.util.Map;
 
 import static org.elasticsearch.inference.TaskType.EMBEDDING;
@@ -24,6 +25,7 @@ import static org.elasticsearch.xpack.inference.TaskTypeTests.randomEmbeddingTas
 import static org.elasticsearch.xpack.inference.services.jinaai.JinaAIService.VALID_INPUT_TYPE_VALUES;
 import static org.elasticsearch.xpack.inference.services.jinaai.embeddings.JinaAIEmbeddingsTaskSettingsTests.getTaskSettingsMap;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.sameInstance;
 
 public class JinaAIEmbeddingsModelTests extends ESTestCase {
@@ -37,6 +39,75 @@ public class JinaAIEmbeddingsModelTests extends ESTestCase {
         String url = "some_URL";
         var model = createTextEmbeddingModel(url, randomAlphaOfLength(10), randomAlphaOfLength(10));
         assertThat(model.uri().toString(), is(url));
+    }
+
+    public void testConstructor_usesUrlFromServiceSettings() {
+        var url = "https://my-host.example.com/v1/embeddings";
+        var serviceSettings = new JinaAIEmbeddingServiceSettings("modelName", null, null, null, null, false, true, URI.create(url), null);
+        var model = new JinaAIEmbeddingsModel(
+            "inferenceId",
+            serviceSettings,
+            new JinaAIEmbeddingsTaskSettings(null, null),
+            null,
+            new DefaultSecretSettings(new SecureString("api_key".toCharArray())),
+            null,
+            EMBEDDING
+        );
+
+        assertThat(model.uri().toString(), is(url));
+    }
+
+    public void testConstructor_fromModelConfigurations_usesUrlFromServiceSettings() {
+        var url = "https://my-host.example.com/v1/embeddings";
+        var serviceSettings = new JinaAIEmbeddingServiceSettings("modelName", null, null, null, null, false, true, URI.create(url), null);
+        var original = new JinaAIEmbeddingsModel(
+            "inferenceId",
+            serviceSettings,
+            new JinaAIEmbeddingsTaskSettings(null, null),
+            null,
+            new DefaultSecretSettings(new SecureString("api_key".toCharArray())),
+            null,
+            EMBEDDING
+        );
+
+        var rebuilt = new JinaAIEmbeddingsModel(original.getConfigurations(), original.getSecrets());
+
+        assertThat(rebuilt.uri().toString(), is(url));
+    }
+
+    public void testRateLimitGroupingHash_withoutCustomUrl_groupsByApiKeyOnly() {
+        var apiKey = randomAlphaOfLength(10);
+        var model = createTextEmbeddingModel(null, randomAlphaOfLength(10), apiKey);
+        var otherModel = createTextEmbeddingModel(null, randomAlphaOfLength(10), apiKey);
+
+        assertThat(model.rateLimitGroupingHash(), is(model.apiKey().hashCode()));
+        assertThat(model.rateLimitGroupingHash(), is(otherModel.rateLimitGroupingHash()));
+    }
+
+    public void testRateLimitGroupingHash_withCustomUrl_groupsByApiKeyAndUrl() {
+        var apiKey = randomAlphaOfLength(10);
+        var defaultEndpointModel = createTextEmbeddingModel(null, "modelName", apiKey);
+        var model = createModelWithCustomUrl("https://host-a.example.com/v1/embeddings", apiKey);
+        var sameUrlModel = createModelWithCustomUrl("https://host-a.example.com/v1/embeddings", apiKey);
+        var otherUrlModel = createModelWithCustomUrl("https://host-b.example.com/v1/embeddings", apiKey);
+        var otherApiKeyModel = createModelWithCustomUrl("https://host-a.example.com/v1/embeddings", apiKey + "-other");
+
+        assertThat(model.rateLimitGroupingHash(), is(sameUrlModel.rateLimitGroupingHash()));
+        assertThat(model.rateLimitGroupingHash(), not(otherUrlModel.rateLimitGroupingHash()));
+        assertThat(model.rateLimitGroupingHash(), not(otherApiKeyModel.rateLimitGroupingHash()));
+        assertThat(model.rateLimitGroupingHash(), not(defaultEndpointModel.rateLimitGroupingHash()));
+    }
+
+    private static JinaAIEmbeddingsModel createModelWithCustomUrl(String url, String apiKey) {
+        return new JinaAIEmbeddingsModel(
+            "inferenceId",
+            new JinaAIEmbeddingServiceSettings("modelName", null, null, null, null, false, true, URI.create(url), null),
+            new JinaAIEmbeddingsTaskSettings(null, null),
+            null,
+            new DefaultSecretSettings(new SecureString(apiKey.toCharArray())),
+            null,
+            EMBEDDING
+        );
     }
 
     public void testOf_DoesNotOverrideAndModelRemainsEqual_WhenSettingsAreEmpty() {

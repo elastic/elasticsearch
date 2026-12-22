@@ -55,6 +55,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Semaphore;
+import java.util.stream.Collectors;
 
 /// Master-side service that proactively cancels shard recoveries that are no longer wanted.
 ///
@@ -201,7 +202,7 @@ public class RecoveryDirectCancellationService extends AbstractLifecycleComponen
         }
 
         final SnapshotsInProgress snapshotsInProgress = SnapshotsInProgress.get(event.state());
-        final boolean newMaster = event.previousState().nodes().isLocalNodeElectedMaster() == false;
+        final boolean newMaster = event.localNodeIsNewMaster();
         if (newMaster || snapshotsInProgress != SnapshotsInProgress.get(event.previousState()) || event.routingTableChanged()) {
             if (snapshotsInProgress.asStream().anyMatch(SnapshotsInProgress.Entry::hasShardsInWaitingState)) {
                 cancelRecoveriesBlockingSnapshots();
@@ -438,7 +439,12 @@ public class RecoveryDirectCancellationService extends AbstractLifecycleComponen
         if (deduplicatedRequests.isEmpty()) {
             return;
         }
-        logger.debug("sending direct cancellation requests {}", deduplicatedRequests);
+        logger.info(
+            "sending direct cancellation requests {}",
+            deduplicatedRequests.entrySet()
+                .stream()
+                .collect(Collectors.toMap(e -> e.getKey().getShortNodeDescription(), e -> e.getValue().cancellations()))
+        );
         for (var nodeRequest : deduplicatedRequests.entrySet()) {
             sendDirectCancelRecoveriesRequest(nodeRequest.getKey(), nodeRequest.getValue());
         }

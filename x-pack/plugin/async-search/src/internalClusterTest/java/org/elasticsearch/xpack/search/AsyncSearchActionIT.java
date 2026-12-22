@@ -712,6 +712,55 @@ public class AsyncSearchActionIT extends AsyncSearchIntegTestCase {
         updateClusterSettings(Settings.builder().put("search.max_async_search_response_size", (String) null));
     }
 
+    public void testStoreSavesAFailureInPlaceOfAResponseOverTheLimit() throws Exception {
+        int limit = 1000; // fits the initial response, but not the final one
+        updateClusterSettings(Settings.builder().put("search.max_async_search_response_size", limit + "b"));
+        try {
+            // Holds the shards, so the submit returns and stores the initial response before the search completes.
+            BlockingQueryBuilder.QueryLatch queryLatch = BlockingQueryBuilder.acquireQueryLatch(0);
+            SearchSourceBuilder source = new SearchSourceBuilder().query(new BlockingQueryBuilder(random().nextLong()))
+                .aggregation(AggregationBuilders.terms("terms").field("terms.keyword").size(numKeywords));
+            SubmitAsyncSearchRequest request = new SubmitAsyncSearchRequest(source, indexName).setWaitForCompletionTimeout(TimeValue.ZERO)
+                .setKeepOnCompletion(true);
+            String id;
+            AsyncSearchResponse submitted = submitAsyncSearch(request);
+            try {
+                assertTrue(submitted.isRunning());
+                id = submitted.getId();
+                assertNotNull(id);
+            } finally {
+                submitted.decRef();
+            }
+            // Unblocks the shards but keeps the latch, since shards that start late still read it. The test teardown clears it.
+            queryLatch.close();
+            ensureTaskCompletion(id);
+
+            // The store rejected the final response and saved a failure in its place, which the test framework checks is released.
+            AsyncSearchResponse stored = getAsyncSearch(id);
+            try {
+                assertFalse(stored.isRunning());
+                assertNull(stored.getSearchResponse());
+                assertThat(
+                    stored.getFailure().getMessage(),
+                    equalTo(
+                        "Can't store an async search response larger than ["
+                            + limit
+                            + "] bytes. This limit can be set by changing the ["
+                            + MAX_ASYNC_SEARCH_RESPONSE_SIZE_SETTING.getKey()
+                            + "] setting."
+                    )
+                );
+            } finally {
+                stored.decRef();
+            }
+            AsyncStatusResponse status = getAsyncStatus(id);
+            assertThat(status.getCompletionStatus(), equalTo(RestStatus.BAD_REQUEST));
+            deleteAsyncSearch(id);
+        } finally {
+            updateClusterSettings(Settings.builder().put("search.max_async_search_response_size", (String) null));
+        }
+    }
+
     public void testCCSCheckCompatibility() throws Exception {
         SubmitAsyncSearchRequest request = new SubmitAsyncSearchRequest(new SearchSourceBuilder().query(new DummyQueryBuilder() {
             @Override

@@ -24,6 +24,7 @@ import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.collect.Iterators;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
+import org.elasticsearch.common.logging.LoggerMessageFormat;
 import org.elasticsearch.common.lucene.BytesRefs;
 import org.elasticsearch.common.regex.Regex;
 import org.elasticsearch.common.settings.Settings;
@@ -114,6 +115,7 @@ import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolution;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceSpec;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSource;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSourceMetadata;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.expression.function.EsqlFunctionRegistry;
 import org.elasticsearch.xpack.esql.expression.function.FlattenedCases;
 import org.elasticsearch.xpack.esql.expression.function.scalar.spatial.StGeohash;
@@ -137,6 +139,7 @@ import org.elasticsearch.xpack.esql.optimizer.LogicalOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.LogicalPlanOptimizer;
 import org.elasticsearch.xpack.esql.parser.EsqlConfig;
 import org.elasticsearch.xpack.esql.parser.EsqlParser;
+import org.elasticsearch.xpack.esql.parser.ExpressionBuilder;
 import org.elasticsearch.xpack.esql.parser.QueryParam;
 import org.elasticsearch.xpack.esql.parser.QueryParams;
 import org.elasticsearch.xpack.esql.plan.EsqlStatement;
@@ -151,6 +154,7 @@ import org.elasticsearch.xpack.esql.plan.logical.Highlight;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.SourceCommand;
+import org.elasticsearch.xpack.esql.plan.logical.UnresolvedEqlRelation;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedRelation;
 import org.elasticsearch.xpack.esql.plan.logical.local.EmptyLocalSupplier;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
@@ -359,6 +363,11 @@ public final class EsqlTestUtils {
         return new Literal(source, value, dataType);
     }
 
+    /** One column of a dataset's schema: a name, a type and whether it can be null. */
+    public static DatasetField datasetColumn(String name, DataType type, boolean nullable) {
+        return DatasetField.value(name, type, nullable);
+    }
+
     public static ReferenceAttribute referenceAttribute(String name, DataType type) {
         return new ReferenceAttribute(EMPTY, name, type);
     }
@@ -425,6 +434,11 @@ public final class EsqlTestUtils {
         }
 
         @Override
+        public boolean holdsValuesAsTerms(FieldName field) {
+            return isIndexed(field);
+        }
+
+        @Override
         public boolean hasExactSubfield(FieldName field) {
             return exists(field);
         }
@@ -474,6 +488,11 @@ public final class EsqlTestUtils {
         }
 
         @Override
+        public boolean supportsGeometryDocValueReconstruction(FieldName name) {
+            return true;
+        }
+
+        @Override
         public Map<ShardId, IndexMetadata> targetShards() {
             return Map.of();
         }
@@ -497,7 +516,8 @@ public final class EsqlTestUtils {
             INDEXED,
             DOC_VALUES,
             EXACT_SUBFIELD,
-            VALUE_QUERIES
+            VALUE_QUERIES,
+            GEOMETRY_DOC_VALUE_RECONSTRUCTION
         }
 
         private final Map<Config, Set<String>> includes = new HashMap<>();
@@ -561,6 +581,11 @@ public final class EsqlTestUtils {
         @Override
         public String constantValue(FieldName name) {
             return constantValues.get(name.string());
+        }
+
+        @Override
+        public boolean supportsGeometryDocValueReconstruction(FieldName field) {
+            return isConfigationSet(Config.GEOMETRY_DOC_VALUE_RECONSTRUCTION, field.string());
         }
 
         @Override
@@ -1504,7 +1529,7 @@ public final class EsqlTestUtils {
             case HISTOGRAM -> randomHistogram();
             case DENSE_VECTOR -> Arrays.asList(randomArray(10, 10, i -> new Float[10], ESTestCase::randomFloat));
             case EXPONENTIAL_HISTOGRAM -> EsqlTestUtils.randomExponentialHistogram();
-            case UNSUPPORTED, OBJECT, PARTIAL_AGG, DOC_DATA_TYPE -> throw new IllegalArgumentException(
+            case UNSUPPORTED, OBJECT, PARTIAL_AGG, DOC_DATA_TYPE, NESTED -> throw new IllegalArgumentException(
                 "can't make random values for [" + type.typeName() + "]"
             );
             case TDIGEST -> EsqlTestUtils.randomTDigest();
@@ -1688,6 +1713,14 @@ public final class EsqlTestUtils {
         return new QueryParam(name, value, DataType.fromJava(value), VALUE);
     }
 
+    /**
+     * The warning the parser emits when a query names a new column {@code name} with a leading {@code _}, at the given
+     * one-based line and column.
+     */
+    public static String reservedColumnNameWarning(int line, int column, String name) {
+        return LoggerMessageFormat.format(null, ExpressionBuilder.RESERVED_COLUMN_NAME_WARNING, line, column, name);
+    }
+
     public static QueryParam paramAsIdentifier(String name, Object value) {
         return new QueryParam(name, value, NULL, IDENTIFIER);
     }
@@ -1857,9 +1890,14 @@ public final class EsqlTestUtils {
 
     /**
      * The source command ({@code FROM}, {@code TS} or {@code PROMQL}) the query starts with, after its {@code SET} statements
-     * and without its subqueries, or {@code null} if the query starts with another command.
+     * and without its subqueries, or {@code null} if the query starts with another command. For an {@code EQL} source command
+     * it is the rest of the query, after the {@code SET} statements.
      */
     public static String sourceCommand(String query) {
+        if (startsWithEql(query)) {
+            // The EQL query string can contain pipes and commas, so the EQL command is the rest of the query.
+            return query.substring(setStatementsLength(query));
+        }
         String first = firstCommandWithSetStatements(query);
         String afterSetStatements = first.substring(setStatementsLength(first));
         String command = afterSetStatements.trim().split("\\s+", 2)[0].trim();
@@ -1880,11 +1918,11 @@ public final class EsqlTestUtils {
         String sourceCommand = sourceCommand(query);
         // Split "FROM a, b, c" into "FROM" and "a, b, c"
         if (sourceCommand != null && sourceCommand.trim().split("\\s+", 2).length > 1) {
-            List<UnresolvedRelation> relations = TEST_PARSER.parseQuery(sourceCommand).collect(UnresolvedRelation.class);
-            if (relations.isEmpty()) {
+            IndexPattern indexPattern = sourceIndexPattern(sourceCommand);
+            if (indexPattern == null) {
                 return false;
             }
-            String[] indices = relations.getFirst().indexPattern().indexPattern().split(",");
+            String[] indices = indexPattern.indexPattern().split(",");
             for (String index : indices) {
                 String indexName = index.trim().toLowerCase(Locale.ROOT);
                 if (indicesToCheck.contains(indexName)) {
@@ -1895,8 +1933,23 @@ public final class EsqlTestUtils {
         return false;
     }
 
+    private static boolean startsWithEql(String query) {
+        return EsqlCapabilities.Cap.EQL_COMMAND.isEnabled()
+            && startsWithCommandKeyword(query.substring(setStatementsLength(query)), EQL_COMMAND_PATTERN);
+    }
+
+    private static IndexPattern sourceIndexPattern(String sourceCommand) {
+        LogicalPlan plan = TEST_PARSER.parseQuery(sourceCommand);
+        if (startsWithCommandKeyword(sourceCommand, EQL_COMMAND_PATTERN)) {
+            List<UnresolvedEqlRelation> relations = plan.collect(UnresolvedEqlRelation.class);
+            return relations.isEmpty() ? null : relations.getFirst().indexPattern();
+        }
+        List<UnresolvedRelation> relations = plan.collect(UnresolvedRelation.class);
+        return relations.isEmpty() ? null : relations.getFirst().indexPattern();
+    }
+
     public static String addRemoteIndices(String query, Set<String> lookupIndices, boolean onlyRemotes) {
-        String first = firstCommandWithSetStatements(query);
+        String first = startsWithEql(query) ? query : firstCommandWithSetStatements(query);
         // Split "SET a=b; FROM x" into "SET a=b; " and "FROM x"
         String setStatements = first.substring(0, setStatementsLength(first));
         String afterSetStatements = sourceCommand(query);
@@ -1905,11 +1958,11 @@ public final class EsqlTestUtils {
             String[] commandParts = afterSetStatements.trim().split("\\s+", 2);
             String command = commandParts[0].trim();
             String commandArgs = commandParts[1].trim();
-            List<UnresolvedRelation> relations = TEST_PARSER.parseQuery(afterSetStatements).collect(UnresolvedRelation.class);
-            if (relations.isEmpty()) {
+            IndexPattern indexPattern = sourceIndexPattern(afterSetStatements);
+            if (indexPattern == null) {
                 return query;
             }
-            String[] indices = relations.getFirst().indexPattern().indexPattern().split(",");
+            String[] indices = indexPattern.indexPattern().split(",");
             // This method may be called multiple times on the same testcase when using @Repeat
             boolean alreadyConverted = Arrays.stream(indices).anyMatch(i -> i.trim().startsWith("*:"));
             if (alreadyConverted == false) {
@@ -2239,6 +2292,7 @@ public final class EsqlTestUtils {
     private static final Pattern FROM_COMMAND_PATTERN = commandPattern("from");
     private static final Pattern TS_COMMAND_PATTERN = commandPattern("ts");
     private static final Pattern ROW_COMMAND_PATTERN = commandPattern("row");
+    private static final Pattern EQL_COMMAND_PATTERN = commandPattern("eql");
     private static final Pattern LET_COMMAND_PATTERN = commandPattern("let");
     private static final Pattern SET_COMMAND_PATTERN = commandPattern("set");
 

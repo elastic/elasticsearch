@@ -22,11 +22,13 @@ import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentFactory;
 import org.elasticsearch.xpack.esql.action.EsqlQueryProfile;
 import org.elasticsearch.xpack.esql.action.EsqlQueryResponse;
+import org.elasticsearch.xpack.esql.action.QueryCost;
 import org.elasticsearch.xpack.esql.datasource.csv.CsvDataSourcePlugin;
 import org.elasticsearch.xpack.esql.datasource.ndjson.NdJsonDataSourcePlugin;
 import org.elasticsearch.xpack.esql.datasource.orc.OrcDataSourcePlugin;
 import org.elasticsearch.xpack.esql.datasource.parquet.ParquetDataSourcePlugin;
 import org.elasticsearch.xpack.esql.datasources.spi.DataSourcePlugin;
+import org.elasticsearch.xpack.esql.eql.EqlSourceOperatorStatus;
 import org.elasticsearch.xpack.esql.plugin.EsqlProfileSchemaRegistry;
 import org.junit.Test;
 
@@ -112,13 +114,35 @@ public class EsqlProfileSchemaDocumentTests {
             100,
             200,
             1,
-            List.of(new OperatorStatus("MMR", new MMROperator.Status(1, 1, 1, 1, 1)), new OperatorStatus("Limit", null)),
+            List.of(
+                new OperatorStatus("MMR", new MMROperator.Status(1, 1, 1, 1, 1)),
+                new OperatorStatus(
+                    "EqlSourceOperator[mode=SEQUENCE, indices=logs]",
+                    new EqlSourceOperatorStatus(
+                        "sequence",
+                        List.of("logs"),
+                        10,
+                        true,
+                        new EqlSourceOperatorStatus.Search(1, 5, false, 0),
+                        1,
+                        1,
+                        2,
+                        null
+                    )
+                ),
+                new OperatorStatus(
+                    "EqlSourceOperator[mode=EVENT, indices=logs]",
+                    new EqlSourceOperatorStatus("event", List.of("logs"), 10, false, null, 0, 0, 0, "eql boom")
+                ),
+                new OperatorStatus("Limit", null)
+            ),
             new DriverSleeps(Map.of("exchange empty", 1L), List.of(sleep), List.of(sleep))
         );
         PlanProfile plan = new PlanProfile("data", "cluster", "node", "Limit[10]", "Limit[10]", new PlanTimeProfile(1, 2, 3));
         var value = new EsqlQueryResponse.ProfileValue(
             new EsqlQueryResponse.Profile(List.of(driver), List.of(plan), null),
-            new EsqlQueryProfile()
+            new EsqlQueryProfile(),
+            new QueryCost(1, 2, 3, 4)
         );
 
         assertValid(validator, value, false);

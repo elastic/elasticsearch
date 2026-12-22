@@ -13,6 +13,7 @@ import software.amazon.awssdk.core.exception.SdkClientException;
 import software.amazon.awssdk.core.exception.SdkException;
 import software.amazon.awssdk.http.Abortable;
 import software.amazon.awssdk.http.AbortableInputStream;
+import software.amazon.awssdk.retries.StandardRetryStrategy;
 import software.amazon.awssdk.retries.api.AcquireInitialTokenRequest;
 import software.amazon.awssdk.retries.api.RecordSuccessRequest;
 import software.amazon.awssdk.retries.api.RefreshRetryTokenRequest;
@@ -40,6 +41,7 @@ import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.xpack.esql.datasources.StorageEntry;
+import org.elasticsearch.xpack.esql.datasources.StorageRequestGate;
 import org.elasticsearch.xpack.esql.datasources.StorageRetryCancellation;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractMeteredStorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectBufferFactory;
@@ -56,6 +58,7 @@ import org.elasticsearch.xpack.esql.datasources.utils.ContentRangeParser;
 import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.UncheckedIOException;
 import java.net.UnknownHostException;
 import java.time.Duration;
 import java.time.Instant;
@@ -96,8 +99,10 @@ public final class S3StorageObject extends AbstractMeteredStorageObject {
      */
     private static final String STREAMING_GET_RETRY_SCOPE = "s3-streaming-get";
 
-    private final S3Client s3Client;
-    private final S3AsyncClient s3AsyncClient;
+    private volatile S3Client s3Client;
+    private volatile S3AsyncClient s3AsyncClient;
+    /** Non-null when this object is owned by a provider that resolves per-bucket region. */
+    private S3StorageProvider owner;
     private final RetryStrategy asyncRetryStrategy;
     private final StorageIdentity storageIdentity;
     private final String bucket;
@@ -209,6 +214,44 @@ public final class S3StorageObject extends AbstractMeteredStorageObject {
         this.path = path;
     }
 
+    void ownedBy(S3StorageProvider owner) {
+        this.owner = owner;
+    }
+
+    private void ensureClients() throws IOException {
+        if (owner == null) {
+            return;
+        }
+        BucketRegionResolver.ClientPair pair = owner.clientsFor(bucket);
+        s3Client = pair.sync();
+        s3AsyncClient = pair.async();
+    }
+
+    private static boolean isActionableWrongRegion(Throwable cause) {
+        if (BucketRegionResolver.isWrongRegion(cause) == false) {
+            return false;
+        }
+        S3Exception s3 = BucketRegionResolver.s3Exception(cause);
+        return s3 != null && (s3.statusCode() == 301 || BucketRegionResolver.observedRegion(cause) != null);
+    }
+
+    private boolean canHealWrongRegion(Throwable cause) {
+        return owner != null && owner.discoversRegion() && BucketRegionResolver.isWrongRegion(cause);
+    }
+
+    private boolean canHealWrongRegion(Throwable cause, AsyncReadHandle handle) {
+        return canHealWrongRegion(cause) && handle.markWrongRegionHealed();
+    }
+
+    private void applyWrongRegionHeal(Throwable cause) throws IOException {
+        String observed = BucketRegionResolver.observedRegion(cause);
+        owner.invalidateBucketRegion(bucket, observed);
+        if (observed != null && observed.isEmpty() == false) {
+            owner.rememberBucketRegion(bucket, observed);
+        }
+        ensureClients();
+    }
+
     S3StorageObject(S3Client s3Client, String bucket, String key, StoragePath path, long length) {
         this(s3Client, bucket, key, path);
         this.cachedLength = length;
@@ -279,8 +322,9 @@ public final class S3StorageObject extends AbstractMeteredStorageObject {
     public InputStream newStream() throws IOException {
         long startNanos = System.nanoTime();
         try {
+            ensureClients();
             GetObjectRequest.Builder request = GetObjectRequest.builder().bucket(bucket).key(key);
-            ResponseInputStream<GetObjectResponse> response = getObject(request);
+            ResponseInputStream<GetObjectResponse> response = getObjectHealed(request);
             GetObjectResponse metadata = response.response();
             observeResponse(metadata, 0L, false);
             // Wrap so a transient fault DURING the read surfaces as a typed ExternalUnavailableException the
@@ -327,6 +371,9 @@ public final class S3StorageObject extends AbstractMeteredStorageObject {
         }
         if (cause instanceof CancellationException || cause instanceof TaskCancelledException) {
             return new TaskCancelledException("read cancelled");
+        }
+        if (ExceptionsHelper.unwrap(cause, TaskCancelledException.class) instanceof TaskCancelledException cancelled) {
+            return cancelled;
         }
         CircuitBreakingException breakerTrip = unwrapBreakerTrip(cause, context, path.objectName());
         if (breakerTrip != null) {
@@ -375,6 +422,19 @@ public final class S3StorageObject extends AbstractMeteredStorageObject {
                 path,
                 S3FailureDetail.of(archived),
                 S3FailureDetail.archivedRemedy(tier),
+                cause
+            );
+        }
+        if (isActionableWrongRegion(cause)) {
+            String region = BucketRegionResolver.observedRegion(cause);
+            String detail = cause instanceof S3Exception s3 && s3.statusCode() == 301
+                ? "HTTP 301 PermanentRedirect"
+                : S3FailureDetail.of(cause);
+            return new ExternalClientException(
+                ExternalClientException.Condition.ACCESS_DENIED,
+                path,
+                detail,
+                BucketRegionResolver.wrongRegionRemedy(bucket, region),
                 cause
             );
         }
@@ -574,6 +634,43 @@ public final class S3StorageObject extends AbstractMeteredStorageObject {
      * {@code NotImplemented} does not support If-Match on GET: one unconditioned retry is allowed,
      * but its response and every later response must carry the pinned ETag.
      */
+    private ResponseInputStream<GetObjectResponse> getObjectHealed(GetObjectRequest.Builder builder) {
+        try {
+            return getObject(builder);
+        } catch (RuntimeException e) {
+            if (canHealWrongRegion(e) == false) {
+                throw e;
+            }
+            try {
+                applyWrongRegionHeal(e);
+            } catch (IOException ioe) {
+                throw new UncheckedIOException(ioe);
+            }
+            return getObject(builder);
+        }
+    }
+
+    private HeadObjectResponse headObjectHealed() {
+        HeadObjectRequest request = HeadObjectRequest.builder().bucket(bucket).key(key).build();
+        try {
+            try (StorageRequestGate.PhysicalRequest ignoredGate = StorageRequestGate.enterPhysicalRequest()) {
+                return s3Client.headObject(request);
+            }
+        } catch (RuntimeException e) {
+            if (canHealWrongRegion(e) == false) {
+                throw e;
+            }
+            try {
+                applyWrongRegionHeal(e);
+            } catch (IOException ioe) {
+                throw new UncheckedIOException(ioe);
+            }
+            try (StorageRequestGate.PhysicalRequest ignoredGate = StorageRequestGate.enterPhysicalRequest()) {
+                return s3Client.headObject(request);
+            }
+        }
+    }
+
     private ResponseInputStream<GetObjectResponse> getObject(GetObjectRequest.Builder builder) {
         boolean sentIfMatch = applyIfMatch(builder);
         GetObjectRequest request = builder.build();
@@ -617,6 +714,9 @@ public final class S3StorageObject extends AbstractMeteredStorageObject {
                 Throwable unwrapped = unwrapCompletionWrappers(e);
                 if (unwrapped instanceof CancellationException cancelled) {
                     throw cancelled;
+                }
+                if (ExceptionsHelper.unwrap(e, TaskCancelledException.class) instanceof TaskCancelledException taskCancelled) {
+                    throw taskCancelled;
                 }
                 if (isOpenCancelled()) {
                     throw new CancellationException("read cancelled");
@@ -694,7 +794,10 @@ public final class S3StorageObject extends AbstractMeteredStorageObject {
             if (isOpenCancelled()) {
                 throw new CancellationException("read cancelled");
             }
-            ResponseInputStream<GetObjectResponse> in = s3Client.getObject(request);
+            ResponseInputStream<GetObjectResponse> in;
+            try (StorageRequestGate.PhysicalRequest ignoredGate = StorageRequestGate.enterPhysicalRequest()) {
+                in = s3Client.getObject(request);
+            }
             if (isOpenCancelled()) {
                 abortQuietly(in);
                 throw new CancellationException("read cancelled");
@@ -861,8 +964,9 @@ public final class S3StorageObject extends AbstractMeteredStorageObject {
 
         long startNanos = System.nanoTime();
         try {
+            ensureClients();
             GetObjectRequest.Builder request = GetObjectRequest.builder().bucket(bucket).key(key).range(rangeHeader);
-            ResponseInputStream<GetObjectResponse> response = getObject(request);
+            ResponseInputStream<GetObjectResponse> response = getObjectHealed(request);
             GetObjectResponse metadata = response.response();
             observeResponse(metadata, position, toEnd == false);
             // contentLength of this response body (the range size), or -1 if unknown.
@@ -871,9 +975,12 @@ public final class S3StorageObject extends AbstractMeteredStorageObject {
             long expectedLength = contentLengthOrUnknown(metadata);
             return metered(typingStream(response, expectedLength));
         } catch (Exception e) {
-            if (toEnd && e instanceof S3Exception s3e && s3e.statusCode() == 416) {
-                // Open-ended read at/after the end of an (empty or shorter) object: nothing to read. The SPI
-                // contract for an open-ended read past the end is an empty stream.
+            if ((toEnd || position == 0L) && e instanceof S3Exception s3e && s3e.statusCode() == 416) {
+                // Open-ended read past the end, or a closed range that starts at byte 0 of an empty object.
+                // A closed range that starts later and is refused is still a failure.
+                if (position == 0L) {
+                    recordEmptyObject();
+                }
                 return InputStream.nullInputStream();
             }
             throw throwReadFailure("Range request failed for", e);
@@ -937,10 +1044,11 @@ public final class S3StorageObject extends AbstractMeteredStorageObject {
      */
     private void probeObject() throws IOException {
         try {
+            ensureClients();
             // Size discovery for the read path: folding it into a GET lets exists() and length() on one object
             // cost a single request. bytes=0-0 rather than a suffix range: the Content-Range total is the same.
             GetObjectRequest.Builder request = GetObjectRequest.builder().bucket(bucket).key(key).range("bytes=0-0");
-            try (var response = getObject(request)) {
+            try (var response = getObjectHealed(request)) {
                 // Drain the 1-byte body so the HTTP connection returns to the pool
                 // instead of being aborted on close.
                 byte[] drained = response.readAllBytes();
@@ -970,14 +1078,19 @@ public final class S3StorageObject extends AbstractMeteredStorageObject {
             }
             if (e.statusCode() == 416) {
                 recordEmptyObject();
-            } else if (e.statusCode() == 403) {
-                // Denied, and nothing cheaper is left to try: this request already is the cheapest read, and a
-                // HEAD needs the same s3:GetObject, so a second request would only be refused again.
+            } else if (e.statusCode() == 403 || e.statusCode() == 429 || e.statusCode() == 503) {
+                // Denied or throttled: do not issue a second request (HeadObject) against a store that refused
+                // or asked us to back off.
                 throw throwReadFailure("Failed to read object metadata for", e);
             } else {
                 probeObjectViaHead();
             }
+        } catch (TaskCancelledException e) {
+            throw e;
         } catch (Exception e) {
+            if (ExceptionsHelper.unwrap(e, TaskCancelledException.class) instanceof TaskCancelledException cancelled) {
+                throw cancelled;
+            }
             ExternalPlanningIo.addMetadataGet(0);
             throw throwReadFailure("Failed to read object metadata for", e);
         }
@@ -994,10 +1107,16 @@ public final class S3StorageObject extends AbstractMeteredStorageObject {
      * does.
      */
     StorageEntry headObjectMetadata() throws IOException {
+        ensureClients();
         HeadObjectResponse response;
         try {
-            response = s3Client.headObject(HeadObjectRequest.builder().bucket(bucket).key(key).build());
+            response = headObjectHealed();
+        } catch (TaskCancelledException e) {
+            throw e;
         } catch (Exception e) {
+            if (ExceptionsHelper.unwrap(e, TaskCancelledException.class) instanceof TaskCancelledException cancelled) {
+                throw cancelled;
+            }
             ExternalPlanningIo.addMetadataGet(0);
             if (e instanceof S3Exception s3e
                 && s3e.statusCode() >= 400
@@ -1065,7 +1184,10 @@ public final class S3StorageObject extends AbstractMeteredStorageObject {
     private void probeObjectViaHead() throws IOException {
         try {
             HeadObjectRequest request = HeadObjectRequest.builder().bucket(bucket).key(key).build();
-            HeadObjectResponse response = s3Client.headObject(request);
+            HeadObjectResponse response;
+            try (StorageRequestGate.PhysicalRequest ignoredGate = StorageRequestGate.enterPhysicalRequest()) {
+                response = s3Client.headObject(request);
+            }
             ExternalPlanningIo.addMetadataGet(0);
 
             cachedExists = true;
@@ -1080,7 +1202,12 @@ public final class S3StorageObject extends AbstractMeteredStorageObject {
             cachedLastModified = response.lastModified();
         } catch (NoSuchKeyException e) {
             setNotFound();
+        } catch (TaskCancelledException e) {
+            throw e;
         } catch (Exception e) {
+            if (ExceptionsHelper.unwrap(e, TaskCancelledException.class) instanceof TaskCancelledException cancelled) {
+                throw cancelled;
+            }
             Exception mapped = mapReadFailure("HeadObject request failed for", e);
             if (mapped instanceof ExternalCredentialsExpiredException expired) {
                 throw expired;
@@ -1103,7 +1230,7 @@ public final class S3StorageObject extends AbstractMeteredStorageObject {
     private void probeObjectViaRangeGet() throws IOException {
         try {
             GetObjectRequest.Builder request = GetObjectRequest.builder().bucket(bucket).key(key).range("bytes=0-0");
-            try (var response = getObject(request)) {
+            try (var response = getObjectHealed(request)) {
                 byte[] drained = response.readAllBytes();
                 GetObjectResponse metadata = response.response();
                 ExternalPlanningIo.addMetadataGet(drained.length);
@@ -1113,9 +1240,12 @@ public final class S3StorageObject extends AbstractMeteredStorageObject {
                     throw new IOException("Failed to determine external object size: Content-Range header missing from range GET response");
                 }
             }
-        } catch (IOException e) {
+        } catch (IOException | TaskCancelledException e) {
             throw e;
         } catch (Exception e) {
+            if (ExceptionsHelper.unwrap(e, TaskCancelledException.class) instanceof TaskCancelledException cancelled) {
+                throw cancelled;
+            }
             if (e instanceof NoSuchKeyException) {
                 setNotFound();
             } else if (e instanceof S3Exception s3e && s3e.statusCode() == 416) {
@@ -1178,15 +1308,6 @@ public final class S3StorageObject extends AbstractMeteredStorageObject {
         ActionListener<DirectReadBuffer> listener
     ) {
         counters.bindPlanningIo();
-        if (s3AsyncClient == null) {
-            // Must call super.readBytesAsync (the StorageObject default via AbstractMeteredStorageObject),
-            // not super.startReadBytesAsync: this class's readBytesAsync delegates here, so the default
-            // start would recurse until the stack overflows. StorageObject.super is illegal here because
-            // this class does not implement StorageObject directly.
-            super.readBytesAsync(position, length, factory, executor, listener);
-            return () -> {};
-        }
-
         if (position < 0) {
             listener.onFailure(new IllegalArgumentException("position must be non-negative, got: " + position));
             return () -> {};
@@ -1196,10 +1317,63 @@ public final class S3StorageObject extends AbstractMeteredStorageObject {
             return () -> {};
         }
         if (length > Integer.MAX_VALUE) {
-            // The async path materializes the response into a single ByteBuffer; ranges larger than 2 GiB
-            // are not supportable here. Callers needing larger reads must split the range or fall
-            // back to the streaming sync path via newStream(position, length).
             listener.onFailure(new IllegalArgumentException("length must fit in an int for async reads, got: " + length));
+            return () -> {};
+        }
+        StorageRequestGate.AsyncGate asyncGate = StorageRequestGate.currentAsyncGate();
+        if (owner != null && owner.discoversRegion() && owner.hasResolvedRegion(bucket) == false) {
+            AsyncReadHandle handle = new AsyncReadHandle();
+            // Complete this read on cancel without aborting the shared HeadBucket probe.
+            handle.completeOnCancel(() -> listener.onFailure(new TaskCancelledException("read cancelled")));
+            try {
+                executor.execute(() -> {
+                    if (handle.isCancelled()) {
+                        return;
+                    }
+                    try (Releasable ignoredScope = asyncGate == null ? () -> {} : asyncGate.enterProbeScope()) {
+                        ensureClients();
+                    } catch (Exception e) {
+                        if (handle.tryCompleteListener()) {
+                            listener.onFailure(mapReadFailure("Failed to read object from", e));
+                        }
+                        return;
+                    }
+                    if (handle.isCancelled()) {
+                        return;
+                    }
+                    handle.leaveBackoff();
+                    startReadBytesAsyncWithClients(position, length, factory, executor, listener, handle, asyncGate);
+                });
+            } catch (RejectedExecutionException rejected) {
+                listener.onFailure(mapReadFailure("Failed to read object from", rejected));
+                return () -> {};
+            }
+            return handle::cancel;
+        }
+        try {
+            ensureClients();
+        } catch (Exception e) {
+            listener.onFailure(mapReadFailure("Failed to read object from", e));
+            return () -> {};
+        }
+        return startReadBytesAsyncWithClients(position, length, factory, executor, listener, null, asyncGate);
+    }
+
+    private Releasable startReadBytesAsyncWithClients(
+        long position,
+        long length,
+        DirectBufferFactory factory,
+        Executor executor,
+        ActionListener<DirectReadBuffer> listener,
+        AsyncReadHandle existingHandle,
+        @Nullable StorageRequestGate.AsyncGate asyncGate
+    ) {
+        if (s3AsyncClient == null) {
+            // Must call super.readBytesAsync (the StorageObject default via AbstractMeteredStorageObject),
+            // not super.startReadBytesAsync: this class's readBytesAsync delegates here, so the default
+            // start would recurse until the stack overflows. StorageObject.super is illegal here because
+            // this class does not implement StorageObject directly.
+            super.readBytesAsync(position, length, factory, executor, listener);
             return () -> {};
         }
 
@@ -1218,12 +1392,14 @@ public final class S3StorageObject extends AbstractMeteredStorageObject {
             initialToken = acquired.token();
             initialDelay = acquired.delay();
         } catch (Exception e) {
-            counters.addRequest(System.nanoTime() - startNanos, 0L);
-            listener.onFailure(mapReadFailure("Failed to read object from", e));
-            return () -> {};
+            if (existingHandle == null || existingHandle.tryCompleteListener()) {
+                counters.addRequest(System.nanoTime() - startNanos, 0L);
+                listener.onFailure(mapReadFailure("Failed to read object from", e));
+            }
+            return existingHandle == null ? () -> {} : existingHandle::cancel;
         }
-        AsyncReadHandle handle = new AsyncReadHandle();
-        scheduleReadAttempt(initialDelay, request, (int) length, factory, executor, listener, initialToken, startNanos, handle);
+        AsyncReadHandle handle = existingHandle == null ? new AsyncReadHandle() : existingHandle;
+        scheduleReadAttempt(initialDelay, request, (int) length, factory, executor, listener, initialToken, startNanos, handle, asyncGate);
         return handle::cancel;
     }
 
@@ -1239,6 +1415,7 @@ public final class S3StorageObject extends AbstractMeteredStorageObject {
      * callback and the timer-fired path never both call the listener.
      */
     private static final class AsyncReadHandle {
+        private final boolean speculative = StorageRetryCancellation.isSpeculativeRead();
         private volatile boolean cancelled;
         /** Guards exclusive delivery of the final listener callback. */
         private final AtomicBoolean listenerDone = new AtomicBoolean();
@@ -1246,6 +1423,11 @@ public final class S3StorageObject extends AbstractMeteredStorageObject {
         private final AtomicReference<CompletableFuture<?>> inFlight = new AtomicReference<>();
         /** Set while waiting in backoff; cleared before the next attempt starts. */
         private volatile Runnable cancelCallback;
+        private final AtomicBoolean wrongRegionHealed = new AtomicBoolean();
+
+        boolean markWrongRegionHealed() {
+            return wrongRegionHealed.compareAndSet(false, true);
+        }
 
         /**
          * Transitions into the backoff phase: stores the delay future so {@link #cancel} can
@@ -1254,8 +1436,16 @@ public final class S3StorageObject extends AbstractMeteredStorageObject {
          */
         void enterBackoff(CompletableFuture<?> delayFuture, Runnable onCancelled) {
             inFlight.set(delayFuture);
+            completeOnCancel(onCancelled);
+        }
+
+        /**
+         * Completes the listener on {@link #cancel} without aborting a future. Used while waiting
+         * for the shared HeadBucket probe: other reads may need that probe, so cancel must not
+         * interrupt it.
+         */
+        void completeOnCancel(Runnable onCancelled) {
             cancelCallback = onCancelled;
-            // cancel() may have been called between the attempt failing and enterBackoff.
             if (cancelled) {
                 fireCancelCallback();
             }
@@ -1327,7 +1517,8 @@ public final class S3StorageObject extends AbstractMeteredStorageObject {
         ActionListener<DirectReadBuffer> listener,
         RetryToken retryToken,
         long startNanos,
-        AsyncReadHandle handle
+        AsyncReadHandle handle,
+        @Nullable StorageRequestGate.AsyncGate asyncGate
     ) {
         if (handle.isCancelled()) {
             // The timer fired after cancel() was already called. If the cancel callback fired
@@ -1339,79 +1530,112 @@ public final class S3StorageObject extends AbstractMeteredStorageObject {
             }
             return;
         }
-        // Use a custom transformer instead of AsyncResponseTransformer.toBytes() so each chunk is
-        // copied straight into a pre-sized destination ByteBuffer (single chunk-to-destination copy),
-        // rather than the SDK's default BAOS-based pipeline which materializes the body 3+ times.
-        // See KnownLengthAsyncResponseTransformer for the full rationale. The wrapper handles
-        // cross-region redirects from S3CrossRegionAsyncClient — see CrossRegionAwareResponseTransformer.
-        CrossRegionAwareResponseTransformer<GetObjectResponse> transformer = new CrossRegionAwareResponseTransformer<>(
-            length,
-            factory,
-            path
-        );
-        CompletableFuture<DirectReadBuffer> readFuture;
-        try {
-            readFuture = s3AsyncClient.getObject(request, transformer);
-        } catch (Exception e) {
-            // A synchronous throw (e.g. request signing/validation) is an attempt failure like any other:
-            // route it through the shared retry decision instead of letting it escape the retry loop.
-            onReadAttemptFailure(e, request, length, factory, executor, listener, retryToken, startNanos, handle);
+        StorageRequestGate.AsyncAttempt attemptGate = asyncGate == null
+            ? StorageRequestGate.AsyncAttempt.NOOP
+            : asyncGate.tryEnterAttempt();
+        if (attemptGate == null) {
+            if (handle.tryCompleteListener()) {
+                counters.addRequest(System.nanoTime() - startNanos, 0L);
+                listener.onFailure(new TaskCancelledException("Warming budget exhausted"));
+            }
             return;
         }
-        handle.register(readFuture);
-        onReadComplete(readFuture, (buffer, throwable) -> {
-            if (throwable != null) {
-                // Every undelivered attempt, not only cancel. The SDK future and the transformer's
-                // result future are different futures: failing this one does not release a buffer
-                // the transformer already holds. A retryable failure that already went through
-                // onError is a no-op; a buffer the SDK never forwarded gets closed.
-                transformer.discard();
-                onReadAttemptFailure(throwable, request, length, factory, executor, listener, retryToken, startNanos, handle);
-                return;
-            }
-
-            try {
-                asyncRetryStrategy.recordSuccess(RecordSuccessRequest.create(retryToken));
-            } catch (RuntimeException e) {
-                // recordSuccess() failing is not expected in practice, but close the buffer now to
-                // avoid a breaker-charge leak — deliverRead would have transferred ownership.
-                buffer.close();
-                if (handle.tryCompleteListener()) {
-                    counters.addRequest(System.nanoTime() - startNanos, 0L);
-                    listener.onFailure(mapReadFailure("Failed to read object from", e));
+        try {
+            // Use a custom transformer instead of AsyncResponseTransformer.toBytes() so each chunk is
+            // copied straight into a pre-sized destination ByteBuffer (single chunk-to-destination copy),
+            // rather than the SDK's default BAOS-based pipeline which materializes the body 3+ times.
+            // See KnownLengthAsyncResponseTransformer for the full rationale. The wrapper handles
+            // cross-region redirects from S3CrossRegionAsyncClient — see CrossRegionAwareResponseTransformer.
+            CrossRegionAwareResponseTransformer<GetObjectResponse> transformer = new CrossRegionAwareResponseTransformer<>(
+                length,
+                factory,
+                path
+            );
+            CompletableFuture<DirectReadBuffer> readFuture = s3AsyncClient.getObject(request, transformer);
+            handle.register(readFuture);
+            onReadComplete(readFuture, (buffer, throwable) -> {
+                if (throwable != null) {
+                    // Every undelivered attempt, not only cancel. The SDK future and the transformer's
+                    // result future are different futures: failing this one does not release a buffer
+                    // the transformer already holds. A retryable failure that already went through
+                    // onError is a no-op; a buffer the SDK never forwarded gets closed.
+                    long receivedBytes = transformer.bytesReceived();
+                    transformer.discard();
+                    attemptGate.reconcile(receivedBytes, 1L, isThrottlingFailure(throwable));
+                    onReadAttemptFailure(
+                        throwable,
+                        request,
+                        length,
+                        factory,
+                        executor,
+                        listener,
+                        retryToken,
+                        startNanos,
+                        handle,
+                        asyncGate
+                    );
+                    return;
                 }
-                return;
-            }
+                long actualBytes = buffer == null || buffer.buffer() == null ? 0L : buffer.buffer().remaining();
+                attemptGate.reconcile(actualBytes, 1L, false);
 
-            GetObjectResponse response = transformer.response();
-            if (response != null) {
                 try {
-                    observeEtag(response.eTag());
-                } catch (ExternalObjectChangedException e) {
-                    counters.addRequest(System.nanoTime() - startNanos, 0L);
+                    asyncRetryStrategy.recordSuccess(RecordSuccessRequest.create(retryToken));
+                } catch (RuntimeException e) {
+                    // recordSuccess() failing is not expected in practice, but close the buffer now to
+                    // avoid a breaker-charge leak — deliverRead would have transferred ownership.
                     buffer.close();
                     if (handle.tryCompleteListener()) {
-                        listener.onFailure(e);
+                        counters.addRequest(System.nanoTime() - startNanos, 0L);
+                        listener.onFailure(mapReadFailure("Failed to read object from", e));
                     }
                     return;
                 }
-                if (cachedLastModified == null) {
-                    cachedLastModified = response.lastModified();
-                }
-                if (cachedLength == null) {
-                    Long total = ContentRangeParser.parseTotalLength(response.contentRange());
-                    if (total != null) {
-                        cachedLength = total;
+
+                GetObjectResponse response = transformer.response();
+                if (response != null) {
+                    try {
+                        observeEtag(response.eTag());
+                    } catch (ExternalObjectChangedException e) {
+                        counters.addRequest(System.nanoTime() - startNanos, 0L);
+                        buffer.close();
+                        if (handle.tryCompleteListener()) {
+                            listener.onFailure(e);
+                        }
+                        return;
+                    }
+                    if (cachedLastModified == null) {
+                        cachedLastModified = response.lastModified();
+                    }
+                    if (cachedLength == null) {
+                        Long total = ContentRangeParser.parseTotalLength(response.contentRange());
+                        if (total != null) {
+                            cachedLength = total;
+                        }
                     }
                 }
-            }
 
-            if (handle.tryCompleteListener()) {
-                deliverRead(listener, buffer, startNanos);
-            } else {
-                buffer.close();
+                if (handle.tryCompleteListener()) {
+                    deliverRead(listener, buffer, startNanos);
+                } else {
+                    buffer.close();
+                }
+            });
+        } catch (Throwable t) {
+            if (t instanceof Error err) {
+                attemptGate.reconcile(0L, 0L, false);
+                if (handle.tryCompleteListener()) {
+                    counters.addRequest(System.nanoTime() - startNanos, 0L);
+                    listener.onFailure(new RuntimeException("Async read failed", err));
+                }
+                throw err;
             }
-        });
+            Exception e = (Exception) t;
+            attemptGate.reconcile(0L, 1L, isThrottlingFailure(e));
+            // A synchronous throw (e.g. request signing/validation) is an attempt failure like any other:
+            // route it through the shared retry decision instead of letting it escape the retry loop.
+            onReadAttemptFailure(e, request, length, factory, executor, listener, retryToken, startNanos, handle, asyncGate);
+        }
     }
 
     /**
@@ -1431,7 +1655,8 @@ public final class S3StorageObject extends AbstractMeteredStorageObject {
         ActionListener<DirectReadBuffer> listener,
         RetryToken retryToken,
         long startNanos,
-        AsyncReadHandle handle
+        AsyncReadHandle handle,
+        @Nullable StorageRequestGate.AsyncGate asyncGate
     ) {
         if (handle.isCancelled()) {
             // Deliberate cancellation (the in-flight SDK future was aborted): terminal — do not
@@ -1443,12 +1668,59 @@ public final class S3StorageObject extends AbstractMeteredStorageObject {
             return;
         }
         Throwable unwrapped = unwrapCompletionWrappers(throwable);
+        if (asyncGate != null && (asyncGate.isThrottled() || isThrottlingFailure(unwrapped))) {
+            asyncGate.markThrottled();
+            if (handle.tryCompleteListener()) {
+                counters.addRequest(System.nanoTime() - startNanos, 0L);
+                listener.onFailure(mapReadFailure("Failed to read object from", unwrapped));
+            }
+            return;
+        }
+        if (canHealWrongRegion(unwrapped, handle)) {
+            try {
+                executor.execute(() -> {
+                    try {
+                        applyWrongRegionHeal(unwrapped);
+                        readAttempt(request, length, factory, executor, listener, retryToken, startNanos, handle, asyncGate);
+                    } catch (Exception e) {
+                        if (handle.tryCompleteListener()) {
+                            counters.addRequest(System.nanoTime() - startNanos, 0L);
+                            listener.onFailure(mapReadFailure("Failed to read object from", e));
+                        }
+                    }
+                });
+            } catch (RejectedExecutionException rejected) {
+                if (handle.tryCompleteListener()) {
+                    counters.addRequest(System.nanoTime() - startNanos, 0L);
+                    listener.onFailure(mapReadFailure("Failed to read object from", rejected));
+                }
+            }
+            return;
+        }
+        if (BucketRegionResolver.isWrongRegion(unwrapped)) {
+            if (handle.tryCompleteListener()) {
+                counters.addRequest(System.nanoTime() - startNanos, 0L);
+                listener.onFailure(mapReadFailure("Failed to read object from", unwrapped));
+            }
+            return;
+        }
         // If the request sent If-Match and the store does not support it, retry once without the
         // header. This matches the sync path's fallback and does not consume retry budget.
         if (request.ifMatch() != null && isIfMatchUnsupported(unwrapped)) {
             ifMatchUnsupported = true;
             logger.debug("S3 If-Match not implemented for [{}]; retrying without it", path);
-            scheduleReadAttempt(Duration.ZERO, unpinned(request), length, factory, executor, listener, retryToken, startNanos, handle);
+            scheduleReadAttempt(
+                Duration.ZERO,
+                unpinned(request),
+                length,
+                factory,
+                executor,
+                listener,
+                retryToken,
+                startNanos,
+                handle,
+                asyncGate
+            );
             return;
         }
         // RequestTimeTooSkewed: retrying without clock adjustment cannot succeed; give up immediately
@@ -1476,9 +1748,16 @@ public final class S3StorageObject extends AbstractMeteredStorageObject {
         }
         RefreshRetryTokenResponse refresh;
         try {
-            refresh = asyncRetryStrategy.refreshRetryToken(
+            RetryStrategy strategy = asyncRetryStrategy;
+            RetryToken token = retryToken;
+            if (handle.speculative && strategy instanceof StandardRetryStrategy standard) {
+                // Classify the failure and compute backoff without charging the shared quota for a retry we won't issue.
+                strategy = standard.toBuilder().circuitBreakerEnabled(false).build();
+                token = strategy.acquireInitialToken(AcquireInitialTokenRequest.create(ASYNC_READ_RETRY_SCOPE)).token();
+            }
+            refresh = strategy.refreshRetryToken(
                 RefreshRetryTokenRequest.builder()
-                    .token(retryToken)
+                    .token(token)
                     .failure(asSdkException(throwable))
                     .suggestedDelay(retryAfterDelay(throwable))
                     .build()
@@ -1498,7 +1777,19 @@ public final class S3StorageObject extends AbstractMeteredStorageObject {
             return;
         }
         logger.debug("retrying async read for [{}] after [{}]ms: [{}]", path, refresh.delay().toMillis(), throwable.getMessage());
-        scheduleReadAttempt(refresh.delay(), request, length, factory, executor, listener, refresh.token(), startNanos, handle);
+        if (handle.speculative) {
+            if (handle.tryCompleteListener()) {
+                counters.addRequest(System.nanoTime() - startNanos, 0L);
+                listener.onFailure(
+                    new StorageRetryCancellation.DeferredRetryException(
+                        mapReadFailure("Failed to read object from", unwrapped),
+                        refresh.delay().toMillis()
+                    )
+                );
+            }
+            return;
+        }
+        scheduleReadAttempt(refresh.delay(), request, length, factory, executor, listener, refresh.token(), startNanos, handle, asyncGate);
     }
 
     /**
@@ -1516,10 +1807,11 @@ public final class S3StorageObject extends AbstractMeteredStorageObject {
         ActionListener<DirectReadBuffer> listener,
         RetryToken retryToken,
         long startNanos,
-        AsyncReadHandle handle
+        AsyncReadHandle handle,
+        @Nullable StorageRequestGate.AsyncGate asyncGate
     ) {
         if (delay.isZero()) {
-            readAttempt(request, length, factory, executor, listener, retryToken, startNanos, handle);
+            readAttempt(request, length, factory, executor, listener, retryToken, startNanos, handle, asyncGate);
             return;
         }
         // Guard the executor hand-off: CompletableFuture's delayed executor swallows a rejection thrown
@@ -1541,13 +1833,42 @@ public final class S3StorageObject extends AbstractMeteredStorageObject {
         // immediately; leaveBackoff() then clears the callback so the timer-fired path (readAttempt's
         // isCancelled check) sees tryCompleteListener() return false and skips the listener call.
         CompletableFuture<Void> delayFuture = CompletableFuture.runAsync(() -> {
-            handle.leaveBackoff();
-            readAttempt(request, length, factory, executor, listener, retryToken, startNanos, handle);
+            try {
+                handle.leaveBackoff();
+                readAttempt(request, length, factory, executor, listener, retryToken, startNanos, handle, asyncGate);
+            } catch (Throwable t) {
+                if (handle.tryCompleteListener()) {
+                    counters.addRequest(System.nanoTime() - startNanos, 0L);
+                    listener.onFailure(t instanceof Exception e ? e : new RuntimeException("Async read failed", t));
+                }
+                ExceptionsHelper.maybeDieOnAnotherThread(t);
+                if (t instanceof Error err) {
+                    throw err;
+                }
+            }
         }, CompletableFuture.delayedExecutor(delay.toMillis(), TimeUnit.MILLISECONDS, rejectionSafeExecutor));
         handle.enterBackoff(delayFuture, () -> {
             counters.addRequest(System.nanoTime() - startNanos, 0L);
             listener.onFailure(new TaskCancelledException("read cancelled"));
         });
+    }
+
+    private static boolean isThrottlingFailure(Throwable throwable) {
+        Throwable current = throwable;
+        for (int depth = 0; current != null && depth < MAX_CAUSE_DEPTH; depth++) {
+            if (current instanceof S3Exception s3 && ExternalUnavailableException.isThrottlingStatus(s3.statusCode())) {
+                return true;
+            }
+            if (current instanceof ExternalUnavailableException eue && eue.throttling()) {
+                return true;
+            }
+            Throwable next = current.getCause();
+            if (next == null || next == current) {
+                break;
+            }
+            current = next;
+        }
+        return false;
     }
 
     /**

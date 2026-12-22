@@ -168,16 +168,19 @@ public class TransportOpenPointInTimeAction extends HandledTransportAction<OpenP
 
         if (indicesPerCluster.isEmpty()) {
             // for CPS requests that are targeting origin only, could be because of project_routing or other reasons, execute standard pit.
-            final Exception ex = CrossProjectIndexResolutionValidator.validate(
-                originalIndicesOptions,
-                request.getProjectRouting(),
-                localResolvedIndexExpressions,
-                Map.of(),
-                Map.of()
-            );
-            if (ex != null) {
-                listener.onFailure(ex);
-                return;
+            // Without a security filter there is no local resolution to validate; a null list would throw inside the validator.
+            if (localResolvedIndexExpressions != null) {
+                final Exception ex = CrossProjectIndexResolutionValidator.validate(
+                    originalIndicesOptions,
+                    request.getProjectRouting(),
+                    localResolvedIndexExpressions,
+                    Map.of(),
+                    Map.of()
+                );
+                if (ex != null) {
+                    listener.onFailure(ex);
+                    return;
+                }
             }
             executeOpenPit(task, request, listener);
             return;
@@ -229,7 +232,14 @@ public class TransportOpenPointInTimeAction extends HandledTransportAction<OpenP
                 if (localResolvedIndexExpressions != null) { // this should never be null in CPS
                     collectedIndices.addAll(localResolvedIndexExpressions.getLocalIndicesList());
                 }
-                request.indices(collectedIndices.toArray(String[]::new));
+                List<String> pitIndices = new ArrayList<>(collectedIndices);
+                // A failed project's expressions keep their order: an exclusion only applies to the expressions before it.
+                for (String remoteAlias : remoteExceptions.keySet()) {
+                    for (String index : indicesPerCluster.get(remoteAlias).indices()) {
+                        pitIndices.add(buildRemoteIndexName(remoteAlias, index));
+                    }
+                }
+                request.indices(pitIndices.toArray(String[]::new));
                 executeOpenPit(task, request, listener);
             });
         ActionListener<Map.Entry<String, SearchPlanningPhaseResolutionResult>> groupedListener = new GroupedActionListener<>(

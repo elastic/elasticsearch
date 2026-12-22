@@ -165,6 +165,16 @@ public class S3DataSourceValidatorTests extends AbstractDataSourceValidatorTests
         assertFalse(result.get("region").secret());
     }
 
+    @Override
+    protected String emptySettingsRejectionMessage() {
+        return S3Configuration.UNRESOLVED_AUTH_MESSAGE;
+    }
+
+    public void testValidateDatasourceEmptyAcceptedWhenSecretsCarriedForward() {
+        var result = validator.validateDatasource(Map.of(), Set.of("access_key", "secret_key"));
+        assertTrue(result.isEmpty());
+    }
+
     public void testValidateDatasourceRejectsUnknown() {
         expectThrows(ValidationException.class, () -> validator.validateDatasource(Map.of("bucket", "x")));
     }
@@ -184,6 +194,13 @@ public class S3DataSourceValidatorTests extends AbstractDataSourceValidatorTests
     public void testValidateDatasourceAuthCaseInsensitive() {
         var result = validator.validateDatasource(Map.of("auth", "ANONYMOUS"));
         assertEquals("anonymous", result.get("auth").nonSecretValue());  // case-insensitive fields normalized to lowercase
+        assertFalse(result.get("auth").secret());
+    }
+
+    public void testValidateDatasourceAnonymousNeedsNoCredentials() {
+        var result = validator.validateDatasource(Map.of("auth", "anonymous"));
+        assertEquals(Set.of("auth"), result.keySet());
+        assertEquals("anonymous", result.get("auth").nonSecretValue());
         assertFalse(result.get("auth").secret());
     }
 
@@ -715,15 +732,30 @@ public class S3DataSourceValidatorTests extends AbstractDataSourceValidatorTests
             "{year}/{month}",
             validator.validateDataset(Map.of(), "s3://b/p", Map.of("partition_path", "{year}/{month}")).get("partition_path")
         );
+        assertEquals(
+            "dt={year}-{month}-{day}",
+            validator.validateDataset(
+                Map.of(),
+                "s3://b/p",
+                Map.of("partition_detection", "template", "partition_path", "dt={year}-{month}-{day}")
+            ).get("partition_path")
+        );
     }
 
     public void testValidateDatasetRejectsPlaceholderlessPartitionPath() {
         ValidationException e = expectThrows(
             ValidationException.class,
-            () -> validator.validateDataset(Map.of(), "s3://b/p", Map.of("partition_path", "year={year}"))
+            () -> validator.validateDataset(Map.of(), "s3://b/p", Map.of("partition_path", "year/month"))
         );
         assertThat(e.getMessage(), containsString("partition_path"));
-        assertThat(e.getMessage(), containsString("{name}"));
+        assertThat(e.getMessage(), containsString("names no columns"));
+
+        ValidationException autoComposite = expectThrows(
+            ValidationException.class,
+            () -> validator.validateDataset(Map.of(), "s3://b/p", Map.of("partition_path", "year={year}"))
+        );
+        assertThat(autoComposite.getMessage(), containsString("partition_path"));
+        assertThat(autoComposite.getMessage(), containsString("template"));
     }
 
     public void testValidateDatasetRejectsGlobShapedPartitionPath() {
@@ -1096,7 +1128,7 @@ public class S3DataSourceValidatorTests extends AbstractDataSourceValidatorTests
                 containsString(
                     "known settings: [error_mode, file_exclusions, file_order, file_sort_by, format, hive_partitioning, "
                         + "max_error_ratio, max_errors, max_split_probes, partition_detection, partition_path, partition_sample_size, "
-                        + "partition_spec, schema_resolution, split_probe_window, target_split_size]"
+                        + "partition_spec, partition_types, schema_resolution, split_probe_window, target_split_size]"
                 )
             )
         );

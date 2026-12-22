@@ -8,12 +8,21 @@
 package org.elasticsearch.xpack.esql.fetch;
 
 import org.apache.lucene.index.DocValues;
+import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.SortedNumericDocValues;
 import org.apache.lucene.util.BytesRef;
+import org.apache.lucene.util.SetOnce;
+import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.OriginalIndices;
 import org.elasticsearch.action.bulk.BulkRequestBuilder;
+import org.elasticsearch.action.search.ClosePointInTimeRequest;
+import org.elasticsearch.action.search.OpenPointInTimeRequest;
+import org.elasticsearch.action.search.SearchContextId;
+import org.elasticsearch.action.search.SearchContextIdForNode;
+import org.elasticsearch.action.search.TransportClosePointInTimeAction;
+import org.elasticsearch.action.search.TransportOpenPointInTimeAction;
 import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.action.support.WriteRequest;
@@ -21,24 +30,45 @@ import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver;
 import org.elasticsearch.cluster.project.ProjectResolver;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.bytes.BytesReference;
+import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
+import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.BigArrays;
+import org.elasticsearch.common.util.CollectionUtils;
+import org.elasticsearch.common.util.concurrent.AbstractRunnable;
+import org.elasticsearch.common.util.concurrent.ConcurrentCollections;
+import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.compute.lucene.read.FetchDocsSourceOperator;
+import org.elasticsearch.compute.lucene.read.FetchSliceQueue;
 import org.elasticsearch.compute.operator.ComputeExecutor;
 import org.elasticsearch.compute.operator.DriverCompletionInfo;
+import org.elasticsearch.compute.operator.DriverExecutor;
 import org.elasticsearch.compute.operator.DriverProfile;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.core.Tuple;
+import org.elasticsearch.index.IndexSettings;
+import org.elasticsearch.index.engine.Engine;
+import org.elasticsearch.index.engine.EngineFactory;
+import org.elasticsearch.index.engine.ReadOnlyEngine;
 import org.elasticsearch.index.shard.ShardId;
+import org.elasticsearch.indices.IndicesService;
 import org.elasticsearch.indices.breaker.CircuitBreakerService;
+import org.elasticsearch.plugins.EnginePlugin;
+import org.elasticsearch.plugins.Plugin;
+import org.elasticsearch.search.MockSearchService;
 import org.elasticsearch.search.SearchContextMissingException;
+import org.elasticsearch.search.internal.ReaderContext;
 import org.elasticsearch.search.internal.SearchContext;
 import org.elasticsearch.search.internal.ShardSearchContextId;
+import org.elasticsearch.search.scheduling.QueryScheduler;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.TaskCancelHelper;
 import org.elasticsearch.tasks.TaskCancelledException;
@@ -53,6 +83,9 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.planner.PlannerSettings;
+import org.elasticsearch.xpack.esql.plugin.FailedComputeUsageHeader;
+import org.elasticsearch.xpack.esql.plugin.QueryDriverExecutor;
+import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 import org.elasticsearch.xpack.esql.session.Configuration;
 import org.elasticsearch.xpack.esql.session.ConfigurationBuilder;
 import org.junit.After;
@@ -61,14 +94,26 @@ import org.junit.Before;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
 
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
+import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 
@@ -78,7 +123,10 @@ import static org.hamcrest.Matchers.instanceOf;
  */
 public class FetchServiceTests extends FetchContextsTestCase {
     private static final String FETCHED = "fetched";
-    private static final int DOCS = 40;
+    /**
+     * Enough documents that a shard holds more than one slice.
+     */
+    private static final int DOCS = 300;
     private static final Attribute ID = field("id", DataType.KEYWORD);
     private static final Attribute N = field("n", DataType.LONG);
 
@@ -96,12 +144,29 @@ public class FetchServiceTests extends FetchContextsTestCase {
         }
     }
 
+    /**
+     * A point in time, like the one of a query's snapshot, and where each document is in its readers.
+     */
+    private record PointInTime(BytesReference id, List<OpenShard> shards) {}
+
+    @Override
+    protected Collection<Class<? extends Plugin>> getPlugins() {
+        return CollectionUtils.appendToCopy(super.getPlugins(), ReadOnlyEnginePlugin.class);
+    }
+
     @Before
     public void createIndexAndBlockFactory() {
         CircuitBreaker breaker = getInstanceFromNode(CircuitBreakerService.class).getBreaker(CircuitBreaker.REQUEST);
         blockFactory = BlockFactory.builder(getInstanceFromNode(BigArrays.class)).breaker(breaker).build();
+        createFilledIndex(FETCHED);
+    }
+
+    /**
+     * Creates {@code index} with {@link #DOCS} documents.
+     */
+    private void createFilledIndex(String index) {
         assertAcked(
-            indicesAdmin().prepareCreate(FETCHED)
+            indicesAdmin().prepareCreate(index)
                 .setSettings(Settings.builder().put("index.number_of_shards", SHARDS).put("index.number_of_replicas", 0))
                 .setMapping("id", "type=keyword", "n", "type=long")
         );
@@ -110,10 +175,25 @@ public class FetchServiceTests extends FetchContextsTestCase {
         for (int r = 0; r < refreshes; r++) {
             BulkRequestBuilder bulk = client().prepareBulk().setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE);
             for (int i = r * DOCS / refreshes; i < (r + 1) * DOCS / refreshes; i++) {
-                bulk.add(prepareIndex(FETCHED).setSource("id", "doc-" + i, "n", i));
+                bulk.add(prepareIndex(index).setSource("id", "doc-" + i, "n", i));
             }
             assertFalse(bulk.get().hasFailures());
         }
+    }
+
+    /**
+     * Creates {@code index} with {@link #DOCS} documents on the {@link ReadOnlyEngine}, whose readers have the ids of their
+     * segments.
+     */
+    private void createReadOnlyIndex(String index) {
+        createFilledIndex(index);
+        assertAcked(indicesAdmin().prepareClose(index));
+        assertAcked(
+            indicesAdmin().prepareUpdateSettings(index)
+                .setSettings(Settings.builder().put(ReadOnlyEnginePlugin.READ_ONLY_ENGINE.getKey(), true))
+        );
+        assertAcked(indicesAdmin().prepareOpen(index));
+        ensureGreen(index);
     }
 
     @After
@@ -123,16 +203,56 @@ public class FetchServiceTests extends FetchContextsTestCase {
     }
 
     /**
-     * One driver loads the documents of every shard, and the rows follow the request: the shards in request order, and
-     * the documents of each shard in the order the request listed them.
+     * The drivers of a request take its slices as they go, as many drivers as {@code task_concurrency} allows, and the
+     * rows follow the request: the shards in request order, and the documents of each shard in the order the request
+     * listed them.
      */
     public void testFetchesTheRowsOfEveryShardInRequestOrder() throws Exception {
         List<OpenShard> shards = openEveryShard();
-        FetchRequest request = request(shards, randomSubsetOf(between(1, DOCS), allNs()));
+        FetchRequest request = withTaskConcurrency(request(shards, randomSubsetOf(between(1, DOCS), allNs())), between(1, 8));
 
         try (Fetched fetched = fetch(request)) {
             assertThat(rows(fetched.pages()), equalTo(expectedRows(shards, request)));
             assertThat(fetched.info().driverProfiles(), hasSize(0));
+        }
+        freeAndAssertAllFreed(shards);
+    }
+
+    /**
+     * Several drivers load the slices of one shard at the same time. The first task of each driver waits until every
+     * driver runs its own, which drivers that ran one after the other would never do.
+     */
+    public void testLoadsOneShardOnSeveralDrivers() throws Exception {
+        List<OpenShard> shards = openEveryShard();
+        FetchRequest everyShard = request(shards, allNs());
+        // the shard with the most documents holds more than one full slice, enough for two drivers
+        FetchRequest.ShardDocs largest = everyShard.shards()
+            .stream()
+            .max(Comparator.comparingInt(FetchRequest.ShardDocs::docCount))
+            .orElseThrow();
+        assertThat(largest.docCount(), greaterThan(FetchSliceQueue.SLICE_DOCS));
+        FetchRequest request = withTaskConcurrency(withShards(everyShard, List.of(largest)), 2);
+        AllDriversAtOnce executor = new AllDriversAtOnce(2, computeExecutor());
+
+        try (Fetched fetched = fetch(request, newTask(), (queryId, searched, load) -> executor)) {
+            assertThat(rows(fetched.pages()), equalTo(expectedRows(shards, request)));
+        }
+        freeAndAssertAllFreed(shards);
+        assertFalse("a driver waited in vain for the others to run", executor.waitedInVain());
+    }
+
+    /**
+     * A slice already bounds its documents, so the fetch ignores {@code esql.values_loading_jumbo_size} and loads each
+     * slice as one page.
+     */
+    public void testLoadsEachSliceAsOnePage() throws Exception {
+        List<OpenShard> shards = openEveryShard();
+        FetchRequest request = request(shards, allNs());
+        PlannerSettings tinyJumbo = PlannerSettings.DEFAULTS.valuesLoadingJumboSize(ByteSizeValue.ofBytes(1));
+
+        try (Fetched fetched = fetch(request, newTask(), throughTheQueryScheduler(), tinyJumbo)) {
+            assertThat(rows(fetched.pages()), equalTo(expectedRows(shards, request)));
+            assertThat(fetched.pages(), hasSize(slices(request.shards()).sliceCount()));
         }
         freeAndAssertAllFreed(shards);
     }
@@ -161,8 +281,9 @@ public class FetchServiceTests extends FetchContextsTestCase {
 
     /**
      * A context that is gone, for example because its keep-alive passed, fails the whole request, like a fetch request of
-     * {@code _search}. The request frees only the contexts of the shards it opened before, so a request frees only
-     * contexts it was allowed to read.
+     * {@code _search}. So does a gone reader the node can't reopen on the segments its id names, which may hold other
+     * documents under the same doc ids. The request frees only the contexts of the shards it opened before, so a request
+     * frees only contexts it was allowed to read.
      */
     public void testAMissingContextFailsTheRequest() throws Exception {
         List<OpenShard> shards = openEveryShard();
@@ -170,7 +291,10 @@ public class FetchServiceTests extends FetchContextsTestCase {
         int missing = between(0, request.shards().size() - 1);
         List<FetchRequest.ShardDocs> withMissing = new ArrayList<>(request.shards());
         FetchRequest.ShardDocs shard = withMissing.get(missing);
-        ShardSearchContextId gone = new ShardSearchContextId(shard.contextId().getSessionId(), Long.MAX_VALUE);
+        String sessionId = shard.contextId().getSessionId();
+        ShardSearchContextId gone = randomBoolean()
+            ? new ShardSearchContextId(sessionId, Long.MAX_VALUE)
+            : new ShardSearchContextId(sessionId, Long.MAX_VALUE, randomAlphaOfLength(8));
         withMissing.set(missing, new FetchRequest.ShardDocs(shard.shardId(), gone, true, shard.segments(), shard.docs()));
 
         Exception e = expectThrows(Exception.class, () -> fetch(withShards(request, withMissing)));
@@ -185,6 +309,100 @@ public class FetchServiceTests extends FetchContextsTestCase {
             }
         }
         freeAndAssertAllFreed(shards);
+    }
+
+    /**
+     * A query that reads a snapshot keeps no contexts of its own: its documents name the readers of the snapshot's point in
+     * time. The node reads them and keeps them, since the snapshot frees them when the query ends.
+     */
+    public void testReadsTheReadersOfTheQuerySnapshotAndKeepsThem() throws Exception {
+        PointInTime snapshot = openPointInTime(FETCHED);
+        FetchRequest request = request(snapshot.shards(), randomSubsetOf(between(1, DOCS), allNs()));
+
+        try (Fetched fetched = fetch(request)) {
+            assertThat(rows(fetched.pages()), equalTo(expectedRows(snapshot.shards(), request)));
+        }
+
+        awaitTheRelease();
+        assertThat(searchService().getActiveContexts(), equalTo(SHARDS));
+        for (OpenShard shard : snapshot.shards()) {
+            assertTrue("the snapshot holds " + shard.contextId(), isOpen(shard.contextId()));
+        }
+        closeAndAssertAllFreed(snapshot);
+    }
+
+    /**
+     * A node that no longer holds a reader of the snapshot, like the node a shard relocated to, reopens it on the segments its
+     * id names, as the query phase does. It frees what it reopened once it answered, and leaves the snapshot's own readers
+     * to the snapshot.
+     */
+    public void testReopensAReaderOfTheQuerySnapshotThatIsGone() throws Exception {
+        String readOnly = "read-only";
+        createReadOnlyIndex(readOnly);
+        PointInTime snapshot = openPointInTime(readOnly);
+        Set<ShardSearchContextId> gone = Set.copyOf(randomSubsetOf(between(1, SHARDS), contextIds(snapshot.shards())));
+        for (ShardSearchContextId readerId : gone) {
+            assertTrue(searchService().freeReaderContext(readerId));
+        }
+        Set<ShardSearchContextId> reopened = ConcurrentCollections.newConcurrentSet();
+        ((MockSearchService) searchService()).setOnPutContext(context -> reopened.add(context.id()));
+        FetchRequest request = withIndices(request(snapshot.shards(), allNs()), readOnly);
+
+        try (Fetched fetched = fetch(request)) {
+            assertThat(rows(fetched.pages()), equalTo(expectedRows(snapshot.shards(), request)));
+        }
+
+        assertThat(reopened, hasSize(gone.size()));
+        awaitActiveContexts(SHARDS - gone.size());
+        for (ShardSearchContextId readerId : reopened) {
+            assertFalse("freed after the response " + readerId, isOpen(readerId));
+        }
+        for (OpenShard shard : snapshot.shards()) {
+            assertThat(
+                "the snapshot holds " + shard.contextId(),
+                isOpen(shard.contextId()),
+                equalTo(gone.contains(shard.contextId()) == false)
+            );
+        }
+        closeAndAssertAllFreed(snapshot);
+    }
+
+    /**
+     * A reader of the snapshot that another node opened, like the one of a shard that relocated here, is reopened under
+     * its own id when point in time relocation is on. Later reads of the snapshot find it there, so a request leaves it
+     * open, whether it reopened the reader or found it.
+     */
+    public void testLeavesARelocatedReaderOfTheQuerySnapshotOpen() throws Exception {
+        String readOnly = "read-only";
+        createReadOnlyIndex(readOnly);
+        PointInTime snapshot = openPointInTime(readOnly);
+        int relocatedPosition = between(0, SHARDS - 1);
+        OpenShard local = snapshot.shards().get(relocatedPosition);
+        assertTrue(searchService().freeReaderContext(local.contextId()));
+        // the id of the same reader opened by another node
+        ShardSearchContextId relocatedId = new ShardSearchContextId(
+            randomValueOtherThan(local.contextId().getSessionId(), () -> randomAlphaOfLength(10)),
+            local.contextId().getId(),
+            local.contextId().getSearcherId()
+        );
+        List<OpenShard> shards = new ArrayList<>(snapshot.shards());
+        shards.set(relocatedPosition, new OpenShard(local.shardId(), relocatedId, local.segmentAndDocByN()));
+        List<ShardSearchContextId> reopened = new CopyOnWriteArrayList<>();
+        ((MockSearchService) searchService()).setOnPutContext(context -> reopened.add(context.id()));
+
+        for (int read = 0; read < 2; read++) {
+            FetchRequest request = withIndices(request(shards, allNs()), readOnly);
+            try (Fetched fetched = fetch(request)) {
+                assertThat(rows(fetched.pages()), equalTo(expectedRows(shards, request)));
+            }
+            awaitTheRelease();
+            assertThat(reopened, equalTo(List.of(relocatedId)));
+            assertTrue("the relocated reader stays for the next reads", isOpen(relocatedId));
+            assertThat(searchService().getActiveContexts(), equalTo(SHARDS));
+        }
+
+        assertTrue(searchService().freeReaderContext(relocatedId));
+        closeAndAssertAllFreed(snapshot);
     }
 
     /**
@@ -244,19 +462,206 @@ public class FetchServiceTests extends FetchContextsTestCase {
     }
 
     /**
-     * A profiled query gets the profile of the one {@code fetch} driver of the request.
+     * The drivers allocate through the breaker of the query, so the request reports the peak of the query on the node.
      */
-    public void testProfileListsTheFetchDriver() throws Exception {
+    public void testReportsThePeakMemoryOfTheQuery() throws Exception {
         List<OpenShard> shards = openEveryShard();
         FetchRequest request = request(shards, allNs());
+
+        try (Fetched fetched = fetch(request)) {
+            assertThat(rows(fetched.pages()), equalTo(expectedRows(shards, request)));
+            assertThat(fetched.info().peakMemoryBytes(), greaterThan(0L));
+        }
+        freeAndAssertAllFreed(shards);
+        // the query is forgotten once its pages are released
+        assertBusy(() -> assertThat(searchService().queryScheduler().queries(), equalTo(0)));
+    }
+
+    /**
+     * The search contexts of a request charge the query too, until they close.
+     */
+    public void testTheSearchContextsChargeTheQuery() throws Exception {
+        List<OpenShard> shards = openEveryShard();
+        FetchRequest request = request(shards, allNs());
+        long bytes = chargeEachSearchContext();
+
+        try (Fetched fetched = fetch(request)) {
+            assertThat(fetched.info().peakMemoryBytes(), greaterThanOrEqualTo(bytes * request.shards().size()));
+        }
+        freeAndAssertAllFreed(shards);
+        assertBusy(() -> assertThat(searchService().queryScheduler().queries(), equalTo(0)));
+    }
+
+    /**
+     * A request that fails sends the peak memory of the query in a response header, here what the search contexts it opened
+     * before the failure charged.
+     */
+    public void testAFailedRequestSendsThePeakMemoryOfTheQuery() throws Exception {
+        List<OpenShard> shards = openEveryShard();
+        FetchRequest request = request(shards, allNs());
+        List<FetchRequest.ShardDocs> withMissing = new ArrayList<>(request.shards());
+        FetchRequest.ShardDocs last = withMissing.removeLast();
+        ShardSearchContextId gone = new ShardSearchContextId(last.contextId().getSessionId(), Long.MAX_VALUE);
+        withMissing.add(new FetchRequest.ShardDocs(last.shardId(), gone, false, last.segments(), last.docs()));
+        long bytes = chargeEachSearchContext();
+
+        ThreadContext threadContext = getInstanceFromNode(ThreadPool.class).getThreadContext();
+        AtomicReference<DriverCompletionInfo> usage = new AtomicReference<>();
+        PlainActionFuture<Fetched> future = new PlainActionFuture<>();
+        // reads the header where the transport layer sends it, on the thread that fails the request
+        start(
+            withShards(request, withMissing),
+            newTask(),
+            throughTheQueryScheduler(),
+            PlannerSettings.DEFAULTS,
+            true,
+            future.delegateResponse((l, e) -> {
+                usage.set(FailedComputeUsageHeader.take(threadContext));
+                l.onFailure(e);
+            })
+        );
+        expectThrows(SearchContextMissingException.class, () -> future.actionGet(TimeValue.timeValueSeconds(30)));
+        assertThat(usage.get().peakMemoryBytes(), greaterThanOrEqualTo(bytes * (withMissing.size() - 1)));
+        freeAndAssertAllFreed(shards);
+        assertBusy(() -> assertThat(searchService().queryScheduler().queries(), equalTo(0)));
+    }
+
+    /**
+     * A response sends the peak memory of the query in a response header too, which an error goes back with when the response
+     * fails to serialize.
+     */
+    public void testAResponseSendsThePeakMemoryInAHeaderToo() throws Exception {
+        List<OpenShard> shards = openEveryShard();
+        FetchRequest request = request(shards, allNs());
+        long bytes = chargeEachSearchContext();
+
+        ThreadContext threadContext = getInstanceFromNode(ThreadPool.class).getThreadContext();
+        AtomicReference<DriverCompletionInfo> usage = new AtomicReference<>();
+        PlainActionFuture<Fetched> future = new PlainActionFuture<>();
+        start(request, newTask(), throughTheQueryScheduler(), PlannerSettings.DEFAULTS, true, future.map(fetched -> {
+            usage.set(FailedComputeUsageHeader.take(threadContext));
+            return fetched;
+        }));
+        try (Fetched fetched = future.actionGet(TimeValue.timeValueSeconds(30))) {
+            assertThat(usage.get().peakMemoryBytes(), greaterThanOrEqualTo(bytes * request.shards().size()));
+            assertThat(usage.get().peakMemoryBytes(), equalTo(fetched.info().peakMemoryBytes()));
+        }
+        freeAndAssertAllFreed(shards);
+        assertBusy(() -> assertThat(searchService().queryScheduler().queries(), equalTo(0)));
+    }
+
+    /**
+     * A coordinator that doesn't know the peak memory header wouldn't take it off a response that succeeded, so it doesn't get it.
+     */
+    public void testAResponseToAnOlderCoordinatorSendsNoPeakMemoryHeader() throws Exception {
+        List<OpenShard> shards = openEveryShard();
+        FetchRequest request = request(shards, allNs());
+        chargeEachSearchContext();
+
+        ThreadContext threadContext = getInstanceFromNode(ThreadPool.class).getThreadContext();
+        AtomicReference<DriverCompletionInfo> usage = new AtomicReference<>();
+        PlainActionFuture<Fetched> future = new PlainActionFuture<>();
+        start(request, newTask(), throughTheQueryScheduler(), PlannerSettings.DEFAULTS, false, future.map(fetched -> {
+            usage.set(FailedComputeUsageHeader.take(threadContext));
+            return fetched;
+        }));
+        try (Fetched fetched = future.actionGet(TimeValue.timeValueSeconds(30))) {
+            assertThat(fetched.info().peakMemoryBytes(), greaterThan(0L));
+            assertThat(usage.get(), equalTo(DriverCompletionInfo.EMPTY));
+        }
+        freeAndAssertAllFreed(shards);
+        assertBusy(() -> assertThat(searchService().queryScheduler().queries(), equalTo(0)));
+    }
+
+    /**
+     * Charges the returned number of bytes through each search context that opens from now on.
+     */
+    private long chargeEachSearchContext() {
+        long bytes = ByteSizeValue.ofMb(1).getBytes();
+        ((MockSearchService) searchService()).setOnCreateSearchContext(
+            context -> context.getSearchExecutionContext().addCircuitBreakerMemory(bytes, "test")
+        );
+        return bytes;
+    }
+
+    /**
+     * A small fetch runs on one driver, even when its documents lie in many segments and so in many slices.
+     */
+    public void testASmallFetchRunsOnOneDriver() throws Exception {
+        List<OpenShard> shards = openEveryShard();
+        // one document of each segment of each shard
+        List<Long> onePerSegment = new ArrayList<>();
+        for (OpenShard shard : shards) {
+            Map<Integer, Long> nBySegment = new HashMap<>();
+            shard.segmentAndDocByN().forEach((n, location) -> nBySegment.putIfAbsent(location[0], n));
+            onePerSegment.addAll(nBySegment.values());
+        }
+        FetchRequest request = withTaskConcurrency(request(shards, onePerSegment), between(2, 16));
+        assertThat(slices(request.shards()).sliceCount(), greaterThan(1));
+        FetchRequest profiled = withConfiguration(request, new ConfigurationBuilder(request.configuration()).profile(true).build());
+
+        try (Fetched fetched = fetch(profiled)) {
+            assertThat(rows(fetched.pages()), equalTo(expectedRows(shards, request)));
+            assertThat(fetched.info().driverProfiles(), hasSize(1));
+        }
+        freeAndAssertAllFreed(shards);
+    }
+
+    /**
+     * A profiled query gets the profile of every {@code fetch} driver of the request: {@code task_concurrency} drivers,
+     * but no more than full slices of documents.
+     */
+    public void testProfileListsEveryFetchDriver() throws Exception {
+        List<OpenShard> shards = openEveryShard();
+        int concurrency = between(1, 16);
+        FetchRequest request = withTaskConcurrency(request(shards, allNs()), concurrency);
         FetchRequest profiled = withConfiguration(request, new ConfigurationBuilder(request.configuration()).profile(true).build());
 
         try (Fetched fetched = fetch(profiled)) {
             List<DriverProfile> profiles = fetched.info().driverProfiles();
-            assertThat(profiles, hasSize(1));
-            assertThat(profiles.getFirst().description(), equalTo(FetchService.DESCRIPTION));
+            assertThat(profiles, hasSize(Math.min(Math.ceilDiv(DOCS, FetchSliceQueue.SLICE_DOCS), concurrency)));
+            for (DriverProfile profile : profiles) {
+                assertThat(profile.description(), equalTo(FetchService.DESCRIPTION));
+            }
             assertThat(fetched.info().planProfiles(), hasSize(1));
         }
+        freeAndAssertAllFreed(shards);
+    }
+
+    /**
+     * The drivers of a request run through the query scheduler under the id of the query, which is the parent of the
+     * request's task, for the shards the request reads. Once the request answered, no slice of those shards is left. The
+     * drivers charge their time to the search load of the shards, and the response reports the load of the request.
+     */
+    public void testDriversRunThroughTheQuerySchedulerAndChargeTheShards() throws Exception {
+        List<OpenShard> shards = openEveryShard();
+        FetchRequest request = withTaskConcurrency(request(shards, allNs()), between(1, 4));
+        CancellableTask task = newTask();
+        SetOnce<TaskId> queryId = new SetOnce<>();
+        SetOnce<List<QueryScheduler.SearchedShard>> searchedShards = new SetOnce<>();
+        FetchDriverExecutors recording = (id, searched, load) -> {
+            queryId.set(id);
+            searchedShards.set(searched);
+            return throughTheQueryScheduler().forRequest(id, searched, load);
+        };
+        long chargedBefore = chargedTo(shards);
+
+        long reported;
+        try (Fetched fetched = fetch(request, task, recording)) {
+            assertThat(rows(fetched.pages()), equalTo(expectedRows(shards, request)));
+            reported = fetched.info().searchLoad().loadNanos();
+        }
+        assertThat(queryId.get(), equalTo(task.getParentTaskId()));
+        assertThat(
+            searchedShards.get().stream().map(searched -> searched.shard().shardId()).toList(),
+            containsInAnyOrder(request.shards().stream().map(FetchRequest.ShardDocs::shardId).toArray())
+        );
+        for (QueryScheduler.SearchedShard searched : searchedShards.get()) {
+            assertFalse("a slice of " + searched.shard().shardId() + " is left", searched.hasWork().getAsBoolean());
+        }
+        assertThat(reported, greaterThan(0L));
+        // the search pool charges the rest of the task that opened the shards once it ends
+        assertBusy(() -> assertThat(chargedTo(shards) - chargedBefore, greaterThanOrEqualTo(reported)));
         freeAndAssertAllFreed(shards);
     }
 
@@ -276,9 +681,37 @@ public class FetchServiceTests extends FetchContextsTestCase {
         return shards;
     }
 
+    /**
+     * Opens a point in time on {@code index}, the way a query's snapshot does, and finds where each document is in its readers.
+     */
+    private PointInTime openPointInTime(String index) throws IOException {
+        OpenPointInTimeRequest openRequest = new OpenPointInTimeRequest(index).keepAlive(TimeValue.timeValueMinutes(1));
+        BytesReference pointInTimeId = client().execute(TransportOpenPointInTimeAction.TYPE, openRequest).actionGet().getPointInTimeId();
+        SearchContextId decoded = SearchContextId.decode(getInstanceFromNode(NamedWriteableRegistry.class), pointInTimeId);
+        List<OpenShard> shards = new ArrayList<>();
+        for (Map.Entry<ShardId, SearchContextIdForNode> shard : decoded.shards().entrySet()) {
+            ShardSearchContextId readerId = shard.getValue().getSearchContextId();
+            ReaderContext reader = searchService().findReaderContext(readerId, new LookupRequest(), shard.getKey());
+            try (Engine.Searcher searcher = reader.acquireSearcher("locate")) {
+                shards.add(new OpenShard(shard.getKey(), readerId, locate(searcher.getIndexReader())));
+            }
+        }
+        assertThat(shards, hasSize(SHARDS));
+        return new PointInTime(pointInTimeId, shards);
+    }
+
+    private void closeAndAssertAllFreed(PointInTime pointInTime) throws Exception {
+        client().execute(TransportClosePointInTimeAction.TYPE, new ClosePointInTimeRequest(pointInTime.id())).actionGet();
+        assertAllFreed();
+    }
+
     private static Map<Long, int[]> locate(SearchContext searchContext) throws IOException {
+        return locate(searchContext.searcher().getIndexReader());
+    }
+
+    private static Map<Long, int[]> locate(IndexReader indexReader) throws IOException {
         Map<Long, int[]> locations = new HashMap<>();
-        List<LeafReaderContext> leaves = searchContext.searcher().getIndexReader().leaves();
+        List<LeafReaderContext> leaves = indexReader.leaves();
         for (int segment = 0; segment < leaves.size(); segment++) {
             LeafReader reader = leaves.get(segment).reader();
             SortedNumericDocValues values = DocValues.getSortedNumeric(reader, "n");
@@ -376,6 +809,11 @@ public class FetchServiceTests extends FetchContextsTestCase {
         return copy(request, request.indices(), request.shards(), configuration);
     }
 
+    private static FetchRequest withTaskConcurrency(FetchRequest request, int taskConcurrency) {
+        QueryPragmas pragmas = new QueryPragmas(Settings.builder().put(QueryPragmas.TASK_CONCURRENCY.getKey(), taskConcurrency).build());
+        return withConfiguration(request, new ConfigurationBuilder(request.configuration()).pragmas(pragmas).build());
+    }
+
     private static FetchRequest withIndices(FetchRequest request, String... indices) {
         return copy(request, indices, request.shards(), request.configuration());
     }
@@ -438,11 +876,44 @@ public class FetchServiceTests extends FetchContextsTestCase {
         return fetch(request, newTask());
     }
 
-    /**
-     * Runs the request on the search pool, where the transport layer runs fetch requests. The node of these tests has no
-     * worker pool of ES|QL, so the driver runs on the generic pool.
-     */
     private Fetched fetch(FetchRequest request, CancellableTask task) {
+        return fetch(request, task, throughTheQueryScheduler());
+    }
+
+    private Fetched fetch(FetchRequest request, CancellableTask task, FetchDriverExecutors driverExecutors) {
+        return fetch(request, task, driverExecutors, PlannerSettings.DEFAULTS);
+    }
+
+    /**
+     * Runs the request on the search pool, where the transport layer runs fetch requests.
+     *
+     * @param driverExecutors run the drivers of the request
+     */
+    private Fetched fetch(
+        FetchRequest request,
+        CancellableTask task,
+        FetchDriverExecutors driverExecutors,
+        PlannerSettings plannerSettings
+    ) {
+        PlainActionFuture<Fetched> future = new PlainActionFuture<>();
+        start(request, task, driverExecutors, plannerSettings, true, future);
+        return future.actionGet(TimeValue.timeValueSeconds(30));
+    }
+
+    /**
+     * Runs the request on the search pool, where the transport layer runs fetch requests.
+     *
+     * @param driverExecutors  run the drivers of the request
+     * @param peakMemoryHeader whether the coordinator that sent the request knows the peak memory header
+     */
+    private void start(
+        FetchRequest request,
+        CancellableTask task,
+        FetchDriverExecutors driverExecutors,
+        PlannerSettings plannerSettings,
+        boolean peakMemoryHeader,
+        ActionListener<Fetched> listener
+    ) {
         ThreadPool threadPool = getInstanceFromNode(ThreadPool.class);
         FetchService service = new FetchService(
             getInstanceFromNode(TransportService.class),
@@ -452,13 +923,107 @@ public class FetchServiceTests extends FetchContextsTestCase {
             searchService(),
             getInstanceFromNode(BigArrays.class),
             blockFactory,
-            () -> PlannerSettings.DEFAULTS,
-            new ComputeExecutor(threadPool.generic(), threadPool.getThreadContext())
+            () -> plannerSettings,
+            driverExecutors
         );
-        PlainActionFuture<Fetched> future = new PlainActionFuture<>();
         threadPool.executor(ThreadPool.Names.SEARCH)
-            .execute(() -> service.execute(request, task, future.map(r -> new Fetched(r.takePages(), r.completionInfo()))));
-        return future.actionGet(TimeValue.timeValueSeconds(30));
+            .execute(
+                () -> service.execute(request, task, peakMemoryHeader, listener.map(r -> new Fetched(r.takePages(), r.completionInfo())))
+            );
+    }
+
+    /**
+     * The slices the node cuts {@code shards} into.
+     */
+    private static FetchSliceQueue slices(List<FetchRequest.ShardDocs> shards) {
+        List<FetchDocsSourceOperator.ShardDocs> docs = new ArrayList<>(shards.size());
+        for (int position = 0; position < shards.size(); position++) {
+            docs.add(new FetchDocsSourceOperator.ShardDocs(position, shards.get(position).segments(), shards.get(position).docs()));
+        }
+        return FetchSliceQueue.create(docs);
+    }
+
+    /**
+     * The node of these tests has no worker pool of ES|QL, so the drivers run on the generic pool.
+     */
+    private ComputeExecutor computeExecutor() {
+        ThreadPool threadPool = getInstanceFromNode(ThreadPool.class);
+        return new ComputeExecutor(threadPool.generic(), threadPool.getThreadContext());
+    }
+
+    /**
+     * Runs the drivers of each request through the query scheduler of the node, like a data node does.
+     */
+    private FetchDriverExecutors throughTheQueryScheduler() {
+        return (queryId, shards, load) -> new QueryDriverExecutor(
+            searchService().queryScheduler(),
+            computeExecutor(),
+            queryId,
+            shards,
+            load
+        );
+    }
+
+    /**
+     * The search load charged to the shards of {@code shards} so far.
+     */
+    private long chargedTo(List<OpenShard> shards) {
+        IndicesService indicesService = getInstanceFromNode(IndicesService.class);
+        long charged = 0;
+        for (OpenShard shard : shards) {
+            charged += indicesService.indexServiceSafe(shard.shardId().getIndex())
+                .getShard(shard.shardId().id())
+                .shardSearchStats()
+                .totalSearchLoadNanos();
+        }
+        return charged;
+    }
+
+    /**
+     * Holds the first task of each of {@code drivers} drivers until all of them run, for ten seconds at most. A driver
+     * submits its next task only once its first ran, so the first {@code drivers} tasks are the first task of each.
+     */
+    private static final class AllDriversAtOnce implements DriverExecutor {
+        private final int drivers;
+        private final DriverExecutor delegate;
+        private final CountDownLatch running;
+        private final AtomicInteger submitted = new AtomicInteger();
+        private final AtomicBoolean waitedInVain = new AtomicBoolean();
+
+        AllDriversAtOnce(int drivers, DriverExecutor delegate) {
+            this.drivers = drivers;
+            this.delegate = delegate;
+            this.running = new CountDownLatch(drivers);
+        }
+
+        @Override
+        public void execute(Runnable task) {
+            if (submitted.getAndIncrement() >= drivers) {
+                delegate.execute(task);
+                return;
+            }
+            delegate.execute(() -> {
+                running.countDown();
+                try {
+                    if (running.await(10, TimeUnit.SECONDS) == false) {
+                        waitedInVain.set(true);
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    waitedInVain.set(true);
+                }
+                task.run();
+            });
+        }
+
+        @Override
+        public void executeResumed(AbstractRunnable task) {
+            delegate.executeResumed(task);
+        }
+
+        boolean waitedInVain() {
+            return waitedInVain.get();
+        }
     }
 
     private static CancellableTask newTask() {
@@ -481,5 +1046,31 @@ public class FetchServiceTests extends FetchContextsTestCase {
 
     private static Attribute field(String name, DataType type) {
         return new FieldAttribute(Source.EMPTY, name, new EsField(name, type, Map.of(), true, EsField.TimeSeriesFieldType.NONE));
+    }
+
+    /**
+     * Opens an index with {@link #READ_ONLY_ENGINE} on the {@link ReadOnlyEngine}, the engine of frozen and searchable
+     * snapshot indices. Only such an engine names the segments of its readers in their ids, so only on such an engine a
+     * node reopens a reader it no longer holds. An index is written first and switched after, by closing and opening it.
+     */
+    public static class ReadOnlyEnginePlugin extends Plugin implements EnginePlugin {
+        static final Setting<Boolean> READ_ONLY_ENGINE = Setting.boolSetting(
+            "index.fetch_service_tests.read_only_engine",
+            false,
+            Setting.Property.IndexScope
+        );
+
+        @Override
+        public List<Setting<?>> getSettings() {
+            return List.of(READ_ONLY_ENGINE);
+        }
+
+        @Override
+        public Optional<EngineFactory> getEngineFactory(IndexSettings indexSettings) {
+            if (READ_ONLY_ENGINE.get(indexSettings.getSettings()) == false) {
+                return Optional.empty();
+            }
+            return Optional.of(config -> new ReadOnlyEngine(config, null, null, true, Function.identity(), true, true));
+        }
     }
 }

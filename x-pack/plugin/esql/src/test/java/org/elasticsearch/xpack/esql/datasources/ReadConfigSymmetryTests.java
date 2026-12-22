@@ -12,11 +12,9 @@ import org.elasticsearch.common.io.stream.NamedWriteableAwareStreamInput;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.test.ESTestCase;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.cache.ReadConfigFingerprint;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 
@@ -24,6 +22,8 @@ import java.io.IOException;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 
 /**
  * The resolved read configuration is DERIVED on both sides rather than shipped: the coordinator computes it while resolving, and the
@@ -40,7 +40,7 @@ public class ReadConfigSymmetryTests extends ESTestCase {
     private final NamedWriteableRegistry registry = new NamedWriteableRegistry(List.of(FileSplit.ENTRY));
 
     public void testFingerprintSurvivesTheSplitRoundTrip() throws IOException {
-        List<Attribute> coordinatorSchema = List.of(attr("user", DataType.KEYWORD), attr("count", DataType.LONG));
+        List<DatasetField> coordinatorSchema = List.of(attr("user", DataType.KEYWORD), attr("count", DataType.LONG));
         DeclaredReadSpec spec = new DeclaredReadSpec(Map.of(), Map.of(), Set.of(), SchemaProvenance.INFERRED);
 
         String coordinatorSide = ReadConfigFingerprint.of(coordinatorSchema, spec);
@@ -53,7 +53,7 @@ public class ReadConfigSymmetryTests extends ESTestCase {
     public void testFingerprintSurvivesTheRoundTripUnderADeclaration() throws IOException {
         // A declaration is where the two sides have the most room to disagree: renames, per-column patterns and the
         // binding mode all feed the read configuration, and only the schema half crosses the wire in the split.
-        List<Attribute> coordinatorSchema = List.of(attr("user", DataType.KEYWORD), attr("ts", DataType.DATETIME));
+        List<DatasetField> coordinatorSchema = List.of(attr("user", DataType.KEYWORD), attr("ts", DataType.DATETIME));
         DeclaredReadSpec spec = new DeclaredReadSpec(
             Map.of("user", "user_name"),
             Map.of("ts", "yyyyMMdd"),
@@ -75,7 +75,7 @@ public class ReadConfigSymmetryTests extends ESTestCase {
     }
 
     /** Ships a split carrying {@code readSchema} through the wire and returns what the data node would see. */
-    private FileSplit roundTrip(List<Attribute> readSchema) throws IOException {
+    private FileSplit roundTrip(List<DatasetField> readSchema) throws IOException {
         FileSplit original = FileSplit.withReadSchema(
             "csv",
             StoragePath.of("s3://bucket/data/file.csv"),
@@ -94,7 +94,7 @@ public class ReadConfigSymmetryTests extends ESTestCase {
         }
     }
 
-    private static Attribute attr(String name, DataType type) {
-        return new ReferenceAttribute(Source.EMPTY, name, type);
+    private static DatasetField attr(String name, DataType type) {
+        return datasetColumn(name, type, false);
     }
 }

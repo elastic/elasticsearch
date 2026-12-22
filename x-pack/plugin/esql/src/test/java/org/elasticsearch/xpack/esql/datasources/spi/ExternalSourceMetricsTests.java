@@ -523,7 +523,7 @@ public class ExternalSourceMetricsTests extends ESTestCase {
         assertThat(files.getLong(), equalTo(12L));
         assertThat(files.attributes().get(ExternalSourceMetrics.TYPE_ATTRIBUTE), equalTo("s3"));
         assertThat(files.attributes().get(ExternalSourceMetrics.SCHEMA_RESOLUTION_ATTRIBUTE), equalTo("first_file_wins"));
-        Measurement bytes = single(InstrumentType.LONG_HISTOGRAM, ExternalSourceMetrics.DISCOVERY_BYTES_SCANNED);
+        Measurement bytes = single(InstrumentType.LONG_HISTOGRAM, ExternalSourceMetrics.DISCOVERY_BYTES_LISTED);
         assertThat(bytes.getLong(), equalTo(4096L));
         assertThat(bytes.attributes().get(ExternalSourceMetrics.TYPE_ATTRIBUTE), equalTo("s3"));
         assertThat(bytes.attributes().get(ExternalSourceMetrics.SCHEMA_RESOLUTION_ATTRIBUTE), equalTo("first_file_wins"));
@@ -741,6 +741,21 @@ public class ExternalSourceMetricsTests extends ESTestCase {
         assertThat(measurements(InstrumentType.LONG_HISTOGRAM, ExternalSourceMetrics.STORAGE_READ_STALL_DURATION), hasSize(0));
     }
 
+    public void testRecordConfigChangeOpenCloseHaveNoReason() {
+        for (String op : new String[] { "opened", "closed" }) {
+            metrics.recordConfigChange("dataset", op, "s3", null);
+        }
+        var measurements = measurements(InstrumentType.LONG_COUNTER, ExternalSourceMetrics.CONFIG_CHANGES_TOTAL);
+        assertThat(measurements, hasSize(2));
+        assertThat(measurements.get(0).attributes().get(ExternalSourceMetrics.OP_ATTRIBUTE), equalTo("opened"));
+        assertThat(measurements.get(1).attributes().get(ExternalSourceMetrics.OP_ATTRIBUTE), equalTo("closed"));
+        for (Measurement m : measurements) {
+            assertThat(m.attributes().get(ExternalSourceMetrics.KIND_ATTRIBUTE), equalTo("dataset"));
+            assertThat(m.attributes().get(ExternalSourceMetrics.TYPE_ATTRIBUTE), equalTo("s3"));
+            assertThat(m.attributes().containsKey(ExternalSourceMetrics.REASON_ATTRIBUTE), equalTo(false));
+        }
+    }
+
     public void testRecordConfigChangeCreatedHasNoReason() {
         metrics.recordConfigChange("datasource", "created", "s3", null);
         Measurement m = single(InstrumentType.LONG_COUNTER, ExternalSourceMetrics.CONFIG_CHANGES_TOTAL);
@@ -953,6 +968,28 @@ public class ExternalSourceMetricsTests extends ESTestCase {
 
         assertThat(measurements(InstrumentType.LONG_COUNTER, ExternalSourceMetrics.QUERY_CPU_TOTAL), hasSize(0));
         assertThat(measurements(InstrumentType.LONG_COUNTER, ExternalSourceMetrics.QUERY_UNSUCCESSFUL_CPU_TOTAL), hasSize(0));
+    }
+
+    public void testRecordWarmingMetrics() {
+        metrics.recordWarmingEntry(DataSourceUsageAccumulator.WARMING_ENTRY_LISTING, 3L);
+        metrics.recordWarmingEntry(DataSourceUsageAccumulator.WARMING_ENTRY_FOOTER_BYTES, 4L);
+        metrics.recordWarmingRun(1024L, 5L, 12L);
+        metrics.recordWarmingAborted(DataSourceUsageAccumulator.WARMING_ABORT_BUDGET);
+
+        List<Measurement> entries = measurements(InstrumentType.LONG_COUNTER, ExternalSourceMetrics.WARMING_ENTRIES_TOTAL);
+        assertThat(entries, hasSize(2));
+        assertThat(entries.get(0).attributes().get(ExternalSourceMetrics.WARMING_ENTRY_ATTRIBUTE), equalTo("listing"));
+        assertThat(entries.get(0).getLong(), equalTo(3L));
+        assertThat(entries.get(1).attributes().get(ExternalSourceMetrics.WARMING_ENTRY_ATTRIBUTE), equalTo("footer_bytes"));
+        assertThat(entries.get(1).getLong(), equalTo(4L));
+
+        assertThat(single(InstrumentType.LONG_COUNTER, ExternalSourceMetrics.WARMING_BYTES_READ_TOTAL).getLong(), equalTo(1024L));
+        assertThat(single(InstrumentType.LONG_COUNTER, ExternalSourceMetrics.WARMING_REQUESTS_TOTAL).getLong(), equalTo(5L));
+        assertThat(single(InstrumentType.LONG_COUNTER, ExternalSourceMetrics.WARMING_DURATION_MS_TOTAL).getLong(), equalTo(12L));
+
+        Measurement aborted = single(InstrumentType.LONG_COUNTER, ExternalSourceMetrics.WARMING_ABORTED_TOTAL);
+        assertThat(aborted.getLong(), equalTo(1L));
+        assertThat(aborted.attributes().get(ExternalSourceMetrics.WARMING_REASON_ATTRIBUTE), equalTo("budget"));
     }
 
     private static long unsuccessfulCpu(List<Measurement> measurements, String outcome, String component) {

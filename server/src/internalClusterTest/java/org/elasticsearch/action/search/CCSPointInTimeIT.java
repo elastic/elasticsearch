@@ -141,6 +141,25 @@ public class CCSPointInTimeIT extends AbstractMultiClustersTestCase {
         }
     }
 
+    public void testRenew() {
+        for (String cluster : List.of(LOCAL_CLUSTER, REMOTE_CLUSTER)) {
+            assertAcked(
+                client(cluster).admin().indices().prepareCreate("test").setSettings(Settings.builder().put("index.number_of_shards", 3))
+            );
+            indexDocs(client(cluster), "test", 1);
+        }
+        BytesReference pitId = openPointInTime(new String[] { "test", REMOTE_CLUSTER + ":test" }, TimeValue.timeValueMinutes(2));
+        RenewPointInTimeRequest request = new RenewPointInTimeRequest(pitId, TimeValue.timeValueMinutes(5));
+        try {
+            RenewPointInTimeResponse response = client().execute(TransportRenewPointInTimeAction.TYPE, request).actionGet();
+            assertThat(response.total(), equalTo(6));
+            assertThat(response.renewed(), equalTo(6));
+        } finally {
+            closePointInTime(pitId);
+        }
+        assertThat(client().execute(TransportRenewPointInTimeAction.TYPE, request).actionGet().renewed(), equalTo(0));
+    }
+
     public void testOpenPITWithIndexFilter() {
         final Client localClient = client(LOCAL_CLUSTER);
         final Client remoteClient = client(REMOTE_CLUSTER);

@@ -8,7 +8,6 @@
 package org.elasticsearch.xpack.esql.expression.function.scalar.score;
 
 import org.apache.lucene.util.BytesRef;
-import org.elasticsearch.common.geo.GeoPoint;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
@@ -18,7 +17,6 @@ import org.elasticsearch.common.unit.DistanceUnit;
 import org.elasticsearch.compute.ann.Evaluator;
 import org.elasticsearch.compute.ann.Fixed;
 import org.elasticsearch.compute.expression.ExpressionEvaluator;
-import org.elasticsearch.geometry.Point;
 import org.elasticsearch.script.ScoreScriptUtils;
 import org.elasticsearch.xpack.esql.capabilities.PostOptimizationVerificationAware;
 import org.elasticsearch.xpack.esql.common.Failures;
@@ -32,7 +30,6 @@ import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.NumericUtils;
-import org.elasticsearch.xpack.esql.core.util.SpatialCoordinateTypes;
 import org.elasticsearch.xpack.esql.expression.SurrogateExpression;
 import org.elasticsearch.xpack.esql.expression.function.Example;
 import org.elasticsearch.xpack.esql.expression.function.FunctionAppliesTo;
@@ -45,6 +42,11 @@ import org.elasticsearch.xpack.esql.expression.function.Options;
 import org.elasticsearch.xpack.esql.expression.function.Param;
 import org.elasticsearch.xpack.esql.expression.function.Signature;
 import org.elasticsearch.xpack.esql.expression.function.scalar.EsqlScalarFunction;
+import org.elasticsearch.xpack.esql.expression.function.scalar.score.DecayScorers.CartesianScorer;
+import org.elasticsearch.xpack.esql.expression.function.scalar.score.DecayScorers.GeoScorer;
+import org.elasticsearch.xpack.esql.expression.function.scalar.score.DecayScorers.NumericScorer;
+import org.elasticsearch.xpack.esql.expression.function.scalar.score.DecayScorers.Scorer;
+import org.elasticsearch.xpack.esql.expression.function.scalar.score.DecayScorers.TemporalScorer;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamInput;
 
 import java.io.IOException;
@@ -85,7 +87,7 @@ import static org.elasticsearch.xpack.esql.core.type.DataType.isSpatialPoint;
 /**
  * Decay a numeric, spatial or date type value based on the distance of it to an origin.
  *
- * This function uses the same {@link ScoreScriptUtils} implementations as Painless scripts,
+ * This function uses the same formulas as the {@link ScoreScriptUtils} classes Painless scripts use,
  * ensuring consistent decay calculations across ES|QL and script contexts. The decay
  * functions support linear, exponential, and gaussian decay types for:
  * - Numeric types (int, long, double, unsigned_long)
@@ -120,7 +122,7 @@ public class Decay extends EsqlScalarFunction
         Set.of(KEYWORD)
     );
 
-    private static final BytesRef DEFAULT_GEO_POINT_OFFSET = new BytesRef("0m");
+    private static final String DEFAULT_GEO_POINT_OFFSET = "0m";
 
     private static final double DEFAULT_DECAY = 0.5;
 
@@ -131,60 +133,86 @@ public class Decay extends EsqlScalarFunction
     private final Expression scale;
     private final Expression options;
 
-    private final Map<String, Object> resolvedOptions;
-
     @FunctionInfo(
         returnType = "double",
         signatures = {
-            @Signature(params = { "integer", "integer", "integer", "named_parameters" }, returnType = "double"),
-            @Signature(params = { "long", "long", "long", "named_parameters" }, returnType = "double"),
-            @Signature(params = { "unsigned_long", "unsigned_long", "unsigned_long", "named_parameters" }, returnType = "double"),
-            @Signature(params = { "double", "double", "double", "named_parameters" }, returnType = "double"),
+            @Signature(params = { "NUMERIC", "NUMERIC", "NUMERIC" }, returnType = "double"),
+            @Signature(params = { "NUMERIC", "NUMERIC", "NUMERIC", "named_parameters" }, returnType = "double"),
+            @Signature(params = { "geo_point", "geo_point", "STRING" }, returnType = "double"),
             @Signature(params = { "geo_point", "geo_point", "STRING", "named_parameters" }, returnType = "double"),
-            @Signature(params = { "cartesian_point", "cartesian_point", "double", "named_parameters" }, returnType = "double"),
-            @Signature(params = { "date", "date", "date_period|time_duration", "named_parameters" }, returnType = "double"),
-            @Signature(params = { "date_nanos", "date_nanos", "date_period|time_duration", "named_parameters" }, returnType = "double") },
-        preview = true,
-        appliesTo = { @FunctionAppliesTo(lifeCycle = FunctionAppliesToLifecycle.PREVIEW, version = "9.3.0") },
+            @Signature(params = { "cartesian_point", "cartesian_point", "NUMERIC" }, returnType = "double"),
+            @Signature(params = { "cartesian_point", "cartesian_point", "NUMERIC", "named_parameters" }, returnType = "double"),
+            @Signature(params = { "date|date_nanos", "date|date_nanos", "date_period|time_duration" }, returnType = "double"),
+            @Signature(
+                params = { "date|date_nanos", "date|date_nanos", "date_period|time_duration", "named_parameters" },
+                returnType = "double"
+            ) },
+        appliesTo = {
+            @FunctionAppliesTo(lifeCycle = FunctionAppliesToLifecycle.PREVIEW, version = "9.3-9.6"),
+            @FunctionAppliesTo(lifeCycle = FunctionAppliesToLifecycle.GA, version = "9.7+") },
         briefSummary = "Calculates a relevance score that decays with distance from a target origin.",
         description = "Calculates a relevance score that decays based on the distance of a numeric, spatial or date type value "
             + "from a target origin, using configurable decay functions.",
         detailedDescription = """
-            `DECAY` calculates a score between 0 and 1 based on how far a field value is from a specified origin point (called distance).
-            The distance can be a numeric distance, spatial distance or temporal distance depending on the specific data type.
+            `DECAY` calculates a score between 0 and 1 based on how far a value is from an origin (called distance).
+            The distance is numeric, spatial or temporal depending on the type of the value.
+            Within `offset` of the origin, the score is 1. At a distance of `offset` plus `scale`, the score equals `decay`.
+            Beyond that, the score keeps decreasing toward 0 along the `linear`, `exp` or `gauss` curve.
+            The `linear` curve reaches 0 at a distance of `offset` plus `scale / (1 - decay)` and stays there.
+            The `exp` and `gauss` curves never reach 0.
 
-            `DECAY` can use <<esql-function-named-params,function named parameters>> to specify additional `options`
-            for the decay function.
+            `DECAY` uses function named parameters for the optional `type`, `decay` and `offset`.
+            Check the defaults in the [function named parameters](#supported-function-named-parameters).
+            `origin` and `scale` must be constants.
+            `scale` must be greater than 0, `decay` must be greater than 0 and less than 1, and `offset` must not be negative.
+            Other values cause an error.
 
-            For spatial queries, scale and offset for geo points use distance units (e.g., "10km", "5mi"),
-            while cartesian points use numeric values. For date queries, scale and offset use time_duration values,
-            or date_period values made only of days and weeks.
-            For numeric queries you also use numeric values.
+            The unit of `scale` and `offset` depends on the type of the value:
+
+            * Numeric values and `cartesian_point` use numbers.
+            * `geo_point` uses distance strings such as `"200km"` or `"5mi"`. The origin is a point such as `TO_GEOPOINT("POINT(lon lat)")`.
+            * `date` and `date_nanos` use time durations such as `12 hours`.
+              {applies_to}`stack: ga 9.7+` {applies_to}`serverless: ga` They also accept periods of days and weeks such as `7 days`.
+              {{esql}} rejects months and years because they have no fixed length.
+
+            A `null` value scores `null`, but an untyped `null` literal such as `DECAY(null, 0, 10)` causes an error.
+            A multivalued value scores `null` and adds a warning.
+            To score the nearest of several values, use `MV_EXPAND` to split the field into one row per value,
+            then take the `MAX` of `DECAY` for each document.
+
+            To boost relevance, combine `DECAY` with `_score`, for example `_score * DECAY(...)`, `_score + DECAY(...)`
+            or `GREATEST(_score, DECAY(...))`. Use `COALESCE(DECAY(...), 0.5)` to give documents without the field a fixed score.
+
+            To map the decay functions of the `function_score` query to `DECAY`, refer to
+            [Differences from `function_score` decay functions](#esql-decay-function-score-differences).
 
             :::{tip}
             Learn more about using [ES|QL for search use cases](docs-content://solutions/search/esql-for-search.md).
             :::
             """,
-        examples = { @Example(file = "decay", tag = "decay") }
+        examples = {
+            @Example(file = "decay", tag = "decay"),
+            @Example(description = "Boost the relevance score of books published close to 2005:", file = "decay", tag = "decay-score") }
     )
     public Decay(
         Source source,
         @Param(
             name = "value",
             type = { "double", "integer", "long", "unsigned_long", "date", "date_nanos", "geo_point", "cartesian_point" },
-            description = "The input value to apply decay scoring to."
+            description = "The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. "
+                + "An untyped `null` literal causes an error."
         ) Expression value,
         @Param(
             name = ORIGIN,
             type = { "double", "integer", "long", "unsigned_long", "date", "date_nanos", "geo_point", "cartesian_point" },
             hint = @Param.Hint(kind = Param.Hint.Kind.CONSTANT),
-            description = "Central point from which the distances are calculated."
+            description = "Central point from which the distances are calculated. Must be a constant."
         ) Expression origin,
         @Param(
             name = SCALE,
             type = { "double", "integer", "long", "unsigned_long", "time_duration", "date_period", "keyword", "text" },
             hint = @Param.Hint(kind = Param.Hint.Kind.CONSTANT),
-            description = "Distance from the origin where the function returns the decay value."
+            description = "Distance beyond `offset` at which the score equals `decay`. Must be a constant greater than 0."
         ) Expression scale,
         @MapParam(
             name = "options",
@@ -193,12 +221,12 @@ public class Decay extends EsqlScalarFunction
                 @MapParam.MapParamEntry(
                     name = OFFSET,
                     type = { "double", "integer", "long", "unsigned_long", "time_duration", "date_period", "keyword", "text" },
-                    description = "Distance from the origin where no decay occurs."
+                    description = "Distance from the origin within which the score is 1. Must not be negative. Defaults to 0."
                 ),
                 @MapParam.MapParamEntry(
                     name = DECAY,
                     type = { "double" },
-                    description = "Multiplier value returned at the scale distance from the origin."
+                    description = "Score at a distance of `scale` beyond `offset`. Must be greater than 0 and less than 1. Defaults to 0.5."
                 ),
                 @MapParam.MapParamEntry(
                     name = TYPE,
@@ -213,7 +241,6 @@ public class Decay extends EsqlScalarFunction
         this.origin = origin;
         this.scale = scale;
         this.options = options;
-        this.resolvedOptions = new HashMap<>();
     }
 
     private Decay(StreamInput in) throws IOException {
@@ -407,11 +434,12 @@ public class Decay extends EsqlScalarFunction
 
     @Override
     public ExpressionEvaluator.Factory toEvaluator(ToEvaluator toEvaluator) {
-        return evaluatorFactory(toEvaluator.apply(value), toEvaluator.foldCtx());
+        return scorer(toEvaluator.foldCtx()).factory(source(), value.dataType(), toEvaluator.apply(value));
     }
 
-    private ExpressionEvaluator.Factory evaluatorFactory(ExpressionEvaluator.Factory valueFactory, FoldContext foldCtx) {
+    private Scorer scorer(FoldContext foldCtx) {
         DataType valueDataType = value.dataType();
+        Map<String, Object> resolvedOptions = new HashMap<>();
         Options.populateMapWithExpressionsMultipleDataTypesAllowed(
             (MapExpression) options,
             resolvedOptions,
@@ -435,83 +463,35 @@ public class Decay extends EsqlScalarFunction
         DecayFunction decayFunction = DecayFunction.fromBytesRef(typeExpr != null ? (BytesRef) typeExpr.fold(foldCtx) : DEFAULT_FUNCTION);
 
         return switch (valueDataType) {
-            case INTEGER -> new DecayIntEvaluator.Factory(
-                source(),
-                valueFactory,
+            case INTEGER, DOUBLE, LONG, UNSIGNED_LONG -> NumericScorer.of(
+                decayFunction,
                 toDoubleParam(originFolded, origin.dataType()),
                 numericScale(scaleFolded),
                 numericOffset(offsetExpr, offsetFolded),
-                decayFolded,
-                decayFunction
-            );
-            case DOUBLE -> new DecayDoubleEvaluator.Factory(
-                source(),
-                valueFactory,
-                toDoubleParam(originFolded, origin.dataType()),
-                numericScale(scaleFolded),
-                numericOffset(offsetExpr, offsetFolded),
-                decayFolded,
-                decayFunction
-            );
-            case LONG -> new DecayLongEvaluator.Factory(
-                source(),
-                valueFactory,
-                toDoubleParam(originFolded, origin.dataType()),
-                numericScale(scaleFolded),
-                numericOffset(offsetExpr, offsetFolded),
-                decayFolded,
-                decayFunction
-            );
-            case UNSIGNED_LONG -> new DecayUnsignedLongEvaluator.Factory(
-                source(),
-                valueFactory,
-                toDoubleParam(originFolded, origin.dataType()),
-                numericScale(scaleFolded),
-                numericOffset(offsetExpr, offsetFolded),
-                decayFolded,
-                decayFunction
+                decayFolded
             );
             case GEO_POINT -> {
-                BytesRef geoScale = (BytesRef) scaleFolded;
-                BytesRef geoOffset = offsetExpr != null ? (BytesRef) offsetFolded : DEFAULT_GEO_POINT_OFFSET;
-                checkScale(parseDistance(SCALE, geoScale), geoScale.utf8ToString());
-                checkOffset(parseDistance(OFFSET, geoOffset), geoOffset.utf8ToString());
-                yield new DecayGeoPointEvaluator.Factory(
-                    source(),
-                    valueFactory,
-                    (BytesRef) originFolded,
-                    geoScale,
-                    geoOffset,
-                    decayFolded,
-                    decayFunction
-                );
+                String scaleString = BytesRefs.toString(scaleFolded);
+                String offsetString = offsetExpr != null ? BytesRefs.toString(offsetFolded) : DEFAULT_GEO_POINT_OFFSET;
+                double geoScale = parseDistance(SCALE, scaleString);
+                checkScale(geoScale, scaleString);
+                double geoOffset = parseDistance(OFFSET, offsetString);
+                checkOffset(geoOffset, offsetString);
+                yield GeoScorer.of(decayFunction, (BytesRef) originFolded, geoScale, geoOffset, decayFolded);
             }
-            case CARTESIAN_POINT -> new DecayCartesianPointEvaluator.Factory(
-                source(),
-                valueFactory,
+            case CARTESIAN_POINT -> CartesianScorer.of(
+                decayFunction,
                 (BytesRef) originFolded,
                 numericScale(scaleFolded),
                 numericOffset(offsetExpr, offsetFolded),
-                decayFolded,
-                decayFunction
+                decayFolded
             );
-            case DATETIME -> new DecayDatetimeEvaluator.Factory(
-                source(),
-                valueFactory,
+            case DATETIME, DATE_NANOS -> TemporalScorer.of(
+                decayFunction,
                 temporalOrigin(originFolded, valueDataType),
                 temporalScale(scaleFolded, valueDataType),
                 temporalOffset(offsetFolded, valueDataType),
-                decayFolded,
-                decayFunction
-            );
-            case DATE_NANOS -> new DecayDateNanosEvaluator.Factory(
-                source(),
-                valueFactory,
-                temporalOrigin(originFolded, valueDataType),
-                temporalScale(scaleFolded, valueDataType),
-                temporalOffset(offsetFolded, valueDataType),
-                decayFolded,
-                decayFunction
+                decayFolded
             );
             default -> throw new UnsupportedOperationException("Unsupported data type: " + valueDataType);
         };
@@ -527,9 +507,9 @@ public class Decay extends EsqlScalarFunction
         });
         if (origin instanceof Literal && scale instanceof Literal) {
             // Data nodes only check the constants when they build the evaluator, which never happens for a target without
-            // shards, so check them here on the coordinator too. The value is not needed for that.
+            // shards, so check them here on the coordinator too.
             try {
-                evaluatorFactory(null, FoldContext.small());
+                scorer(FoldContext.small());
             } catch (InvalidArgumentException e) {
                 failures.add(fail(this, "{}", e.getMessage()));
             }
@@ -537,194 +517,51 @@ public class Decay extends EsqlScalarFunction
     }
 
     @Evaluator(extraName = "Int")
-    static double process(
-        int value,
-        @Fixed double origin,
-        @Fixed double scale,
-        @Fixed double offset,
-        @Fixed double decay,
-        @Fixed DecayFunction decayFunction
-    ) {
-        return decayFunction.numericDecay(value, origin, scale, offset, decay);
+    static double process(int value, @Fixed NumericScorer scorer) {
+        return scorer.score(value);
     }
 
     @Evaluator(extraName = "Double")
-    static double process(
-        double value,
-        @Fixed double origin,
-        @Fixed double scale,
-        @Fixed double offset,
-        @Fixed double decay,
-        @Fixed DecayFunction decayFunction
-    ) {
-        return decayFunction.numericDecay(value, origin, scale, offset, decay);
+    static double process(double value, @Fixed NumericScorer scorer) {
+        return scorer.score(value);
     }
 
     @Evaluator(extraName = "Long")
-    static double process(
-        long value,
-        @Fixed double origin,
-        @Fixed double scale,
-        @Fixed double offset,
-        @Fixed double decay,
-        @Fixed DecayFunction decayFunction
-    ) {
-        return decayFunction.numericDecay(value, origin, scale, offset, decay);
+    static double process(long value, @Fixed NumericScorer scorer) {
+        return scorer.score(value);
     }
 
     @Evaluator(extraName = "UnsignedLong")
-    static double processUnsignedLong(
-        long value,
-        @Fixed double origin,
-        @Fixed double scale,
-        @Fixed double offset,
-        @Fixed double decay,
-        @Fixed DecayFunction decayFunction
-    ) {
+    static double processUnsignedLong(long value, @Fixed NumericScorer scorer) {
         // unsigned_long values are stored as longs offset by Long.MIN_VALUE; decode to their
         // true magnitude as a double before feeding the score-script math, which operates in double space.
-        return decayFunction.numericDecay(NumericUtils.unsignedLongToDouble(value), origin, scale, offset, decay);
+        return scorer.score(NumericUtils.unsignedLongToDouble(value));
     }
 
     @Evaluator(extraName = "GeoPoint")
-    static double process(
-        BytesRef value,
-        @Fixed BytesRef origin,
-        @Fixed BytesRef scale,
-        @Fixed BytesRef offset,
-        @Fixed double decay,
-        @Fixed DecayFunction decayFunction
-    ) {
-        Point valuePoint = SpatialCoordinateTypes.UNSPECIFIED.wkbAsPoint(value);
-        GeoPoint valueGeoPoint = new GeoPoint(valuePoint.getY(), valuePoint.getX());
-
-        Point originPoint = SpatialCoordinateTypes.UNSPECIFIED.wkbAsPoint(origin);
-        GeoPoint originGeoPoint = new GeoPoint(originPoint.getY(), originPoint.getX());
-
-        // GeoUtils.parseGeoPoint expects coordinate strings in "lat,lon" order; use getY (lat) then getX (lon).
-        String originStr = originGeoPoint.getY() + "," + originGeoPoint.getX();
-        String scaleStr = scale.utf8ToString();
-        String offsetStr = offset.utf8ToString();
-
-        return decayFunction.geoPointDecay(valueGeoPoint, originStr, scaleStr, offsetStr, decay);
+    static double process(BytesRef value, @Fixed GeoScorer scorer) {
+        return scorer.score(value);
     }
 
     @Evaluator(extraName = "CartesianPoint")
-    static double processCartesianPoint(
-        BytesRef value,
-        @Fixed BytesRef origin,
-        @Fixed double scale,
-        @Fixed double offset,
-        @Fixed double decay,
-        @Fixed DecayFunction decayFunction
-    ) {
-        Point valuePoint = SpatialCoordinateTypes.UNSPECIFIED.wkbAsPoint(value);
-        Point originPoint = SpatialCoordinateTypes.UNSPECIFIED.wkbAsPoint(origin);
-
-        // Euclidean distance
-        double dx = valuePoint.getX() - originPoint.getX();
-        double dy = valuePoint.getY() - originPoint.getY();
-        double distance = Math.sqrt(dx * dx + dy * dy);
-
-        distance = Math.max(0.0, distance - offset);
-
-        return decayFunction.cartesianDecay(distance, scale, offset, decay);
+    static double processCartesianPoint(BytesRef value, @Fixed CartesianScorer scorer) {
+        return scorer.score(value);
     }
 
-    @Evaluator(extraName = "Datetime", warnExceptions = { InvalidArgumentException.class, IllegalArgumentException.class })
-    static double processDatetime(
-        long value,
-        @Fixed long origin,
-        @Fixed long scale,
-        @Fixed long offset,
-        @Fixed double decay,
-        @Fixed DecayFunction decayFunction
-    ) {
-        return decayFunction.temporalDecay(value, origin, scale, offset, decay);
+    @Evaluator(extraName = "Datetime")
+    static double processDatetime(long value, @Fixed TemporalScorer scorer) {
+        return scorer.score(value);
     }
 
-    @Evaluator(extraName = "DateNanos", warnExceptions = { InvalidArgumentException.class, IllegalArgumentException.class })
-    static double processDateNanos(
-        long value,
-        @Fixed long origin,
-        @Fixed long scale,
-        @Fixed long offset,
-        @Fixed double decay,
-        @Fixed DecayFunction decayFunction
-    ) {
-        return decayFunction.temporalDecay(value, origin, scale, offset, decay);
-
+    @Evaluator(extraName = "DateNanos")
+    static double processDateNanos(long value, @Fixed TemporalScorer scorer) {
+        return scorer.score(value);
     }
 
     public enum DecayFunction {
-        LINEAR("linear") {
-            @Override
-            public double numericDecay(double value, double origin, double scale, double offset, double decay) {
-                return new ScoreScriptUtils.DecayNumericLinear(origin, scale, offset, decay).decayNumericLinear(value);
-            }
-
-            @Override
-            public double geoPointDecay(GeoPoint value, String origin, String scale, String offset, double decay) {
-                return new ScoreScriptUtils.DecayGeoLinear(origin, scale, offset, decay).decayGeoLinear(value);
-            }
-
-            @Override
-            public double cartesianDecay(double distance, double scale, double offset, double decay) {
-                double scaling = scale / (1.0 - decay);
-                return Math.max(0.0, (scaling - distance) / scaling);
-            }
-
-            @Override
-            public double temporalDecay(long value, long origin, long scale, long offset, double decay) {
-                return decayDateLinear(origin, scale, offset, decay, value);
-            }
-        },
-
-        EXPONENTIAL("exp") {
-            @Override
-            public double numericDecay(double value, double origin, double scale, double offset, double decay) {
-                return new ScoreScriptUtils.DecayNumericExp(origin, scale, offset, decay).decayNumericExp(value);
-            }
-
-            @Override
-            public double geoPointDecay(GeoPoint value, String origin, String scale, String offset, double decay) {
-                return new ScoreScriptUtils.DecayGeoExp(origin, scale, offset, decay).decayGeoExp(value);
-            }
-
-            @Override
-            public double cartesianDecay(double distance, double scale, double offset, double decay) {
-                double scaling = Math.log(decay) / scale;
-                return Math.exp(scaling * distance);
-            }
-
-            @Override
-            public double temporalDecay(long value, long origin, long scale, long offset, double decay) {
-                return decayDateExp(origin, scale, offset, decay, value);
-            }
-        },
-
-        GAUSSIAN("gauss") {
-            @Override
-            public double numericDecay(double value, double origin, double scale, double offset, double decay) {
-                return new ScoreScriptUtils.DecayNumericGauss(origin, scale, offset, decay).decayNumericGauss(value);
-            }
-
-            @Override
-            public double geoPointDecay(GeoPoint value, String origin, String scale, String offset, double decay) {
-                return new ScoreScriptUtils.DecayGeoGauss(origin, scale, offset, decay).decayGeoGauss(value);
-            }
-
-            @Override
-            public double cartesianDecay(double distance, double scale, double offset, double decay) {
-                double sigmaSquared = -Math.pow(scale, 2.0) / (2.0 * Math.log(decay));
-                return Math.exp(-Math.pow(distance, 2.0) / (2.0 * sigmaSquared));
-            }
-
-            @Override
-            public double temporalDecay(long value, long origin, long scale, long offset, double decay) {
-                return decayDateGauss(origin, scale, offset, decay, value);
-            }
-        };
+        LINEAR("linear"),
+        EXPONENTIAL("exp"),
+        GAUSSIAN("gauss");
 
         private final String functionName;
         private static final Map<String, DecayFunction> BY_NAME = Arrays.stream(values())
@@ -734,14 +571,6 @@ public class Decay extends EsqlScalarFunction
             this.functionName = functionName;
         }
 
-        public abstract double numericDecay(double value, double origin, double scale, double offset, double decay);
-
-        public abstract double geoPointDecay(GeoPoint value, String origin, String scale, String offset, double decay);
-
-        public abstract double cartesianDecay(double distance, double scale, double offset, double decay);
-
-        public abstract double temporalDecay(long value, long origin, long scale, long offset, double decay);
-
         public static DecayFunction fromBytesRef(BytesRef functionType) {
             String name = functionType.utf8ToString().toLowerCase(Locale.ROOT);
             DecayFunction decayFunction = BY_NAME.get(name);
@@ -750,35 +579,28 @@ public class Decay extends EsqlScalarFunction
             }
             return decayFunction;
         }
-    }
 
-    private static double decayDateLinear(long origin, long scale, long offset, double decay, long value) {
-        double scaling = scale / (1.0 - decay);
-        double distance = temporalDistance(value, origin, offset);
-        return Math.max(0.0, (scaling - distance) / scaling);
-    }
-
-    private static double decayDateExp(long origin, long scale, long offset, double decay, long value) {
-        double scaling = Math.log(decay) / scale;
-        double distance = temporalDistance(value, origin, offset);
-        return Math.exp(scaling * distance);
-    }
-
-    private static double decayDateGauss(long origin, long scale, long offset, double decay, long value) {
-        double scaling = 0.5 * Math.pow(scale, 2.0) / Math.log(decay);
-        double distance = temporalDistance(value, origin, offset);
-        return Math.exp(0.5 * Math.pow(distance, 2.0) / scaling);
-    }
-
-    private static double temporalDistance(long value, long origin, long offset) {
-        // as java.lang.Math#abs(long) is a forbidden API, have to use this comparison instead
-        long diff = (value >= origin) ? (value - origin) : (origin - value);
-        if (diff >= 0) {
-            return Math.max(0, diff - offset);
+        /**
+         * The constant {@link #score} needs, derived once from the scale and the decay.
+         */
+        double scaling(double scale, double decay) {
+            return switch (this) {
+                case LINEAR -> scale / (1.0 - decay);
+                case EXPONENTIAL -> Math.log(decay) / scale;
+                case GAUSSIAN -> 0.5 * Math.pow(scale, 2.0) / Math.log(decay);
+            };
         }
-        // the subtraction overflowed, so diff holds the exact distance as an unsigned long above Long.MAX_VALUE;
-        // offset is below it, so subtracting in unsigned arithmetic is exact
-        return NumericUtils.unsignedLongToDouble(NumericUtils.asLongUnsigned(diff - offset));
+
+        /**
+         * The score at {@code distance} past the offset, given the {@link #scaling} for this query.
+         */
+        double score(double scaling, double distance) {
+            return switch (this) {
+                case LINEAR -> Math.max(0.0, (scaling - distance) / scaling);
+                case EXPONENTIAL -> Math.exp(scaling * distance);
+                case GAUSSIAN -> Math.exp(0.5 * Math.pow(distance, 2.0) / scaling);
+            };
+        }
     }
 
     private double numericScale(Object folded) {
@@ -803,12 +625,11 @@ public class Decay extends EsqlScalarFunction
         return ((Number) folded).doubleValue();
     }
 
-    private static double parseDistance(String name, BytesRef distance) {
-        String distanceString = distance.utf8ToString();
+    private static double parseDistance(String name, String distance) {
         try {
-            return DistanceUnit.DEFAULT.parse(distanceString, DistanceUnit.DEFAULT);
+            return DistanceUnit.DEFAULT.parse(distance, DistanceUnit.DEFAULT);
         } catch (IllegalArgumentException e) {
-            throw new InvalidArgumentException(e, "[{}] is not a valid distance: [{}]", name, distanceString);
+            throw new InvalidArgumentException(e, "[{}] is not a valid distance: [{}]", name, distance);
         }
     }
 

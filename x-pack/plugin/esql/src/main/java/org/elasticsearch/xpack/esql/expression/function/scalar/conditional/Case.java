@@ -28,6 +28,7 @@ import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
+import org.elasticsearch.xpack.esql.core.expression.Reproducible;
 import org.elasticsearch.xpack.esql.core.expression.TypeResolutions;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.Source;
@@ -53,7 +54,7 @@ import java.util.stream.Stream;
 import static org.elasticsearch.common.logging.LoggerMessageFormat.format;
 import static org.elasticsearch.xpack.esql.core.type.DataType.NULL;
 
-public final class Case extends EsqlScalarFunction {
+public final class Case extends EsqlScalarFunction implements Reproducible {
     public static final NamedWriteableRegistry.Entry ENTRY = new NamedWriteableRegistry.Entry(Expression.class, "Case", Case::new);
     public static final FunctionDefinition DEFINITION = FunctionDefinition.def(Case.class)
         .unaryVariadic(Case::new)
@@ -525,7 +526,14 @@ public final class Case extends EsqlScalarFunction {
             && elseValueFactory.eagerEvalSafeInLazy()) {
             return new CaseEagerEvaluatorFactory(resultType, conditionsFactories.get(0), elseValueFactory);
         }
-        return new CaseLazyEvaluatorFactory(resultType, conditionsFactories, elseValueFactory);
+        ExpressionEvaluator.Factory lazy = new CaseLazyEvaluatorFactory(resultType, conditionsFactories, elseValueFactory);
+        if (CaseIntervalEvaluator.FEATURE_FLAG.isEnabled()) {
+            ExpressionEvaluator.Factory intervals = CaseIntervalEvaluator.factory(conditions, elseValue, dataType(), toEvaluator, lazy);
+            if (intervals != null) {
+                return intervals;
+            }
+        }
+        return lazy;
     }
 
     record ConditionEvaluatorSupplier(Source conditionSource, ExpressionEvaluator.Factory condition, ExpressionEvaluator.Factory value)

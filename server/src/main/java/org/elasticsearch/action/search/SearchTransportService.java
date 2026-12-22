@@ -16,10 +16,12 @@ import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionListenerResponseHandler;
 import org.elasticsearch.action.ActionResponse;
+import org.elasticsearch.action.IndicesRequest;
 import org.elasticsearch.action.OriginalIndices;
 import org.elasticsearch.action.admin.cluster.node.tasks.cancel.CancelTasksRequest;
 import org.elasticsearch.action.admin.cluster.node.tasks.get.TransportGetTaskAction;
 import org.elasticsearch.action.support.ChannelActionListener;
+import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.client.internal.OriginSettingClient;
 import org.elasticsearch.client.internal.node.NodeClient;
 import org.elasticsearch.cluster.node.DiscoveryNode;
@@ -39,6 +41,8 @@ import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
+import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.search.SearchHit;
 import org.elasticsearch.search.SearchPhaseResult;
 import org.elasticsearch.search.SearchService;
@@ -60,6 +64,9 @@ import org.elasticsearch.search.query.QuerySearchResult;
 import org.elasticsearch.search.query.ScrollQuerySearchResult;
 import org.elasticsearch.search.rank.feature.RankFeatureResult;
 import org.elasticsearch.search.rank.feature.RankFeatureShardRequest;
+import org.elasticsearch.search.scheduling.FailedSearchLoadHeader;
+import org.elasticsearch.search.scheduling.SearchLoadMetrics;
+import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.AbstractTransportRequest;
@@ -99,6 +106,7 @@ public class SearchTransportService {
     public static final String FREE_CONTEXT_SCROLL_ACTION_NAME = "indices:data/read/search[free_context/scroll]";
     public static final String FREE_CONTEXT_ACTION_NAME = "indices:data/read/search[free_context]";
     public static final String MARK_CONTEXT_RELOCATING_ACTION_NAME = "indices:data/read/search[mark_context_relocating]";
+    public static final String RENEW_CONTEXTS_ACTION_NAME = "indices:data/read/search[renew_contexts]";
     public static final String CLEAR_SCROLL_CONTEXTS_ACTION_NAME = "indices:data/read/search[clear_scroll_contexts]";
 
     /**
@@ -191,6 +199,30 @@ public class SearchTransportService {
         );
     }
 
+    /**
+     * Renews point in time readers of a node, see {@link SearchService#renewPointInTimeReader}. The listener gets how many
+     * were renewed.
+     */
+    void sendRenewContexts(
+        Transport.Connection connection,
+        Map<ShardId, ShardSearchContextId> readers,
+        TimeValue keepAlive,
+        Task task,
+        ActionListener<Integer> listener
+    ) {
+        transportService.sendChildRequest(
+            connection,
+            RENEW_CONTEXTS_ACTION_NAME,
+            new RenewContextsRequest(readers, keepAlive),
+            task,
+            new ActionListenerResponseHandler<>(
+                listener.map(RenewContextsResponse::renewed),
+                RenewContextsResponse::new,
+                TransportResponseHandler.TRANSPORT_WORKER
+            )
+        );
+    }
+
     public void sendCanMatch(
         Transport.Connection connection,
         final CanMatchNodeRequest request,
@@ -237,6 +269,7 @@ public class SearchTransportService {
             countingRequestForConnection(request, connection, requestBytesConsumer),
             task,
             new ConnectionCountingHandler<>(
+                task,
                 listener,
                 countingReader(DfsSearchResult::new, resultBytesConsumer),
                 connection,
@@ -273,6 +306,7 @@ public class SearchTransportService {
             countingRequestForConnection(request, connection, requestBytesConsumer),
             task,
             new ConnectionCountingHandler<>(
+                task,
                 handler,
                 countingReader(reader, resultBytesConsumer),
                 connection,
@@ -316,7 +350,13 @@ public class SearchTransportService {
             QUERY_ID_ACTION_NAME,
             countingRequestForConnection(request, connection, requestBytesConsumer),
             task,
-            new ConnectionCountingHandler<>(handler, countingReader(QuerySearchResult::new, resultBytesConsumer), connection, reservation)
+            new ConnectionCountingHandler<>(
+                task,
+                handler,
+                countingReader(QuerySearchResult::new, resultBytesConsumer),
+                connection,
+                reservation
+            )
         );
     }
 
@@ -331,7 +371,7 @@ public class SearchTransportService {
             QUERY_SCROLL_ACTION_NAME,
             request,
             task,
-            new ConnectionCountingHandler<>(listener, ScrollQuerySearchResult::new, connection)
+            new ConnectionCountingHandler<>(task, listener, ScrollQuerySearchResult::new, connection)
         );
     }
 
@@ -349,7 +389,13 @@ public class SearchTransportService {
             RANK_FEATURE_SHARD_ACTION_NAME,
             countingRequestForConnection(request, connection, requestBytesConsumer),
             task,
-            new ConnectionCountingHandler<>(listener, countingReader(RankFeatureResult::new, resultBytesConsumer), connection, reservation)
+            new ConnectionCountingHandler<>(
+                task,
+                listener,
+                countingReader(RankFeatureResult::new, resultBytesConsumer),
+                connection,
+                reservation
+            )
         );
     }
 
@@ -364,7 +410,7 @@ public class SearchTransportService {
             QUERY_FETCH_SCROLL_ACTION_NAME,
             request,
             task,
-            new ConnectionCountingHandler<>(listener, ScrollQueryFetchSearchResult::new, connection)
+            new ConnectionCountingHandler<>(task, listener, ScrollQueryFetchSearchResult::new, connection)
         );
     }
 
@@ -456,7 +502,11 @@ public class SearchTransportService {
                 task,
                 TransportRequestOptions.EMPTY,
                 new ActionListenerResponseHandler<>(
-                    listener.map(TransportFetchPhaseCoordinationAction.Response::getResult),
+                    listener.<TransportFetchPhaseCoordinationAction.Response>map(TransportFetchPhaseCoordinationAction.Response::getResult)
+                        .delegateResponse((l, e) -> {
+                            takeFailedLoad(task);
+                            l.onFailure(e);
+                        }),
                     TransportFetchPhaseCoordinationAction.Response::new,
                     EsExecutors.DIRECT_EXECUTOR_SERVICE
                 )
@@ -498,7 +548,7 @@ public class SearchTransportService {
             action,
             request,
             task,
-            new ConnectionCountingHandler<>(listener, reader, connection, reservation)
+            new ConnectionCountingHandler<>(task, listener, reader, connection, reservation)
         );
     }
 
@@ -513,7 +563,7 @@ public class SearchTransportService {
             TransportMultiSearchAction.TYPE.name(),
             request,
             task,
-            new ConnectionCountingHandler<>(listener, MultiSearchResponse::new, connection)
+            new ConnectionCountingHandler<>(null, listener, MultiSearchResponse::new, connection)
         );
     }
 
@@ -551,6 +601,63 @@ public class SearchTransportService {
             return this.contextId;
         }
 
+    }
+
+    /**
+     * Names the shard of each reader, as a shard search does.
+     */
+    static class RenewContextsRequest extends AbstractTransportRequest implements IndicesRequest {
+        private final Map<ShardId, ShardSearchContextId> readers;
+        private final TimeValue keepAlive;
+
+        RenewContextsRequest(Map<ShardId, ShardSearchContextId> readers, TimeValue keepAlive) {
+            this.readers = readers;
+            this.keepAlive = keepAlive;
+        }
+
+        RenewContextsRequest(StreamInput in) throws IOException {
+            super(in);
+            readers = in.readImmutableMap(ShardId::new, ShardSearchContextId::new);
+            keepAlive = in.readTimeValue();
+        }
+
+        @Override
+        public void writeTo(StreamOutput out) throws IOException {
+            super.writeTo(out);
+            out.writeMap(readers, StreamOutput::writeWriteable, StreamOutput::writeWriteable);
+            out.writeTimeValue(keepAlive);
+        }
+
+        @Override
+        public String[] indices() {
+            return readers.keySet().stream().map(ShardId::getIndexName).distinct().toArray(String[]::new);
+        }
+
+        @Override
+        public IndicesOptions indicesOptions() {
+            return IndicesOptions.STRICT_NO_EXPAND_FORBID_CLOSED;
+        }
+    }
+
+    static class RenewContextsResponse extends TransportResponse {
+        private final int renewed;
+
+        RenewContextsResponse(int renewed) {
+            this.renewed = renewed;
+        }
+
+        RenewContextsResponse(StreamInput in) throws IOException {
+            renewed = in.readVInt();
+        }
+
+        int renewed() {
+            return renewed;
+        }
+
+        @Override
+        public void writeTo(StreamOutput out) throws IOException {
+            out.writeVInt(renewed);
+        }
     }
 
     private static class ClearScrollContextsRequest extends AbstractTransportRequest {
@@ -646,6 +753,29 @@ public class SearchTransportService {
             MARK_CONTEXT_RELOCATING_ACTION_NAME,
             false,
             SearchFreeContextResponse::readFrom,
+            namedWriteableRegistry
+        );
+
+        // releasing a reader can close it, so this runs where the contexts are freed
+        transportService.registerRequestHandler(
+            RENEW_CONTEXTS_ACTION_NAME,
+            freeContextExecutor,
+            RenewContextsRequest::new,
+            (request, channel, task) -> {
+                int renewed = 0;
+                for (Map.Entry<ShardId, ShardSearchContextId> reader : request.readers.entrySet()) {
+                    if (searchService.renewPointInTimeReader(reader.getKey(), reader.getValue(), request.keepAlive)) {
+                        renewed++;
+                    }
+                }
+                channel.sendResponse(new RenewContextsResponse(renewed));
+            }
+        );
+        TransportActionProxy.registerProxyAction(
+            transportService,
+            RENEW_CONTEXTS_ACTION_NAME,
+            false,
+            RenewContextsResponse::new,
             namedWriteableRegistry
         );
 
@@ -1072,20 +1202,35 @@ public class SearchTransportService {
         };
     }
 
+    /**
+     * Takes the load of the shards that failed, see {@link FailedSearchLoadHeader}, and gives it to {@code task}. Done on the thread
+     * of the failure so that the header does not reach the client.
+     */
+    void takeFailedLoad(@Nullable SearchTask task) {
+        SearchLoadMetrics load = FailedSearchLoadHeader.take(transportService.getThreadPool().getThreadContext());
+        if (task != null) {
+            task.addFailedShardLoad(load);
+        }
+    }
+
     private final class ConnectionCountingHandler<Response extends TransportResponse> extends ActionListenerResponseHandler<Response> {
         private final String nodeId;
+        @Nullable
+        private final SearchTask task;
         @Nullable
         private final ShardResponseReservation reservation;
 
         ConnectionCountingHandler(
+            @Nullable final SearchTask task,
             final ActionListener<? super Response> listener,
             final Writeable.Reader<Response> responseReader,
             final Transport.Connection connection
         ) {
-            this(listener, responseReader, connection, null);
+            this(task, listener, responseReader, connection, null);
         }
 
         ConnectionCountingHandler(
+            @Nullable final SearchTask task,
             final ActionListener<? super Response> listener,
             final Writeable.Reader<Response> responseReader,
             final Transport.Connection connection,
@@ -1093,6 +1238,7 @@ public class SearchTransportService {
         ) {
             super(listener, responseReader, TransportResponseHandler.TRANSPORT_WORKER);
             this.nodeId = connection.getNode().getId();
+            this.task = task;
             this.reservation = reservation;
             // Increment the number of connections for this node by one
             clientConnections.compute(nodeId, (id, conns) -> conns == null ? 1 : conns + 1);
@@ -1111,6 +1257,7 @@ public class SearchTransportService {
 
         @Override
         public void handleException(TransportException e) {
+            takeFailedLoad(task);
             if (reservation != null) {
                 // The listener then gets the trip too, and must not count it as a shard failure.
                 reservation.reportTrip();

@@ -7,10 +7,12 @@
 
 package org.elasticsearch.xpack.esql.fetch;
 
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionListenerResponseHandler;
 import org.elasticsearch.action.OriginalIndices;
 import org.elasticsearch.action.search.SearchRequest;
+import org.elasticsearch.action.search.SearchType;
 import org.elasticsearch.action.support.ChannelActionListener;
 import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver;
 import org.elasticsearch.cluster.node.DiscoveryNode;
@@ -18,34 +20,47 @@ import org.elasticsearch.cluster.project.ProjectResolver;
 import org.elasticsearch.cluster.routing.SplitShardCountSummary;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.io.stream.StreamInput;
+import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.concurrent.AbstractRunnable;
+import org.elasticsearch.common.util.concurrent.TaskLoadAttribution;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BlockStreamInput;
+import org.elasticsearch.compute.data.IntBlock;
 import org.elasticsearch.compute.data.LocalCircuitBreaker;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.lucene.IndexedByShardIdFromList;
 import org.elasticsearch.compute.lucene.read.FetchDocsSourceOperator;
+import org.elasticsearch.compute.lucene.read.FetchSliceQueue;
+import org.elasticsearch.compute.lucene.read.ValuesSourceReaderOperator;
 import org.elasticsearch.compute.operator.Driver;
 import org.elasticsearch.compute.operator.DriverCompletionInfo;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.compute.operator.DriverExecutor;
+import org.elasticsearch.compute.operator.DriverRunner;
 import org.elasticsearch.compute.operator.Operator;
 import org.elasticsearch.compute.operator.OutputOperator;
 import org.elasticsearch.compute.operator.PlanTimeProfile;
-import org.elasticsearch.compute.operator.ProjectOperator;
 import org.elasticsearch.compute.querydsl.query.QueryWarnings;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.index.search.stats.ShardSearchStats;
+import org.elasticsearch.index.seqno.SequenceNumbers;
+import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
+import org.elasticsearch.search.SearchContextMissingException;
 import org.elasticsearch.search.SearchService;
 import org.elasticsearch.search.internal.AliasFilter;
 import org.elasticsearch.search.internal.ReaderContext;
 import org.elasticsearch.search.internal.SearchContext;
+import org.elasticsearch.search.internal.ShardSearchContextId;
 import org.elasticsearch.search.internal.ShardSearchRequest;
+import org.elasticsearch.search.scheduling.QueryLoad;
+import org.elasticsearch.search.scheduling.QueryScheduler;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskId;
@@ -62,16 +77,19 @@ import org.elasticsearch.xpack.esql.planner.FetchOperatorProvider;
 import org.elasticsearch.xpack.esql.planner.PlannerSettings;
 import org.elasticsearch.xpack.esql.planner.PlannerUtils;
 import org.elasticsearch.xpack.esql.plugin.EsqlSearchExecutionContext;
+import org.elasticsearch.xpack.esql.plugin.FailedComputeUsageHeader;
 
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collections;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.stream.IntStream;
@@ -83,8 +101,17 @@ import java.util.stream.IntStream;
  * <p>
  * For each shard of a request it finds the reader context the query phase kept open and builds a search context on it,
  * on the thread that received the request, so the searcher applies the document and field level security of that request.
- * Then one driver loads the documents of every shard, in request order. A request that fails for one shard fails as a
- * whole, like a fetch request of {@code _search}.
+ * A query that reads a snapshot keeps no contexts of its own: the documents name the snapshot's readers. A node that no
+ * longer holds such a reader reopens it, as the query phase does. It frees a reader it reopened under a new id after the
+ * request, and keeps one that relocated here under the snapshot's id for the next reads.
+ * Then it cuts the documents into slices of a {@link FetchSliceQueue}, and at most {@code task_concurrency} drivers take
+ * the slices as they go, like the drivers of the query phase take theirs. So the node loads its shards, and the segments
+ * of one shard, in parallel. Without the pragma, the processors of this node set that number. A request starts no more
+ * drivers than it has full slices of documents, so a small fetch runs on one driver. The drivers run through the query
+ * scheduler of this node under the query's id, and charge their time to the search load of the shards they read, like the
+ * drivers of the query phase. The response reports that load and the waiting of the request as part of the query's. The
+ * response holds the rows in request order. A request that fails for one shard fails as a whole, like a fetch request of
+ * {@code _search}.
  * <p>
  * The request holds the first reference on the context of each shard, and the pages take their own while they load. It
  * drops its references once the response is sent, because dropping the last reference to a reader can block. Before that
@@ -95,6 +122,15 @@ import java.util.stream.IntStream;
  */
 public final class FetchService {
     private static final Logger logger = LogManager.getLogger(FetchService.class);
+
+    /**
+     * A coordinator that knows the peak memory header takes it off a response that succeeded, so it never reaches the client.
+     */
+    private static final TransportVersion SEARCH_PEAK_MEMORY = TransportVersion.fromName("search_peak_memory");
+    /**
+     * A jumbo size no page reaches, so {@link ValuesSourceReaderOperator} loads each slice as one page.
+     */
+    private static final ByteSizeValue NO_JUMBO_SIZE = ByteSizeValue.ofBytes(Long.MAX_VALUE);
 
     /**
      * Loads documents on the node that holds them. Its requests carry the index expressions of the query, which security
@@ -115,15 +151,15 @@ public final class FetchService {
     private final BigArrays bigArrays;
     private final BlockFactory blockFactory;
     private final Supplier<PlannerSettings> plannerSettings;
-    private final DriverExecutor driverExecutor;
+    private final FetchDriverExecutors driverExecutors;
     private final LocalCircuitBreaker.SizeSettings localBreakerSettings;
 
     /**
      * @param indexNameExpressionResolver resolves the indices a request names, to check that they hold its shards
-     * @param blockFactory   the root block factory of the node. Its breaker charges a serialized response until it is
-     *                       written.
-     * @param driverExecutor runs the driver that loads the documents, on the worker pool of ES|QL next to the drivers of the
-     *                       query phase
+     * @param blockFactory    the root block factory of the node. Its breaker charges a serialized response until it is
+     *                        written.
+     * @param driverExecutors runs the drivers that load the documents of each request, on the worker pool of ES|QL next to
+     *                        the drivers of the query phase, through the query scheduler
      */
     public FetchService(
         TransportService transportService,
@@ -134,7 +170,7 @@ public final class FetchService {
         BigArrays bigArrays,
         BlockFactory blockFactory,
         Supplier<PlannerSettings> plannerSettings,
-        DriverExecutor driverExecutor
+        FetchDriverExecutors driverExecutors
     ) {
         this.transportService = transportService;
         this.clusterService = clusterService;
@@ -144,45 +180,55 @@ public final class FetchService {
         this.bigArrays = bigArrays;
         this.blockFactory = blockFactory;
         this.plannerSettings = plannerSettings;
-        this.driverExecutor = driverExecutor;
+        this.driverExecutors = driverExecutors;
         this.localBreakerSettings = new LocalCircuitBreaker.SizeSettings(clusterService.getSettings());
     }
 
     /**
      * Sends a fetch request to {@code target}, a node of this cluster, as a child of the task of the query. The response is
-     * read on the search pool, into the block factory of this node. A request to this node is handed over without
+     * read on the search pool, and its pages charge the query. A request to this node is handed over without
      * serialization, through the same handler and the same authorization.
      */
     public void sendFetch(DiscoveryNode target, FetchRequest request, Task parentTask, ActionListener<FetchResponse> listener) {
-        sendFetch(transportService, blockFactory, target, request, parentTask, listener);
+        // a part of the query its task already coordinates
+        TaskId queryId = new TaskId(clusterService.localNode().getId(), parentTask.getId());
+        QueryScheduler.QueryPart part = searchService.queryPart(queryId, parentTask);
+        sendFetch(transportService, blockFactory, bigArrays, part, target, request, parentTask, listener);
     }
 
     /**
      * {@link #sendFetch(DiscoveryNode, FetchRequest, Task, ActionListener)} without the rest of the service, so the tests of
      * the fetch operator send their requests the same way.
      *
-     * @param blockFactory reads the blocks of the response
+     * @param blockFactory the root block factory of the node
+     * @param part         a part of the query, which the pages of the response charge. Closes once {@code listener} completed, and
+     *                     the query stays tracked until the pages are released.
      */
     static void sendFetch(
         TransportService transportService,
         BlockFactory blockFactory,
+        BigArrays bigArrays,
+        QueryScheduler.QueryPart part,
         DiscoveryNode target,
         FetchRequest request,
         Task parentTask,
         ActionListener<FetchResponse> listener
     ) {
-        transportService.sendChildRequest(
-            target,
-            FETCH_ACTION_NAME,
-            request,
-            parentTask,
-            TransportRequestOptions.EMPTY,
-            new ActionListenerResponseHandler<>(
-                listener,
-                in -> readResponse(in, blockFactory, transportService.getThreadPool().getThreadContext()),
-                transportService.getThreadPool().executor(ThreadPool.Names.SEARCH)
-            )
-        );
+        ActionListener.run(ActionListener.releaseAfter(listener, part), l -> {
+            BlockFactory queryBlockFactory = blockFactory.newQueryFactory(part.breaker(), part.bigArrays(bigArrays));
+            transportService.sendChildRequest(
+                target,
+                FETCH_ACTION_NAME,
+                request,
+                parentTask,
+                TransportRequestOptions.EMPTY,
+                new ActionListenerResponseHandler<>(
+                    l,
+                    in -> readResponse(in, queryBlockFactory, transportService.getThreadPool().getThreadContext()),
+                    transportService.getThreadPool().executor(ThreadPool.Names.SEARCH)
+                )
+            );
+        });
     }
 
     private static FetchResponse readResponse(StreamInput in, BlockFactory blockFactory, ThreadContext threadContext) throws IOException {
@@ -238,6 +284,7 @@ public final class FetchService {
             (request, channel, task) -> execute(
                 request,
                 (CancellableTask) task,
+                channel.getVersion().supports(SEARCH_PEAK_MEMORY),
                 new ChannelActionListener<>(channel, blockFactory.breaker())
             )
         );
@@ -248,7 +295,14 @@ public final class FetchService {
      * the authorization of the request.
      */
     void execute(FetchRequest request, CancellableTask task, ActionListener<FetchResponse> listener) {
-        new Execution(request, task, listener).start();
+        execute(request, task, true, listener);
+    }
+
+    /**
+     * @param peakMemoryHeader whether a response that succeeds also sends the peak memory in a header, in case it fails to send
+     */
+    void execute(FetchRequest request, CancellableTask task, boolean peakMemoryHeader, ActionListener<FetchResponse> listener) {
+        new Execution(request, task, peakMemoryHeader, listener).start();
     }
 
     /**
@@ -258,59 +312,106 @@ public final class FetchService {
         private final long startNanos = System.nanoTime();
         private final FetchRequest request;
         private final CancellableTask task;
+        private final boolean peakMemoryHeader;
         private final ActionListener<FetchResponse> listener;
         /**
          * The context of each shard the request opened, in request order. A request that fails to open a shard opens no
          * further one.
          */
         private final List<DefaultShardContext> contexts;
+        /**
+         * The shard of each context, in the same order.
+         */
+        private final List<IndexShard> indexShards;
+        /**
+         * The search load of the request outside its drivers, and the waiting of its tasks for the worker pool.
+         */
+        private final QueryLoad load = new QueryLoad();
         private final AtomicBoolean released = new AtomicBoolean();
+        /**
+         * The part of the query the request is, a child of the query's task. Its drivers allocate through the query's breaker,
+         * so the memory of the fetch is the query's.
+         */
+        private final QueryScheduler.QueryPart part;
+        private final BlockFactory queryBlockFactory;
 
-        Execution(FetchRequest request, CancellableTask task, ActionListener<FetchResponse> listener) {
+        Execution(FetchRequest request, CancellableTask task, boolean peakMemoryHeader, ActionListener<FetchResponse> listener) {
             this.request = request;
             this.task = task;
+            this.peakMemoryHeader = peakMemoryHeader;
             this.listener = listener;
             this.contexts = new ArrayList<>(request.shards().size());
+            this.indexShards = new ArrayList<>(request.shards().size());
+            this.part = searchService.queryPart(task);
+            this.queryBlockFactory = blockFactory.newQueryFactory(part.breaker(), part.bigArrays(bigArrays));
         }
 
         void start() {
-            // the driver adds its pages on its own thread, and the response reads them once it finished
-            List<Page> pages = Collections.synchronizedList(new ArrayList<>());
-            Driver driver;
+            // the rows of each slice, in slice order. Only the driver that took a slice adds to its list, and the response
+            // reads them once every driver finished.
+            List<List<Page>> pagesBySlice;
+            List<Driver> drivers;
+            DriverExecutor driverExecutor;
+            TaskLoadAttribution.Target setupLoad;
             try {
                 task.ensureNotCancelled();
                 ensureTheIndicesHoldEveryShard();
                 Set<String> unmappedFieldNames = unmappedFieldNames(request.attributes());
+                List<FetchDocsSourceOperator.ShardDocs> docs = new ArrayList<>(request.shards().size());
                 for (int position = 0; position < request.shards().size(); position++) {
-                    contexts.add(openShard(position, request.shards().get(position), unmappedFieldNames));
+                    FetchRequest.ShardDocs shard = request.shards().get(position);
+                    contexts.add(openShard(position, shard, unmappedFieldNames));
+                    docs.add(new FetchDocsSourceOperator.ShardDocs(position, shard.segments(), shard.docs()));
                 }
-                driver = createDriver(pages);
+                // the drivers charge the time their sources don't attribute to a shard to all of them, like a data node
+                // compute of the query phase
+                TaskLoadAttribution.Target shardsLoad = ShardSearchStats.target(contexts.stream().map(DefaultShardContext::stats).toList());
+                // opening the shards on this thread is work for them, like acquiring the search contexts of the query phase
+                setupLoad = shardsLoad == null ? null : load.charging(shardsLoad);
+                if (setupLoad != null) {
+                    TaskLoadAttribution.attribute(setupLoad);
+                }
+                FetchSliceQueue slices = FetchSliceQueue.create(docs);
+                pagesBySlice = new ArrayList<>(slices.sliceCount());
+                for (int s = 0; s < slices.sliceCount(); s++) {
+                    pagesBySlice.add(new ArrayList<>(1));
+                }
+                drivers = createDrivers(slices, pagesBySlice, shardsLoad);
+                driverExecutor = driverExecutors.forRequest(queryId(), searchedShards(slices), load);
             } catch (Exception e) {
                 fail(e);
                 return;
             }
+            if (setupLoad != null) {
+                // a driver can respond before this task ends, and the response reports what the load holds then
+                TaskLoadAttribution.chargeSoFar(setupLoad, System.nanoTime());
+            }
             long setupNanos = System.nanoTime() - startNanos;
-            // runs at once when the task is already cancelled, and the driver fails on its first iteration
-            task.addListener(() -> driver.cancel(Objects.requireNonNullElse(task.getReasonCancelled(), "task was cancelled")));
-            // not ActionListener#wrap: when respond throws, wrap would fail the request again and release the pages twice
-            Driver.start(
-                transportService.getThreadPool().getThreadContext(),
-                driverExecutor,
-                driver,
-                Driver.DEFAULT_MAX_ITERATIONS,
-                new ActionListener<>() {
-                    @Override
-                    public void onResponse(Void ignored) {
-                        respond(pages, driver, setupNanos);
-                    }
-
-                    @Override
-                    public void onFailure(Exception e) {
-                        Releasables.closeExpectNoException(pages);
-                        fail(e);
-                    }
+            // runs at once when the task is already cancelled, and the drivers fail on their first iteration
+            task.addListener(() -> {
+                String reason = Objects.requireNonNullElse(task.getReasonCancelled(), "task was cancelled");
+                drivers.forEach(driver -> driver.cancel(reason));
+            });
+            ThreadContext threadContext = transportService.getThreadPool().getThreadContext();
+            // a driver that fails cancels the others, and the request fails once all of them ended
+            new DriverRunner(threadContext) {
+                @Override
+                protected void start(Driver driver, ActionListener<Void> driverListener) {
+                    Driver.start(threadContext, driverExecutor, driver, Driver.DEFAULT_MAX_ITERATIONS, driverListener);
                 }
-            );
+            }.runToCompletion(drivers, new ActionListener<>() {
+                // not ActionListener#wrap: when respond throws, wrap would fail the request again and release the pages twice
+                @Override
+                public void onResponse(Void ignored) {
+                    respond(concat(pagesBySlice), drivers, setupNanos);
+                }
+
+                @Override
+                public void onFailure(Exception e) {
+                    Releasables.closeExpectNoException(concat(pagesBySlice));
+                    fail(e);
+                }
+            });
         }
 
         /**
@@ -340,7 +441,18 @@ public final class FetchService {
 
         private DefaultShardContext openShard(int position, FetchRequest.ShardDocs shard, Set<String> unmappedFieldNames)
             throws IOException {
-            ReaderContext readerContext = searchService.findReaderContext(shard.contextId(), request, shard.shardId());
+            ReaderContext readerContext;
+            try {
+                readerContext = searchService.findReaderContext(shard.contextId(), request, shard.shardId());
+            } catch (SearchContextMissingException e) {
+                // A reader this node no longer holds, like a reader of the query's snapshot on a copy that relocated, which the
+                // query phase read by reopening it. A retryable id carries the id of its segments, and a reader reopened on the
+                // same segments holds the same documents under the same doc ids. Any other reader may hold other documents.
+                if (shard.contextId().isRetryable() == false) {
+                    throw e;
+                }
+                readerContext = searchService.createOrGetReaderContext(reopenRequest(shard), task);
+            }
             ShardSearchRequest shardRequest = new ShardSearchRequest(
                 shard.shardId(),
                 request.configuration().absoluteStartedTimeInMillis(),
@@ -348,7 +460,25 @@ public final class FetchService {
                 request.clusterAlias(),
                 SplitShardCountSummary.UNSET
             );
-            SearchContext searchContext = searchService.createSearchContext(readerContext, shardRequest, SearchService.NO_TIMEOUT);
+            // A context under the id the documents name stays: it is the one the query phase read, or a copy that relocated
+            // here, which another request may have opened and the next reads find again. A context under a new id is one this
+            // request opened and no one else knows, so it is freed here.
+            ShardSearchContextId openedId = readerContext.id();
+            Releasable freeOpened = openedId.equals(shard.contextId()) ? () -> {} : () -> searchService.freeReaderContext(openedId);
+            SearchContext searchContext;
+            try {
+                searchContext = searchService.createSearchContext(
+                    readerContext,
+                    shardRequest,
+                    SearchService.NO_TIMEOUT,
+                    searchService.queryPart(task)
+                );
+            } catch (Exception e) {
+                freeOpened.close();
+                throw e;
+            }
+            // once the request and the pages dropped their references, after the response
+            searchContext.addReleasable(freeOpened);
             boolean success = false;
             try {
                 // reads the fields as the query phase did, a name under a flattened field included
@@ -361,6 +491,7 @@ public final class FetchService {
                 searchContext.addReleasable(executionContext::releaseQueryConstructionMemory);
                 // the request's reference, the first on the context. The search context closes once every reference is gone.
                 DefaultShardContext context = new DefaultShardContext(position, searchContext, executionContext, AliasFilter.EMPTY);
+                indexShards.add(searchContext.indexShard());
                 success = true;
                 return context;
             } finally {
@@ -371,27 +502,125 @@ public final class FetchService {
         }
 
         /**
-         * One driver that emits the documents of every shard in request order, loads the attributes of the request for them
-         * and drops the {@code _doc} column.
+         * The request that reopens the reader of {@code shard} on the segments its id names, with the default keep-alive
+         * of this node, see {@link SearchService#createOrGetReaderContext}.
          */
-        private Driver createDriver(List<Page> pages) {
-            IndexedByShardIdFromList<DefaultShardContext> shardContexts = new IndexedByShardIdFromList<>(contexts);
-            List<FetchDocsSourceOperator.ShardDocs> docs = new ArrayList<>(request.shards().size());
-            for (int position = 0; position < request.shards().size(); position++) {
-                FetchRequest.ShardDocs shard = request.shards().get(position);
-                docs.add(new FetchDocsSourceOperator.ShardDocs(position, shard.segments(), shard.docs()));
+        private ShardSearchRequest reopenRequest(FetchRequest.ShardDocs shard) {
+            return new ShardSearchRequest(
+                OriginalIndices.NONE,
+                shard.shardId(),
+                -1,
+                -1,
+                SearchType.QUERY_THEN_FETCH,
+                null,
+                null,
+                AliasFilter.EMPTY,
+                1.0f,
+                true,
+                null,
+                request.configuration().absoluteStartedTimeInMillis(),
+                request.clusterAlias(),
+                shard.contextId(),
+                null,
+                SequenceNumbers.UNASSIGNED_SEQ_NO,
+                SearchService.NO_TIMEOUT,
+                false,
+                SplitShardCountSummary.UNSET,
+                null,
+                true
+            );
+        }
+
+        /**
+         * The query of this request: the task of the query's coordinator, its parent. The query scheduler tracks a query by
+         * it on every node.
+         */
+        private TaskId queryId() {
+            TaskId parent = task.getParentTaskId();
+            return parent.isSet() ? parent : new TaskId(clusterService.localNode().getId(), task.getId());
+        }
+
+        /**
+         * The shards the drivers read, for the query scheduler. A shard has work while one of its slices is unfinished. The
+         * scheduler wants each shard once, and a request may read a shard through more than one context.
+         */
+        private List<QueryScheduler.SearchedShard> searchedShards(FetchSliceQueue slices) {
+            Map<IndexShard, List<BooleanSupplier>> work = new LinkedHashMap<>();
+            for (int position = 0; position < indexShards.size(); position++) {
+                work.computeIfAbsent(indexShards.get(position), shard -> new ArrayList<>(1)).add(slices.hasUnfinishedSlices(position));
             }
+            List<QueryScheduler.SearchedShard> shards = new ArrayList<>(work.size());
+            work.forEach((shard, hasWork) -> shards.add(new QueryScheduler.SearchedShard(shard, () -> {
+                for (BooleanSupplier contextHasWork : hasWork) {
+                    if (contextHasWork.getAsBoolean()) {
+                        return true;
+                    }
+                }
+                return false;
+            })));
+            return shards;
+        }
+
+        /**
+         * The drivers that load the documents. They share {@code slices} and take them as they go, at most
+         * {@code task_concurrency} drivers, and never more drivers than full slices of documents.
+         *
+         * @param shardsLoad the search load of the request's shards, for the time of the drivers their sources don't
+         *                   attribute to one shard
+         */
+        private List<Driver> createDrivers(
+            FetchSliceQueue slices,
+            List<List<Page>> pagesBySlice,
+            @Nullable TaskLoadAttribution.Target shardsLoad
+        ) {
+            IndexedByShardIdFromList<DefaultShardContext> shardContexts = new IndexedByShardIdFromList<>(contexts);
             EsPhysicalOperationProviders operationProviders = new EsPhysicalOperationProviders(
                 request.configuration().newFoldContext(),
                 request.configuration(),
                 shardContexts,
                 searchService.getIndicesService().getAnalysis(),
-                plannerSettings.get(),
-                searchService.getIndicesService()::currentStoreBytesRead,
+                // a slice already bounds its documents, so the reader never cuts its page, and each slice is one page
+                plannerSettings.get().valuesLoadingJumboSize(NO_JUMBO_SIZE),
+                searchService.getIndicesService().storeBytesReadSupplier(),
                 QueryWarnings.EMIT
             );
+            ValuesSourceReaderOperator.Factory reader = operationProviders.valuesSourceReader(request.attributes(), 0);
+            int taskConcurrency = request.configuration().pragmas().taskConcurrency(clusterService.getSettings());
+            // A driver gets at least about one full slice of documents, also when the documents lie in many small slices.
+            // A slice holds at most SLICE_DOCS documents, so this never starts more drivers than slices.
+            int fullSlices = Math.ceilDiv(slices.docCount(), FetchSliceQueue.SLICE_DOCS);
+            int driverCount = Math.max(1, Math.min(taskConcurrency, fullSlices));
+            List<Driver> drivers = new ArrayList<>(driverCount);
+            boolean success = false;
+            try {
+                for (int d = 0; d < driverCount; d++) {
+                    Driver driver = createDriver(shardContexts, reader, slices, pagesBySlice);
+                    drivers.add(driver);
+                    driver.loadTarget(shardsLoad);
+                }
+                success = true;
+                return drivers;
+            } finally {
+                if (success == false) {
+                    // no driver started, so nothing else closes them
+                    Releasables.closeExpectNoException(drivers);
+                }
+            }
+        }
+
+        /**
+         * A driver that takes slices from {@code slices} and loads the attributes of the request for their documents. It
+         * adds the rows of each slice, without the {@code _doc} column and the position of the slice, to the list of that
+         * slice in {@code pagesBySlice}.
+         */
+        private Driver createDriver(
+            IndexedByShardIdFromList<DefaultShardContext> shardContexts,
+            ValuesSourceReaderOperator.Factory readerFactory,
+            FetchSliceQueue slices,
+            List<List<Page>> pagesBySlice
+        ) {
             LocalCircuitBreaker localBreaker = new LocalCircuitBreaker(
-                blockFactory.breaker(),
+                queryBlockFactory.breaker(),
                 localBreakerSettings.overReservedBytes(),
                 localBreakerSettings.maxOverReservedBytes()
             );
@@ -400,21 +629,28 @@ public final class FetchService {
             boolean success = false;
             try {
                 DriverContext driverContext = new DriverContext(
-                    bigArrays,
-                    blockFactory.newChildFactory(localBreaker),
+                    queryBlockFactory.bigArrays(),
+                    queryBlockFactory.newChildFactory(localBreaker),
                     localBreakerSettings,
                     DESCRIPTION
                 );
-                FetchDocsSourceOperator source = new FetchDocsSourceOperator(driverContext.blockFactory(), shardContexts, docs);
+                FetchDocsSourceOperator source = new FetchDocsSourceOperator(driverContext.blockFactory(), shardContexts, slices);
                 built.add(source);
-                Operator reader = operationProviders.valuesSourceReader(request.attributes(), 0).get(driverContext);
+                Operator reader = readerFactory.get(driverContext);
                 built.add(reader);
-                Operator dropDocs = new ProjectOperator(IntStream.rangeClosed(1, request.attributes().size()).boxed().toList());
-                built.add(dropDocs);
+                // the source emits the _doc column and the position of the slice, and the reader adds the attributes
+                int[] attributes = IntStream.rangeClosed(2, request.attributes().size() + 1).toArray();
                 OutputOperator output = new OutputOperator(List.of(), Function.identity(), page -> {
-                    // the response releases the page on another thread
-                    page.allowPassingToDifferentDriver();
-                    pages.add(page);
+                    try {
+                        int slice = page.<IntBlock>getBlock(1).getInt(0);
+                        Page rows = page.projectBlocks(attributes);
+                        // the response releases the rows on another thread
+                        rows.allowPassingToDifferentDriver();
+                        pagesBySlice.get(slice).add(rows);
+                    } finally {
+                        // releases the _doc column and with it the references of the page on its shard
+                        page.releaseBlocks();
+                    }
                 });
                 Driver driver = new Driver(
                     new TaskId(clusterService.localNode().getId(), task.getId()).toString(),
@@ -426,7 +662,7 @@ public final class FetchService {
                     driverContext,
                     request::getDescription,
                     source,
-                    List.of(reader, dropDocs),
+                    List.of(reader),
                     output,
                     request.configuration().pragmas().statusInterval(),
                     localBreaker
@@ -441,10 +677,10 @@ public final class FetchService {
             }
         }
 
-        private void respond(List<Page> pages, Driver driver, long setupNanos) {
+        private void respond(List<Page> pages, List<Driver> drivers, long setupNanos) {
             FetchResponse response;
             try {
-                response = new FetchResponse(pages, completionInfo(driver), System.nanoTime() - startNanos, setupNanos);
+                response = new FetchResponse(pages, completionInfo(drivers), System.nanoTime() - startNanos, setupNanos);
             } catch (Exception e) {
                 Releasables.closeExpectNoException(pages);
                 fail(e);
@@ -454,13 +690,18 @@ public final class FetchService {
             assert response.rows() == request.totalDocs()
                 : "fetched [" + response.rows() + "] rows for [" + request.totalDocs() + "] documents";
             logger.debug(
-                "fetch [{}] loaded [{}] rows from [{}] shards in [{}]",
+                "fetch [{}] loaded [{}] rows from [{}] shards on [{}] drivers in [{}]",
                 request.sessionId(),
                 response.rows(),
                 request.shards().size(),
+                drivers.size(),
                 TimeValue.timeValueNanos(response.tookNanos())
             );
             try {
+                if (peakMemoryHeader) {
+                    // a response that trips the breaker while it is serialized goes back as an error, which carries the header
+                    writePeakMemory();
+                }
                 ActionListener.respondAndRelease(listener, response);
             } finally {
                 release();
@@ -468,12 +709,12 @@ public final class FetchService {
         }
 
         /**
-         * The counters of the driver, and its profile when the query is profiled.
+         * The counters of the drivers, and their profiles when the query is profiled.
          */
-        private DriverCompletionInfo completionInfo(Driver driver) {
+        private DriverCompletionInfo completionInfo(List<Driver> drivers) {
             if (request.configuration().profile()) {
                 return DriverCompletionInfo.includingProfiles(
-                    List.of(driver),
+                    drivers,
                     DESCRIPTION,
                     clusterService.getClusterName().value(),
                     clusterService.getNodeName(),
@@ -481,20 +722,36 @@ public final class FetchService {
                     null,
                     new PlanTimeProfile(),
                     0L,
+                    load,
+                    part.peakMemoryBytes(),
                     false,
                     null,
                     null
                 );
             }
-            return DriverCompletionInfo.excludingProfiles(List.of(driver), 0L, false);
+            return DriverCompletionInfo.excludingProfiles(drivers, 0L, load, part.peakMemoryBytes(), false);
         }
 
+        /**
+         * Fails the request. The peak memory of the query goes in a response header, as the failure can't carry it.
+         */
         private void fail(Exception e) {
             try {
-                listener.onFailure(e);
+                writePeakMemory();
             } finally {
-                release();
+                try {
+                    listener.onFailure(e);
+                } finally {
+                    release();
+                }
             }
+        }
+
+        private void writePeakMemory() {
+            FailedComputeUsageHeader.write(
+                transportService.getThreadPool().getThreadContext(),
+                DriverCompletionInfo.EMPTY.withPeakMemory(part.peakMemoryBytes())
+            );
         }
 
         /**
@@ -506,6 +763,8 @@ public final class FetchService {
             if (released.compareAndSet(false, true) == false) {
                 return;
             }
+            // the pages of the response may outlive it, the query stays tracked until they are released
+            part.close();
             searchService.getFreeContextExecutor().execute(new AbstractRunnable() {
                 @Override
                 protected void doRun() {
@@ -530,6 +789,14 @@ public final class FetchService {
                 }
             });
         }
+    }
+
+    private static List<Page> concat(List<List<Page>> pagesBySlice) {
+        List<Page> pages = new ArrayList<>();
+        for (List<Page> slicePages : pagesBySlice) {
+            pages.addAll(slicePages);
+        }
+        return pages;
     }
 
     /**

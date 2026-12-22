@@ -10,7 +10,7 @@ package org.elasticsearch.xpack.stateless.cache;
 import org.elasticsearch.core.TimeValue;
 
 /// Search shard recovery warming for the internal replicated-files path: [#timeout()] drives the recovery wait in
-/// [SharedBlobCacheWarmingService#searchRecoveryWarmingListener]; [TimeValue#ZERO] means do not await warming.
+/// [SearchRecoveryWarmingWaitService#registerRecoveryWait]; [TimeValue#ZERO] means do not await warming.
 /// Use [#awaitWarming()] to branch.
 ///
 /// [#timeoutContext]: the situation the plan was computed for. It decides whether the plan is [#extendable()] and, together with the
@@ -50,6 +50,28 @@ public record SearchRecoveryTimeout(TimeValue timeout, TimeoutContext timeoutCon
             true,
             Phase.CLUSTER_SHUTDOWN_METADATA_PRESENT,
             MayFollow.PLAN_OF_ANOTHER_PHASE,
+            false
+        ),
+        RELOCATION_SOURCE_NOT_SHUTTING_DOWN_SHUTDOWN_SLOTS_AVAILABLE(
+            "relocation source not shutting down, cluster shutdown metadata present, no relocation slot contention",
+            true,
+            Phase.OTHER,
+            MayFollow.ANY_PLAN,
+            false
+        ),
+        RELOCATION_SOURCE_NOT_SHUTTING_DOWN_SHUTDOWN_EQUAL_SHARE(
+            "relocation source not shutting down, cluster shutdown metadata present (equal share of remaining time to the tightest capped "
+                + "grace deadline)",
+            true,
+            Phase.OTHER,
+            MayFollow.ANY_PLAN,
+            true
+        ),
+        RELOCATION_SOURCE_NOT_SHUTTING_DOWN_SHUTDOWN_GRACE_ELAPSED(
+            "relocation source not shutting down, cluster shutdown metadata present (grace period of the tightest deadline elapsed)",
+            false,
+            Phase.OTHER,
+            MayFollow.NO_PLAN,
             false
         ),
         RELOCATION_SOURCE_SHUTTING_DOWN_GRACE_ELAPSED(
@@ -138,11 +160,12 @@ public record SearchRecoveryTimeout(TimeValue timeout, TimeoutContext timeoutCon
         };
     }
 
+    /// Whether this is an equal-share plan, which carries a per-shard share, see [#perShardShareMs].
     public boolean isEqualSharePlan() {
         return timeoutContext.equalShare;
     }
 
-    /// When `true`, recovery should use [SharedBlobCacheWarmingService#searchRecoveryWarmingListener]
+    /// When `true`, recovery should use [SearchRecoveryWarmingWaitService#registerRecoveryWait]
     /// with [#timeout()] (which is then > 0).
     public boolean awaitWarming() {
         return timeout.millis() > 0;

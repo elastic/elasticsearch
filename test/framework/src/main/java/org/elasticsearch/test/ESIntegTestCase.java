@@ -91,6 +91,7 @@ import org.elasticsearch.cluster.ClusterInfoServiceUtils;
 import org.elasticsearch.cluster.ClusterModule;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.ClusterStateListener;
+import org.elasticsearch.cluster.ClusterStateUpdateTask;
 import org.elasticsearch.cluster.InternalClusterInfoService;
 import org.elasticsearch.cluster.coordination.ElasticsearchNodeCommand;
 import org.elasticsearch.cluster.health.ClusterHealthStatus;
@@ -134,7 +135,6 @@ import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.core.Booleans;
 import org.elasticsearch.core.CheckedRunnable;
 import org.elasticsearch.core.FixForMultiProject;
-import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.TimeValue;
@@ -195,6 +195,7 @@ import org.elasticsearch.search.SearchService;
 import org.elasticsearch.test.client.RandomizingClient;
 import org.elasticsearch.test.disruption.NetworkDisruption;
 import org.elasticsearch.test.disruption.ServiceDisruptionScheme;
+import org.elasticsearch.test.junit.listener.ReproduceInfoPrinter;
 import org.elasticsearch.test.store.MockFSIndexStore;
 import org.elasticsearch.test.transport.MockTransportService;
 import org.elasticsearch.threadpool.ThreadPool;
@@ -217,6 +218,7 @@ import org.junit.BeforeClass;
 import org.junit.Rule;
 import org.junit.rules.TestRule;
 
+import java.io.Closeable;
 import java.io.IOException;
 import java.io.StringWriter;
 import java.lang.annotation.Annotation;
@@ -369,7 +371,7 @@ public abstract class ESIntegTestCase extends ESTestCase {
      *
      * @see ESIntegTestCase
      */
-    public static final String TESTS_ENABLE_MOCK_MODULES = "tests.enable_mock_modules";
+    public static final String TESTS_ENABLE_MOCK_MODULES = ReproduceInfoPrinter.TESTS_ENABLE_MOCK_MODULES;
 
     private static final boolean MOCK_MODULES_ENABLED = "true".equals(System.getProperty(TESTS_ENABLE_MOCK_MODULES, "true"));
     /**
@@ -410,6 +412,8 @@ public abstract class ESIntegTestCase extends ESTestCase {
     private static RestClient restClient = null;
 
     private static final Map<Class<?>, TestCluster> clusters = new IdentityHashMap<>();
+    // Retry failed closes at suite teardown, not while setting up the next test.
+    private static final List<TestCluster> clustersPendingClose = new ArrayList<>();
 
     private static ESIntegTestCase INSTANCE = null; // see @SuiteScope
     private static Long SUITE_SEED = null;
@@ -475,15 +479,7 @@ public abstract class ESIntegTestCase extends ESTestCase {
             }
 
             randomSettingsBuilder.put(SETTING_NUMBER_OF_SHARDS, numberOfShards()).put(SETTING_NUMBER_OF_REPLICAS, numberOfReplicas());
-
-            // if the test class is annotated with SuppressCodecs("*"), it means don't use lucene's codec randomization
-            // otherwise, use it, it has assertions and so on that can find bugs.
-            SuppressCodecs annotation = getClass().getAnnotation(SuppressCodecs.class);
-            if (annotation != null && annotation.value().length == 1 && "*".equals(annotation.value()[0])) {
-                randomSettingsBuilder.put("index.codec", randomFrom(CodecService.DEFAULT_CODEC, CodecService.BEST_COMPRESSION_CODEC));
-            } else {
-                randomSettingsBuilder.put("index.codec", CodecService.LUCENE_DEFAULT_CODEC);
-            }
+            randomSettingsBuilder.put("index.codec", randomFrom(CodecService.DEFAULT_CODEC, CodecService.BEST_COMPRESSION_CODEC));
 
             for (String setting : randomSettingsBuilder.keys()) {
                 assertThat("non index. prefix setting set on index template, its a node setting...", setting, startsWith("index."));
@@ -588,90 +584,79 @@ public abstract class ESIntegTestCase extends ESTestCase {
 
     private TestCluster buildAndPutCluster(Scope currentClusterScope, long seed) throws Exception {
         final Class<?> clazz = this.getClass();
-        TestCluster testCluster = clusters.remove(clazz); // remove this cluster first
-        clearClusters(); // all leftovers are gone by now... this is really just a double safety if we miss something somewhere
-        switch (currentClusterScope) {
-            case SUITE -> {
-                if (testCluster == null) { // only build if it's not there yet
-                    testCluster = buildWithPrivateContext(currentClusterScope, seed);
-                }
-            }
-            case TEST -> {
-                // close the previous one and create a new one
-                if (testCluster != null) {
-                    IOUtils.closeWhileHandlingException(testCluster::close);
-                    TEST_ENTITLEMENTS.revokeAllEntitledNodePaths();
-                }
-                testCluster = buildTestCluster(currentClusterScope, seed);
-            }
-        }
+        closeClusters(currentClusterScope == Scope.SUITE ? clazz : null, false);
+        TestCluster testCluster = switch (currentClusterScope) {
+            case SUITE -> clusters.containsKey(clazz) ? clusters.get(clazz) : buildWithPrivateContext(currentClusterScope, seed);
+            case TEST -> buildTestCluster(currentClusterScope, seed);
+        };
         clusters.put(clazz, testCluster);
         return testCluster;
     }
 
-    private static void clearClusters() throws Exception {
-        if (clusters.isEmpty() == false) {
-            IOUtils.close(CloseableTestClusterWrapper.wrap(clusters.values()));
-            clusters.clear();
-        }
-        if (restClient != null) {
-            restClient.close();
+    private static void closeClusters(@Nullable Class<?> suiteToKeep, boolean suiteFinished) throws Exception {
+        try (RestClient clientToClose = restClient) {
             restClient = null;
+            List<Closeable> toClose = new ArrayList<>(clusters.size());
+            for (var entry : clusters.entrySet()) {
+                Class<?> suite = entry.getKey();
+                if (suite != suiteToKeep) {
+                    TestCluster cluster = entry.getValue();
+                    toClose.add(() -> {
+                        boolean closed = false;
+                        try {
+                            cluster.close();
+                            closed = true;
+                        } finally {
+                            clusters.remove(suite);
+                            if (closed == false && suiteFinished == false) {
+                                clustersPendingClose.add(cluster);
+                            }
+                        }
+                    });
+                }
+            }
+            if (suiteFinished) {
+                clustersPendingClose.forEach(cluster -> toClose.add(new CloseableTestClusterWrapper(cluster)));
+            }
+            CloseableTestClusterWrapper.closeAll(toClose);
         }
-        assertBusy(() -> {
-            int numChannels = RestCancellableNodeClient.getNumChannels();
-            assertEquals(
-                numChannels
-                    + " channels still being tracked in "
-                    + RestCancellableNodeClient.class.getSimpleName()
-                    + " while there should be none",
-                0,
-                numChannels
-            );
-        });
+        // A pending cluster may still own channels; check for leaks after retrying its shutdown.
+        if (suiteFinished || clustersPendingClose.isEmpty()) {
+            assertBusy(() -> {
+                int numChannels = RestCancellableNodeClient.getNumChannels();
+                assertEquals(
+                    numChannels
+                        + " channels still being tracked in "
+                        + RestCancellableNodeClient.class.getSimpleName()
+                        + " while there should be none",
+                    0,
+                    numChannels
+                );
+            });
+        }
     }
 
-    private void afterInternal(boolean afterClass) throws Exception {
-        boolean success = false;
-        try {
-            final Scope currentClusterScope = getCurrentClusterScope();
-            if (isInternalCluster()) {
-                internalCluster().clearDisruptionScheme();
-            }
-            try {
-                if (cluster() != null && cluster().size() > 0) {
-                    if (currentClusterScope != Scope.TEST) {
-                        Metadata metadata = clusterAdmin().prepareState(TEST_REQUEST_TIMEOUT).get().getState().getMetadata();
+    private void afterInternal() throws Exception {
+        if (isInternalCluster()) {
+            internalCluster().clearDisruptionScheme();
+        }
+        if (cluster() != null && cluster().size() > 0) {
+            if (getCurrentClusterScope() != Scope.TEST) {
+                Metadata metadata = clusterAdmin().prepareState(TEST_REQUEST_TIMEOUT).get().getState().getMetadata();
 
-                        final Set<String> persistentKeys = new HashSet<>(metadata.persistentSettings().keySet());
-                        assertThat("test leaves persistent cluster metadata behind", persistentKeys, empty());
+                final Set<String> persistentKeys = new HashSet<>(metadata.persistentSettings().keySet());
+                assertThat("test leaves persistent cluster metadata behind", persistentKeys, empty());
 
-                        final Set<String> transientKeys = new HashSet<>(metadata.transientSettings().keySet());
-                        assertThat("test leaves transient cluster metadata behind", transientKeys, empty());
-                    }
-                    ensureClusterSizeConsistency();
-                    ensureClusterStateConsistency();
-                    ensureClusterStateCanBeReadByNodeTool();
-                    ensureClusterInfoServiceRunning();
-                    beforeIndexDeletion();
-                    cluster().wipe(excludeTemplates()); // wipe after to make sure we fail in the test that didn't ack the delete
-                    cluster().assertAfterTest();
-                    if (afterClass || currentClusterScope == Scope.TEST) {
-                        cluster().close();
-                    }
-                }
-            } finally {
-                if (currentClusterScope == Scope.TEST) {
-                    clearClusters(); // it is ok to leave persistent / transient cluster state behind if scope is TEST
-                }
+                final Set<String> transientKeys = new HashSet<>(metadata.transientSettings().keySet());
+                assertThat("test leaves transient cluster metadata behind", transientKeys, empty());
             }
-            success = true;
-        } finally {
-            if (success == false) {
-                // if we failed here that means that something broke horribly so we should clear all clusters
-                // TODO: just let the exception happen, WTF is all this horseshit
-                // afterTestRule.forceFailure();
-            }
+            ensureClusterSizeConsistency();
+            ensureClusterStateConsistency();
+            ensureClusterStateCanBeReadByNodeTool();
+            ensureClusterInfoServiceRunning();
+            beforeIndexDeletion();
+            cluster().wipe(excludeTemplates()); // wipe after to make sure we fail in the test that didn't ack the delete
+            cluster().assertAfterTest();
         }
     }
 
@@ -1296,6 +1281,33 @@ public abstract class ESIntegTestCase extends ESTestCase {
      */
     public static void awaitClusterState(String viaNode, Predicate<ClusterState> statePredicate) {
         ClusterServiceUtils.awaitClusterState(statePredicate, internalCluster().getInstance(ClusterService.class, viaNode));
+    }
+
+    /**
+     * Executes a noop cluster state update (only bumping a version) so that a new cluster state version is published.
+     * This is useful in tests that disrupt cluster state publication. We want nodes that were disrupted to receive
+     * the latest state and as such publications they missed for clean test teardown. This helper achieves that and is cheap.
+     */
+    public static long bumpClusterStateVersion() {
+        return safeAwait(
+            l -> internalCluster().getCurrentMasterNodeInstance(ClusterService.class)
+                .submitUnbatchedStateUpdateTask("bump cluster state version", new ClusterStateUpdateTask() {
+                    @Override
+                    public ClusterState execute(ClusterState currentState) {
+                        return ClusterState.builder(currentState).build();
+                    }
+
+                    @Override
+                    public void onFailure(Exception e) {
+                        l.onFailure(e);
+                    }
+
+                    @Override
+                    public void clusterStateProcessed(ClusterState initialState, ClusterState newState) {
+                        l.onResponse(newState.getVersion());
+                    }
+                })
+        );
     }
 
     public static String getNodeId(String nodeName) {
@@ -3077,16 +3089,21 @@ public abstract class ESIntegTestCase extends ESTestCase {
 
     @After
     public final void cleanUpCluster() throws Exception {
-        // Deleting indices is going to clear search contexts implicitly so we
-        // need to check that there are no more in-flight search contexts before
-        // we remove indices
-        if (isInternalCluster()) {
-            internalCluster().setBootstrapMasterNodeIndex(InternalTestCluster.BOOTSTRAP_MASTER_NODE_INDEX_AUTO);
+        final boolean runLifecycle = runTestScopeLifecycle();
+        try (AutoCloseable cleanup = runLifecycle && getCurrentClusterScope() == Scope.TEST ? () -> closeClusters(null, false) : null) {
+            // Deleting indices is going to clear search contexts implicitly so we
+            // need to check that there are no more in-flight search contexts before
+            // we remove indices
+            if (isInternalCluster()) {
+                internalCluster().setBootstrapMasterNodeIndex(InternalTestCluster.BOOTSTRAP_MASTER_NODE_INDEX_AUTO);
+            }
+            super.ensureAllSearchContextsReleased();
+            if (runLifecycle) {
+                printTestMessage("cleaning up after");
+                afterInternal();
+            }
         }
-        super.ensureAllSearchContextsReleased();
-        if (runTestScopeLifecycle()) {
-            printTestMessage("cleaning up after");
-            afterInternal(false);
+        if (runLifecycle) {
             printTestMessage("cleaned up after");
         }
     }
@@ -3111,15 +3128,19 @@ public abstract class ESIntegTestCase extends ESTestCase {
     public static void afterClass() throws Exception {
         try {
             if (runTestScopeLifecycle()) {
-                clearClusters();
+                closeClusters(null, true);
             } else {
-                INSTANCE.printTestMessage("cleaning up after");
-                INSTANCE.afterInternal(true);
+                try (AutoCloseable cleanup = () -> closeClusters(null, true)) {
+                    INSTANCE.printTestMessage("cleaning up after");
+                    INSTANCE.afterInternal();
+                }
                 MockBigArrays.ensureAllArraysAreReleased();
                 MockPageCacheRecycler.ensureAllPagesAreReleased();
                 checkStaticState();
             }
         } finally {
+            clusters.clear();
+            clustersPendingClose.clear();
             SUITE_SEED = null;
             currentCluster = null;
             INSTANCE = null;
@@ -3360,6 +3381,35 @@ public abstract class ESIntegTestCase extends ESTestCase {
         final var circuitBreaker = internalCluster().getInstance(CircuitBreakerService.class, targetNode).getBreaker(breakerName);
         final long totalAllocated = fullyAllocate(circuitBreaker);
         return () -> circuitBreaker.addWithoutBreaking(-totalAllocated);
+    }
+
+    /**
+     * Bytes the request breaker of {@code node} holds.
+     */
+    protected static long getRequestBreakerUsed(String node) {
+        return internalCluster().getInstance(CircuitBreakerService.class, node).getBreaker(CircuitBreaker.REQUEST).getUsed();
+    }
+
+    /**
+     * Bytes the request breakers of all nodes hold.
+     */
+    protected static long getRequestBreakerUsed() {
+        long used = 0;
+        for (CircuitBreakerService service : internalCluster().getInstances(CircuitBreakerService.class)) {
+            used += service.getBreaker(CircuitBreaker.REQUEST).getUsed();
+        }
+        return used;
+    }
+
+    /**
+     * How many times the request breakers of all nodes have tripped.
+     */
+    protected static long getRequestBreakerTrippedCount() {
+        long tripped = 0;
+        for (CircuitBreakerService service : internalCluster().getInstances(CircuitBreakerService.class)) {
+            tripped += service.getBreaker(CircuitBreaker.REQUEST).getTrippedCount();
+        }
+        return tripped;
     }
 
     /**

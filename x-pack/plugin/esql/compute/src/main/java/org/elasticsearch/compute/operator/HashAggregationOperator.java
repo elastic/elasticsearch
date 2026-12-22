@@ -169,8 +169,8 @@ public class HashAggregationOperator implements Operator {
 
     public static final int DEFAULT_PARTIAL_EMIT_KEYS_THRESHOLD = 100_000;
     public static final double DEFAULT_PARTIAL_EMIT_UNIQUENESS_THRESHOLD = 0.1;
-    public static final long DEFAULT_PARTITIONING_MEMORY_THRESHOLD = 16L * 1024 * 1024;
-    public static final int DEFAULT_PARTITIONING_NUM_KEYS_THRESHOLD = 400_000;
+    public static final long DEFAULT_PARTITIONING_MEMORY_THRESHOLD = 16 * 1024 * 1024L;
+    public static final int DEFAULT_PARTITIONING_NUM_KEYS_THRESHOLD = 100_000;
 
     // TODO: Push down LIMIT only
     public record TopAggregation(int aggregatorIndex, boolean asc, int limit) {}
@@ -492,7 +492,7 @@ public class HashAggregationOperator implements Operator {
     @Override
     public Operator tryPromote(DriverContext driverContext) {
         if (partitionedAggregationBlocks.isEmpty() == false
-            || (supportPartitioning && aggregatorMode.isOutputPartial() == false && partitioningThresholdReached())) {
+            || (supportPartitioning && aggregatorMode.isOutputPartial() == false && shouldPromoteToParallel())) {
             var parallelOp = new ParallelHashAggregationOperator(parallelConfig, this);
             Releasables.close(this);
             return parallelOp;
@@ -723,6 +723,10 @@ public class HashAggregationOperator implements Operator {
         if (emittedPartitionedOutput) {
             return true;
         }
+        // A single group cannot benefit from parallel fan-out; keep it unpartitioned.
+        if (blockHash.numKeys() <= 1) {
+            return false;
+        }
         // Partition when the current batch reaches the threshold.
         if (partitioningThresholdReached()) {
             return true;
@@ -785,7 +789,7 @@ public class HashAggregationOperator implements Operator {
         }
         final int numKeys = blockHash.numKeys();
         if (partitionedPartialOutput) {
-            return partitioningThresholdReached();
+            return numKeys > 1 && partitioningThresholdReached();
         } else {
             if (numKeys < partialEmitKeysThreshold) {
                 return false;
@@ -798,17 +802,36 @@ public class HashAggregationOperator implements Operator {
         return new GroupingAggregatorEvaluationContext(driverContext);
     }
 
+    private boolean shouldPromoteToParallel() {
+        return blockHash.numKeys() > 1 && (partitioningThresholdReached() || finalStatePromotionThresholdReached());
+    }
+
+    private boolean finalStatePromotionThresholdReached() {
+        if (aggregatorMode.isInputPartial() == false || aggregatorMode.isOutputPartial() || partitioningMemoryThreshold == Long.MAX_VALUE) {
+            return false;
+        }
+        return estimatedAggregatorStateBytesForPartitioning() >= Math.max(1L, partitioningMemoryThreshold / 8);
+    }
+
     boolean partitioningThresholdReached() {
         return blockHash.numKeys() >= partitioningRowThreshold || estimatedBytesForPartitioning() >= partitioningMemoryThreshold;
     }
 
     private long estimatedBytesForPartitioning() {
         if (blockHash instanceof PartitionedBlockHash partitioned) {
-            return partitioned.estimatedBytesForPartitioning();
+            return partitioned.estimatedBytesForPartitioning() + estimatedAggregatorStateBytesForPartitioning();
         } else {
             assert false : "expected a partitioned block hash; got " + blockHash;
             return -1;
         }
+    }
+
+    long estimatedAggregatorStateBytesForPartitioning() {
+        long bytes = 0;
+        for (GroupingAggregator aggregator : aggregators) {
+            bytes += aggregator.aggregatorFunction().estimatedStateBytesForPartitioning();
+        }
+        return bytes;
     }
 
     @Override

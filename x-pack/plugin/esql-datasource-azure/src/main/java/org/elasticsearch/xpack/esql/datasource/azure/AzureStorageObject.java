@@ -25,6 +25,7 @@ import org.elasticsearch.core.Releasable;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.tasks.TaskCancelledException;
+import org.elasticsearch.xpack.esql.datasources.StorageRequestGate;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractMeteredStorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectBufferFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectReadBuffer;
@@ -252,9 +253,12 @@ public final class AzureStorageObject extends AbstractMeteredStorageObject {
             BlobInputStream blobStream = validateOpenedBlob(blobClient.openInputStream(range, requestConditions()));
             return metered(new AzureTransientTypingInputStream(blobStream, path));
         } catch (Exception e) {
-            if (toEnd && e instanceof BlobStorageException bse && bse.getStatusCode() == 416) {
-                // Open-ended read at/after the end of an (empty or shorter) object: nothing to read. The SPI
-                // contract for an open-ended read past the end is an empty stream.
+            if ((toEnd || position == 0L) && e instanceof BlobStorageException bse && bse.getStatusCode() == 416) {
+                // Open-ended read past the end, or a closed range that starts at byte 0 of an empty object.
+                if (position == 0L) {
+                    cachedLength = 0L;
+                    cachedExists = true;
+                }
                 return InputStream.nullInputStream();
             }
             throw throwReadFailure("Range request failed for", e);
@@ -410,7 +414,10 @@ public final class AzureStorageObject extends AbstractMeteredStorageObject {
 
     private void fetchMetadata() throws IOException {
         try {
-            var properties = blobClient.getProperties();
+            BlobProperties properties;
+            try (StorageRequestGate.PhysicalRequest ignored = StorageRequestGate.enterPhysicalRequest()) {
+                properties = blobClient.getProperties();
+            }
             ExternalPlanningIo.addMetadataGet(0);
             cachedExists = true;
             probedEtag = quotedEtag(properties.getETag());
@@ -422,6 +429,8 @@ public final class AzureStorageObject extends AbstractMeteredStorageObject {
                 cachedLength = properties.getBlobSize();
             }
             cachedLastModified = properties.getLastModified() != null ? properties.getLastModified().toInstant() : null;
+        } catch (TaskCancelledException e) {
+            throw e;
         } catch (Exception e) {
             ExternalPlanningIo.addMetadataGet(0);
             if (e instanceof BlobStorageException bse && bse.getStatusCode() == 404) {
@@ -439,16 +448,19 @@ public final class AzureStorageObject extends AbstractMeteredStorageObject {
             var output = new ByteArrayOutputStream();
             // Unlike getProperties(), this transfers blob bytes under the same If-Match as the reads, so
             // it may establish the pin and its Content-Range total is the pinned version's size.
-            var response = blobClient.downloadStreamWithResponse(
-                output,
-                new BlobRange(0, 1L),
-                null,
-                requestConditions(),
-                false,
-                null,
-                null
-            );
-            var headers = response.getDeserializedHeaders();
+            BlobDownloadHeaders headers;
+            try (StorageRequestGate.PhysicalRequest ignored = StorageRequestGate.enterPhysicalRequest()) {
+                var response = blobClient.downloadStreamWithResponse(
+                    output,
+                    new BlobRange(0, 1L),
+                    null,
+                    requestConditions(),
+                    false,
+                    null,
+                    null
+                );
+                headers = response.getDeserializedHeaders();
+            }
             ExternalPlanningIo.addMetadataGet(output.size());
             cachedExists = true;
             probedEtag = quotedEtag(headers.getETag());
@@ -461,7 +473,7 @@ public final class AzureStorageObject extends AbstractMeteredStorageObject {
             }
             cachedLength = total;
             cachedLastModified = headers.getLastModified() != null ? headers.getLastModified().toInstant() : null;
-        } catch (IOException e) {
+        } catch (TaskCancelledException | IOException e) {
             throw e;
         } catch (Exception e) {
             ExternalPlanningIo.addMetadataGet(0);

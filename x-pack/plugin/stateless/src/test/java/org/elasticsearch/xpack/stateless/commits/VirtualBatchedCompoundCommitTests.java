@@ -9,32 +9,39 @@ package org.elasticsearch.xpack.stateless.commits;
 
 import org.apache.lucene.codecs.CodecUtil;
 import org.apache.lucene.index.CorruptIndexException;
+import org.apache.lucene.store.AlreadyClosedException;
 import org.apache.lucene.store.IOContext;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.ResourceNotFoundException;
+import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.io.stream.FilterStreamInput;
 import org.elasticsearch.common.lucene.store.BytesReferenceIndexInput;
+import org.elasticsearch.core.CheckedSupplier;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.Streams;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.stateless.engine.LuceneSegmentsMetadata;
 import org.elasticsearch.xpack.stateless.engine.PrimaryTermAndGeneration;
 import org.elasticsearch.xpack.stateless.lucene.IndexDirectory;
 import org.elasticsearch.xpack.stateless.lucene.StatelessCommitRef;
 import org.elasticsearch.xpack.stateless.test.FakeStatelessNode;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiConsumer;
@@ -67,6 +74,7 @@ public class VirtualBatchedCompoundCommitTests extends ESTestCase {
                 long firstCommitGeneration = indexCommits.get(0).getGeneration();
                 var virtualBatchedCompoundCommit = new VirtualBatchedCompoundCommit(
                     fakeNode.shardId,
+                    fakeNode.indexingStore.directory(),
                     "node-id",
                     primaryTerm,
                     firstCommitGeneration,
@@ -76,7 +84,9 @@ public class VirtualBatchedCompoundCommitTests extends ESTestCase {
                     randomIntBetween(0, fakeNode.sharedCacheService.getRegionSize())
                 );
                 for (StatelessCommitRef statelessCommitRef : indexCommits) {
-                    assertTrue(virtualBatchedCompoundCommit.appendCommit(statelessCommitRef, randomBoolean(), null));
+                    assertTrue(
+                        virtualBatchedCompoundCommit.appendCommit(statelessCommitRef, randomBoolean(), LuceneSegmentsMetadata.EMPTY)
+                    );
                 }
                 virtualBatchedCompoundCommit.freeze();
 
@@ -141,6 +151,7 @@ public class VirtualBatchedCompoundCommitTests extends ESTestCase {
 
             var virtualBatchedCompoundCommit = new VirtualBatchedCompoundCommit(
                 fakeNode.shardId,
+                fakeNode.indexingStore.directory(),
                 "node-id",
                 primaryTerm,
                 commit.getGeneration(),
@@ -152,7 +163,7 @@ public class VirtualBatchedCompoundCommitTests extends ESTestCase {
                 randomIntBetween(0, fakeNode.sharedCacheService.getRegionSize())
             );
 
-            assertTrue(virtualBatchedCompoundCommit.appendCommit(commit, randomBoolean(), null));
+            assertTrue(virtualBatchedCompoundCommit.appendCommit(commit, randomBoolean(), LuceneSegmentsMetadata.EMPTY));
 
             virtualBatchedCompoundCommit.freeze();
 
@@ -213,6 +224,7 @@ public class VirtualBatchedCompoundCommitTests extends ESTestCase {
             long firstCommitGeneration = commits.get(0).getGeneration();
             var virtualBatchedCompoundCommit = new VirtualBatchedCompoundCommit(
                 fakeNode.shardId,
+                fakeNode.indexingStore.directory(),
                 "node-id",
                 primaryTerm,
                 firstCommitGeneration,
@@ -225,7 +237,7 @@ public class VirtualBatchedCompoundCommitTests extends ESTestCase {
             );
 
             for (StatelessCommitRef commit : commits) {
-                assertTrue(virtualBatchedCompoundCommit.appendCommit(commit, randomBoolean(), null));
+                assertTrue(virtualBatchedCompoundCommit.appendCommit(commit, randomBoolean(), LuceneSegmentsMetadata.EMPTY));
             }
 
             assertThat(closedCommitRefGenerations, is(empty()));
@@ -250,6 +262,7 @@ public class VirtualBatchedCompoundCommitTests extends ESTestCase {
             var commits = fakeNode.generateIndexCommits(randomIntBetween(1, 4), randomBoolean(), true, closedCommitRefGenerations::add);
             var virtualBatchedCompoundCommit = new VirtualBatchedCompoundCommit(
                 fakeNode.shardId,
+                fakeNode.indexingStore.directory(),
                 "node-id",
                 primaryTerm,
                 commits.get(0).getGeneration(),
@@ -261,7 +274,7 @@ public class VirtualBatchedCompoundCommitTests extends ESTestCase {
                 randomIntBetween(0, fakeNode.sharedCacheService.getRegionSize())
             );
             for (StatelessCommitRef statelessCommitRef : commits) {
-                assertTrue(virtualBatchedCompoundCommit.appendCommit(statelessCommitRef, randomBoolean(), null));
+                assertTrue(virtualBatchedCompoundCommit.appendCommit(statelessCommitRef, randomBoolean(), LuceneSegmentsMetadata.EMPTY));
             }
             virtualBatchedCompoundCommit.freeze();
 
@@ -349,6 +362,150 @@ public class VirtualBatchedCompoundCommitTests extends ESTestCase {
         }
     }
 
+    public void testRangedStreamsForUploadHaveTheBytesOfTheRange() throws Exception {
+        var primaryTerm = 1;
+        try (var fakeNode = createFakeNode(primaryTerm)) {
+            var commits = fakeNode.generateIndexCommits(randomIntBetween(1, 4), randomBoolean(), true, generation -> {});
+            var virtualBatchedCompoundCommit = new VirtualBatchedCompoundCommit(
+                fakeNode.shardId,
+                fakeNode.indexingStore.directory(),
+                "node-id",
+                primaryTerm,
+                commits.get(0).getGeneration(),
+                (fileName) -> {
+                    throw new AssertionError("Unexpected call");
+                },
+                ESTestCase::randomNonNegativeLong,
+                fakeNode.sharedCacheService.getRegionSize(),
+                randomIntBetween(0, fakeNode.sharedCacheService.getRegionSize())
+            );
+            for (StatelessCommitRef statelessCommitRef : commits) {
+                assertTrue(virtualBatchedCompoundCommit.appendCommit(statelessCommitRef, randomBoolean(), LuceneSegmentsMetadata.EMPTY));
+            }
+            virtualBatchedCompoundCommit.freeze();
+            final byte[] blob;
+            try (var frozenInputStream = virtualBatchedCompoundCommit.getFrozenInputStreamForUpload()) {
+                blob = frozenInputStream.readAllBytes();
+            }
+            assertThat((long) blob.length, equalTo(virtualBatchedCompoundCommit.getTotalSizeInBytes()));
+
+            // the ranges that start and end around the boundaries of the files and of the compound commits, which are the boundaries of the
+            // parts of a multipart upload, and random ones
+            record Range(int offset, int length) {}
+            final var ranges = new ArrayList<Range>();
+            ranges.add(new Range(0, blob.length));
+            ranges.add(new Range(0, 0));
+            ranges.add(new Range(blob.length, 0));
+            for (var commit : commits) {
+                for (String file : commit.getCommitFiles()) {
+                    final var location = virtualBatchedCompoundCommit.getBlobLocation(file);
+                    final int fileOffset = Math.toIntExact(location.offset());
+                    final int fileEnd = fileOffset + Math.toIntExact(location.fileLength());
+                    ranges.add(new Range(fileOffset, fileEnd - fileOffset));
+                    final int beforeFile = Math.max(0, fileOffset - 1);
+                    ranges.add(new Range(beforeFile, Math.min(blob.length - beforeFile, 2)));
+                    final int beforeEnd = Math.max(0, fileEnd - 1);
+                    ranges.add(new Range(beforeEnd, Math.min(blob.length - beforeEnd, 2)));
+                    final int afterStart = Math.min(blob.length, fileOffset + 1);
+                    ranges.add(new Range(afterStart, blob.length - afterStart));
+                }
+            }
+            for (int i = 0; i < 20; i++) {
+                final int offset = randomIntBetween(0, blob.length);
+                ranges.add(new Range(offset, randomIntBetween(0, blob.length - offset)));
+            }
+
+            for (var range : ranges) {
+                final var expected = Arrays.copyOfRange(blob, range.offset(), range.offset() + range.length());
+                try (
+                    var stream = randomBoolean()
+                        ? virtualBatchedCompoundCommit.openRangedStream(range.offset(), range.length())
+                        : virtualBatchedCompoundCommit.getFrozenInputStreamForUpload(range.offset(), range.length())
+                ) {
+                    assertThat(range.toString(), stream.readAllBytes(), equalTo(expected));
+                }
+            }
+
+            // a ranged stream can be reset to a mark, which opens its slice again
+            final int offset = randomIntBetween(0, blob.length - 1);
+            final int length = randomIntBetween(1, blob.length - offset);
+            try (var stream = virtualBatchedCompoundCommit.getFrozenInputStreamForUpload(offset, length)) {
+                assertTrue(stream.markSupported());
+                final int skipped = randomIntBetween(0, length);
+                stream.skipNBytes(skipped);
+                stream.mark(Integer.MAX_VALUE);
+                final var first = stream.readNBytes(randomIntBetween(0, length - skipped));
+                stream.reset();
+                assertThat(stream.readNBytes(first.length), equalTo(first));
+                assertThat(first, equalTo(Arrays.copyOfRange(blob, offset + skipped, offset + skipped + first.length)));
+            }
+        }
+    }
+
+    public void testUploadStreamHookSeesTheFilesThatAreOpenedAndTheResets() throws Exception {
+        var primaryTerm = 1;
+        try (var fakeNode = createFakeNode(primaryTerm)) {
+            var commits = fakeNode.generateIndexCommits(randomIntBetween(1, 4), randomBoolean(), true, generation -> {});
+            final var openedFiles = new CopyOnWriteArrayList<String>();
+            final var resets = new AtomicInteger();
+            var virtualBatchedCompoundCommit = new VirtualBatchedCompoundCommit(
+                fakeNode.shardId,
+                fakeNode.indexingStore.directory(),
+                "node-id",
+                primaryTerm,
+                commits.get(0).getGeneration(),
+                (fileName) -> {
+                    throw new AssertionError("Unexpected call");
+                },
+                ESTestCase::randomNonNegativeLong,
+                fakeNode.sharedCacheService.getRegionSize(),
+                randomIntBetween(0, fakeNode.sharedCacheService.getRegionSize()),
+                new VirtualBatchedCompoundCommit.UploadStreamHook() {
+                    @Override
+                    public InputStream openInternalFile(String filename, CheckedSupplier<InputStream, IOException> opener)
+                        throws IOException {
+                        openedFiles.add(filename);
+                        return opener.get();
+                    }
+
+                    @Override
+                    public void onReset() {
+                        resets.incrementAndGet();
+                    }
+                }
+            );
+            for (StatelessCommitRef statelessCommitRef : commits) {
+                assertTrue(virtualBatchedCompoundCommit.appendCommit(statelessCommitRef, randomBoolean(), LuceneSegmentsMetadata.EMPTY));
+            }
+            virtualBatchedCompoundCommit.freeze();
+            final long totalSize = virtualBatchedCompoundCommit.getTotalSizeInBytes();
+
+            try (var stream = virtualBatchedCompoundCommit.getFrozenInputStreamForUpload()) {
+                stream.readAllBytes();
+            }
+            final var openedByTheWholeStream = List.copyOf(openedFiles);
+            assertThat(openedByTheWholeStream, not(empty()));
+
+            // the stream of the whole blob as a range opens the same files
+            openedFiles.clear();
+            try (var stream = virtualBatchedCompoundCommit.getFrozenInputStreamForUpload(0, totalSize)) {
+                stream.readAllBytes();
+            }
+            assertThat(openedFiles, equalTo(openedByTheWholeStream));
+
+            try (var stream = virtualBatchedCompoundCommit.getFrozenInputStreamForUpload(0, totalSize)) {
+                stream.mark(Integer.MAX_VALUE);
+                stream.readNBytes(randomIntBetween(1, Math.toIntExact(totalSize)));
+                stream.reset();
+                assertThat(resets.get(), equalTo(1));
+                // a reset when nothing has been read since the mark counts too
+                stream.reset();
+                assertThat(resets.get(), equalTo(2));
+            }
+            virtualBatchedCompoundCommit.close();
+        }
+    }
+
     public void testGetVirtualBatchedCompoundCommitBytesByRangeWithConcurrentAppends() throws Exception {
         var primaryTerm = 1;
         try (var fakeNode = createFakeNode(primaryTerm)) {
@@ -356,6 +513,7 @@ public class VirtualBatchedCompoundCommitTests extends ESTestCase {
             var commits = fakeNode.generateIndexCommits(randomIntBetween(4, 20), randomBoolean(), true, closedCommitRefGenerations::add);
             var virtualBatchedCompoundCommit = new VirtualBatchedCompoundCommit(
                 fakeNode.shardId,
+                fakeNode.indexingStore.directory(),
                 "node-id",
                 primaryTerm,
                 commits.get(0).getGeneration(),
@@ -369,7 +527,7 @@ public class VirtualBatchedCompoundCommitTests extends ESTestCase {
 
             if (randomBoolean()) {
                 StatelessCommitRef firstCommit = commits.get(0);
-                assertTrue(virtualBatchedCompoundCommit.appendCommit(firstCommit, randomBoolean(), null));
+                assertTrue(virtualBatchedCompoundCommit.appendCommit(firstCommit, randomBoolean(), LuceneSegmentsMetadata.EMPTY));
                 commits.remove(0);
             }
 
@@ -378,7 +536,9 @@ public class VirtualBatchedCompoundCommitTests extends ESTestCase {
                 try {
                     for (StatelessCommitRef statelessCommitRef : commits) {
                         appendBlock.acquire(); // wait on the slow validator thread to reach the point that it calls getBytesByRange
-                        assertTrue(virtualBatchedCompoundCommit.appendCommit(statelessCommitRef, randomBoolean(), null));
+                        assertTrue(
+                            virtualBatchedCompoundCommit.appendCommit(statelessCommitRef, randomBoolean(), LuceneSegmentsMetadata.EMPTY)
+                        );
                     }
                 } catch (Exception e) {
                     assert false : "Unexpected exception: " + e.getMessage();
@@ -396,11 +556,11 @@ public class VirtualBatchedCompoundCommitTests extends ESTestCase {
                         var vbccInputStream = VirtualBatchedCompoundCommitTestUtils.getInputStreamForUpload(virtualBatchedCompoundCommit)
                     ) {
                         // At this point a commit is concurrently appended to this vbcc by `appendThread`.
-                        // Appending a commit first changes `internalDataReadersByOffset` and then advances `currentOffset`.
-                        // `vbcc#getInputStreamForUpload()` returns a stream that contains all files in `internalDataReadersByOffset`
-                        // but some of the files are not ready to be read at this point because `currentOffset` is not advanced yet.
-                        // Doing that causes an assertion failure in `getBytesByRange()`.
-                        // By clamping the commit to `getTotalSizeInBytes()` we ensure we only read files once they are fully appended.
+                        // Appending a commit appends its slices one by one, and `getTotalSizeInBytes()` grows with each slice that is
+                        // appended. `vbcc#getInputStreamForUpload()` returns a stream with the slices that are appended when it is
+                        // created, which can be only the first slices of the commit that is being appended.
+                        // By clamping the stream to `getTotalSizeInBytes()` we ensure we only read slices that are completely appended,
+                        // whether or not the commit they belong to is complete.
                         // Note that this is not a problem in production code since 1) commit appends and freeze/uploads are synchronized
                         // in the caller, 2) callers also clamp the vbcc stream using `getTotalSizeInBytes()`.
                         // This test is still valuable because we want to verify that concurrent appends do not impact
@@ -451,6 +611,7 @@ public class VirtualBatchedCompoundCommitTests extends ESTestCase {
             long firstCommitGeneration = commits.get(0).getGeneration();
             var virtualBatchedCompoundCommit = new VirtualBatchedCompoundCommit(
                 fakeNode.shardId,
+                fakeNode.indexingStore.directory(),
                 "node-id",
                 primaryTerm,
                 firstCommitGeneration,
@@ -463,7 +624,7 @@ public class VirtualBatchedCompoundCommitTests extends ESTestCase {
             );
 
             for (StatelessCommitRef commit : commits) {
-                assertTrue(virtualBatchedCompoundCommit.appendCommit(commit, randomBoolean(), null));
+                assertTrue(virtualBatchedCompoundCommit.appendCommit(commit, randomBoolean(), LuceneSegmentsMetadata.EMPTY));
             }
 
             try (BytesStreamOutput output = new BytesStreamOutput()) {
@@ -478,7 +639,7 @@ public class VirtualBatchedCompoundCommitTests extends ESTestCase {
             }
 
             final StatelessCommitRef newCommitRef = fakeNode.generateIndexCommits(1).get(0);
-            assertFalse(virtualBatchedCompoundCommit.appendCommit(newCommitRef, randomBoolean(), null));
+            assertFalse(virtualBatchedCompoundCommit.appendCommit(newCommitRef, randomBoolean(), LuceneSegmentsMetadata.EMPTY));
         }
     }
 
@@ -529,6 +690,43 @@ public class VirtualBatchedCompoundCommitTests extends ESTestCase {
     }
 
     /**
+     * A repository can open a part of the upload after the upload released its reference. A part opened while the commit was alive keeps
+     * the commit readable until the part is closed, and a part requested once the commit is fully closed fails with an exception.
+     */
+    public void testRangedStreamKeepsTheCommitAliveAndLateOpensFail() throws Exception {
+        var primaryTerm = 1;
+        try (var fakeNode = createFakeNode(primaryTerm)) {
+            var commits = fakeNode.generateIndexCommits(randomIntBetween(1, 3));
+            var vbcc = newVbcc(fakeNode, primaryTerm, commits);
+            boolean creatorReferenceReleased = false;
+            try {
+                assertTrue(vbcc.freeze());
+
+                final BytesReference wholeBytes;
+                try (var output = new BytesStreamOutput(); var uploadStream = vbcc.openStream()) {
+                    Streams.copy(uploadStream, output, false);
+                    wholeBytes = output.bytes();
+                }
+                final int offset = randomIntBetween(0, wholeBytes.length() - 1);
+                final int length = randomIntBetween(1, wholeBytes.length() - offset);
+
+                try (var rangedStream = vbcc.openRangedStream(offset, length)) {
+                    vbcc.close();
+                    creatorReferenceReleased = true;
+                    assertTrue("an open part must keep the commit referenced", vbcc.hasReferences());
+                    assertThat(new BytesArray(rangedStream.readAllBytes()), equalTo(wholeBytes.slice(offset, length)));
+                }
+                assertFalse("closing the last part must release the commit", vbcc.hasReferences());
+                expectThrows(AlreadyClosedException.class, () -> vbcc.openRangedStream(offset, length));
+            } finally {
+                if (creatorReferenceReleased == false) {
+                    vbcc.close();
+                }
+            }
+        }
+    }
+
+    /**
      * The commit references of a VBCC hold the store open. A shard that closed while the VBCC was waiting for the
      * search tier leaves them as the last holders, so closing them closes the directory. The pinned local files have to be released before
      * that, while the directory is still open. The directory goes away with the last commit reference.
@@ -556,6 +754,7 @@ public class VirtualBatchedCompoundCommitTests extends ESTestCase {
     private static VirtualBatchedCompoundCommit newVbcc(FakeStatelessNode fakeNode, long primaryTerm, List<StatelessCommitRef> commits) {
         var vbcc = new VirtualBatchedCompoundCommit(
             fakeNode.shardId,
+            fakeNode.indexingStore.directory(),
             "node-id",
             primaryTerm,
             commits.getFirst().getGeneration(),
@@ -567,7 +766,7 @@ public class VirtualBatchedCompoundCommitTests extends ESTestCase {
             randomIntBetween(0, fakeNode.sharedCacheService.getRegionSize())
         );
         for (StatelessCommitRef commit : commits) {
-            assertTrue(vbcc.appendCommit(commit, randomBoolean(), null));
+            assertTrue(vbcc.appendCommit(commit, randomBoolean(), LuceneSegmentsMetadata.EMPTY));
         }
         return vbcc;
     }
@@ -593,6 +792,7 @@ public class VirtualBatchedCompoundCommitTests extends ESTestCase {
             var commits = fakeNode.generateIndexCommits(numberOfNewCommits);
             var virtualBatchedCompoundCommit = new VirtualBatchedCompoundCommit(
                 fakeNode.shardId,
+                fakeNode.indexingStore.directory(),
                 "node-id",
                 primaryTerm,
                 commits.getFirst().getGeneration(),
@@ -605,7 +805,7 @@ public class VirtualBatchedCompoundCommitTests extends ESTestCase {
             );
 
             for (StatelessCommitRef commit : commits) {
-                assertTrue(virtualBatchedCompoundCommit.appendCommit(commit, true, null));
+                assertTrue(virtualBatchedCompoundCommit.appendCommit(commit, true, LuceneSegmentsMetadata.EMPTY));
             }
 
             var batchedCompoundCommitBlobs = new HashMap<String, BytesReference>();
@@ -676,6 +876,7 @@ public class VirtualBatchedCompoundCommitTests extends ESTestCase {
             var commits = fakeNode.generateIndexCommits(randomIntBetween(2, 4));
             var virtualBatchedCompoundCommit = new VirtualBatchedCompoundCommit(
                 fakeNode.shardId,
+                fakeNode.indexingStore.directory(),
                 "node-id",
                 primaryTerm,
                 commits.getFirst().getGeneration(),
@@ -687,7 +888,7 @@ public class VirtualBatchedCompoundCommitTests extends ESTestCase {
                 randomIntBetween(0, fakeNode.sharedCacheService.getRegionSize())
             );
             for (StatelessCommitRef statelessCommitRef : commits) {
-                assertTrue(virtualBatchedCompoundCommit.appendCommit(statelessCommitRef, randomBoolean(), null));
+                assertTrue(virtualBatchedCompoundCommit.appendCommit(statelessCommitRef, randomBoolean(), LuceneSegmentsMetadata.EMPTY));
             }
             virtualBatchedCompoundCommit.freeze();
 
@@ -750,6 +951,7 @@ public class VirtualBatchedCompoundCommitTests extends ESTestCase {
             var noDeletionsCommits = fakeNode.generateIndexCommits(randomIntBetween(2, 5), false, false, generation -> {});
             var noDeletionsVbcc = new VirtualBatchedCompoundCommit(
                 fakeNode.shardId,
+                fakeNode.indexingStore.directory(),
                 "node-id",
                 primaryTerm,
                 noDeletionsCommits.getFirst().getGeneration(),
@@ -761,7 +963,7 @@ public class VirtualBatchedCompoundCommitTests extends ESTestCase {
                 randomIntBetween(0, fakeNode.sharedCacheService.getRegionSize())
             );
             for (StatelessCommitRef statelessCommitRef : noDeletionsCommits) {
-                assertTrue(noDeletionsVbcc.appendCommit(statelessCommitRef, randomBoolean(), null));
+                assertTrue(noDeletionsVbcc.appendCommit(statelessCommitRef, randomBoolean(), LuceneSegmentsMetadata.EMPTY));
             }
 
             // Since there are no deletions and therefore no generational files, the sizes match.
@@ -778,6 +980,7 @@ public class VirtualBatchedCompoundCommitTests extends ESTestCase {
 
             var intermediaryVbcc = new VirtualBatchedCompoundCommit(
                 fakeNode.shardId,
+                fakeNode.indexingStore.directory(),
                 "node-id",
                 primaryTerm,
                 commitsWithDeletions.getFirst().getGeneration(),
@@ -787,7 +990,7 @@ public class VirtualBatchedCompoundCommitTests extends ESTestCase {
                 randomIntBetween(0, fakeNode.sharedCacheService.getRegionSize())
             );
             for (int i = 0; i < intoNewVbcc; i++) {
-                assertTrue(intermediaryVbcc.appendCommit(commitsWithDeletions.get(i), randomBoolean(), null));
+                assertTrue(intermediaryVbcc.appendCommit(commitsWithDeletions.get(i), randomBoolean(), LuceneSegmentsMetadata.EMPTY));
             }
 
             // Since there are no deletions and therefore no generational files, the sizes match.
@@ -795,6 +998,7 @@ public class VirtualBatchedCompoundCommitTests extends ESTestCase {
 
             var vbccWithCopiedGenerationalFiles = new VirtualBatchedCompoundCommit(
                 fakeNode.shardId,
+                fakeNode.indexingStore.directory(),
                 "node-id",
                 primaryTerm,
                 commitsWithDeletions.get(intoNewVbcc).getGeneration(),
@@ -804,7 +1008,9 @@ public class VirtualBatchedCompoundCommitTests extends ESTestCase {
                 randomIntBetween(0, fakeNode.sharedCacheService.getRegionSize())
             );
             for (int i = intoNewVbcc; i < commitsWithDeletions.size(); i++) {
-                assertTrue(vbccWithCopiedGenerationalFiles.appendCommit(commitsWithDeletions.get(i), randomBoolean(), null));
+                assertTrue(
+                    vbccWithCopiedGenerationalFiles.appendCommit(commitsWithDeletions.get(i), randomBoolean(), LuceneSegmentsMetadata.EMPTY)
+                );
             }
 
             // We don't always generate deletes so they can be equal.

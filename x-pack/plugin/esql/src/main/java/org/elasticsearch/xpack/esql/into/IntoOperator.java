@@ -19,7 +19,7 @@ import java.util.function.Function;
 /**
  * Operator for the {@code WRITE} phase of an {@code INTO} command.
  * Aligns incoming pages to the destination's column order, delegates them to an
- * {@link IntoPageWriter}, and emits one {@code [total, created]} row once all
+ * {@link IntoPageWriter}, and emits one {@link IntoStats} row once all
  * writes have settled.
  */
 public final class IntoOperator implements Operator {
@@ -49,7 +49,7 @@ public final class IntoOperator implements Operator {
 
     @Override
     public boolean needsInput() {
-        return inputFinished == false && writer.isBlocked().listener().isDone();
+        return inputFinished == false && writer.stopped() == false && writer.isBlocked().listener().isDone();
     }
 
     @Override
@@ -85,6 +85,11 @@ public final class IntoOperator implements Operator {
 
     @Override
     public Page getOutput() {
+        if (inputFinished == false && writer.stopped()) {
+            // An async STOP: the write ends here, without waiting for the rest of its input, which the driver closes once the
+            // statistics are out.
+            finish();
+        }
         if (writer.isFinished() == false) {
             return null;
         }

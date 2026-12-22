@@ -1,7 +1,7 @@
 {
   "open_point_in_time": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-open-point-in-time",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-open-point-in-time",
       "description": "Open a point in time"
     },
     "stability": "stable",
@@ -73,9 +73,7 @@
       },
       "_slice": {
         "type": "string",
-        "description": "Slice identifier for a slice-enabled index (`index.slice.enabled=true`); scopes the point in time to that slice. Defaults to `_all` (all slices) when omitted on slice-enabled indices.",
-        "visibility": "feature_flag",
-        "feature_flag": "es.slice_indexing_feature_flag_enabled"
+        "description": "Slice identifier for a slice-enabled index (`index.slice.enabled=true`); scopes the point in time to that slice. Required when any targeted index is slice-enabled."
       }
     },
     "body": {

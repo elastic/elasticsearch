@@ -74,6 +74,8 @@ public interface StorageObject {
      * <p>
      * The default is {@code newStream(0, READ_TO_END)}, so the whole-object read shares the open-ended code path
      * (and, through the decorator chain, its resilience). A provider may override this for a plain whole-object GET.
+     * Heap-backed objects may return {@link ByteRegionInputStream}; format readers that parse in place must
+     * test {@code instanceof} on that stream before wrapping it.
      */
     default InputStream newStream() throws IOException {
         return newStream(0, READ_TO_END);
@@ -237,7 +239,13 @@ public interface StorageObject {
      * <b>Implementation contract:</b> if the read fails, implementations must close the
      * {@link DirectReadBuffer} before calling {@code listener.onFailure()}. Callers that fan out
      * reads across multiple merged ranges rely on this invariant to avoid double-releasing buffers
-     * from the successfully-completed sibling ranges on the failure path.
+     * from the successfully-completed sibling ranges on the failure path. Ownership transfers to
+     * the caller only when {@code listener.onResponse()} returns normally; the default
+     * {@code readBytesAsync} and providers implementing their own async reads are responsible for
+     * closing the {@link DirectReadBuffer} on a failed handoff before propagating the failure
+     * (wrappers such as {@code RangeStorageObject}'s short-circuit EOF path do not cover failed
+     * handoffs). An {@link Error} is treated as fatal
+     * ({@code ElasticsearchUncaughtExceptionHandler}), so buffer cleanup is not guaranteed.
      *
      * @param position the starting byte position
      * @param length the number of bytes to read
@@ -267,6 +275,8 @@ public interface StorageObject {
         // listener permanently uncompleted.
         final DirectReadBuffer drb;
         boolean submitted = false;
+        // Safe without volatile: execute() throws only before task start or after running inline here.
+        boolean[] started = { false };
         try {
             drb = factory.allocateWritableWindow((int) length);
         } catch (Exception e) {
@@ -275,30 +285,38 @@ public interface StorageObject {
         }
         try {
             executor.execute(() -> {
+                started[0] = true;
+                boolean handedOff = false;
                 try {
-                    int read = Math.max(0, readBytes(position, drb.buffer()));
-                    drb.buffer().position(0).limit(read);
-                } catch (Exception e) {
-                    drb.close();
-                    listener.onFailure(e);
-                    return;
-                }
-                // Deliver outside the I/O catch so a throw from onResponse does not
-                // double-close drb or invoke listener.onFailure after listener.onResponse.
-                try {
-                    listener.onResponse(drb);
-                } catch (Exception e) {
                     try {
+                        int read = Math.max(0, readBytes(position, drb.buffer()));
+                        drb.buffer().position(0).limit(read);
+                    } catch (Exception e) {
+                        handedOff = true;
                         drb.close();
-                    } catch (Exception closeEx) {
-                        e.addSuppressed(closeEx);
+                        listener.onFailure(e);
+                        return;
+                    }
+                    // Deliver outside the I/O catch so a throw from onResponse does not
+                    // invoke listener.onFailure after listener.onResponse.
+                    listener.onResponse(drb);
+                    handedOff = true;
+                } catch (Exception e) {
+                    if (handedOff == false) {
+                        try {
+                            drb.close();
+                        } catch (Exception closeEx) {
+                            if (closeEx != e) {
+                                e.addSuppressed(closeEx);
+                            }
+                        }
                     }
                     throw e;
                 }
             });
             submitted = true;
         } finally {
-            if (submitted == false) {
+            if (submitted == false && started[0] == false) {
                 // Executor rejected (saturated queue, shutdown) — release the buffer eagerly so it
                 // does not stay charged against the breaker for the lifetime of the JVM.
                 drb.close();

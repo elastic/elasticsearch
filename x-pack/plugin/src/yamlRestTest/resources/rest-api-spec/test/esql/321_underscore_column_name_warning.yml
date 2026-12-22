@@ -1,0 +1,79 @@
+---
+setup:
+  - requires:
+      test_runner_features: [ capabilities, warnings ]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: [ ]
+          capabilities: [ warn_underscore_column_names ]
+        - method: GET
+          path: /_query/view
+          capabilities: [ view_index_abstraction ]
+      reason: Column names starting with _ warn on newer nodes only.
+
+  - do:
+      indices.create:
+        index: us_names
+        body:
+          mappings:
+            properties:
+              id:
+                type: integer
+
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - { "index": { "_index": "us_names", "_id": "1" } }
+          - { "id": 1 }
+
+---
+teardown:
+  - do:
+      esql.delete_view:
+        name: us_names_view
+        ignore: 404
+  - do:
+      indices.delete:
+        index: us_names
+        ignore_unavailable: true
+
+---
+'a query that defines a column starting with _ warns':
+  - do:
+      warnings:
+        - "Line 1:32: Column name [_x] starts with [_], which is reserved for internal columns"
+      esql.query:
+        body:
+          query: 'FROM us_names | KEEP id | EVAL _x = id + 1 | LIMIT 10'
+  - match: { columns.1.name: _x }
+  - match: { values.0: [ 1, 2 ] }
+
+---
+'a query that only refers to columns starting with _ does not warn':
+  # Unexpected warnings fail the test.
+  - do:
+      esql.query:
+        body:
+          query: 'FROM us_names METADATA _index | KEEP id, _index | SORT _index | LIMIT 10'
+  - match: { columns.1.name: _index }
+  - match: { values.0: [ 1, "us_names" ] }
+
+---
+'a view definition with a column starting with _ warns when the view is stored, not when it is queried':
+  - do:
+      warnings:
+        - "Line 1:32: Column name [_x] starts with [_], which is reserved for internal columns"
+      esql.put_view:
+        name: us_names_view
+        body:
+          query: 'FROM us_names | KEEP id | EVAL _x = id + 1'
+
+  # Unexpected warnings fail the test.
+  - do:
+      esql.query:
+        body:
+          query: 'FROM us_names_view | LIMIT 10'
+  - match: { columns.1.name: _x }
+  - match: { values.0: [ 1, 2 ] }

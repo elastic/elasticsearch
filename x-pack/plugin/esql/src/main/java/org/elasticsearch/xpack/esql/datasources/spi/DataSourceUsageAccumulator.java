@@ -87,8 +87,10 @@ public final class DataSourceUsageAccumulator {
     public static final int OP_UPDATED = 1;
     public static final int OP_DELETED = 2;
     public static final int OP_REJECTED = 3;
-    public static final int OP_COUNT = 4;
-    public static final List<String> OP_NAMES = List.of("created", "updated", "deleted", "rejected");
+    public static final int OP_OPENED = 4;
+    public static final int OP_CLOSED = 5;
+    public static final int OP_COUNT = 6;
+    public static final List<String> OP_NAMES = List.of("created", "updated", "deleted", "rejected", "opened", "closed");
 
     // ---- failure error-type vocabulary (queries.failures.by_error_type / discovery.failures.by_error_type) ----
 
@@ -102,6 +104,8 @@ public final class DataSourceUsageAccumulator {
     public static final String ERROR_TYPE_CIRCUIT_BREAKER = "circuit_breaker";
     public static final String ERROR_TYPE_TIMEOUT = "timeout";
     public static final String ERROR_TYPE_RESOURCE_LIMIT = "resource_limit";
+    /** The query named a dataset that an admin closed, or whose data source is closed. Not a query mistake, and not {@code other}. */
+    public static final String ERROR_TYPE_CLOSED = "closed";
     public static final String ERROR_TYPE_OTHER = "other";
     /** The closed set of failure categories. Anything else is a programming error, never a runtime value. */
     public static final List<String> ERROR_TYPE_NAMES = List.of(
@@ -115,6 +119,7 @@ public final class DataSourceUsageAccumulator {
         ERROR_TYPE_CIRCUIT_BREAKER,
         ERROR_TYPE_TIMEOUT,
         ERROR_TYPE_RESOURCE_LIMIT,
+        ERROR_TYPE_CLOSED,
         ERROR_TYPE_OTHER
     );
     public static final int ERROR_TYPE_COUNT = ERROR_TYPE_NAMES.size();
@@ -142,6 +147,24 @@ public final class DataSourceUsageAccumulator {
     public static final int CPU_SPLIT_DISCOVERY = 3;
     public static final int CPU_COMPONENT_COUNT = 4;
     public static final List<String> CPU_COMPONENT_NAMES = List.of("execution", "read", "planning", "split_discovery");
+
+    // ---- background cache warming vocabulary ----
+
+    public static final int WARMING_ENTRY_LISTING = 0;
+    public static final int WARMING_ENTRY_FOOTER_BYTES = 1;
+    public static final int WARMING_ENTRY_PARSED_FOOTER = 2;
+    public static final int WARMING_ENTRY_SCHEMA = 3;
+    public static final int WARMING_ENTRY_COUNT = 4;
+    public static final List<String> WARMING_ENTRY_NAMES = List.of("listing", "footer_bytes", "parsed_footer", "schema");
+
+    public static final int WARMING_ABORT_DISABLED = 0;
+    public static final int WARMING_ABORT_DATASET_CLOSED = 1;
+    public static final int WARMING_ABORT_BUDGET = 2;
+    public static final int WARMING_ABORT_BREAKER = 3;
+    public static final int WARMING_ABORT_TTL = 4;
+    public static final int WARMING_ABORT_ERROR = 5;
+    public static final int WARMING_ABORT_COUNT = 6;
+    public static final List<String> WARMING_ABORT_NAMES = List.of("disabled", "dataset_closed", "budget", "breaker", "ttl", "error");
 
     // ---- bucket definitions (10 buckets each, matching ThresholdBucketer conventions) ----
 
@@ -237,6 +260,14 @@ public final class DataSourceUsageAccumulator {
     private final LongAdder[][] configRejectedByReason = new LongAdder[KIND_COUNT][];
     /** All changes (any op, including rejected) by [kind][type ordinal]. */
     private final LongAdder[][] configChangesByType = new LongAdder[KIND_COUNT][];
+
+    // ---- background cache warming counters ----
+
+    private final LongAdder[] warmingEntries = adders(WARMING_ENTRY_COUNT);
+    private final LongAdder warmingBytesRead = new LongAdder();
+    private final LongAdder warmingRequests = new LongAdder();
+    private final LongAdder warmingDurationMs = new LongAdder();
+    private final LongAdder[] warmingAborted = adders(WARMING_ABORT_COUNT);
     {
         for (int k = 0; k < KIND_COUNT; k++) {
             configChanges[k] = adders(OP_COUNT);
@@ -253,7 +284,7 @@ public final class DataSourceUsageAccumulator {
     private final LongAdder[] queryTimeToFirstRow = adders(BUCKET_COUNT);
     private final LongAdder[] discoveryDuration = adders(BUCKET_COUNT);
     private final LongAdder[] discoveryFilesScanned = adders(BUCKET_COUNT);
-    private final LongAdder[] discoveryBytesScanned = adders(BUCKET_COUNT);
+    private final LongAdder[] discoveryBytesListed = adders(BUCKET_COUNT);
     private final LongAdder[] parseDuration = adders(BUCKET_COUNT);
     private final LongAdder[] parseSplitsScanned = adders(BUCKET_COUNT);
 
@@ -363,10 +394,14 @@ public final class DataSourceUsageAccumulator {
         bucketTime(queryTimeToFirstRow, Math.max(0L, millis));
     }
 
-    public void recordDiscovery(long durationMillis, long filesScanned, long bytesScanned) {
+    /**
+     * @param bytesListed total size of the files the listing found, before any pruning, projection or early stop: what
+     *                    discovery saw, not what a query read (that is {@link #recordBytes})
+     */
+    public void recordDiscovery(long durationMillis, long filesScanned, long bytesListed) {
         bucketTime(discoveryDuration, Math.max(0L, durationMillis));
         bucketCount(discoveryFilesScanned, Math.max(0L, filesScanned));
-        bucketCount(discoveryBytesScanned, Math.max(0L, bytesScanned));
+        bucketCount(discoveryBytesListed, Math.max(0L, bytesListed));
     }
 
     public void recordDiscoveryFailure() {
@@ -407,7 +442,7 @@ public final class DataSourceUsageAccumulator {
 
     /**
      * @param kind {@code datasources} or {@code datasets}
-     * @param op {@code created}, {@code updated}, {@code deleted}, or {@code rejected}
+     * @param op {@code created}, {@code updated}, {@code deleted}, {@code rejected}, {@code opened}, or {@code closed}
      */
     public void recordConfigChange(String kind, String op) {
         recordConfigChange(kind, op, Type.UNKNOWN, null);
@@ -415,7 +450,7 @@ public final class DataSourceUsageAccumulator {
 
     /**
      * @param kind   {@code datasources} or {@code datasets}
-     * @param op     {@code created}, {@code updated}, {@code deleted}, or {@code rejected}
+     * @param op     {@code created}, {@code updated}, {@code deleted}, {@code rejected}, {@code opened}, or {@code closed}
      * @param type   the storage / data-source type the change applies to
      * @param reason one of {@link #REJECT_REASON_NAMES}; only used when {@code op} is {@code rejected}, where {@code null}
      *               counts as {@code other} so the per-reason counters always sum to the {@code rejected} op counter
@@ -431,6 +466,30 @@ public final class DataSourceUsageAccumulator {
         if (ri >= 0) {
             configRejectedByReason[ki][ri].increment();
         }
+    }
+
+    public void recordWarmingEntry(int entryKindIndex, long count) {
+        checkWarmingEntryIndex(entryKindIndex);
+        if (count > 0L) {
+            warmingEntries[entryKindIndex].add(count);
+        }
+    }
+
+    public void recordWarmingRun(long bytesRead, long requests, long durationMs) {
+        if (bytesRead > 0L) {
+            warmingBytesRead.add(bytesRead);
+        }
+        if (requests > 0L) {
+            warmingRequests.add(requests);
+        }
+        if (durationMs > 0L) {
+            warmingDurationMs.add(durationMs);
+        }
+    }
+
+    public void recordWarmingAborted(int abortReasonIndex) {
+        checkWarmingAbortIndex(abortReasonIndex);
+        warmingAborted[abortReasonIndex].increment();
     }
 
     // ---- snapshot accessors (read by the stats/conversion layer) ----
@@ -461,6 +520,28 @@ public final class DataSourceUsageAccumulator {
 
     public long storageRetries() {
         return storageRetries.sum();
+    }
+
+    public long warmingEntries(int entryKindIndex) {
+        checkWarmingEntryIndex(entryKindIndex);
+        return warmingEntries[entryKindIndex].sum();
+    }
+
+    public long warmingBytesRead() {
+        return warmingBytesRead.sum();
+    }
+
+    public long warmingRequests() {
+        return warmingRequests.sum();
+    }
+
+    public long warmingDurationMs() {
+        return warmingDurationMs.sum();
+    }
+
+    public long warmingAborted(int abortReasonIndex) {
+        checkWarmingAbortIndex(abortReasonIndex);
+        return warmingAborted[abortReasonIndex].sum();
     }
 
     /** @param outcomeIndex one of the {@code OUTCOME_*} constants */
@@ -613,9 +694,9 @@ public final class DataSourceUsageAccumulator {
         return discoveryFilesScanned[bucket].sum();
     }
 
-    public long discoveryBytesScanned(int bucket) {
+    public long discoveryBytesListed(int bucket) {
         checkBucketIndex(bucket);
-        return discoveryBytesScanned[bucket].sum();
+        return discoveryBytesListed[bucket].sum();
     }
 
     public long parseDuration(int bucket) {
@@ -648,6 +729,8 @@ public final class DataSourceUsageAccumulator {
             case "updated" -> OP_UPDATED;
             case "deleted" -> OP_DELETED;
             case "rejected" -> OP_REJECTED;
+            case "opened" -> OP_OPENED;
+            case "closed" -> OP_CLOSED;
             default -> throw new IllegalArgumentException("unexpected op: " + op);
         };
     }
@@ -815,6 +898,22 @@ public final class DataSourceUsageAccumulator {
         if (idx < 0 || idx >= CPU_COMPONENT_COUNT) {
             throw new IllegalArgumentException(
                 "componentIndex out of range: " + idx + "; use CPU_* constants (0.." + (CPU_COMPONENT_COUNT - 1) + ")"
+            );
+        }
+    }
+
+    private static void checkWarmingEntryIndex(int idx) {
+        if (idx < 0 || idx >= WARMING_ENTRY_COUNT) {
+            throw new IllegalArgumentException(
+                "warmingEntryIndex out of range: " + idx + "; use WARMING_ENTRY_* constants (0.." + (WARMING_ENTRY_COUNT - 1) + ")"
+            );
+        }
+    }
+
+    private static void checkWarmingAbortIndex(int idx) {
+        if (idx < 0 || idx >= WARMING_ABORT_COUNT) {
+            throw new IllegalArgumentException(
+                "warmingAbortIndex out of range: " + idx + "; use WARMING_ABORT_* constants (0.." + (WARMING_ABORT_COUNT - 1) + ")"
             );
         }
     }

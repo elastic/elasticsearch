@@ -280,7 +280,7 @@ public abstract class RestEsqlTestCase extends ESRestTestCase {
 
     public void testGetAnswer() throws IOException {
         Map<String, Object> answer = runEsql(requestObjectBuilder().query("row a = 1, b = 2"));
-        assertEquals(15, answer.size());
+        assertEquals(19, answer.size());
         assertThat(((Integer) answer.get("took")).intValue(), greaterThanOrEqualTo(0));
         Map<String, String> colA = Map.of("name", "a", "type", "integer");
         Map<String, String> colB = Map.of("name", "b", "type", "integer");
@@ -296,6 +296,10 @@ public abstract class RestEsqlTestCase extends ESRestTestCase {
                 .entry("read_cpu_nanos", IntOrLongMatcher.isIntOrLong())
                 .entry("cpu_nanos", IntOrLongMatcher.isIntOrLong())
                 .entry("driver_nanos", IntOrLongMatcher.isIntOrLong())
+                .entry("search_load_nanos", IntOrLongMatcher.isIntOrLong())
+                .entry("search_cpu_nanos", IntOrLongMatcher.isIntOrLong())
+                .entry("search_waiting_nanos", IntOrLongMatcher.isIntOrLong())
+                .entry("search_peak_memory_bytes", IntOrLongMatcher.isIntOrLong())
                 .entry("columns", List.of(colA, colB))
                 .entry("values", List.of(List.of(1, 2)))
                 .entry("completion_time_in_millis", greaterThan(0L))
@@ -396,6 +400,45 @@ public abstract class RestEsqlTestCase extends ESRestTestCase {
         bulkLoadTestData(count);
         var builder = requestObjectBuilder().query(fromIndex() + " | keep keyword, integer | sort integer asc | limit 100");
         assertEquals(expectedTextBody("tsv", count, null), runEsqlAsTextWithFormat(builder, "tsv", null, mode));
+    }
+
+    // In the Java literals below, \t and \n are a real tab and newline, and \\ is a backslash. Each test gives the value and
+    // the field that csv and tsv write for it.
+
+    public void testTextFormatsTab() throws IOException {
+        assertTextFormatsWrite("x\ty", "x\ty", "x\\ty");
+    }
+
+    public void testTextFormatsNewline() throws IOException {
+        assertTextFormatsWrite("x\ny", "\"x\ny\"", "x\\ny");
+    }
+
+    public void testTextFormatsBackslash() throws IOException {
+        assertTextFormatsWrite("x\\y", "x\\y", "x\\\\y");
+    }
+
+    public void testTextFormatsBackslashBeforeT() throws IOException {
+        assertTextFormatsWrite("x\\ty", "x\\ty", "x\\\\ty");
+    }
+
+    public void testTextFormatsBackslashBeforeN() throws IOException {
+        assertTextFormatsWrite("x\\ny", "x\\ny", "x\\\\ny");
+    }
+
+    /**
+     * Writes a one-column row that holds {@code value} as {@code csv} and as {@code tsv}, and checks the field each wrote for
+     * it. {@code csv} quotes a field that holds a newline and writes everything else as it is. {@code tsv} keeps the row on a
+     * single line by writing a tab as {@code \t}, a newline as {@code \n} and a backslash as {@code \\}, so a backslash
+     * followed by {@code t} or {@code n} stays apart from a tab or a newline.
+     */
+    private void assertTextFormatsWrite(String value, String csv, String tsv) throws IOException {
+        String query = "row v = " + esqlStringLiteral(value) + " | limit 1";
+        assertEquals("v\r\n" + csv + "\r\n", runEsqlAsTextWithFormat(requestObjectBuilder().query(query), "csv", null, mode));
+        assertEquals("v\n" + tsv + "\n", runEsqlAsTextWithFormat(requestObjectBuilder().query(query), "tsv", null, mode));
+    }
+
+    private static String esqlStringLiteral(String value) {
+        return '"' + value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\t", "\\t").replace("\n", "\\n") + '"';
     }
 
     public void testCSVNoHeaderMode() throws IOException {

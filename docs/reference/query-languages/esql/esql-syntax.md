@@ -89,6 +89,12 @@ FROM index
 | EVAL my_count = `COUNT(``1.field``)`
 ```
 
+#### Names starting with `_` [esql-underscore-names]
+
+Column names that start with `_` are reserved for columns that {{esql}} provides itself. These include [metadata fields](/reference/query-languages/esql/esql-metadata-fields.md) such as `_index`, `_id`, and `_score`, and columns that commands add, such as the `_fork` column of [`FORK`](/reference/query-languages/esql/commands/fork.md). Avoid giving your own columns names that start with `_`. Such a column can clash with an internal column, either one that exists today or one that a later version adds. Fields in your indices whose names start with `_` can clash in the same way.
+
+Assigning to an internal column, as in `EVAL _score = ...`, doesn't update it. It defines a new column with that name after the existing ones, which replaces the internal column. Use a different name for your own value.
+
 #### Reserved keywords [esql-reserved-keywords]
 
 {{esql}} keywords are case-insensitive, so `in`, `IN`, and `In` are the same token.
@@ -116,14 +122,22 @@ FROM index
 | WHERE first_name == "Georgi"
 ```
 
-If the literal string itself contains quotes, these need to be escaped (`\"`). {{esql}} also supports the triple-quotes (`"""`) delimiter, for convenience:
+If the literal string itself contains quotes, these need to be escaped (`\"`). In a string delimited by single double quotes, the special characters CR, LF and TAB can be provided with the usual escaping: `\r`, `\n`, `\t`, respectively. Such a string cannot contain a raw line break.
+
+{{esql}} also supports the triple-quotes (`"""`) delimiter, for convenience:
 
 ```esql
 ROW name = """Indiana "Indy" Jones"""
 ```
 
-The special characters CR, LF and TAB can be provided with the usual escaping: `\r`, `\n`, `\t`, respectively.
+Triple-quoted strings are raw: backslashes are not interpreted as escapes, so `\n` stays a backslash followed by an `n`.
 
+{applies_to}`stack: ga 9.7+` {applies_to}`serverless: ga` They can span several lines, and the line breaks become part of the string. This is convenient for multi-line patterns, scripts or prompts.
+
+```esql
+ROW pattern = """first line
+second line"""
+```
 
 #### Numerical literals [esql-numeric-literals]
 

@@ -35,6 +35,76 @@
             }
           }
         },
+        "log": {
+          "properties": {
+            "file": {
+              "properties": {
+                "path": {
+                  "type": "keyword"
+                }
+              }
+            }
+          }
+        },
+        "process": {
+          "properties": {
+            "thread": {
+              "properties": {
+                "name": {
+                  "type": "keyword"
+                }
+              }
+            }
+          }
+        },
+        "service": {
+          "properties": {
+            "name": {
+              "type": "keyword"
+            }
+          }
+        },
+        "kibana": {
+          "properties": {
+            "object": {
+              "properties": {
+                "id": {
+                  "type": "keyword"
+                },
+                "type": {
+                  "type": "keyword"
+                }
+              }
+            },
+            "execution_context": {
+              "properties": {
+                "type": {
+                  "type": "keyword"
+                },
+                "name": {
+                  "type": "keyword"
+                },
+                "id": {
+                  "type": "keyword"
+                },
+                "leaf": {
+                  "properties": {
+                    "type": {
+                      "type": "keyword"
+                    },
+                    "name": {
+                      "type": "keyword"
+                    },
+                    "id": {
+                      "type": "keyword",
+                      "index": false
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
         "elasticsearch": {
           "properties": {
             "task": {
@@ -112,6 +182,33 @@
                     "profile": {
                       "dynamic": true,
                       "type": "object"
+                    },
+                    "datasets": {
+                      "type": "keyword",
+                      "ignore_above": 2048
+                    },
+                    "data_sources": {
+                      "type": "keyword",
+                      "ignore_above": 2048
+                    },
+                    "views": {
+                      "type": "keyword",
+                      "ignore_above": 2048
+                    },
+                    "view_settings": {
+                      "type": "flattened",
+                      "ignore_above": 256,
+                      "index": false
+                    },
+                    "time_range_filter": {
+                      "properties": {
+                        "from": {
+                          "type": "date"
+                        },
+                        "to": {
+                          "type": "date"
+                        }
+                      }
                     }
                   }
                 },
@@ -158,9 +255,25 @@
                   "preserve_leaf_arrays": "exact",
                   "ignore_above": 32765
                 },
-                "view_settings": {
-                  "type": "flattened",
-                  "ignore_above": 256
+                "resources": {
+                  "properties": {
+                    "cpu_ns": {
+                      "type": "long",
+                      "index": false
+                    },
+                    "load_ns": {
+                      "type": "long",
+                      "index": false
+                    },
+                    "peak_memory_bytes": {
+                      "type": "long",
+                      "index": false
+                    },
+                    "wait_ns": {
+                      "type": "long",
+                      "index": false
+                    }
+                  }
                 },
                 "result_count": {
                   "type": "long",
@@ -181,6 +294,10 @@
                       "index": false
                     }
                   }
+                },
+                "cancelled": {
+                  "type": "boolean",
+                  "index": false
                 },
                 "timed_out": {
                   "type": "boolean",

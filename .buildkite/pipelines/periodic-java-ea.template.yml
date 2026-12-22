@@ -1,5 +1,5 @@
 env:
-  JAVA_EA_VERSION: "${JAVA_EA_VERSION:-27}"
+  JAVA_EA_VERSION: "${JAVA_EA_VERSION:-next}"
   EXTRA_GRADLE_ARGS: "${EXTRA_GRADLE_ARGS:---continue}"
 
 steps:
@@ -37,6 +37,10 @@ steps:
               - checkPart4
               - checkPart5
               - checkPart6
+              - checkPart7
+              - checkPart8
+              - checkPart9
+              - checkPart10
               - checkRestCompat
         agents:
           provider: gcp
@@ -60,6 +64,10 @@ steps:
               - checkPart4
               - checkPart5
               - checkPart6
+              - checkPart7
+              - checkPart8
+              - checkPart9
+              - checkPart10
               - checkRestCompat
         agents:
           provider: gcp

@@ -1,0 +1,5 @@
+area: PromQL
+issues: []
+pr: 168662
+summary: Fix PromQL `timestamp()` over functions, aggregations and offset selectors
+type: bug

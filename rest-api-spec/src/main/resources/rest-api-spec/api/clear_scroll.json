@@ -1,7 +1,7 @@
 {
   "clear_scroll": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-clear-scroll",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-clear-scroll",
       "description": "Clear a scrolling search"
     },
     "stability": "stable",

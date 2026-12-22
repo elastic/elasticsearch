@@ -43,6 +43,7 @@ import org.elasticsearch.search.aggregations.AggregatorFactories;
 import org.elasticsearch.search.aggregations.bucket.terms.TermsAggregationBuilder;
 import org.elasticsearch.search.aggregations.metrics.MaxAggregationBuilder;
 import org.elasticsearch.search.aggregations.metrics.TopHitsAggregationBuilder;
+import org.elasticsearch.search.aggregations.support.FieldCardinalityResolver;
 import org.elasticsearch.search.collapse.CollapseBuilder;
 import org.elasticsearch.search.collapse.CollapseBuilderTests;
 import org.elasticsearch.search.fetch.subphase.FieldAndFormat;
@@ -85,7 +86,6 @@ import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiFunction;
 import java.util.function.Supplier;
-import java.util.function.ToLongFunction;
 
 import static java.util.Collections.emptyMap;
 import static org.hamcrest.CoreMatchers.containsString;
@@ -559,6 +559,24 @@ public class SearchSourceBuilderTests extends AbstractSearchTestCase {
         }
     }
 
+    public void testParseRescoreArrayWithNonObjectElements() throws IOException {
+        for (String rescore : List.of("[ 10, 20 ]", "[ [ 10 ] ]", "[ \"foo\", \"bar\" ]")) {
+            String restContent = Strings.format("""
+                {
+                    "query" : { "match_all": {} },
+                    "rescore": %s
+                }
+                """, rescore);
+            try (XContentParser parser = createParser(JsonXContent.jsonXContent, restContent)) {
+                ParsingException e = expectThrows(
+                    ParsingException.class,
+                    () -> new SearchSourceBuilder().parseXContent(parser, true, nf -> false)
+                );
+                assertThat(e.getMessage(), containsString("rescore"));
+            }
+        }
+    }
+
     public void testTimeoutWithUnits() throws IOException {
         final var timeout = randomTimeValue();
         final String query = Strings.format("""
@@ -925,11 +943,6 @@ public class SearchSourceBuilderTests extends AbstractSearchTestCase {
             """);
         assertSectionNotTracked(searchUsageHolder, """
             {
-              "collapse" : {}
-            }
-            """);
-        assertSectionNotTracked(searchUsageHolder, """
-            {
               "ext" : {}
             }
             """);
@@ -1196,7 +1209,7 @@ public class SearchSourceBuilderTests extends AbstractSearchTestCase {
             searchSourceBuilder.profile(false);
             return searchSourceBuilder;
         };
-        ToLongFunction<String> fieldCardinality = name -> -1;
+        FieldCardinalityResolver fieldCardinality = (name, limit) -> -1;
         {
             SearchSourceBuilder searchSourceBuilder = newSearchSourceBuilder.get();
             if (searchSourceBuilder.aggregations() == null) {

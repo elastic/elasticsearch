@@ -9,11 +9,10 @@ package org.elasticsearch.xpack.esql.parser;
 
 import org.elasticsearch.common.logging.LoggerMessageFormat;
 import org.elasticsearch.xpack.esql.VerificationException;
-import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
-import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
+import org.elasticsearch.xpack.esql.core.expression.UnresolvedMetadataAttributeExpression;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.LessThan;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.ChangePoint;
@@ -58,7 +57,6 @@ public class SubqueryTests extends AbstractStatementParserTests {
      *   \_UnresolvedRelation[]
      */
     public void testIndexPatternWithSubquery() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         var mainQueryIndexPattern = randomIndexPatterns();
         var subqueryIndexPattern = randomIndexPatterns();
         String query = LoggerMessageFormat.format(null, """
@@ -127,7 +125,6 @@ public class SubqueryTests extends AbstractStatementParserTests {
      *           \_UnresolvedRelation[lookup_index]
      */
     public void testSubqueryWithAllProcessingCommandsInMainquery() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         // remote cluster does not support COMPLETION or RERANK
         var mainQueryIndexPattern = randomIndexPatterns(without(CROSS_CLUSTER));
         var subqueryIndexPattern = randomIndexPatterns(without(CROSS_CLUSTER));
@@ -244,7 +241,6 @@ public class SubqueryTests extends AbstractStatementParserTests {
      *               \_UnresolvedRelation[lookup_index]
      */
     public void testWithSubqueryWithProcessingCommandsInSubquery() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         var mainQueryIndexPattern = randomIndexPatterns(without(CROSS_CLUSTER));
         var subqueryIndexPattern = randomIndexPatterns(without(CROSS_CLUSTER));
         var joinIndexPattern = "lookup_index";
@@ -316,7 +312,6 @@ public class SubqueryTests extends AbstractStatementParserTests {
      * Plan string is skipped as it is too long, and it should be the combination of the above two tests..
      */
     public void testSubqueryWithProcessingCommandsInSubqueryAndMainquery() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         var mainQueryIndexPattern = randomIndexPatterns(without(CROSS_CLUSTER));
         var subqueryIndexPattern = randomIndexPatterns(without(CROSS_CLUSTER));
         var joinIndexPattern = "lookup_index";
@@ -433,7 +428,6 @@ public class SubqueryTests extends AbstractStatementParserTests {
      * Verify there is no parsing error if the subquery ends with different modes.
      */
     public void testSubqueryEndsWithProcessingCommandsInDifferentMode() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         List<String> processingCommandInDifferentMode = List.of(
             "INLINE STATS max_e = MAX(e) BY f",  // inline mode, expression mode
             "DISSECT g \"%{b} %{c}\"",  // expression mode
@@ -477,7 +471,6 @@ public class SubqueryTests extends AbstractStatementParserTests {
      *   \_UnresolvedRelation[]
      */
     public void testSubqueryOnly() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         var subqueryIndexPattern1 = randomIndexPatterns();
         var subqueryIndexPattern2 = randomIndexPatterns();
         var subqueryIndexPattern3 = randomIndexPatterns();
@@ -524,7 +517,6 @@ public class SubqueryTests extends AbstractStatementParserTests {
      *                   \_UnresolvedRelation[]
      */
     public void testSubqueryOnlyWithProcessingCommandInMainquery() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         var subqueryIndexPattern = randomIndexPatterns();
         String query = LoggerMessageFormat.format(null, """
              FROM (FROM {})
@@ -575,7 +567,6 @@ public class SubqueryTests extends AbstractStatementParserTests {
      *                   \_UnresolvedRelation[]
      */
     public void testSubqueryOnlyWithProcessingCommandsInSubquery() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         var subqueryIndexPattern = randomIndexPatterns();
         String query = LoggerMessageFormat.format(null, """
              FROM (FROM {}
@@ -658,7 +649,6 @@ public class SubqueryTests extends AbstractStatementParserTests {
      *                                       \_UnresolvedRelation[]
      */
     public void testSubqueryOnlyWithProcessingCommandsInSubqueryAndMainquery() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         var subqueryIndexPattern = randomIndexPatterns();
         String query = LoggerMessageFormat.format(null, """
              FROM (FROM {}
@@ -723,7 +713,6 @@ public class SubqueryTests extends AbstractStatementParserTests {
      *   \_UnresolvedRelation[]
      */
     public void testMultipleMixedIndexPatternsAndSubqueries() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         var indexPattern1 = randomIndexPatterns();
         var indexPattern2 = randomIndexPatterns();
         var indexPattern3 = randomIndexPatterns();
@@ -823,7 +812,6 @@ public class SubqueryTests extends AbstractStatementParserTests {
      *                 \_UnresolvedRelation[lookup_index]
      */
     public void testMultipleSubqueriesWithProcessingCommands() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         var mainIndexPattern1 = randomIndexPatterns();
         var mainIndexPattern2 = randomIndexPatterns();
         var subqueryIndexPattern1 = randomIndexPatterns();
@@ -918,7 +906,6 @@ public class SubqueryTests extends AbstractStatementParserTests {
      *           \_UnresolvedRelation[]
      */
     public void testSimpleNestedSubquery() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         var indexPattern1 = randomIndexPatterns();
         var indexPattern2 = randomIndexPatterns();
         var indexPattern3 = randomIndexPatterns();
@@ -976,7 +963,6 @@ public class SubqueryTests extends AbstractStatementParserTests {
      *                   \_UnresolvedRelation[]
      */
     public void testNestedSubqueryWithProcessingCommands() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         var indexPattern1 = randomIndexPatterns();
         var indexPattern2 = randomIndexPatterns();
         var indexPattern3 = randomIndexPatterns();
@@ -1032,7 +1018,6 @@ public class SubqueryTests extends AbstractStatementParserTests {
      *               \_UnresolvedRelation[]
      */
     public void testSubqueriesWithMetadada() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         var indexPattern1 = randomIndexPatterns();
         var indexPattern2 = randomIndexPatterns();
         var indexPattern3 = randomIndexPatterns();
@@ -1045,7 +1030,7 @@ public class SubqueryTests extends AbstractStatementParserTests {
         Aggregate aggregate = as(plan, Aggregate.class);
         UnresolvedMetadata outerUnresolvedMetadata = as(aggregate.child(), UnresolvedMetadata.class);
         assertEquals(1, outerUnresolvedMetadata.metadataFields().size());
-        assertEquals("_index", as(outerUnresolvedMetadata.metadataFields().get(0), MetadataAttribute.class).name());
+        assertEquals("_index", as(outerUnresolvedMetadata.metadataFields().get(0), UnresolvedMetadataAttributeExpression.class).pattern());
         UnionAll unionAll = as(outerUnresolvedMetadata.child(), UnionAll.class);
         List<LogicalPlan> children = unionAll.children();
         assertEquals(2, children.size());
@@ -1054,14 +1039,14 @@ public class SubqueryTests extends AbstractStatementParserTests {
         assertEquals(unquoteIndexPattern(indexPattern1), mainRelation.indexPattern().indexPattern());
         List<NamedExpression> metadata = mainRelation.metadataFields();
         assertEquals(1, metadata.size());
-        MetadataAttribute metadataAttribute = as(metadata.get(0), MetadataAttribute.class);
-        assertEquals("_index", metadataAttribute.name());
+        UnresolvedMetadataAttributeExpression metadataAttribute = as(metadata.get(0), UnresolvedMetadataAttributeExpression.class);
+        assertEquals("_index", metadataAttribute.pattern());
         // subquery1
         Subquery subquery = as(children.get(1), Subquery.class);
         Filter filter = as(subquery.plan(), Filter.class);
         UnresolvedMetadata innerUnresolvedMetadata = as(filter.child(), UnresolvedMetadata.class);
         assertEquals(1, innerUnresolvedMetadata.metadataFields().size());
-        assertEquals("_score", as(innerUnresolvedMetadata.metadataFields().get(0), MetadataAttribute.class).name());
+        assertEquals("_score", as(innerUnresolvedMetadata.metadataFields().get(0), UnresolvedMetadataAttributeExpression.class).pattern());
         unionAll = as(innerUnresolvedMetadata.child(), UnionAll.class);
         children = unionAll.children();
         assertEquals(2, children.size());
@@ -1069,8 +1054,8 @@ public class SubqueryTests extends AbstractStatementParserTests {
         assertEquals(unquoteIndexPattern(indexPattern2), subqueryRelation.indexPattern().indexPattern());
         metadata = subqueryRelation.metadataFields();
         assertEquals(1, metadata.size());
-        metadataAttribute = as(metadata.get(0), MetadataAttribute.class);
-        assertEquals("_score", metadataAttribute.name());
+        metadataAttribute = as(metadata.get(0), UnresolvedMetadataAttributeExpression.class);
+        assertEquals("_score", metadataAttribute.pattern());
         // subquery2
         subquery = as(children.get(1), Subquery.class);
         subqueryRelation = as(subquery.plan(), UnresolvedRelation.class);
@@ -1088,7 +1073,6 @@ public class SubqueryTests extends AbstractStatementParserTests {
      *       \_UnresolvedRelation[]
      */
     public void testSubqueryWithRemoteCluster() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         var mainRemoteIndexPattern = randomIndexPatterns(CROSS_CLUSTER);
         var mainIndexPattern = randomIndexPatterns(without(CROSS_CLUSTER));
         var combinedMainIndexPattern = unquoteIndexPattern(mainRemoteIndexPattern) + "," + unquoteIndexPattern(mainIndexPattern);
@@ -1118,7 +1102,6 @@ public class SubqueryTests extends AbstractStatementParserTests {
     }
 
     public void testTimeSeriesWithSubquery() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         var mainIndexPattern = randomIndexPatterns();
         var subqueryIndexPattern = randomIndexPatterns();
         String query = LoggerMessageFormat.format(null, """

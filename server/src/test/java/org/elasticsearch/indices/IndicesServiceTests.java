@@ -15,7 +15,6 @@ import org.apache.lucene.store.AlreadyClosedException;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.admin.indices.stats.CommonStatsFlags;
 import org.elasticsearch.action.admin.indices.stats.IndexShardStats;
-import org.elasticsearch.action.support.ActionTestUtils;
 import org.elasticsearch.action.support.ActiveShardCount;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.cluster.ClusterName;
@@ -55,6 +54,7 @@ import org.elasticsearch.index.IndexService;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.IndexVersions;
+import org.elasticsearch.index.analysis.AnalysisRegistry;
 import org.elasticsearch.index.engine.Engine;
 import org.elasticsearch.index.engine.EngineConfig;
 import org.elasticsearch.index.engine.EngineFactory;
@@ -124,6 +124,7 @@ import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.emptyArray;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasToString;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
@@ -403,7 +404,7 @@ public class IndicesServiceTests extends ESSingleNodeTestCase {
             indicesService.canDeleteShardContent(shardId, test.getIndexSettings()),
             ShardDeletionCheckResult.STILL_ALLOCATED
         );
-        test.removeShard(0, "boom", EsExecutors.DIRECT_EXECUTOR_SERVICE, ActionTestUtils.assertNoFailureListener(v -> {}));
+        test.removeShard(0, "boom", EsExecutors.DIRECT_EXECUTOR_SERVICE, () -> {});
         assertEquals(
             "shard is removed",
             indicesService.canDeleteShardContent(shardId, test.getIndexSettings()),
@@ -472,7 +473,7 @@ public class IndicesServiceTests extends ESSingleNodeTestCase {
         assertFalse(hasShardPredicate.test(missingShard));
 
         final PlainActionFuture<Void> shardRemoved = new PlainActionFuture<>();
-        test.removeShard(0, "boom", EsExecutors.DIRECT_EXECUTOR_SERVICE, shardRemoved);
+        test.removeShard(0, "boom", EsExecutors.DIRECT_EXECUTOR_SERVICE, () -> shardRemoved.onResponse(null));
         shardRemoved.actionGet();
         assertFalse(hasShardPredicate.test(openShard));
     }
@@ -1246,7 +1247,12 @@ public class IndicesServiceTests extends ESSingleNodeTestCase {
 
             final var store = closedShard.store();
             final PlainActionFuture<Void> shardRemoved = new PlainActionFuture<>();
-            closedIndexService.removeShard(0, "close before recovery starts", EsExecutors.DIRECT_EXECUTOR_SERVICE, shardRemoved);
+            closedIndexService.removeShard(
+                0,
+                "close before recovery starts",
+                EsExecutors.DIRECT_EXECUTOR_SERVICE,
+                () -> shardRemoved.onResponse(null)
+            );
             shardRemoved.actionGet();
             assertThat(closedShard.state(), equalTo(IndexShardState.CLOSED));
             assertFalse(store.hasReferences());
@@ -1303,5 +1309,29 @@ public class IndicesServiceTests extends ESSingleNodeTestCase {
 
     private IndexRemovalReason randomReason() {
         return randomFrom(IndexRemovalReason.values());
+    }
+
+    /** A closed index has no mapper service and so no analyzers; the leak check must skip it. */
+    public void testLeakedAnalyzerReferencesSkipsClosedIndex() throws Exception {
+        createIndex("test");
+        assertAcked(indicesAdmin().prepareClose("test"));
+        ensureGreen("test");
+        assertNull(getIndicesService().indexServiceSafe(resolveIndex("test")).mapperService());
+        assertNoLeakedAnalyzerReferences();
+    }
+
+    /** A validation {@link MapperService} counts as a leak until it is closed. */
+    public void testLeakedAnalyzerReferencesCountsUnclosedMapperService() throws Exception {
+        assumeTrue("references are only held when analyzers are shared", AnalysisRegistry.SHARED_ANALYZERS_FEATURE_FLAG.isEnabled());
+        IndicesService indicesService = getIndicesService();
+        IndexService indexService = createIndex("test");
+        assertNoLeakedAnalyzerReferences();
+        MapperService mapperService = indicesService.createIndexMapperServiceForValidation(indexService.getMetadata());
+        try {
+            assertBusy(() -> assertThat(indicesService.leakedAnalyzerReferences().orElse(0), greaterThan(0L)));
+        } finally {
+            mapperService.close();
+        }
+        assertNoLeakedAnalyzerReferences();
     }
 }

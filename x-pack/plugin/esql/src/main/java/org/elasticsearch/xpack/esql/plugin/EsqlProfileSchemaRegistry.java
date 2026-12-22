@@ -15,6 +15,7 @@ import org.elasticsearch.compute.operator.AbstractPageMappingOperator;
 import org.elasticsearch.compute.operator.AbstractPageMappingToIteratorOperator;
 import org.elasticsearch.compute.operator.AggregationOperator;
 import org.elasticsearch.compute.operator.AsyncOperator;
+import org.elasticsearch.compute.operator.EvalOperator;
 import org.elasticsearch.compute.operator.GroupedLimitOperator;
 import org.elasticsearch.compute.operator.HashAggregationOperator;
 import org.elasticsearch.compute.operator.LimitOperator;
@@ -25,7 +26,6 @@ import org.elasticsearch.compute.operator.Operator;
 import org.elasticsearch.compute.operator.ParallelHashAggregationOperator;
 import org.elasticsearch.compute.operator.ProfileSchema;
 import org.elasticsearch.compute.operator.SampleOperator;
-import org.elasticsearch.compute.operator.StreamingPageOperator;
 import org.elasticsearch.compute.operator.TsInfoOperator;
 import org.elasticsearch.compute.operator.exchange.ExchangeSinkOperator;
 import org.elasticsearch.compute.operator.exchange.ExchangeSourceOperator;
@@ -39,7 +39,9 @@ import org.elasticsearch.xpack.esql.datasources.ExternalFieldExtractOperator;
 import org.elasticsearch.xpack.esql.enrich.EnrichLookupOperator;
 import org.elasticsearch.xpack.esql.enrich.LookupFromIndexOperator;
 import org.elasticsearch.xpack.esql.enrich.StreamingLookupFromIndexOperator;
+import org.elasticsearch.xpack.esql.eql.EqlSourceOperatorStatus;
 import org.elasticsearch.xpack.esql.fetch.FetchOperator;
+import org.elasticsearch.xpack.esql.streaming.StreamingPageOperator;
 
 import java.util.List;
 
@@ -84,7 +86,8 @@ public final class EsqlProfileSchemaRegistry {
             variant(MetricsInfoOperator.Status.ENTRY, MetricsInfoOperator.Status.PROFILE_SCHEMA),
             variant(TsInfoOperator.Status.ENTRY, TsInfoOperator.Status.PROFILE_SCHEMA),
             variant(LinearScoreEvalOperator.Status.ENTRY, LinearScoreEvalOperator.Status.PROFILE_SCHEMA),
-            variant(MMROperator.Status.ENTRY, MMROperator.Status.PROFILE_SCHEMA)
+            variant(MMROperator.Status.ENTRY, MMROperator.Status.PROFILE_SCHEMA),
+            variant(EqlSourceOperatorStatus.ENTRY, EqlSourceOperatorStatus.PROFILE_SCHEMA)
         );
     }
 
@@ -95,6 +98,11 @@ public final class EsqlProfileSchemaRegistry {
                 Operator.Status.ExtraStatus.class,
                 ParallelHashAggregationOperator.PartitioningStatus.ENTRY,
                 ParallelHashAggregationOperator.PartitioningStatus.PROFILE_SCHEMA
+            ),
+            ProfileSchema.Variant.fromEntry(
+                Operator.Status.ExtraStatus.class,
+                EvalOperator.PerEvaluatorStatus.ENTRY,
+                EvalOperator.PerEvaluatorStatus.PROFILE_SCHEMA
             )
         );
     }

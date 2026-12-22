@@ -21,12 +21,15 @@ import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.xpack.esql.action.PlanningCpuTracker;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.BudgetedStorageProvider;
 import org.elasticsearch.xpack.esql.datasources.ColumnStatTypeSupport;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.StorageEntry;
+import org.elasticsearch.xpack.esql.datasources.StorageRetryCancellation;
 import org.elasticsearch.xpack.esql.datasources.cache.SourceStatsContribution.Provenance;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalFailures;
+import org.elasticsearch.xpack.esql.datasources.spi.ExternalPlanningIo;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceStatistics;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
@@ -53,6 +56,7 @@ import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.LongFunction;
 import java.util.function.LongSupplier;
+import java.util.function.Predicate;
 
 /**
  * Coordinator-only, in-memory cache service for external source metadata. Maintains five independent caches, one per kind of fact:
@@ -198,14 +202,23 @@ public class ExternalSourceCacheService implements Closeable {
     private final LongAdder statsAggregateIncomplete = new LongAdder();
     private final LongAdder schemaFanOutRefused = new LongAdder();
     private final LongSupplier clockNanos;
+    private final boolean expireCompleteListingsOnClock;
     private final long listingTtlNanos;
+    @Nullable
+    private volatile Consumer<Boolean> enabledChangeObserver;
 
     public ExternalSourceCacheService(Settings settings) {
-        this(settings, System::nanoTime);
+        this(settings, System::nanoTime, false);
     }
 
     ExternalSourceCacheService(Settings settings, LongSupplier clockNanos) {
+        this(settings, clockNanos, false);
+    }
+
+    /** Creates a cache service driven by the supplied nanosecond clock (intended for deterministic tests). */
+    public ExternalSourceCacheService(Settings settings, LongSupplier clockNanos, boolean expireCompleteListingsOnClock) {
         this.clockNanos = Objects.requireNonNull(clockNanos);
+        this.expireCompleteListingsOnClock = expireCompleteListingsOnClock;
         ByteSizeValue totalBudget = ExternalSourceCacheSettings.CACHE_SIZE.get(settings);
         this.maxTotalBytes = totalBudget.getBytes();
         this.enabled = ExternalSourceCacheSettings.CACHE_ENABLED.get(settings);
@@ -276,8 +289,12 @@ public class ExternalSourceCacheService implements Closeable {
         this.listingInFlightCache = new InFlightCache<>(
             listingStore,
             k -> listingPartitionOf(datasetId(k)),
-            PlanningCpuTracker::inheritMeteredCpu,
-            key -> {},
+            ExternalSourceCacheService::inheritFollowerContext,
+            (key, admitted) -> {
+                if (admitted) {
+                    CacheInsertionObserver.recordListingInserted();
+                }
+            },
             () -> enabled,
             v -> v instanceof CompleteListingEntry complete && isListingExpired(complete) == false,
             this::isCacheEntryExpired
@@ -300,6 +317,47 @@ public class ExternalSourceCacheService implements Closeable {
             FILE_METADATA_CACHE_MAX_ENTRIES,
             listingTtl
         );
+    }
+
+    private static <T> ActionListener<T> inheritFollowerContext(ActionListener<T> listener) {
+        ExternalPlanningIo callerIo = ExternalPlanningIo.current();
+        CacheInsertionObserver callerObserver = CacheInsertionObserver.current();
+        BooleanSupplier callerCancelled = StorageRetryCancellation.current();
+        List<Releasable> callerHooks = StorageRetryCancellation.currentCancelHooks();
+        ActionListener<T> wrapped = BudgetedStorageProvider.inheritGate(PlanningCpuTracker.inheritMeteredCpu(listener));
+        return new ActionListener<>() {
+            @Override
+            public void onResponse(T response) {
+                try (
+                    Releasable ignoredIo = ExternalPlanningIo.activate(callerIo);
+                    Releasable ignoredObserver = CacheInsertionObserver.activate(callerObserver)
+                ) {
+                    StorageRetryCancellation.runWithCancellation(
+                        callerCancelled,
+                        () -> StorageRetryCancellation.callWithCancelHooks(callerHooks, () -> {
+                            wrapped.onResponse(response);
+                            return null;
+                        })
+                    );
+                }
+            }
+
+            @Override
+            public void onFailure(Exception e) {
+                try (
+                    Releasable ignoredIo = ExternalPlanningIo.activate(callerIo);
+                    Releasable ignoredObserver = CacheInsertionObserver.activate(callerObserver)
+                ) {
+                    StorageRetryCancellation.runWithCancellation(
+                        callerCancelled,
+                        () -> StorageRetryCancellation.callWithCancelHooks(callerHooks, () -> {
+                            wrapped.onFailure(e);
+                            return null;
+                        })
+                    );
+                }
+            }
+        };
     }
 
     /**
@@ -409,9 +467,24 @@ public class ExternalSourceCacheService implements Closeable {
         putSchemaIfWithinCeiling(key, entry);
     }
 
-    /** Byte budget of the per-file schema cache (one fifth of the external cache, as before the split). */
+    /** Byte budget of the per-file schema cache (one fifth of the external cache, as before the split), or {@code 0} when disabled. */
     public long schemaBudget() {
-        return schemaStore.budgetBytes();
+        return enabled ? schemaStore.budgetBytes() : 0L;
+    }
+
+    /** Current retained byte weight of the listing cache, or {@code 0} when disabled. */
+    public long listingWeightBytes() {
+        return enabled ? listingStore.weightBytes() : 0L;
+    }
+
+    /** Byte budget of the listing cache, or {@code 0} when disabled. */
+    public long listingBudgetBytes() {
+        return enabled ? listingStore.budgetBytes() : 0L;
+    }
+
+    /** Current retained byte weight of the per-file schema cache, or {@code 0} when disabled. */
+    public long schemaWeightBytes() {
+        return enabled ? schemaStore.weightBytes() : 0L;
     }
 
     /**
@@ -424,7 +497,15 @@ public class ExternalSourceCacheService implements Closeable {
      * ceiling; correct-or-miss (re-scan) is required instead.
      */
     private void putSchemaIfWithinCeiling(SchemaCacheKey key, SchemaCacheEntry entry) {
-        schemaStore.putIfWithinCeiling(key, entry);
+        Cache.PutResult result = schemaStore.putIfWithinCeilingWithResult(key, entry);
+        if (result.wasAbsent() && result.retained()) {
+            CacheInsertionObserver.recordSchemaInserted();
+        }
+    }
+
+    /** Test-only: registers a callback fired right after a follower attaches to an in-flight listing load. */
+    public void setOnListingWaiterSubscribedForTests(@Nullable Consumer<ListingCacheKey> hook) {
+        listingInFlightCache.setOnAsyncWaiterSubscribedForTests(hook);
     }
 
     /**
@@ -607,7 +688,7 @@ public class ExternalSourceCacheService implements Closeable {
         if (enabled == false) {
             return loader.load(key);
         }
-        return ((CompleteListingEntry) listingInFlightCache.getOrLoadSync(key, k -> new OrdinaryListingEntry(loader.load(k)), cancelled))
+        return ((CompleteListingEntry) listingInFlightCache.getOrLoadSync(key, k -> newCompleteListingEntry(loader.load(k)), cancelled))
             .fileList();
     }
 
@@ -626,9 +707,16 @@ public class ExternalSourceCacheService implements Closeable {
         }
         listingInFlightCache.getOrLoad(
             key,
-            c -> compute.accept(c.map(OrdinaryListingEntry::new)),
+            c -> compute.accept(c.map(this::newCompleteListingEntry)),
             listener.safeMap(e -> ((CompleteListingEntry) e).fileList())
         );
+    }
+
+    private CompleteListingEntry newCompleteListingEntry(FileList fileList) {
+        if (expireCompleteListingsOnClock && listingTtlNanos > 0L) {
+            return new ExpiringListingEntry(fileList, clockNanos.getAsLong() + listingTtlNanos);
+        }
+        return new OrdinaryListingEntry(fileList);
     }
 
     public long captureListingGeneration(ListingCacheKey key) {
@@ -647,7 +735,7 @@ public class ExternalSourceCacheService implements Closeable {
      */
     public void publishListingIfAbsent(ListingCacheKey key, FileList listing, long expectedGeneration) {
         if (enabled) {
-            listingInFlightCache.offerIfIdle(key, new OrdinaryListingEntry(listing), expectedGeneration);
+            listingInFlightCache.offerIfIdle(key, newCompleteListingEntry(listing), expectedGeneration);
         }
     }
 
@@ -671,12 +759,14 @@ public class ExternalSourceCacheService implements Closeable {
             || withinListingAdmissionCaps(entries.size(), listedSoFar, maxDiscoveredFiles, maxListedObjects) == false) {
             return false;
         }
-        CompleteListingEntry entry = new OrdinaryListingEntry(compactor.apply(entries));
+        CompleteListingEntry entry = newCompleteListingEntry(compactor.apply(entries));
         return entry.estimatedBytes() <= listingStore.maxEntryBytes() && listingInFlightCache.offerIfIdle(key, entry, expectedGeneration);
     }
 
-    /** Returns {@code key}'s cached listing if completed and unexpired, or {@code null} without stats or waiting on its sampled future;
-     * a concurrent {@code Cache.put} replacing a sync load in the same segment still holds that segment's write lock. */
+    /**
+     * Returns {@code key}'s cached listing if completed and unexpired, or {@code null} without stats or waiting on its sampled future;
+     * a concurrent {@code Cache.put} replacing a sync load in the same segment still holds that segment's write lock.
+     */
     @Nullable
     public FileList getListingIfPresent(ListingCacheKey key) {
         if (enabled == false) {
@@ -685,6 +775,29 @@ public class ExternalSourceCacheService implements Closeable {
         return listingStore.cache().getIfCompleted(key) instanceof CompleteListingEntry entry && isListingExpired(entry) == false
             ? entry.fileList()
             : null;
+    }
+
+    /**
+     * Returns {@code key}'s completed, unexpired listing if present and accepted by {@code accept},
+     * touching LRU and recording a cache hit only when the exact validated entry is still resident.
+     * Returns {@code null} on miss, expiry, rejection, concurrent replacement/invalidation, or
+     * disabled cache without waiting on in-flight loads.
+     */
+    @Nullable
+    public FileList getListingIfMatching(ListingCacheKey key, Predicate<FileList> accept) {
+        if (enabled == false) {
+            return null;
+        }
+        if (listingStore.cache().getIfCompleted(key) instanceof CompleteListingEntry entry && isListingExpired(entry) == false) {
+            FileList fileList = entry.fileList();
+            if (accept.test(fileList)
+                && isListingExpired(entry) == false
+                && listingStore.get(key) == entry
+                && isListingExpired(entry) == false) {
+                return fileList;
+            }
+        }
+        return null;
     }
 
     private boolean isListingExpired(CompleteListingEntry entry) {
@@ -2378,14 +2491,27 @@ public class ExternalSourceCacheService implements Closeable {
         statisticsStore.putIfWithinCeiling(key, new StatisticsRecord(merged));
     }
 
+    public void setEnabledChangeObserver(@Nullable Consumer<Boolean> observer) {
+        this.enabledChangeObserver = observer;
+    }
+
     public void setEnabled(boolean enabled) {
+        boolean changed = false;
         if (enabled == false && this.enabled) {
             this.enabled = false;
             clearAll();
             logger.info("External source cache disabled and cleared");
+            changed = true;
         } else if (enabled && this.enabled == false) {
             this.enabled = true;
             logger.info("External source cache re-enabled");
+            changed = true;
+        }
+        if (changed) {
+            Consumer<Boolean> observer = enabledChangeObserver;
+            if (observer != null) {
+                observer.accept(enabled);
+            }
         }
     }
 

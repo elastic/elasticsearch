@@ -5,8 +5,8 @@ setup:
         - method: POST
           path: /_query
           parameters: []
-          capabilities: [nested_expand]
-      reason: "NESTED_EXPAND needs the nested feature flag"
+          capabilities: [nested_expand, nested_collection_column]
+      reason: "NESTED_EXPAND needs the nested feature flag, and reads an index's collection only where every node has the nested type"
   - do:
       indices.create:
         index: nested_expand

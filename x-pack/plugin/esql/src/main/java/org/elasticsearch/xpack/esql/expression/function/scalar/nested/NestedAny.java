@@ -48,8 +48,6 @@ public final class NestedAny extends Function implements OptionalArgument {
         .unaryVariadic(NestedAny::new)
         .capabilities("partial_pushdown", "three_valued")
         .capabilities("full_text")
-        // Refuse a full-text search of a non-string child that a shard holds as a key of a flattened field.
-        .capabilities("refuses_converted_flattened_key")
         .name("nested_any");
 
     @FunctionInfo(

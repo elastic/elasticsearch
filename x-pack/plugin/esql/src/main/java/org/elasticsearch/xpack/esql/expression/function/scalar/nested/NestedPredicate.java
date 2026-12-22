@@ -20,7 +20,7 @@ import org.elasticsearch.compute.lucene.query.LuceneQueryExpressionEvaluator;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.mapper.AbstractScriptFieldType;
-import org.elasticsearch.index.mapper.flattened.FlattenedFieldMapper;
+import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
@@ -40,6 +40,7 @@ import org.elasticsearch.xpack.esql.planner.EsPhysicalOperationProviders;
 import org.elasticsearch.xpack.esql.planner.Layout;
 import org.elasticsearch.xpack.esql.planner.PlannerSettings;
 import org.elasticsearch.xpack.esql.session.Configuration;
+import org.elasticsearch.xpack.esql.stats.SearchContextStats;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -225,22 +226,8 @@ public final class NestedPredicate extends AbstractNestedPredicate {
         };
     }
 
-    /**
-     * A full-text function of the body runs its query on the child documents, which a runtime field under the nested path is not
-     * computed for: it is computed from the parent document. Searching one is refused rather than matching nothing. Analysis refuses
-     * the runtime fields it resolves, so this refuses one that a shard defines after the query is planned.
-     * <p>
-     * A shard that holds a child as a key of a {@code flattened} field indexes its text, which the children read converted to the
-     * child's type. Searching the text of a child that is not a string would match values the converted child does not hold, so it
-     * is refused.
-     */
     private void checkSearchesIndexedChildren(IndexedByShardId<? extends EsPhysicalOperationProviders.ShardContext> shards) {
-        checkSearchesIndexedChildren("NESTED_ANY", body(), shards);
-        body().forEachDown(SingleFieldFullTextFunction.class, function -> {
-            if (function.field() instanceof FieldAttribute child && DataType.isString(child.dataType()) == false) {
-                checkNotAKey(shards, function, child);
-            }
-        });
+        checkSearchesIndexedChildren("NESTED_ANY", path(), body(), shards);
     }
 
     /** The error for a search the child documents cannot serve, named after the {@code command} that expands them. */
@@ -250,49 +237,57 @@ public final class NestedPredicate extends AbstractNestedPredicate {
         );
     }
 
+    /**
+     * A full-text function of {@code body} runs its query on the child documents of the nested field {@code path}, which a runtime
+     * field under the path is not computed for: it is computed from the parent document. Searching one is refused rather than
+     * matching nothing. Analysis refuses the runtime fields it resolves, so this refuses one that a shard defines after the query
+     * is planned.
+     * <p>
+     * A shard with children must also hold the child as the type of its column, as {@link SearchContextStats#dataType} reads it. A
+     * shard that holds a {@code long} child as a {@code keyword}, say as a key of a {@code flattened} field, indexes text that the
+     * children read converted, so a search of that text would match values the column does not hold. A string column searches any
+     * string field with the field's own analysis, as it does outside a nested field.
+     */
     static void checkSearchesIndexedChildren(
         String command,
+        String path,
         Expression body,
         IndexedByShardId<? extends EsPhysicalOperationProviders.ShardContext> shards
     ) {
         body.forEachDown(SingleFieldFullTextFunction.class, function -> {
             if (function.field() instanceof FieldAttribute child) {
+                String field = child.fieldName().string();
                 for (EsPhysicalOperationProviders.ShardContext shard : shards.iterable()) {
-                    if (shard.fieldType(child.fieldName().string()) instanceof AbstractScriptFieldType) {
+                    MappedFieldType fieldType = shard.fieldType(field);
+                    if (fieldType instanceof AbstractScriptFieldType) {
                         throw cannotSearch(
                             command,
                             function,
-                            child.fieldName().string(),
+                            field,
                             Strings.format("it is a runtime field in [%s]", shard.shardIdentifier())
                         );
+                    }
+                    if (fieldType != null
+                        && shard instanceof EsPhysicalOperationProviders.DefaultShardContext context
+                        && context.executionContext().nestedLookup().getNestedMappers().containsKey(path)) {
+                        DataType held = SearchContextStats.dataType(fieldType);
+                        if (held != child.dataType() && (DataType.isString(held) && DataType.isString(child.dataType())) == false) {
+                            throw cannotSearch(
+                                command,
+                                function,
+                                field,
+                                Strings.format(
+                                    "it is a [%s] field in [%s] rather than [%s]",
+                                    held.typeName(),
+                                    shard.shardIdentifier(),
+                                    child.dataType().typeName()
+                                )
+                            );
+                        }
                     }
                 }
             }
         });
-    }
-
-    private void checkNotAKey(
-        IndexedByShardId<? extends EsPhysicalOperationProviders.ShardContext> shards,
-        SingleFieldFullTextFunction function,
-        FieldAttribute child
-    ) {
-        String field = child.fieldName().string();
-        for (EsPhysicalOperationProviders.ShardContext shard : shards.iterable()) {
-            if (shard instanceof EsPhysicalOperationProviders.DefaultShardContext context
-                && context.executionContext().nestedLookup().getNestedMappers().containsKey(path())
-                && shard.fieldType(field) instanceof FlattenedFieldMapper.KeyedFlattenedFieldType) {
-                throw cannotSearch(
-                    "NESTED_ANY",
-                    function,
-                    field,
-                    Strings.format(
-                        "it is a key of a flattened field in [%s], which holds text rather than [%s] values",
-                        shard.shardIdentifier(),
-                        child.dataType().typeName()
-                    )
-                );
-            }
-        }
     }
 
     /**

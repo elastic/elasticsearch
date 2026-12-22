@@ -420,7 +420,7 @@ setup:
         - method: POST
           path: /_query
           parameters: []
-          capabilities: [fn_nested_any_refuses_converted_flattened_key, flattened_keys]
+          capabilities: [nested_searches_child_of_column_type, flattened_keys]
       reason: "NESTED_ANY searching a converted key of a flattened field"
   - do:
       indices.create:
@@ -469,7 +469,7 @@ setup:
         allow_partial_results: false
         body:
           query: 'FROM nested_any_key_* | WHERE NESTED_ANY(MATCH(items.attrs.score, "not-a-number")) | KEEP id'
-  - match: { error.reason: "/(?s).*NESTED_ANY\\scannot\\ssearch\\s\\[items\\.attrs\\.score\\]\\swith\\s\\[MATCH\\]:\\sit\\sis\\sa\\skey\\sof\\sa\\sflattened\\sfield.*/" }
+  - match: { error.reason: "/(?s).*NESTED_ANY\\scannot\\ssearch\\s\\[items\\.attrs\\.score\\]\\swith\\s\\[MATCH\\]:\\sit\\sis\\sa\\s\\[keyword\\]\\sfield\\sin\\s\\[nested_any_key_flattened.*\\]\\srather\\sthan\\s\\[long\\].*/" }
   - do:
       allowed_warnings_regex:
         - "No limit defined, adding default limit of \\[.*\\]"

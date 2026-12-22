@@ -2152,6 +2152,70 @@ setup:
   - match: { values.2: ["not-a-number"] }
 
 ---
+"A search of a child searches a key of a flattened field only where the key is the type of the column":
+  - requires:
+      test_runner_features: [capabilities]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [nested_searches_child_of_column_type, flattened_keys]
+      reason: "Expanded children are searched only where a shard holds them as the type of their column"
+  - do:
+      indices.create:
+        index: ne_label_keyword
+        body:
+          settings:
+            number_of_shards: 1
+          mappings:
+            properties:
+              items:
+                type: nested
+                properties:
+                  attrs:
+                    properties:
+                      label:
+                        type: keyword
+                      score:
+                        type: long
+  - do:
+      indices.create:
+        index: ne_label_flattened
+        body:
+          settings:
+            number_of_shards: 1
+          mappings:
+            properties:
+              items:
+                type: nested
+                properties:
+                  attrs:
+                    type: flattened
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - { "index": { "_index": "ne_label_keyword", "_id": "1" } }
+          - { "items": [ { "attrs": { "label": "red", "score": 7 } }, { "attrs": { "label": "blue", "score": 8 } } ] }
+          - { "index": { "_index": "ne_label_flattened", "_id": "1" } }
+          - { "items": [ { "attrs": { "label": "red", "score": "not-a-number" } }, { "attrs": { "label": "green" } } ] }
+  - match: { errors: false }
+  - do:
+      esql.query:
+        body:
+          query: 'FROM ne_label_* METADATA _index | NESTED_EXPAND items | WHERE MATCH(items.attrs.label, "red") | KEEP _index, items.attrs.label | SORT _index | LIMIT 10'
+  - length: { values: 2 }
+  - match: { values.0: ["ne_label_flattened", "red"] }
+  - match: { values.1: ["ne_label_keyword", "red"] }
+  - do:
+      catch: bad_request
+      esql.query:
+        allow_partial_results: false
+        body:
+          query: 'FROM ne_label_* | NESTED_EXPAND items | WHERE MATCH(items.attrs.score, "not-a-number") | KEEP items.attrs.score | LIMIT 10'
+  - match: { error.reason: "/(?s).*NESTED_EXPAND\\scannot\\ssearch\\s\\[items\\.attrs\\.score\\]\\swith\\s\\[MATCH\\]:\\sit\\sis\\sa\\s\\[keyword\\]\\sfield\\sin\\s\\[ne_label_flattened.*\\]\\srather\\sthan\\s\\[long\\].*/" }
+
+---
 "An object in one index and a leaf of the same name in another give a column each":
   - do:
       indices.create:

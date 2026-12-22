@@ -356,10 +356,36 @@ public class NestedPredicateTests extends ESTestCase {
         assertRefusedOnShard(
             predicate,
             FLATTENED_ATTRS_MAPPING,
-            shard -> "NESTED_ANY cannot search [items.attrs.score] with [MATCH]: it is a key of a flattened field in ["
-                + shard
-                + "], which holds text rather than [long] values"
+            shard -> anotherTypeRefusal("items.attrs.score", "keyword", shard, "long")
         );
+    }
+
+    public void testSearchingAChildMappedWithAnotherTypeOnTheShardIsRefused() throws IOException {
+        NestedPredicate predicate = analyzedPredicate("FROM ne_attrs | WHERE NESTED_ANY(MATCH(items.attrs.score, \"x\")) | LIMIT 10");
+        // The shard maps the planned long child as a keyword, as it does when the mapping changes after the query is planned.
+        assertRefusedOnShard(predicate, """
+            { "_doc": { "properties": { "items": { "type": "nested", "properties": {
+              "attrs": { "properties": { "score": { "type": "keyword" } } } } } } } }
+            """, shard -> anotherTypeRefusal("items.attrs.score", "keyword", shard, "long"));
+    }
+
+    public void testSearchingATextChildMappedAsAKeywordOnTheShardIsAllowed() throws IOException {
+        NestedPredicate predicate = analyzedPredicate("FROM ne_text | WHERE NESTED_ANY(MATCH(items.note, \"a\")) | LIMIT 10");
+        withShard("""
+            { "_doc": { "properties": { "items": { "type": "nested", "properties": { "note": { "type": "keyword" } } } } } }
+            """, shard -> assertThat(predicate.toEvaluator(toEvaluator(new IndexedByShardIdFromSingleton<>(shard))), is(notNullValue())));
+    }
+
+    private static String anotherTypeRefusal(String field, String shardType, String shard, String columnType) {
+        return "NESTED_ANY cannot search ["
+            + field
+            + "] with [MATCH]: it is a ["
+            + shardType
+            + "] field in ["
+            + shard
+            + "] rather than ["
+            + columnType
+            + "]";
     }
 
     public void testSearchingAChildThatIsAFlattenedKeyOfAKeywordColumnOnTheShardIsAllowed() throws IOException {

@@ -201,9 +201,7 @@ public class NestedAnyFullTextIT extends AbstractEsqlIntegTestCase {
     }
 
     private static String flattenedKeyRefusal(String function) {
-        return "NESTED_ANY cannot search [items.attrs.score] with ["
-            + function
-            + "]: it is a key of a flattened field in [scores_flattened:";
+        return "NESTED_ANY cannot search [items.attrs.score] with [" + function + "]: it is a [keyword] field in [scores_flattened:";
     }
 
     public void testMatchOnAFlattenedKeyOfAKeywordColumnSearchesIt() {

@@ -10,12 +10,17 @@ package org.elasticsearch.xpack.esql.action;
 import org.elasticsearch.ElasticsearchSecurityException;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.index.IndexRequestBuilder;
+import org.elasticsearch.action.search.SearchTransportService;
 import org.elasticsearch.action.search.TransportSearchShardsAction;
 import org.elasticsearch.client.internal.Client;
+import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.util.concurrent.AbstractRunnable;
+import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.search.SearchService;
 import org.elasticsearch.test.transport.MockTransportService;
+import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.plugin.ComputeService;
@@ -32,6 +37,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 
 /**
  * A query that reads a remote cluster in more than one execution reads it through one snapshot.
@@ -50,6 +56,14 @@ public class CrossClusterQuerySnapshotIT extends AbstractCrossClusterTestCase {
         List<Class<? extends Plugin>> plugins = new ArrayList<>(super.nodePlugins(clusterAlias));
         plugins.add(MockTransportService.TestPlugin.class);
         return plugins;
+    }
+
+    /**
+     * The reaper checks every 100ms, so a reader that isn't renewed goes away within a test.
+     */
+    @Override
+    protected Settings nodeSettings() {
+        return Settings.builder().put(super.nodeSettings()).put(SearchService.KEEPALIVE_INTERVAL_SETTING.getKey(), "100ms").build();
     }
 
     /**
@@ -97,6 +111,49 @@ public class CrossClusterQuerySnapshotIT extends AbstractCrossClusterTestCase {
             clearRules(REMOTE_CLUSTER_1);
         }
         assertThat(executions.get(), equalTo(2));
+        assertNoSnapshotLeft();
+    }
+
+    /**
+     * The second execution on a remote cluster starts after the snapshot's readers there would have expired three times over.
+     * It still reads them, because the query renews them while it runs.
+     */
+    public void testRenewsTheSnapshotOfARemoteClusterWhileItRuns() {
+        TimeValue keepAlive = TimeValue.timeValueSeconds(2);
+        // the coordinator's cluster sets the keep-alive of every reader, also the remote ones
+        Settings caps = Settings.builder()
+            // the default can't be above the max
+            .put(SearchService.DEFAULT_KEEPALIVE_SETTING.getKey(), "1s")
+            .put(SearchService.MAX_KEEPALIVE_SETTING.getKey(), keepAlive)
+            .build();
+        updateClusterSettings(LOCAL_CLUSTER, caps);
+        AtomicInteger renewals = countRenewals(REMOTE_CLUSTER_1);
+        AtomicInteger executions = holdSecondExecution(REMOTE_CLUSTER_1, TimeValue.timeValueMillis(3 * keepAlive.millis()));
+        try {
+            EsqlQueryRequest request = EsqlQueryRequest.syncEsqlQueryRequest(
+                "FROM " + REMOTE_CLUSTER_1 + ":" + INDEX + " | INLINE STATS c = COUNT(*) | STATS rows = COUNT(*), c = MAX(c)"
+            ).includeCCSMetadata(true);
+            try (var response = runQuery(request)) {
+                // the remote cluster may be skipped, so a reader that expired there makes the result partial
+                assertFalse("the remote readers were still there", response.isPartial());
+                assertThat(EsqlTestUtils.getValuesList(response).getFirst(), equalTo(List.of((long) DOCS, (long) DOCS)));
+                assertThat(
+                    response.getExecutionInfo().getCluster(REMOTE_CLUSTER_1).getStatus(),
+                    equalTo(EsqlExecutionInfo.Cluster.Status.SUCCESSFUL)
+                );
+            }
+        } finally {
+            clearRules(REMOTE_CLUSTER_1);
+            updateClusterSettings(
+                LOCAL_CLUSTER,
+                Settings.builder()
+                    .putNull(SearchService.DEFAULT_KEEPALIVE_SETTING.getKey())
+                    .putNull(SearchService.MAX_KEEPALIVE_SETTING.getKey())
+                    .build()
+            );
+        }
+        assertThat(executions.get(), equalTo(2));
+        assertThat("renewed while the second execution waited", renewals.get(), greaterThanOrEqualTo(2));
         assertNoSnapshotLeft();
     }
 
@@ -183,6 +240,65 @@ public class CrossClusterQuerySnapshotIT extends AbstractCrossClusterTestCase {
             );
         }
         return requests;
+    }
+
+    /**
+     * Holds the second execution's data node request on {@code cluster} for {@code delay}, then hands it on, without blocking a
+     * thread meanwhile.
+     */
+    private AtomicInteger holdSecondExecution(String cluster, TimeValue delay) {
+        AtomicInteger requests = new AtomicInteger();
+        for (TransportService transportService : cluster(cluster).getInstances(TransportService.class)) {
+            ThreadPool threadPool = transportService.getThreadPool();
+            ((MockTransportService) transportService).addRequestHandlingBehavior(
+                ComputeService.DATA_ACTION_NAME,
+                (handler, request, channel, task) -> {
+                    if (requests.incrementAndGet() != 2) {
+                        handler.messageReceived(request, channel, task);
+                        return;
+                    }
+                    // on the executor that handles the request without the hold
+                    threadPool.schedule(new AbstractRunnable() {
+                        @Override
+                        protected void doRun() throws Exception {
+                            handler.messageReceived(request, channel, task);
+                        }
+
+                        @Override
+                        public void onFailure(Exception e) {
+                            channel.sendResponse(e);
+                        }
+                    }, delay, threadPool.executor(ThreadPool.Names.SEARCH));
+                }
+            );
+        }
+        return requests;
+    }
+
+    /**
+     * Counts the requests that renew readers on the nodes of {@code cluster}, one per node and renewal.
+     */
+    private AtomicInteger countRenewals(String cluster) {
+        AtomicInteger renewals = new AtomicInteger();
+        for (TransportService transportService : cluster(cluster).getInstances(TransportService.class)) {
+            ((MockTransportService) transportService).addRequestHandlingBehavior(
+                SearchTransportService.RENEW_CONTEXTS_ACTION_NAME,
+                (handler, request, channel, task) -> {
+                    renewals.incrementAndGet();
+                    handler.messageReceived(request, channel, task);
+                }
+            );
+        }
+        return renewals;
+    }
+
+    private void updateClusterSettings(String cluster, Settings settings) {
+        assertAcked(
+            client(cluster).admin()
+                .cluster()
+                .prepareUpdateSettings(TEST_REQUEST_TIMEOUT, TEST_REQUEST_TIMEOUT)
+                .setPersistentSettings(settings)
+        );
     }
 
     private void clearRules(String cluster) {

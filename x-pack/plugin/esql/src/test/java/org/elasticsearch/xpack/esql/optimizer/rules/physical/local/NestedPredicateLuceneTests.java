@@ -227,6 +227,13 @@ public class NestedPredicateLuceneTests extends ESTestCase {
         assertThat(translation.unknown(), is(nullValue()));
     }
 
+    public void testAComparisonOfAChildFieldWithAChildFieldDoesNotTranslate() {
+        NestedPredicate predicate = predicate("items.qty > items.qty");
+
+        assertThat(PushNestedPredicateToSource.translate(predicate, CHILDREN, singleValued(predicate)), is(nullValue()));
+        assertThat(PushNestedPredicateToSource.push(predicate, true, CHILDREN, singleValued(predicate)), is(nullValue()));
+    }
+
     public void testADisjunctionOnSingleValuedChildrenHasNoQueryForItsUnknownChildren() {
         NestedPredicate predicate = predicate(EQUALS_A_OR_B);
 

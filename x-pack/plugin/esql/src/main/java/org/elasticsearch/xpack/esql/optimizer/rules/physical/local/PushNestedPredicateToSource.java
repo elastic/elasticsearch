@@ -17,12 +17,10 @@ import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.xpack.esql.capabilities.TranslationAware.FinishedTranslatable;
 import org.elasticsearch.xpack.esql.capabilities.TranslationAware.Translatable;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
-import org.elasticsearch.xpack.esql.core.querydsl.query.BoolQuery;
 import org.elasticsearch.xpack.esql.core.querydsl.query.ExistsQuery;
 import org.elasticsearch.xpack.esql.core.querydsl.query.MatchAll;
 import org.elasticsearch.xpack.esql.core.querydsl.query.NestedQuery;
@@ -168,37 +166,22 @@ public final class PushNestedPredicateToSource extends PhysicalOptimizerRules.Pa
 
     /**
      * The nested query for the parents with a child the predicate is {@code null} for, or {@code null} when Lucene cannot find
-     * those children. It can when the body compares child fields with constants, which is {@code null} only for a child without
-     * one of the fields or with several values of one, and no child on these shards has several values of a field: then a child is
-     * {@code null} exactly when it lacks one of the fields. {@code pushed} are the conjuncts of an exact translation, over the
-     * child fields as {@link NestedPredicate#childConjuncts} names them.
+     * those children. It can when the body compares a child field with a constant, the only comparison that translates, which is
+     * {@code null} only for a child without the field or with several values of it, and no child on these shards has several
+     * values of it: then a child is {@code null} exactly when it lacks the field. {@code pushed} are the conjuncts of an exact
+     * translation, over the child fields as {@link NestedPredicate#childConjuncts} names them.
      */
     @Nullable
     private static QueryBuilder unknownChildren(NestedPredicate predicate, List<Expression> pushed, SearchStats stats) {
-        boolean comparesFieldsAndConstants = pushed.size() == 1
+        if (pushed.size() == 1
             && pushed.getFirst() instanceof EsqlBinaryComparison comparison
-            && isFieldOrConstant(comparison.left())
-            && isFieldOrConstant(comparison.right());
-        if (comparesFieldsAndConstants == false) {
-            return null;
+            && comparison.left() instanceof FieldAttribute field
+            && comparison.right() instanceof Literal
+            && stats.nestedFieldIsSingleValued(field.fieldName())) {
+            Query missing = new NotQuery(predicate.source(), new ExistsQuery(predicate.source(), field.fieldName().string()));
+            return new NestedQuery(predicate.source(), predicate.path(), missing, ScoreMode.None).toQueryBuilder();
         }
-        List<Query> missing = new ArrayList<>();
-        for (Attribute attribute : pushed.getFirst().references()) {
-            FieldAttribute.FieldName name = ((FieldAttribute) attribute).fieldName();
-            if (stats.nestedFieldIsSingleValued(name) == false) {
-                return null;
-            }
-            missing.add(new NotQuery(predicate.source(), new ExistsQuery(predicate.source(), name.string())));
-        }
-        Query child = missing.size() == 1 ? missing.getFirst() : new BoolQuery(predicate.source(), false, missing);
-        return new NestedQuery(predicate.source(), predicate.path(), child, ScoreMode.None).toQueryBuilder();
-    }
-
-    private static boolean isFieldOrConstant(Expression operand) {
-        if (operand instanceof Literal literal) {
-            return literal.value() != null && literal.value() instanceof List<?> == false;
-        }
-        return operand instanceof FieldAttribute;
+        return null;
     }
 
     /** The scan below row-preserving steps, if a filter there keeps the same rows; not once a limit is pushed into it. */

@@ -607,13 +607,17 @@ public class NodeSearchLoadCalculatorTests extends ESTestCase {
     }
 
     private static NodeSearchLoadCalculator calculator(RoutingAllocation allocation) {
-        return new NodeSearchLoadCalculator(allocation.routingNodes(), allocation.clusterInfo(), allocation.searchCopyDemandResolver());
+        return new NodeSearchLoadCalculator(
+            allocation.routingNodes(),
+            allocation.clusterInfo().getNodeSearchCapacities(),
+            allocation.searchCopyDemandResolver()
+        );
     }
 
     private static NodeSearchLoadCalculator.IncrementalRoutingNodeSearchLoadCalculation incremental(RoutingAllocation allocation) {
         return new NodeSearchLoadCalculator.IncrementalRoutingNodeSearchLoadCalculation(
             allocation.routingNodes(),
-            allocation.clusterInfo(),
+            allocation.clusterInfo().getNodeSearchCapacities(),
             allocation.searchCopyDemandResolver()
         );
     }

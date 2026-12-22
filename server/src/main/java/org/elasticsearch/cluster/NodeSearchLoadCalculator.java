@@ -32,17 +32,21 @@ import java.util.Set;
 public final class NodeSearchLoadCalculator {
 
     private final RoutingNodes routingNodes;
-    private final ClusterInfo clusterInfo;
+    private final Map<String, NodeSearchCapacity> nodeSearchCapacities;
     private final SearchCopyDemandResolver demandResolver;
 
     /**
      * @param routingNodes          the routing table to sum search copies from
-     * @param clusterInfo           the measured search demand and node search capacities
-     * @param demandResolver the measured demand, or per-replica share, charged to each search copy
+     * @param nodeSearchCapacities  the node search capacities
+     * @param demandResolver        the search shard demand resolver
      */
-    public NodeSearchLoadCalculator(RoutingNodes routingNodes, ClusterInfo clusterInfo, SearchCopyDemandResolver demandResolver) {
+    public NodeSearchLoadCalculator(
+        RoutingNodes routingNodes,
+        Map<String, NodeSearchCapacity> nodeSearchCapacities,
+        SearchCopyDemandResolver demandResolver
+    ) {
         this.routingNodes = routingNodes;
-        this.clusterInfo = clusterInfo;
+        this.nodeSearchCapacities = nodeSearchCapacities;
         this.demandResolver = demandResolver;
     }
 
@@ -53,7 +57,7 @@ public final class NodeSearchLoadCalculator {
      * {@link NodeSearchCapacity}
      */
     public Map<String, NodeLoad> calculate() {
-        return new IncrementalRoutingNodeSearchLoadCalculation(routingNodes, clusterInfo, demandResolver).calculation();
+        return new IncrementalRoutingNodeSearchLoadCalculation(routingNodes, nodeSearchCapacities, demandResolver).calculation();
     }
 
     /**
@@ -73,11 +77,11 @@ public final class NodeSearchLoadCalculator {
 
         IncrementalRoutingNodeSearchLoadCalculation(
             RoutingNodes routingNodes,
-            ClusterInfo clusterInfo,
+            Map<String, NodeSearchCapacity> nodeSearchCapacities,
             SearchCopyDemandResolver demandResolver
         ) {
             this.demandResolver = demandResolver;
-            this.nodeSearchCapacities = clusterInfo.getNodeSearchCapacities();
+            this.nodeSearchCapacities = nodeSearchCapacities;
             this.nodes = Maps.newHashMapWithExpectedSize(routingNodes.size());
 
             for (RoutingNode routingNode : routingNodes) {

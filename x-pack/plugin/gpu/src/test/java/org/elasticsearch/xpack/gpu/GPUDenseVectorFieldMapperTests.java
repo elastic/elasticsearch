@@ -60,7 +60,7 @@ public class GPUDenseVectorFieldMapperTests extends DenseVectorFieldMapperTests 
         // TODO improve test with custom parameters
         KnnVectorsFormat knnVectorsFormat = getKnnVectorsFormat("hnsw");
         String expectedStr = "Lucene99HnswVectorsFormat(name=Lucene99HnswVectorsFormat, "
-            + "maxConn=12, beamWidth=22, flatVectorFormat=Lucene99FlatVectorsFormat)";
+            + "maxConn=16, beamWidth=100, flatVectorFormat=Lucene99FlatVectorsFormat)";
         assertEquals(expectedStr, knnVectorsFormat.toString());
     }
 
@@ -69,7 +69,7 @@ public class GPUDenseVectorFieldMapperTests extends DenseVectorFieldMapperTests 
         // TOD improve the test with custom parameters
         KnnVectorsFormat knnVectorsFormat = getKnnVectorsFormat("int8_hnsw");
         String expectedStr = "ES814HnswScalarQuantizedVectorsFormat(name=ES814HnswScalarQuantizedVectorsFormat, "
-            + "maxConn=12, beamWidth=22, flatVectorFormat=ES814ScalarQuantizedVectorsFormat";
+            + "maxConn=16, beamWidth=100, flatVectorFormat=ES814ScalarQuantizedVectorsFormat";
         assertThat(knnVectorsFormat.toString(), startsWith(expectedStr));
     }
 
@@ -77,7 +77,7 @@ public class GPUDenseVectorFieldMapperTests extends DenseVectorFieldMapperTests 
     public void testKnnBBQHNSWVectorsFormat() throws IOException {
         MapperService mapperService = createMapperService(indexOptionsMapping("bbq_hnsw"));
         String expectedStr = "ES93HnswBinaryQuantizedVectorsFormat(name=ES93HnswBinaryQuantizedVectorsFormat, "
-            + "maxConn=12, beamWidth=22, hnswGraphThreshold=300, flatVectorFormat=ES93BinaryQuantizedVectorsFormat";
+            + "maxConn=16, beamWidth=100, hnswGraphThreshold=300, flatVectorFormat=ES93BinaryQuantizedVectorsFormat";
         assertThat(getKnnVectorsFormat(mapperService).toString(), startsWith(expectedStr));
 
         // The mapper wraps the format, and the GPU format has the same name and string as the CPU one, so check that the

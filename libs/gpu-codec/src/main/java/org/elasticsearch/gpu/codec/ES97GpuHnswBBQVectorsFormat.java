@@ -46,6 +46,7 @@ public class ES97GpuHnswBBQVectorsFormat extends KnnVectorsFormat {
     public static final String NAME = ES93HnswBinaryQuantizedVectorsFormat.NAME;
     static final int MAXIMUM_MAX_CONN = 512;
     static final int MAXIMUM_BEAM_WIDTH = 3200;
+    // The field's HNSW m and ef_construction: cuVS translates them to CAGRA parameters when building a graph
     private final int maxConn;
     private final int beamWidth;
     private final int hnswGraphThreshold;

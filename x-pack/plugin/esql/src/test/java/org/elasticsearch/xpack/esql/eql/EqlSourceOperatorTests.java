@@ -688,8 +688,13 @@ public class EqlSourceOperatorTests extends AnyOperatorTestCase {
             response.decRef();
             first = operator.getOutput();
             assertTrue(first.getBlock(0).isNull(0));
+            long firstPageNanos = ((EqlSourceOperatorStatus) operator.status()).processNanos();
             RuntimeException e = expectThrows(RuntimeException.class, operator::getOutput);
             assertThat(e.getMessage(), containsString("EQL command cannot convert"));
+            EqlSourceOperatorStatus status = (EqlSourceOperatorStatus) operator.status();
+            assertThat(status.pagesEmitted(), equalTo(1));
+            assertThat(status.processNanos(), greaterThanOrEqualTo(firstPageNanos));
+            assertThat(status.failure(), equalTo(e.getMessage()));
             assertTrue(response.hasReferences());
             operator.close();
             assertFalse("close() must release the response after a failed page", response.hasReferences());
@@ -862,7 +867,9 @@ public class EqlSourceOperatorTests extends AnyOperatorTestCase {
             assertNotBlocked(operator);
             RuntimeException e = expectThrows(RuntimeException.class, operator::getOutput);
             assertThat(e, sameInstance(failure));
-            assertThat(((EqlSourceOperatorStatus) operator.status()).search(), nullValue());
+            EqlSourceOperatorStatus status = (EqlSourceOperatorStatus) operator.status();
+            assertThat(status.search(), nullValue());
+            assertThat(status.failure(), equalTo("eql boom"));
         } finally {
             operator.close();
         }
@@ -1012,6 +1019,7 @@ public class EqlSourceOperatorTests extends AnyOperatorTestCase {
             assertBlocked(operator);
             client.capturedListener.onFailure(delivered);
             e = expectThrows(VerificationException.class, operator::getOutput);
+            assertThat(((EqlSourceOperatorStatus) operator.status()).failure(), equalTo(e.getMessage()));
         } finally {
             operator.close();
         }
@@ -1050,8 +1058,9 @@ public class EqlSourceOperatorTests extends AnyOperatorTestCase {
             assertThat(e.getMessage(), containsString("unexpected EQL metadata column"));
             EqlSourceOperatorStatus status = (EqlSourceOperatorStatus) operator.status();
             assertThat(status.search().matches(), equalTo(1L));
-            assertThat(status.processNanos(), equalTo(0L));
+            assertThat(status.pagesEmitted(), equalTo(0));
             assertThat(status.rowsEmitted(), equalTo(0L));
+            assertThat(status.failure(), containsString("unexpected EQL metadata column"));
         } finally {
             operator.close();
             response.decRef();
@@ -1946,7 +1955,7 @@ public class EqlSourceOperatorTests extends AnyOperatorTestCase {
         SourceOperator operator = operator(client, driverContext, null, EqlRelation.Mode.EVENT, keywordSchema(), executionInfo(LOCAL));
         try {
             assertThat(operator.toString(), equalTo("EqlSourceOperator[mode=EVENT, indices=]"));
-            assertThat(operator.status(), equalTo(new EqlSourceOperatorStatus("event", List.of(), 0, false, null, 0, 0, 0)));
+            assertThat(operator.status(), equalTo(new EqlSourceOperatorStatus("event", List.of(), 0, false, null, 0, 0, 0, null)));
             assertNotBlocked(operator);
             assertThat(operator.getOutput(), nullValue());
             assertTrue(operator.isFinished());
@@ -2081,6 +2090,7 @@ public class EqlSourceOperatorTests extends AnyOperatorTestCase {
             client.capturedListener.onFailure(new NoSuchRemoteClusterException("remote1"));
             assertThat(operator.getOutput(), nullValue());
             assertTrue(operator.isFinished());
+            assertThat(((EqlSourceOperatorStatus) operator.status()).failure(), nullValue());
         } finally {
             operator.close();
         }
@@ -2235,6 +2245,7 @@ public class EqlSourceOperatorTests extends AnyOperatorTestCase {
             RuntimeException e = expectThrows(RuntimeException.class, operator::getOutput);
             assertThat(e, sameInstance(unavailable));
             assertThat(e.getSuppressed(), arrayContaining((Throwable) removed));
+            assertThat(((EqlSourceOperatorStatus) operator.status()).failure(), equalTo(unavailable.getMessage()));
         } finally {
             operator.close();
         }

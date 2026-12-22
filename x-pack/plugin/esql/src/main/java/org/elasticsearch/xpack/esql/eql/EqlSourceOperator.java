@@ -160,6 +160,7 @@ public class EqlSourceOperator extends SourceOperator {
     private volatile long processNanos;
     private volatile int pagesEmitted;
     private volatile long rowsEmitted;
+    private volatile String failureMessage;
 
     private boolean requested;
     private boolean finished;
@@ -203,9 +204,7 @@ public class EqlSourceOperator extends SourceOperator {
         this.description = description;
         this.indices = request == null ? List.of() : List.of(request.indices());
         this.size = request == null ? 0 : request.size();
-        this.fieldCapsReused = request != null
-            && request.hasPreResolvedFieldCaps()
-            && (request.runtimeMappings() == null || request.runtimeMappings().isEmpty());
+        this.fieldCapsReused = request != null && request.reusesPreResolvedFieldCaps();
     }
 
     private void ensureRequested() {
@@ -253,6 +252,7 @@ public class EqlSourceOperator extends SourceOperator {
                 }
             } catch (Exception e) {
                 failure = e;
+                failureMessage = message(e);
             } finally {
                 driverContext.removeAsyncAction();
                 blocked.onResponse(null);
@@ -261,10 +261,12 @@ public class EqlSourceOperator extends SourceOperator {
             try {
                 if (skipUnavailableClusters(e) == false) {
                     failure = located(e);
+                    failureMessage = message(failure);
                 }
             } catch (Exception skipFailure) {
                 e.addSuppressed(skipFailure);
                 failure = e;
+                failureMessage = message(e);
             } finally {
                 driverContext.removeAsyncAction();
                 blocked.onResponse(null);
@@ -297,8 +299,15 @@ public class EqlSourceOperator extends SourceOperator {
             return null;
         }
         long start = System.nanoTime();
-        Page page = pageConverter.nextPage(driverContext.blockFactory(), maxPageRows, maxPageBytes);
-        processNanos += System.nanoTime() - start;
+        Page page;
+        try {
+            page = pageConverter.nextPage(driverContext.blockFactory(), maxPageRows, maxPageBytes);
+        } catch (Exception e) {
+            failureMessage = message(e);
+            throw e;
+        } finally {
+            processNanos += System.nanoTime() - start;
+        }
         pagesEmitted++;
         rowsEmitted += page.getPositionCount();
         if (pageConverter.remainingRows() == 0) {
@@ -314,6 +323,10 @@ public class EqlSourceOperator extends SourceOperator {
             response.decRef();
             response = null;
         }
+    }
+
+    private static String message(Exception e) {
+        return Objects.requireNonNullElse(e.getMessage(), e.getClass().getSimpleName());
     }
 
     private long matches(EqlSearchResponse response) {
@@ -646,7 +659,8 @@ public class EqlSourceOperator extends SourceOperator {
             search,
             processNanos,
             pagesEmitted,
-            rowsEmitted
+            rowsEmitted,
+            failureMessage
         );
     }
 

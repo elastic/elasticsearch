@@ -54,6 +54,9 @@ public final class EqlSourceOperatorStatus implements Operator.Status {
             }
             builder.field("pages_emitted", status.pagesEmitted);
             builder.field("rows_emitted", status.rowsEmitted);
+            if (status.failure != null) {
+                builder.field("failure", status.failure);
+            }
             return builder.endObject();
         }
     )
@@ -69,6 +72,7 @@ public final class EqlSourceOperatorStatus implements Operator.Status {
         .optional("process_time", ProfileSchema.string())
         .required("pages_emitted", ProfileSchema.integer())
         .required("rows_emitted", ProfileSchema.integer())
+        .optional("failure", ProfileSchema.string())
         .build();
 
     static final TransportVersion ESQL_EQL_SOURCE_OPERATOR_STATUS = TransportVersion.fromName("esql_eql_source_operator_status");
@@ -78,12 +82,16 @@ public final class EqlSourceOperatorStatus implements Operator.Status {
             builder.startObject();
             builder.field("matches", search.matches);
             builder.field("took_millis", search.tookMillis);
+            if (builder.humanReadable()) {
+                builder.field("took_time", TimeValue.timeValueMillis(search.tookMillis));
+            }
             builder.field("timed_out", search.timedOut);
             builder.field("shard_failures", search.shardFailures);
             return builder.endObject();
         })
             .required("matches", ProfileSchema.integer())
             .required("took_millis", ProfileSchema.integer())
+            .optional("took_time", ProfileSchema.string())
             .required("timed_out", ProfileSchema.bool())
             .required("shard_failures", ProfileSchema.integer())
             .build();
@@ -115,6 +123,8 @@ public final class EqlSourceOperatorStatus implements Operator.Status {
     private final long processNanos;
     private final int pagesEmitted;
     private final long rowsEmitted;
+    @Nullable
+    private final String failure;
 
     public EqlSourceOperatorStatus(
         String mode,
@@ -124,7 +134,8 @@ public final class EqlSourceOperatorStatus implements Operator.Status {
         @Nullable Search search,
         long processNanos,
         int pagesEmitted,
-        long rowsEmitted
+        long rowsEmitted,
+        @Nullable String failure
     ) {
         this.mode = mode;
         this.indices = List.copyOf(indices);
@@ -134,6 +145,7 @@ public final class EqlSourceOperatorStatus implements Operator.Status {
         this.processNanos = processNanos;
         this.pagesEmitted = pagesEmitted;
         this.rowsEmitted = rowsEmitted;
+        this.failure = failure;
     }
 
     EqlSourceOperatorStatus(StreamInput in) throws IOException {
@@ -145,6 +157,7 @@ public final class EqlSourceOperatorStatus implements Operator.Status {
         this.processNanos = in.readVLong();
         this.pagesEmitted = in.readVInt();
         this.rowsEmitted = in.readVLong();
+        this.failure = in.readOptionalString();
     }
 
     @Override
@@ -157,6 +170,7 @@ public final class EqlSourceOperatorStatus implements Operator.Status {
         out.writeVLong(processNanos);
         out.writeVInt(pagesEmitted);
         out.writeVLong(rowsEmitted);
+        out.writeOptionalString(failure);
     }
 
     @Override
@@ -198,6 +212,11 @@ public final class EqlSourceOperatorStatus implements Operator.Status {
         return rowsEmitted;
     }
 
+    @Nullable
+    public String failure() {
+        return failure;
+    }
+
     @Override
     public XContentBuilder toXContent(XContentBuilder builder, Params params) throws IOException {
         return PROFILE_SCHEMA.write(builder, this, params);
@@ -219,12 +238,13 @@ public final class EqlSourceOperatorStatus implements Operator.Status {
             && rowsEmitted == that.rowsEmitted
             && mode.equals(that.mode)
             && indices.equals(that.indices)
-            && Objects.equals(search, that.search);
+            && Objects.equals(search, that.search)
+            && Objects.equals(failure, that.failure);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(mode, indices, size, fieldCapsReused, search, processNanos, pagesEmitted, rowsEmitted);
+        return Objects.hash(mode, indices, size, fieldCapsReused, search, processNanos, pagesEmitted, rowsEmitted, failure);
     }
 
     @Override

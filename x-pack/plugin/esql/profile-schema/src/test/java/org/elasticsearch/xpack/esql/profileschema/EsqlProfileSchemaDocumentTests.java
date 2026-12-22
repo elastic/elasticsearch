@@ -126,12 +126,13 @@ public class EsqlProfileSchemaDocumentTests {
                         new EqlSourceOperatorStatus.Search(1, 5, false, 0),
                         1,
                         1,
-                        2
+                        2,
+                        null
                     )
                 ),
                 new OperatorStatus(
                     "EqlSourceOperator[mode=EVENT, indices=logs]",
-                    new EqlSourceOperatorStatus("event", List.of("logs"), 10, false, null, 0, 0, 0)
+                    new EqlSourceOperatorStatus("event", List.of("logs"), 10, false, null, 0, 0, 0, "eql boom")
                 ),
                 new OperatorStatus("Limit", null)
             ),

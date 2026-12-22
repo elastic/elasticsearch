@@ -751,6 +751,9 @@
             "took_millis" : {
               "type" : "integer"
             },
+            "took_time" : {
+              "type" : "string"
+            },
             "timed_out" : {
               "type" : "boolean"
             },
@@ -777,6 +780,9 @@
         },
         "rows_emitted" : {
           "type" : "integer"
+        },
+        "failure" : {
+          "type" : "string"
         }
       },
       "required" : [

@@ -36,7 +36,8 @@ public class EqlSourceOperatorStatusTests extends AbstractWireSerializingTestCas
             new EqlSourceOperatorStatus.Search(3, 42, false, 1),
             12_000,
             1,
-            6
+            6,
+            null
         );
         assertThat(Strings.toString(status), equalTo("""
             {"mode":"sequence","indices":["logs-*","remote:logs-*"],"size":10,"field_caps_reused":true,\
@@ -45,19 +46,29 @@ public class EqlSourceOperatorStatusTests extends AbstractWireSerializingTestCas
     }
 
     public void testToXContentBeforeTheSearchResponds() {
-        EqlSourceOperatorStatus status = new EqlSourceOperatorStatus("event", List.of("logs"), 10, false, null, 0, 0, 0);
+        EqlSourceOperatorStatus status = new EqlSourceOperatorStatus("event", List.of("logs"), 10, false, null, 0, 0, 0, null);
         assertThat(Strings.toString(status), equalTo("""
             {"mode":"event","indices":["logs"],"size":10,"field_caps_reused":false,\
             "process_nanos":0,"pages_emitted":0,"rows_emitted":0}"""));
     }
 
-    public void testHumanReadableProcessTime() {
-        EqlSourceOperatorStatus status = new EqlSourceOperatorStatus("event", List.of("logs"), 10, false, null, 12_000, 0, 0);
-        assertThat(Strings.toString(status, false, true), containsString("\"process_time\":\"" + TimeValue.timeValueNanos(12_000) + "\""));
+    public void testToXContentWithFailure() {
+        EqlSourceOperatorStatus status = new EqlSourceOperatorStatus("event", List.of("logs"), 10, false, null, 0, 0, 0, "eql boom");
+        assertThat(Strings.toString(status), equalTo("""
+            {"mode":"event","indices":["logs"],"size":10,"field_caps_reused":false,\
+            "process_nanos":0,"pages_emitted":0,"rows_emitted":0,"failure":"eql boom"}"""));
+    }
+
+    public void testHumanReadableTimes() {
+        EqlSourceOperatorStatus.Search search = new EqlSourceOperatorStatus.Search(1, 1_500, false, 0);
+        EqlSourceOperatorStatus status = new EqlSourceOperatorStatus("event", List.of("logs"), 10, false, search, 12_000, 1, 1, null);
+        String rendered = Strings.toString(status, false, true);
+        assertThat(rendered, containsString("\"process_time\":\"" + TimeValue.timeValueNanos(12_000) + "\""));
+        assertThat(rendered, containsString("\"took_time\":\"" + TimeValue.timeValueMillis(1_500) + "\""));
     }
 
     public void testOnlyRowsCountInTheResponseTotals() {
-        EqlSourceOperatorStatus status = new EqlSourceOperatorStatus("event", List.of("logs"), 10, false, null, 0, 1, 6);
+        EqlSourceOperatorStatus status = new EqlSourceOperatorStatus("event", List.of("logs"), 10, false, null, 0, 1, 6, null);
         assertThat(status.rowsEmitted(), equalTo(6L));
         assertThat(status.documentsFound(), equalTo(0L));
     }
@@ -87,7 +98,8 @@ public class EqlSourceOperatorStatusTests extends AbstractWireSerializingTestCas
             randomBoolean() ? randomSearch() : null,
             randomNonNegativeLong(),
             randomNonNegativeInt(),
-            randomNonNegativeLong()
+            randomNonNegativeLong(),
+            randomBoolean() ? randomAlphaOfLength(8) : null
         );
     }
 
@@ -101,7 +113,8 @@ public class EqlSourceOperatorStatusTests extends AbstractWireSerializingTestCas
         long processNanos = instance.processNanos();
         int pagesEmitted = instance.pagesEmitted();
         long rowsEmitted = instance.rowsEmitted();
-        switch (between(0, 7)) {
+        String failure = instance.failure();
+        switch (between(0, 8)) {
             case 0 -> mode = randomValueOtherThan(mode, EqlSourceOperatorStatusTests::randomMode);
             case 1 -> {
                 indices = new ArrayList<>(indices);
@@ -113,9 +126,10 @@ public class EqlSourceOperatorStatusTests extends AbstractWireSerializingTestCas
             case 5 -> processNanos = randomValueOtherThan(processNanos, ESTestCase::randomNonNegativeLong);
             case 6 -> pagesEmitted = randomValueOtherThan(pagesEmitted, ESTestCase::randomNonNegativeInt);
             case 7 -> rowsEmitted = randomValueOtherThan(rowsEmitted, ESTestCase::randomNonNegativeLong);
+            case 8 -> failure = randomValueOtherThan(failure, () -> randomBoolean() ? randomAlphaOfLength(8) : null);
             default -> throw new IllegalArgumentException();
         }
-        return new EqlSourceOperatorStatus(mode, indices, size, fieldCapsReused, search, processNanos, pagesEmitted, rowsEmitted);
+        return new EqlSourceOperatorStatus(mode, indices, size, fieldCapsReused, search, processNanos, pagesEmitted, rowsEmitted, failure);
     }
 
     private static String randomMode() {

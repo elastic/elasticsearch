@@ -229,13 +229,17 @@ public class ColumnarLongCodecTests extends ESSingleNodeTestCase {
         final IndexMode mode = randomFrom(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR);
         createIndex(WITH_CODEC, settings(mode, true), "@timestamp", "type=date", FIELD, "type=long,index=false");
         final long[] points = { -1_000_000, 0, 1_000, 1_000_000 };
-        // Either every value rounds to the same point or values spread over all the points.
+        // Either every value rounds to the same point or values spread over all the points. A sparse column has a run of
+        // documents without a value, and spread values also miss some at random.
         final boolean onePoint = randomBoolean();
-        final boolean sparse = onePoint == false && randomBoolean();
+        final boolean sparse = randomBoolean();
         final int docs = between(1, 20_000);
+        final int gapStart = between(0, docs);
+        final int gapEnd = sparse ? between(gapStart, docs) : gapStart;
         final BulkRequestBuilder bulk = client().prepareBulk();
         for (int i = 0; i < docs; i++) {
-            final String value = sparse && randomInt(9) == 0
+            final boolean missing = (i >= gapStart && i < gapEnd) || (sparse && onePoint == false && randomInt(9) == 0);
+            final String value = missing
                 ? ""
                 : ",\"l\":" + (onePoint ? randomLongBetween(1_000, 999_999) : randomLongBetween(-2_000_000, 2_000_000));
             bulk.add(prepareIndex(WITH_CODEC).setSource("{\"@timestamp\":\"2024-01-01T00:00:00Z\"" + value + "}", XContentType.JSON));
@@ -278,7 +282,7 @@ public class ColumnarLongCodecTests extends ESSingleNodeTestCase {
                     }
                     // The skip index covers a dense column in intervals of INTERVAL_SIZE documents.
                     final int interval = MultiLevelSkipIndexCodec.INTERVAL_SIZE;
-                    if (onePoint && page[0] / interval == page[page.length - 1] / interval) {
+                    if (onePoint && sparse == false && page[0] / interval == page[page.length - 1] / interval) {
                         assertTrue("every value of a page within an interval rounds to the same point", actual.isConstant());
                     }
                 }

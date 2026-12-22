@@ -85,7 +85,8 @@ public class RoundToLongsFromDocValuesBlockLoader extends BlockDocValuesReader.D
         }
         for (int level = 0; level < skipper.numLevels(); level++) {
             if (skipper.maxDocID(level) >= maxDocId) {
-                if (skipper.docCount(level) != skipper.maxDocID(level) - skipper.minDocID(level) + 1) {
+                if (skipper.minDocID(level) > minDocId
+                    || skipper.docCount(level) != skipper.maxDocID(level) - skipper.minDocID(level) + 1) {
                     // some docs are missing, so we have to go doc by doc to get the nulls right
                     return null;
                 }

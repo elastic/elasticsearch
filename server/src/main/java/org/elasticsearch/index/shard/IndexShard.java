@@ -52,7 +52,6 @@ import org.elasticsearch.cluster.service.ClusterApplierService;
 import org.elasticsearch.cluster.service.MasterService;
 import org.elasticsearch.common.CheckedBiConsumer;
 import org.elasticsearch.common.UUIDs;
-import org.elasticsearch.common.compress.CompressedXContent;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.lucene.Lucene;
 import org.elasticsearch.common.lucene.index.ElasticsearchDirectoryReader;
@@ -116,12 +115,15 @@ import org.elasticsearch.index.get.GetStats;
 import org.elasticsearch.index.get.ShardGetService;
 import org.elasticsearch.index.mapper.BatchMappingContext;
 import org.elasticsearch.index.mapper.BatchMappingShardContext;
+import org.elasticsearch.index.mapper.BytesSource;
 import org.elasticsearch.index.mapper.DateFieldMapper;
 import org.elasticsearch.index.mapper.DocumentMapper;
+import org.elasticsearch.index.mapper.DocumentParsingException;
+import org.elasticsearch.index.mapper.DocumentSource;
+import org.elasticsearch.index.mapper.DynamicMappingUpdate;
 import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.mapper.MapperMetrics;
 import org.elasticsearch.index.mapper.MapperService;
-import org.elasticsearch.index.mapper.Mapping;
 import org.elasticsearch.index.mapper.MappingLookup;
 import org.elasticsearch.index.mapper.ParsedDocument;
 import org.elasticsearch.index.mapper.SourceToParse;
@@ -173,6 +175,8 @@ import org.elasticsearch.search.suggest.completion.CompletionStats;
 import org.elasticsearch.snapshots.Snapshot;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.Transports;
+import org.elasticsearch.xcontent.XContentLocation;
+import org.elasticsearch.xcontent.XContentType;
 
 import java.io.Closeable;
 import java.io.IOException;
@@ -1199,7 +1203,7 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
                 ifPrimaryTerm,
                 getRelativeTimeInNanos()
             );
-            CompressedXContent update = operation.parsedDoc().dynamicMappingsUpdate();
+            DynamicMappingUpdate update = operation.parsedDoc().dynamicMappingUpdate();
             if (update != null) {
                 return new Engine.IndexResult(update, operation.parsedDoc().id());
             }
@@ -1212,6 +1216,28 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
             return new Engine.IndexResult(e, version, opPrimaryTerm, seqNo, sourceToParse.id());
         }
         return index(engine, operation);
+    }
+
+    /**
+     * Rejects a source whose first bytes do not show any content type, such as YAML without a leading {@code ---}. The content
+     * type is not stored, so reading the document back detects it from these bytes and would fail. Only the primary checks, so
+     * that a replica never fails an operation that its primary accepted.
+     */
+    public static void ensureSourceContentTypeIsDetectable(DocumentSource source) {
+        // a batch row is not stored as is: it is written out with a builder, which always writes a detectable header
+        if (source instanceof BytesSource bytesSource) {
+            // guesses the type on purpose: readers of _source and of the translog guess it with this same method
+            @SuppressWarnings("deprecation")
+            XContentType detected = XContentHelper.xContentType(bytesSource.originalBytes());
+            if (detected == null) {
+                throw new DocumentParsingException(
+                    XContentLocation.UNKNOWN,
+                    "Failed to parse document: its content type ["
+                        + bytesSource.xContentType().canonical().mediaTypeWithoutParameters()
+                        + "] cannot be detected from its first bytes, so it could not be read back"
+                );
+            }
+        }
     }
 
     private static final VarHandle FIELD_INFOS;
@@ -1260,12 +1286,16 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
             documentMapper = DocumentMapper.createEmpty(mapperService);
         }
         ParsedDocument doc = documentMapper.parse(source);
+        if (origin == Engine.Operation.Origin.PRIMARY) {
+            // after parsing, so that a document that does not parse at all gets the parse error
+            ensureSourceContentTypeIsDetectable(source.source());
+        }
         if (noMappings) {
             // If we are indexing but there is no mapping we create one. This is to ensure that whenever at least a document is indexed
             // some mappings do exist. It covers for the case of indexing an empty doc (`{}`).
             // TODO this can be removed if we eagerly create mappings as soon as a new index is created, regardless of
             // whether mappings were provided or not.
-            doc.addDynamicMappingsUpdate(Mapping.emptyCompressed());
+            doc.addDynamicMappingsUpdate(DynamicMappingUpdate.INITIAL);
         }
         final Uid uid = Uid.create(mapperService.getIndexSettings().isSliceEnabled(), doc.id(), source.routing());
         return new Engine.Index(
@@ -2213,9 +2243,11 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
                     // can be rejected with 429 (retriable); parked listeners still drain with IndexShardClosedException.
                     searchReadyGate.onClosed(shardId);
                     final Engine engine = getAndSetCurrentEngine(null);
+                    store.recordCloseEvent("engine close queued");
                     closeExecutor.execute(ActionRunnable.run(closeListener, new CheckedRunnable<>() {
                         @Override
                         public void run() throws Exception {
+                            store.recordCloseEvent("engine close started");
                             try {
                                 if (engine != null && flushEngine) {
                                     engine.flushAndClose();
@@ -3073,8 +3105,9 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
                                             // In case an ongoing flush was detected, revert active flag so that a next flushOnIdle request
                                             // will retry (#87888)
                                             active.set(true);
-                                        } else {
-                                            // after the flush, which can add to what the codecs hold while the shard is written to
+                                        } else if (active.get() == false) {
+                                            // after the flush, which can add to what the codecs hold while the shard is written to,
+                                            // unless indexing resumed meanwhile
                                             store.releaseTransientCodecState();
                                         }
                                         periodicFlushMetric.inc();

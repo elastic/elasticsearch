@@ -12,6 +12,7 @@ package org.elasticsearch.common.logging.activity;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.query.QueryBuilder;
+import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.transport.RemoteClusterAware;
@@ -39,6 +40,8 @@ public abstract class QueryCaptureContext {
     private final Task task;
     // Cached "isSystem" flag
     private Boolean isSystemSearch = null;
+    // Cached Kibana context
+    private Optional<KibanaExecutionContext> kibanaContext = null;
 
     protected QueryCaptureContext(Task task, String type, long tookInNanos, @Nullable Exception error) {
         this.type = type;
@@ -63,6 +66,17 @@ public abstract class QueryCaptureContext {
         return false;
     }
 
+    /**
+     * Whether the query's task was cancelled, for instance because the client closed the connection.
+     */
+    public boolean isCancelled() {
+        return task instanceof CancellableTask cancellableTask && cancellableTask.isCancelled();
+    }
+
+    protected Task getTask() {
+        return task;
+    }
+
     public String getType() {
         return type;
     }
@@ -81,6 +95,16 @@ public abstract class QueryCaptureContext {
 
     public String getOpaqueId() {
         return task.getHeader(Task.X_OPAQUE_ID_HTTP_HEADER);
+    }
+
+    /**
+     * Where in Kibana the query comes from, if Kibana set it in the opaque id.
+     */
+    public Optional<KibanaExecutionContext> getKibanaContext() {
+        if (kibanaContext == null) {
+            kibanaContext = KibanaExecutionContext.parse(getOpaqueId());
+        }
+        return kibanaContext;
     }
 
     public String getTraceId() {

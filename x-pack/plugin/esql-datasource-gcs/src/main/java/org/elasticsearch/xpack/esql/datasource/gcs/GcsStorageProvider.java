@@ -22,10 +22,12 @@ import com.google.cloud.storage.StorageException;
 import com.google.cloud.storage.StorageOptions;
 
 import org.elasticsearch.common.Strings;
+import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.workloadidentity.spi.WorkloadIdentityIssuerClient;
 import org.elasticsearch.workloadidentity.spi.WorkloadIdentityRegistry;
 import org.elasticsearch.xpack.esql.datasources.StorageEntry;
 import org.elasticsearch.xpack.esql.datasources.StorageIterator;
+import org.elasticsearch.xpack.esql.datasources.StorageRequestGate;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalPlanningIo;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageChildren;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageIdentity;
@@ -329,23 +331,37 @@ public class GcsStorageProvider implements StorageProvider {
         List<StoragePath> directories = new ArrayList<>();
         String pathPrefix = bucketPathPrefix(prefix.scheme(), bucket);
         try {
-            ExternalPlanningIo.addMetadataGet(0);
-            var page = storage().list(bucket, Storage.BlobListOption.prefix(objectPrefix), Storage.BlobListOption.currentDirectory());
-            for (Blob blob : page.iterateAll()) {
-                if (files.size() + directories.size() >= limit) {
-                    return null; // too wide to buffer; the caller falls back to listObjects, which pages lazily
-                }
-                String name = blob.getName();
-                if (name.endsWith(StoragePath.PATH_SEPARATOR)) {
-                    // With currentDirectory(), a "/"-terminated name is a subdirectory pseudo-object; the listing
-                    // prefix's own marker is not a child and is skipped.
-                    if (name.equals(objectPrefix) == false) {
-                        directories.add(StoragePath.of(pathPrefix + name.substring(0, name.length() - 1)));
-                    }
-                    continue;
-                }
-                files.add(toStorageEntry(blob, pathPrefix));
+            com.google.api.gax.paging.Page<Blob> page;
+            try (StorageRequestGate.PhysicalRequest ignored = StorageRequestGate.enterPhysicalRequest()) {
+                ExternalPlanningIo.addMetadataGet(0);
+                page = storage().list(bucket, Storage.BlobListOption.prefix(objectPrefix), Storage.BlobListOption.currentDirectory());
             }
+            while (page != null) {
+                for (Blob blob : page.getValues()) {
+                    if (files.size() + directories.size() >= limit) {
+                        return null; // too wide to buffer; the caller falls back to listObjects, which pages lazily
+                    }
+                    String name = blob.getName();
+                    if (name.endsWith(StoragePath.PATH_SEPARATOR)) {
+                        // With currentDirectory(), a "/"-terminated name is a subdirectory pseudo-object; the listing
+                        // prefix's own marker is not a child and is skipped.
+                        if (name.equals(objectPrefix) == false) {
+                            directories.add(StoragePath.of(pathPrefix + name.substring(0, name.length() - 1)));
+                        }
+                        continue;
+                    }
+                    files.add(toStorageEntry(blob, pathPrefix));
+                }
+                if (page.hasNextPage() == false) {
+                    break;
+                }
+                try (StorageRequestGate.PhysicalRequest ignored = StorageRequestGate.enterPhysicalRequest()) {
+                    ExternalPlanningIo.addMetadataGet(0);
+                    page = page.getNextPage();
+                }
+            }
+        } catch (TaskCancelledException e) {
+            throw e;
         } catch (Exception e) {
             throw new IOException("Failed to list children in the configured path: " + GcsFailureDetail.of(e), e);
         }
@@ -455,10 +471,9 @@ public class GcsStorageProvider implements StorageProvider {
     }
 
     /**
-     * Iterator for GCS object listing with pagination support.
-     * Uses the Google Cloud Storage client's built-in lazy pagination via {@link com.google.api.gax.paging.Page#iterateAll()}.
-     * Note: {@code iterateAll()} fetches pages lazily as the iterator is consumed, but for very large listings
-     * (millions of objects), the GCS client may buffer page results in memory.
+     * Iterator for GCS object listing with lazy pagination support.
+     * Fetches pages explicitly via {@link com.google.api.gax.paging.Page#getValues()} and
+     * {@link com.google.api.gax.paging.Page#getNextPage()} so each page fetch passes through the request gate.
      */
     private static final class GcsStorageIterator implements StorageIterator {
         private final Storage storage;
@@ -467,6 +482,7 @@ public class GcsStorageProvider implements StorageProvider {
         private final StoragePath baseDirectory;
         private final boolean recursive;
 
+        private com.google.api.gax.paging.Page<Blob> currentPage;
         private Iterator<Blob> currentIterator;
         private StorageEntry nextEntry;
         private boolean initialized;
@@ -478,6 +494,17 @@ public class GcsStorageProvider implements StorageProvider {
             this.baseDirectory = baseDirectory;
             this.recursive = recursive;
             this.initialized = false;
+        }
+
+        @Override
+        public boolean hasPendingLazyRequest() {
+            if (initialized == false) {
+                return true;
+            }
+            if (nextEntry != null) {
+                return false;
+            }
+            return (currentIterator == null || currentIterator.hasNext() == false) && currentPage != null && currentPage.hasNextPage();
         }
 
         @Override
@@ -510,16 +537,29 @@ public class GcsStorageProvider implements StorageProvider {
         }
 
         private StorageEntry advance() {
-            while (currentIterator != null && currentIterator.hasNext()) {
-                Blob blob = currentIterator.next();
-                // Filter out directory pseudo-objects (names ending with "/") that GCS returns
-                // when using currentDirectory() option for non-recursive listings
-                if (blob.getName().endsWith(StoragePath.PATH_SEPARATOR)) {
-                    continue;
+            while (true) {
+                while (currentIterator != null && currentIterator.hasNext()) {
+                    Blob blob = currentIterator.next();
+                    // Filter out directory pseudo-objects (names ending with "/") that GCS returns
+                    // when using currentDirectory() option for non-recursive listings
+                    if (blob.getName().endsWith(StoragePath.PATH_SEPARATOR)) {
+                        continue;
+                    }
+                    return toStorageEntry(blob, bucketPathPrefix(baseDirectory.scheme(), bucket));
                 }
-                return toStorageEntry(blob, bucketPathPrefix(baseDirectory.scheme(), bucket));
+                if (currentPage == null || currentPage.hasNextPage() == false) {
+                    return null;
+                }
+                try (StorageRequestGate.PhysicalRequest ignored = StorageRequestGate.enterPhysicalRequest()) {
+                    ExternalPlanningIo.addMetadataGet(0);
+                    currentPage = currentPage.getNextPage();
+                } catch (TaskCancelledException e) {
+                    throw e;
+                } catch (Exception e) {
+                    throw new UncheckedIOException(new IOException("Failed to list objects in the configured path", e));
+                }
+                currentIterator = currentPage != null ? currentPage.getValues().iterator() : null;
             }
-            return null;
         }
 
         private void fetchObjects() {
@@ -533,9 +573,13 @@ public class GcsStorageProvider implements StorageProvider {
                         Storage.BlobListOption.currentDirectory() };
                 }
 
-                ExternalPlanningIo.addMetadataGet(0);
-                com.google.api.gax.paging.Page<Blob> page = storage.list(bucket, options);
-                currentIterator = page.iterateAll().iterator();
+                try (StorageRequestGate.PhysicalRequest ignored = StorageRequestGate.enterPhysicalRequest()) {
+                    ExternalPlanningIo.addMetadataGet(0);
+                    currentPage = storage.list(bucket, options);
+                }
+                currentIterator = currentPage != null ? currentPage.getValues().iterator() : null;
+            } catch (TaskCancelledException e) {
+                throw e;
             } catch (Exception e) {
                 String msg = (e instanceof StorageException se && se.getCode() == 403)
                     ? "Access denied listing objects in the configured path. "

@@ -9,9 +9,8 @@ package org.elasticsearch.xpack.esql.action;
 
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.compute.data.Page;
-import org.elasticsearch.compute.operator.PageStreamPublisher;
-import org.elasticsearch.compute.operator.StreamFooter;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.xpack.esql.streaming.PageStreamPublisher;
 
 import java.util.Objects;
 import java.util.concurrent.Flow;
@@ -109,11 +108,12 @@ public final class StreamListenerSubscriber implements Flow.Subscriber<Page> {
 
     @Override
     public void onError(Throwable throwable) {
+        Exception e = throwable instanceof Exception ex ? ex : new RuntimeException(throwable);
         StreamFooter footer = publisher.footer();
         if (footer != null && footer.error() == null) {
-            footer = footer.withError(throwable instanceof Exception e ? e : new RuntimeException(throwable));
+            footer = footer.withError(e);
         }
-        listener.onError(footer, throwable);
+        listener.onError(footer, e);
     }
 
     @Override

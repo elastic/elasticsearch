@@ -1,7 +1,7 @@
 {
   "watcher.stats": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-watcher-stats",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-watcher-stats",
       "description": "Get Watcher statistics"
     },
     "stability": "stable",

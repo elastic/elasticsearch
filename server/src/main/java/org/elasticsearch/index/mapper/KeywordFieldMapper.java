@@ -1110,7 +1110,10 @@ public final class KeywordFieldMapper extends FieldMapper {
             if (indexType.hasTerms()) {
                 return super.prefixQuery(value, method, caseInsensitive, context);
             } else if (usesBinaryDocValues()) {
-                return binaryQueries().prefix(name(), indexedValueForSearch(value).utf8ToString(), caseInsensitive);
+                return chargePrefixQuery(
+                    binaryQueries().prefix(name(), indexedValueForSearch(value).utf8ToString(), caseInsensitive),
+                    context
+                );
             } else {
                 if (caseInsensitive == false) {
                     Term prefix = new Term(name(), indexedValueForSearch(value));
@@ -1699,15 +1702,6 @@ public final class KeywordFieldMapper extends FieldMapper {
     @Override
     public boolean storesArrayValuesInOrder() {
         return fieldType().storesArrayOrderInline();
-    }
-
-    @Override
-    public void recordEmptyArrayInOrder(LuceneDocument doc) {
-        if (fieldType().diskFormat() == KeywordFieldType.DocValuesDiskFormat.BINARY_COLUMNAR_PAYLOAD) {
-            ColumnarBinaryDocValuesField.recordEmptyArray(doc, fieldType().name(), payloadTypeWhenValueless);
-        } else {
-            super.recordEmptyArrayInOrder(doc);
-        }
     }
 
     @Override

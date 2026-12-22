@@ -42,7 +42,7 @@ public class ParsedDocument {
     private final long normalizedSize;
 
     private final DocumentSource source;
-    private CompressedXContent dynamicMappingsUpdate;
+    private DynamicMappingUpdate dynamicMappingUpdate;
 
     /**
      * Create a no-op tombstone document
@@ -193,7 +193,7 @@ public class ParsedDocument {
         String routing,
         List<LuceneDocument> documents,
         DocumentSource source,
-        CompressedXContent dynamicMappingsUpdate,
+        DynamicMappingUpdate dynamicMappingUpdate,
         long normalizedSize
     ) {
         this.version = version;
@@ -202,7 +202,7 @@ public class ParsedDocument {
         this.routing = routing;
         this.documents = documents;
         this.source = source;
-        this.dynamicMappingsUpdate = dynamicMappingsUpdate;
+        this.dynamicMappingUpdate = dynamicMappingUpdate;
         this.normalizedSize = normalizedSize;
     }
 
@@ -214,10 +214,10 @@ public class ParsedDocument {
         List<LuceneDocument> documents,
         BytesReference source,
         XContentType xContentType,
-        CompressedXContent dynamicMappingsUpdate,
+        DynamicMappingUpdate dynamicMappingUpdate,
         long normalizedSize
     ) {
-        this(version, seqID, id, routing, documents, new BytesSource(source, xContentType, false), dynamicMappingsUpdate, normalizedSize);
+        this(version, seqID, id, routing, documents, new BytesSource(source, xContentType, false), dynamicMappingUpdate, normalizedSize);
     }
 
     public String id() {
@@ -261,12 +261,19 @@ public class ParsedDocument {
      * updates to the mappings.
      */
     public CompressedXContent dynamicMappingsUpdate() {
-        return dynamicMappingsUpdate;
+        return dynamicMappingUpdate == null ? null : dynamicMappingUpdate.source();
     }
 
-    public void addDynamicMappingsUpdate(CompressedXContent update) {
-        if (dynamicMappingsUpdate == null) {
-            dynamicMappingsUpdate = update;
+    /**
+     * Return the dynamic update together with the paths that it registers, or {@code null} if there were no updates to the mappings.
+     */
+    public DynamicMappingUpdate dynamicMappingUpdate() {
+        return dynamicMappingUpdate;
+    }
+
+    public void addDynamicMappingsUpdate(DynamicMappingUpdate update) {
+        if (dynamicMappingUpdate == null) {
+            dynamicMappingUpdate = update;
         }
     }
 

@@ -1,0 +1,148 @@
+version: 9.5.9
+released: false
+generated: 2026-12-18T00:05:37.802234078Z
+changelogs:
+  - pr: 3330
+    summary: Fix out of bounds write in CQuantileSketch::reduceWithSuppliedCosts
+    area: Machine Learning
+    type: bug
+    issues: []
+    source_repo: elastic/ml-cpp
+  - pr: 159805
+    summary: Fix duplicated/dropped buffers in Azure uploads
+    area: Searchable Snapshots
+    type: bug
+    issues: []
+  - pr: 161184
+    summary: "[Inference API] Accept explicit null optional fields in OpenAI chat completion chunks"
+    area: Inference
+    type: bug
+    issues: []
+  - pr: 162962
+    summary: Fix knn filters on nested vectors that returned no hits or the wrong hits
+    area: Search
+    type: bug
+    issues:
+      - 162694
+  - pr: 164880
+    summary: Stop deprecation indexing from hanging node close
+    area: Infra/Logging
+    type: bug
+    issues: []
+  - pr: 165789
+    summary: Fix LOOKUP JOIN on keyword keys without terms
+    area: ES|QL
+    type: bug
+    issues:
+      - 152545
+  - pr: 166961
+    summary: Return read-only view from System.getProperties()
+    area: Infra/Core
+    type: bug
+    issues: []
+  - pr: 167318
+    summary: Upgrade JLine to 3.30.17 in the CLI
+    area: SQL
+    type: upgrade
+    issues: []
+  - pr: 167657
+    summary: Create the cluster state encryption key only once every node can persist it
+    area: Security
+    type: bug
+    issues: []
+  - pr: 168029
+    summary: Memory-map the doc values skip files
+    area: Codec
+    type: bug
+    issues: []
+  - pr: 168548
+    summary: "[Encryption] Remove nodes that cannot persist the encryption key"
+    area: Security
+    type: bug
+    issues: []
+  - pr: 168802
+    summary: Release resources if engine construction fails
+    area: Engine
+    type: bug
+    issues:
+      - 164538
+  - pr: 168849
+    summary: "Fix(fielddata): size array order scratch by retained values"
+    area: Columnar
+    type: bug
+    issues: []
+  - pr: 168852
+    summary: Do not render source maps in generation errors
+    area: Distributed
+    type: bug
+    issues: []
+  - pr: 168928
+    summary: "Fix dateline-crossing BBOX in ST_SIMPLIFY, ST_BUFFER and other spatial functions"
+    area: ES|QL
+    type: bug
+    issues: []
+  - pr: 169071
+    summary: Reject a non-positive `esql.values_loading_jumbo_size`
+    area: ES|QL
+    type: bug
+    issues:
+      - 169019
+      - 169020
+  - pr: 169322
+    summary: Fix dropped searchable snapshot cache evictions
+    area: Searchable Snapshots
+    type: bug
+    issues:
+      - 164203
+  - pr: 169503
+    summary: "Fix intervals prefix on `index_prefixes` fields: count chars, not bytes, expand prefixes longer than `max_chars` up to the max clause count instead of 128, and match prefixes shorter than `min_chars` correctly"
+    area: Mapping
+    type: bug
+    issues:
+      - 169376
+      - 169498
+  - pr: 169505
+    summary: Audit X-Forwarded-For when audit is enabled at runtime
+    area: Security
+    type: bug
+    issues:
+      - 168473
+  - pr: 169506
+    summary: Report dynamic audit setting in security usage
+    area: Security
+    type: bug
+    issues: []
+  - pr: 169700
+    summary: Upgrade parquet-hadoop-bundle to 1.18.2
+    area: ES|QL
+    type: upgrade
+    issues: []
+  - pr: 169840
+    summary: "[Inference API] Do not replace templates in custom service values"
+    area: Inference
+    type: breaking
+    issues:
+      - 169815
+    breaking:
+      area: REST API
+      title: "[Inference API] Do not replace templates in custom service values"
+      details: "The `custom` inference service applied template replacement to the values that replace templates, such as the request input and the values of `task_settings.parameters`. As a result, a request whose input contained `${` followed by `}` was rejected or its input was modified. Template replacement is now applied only to the `request`, `headers`, `url` and `query_parameters` of the inference endpoint, and the values are inserted as they are."
+      impact: "A template within a value is no longer replaced. Users who relied on a parameter value that references another parameter, for example a `task_settings` parameter with the value `Bearer ${api_key}`, need to place the template directly in the `request`, `headers`, `url` or `query_parameters` of the inference endpoint."
+      notable: false
+      essSettingChange: false
+  - pr: 169909
+    summary: Release native memory of `Inflater` and `Deflater` promptly in SAML redirect handling
+    area: Authentication
+    type: bug
+    issues: []
+  - pr: 170540
+    summary: Keep writing anomaly detection result input fields that are under `event.*`
+    area: Machine Learning
+    type: bug
+    issues:
+      - 170539
+  - pr: 170850
+    summary: "[Inference API] Stop sending hardcoded `\"n\": 1` in chat completion requests"
+    area: Inference
+    type: bug
+    issues: []

@@ -40,10 +40,13 @@ import org.elasticsearch.test.ESIntegTestCase;
 import org.elasticsearch.threadpool.ThreadPool;
 
 import java.io.IOException;
+import java.lang.management.ManagementFactory;
+import java.lang.management.ThreadInfo;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -324,16 +327,16 @@ public class ShardCloseWithQueuedMergesIT extends ESIntegTestCase {
     }
 
     private static List<String> threadsWaitingInAbortMerges() {
-        return Thread.getAllStackTraces()
-            .entrySet()
-            .stream()
+        final var threadBean = ManagementFactory.getThreadMXBean();
+        return Arrays.stream(threadBean.getThreadInfo(threadBean.getAllThreadIds(), Integer.MAX_VALUE))
+            .filter(Objects::nonNull)
             .filter(
-                entry -> Arrays.stream(entry.getValue())
+                threadInfo -> Arrays.stream(threadInfo.getStackTrace())
                     .anyMatch(
                         frame -> frame.getClassName().equals(IndexWriter.class.getName()) && frame.getMethodName().equals("abortMerges")
                     )
             )
-            .map(entry -> entry.getKey().getName())
+            .map(ThreadInfo::getThreadName)
             .toList();
     }
 

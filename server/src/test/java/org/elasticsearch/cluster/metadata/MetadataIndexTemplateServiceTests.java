@@ -2654,7 +2654,7 @@ public class MetadataIndexTemplateServiceTests extends ESSingleNodeTestCase {
         assertThat(newTemplate.modifiedDateMillis().orElseThrow(), is(2L));
     }
 
-    public void testPrivateSettingFromIndexSettingsProviderSucceeds() throws IOException {
+    public void testPrivateSettingFromIndexSettingsProviderSucceeds() {
         AtomicBoolean invoked = new AtomicBoolean(false);
         MetadataIndexTemplateService service = getMetadataIndexTemplateService(
             IndexSettingProviders.of(Set.of(IndexMetadata.INDEX_DOWNSAMPLE_SOURCE_NAME.getKey()), (additionalSettings) -> {
@@ -2775,14 +2775,17 @@ public class MetadataIndexTemplateServiceTests extends ESSingleNodeTestCase {
             .indexPatterns(List.of(dataStreamName))
             .dataStreamTemplate(new ComposableIndexTemplate.DataStreamTemplate());
 
-        // Only a mapping parameter is a reference, not a field with the same name
+        // Only a mapping parameter is a reference, not a field or a metadata key with the same name
         service.addIndexTemplateV2(
             emptyProject(),
             false,
             "allowed",
-            systemTemplate.get()
-                .template(Template.builder().mappings(new CompressedXContent("{\"properties\":{\"inference_id\":{\"type\":\"keyword\"}}}")))
-                .build()
+            systemTemplate.get().template(Template.builder().mappings(new CompressedXContent("""
+                {
+                  "_meta": { "inference_id": "description" },
+                  "properties": { "inference_id": { "type": "keyword", "meta": { "search_inference_id": "description" } } }
+                }
+                """))).build()
         );
         final Map<String, ComposableIndexTemplate> rejected = Map.of(
             "composed_of",
@@ -2803,7 +2806,15 @@ public class MetadataIndexTemplateServiceTests extends ESSingleNodeTestCase {
                     Template.builder()
                         .mappings(new CompressedXContent("{\"properties\":{\"field\":{\"type\":\"text\",\"inference_id\":\"endpoint\"}}}"))
                 )
-                .build()
+                .build(),
+            "search_inference_id [search]",
+            systemTemplate.get().template(Template.builder().mappings(new CompressedXContent("""
+                {
+                  "dynamic_templates": [
+                    { "semantic": { "match": "*_semantic", "mapping": { "type": "semantic_text", "search_inference_id": "search" } } }
+                  ]
+                }
+                """))).build()
         );
         for (Map.Entry<String, ComposableIndexTemplate> entry : rejected.entrySet()) {
             Exception e = expectThrows(

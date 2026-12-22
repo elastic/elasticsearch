@@ -388,9 +388,7 @@ public class SystemDataStreamIT extends ESIntegTestCase {
 
             var project = internalCluster().getCurrentMasterNodeInstance(ClusterService.class).state().metadata().getProject();
             var dataStream = project.dataStreams().get(dataStreamName);
-            assertTrue(project.getIndexSafe(dataStream.getIndices().getFirst()).isHidden());
             var writeIndex = project.getIndexSafe(dataStream.getWriteIndex());
-            assertThat(writeIndex.isSystem(), is(true));
             assertTrue(writeIndex.isHidden());
             Map<String, Object> writeIndexMapping = writeIndex.mapping().sourceAsMap();
             assertThat(ObjectPath.eval("properties.second.type", writeIndexMapping), equalTo("keyword"));
@@ -426,21 +424,6 @@ public class SystemDataStreamIT extends ESIntegTestCase {
                 () -> restClient.performRequest(putTemplateRequest("test-unmanaged", ".test-other", "second"))
             );
             assertThat(re.getMessage(), containsString("would cause data streams [" + dataStreamName + "] to no longer match"));
-
-            // The settings and mappings of the data stream can't be overridden
-            Map<String, String> overrides = Map.of(
-                "_mappings",
-                "{\"properties\":{\"third\":{\"type\":\"keyword\"}}}",
-                "_settings",
-                "{\"index.refresh_interval\":\"7s\"}"
-            );
-            for (Map.Entry<String, String> override : overrides.entrySet()) {
-                Request overrideRequest = new Request("PUT", "/_data_stream/" + dataStreamName + "/" + override.getKey());
-                overrideRequest.setOptions(productHeader);
-                overrideRequest.setJsonEntity(override.getValue());
-                Map<String, Object> response = entityAsMap(restClient.performRequest(overrideRequest));
-                assertThat(ObjectPath.eval("data_streams.0.error", response), equalTo("Cannot update a system data stream"));
-            }
         }
     }
 

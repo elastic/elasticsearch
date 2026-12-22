@@ -429,15 +429,14 @@ public class SystemIndices {
     }
 
     /**
-     * Where the given data stream takes its template from.
+     * Where the given data stream takes its template from. As in the template lookups, an unmanaged system data stream is found by its
+     * name, which is also the case before {@link DataStream#isSystem()} is set for it.
      */
     public DataStreamTemplateSource getTemplateSource(DataStream dataStream) {
-        if (dataStream.isSystem() == false) {
-            return DataStreamTemplateSource.MATCHING_TEMPLATE;
+        if (isUnmanagedSystemDataStream(dataStream.getName())) {
+            return DataStreamTemplateSource.EXACT_NAME_TEMPLATE;
         }
-        return isUnmanagedSystemDataStream(dataStream.getName())
-            ? DataStreamTemplateSource.EXACT_NAME_TEMPLATE
-            : DataStreamTemplateSource.DESCRIPTOR;
+        return dataStream.isSystem() ? DataStreamTemplateSource.DESCRIPTOR : DataStreamTemplateSource.MATCHING_TEMPLATE;
     }
 
     /**

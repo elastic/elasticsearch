@@ -342,6 +342,19 @@ public class SystemIndexSettingsUpdateServiceTests extends ESTestCase {
                     .setSystem(true)
                     .setHidden(true)
                     .build()
+            )
+            // the data stream ignores a broader template, even with a higher priority
+            .put(
+                "broader",
+                ComposableIndexTemplate.builder()
+                    .indexPatterns(List.of(".test-*"))
+                    .priority(10L)
+                    .template(
+                        Template.builder()
+                            .settings(Settings.builder().put(IndexMetadata.INDEX_AUTO_EXPAND_REPLICAS_SETTING.getKey(), "0-5"))
+                    )
+                    .dataStreamTemplate(new ComposableIndexTemplate.DataStreamTemplate())
+                    .build()
             );
         boolean hasTemplate = randomBoolean();
         if (hasTemplate) {

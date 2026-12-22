@@ -10,15 +10,18 @@
 package org.elasticsearch.reindex;
 
 import org.elasticsearch.action.ActionRequestValidationException;
+import org.elasticsearch.action.DocWriteRequest;
 import org.elasticsearch.action.search.SearchRequest;
 import org.elasticsearch.action.support.AutoCreateIndex;
 import org.elasticsearch.cluster.ClusterName;
 import org.elasticsearch.cluster.ClusterState;
+import org.elasticsearch.cluster.metadata.ComposableIndexTemplate;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver;
 import org.elasticsearch.cluster.metadata.IndexTemplateMetadata;
 import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
+import org.elasticsearch.cluster.metadata.Template;
 import org.elasticsearch.cluster.project.DefaultProjectResolver;
 import org.elasticsearch.cluster.project.ProjectResolver;
 import org.elasticsearch.cluster.project.TestProjectResolvers;
@@ -32,10 +35,13 @@ import org.elasticsearch.index.SliceIndexing;
 import org.elasticsearch.index.reindex.ReindexRequest;
 import org.elasticsearch.index.reindex.RemoteInfo;
 import org.elasticsearch.indices.EmptySystemIndices;
+import org.elasticsearch.indices.SystemDataStreamDescriptor;
+import org.elasticsearch.indices.SystemIndices;
 import org.elasticsearch.indices.TestIndexNameExpressionResolver;
 import org.elasticsearch.script.Script;
 import org.elasticsearch.test.ESTestCase;
 
+import java.util.List;
 import java.util.Map;
 
 import static org.hamcrest.Matchers.containsString;
@@ -58,7 +64,8 @@ public class ReindexValidatorTests extends ESTestCase {
             mock(ClusterService.class),
             indexResolver,
             DefaultProjectResolver.INSTANCE,
-            autoCreateIndex
+            autoCreateIndex,
+            EmptySystemIndices.INSTANCE
         );
 
         ReindexRequest request = new ReindexRequest();
@@ -94,7 +101,14 @@ public class ReindexValidatorTests extends ESTestCase {
         ClusterService clusterService = mock(ClusterService.class);
         when(clusterService.state()).thenReturn(clusterState);
         ProjectResolver projectResolver = TestProjectResolvers.singleProject(projectId);
-        ReindexValidator validator = new ReindexValidator(settings, clusterService, indexResolver, projectResolver, autoCreateIndex);
+        ReindexValidator validator = new ReindexValidator(
+            settings,
+            clusterService,
+            indexResolver,
+            projectResolver,
+            autoCreateIndex,
+            EmptySystemIndices.INSTANCE
+        );
 
         ReindexRequest request = new ReindexRequest();
         request.setSourceIndices("source-index");
@@ -339,6 +353,43 @@ public class ReindexValidatorTests extends ESTestCase {
         assertThat(e.getMessage(), containsString("[" + SliceIndexing.FIELD_NAME + "] is not allowed in [dest]"));
     }
 
+    public void testUnmanagedSystemDataStreamUsesSliceSettingFromItsOwnTemplate() {
+        String destination = ".reindex-events";
+        var descriptor = new SystemDataStreamDescriptor(
+            destination,
+            "reindex events",
+            SystemDataStreamDescriptor.Type.EXTERNAL_UNMANAGED,
+            null,
+            Map.of(),
+            List.of("test"),
+            "test",
+            null
+        );
+        var systemIndices = new SystemIndices(List.of(new SystemIndices.Feature("test", "test feature", List.of(), List.of(descriptor))));
+        var project = ProjectMetadata.builder(projectMetadataWithDestinationSliceSetting(false))
+            .put(
+                "reindex-events",
+                ComposableIndexTemplate.builder()
+                    .indexPatterns(List.of(destination))
+                    .dataStreamTemplate(new ComposableIndexTemplate.DataStreamTemplate())
+                    .build()
+            )
+            .put(
+                "sliced",
+                ComposableIndexTemplate.builder()
+                    .indexPatterns(List.of(".reindex-*"))
+                    .priority(100L)
+                    .template(new Template(Settings.builder().put(IndexSettings.SLICE_ENABLED.getKey(), true).build(), null, null))
+                    .dataStreamTemplate(new ComposableIndexTemplate.DataStreamTemplate(false, true))
+                    .build()
+            )
+            .build();
+        ReindexRequest request = new ReindexRequest().setSourceIndices("source-index").setDestIndex(destination);
+        request.getDestination().opType(DocWriteRequest.OpType.CREATE);
+
+        validatorWithProject(project, Settings.EMPTY, systemIndices).initialValidation(request);
+    }
+
     public void testRejectReindexFromRoutingRequiredSourceIntoDestinationSlice() {
         // A non-slice source that requires routing must not be reindexed into a slice destination.
         ReindexValidator validator = validatorWithProject(projectMetadataWithRoutingRequired(true, false));
@@ -364,19 +415,25 @@ public class ReindexValidatorTests extends ESTestCase {
     }
 
     private ReindexValidator validatorWithProject(ProjectMetadata projectMetadata, Settings settings) {
-        IndexNameExpressionResolver indexResolver = TestIndexNameExpressionResolver.newInstance();
+        return validatorWithProject(projectMetadata, settings, EmptySystemIndices.INSTANCE);
+    }
+
+    private ReindexValidator validatorWithProject(ProjectMetadata projectMetadata, Settings settings, SystemIndices systemIndices) {
+        ProjectResolver projectResolver = TestProjectResolvers.singleProject(projectMetadata.id());
+        IndexNameExpressionResolver indexResolver = TestIndexNameExpressionResolver.newInstance(systemIndices, projectResolver);
         AutoCreateIndex autoCreateIndex = new AutoCreateIndex(
             settings,
             new ClusterSettings(settings, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS),
             indexResolver,
-            EmptySystemIndices.INSTANCE
+            systemIndices
         );
         return new ReindexValidator(
             settings,
             clusterService(projectMetadata),
             indexResolver,
-            TestProjectResolvers.singleProject(projectMetadata.id()),
-            autoCreateIndex
+            projectResolver,
+            autoCreateIndex,
+            systemIndices
         );
     }
 

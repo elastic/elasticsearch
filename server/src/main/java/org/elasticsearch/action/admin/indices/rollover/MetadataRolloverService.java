@@ -321,16 +321,20 @@ public class MetadataRolloverService {
             );
         }
 
-        final SystemDataStreamDescriptor systemDataStreamDescriptor = dataStream.isSystem()
-            ? systemIndices.findMatchingDataStreamDescriptor(dataStreamName)
-            : null;
-        if (dataStream.isSystem() && systemDataStreamDescriptor == null) {
-            throw new IllegalArgumentException("no system data stream descriptor found for data stream [" + dataStreamName + "]");
+        final ComposableIndexTemplate templateV2;
+        final SystemDataStreamDescriptor systemDataStreamDescriptor;
+        if (dataStream.isSystem() == false) {
+            systemDataStreamDescriptor = null;
+            templateV2 = dataStream.getEffectiveIndexTemplate(projectState.metadata(), systemIndices);
+        } else {
+            systemDataStreamDescriptor = systemIndices.findMatchingDataStreamDescriptor(dataStreamName);
+            if (systemDataStreamDescriptor == null) {
+                throw new IllegalArgumentException("no system data stream descriptor found for data stream [" + dataStreamName + "]");
+            }
+            templateV2 = systemDataStreamDescriptor.isAutomaticallyManaged()
+                ? systemDataStreamDescriptor.getComposableIndexTemplate()
+                : dataStream.getEffectiveIndexTemplate(projectState.metadata(), systemIndices);
         }
-        final ComposableIndexTemplate templateV2 = switch (systemIndices.getTemplateSource(dataStream)) {
-            case DESCRIPTOR -> systemDataStreamDescriptor.getComposableIndexTemplate();
-            case EXACT_NAME_TEMPLATE, MATCHING_TEMPLATE -> dataStream.getEffectiveIndexTemplate(projectState.metadata(), systemIndices);
-        };
 
         final DataStream.DataStreamIndices dataStreamIndices = dataStream.getDataStreamIndices(isFailureStoreRollover);
         final boolean isLazyCreation = dataStreamIndices.getIndices().isEmpty() && dataStreamIndices.isRolloverOnWrite();

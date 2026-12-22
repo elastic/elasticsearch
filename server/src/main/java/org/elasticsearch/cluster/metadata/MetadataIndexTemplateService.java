@@ -35,6 +35,7 @@ import org.elasticsearch.common.settings.IndexScopedSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.set.Sets;
 import org.elasticsearch.common.xcontent.XContentHelper;
+import org.elasticsearch.common.xcontent.support.XContentMapValues;
 import org.elasticsearch.core.Assertions;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
@@ -58,8 +59,6 @@ import org.elasticsearch.indices.SystemIndices.DataStreamTemplateSource;
 import org.elasticsearch.ingest.IngestMetadata;
 import org.elasticsearch.ingest.PipelineConfiguration;
 import org.elasticsearch.xcontent.NamedXContentRegistry;
-import org.elasticsearch.xcontent.XContentParser;
-import org.elasticsearch.xcontent.XContentParserConfiguration;
 import org.elasticsearch.xcontent.XContentType;
 
 import java.io.IOException;
@@ -826,7 +825,7 @@ public class MetadataIndexTemplateService {
      * Changing the template of an unmanaged system data stream requires privileges on the data stream so it
      * must not reference resources by name that can be changed without them.
      */
-    private void validateUnmanagedSystemDataStreamTemplate(String name, ComposableIndexTemplate template) throws IOException {
+    private void validateUnmanagedSystemDataStreamTemplate(String name, ComposableIndexTemplate template) {
         final String dataStreamName = systemIndices.findUnmanagedDataStreamForTemplate(template);
         if (dataStreamName == null) {
             return;
@@ -845,17 +844,21 @@ public class MetadataIndexTemplateService {
             }
         }
         if (innerTemplate != null && innerTemplate.mappings() != null) {
-            try (
-                XContentParser parser = XContentHelper.createParser(
-                    XContentParserConfiguration.EMPTY,
-                    innerTemplate.mappings().compressedReference(),
-                    XContentType.JSON
-                )
-            ) {
-                for (XContentParser.Token token = parser.nextToken(); token != null; token = parser.nextToken()) {
-                    if (token == XContentParser.Token.VALUE_STRING
-                        && MAPPING_PARAMETERS_REFERENCING_RESOURCES.contains(parser.currentName())) {
-                        references.add(parser.currentName() + " [" + parser.text() + "]");
+            final Map<String, Object> parsed = XContentHelper.convertToMap(
+                innerTemplate.mappings().uncompressed(),
+                false,
+                XContentType.JSON
+            ).v2();
+            final Map<?, ?> mapping = parsed.get(MapperService.SINGLE_MAPPING_NAME) instanceof Map<?, ?> wrapped ? wrapped : parsed;
+            collectMappingReferences(mapping, references);
+            if (mapping.get("dynamic_templates") instanceof List<?> dynamicTemplates) {
+                for (Object entry : dynamicTemplates) {
+                    if (entry instanceof Map<?, ?> namedTemplate) {
+                        for (Object body : namedTemplate.values()) {
+                            if (body instanceof Map<?, ?> dynamicTemplate && dynamicTemplate.get("mapping") instanceof Map<?, ?> field) {
+                                collectMappingReferences(field, references);
+                            }
+                        }
                     }
                 }
             }
@@ -871,8 +874,32 @@ public class MetadataIndexTemplateService {
         }
     }
 
+    /**
+     * Adds the mapping parameters of a field and of its sub-fields that reference resources by name. Other objects, such as
+     * {@code _meta} or a field's {@code meta}, can use the same keys for unrelated values. This reads the mappings of the template
+     * rather than the parsed ones, as dynamic templates only become fields when documents are indexed, and only a parameter that the
+     * template sets is a reference.
+     */
+    private static void collectMappingReferences(Map<?, ?> definition, List<String> references) {
+        for (String parameter : MAPPING_PARAMETERS_REFERENCING_RESOURCES) {
+            final String value = XContentMapValues.nodeStringValue(definition.get(parameter));
+            if (value != null) {
+                references.add(parameter + " [" + value + "]");
+            }
+        }
+        for (String section : List.of("properties", "fields")) {
+            if (definition.get(section) instanceof Map<?, ?> fields) {
+                for (Object field : fields.values()) {
+                    if (field instanceof Map<?, ?> fieldDefinition) {
+                        collectMappingReferences(fieldDefinition, references);
+                    }
+                }
+            }
+        }
+    }
+
     // Visibility for testing
-    void validateIndexTemplateV2(ProjectMetadata projectMetadata, String name, ComposableIndexTemplate indexTemplate) throws IOException {
+    void validateIndexTemplateV2(ProjectMetadata projectMetadata, String name, ComposableIndexTemplate indexTemplate) {
         validateUnmanagedSystemDataStreamTemplate(name, indexTemplate);
         // Workaround for the fact that start_time and end_time are injected by the MetadataCreateDataStreamService upon creation,
         // but when validating templates that create data streams the MetadataCreateDataStreamService isn't used.

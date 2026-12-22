@@ -159,6 +159,7 @@ public class IngestService implements ClusterStateApplier, ReportingService<Inge
     private volatile ClusterState state;
     private final ProjectResolver projectResolver;
     private final FeatureService featureService;
+    private final SystemIndices systemIndices;
     private final Consumer<ActionListener<NodesInfoResponse>> nodeInfoListener;
 
     private static BiFunction<Long, Runnable, Scheduler.ScheduledCancellable> createScheduler(ThreadPool threadPool) {
@@ -255,10 +256,12 @@ public class IngestService implements ClusterStateApplier, ReportingService<Inge
         FailureStoreMetrics failureStoreMetrics,
         ProjectResolver projectResolver,
         FeatureService featureService,
+        SystemIndices systemIndices,
         Consumer<ActionListener<NodesInfoResponse>> nodeInfoListener
     ) {
         this.clusterService = clusterService;
         this.scriptService = scriptService;
+        this.systemIndices = systemIndices;
         this.processorFactories = processorFactories(
             ingestPlugins,
             new Processor.Parameters(
@@ -297,7 +300,8 @@ public class IngestService implements ClusterStateApplier, ReportingService<Inge
         IpLocationService ipLocationService,
         FailureStoreMetrics failureStoreMetrics,
         ProjectResolver projectResolver,
-        FeatureService featureService
+        FeatureService featureService,
+        SystemIndices systemIndices
     ) {
         this(
             clusterService,
@@ -313,6 +317,7 @@ public class IngestService implements ClusterStateApplier, ReportingService<Inge
             failureStoreMetrics,
             projectResolver,
             featureService,
+            systemIndices,
             createNodeInfoListener(client)
         );
     }
@@ -333,6 +338,7 @@ public class IngestService implements ClusterStateApplier, ReportingService<Inge
         this.failureStoreMetrics = ingestService.failureStoreMetrics;
         this.projectResolver = ingestService.projectResolver;
         this.featureService = ingestService.featureService;
+        this.systemIndices = ingestService.systemIndices;
         this.nodeInfoListener = ingestService.nodeInfoListener;
     }
 
@@ -1582,8 +1588,8 @@ public class IngestService implements ClusterStateApplier, ReportingService<Inge
 
                     // clear the current pipeline, then re-resolve the pipelines for this request
                     indexRequest.setPipeline(null);
-                    indexRequest.isPipelineResolved(false);
-                    resolvePipelinesAndUpdateIndexRequest(null, indexRequest, project);
+                    var resolvedPipelines = resolvePipelines(null, indexRequest, project, threadPool.absoluteTimeInMillis(), systemIndices);
+                    setPipelineOnRequest(indexRequest, resolvedPipelines);
                     newPipelines = getAndResetPipelines(pipelines.projectId(), indexRequest);
 
                     // for backwards compatibility, when a pipeline changes the target index for a document without using the reroute

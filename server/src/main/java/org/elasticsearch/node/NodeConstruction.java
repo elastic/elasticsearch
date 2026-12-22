@@ -718,7 +718,8 @@ class NodeConstruction {
         ClusterService clusterService,
         IndicesService indicesService,
         MetadataCreateIndexService metadataCreateIndexService,
-        IndexSettingProviders indexSettingProviders
+        IndexSettingProviders indexSettingProviders,
+        SystemIndices systemIndices
     ) {
         DataStreamLifecycleSettings dataStreamLifecycleSettings = DataStreamLifecycleSettings.create(
             clusterService.getClusterSettings(),
@@ -740,7 +741,7 @@ class NodeConstruction {
                 indicesService,
                 dataStreamLifecycleSettings,
                 indexSettingProviders,
-                metadataCreateIndexService.getSystemIndices()
+                systemIndices
             )
         );
         return dataStreamLifecycleSettings;
@@ -820,6 +821,7 @@ class NodeConstruction {
         IpLocationService ipLocationService = getSinglePlugin(IpLocationServiceProvider.class).map(
             p -> p.createIpLocationService(environment, client, threadPool.generic()::execute, clusterService, projectResolver)
         ).orElse(IpLocationService.NOOP);
+        SystemIndices systemIndices = createSystemIndices(settings);
         final IngestService ingestService = new IngestService(
             clusterService,
             threadPool,
@@ -833,10 +835,9 @@ class NodeConstruction {
             ipLocationService,
             failureStoreMetrics,
             projectResolver,
-            featureService
+            featureService,
+            systemIndices
         );
-
-        SystemIndices systemIndices = createSystemIndices(settings);
 
         CircuitBreakerService circuitBreakerService = createCircuitBreakerService(
             new CircuitBreakerMetrics(telemetryProvider),
@@ -1067,7 +1068,8 @@ class NodeConstruction {
             clusterService,
             indicesService,
             metadataCreateIndexService,
-            indexSettingProviders
+            indexSettingProviders,
+            systemIndices
         );
 
         final MetadataIndexTemplateService metadataIndexTemplateService = new MetadataIndexTemplateService(
@@ -1520,6 +1522,7 @@ class NodeConstruction {
         DataStreamAutoShardingService dataStreamAutoShardingService = new DataStreamAutoShardingService(
             settings,
             clusterService,
+            systemIndices,
             threadPool::absoluteTimeInMillis
         );
         dataStreamAutoShardingService.init();

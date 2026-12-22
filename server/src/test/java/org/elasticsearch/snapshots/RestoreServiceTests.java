@@ -175,6 +175,38 @@ public class RestoreServiceTests extends ESTestCase {
     }
 
     /**
+     * Test that a data stream with an unmanaged system descriptor ignores a broader template before it's marked as system.
+     */
+    public void testMissingTemplateForUnmanagedDataStreamNotYetSystem() throws Exception {
+        String dataStreamName = ".test-unmanaged-system-data-stream";
+        var dataStream = systemDataStream(dataStreamName).copy().setSystem(false).build();
+        var snapshotInfo = createSnapshotInfo(
+            new Snapshot(randomProjectIdOrDefault(), "repository", new SnapshotId("name", "uuid")),
+            Boolean.FALSE
+        );
+        var descriptor = systemDataStreamDescriptor(dataStreamName, SystemDataStreamDescriptor.Type.EXTERNAL_UNMANAGED);
+        var systemIndices = new SystemIndices(
+            List.of(new SystemIndices.Feature("test-feature", "a test feature", List.of(), List.of(descriptor)))
+        );
+
+        RestoreService.warnIfIndexTemplateMissing(
+            Map.of(dataStreamName, dataStream),
+            List.of(template(".test-*")),
+            snapshotInfo,
+            systemIndices
+        );
+
+        assertWarnings(
+            format(
+                "Snapshot [%s] contains data stream [%s] but custer does not have a matching index template. This will cause"
+                    + " rollover to fail until a matching index template is created",
+                snapshotInfo.snapshot(),
+                dataStreamName
+            )
+        );
+    }
+
+    /**
      * Test that {@link RestoreService#warnIfIndexTemplateMissing(Map, Collection, SnapshotInfo, SystemIndices)} warns for non-system
      * datastreams.
      */

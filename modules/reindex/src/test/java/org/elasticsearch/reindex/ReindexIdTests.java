@@ -10,6 +10,7 @@
 package org.elasticsearch.reindex;
 
 import org.elasticsearch.Version;
+import org.elasticsearch.action.DocWriteRequest;
 import org.elasticsearch.action.index.IndexRequest;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.ProjectState;
@@ -31,12 +32,16 @@ import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.reindex.AbstractAsyncBulkByPaginatedSearchActionTestCase;
 import org.elasticsearch.index.reindex.BulkByPaginatedSearchResponse;
 import org.elasticsearch.index.reindex.ReindexRequest;
+import org.elasticsearch.indices.EmptySystemIndices;
+import org.elasticsearch.indices.SystemDataStreamDescriptor;
+import org.elasticsearch.indices.SystemIndices;
 import org.elasticsearch.xcontent.XContentParseException;
 import org.elasticsearch.xcontent.XContentType;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.List;
+import java.util.Map;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
@@ -105,6 +110,69 @@ public class ReindexIdTests extends AbstractAsyncBulkByPaginatedSearchActionTest
         );
     }
 
+    public void testUnmanagedSystemDataStreamUsesItsOwnTemplateSettings() throws Exception {
+        String destination = ".reindex-events";
+        var descriptor = new SystemDataStreamDescriptor(
+            destination,
+            "reindex events",
+            SystemDataStreamDescriptor.Type.EXTERNAL_UNMANAGED,
+            null,
+            Map.of(),
+            List.of("test"),
+            "test",
+            null
+        );
+        var systemIndices = new SystemIndices(List.of(new SystemIndices.Feature("test", "test feature", List.of(), List.of(descriptor))));
+        var projectId = randomProjectIdOrDefault();
+        var project = ProjectMetadata.builder(projectId)
+            .put(
+                "reindex-events",
+                ComposableIndexTemplate.builder()
+                    .indexPatterns(List.of(destination))
+                    .template(new Template(sliceSettings(true).build(), null, null))
+                    .dataStreamTemplate(new ComposableIndexTemplate.DataStreamTemplate(true, true))
+                    .build()
+            )
+            .put(
+                "time-series",
+                ComposableIndexTemplate.builder()
+                    .indexPatterns(List.of(".reindex-*"))
+                    .priority(100L)
+                    .template(new Template(tsdbSettings().build(), null, null))
+                    .dataStreamTemplate(new ComposableIndexTemplate.DataStreamTemplate())
+                    .build()
+            )
+            .build();
+        var missing = ClusterState.builder(ClusterState.EMPTY_STATE).putProjectMetadata(project).build();
+        var backing = IndexMetadata.builder(DataStream.getDefaultBackingIndexName(destination, 1))
+            .settings(
+                sliceSettings(true).put(IndexMetadata.SETTING_VERSION_CREATED, IndexVersion.current())
+                    .put(IndexMetadata.INDEX_HIDDEN_SETTING.getKey(), true)
+            )
+            .system(true)
+            .numberOfShards(1)
+            .numberOfReplicas(0)
+            .build();
+        var stream = DataStream.builder(
+            destination,
+            DataStream.DataStreamIndices.backingIndicesBuilder(List.of(backing.getIndex())).setRolloverOnWrite(true).build()
+        ).setGeneration(1).setSystem(true).setHidden(true).setAllowCustomRouting(true).build();
+        var lazy = ClusterState.builder(missing)
+            .putProjectMetadata(ProjectMetadata.builder(project).put(backing, false).put(stream))
+            .build();
+        var request = request().setDestIndex(destination);
+        request.getDestination().opType(DocWriteRequest.OpType.CREATE);
+        for (var state : List.of(missing, lazy)) {
+            var worker = action(state.projectState(projectId), request, systemIndices);
+            var hit = doc().setRouting("tenant-a").setRoutingFromSlice(true);
+            assertEquals(hit.getId(), worker.buildRequest(hit).getId());
+            var index = new IndexRequest();
+            worker.copyMetadata(AbstractAsyncBulkByPaginatedSearchAction.wrap(index), hit);
+            assertEquals("tenant-a", index.routing());
+            assertTrue(index.isRoutingFromSlice());
+        }
+    }
+
     /**
      * Bulk checks the slice of every document against the current write index before it rolls a data stream over, and rejects the
      * request without rolling over if that check fails. So unlike the index mode, the slice decision follows the current write index
@@ -157,7 +225,8 @@ public class ReindexIdTests extends AbstractAsyncBulkByPaginatedSearchActionTest
             randomTimeValue(),
             null,
             new ReindexSettings(),
-            NoopCircuitBreaker.INSTANCE
+            NoopCircuitBreaker.INSTANCE,
+            EmptySystemIndices.INSTANCE
         );
         expectThrows(
             XContentParseException.class,
@@ -195,7 +264,8 @@ public class ReindexIdTests extends AbstractAsyncBulkByPaginatedSearchActionTest
             randomTimeValue(),
             null,
             new ReindexSettings(),
-            NoopCircuitBreaker.INSTANCE
+            NoopCircuitBreaker.INSTANCE,
+            EmptySystemIndices.INSTANCE
         );
         expectThrows(
             UncheckedIOException.class,
@@ -306,6 +376,10 @@ public class ReindexIdTests extends AbstractAsyncBulkByPaginatedSearchActionTest
     }
 
     private Reindexer.AsyncIndexBySearchAction action(ProjectState state) {
+        return action(state, request(), EmptySystemIndices.INSTANCE);
+    }
+
+    private Reindexer.AsyncIndexBySearchAction action(ProjectState state, ReindexRequest request, SystemIndices systemIndices) {
         return new Reindexer.AsyncIndexBySearchAction(
             task,
             logger,
@@ -315,13 +389,14 @@ public class ReindexIdTests extends AbstractAsyncBulkByPaginatedSearchActionTest
             null,
             state,
             null,
-            request(),
+            request,
             listener(),
             randomBoolean() ? null : Version.CURRENT,
             randomPositiveTimeValue(),
             null,
             new ReindexSettings(),
-            NoopCircuitBreaker.INSTANCE
+            NoopCircuitBreaker.INSTANCE,
+            systemIndices
         );
     }
 }

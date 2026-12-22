@@ -73,6 +73,7 @@ import org.elasticsearch.index.reindex.ResumeInfo;
 import org.elasticsearch.index.reindex.ResumeReindexAction;
 import org.elasticsearch.index.reindex.TaskRelocatedException;
 import org.elasticsearch.index.reindex.WorkerBulkByPaginatedSearchTaskState;
+import org.elasticsearch.indices.SystemIndices;
 import org.elasticsearch.indices.breaker.CircuitBreakerService;
 import org.elasticsearch.node.ShutdownPrepareService;
 import org.elasticsearch.reindex.remote.RemotePitPaginatedHitSource;
@@ -131,6 +132,7 @@ public class Reindexer {
     private final ClusterService clusterService;
     private final ReindexSettings reindexSettings;
     private final ProjectResolver projectResolver;
+    private final SystemIndices systemIndices;
     private final Client client;
     private final ThreadPool threadPool;
     private final ScriptService scriptService;
@@ -161,11 +163,13 @@ public class Reindexer {
         ReindexRelocationNodePicker relocationNodePicker,
         FeatureService featureService,
         TaskResultsService taskResultsService,
-        CircuitBreakerService circuitBreakerService
+        CircuitBreakerService circuitBreakerService,
+        SystemIndices systemIndices
     ) {
         this.clusterService = clusterService;
         this.reindexSettings = Objects.requireNonNull(reindexSettings);
         this.projectResolver = projectResolver;
+        this.systemIndices = systemIndices;
         this.client = client;
         this.threadPool = threadPool;
         this.scriptService = scriptService;
@@ -311,7 +315,8 @@ public class Reindexer {
                 reindexShutdownGracePeriod,
                 bulkByPaginatedSearchSearchContextMetrics,
                 reindexSettings,
-                requestBreaker
+                requestBreaker,
+                systemIndices
             );
             searchAction.start();
         };
@@ -1015,7 +1020,8 @@ public class Reindexer {
             TimeValue maxTaskShutdownGracePeriod,
             @Nullable BulkByPaginatedSearchSearchContextMetrics bulkByPaginatedSearchSearchContextMetrics,
             ReindexSettings reindexSettings,
-            CircuitBreaker requestBreaker
+            CircuitBreaker requestBreaker,
+            SystemIndices systemIndices
         ) {
             super(
                 task,
@@ -1055,12 +1061,13 @@ public class Reindexer {
             this.destinationIndexIdMapper = destinationIndexMode(
                 projectMetadata,
                 destination,
-                awaitingLazyRollover ? null : writeIndexMetadata
+                awaitingLazyRollover ? null : writeIndexMetadata,
+                systemIndices
             ).idTransformerForReindex();
             // The slice decision stays with the current write index even then, because bulk checks the slice of every document against
             // it before it rolls the data stream over. A request that fails that check is rejected without rolling over, so it would
             // fail the same way on every retry.
-            this.destinationSliceEnabled = destinationSliceEnabled(projectMetadata, destination, writeIndexMetadata);
+            this.destinationSliceEnabled = destinationSliceEnabled(projectMetadata, destination, writeIndexMetadata, systemIndices);
         }
 
         /**
@@ -1080,14 +1087,19 @@ public class Reindexer {
         private static boolean destinationSliceEnabled(
             ProjectMetadata projectMetadata,
             String destination,
-            @Nullable IndexMetadata metadata
+            @Nullable IndexMetadata metadata,
+            SystemIndices systemIndices
         ) {
             if (metadata != null) {
                 return IndexSettings.SLICE_ENABLED.get(metadata.getSettings());
             }
-            String template = MetadataIndexTemplateService.findV2Template(projectMetadata, destination, false);
+            String template = MetadataIndexTemplateService.findV2Template(projectMetadata, destination, false, systemIndices);
             if (template != null) {
                 return IndexSettings.SLICE_ENABLED.get(MetadataIndexTemplateService.resolveSettings(projectMetadata, template));
+            }
+            // an unmanaged system data stream only takes the template for its exact name, never legacy templates
+            if (systemIndices.isUnmanagedSystemDataStream(destination)) {
+                return false;
             }
             var v1Templates = MetadataIndexTemplateService.findV1Templates(projectMetadata, destination, null);
             if (v1Templates.isEmpty()) {
@@ -1099,12 +1111,13 @@ public class Reindexer {
         private static IndexMode destinationIndexMode(
             ProjectMetadata projectMetadata,
             String destination,
-            @Nullable IndexMetadata metadata
+            @Nullable IndexMetadata metadata,
+            SystemIndices systemIndices
         ) {
             if (metadata != null) {
                 return IndexSettings.MODE.get(metadata.getSettings());
             }
-            String template = MetadataIndexTemplateService.findV2Template(projectMetadata, destination, false);
+            String template = MetadataIndexTemplateService.findV2Template(projectMetadata, destination, false, systemIndices);
             if (template == null) {
                 return IndexMode.STANDARD;
             }

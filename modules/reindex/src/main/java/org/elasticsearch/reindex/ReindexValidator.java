@@ -38,6 +38,7 @@ import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.SliceIndexing;
 import org.elasticsearch.index.reindex.ReindexRequest;
 import org.elasticsearch.index.reindex.RemoteInfo;
+import org.elasticsearch.indices.SystemIndices;
 import org.elasticsearch.search.builder.SearchSourceBuilder;
 import org.elasticsearch.search.crossproject.CrossProjectIndexResolutionValidator;
 import org.elasticsearch.transport.RemoteClusterAware;
@@ -56,13 +57,15 @@ public class ReindexValidator {
     private final IndexNameExpressionResolver indexResolver;
     private final ProjectResolver projectResolver;
     private final AutoCreateIndex autoCreateIndex;
+    private final SystemIndices systemIndices;
 
     ReindexValidator(
         Settings settings,
         ClusterService clusterService,
         IndexNameExpressionResolver indexResolver,
         ProjectResolver projectResolver,
-        AutoCreateIndex autoCreateIndex
+        AutoCreateIndex autoCreateIndex,
+        SystemIndices systemIndices
     ) {
         List<String> remoteWhitelist = TransportReindexAction.REMOTE_CLUSTER_WHITELIST.get(settings);
         List<String> remoteBlocklist = TransportReindexAction.REMOTE_CLUSTER_BLOCKLIST.get(settings);
@@ -72,6 +75,7 @@ public class ReindexValidator {
         this.indexResolver = indexResolver;
         this.projectResolver = projectResolver;
         this.autoCreateIndex = autoCreateIndex;
+        this.systemIndices = systemIndices;
     }
 
     public void initialValidation(ReindexRequest request) {
@@ -291,10 +295,14 @@ public class ReindexValidator {
             return indexMetadata != null && IndexSettings.SLICE_ENABLED.get(indexMetadata.getSettings());
         }
 
-        final String templateName = MetadataIndexTemplateService.findV2Template(projectMetadata, destinationIndex, false);
+        final String templateName = MetadataIndexTemplateService.findV2Template(projectMetadata, destinationIndex, false, systemIndices);
         if (templateName != null) {
             final Settings resolvedSettings = MetadataIndexTemplateService.resolveSettings(projectMetadata, templateName);
             return IndexSettings.SLICE_ENABLED.get(resolvedSettings);
+        }
+        // an unmanaged system data stream only takes the template for its exact name, never legacy templates
+        if (systemIndices.isUnmanagedSystemDataStream(destinationIndex)) {
+            return false;
         }
         final List<IndexTemplateMetadata> templates = MetadataIndexTemplateService.findV1Templates(projectMetadata, destinationIndex, null);
         if (templates.isEmpty()) {

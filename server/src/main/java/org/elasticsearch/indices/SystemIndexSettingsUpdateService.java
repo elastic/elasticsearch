@@ -181,11 +181,13 @@ public class SystemIndexSettingsUpdateService implements ClusterStateListener {
                 for (Index idx : ds.getIndices()) {
                     backingIndexToDescriptorSettings.put(idx.getName(), dsSettings);
                 }
-                // failure indices get their replica settings from the failure store definition, not from templates
+                // failure indices of an unmanaged data stream get their replica settings from the failure store definition, as on creation
                 for (Index idx : ds.getFailureIndices()) {
                     backingIndexToDescriptorSettings.put(
                         idx.getName(),
-                        DataStreamFailureStoreDefinition.DATA_STREAM_FAILURE_STORE_SETTINGS
+                        dsDescriptor.isAutomaticallyManaged()
+                            ? dsSettings
+                            : DataStreamFailureStoreDefinition.DATA_STREAM_FAILURE_STORE_SETTINGS
                     );
                 }
             }

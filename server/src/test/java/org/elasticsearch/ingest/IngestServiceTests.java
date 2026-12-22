@@ -22,6 +22,7 @@ import org.elasticsearch.action.admin.cluster.node.info.NodesInfoResponse;
 import org.elasticsearch.action.bulk.BulkRequest;
 import org.elasticsearch.action.bulk.FailureStoreMetrics;
 import org.elasticsearch.action.bulk.IndexDocFailureStoreStatus;
+import org.elasticsearch.action.bulk.SimulateBulkRequest;
 import org.elasticsearch.action.bulk.TransportBulkAction;
 import org.elasticsearch.action.delete.DeleteRequest;
 import org.elasticsearch.action.index.IndexRequest;
@@ -40,12 +41,14 @@ import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.block.ClusterBlockException;
 import org.elasticsearch.cluster.coordination.NoMasterBlockService;
 import org.elasticsearch.cluster.metadata.AliasMetadata;
+import org.elasticsearch.cluster.metadata.ComposableIndexTemplate;
 import org.elasticsearch.cluster.metadata.DataStream;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.IndexTemplateMetadata;
 import org.elasticsearch.cluster.metadata.Metadata;
 import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
+import org.elasticsearch.cluster.metadata.Template;
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.node.DiscoveryNodeUtils;
 import org.elasticsearch.cluster.project.TestProjectResolvers;
@@ -75,6 +78,9 @@ import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.VersionType;
 import org.elasticsearch.index.engine.VersionConflictEngineException;
 import org.elasticsearch.index.shard.ShardId;
+import org.elasticsearch.indices.EmptySystemIndices;
+import org.elasticsearch.indices.SystemDataStreamDescriptor;
+import org.elasticsearch.indices.SystemIndices;
 import org.elasticsearch.iplocation.api.IpLocationService;
 import org.elasticsearch.plugins.IngestPlugin;
 import org.elasticsearch.rest.RestStatus;
@@ -201,7 +207,8 @@ public class IngestServiceTests extends ESTestCase {
                 public boolean clusterHasFeature(ClusterState state, NodeFeature feature) {
                     return DataStream.DATA_STREAM_FAILURE_STORE_FEATURE.equals(feature);
                 }
-            }
+            },
+            EmptySystemIndices.INSTANCE
         );
         Map<String, Processor.Factory> factories = ingestService.getProcessorFactories();
         assertTrue(factories.containsKey("foo"));
@@ -230,7 +237,8 @@ public class IngestServiceTests extends ESTestCase {
                     public boolean clusterHasFeature(ClusterState state, NodeFeature feature) {
                         return DataStream.DATA_STREAM_FAILURE_STORE_FEATURE.equals(feature);
                     }
-                }
+                },
+                EmptySystemIndices.INSTANCE
             )
         );
         assertTrue(e.getMessage(), e.getMessage().contains("already registered"));
@@ -256,7 +264,8 @@ public class IngestServiceTests extends ESTestCase {
                 public boolean clusterHasFeature(ClusterState state, NodeFeature feature) {
                     return DataStream.DATA_STREAM_FAILURE_STORE_FEATURE.equals(feature);
                 }
-            }
+            },
+            EmptySystemIndices.INSTANCE
         );
         final IndexRequest indexRequest = new IndexRequest("_index").id("_id")
             .source(Map.of())
@@ -2659,6 +2668,103 @@ public class IngestServiceTests extends ESTestCase {
         assertThat(validRequest2.getExecutedPipelines(), equalTo(List.of(pipelineId)));
     }
 
+    public void testRerouteUsesDestinationTemplatePipelines() throws Exception {
+        String systemStream = ".events-system";
+        var descriptor = new SystemDataStreamDescriptor(
+            systemStream,
+            "system events",
+            SystemDataStreamDescriptor.Type.EXTERNAL_UNMANAGED,
+            null,
+            Map.of(),
+            List.of("test"),
+            "test",
+            null
+        );
+        var systemIndices = new SystemIndices(List.of(new SystemIndices.Feature("test", "test feature", List.of(), List.of(descriptor))));
+        IngestService ingestService = createWithProcessors(
+            Map.of(
+                "route",
+                (factories, tag, description, config, projectId) -> new FakeProcessor(
+                    "route",
+                    tag,
+                    description,
+                    doc -> doc.reroute(doc.getFieldValue("destination", String.class))
+                )
+            ),
+            DataStream.DATA_STREAM_FAILURE_STORE_FEATURE::equals,
+            FailureStoreMetrics.NOOP,
+            systemIndices
+        );
+        var projectId = randomProjectIdOrDefault();
+        var templateSettings = Settings.builder().put(IndexSettings.FINAL_PIPELINE.getKey(), "events-final").build();
+        var project = ProjectMetadata.builder(projectId)
+            .put(
+                "events",
+                ComposableIndexTemplate.builder()
+                    .indexPatterns(List.of("events-*", ".events-*"))
+                    .priority(100L)
+                    .template(new Template(templateSettings, null, null))
+                    .dataStreamTemplate(new ComposableIndexTemplate.DataStreamTemplate())
+                    .build()
+            )
+            .put(
+                "system-events",
+                ComposableIndexTemplate.builder()
+                    .indexPatterns(List.of(systemStream))
+                    .dataStreamTemplate(new ComposableIndexTemplate.DataStreamTemplate())
+                    .build()
+            );
+        var initialState = ClusterState.builder(ClusterName.DEFAULT).putProjectMetadata(project).build();
+        var missing = executePut(projectId, putJsonPipelineRequest("route", "{\"processors\":[{\"route\":{}}]}"), initialState);
+        missing = executePut(projectId, putJsonPipelineRequest("events-final", "{\"processors\":[]}"), missing);
+        var backing = IndexMetadata.builder(DataStream.getDefaultBackingIndexName(systemStream, 1))
+            .settings(settings(IndexVersion.current()).put(IndexMetadata.INDEX_HIDDEN_SETTING.getKey(), true))
+            .system(true)
+            .numberOfShards(1)
+            .numberOfReplicas(0)
+            .build();
+        var stream = DataStream.builder(
+            systemStream,
+            DataStream.DataStreamIndices.backingIndicesBuilder(List.of(backing.getIndex())).setRolloverOnWrite(true).build()
+        ).setGeneration(1).setSystem(true).setHidden(true).build();
+        var lazy = ClusterState.builder(missing)
+            .putProjectMetadata(ProjectMetadata.builder(missing.metadata().getProject(projectId)).put(backing, false).put(stream))
+            .build();
+
+        for (var state : List.of(missing, lazy)) {
+            ingestService.applyClusterState(new ClusterChangedEvent("test", state, initialState));
+            var simulated = new SimulateIngestService(ingestService, new SimulateBulkRequest(Map.of(), Map.of(), Map.of(), Map.of(), null));
+            for (var service : List.of(ingestService, simulated)) {
+                var regularRequest = requestToReroute("events-app");
+                var systemRequest = requestToReroute(systemStream);
+                var listener = new PlainActionFuture<Void>();
+                service.executeBulkRequest(
+                    projectId,
+                    2,
+                    List.of(regularRequest, systemRequest),
+                    slot -> fail("document was dropped"),
+                    index -> null,
+                    (slot, index, error) -> fail(error),
+                    (slot, error, status) -> fail(error),
+                    IngestMemoryAccountant.NOOP,
+                    listener
+                );
+                listener.actionGet();
+                assertEquals(List.of("route", "events-final"), regularRequest.getExecutedPipelines());
+                assertEquals(systemStream, systemRequest.index());
+                assertEquals(List.of("route"), systemRequest.getExecutedPipelines());
+            }
+        }
+    }
+
+    private static IndexRequest requestToReroute(String destination) {
+        var request = new IndexRequest("source").source(Map.of("destination", destination))
+            .setPipeline("route")
+            .setFinalPipeline(NOOP_PIPELINE_NAME);
+        request.setListExecutedPipelines(true);
+        return request;
+    }
+
     public void testExecuteFailureRedirection() throws Exception {
         final CompoundProcessor processor = mockCompoundProcessor();
         IngestService ingestService = createWithProcessors(
@@ -3467,7 +3573,8 @@ public class IngestServiceTests extends ESTestCase {
                 public boolean clusterHasFeature(ClusterState state, NodeFeature feature) {
                     return DataStream.DATA_STREAM_FAILURE_STORE_FEATURE.equals(feature);
                 }
-            }
+            },
+            EmptySystemIndices.INSTANCE
         );
         ingestService.addIngestClusterStateListener(ingestClusterStateListener);
 
@@ -3979,6 +4086,7 @@ public class IngestServiceTests extends ESTestCase {
                     return DataStream.DATA_STREAM_FAILURE_STORE_FEATURE.equals(feature);
                 }
             },
+            EmptySystemIndices.INSTANCE,
             consumer
         );
         ingestService.applyClusterState(new ClusterChangedEvent("", clusterState, clusterState));
@@ -4292,6 +4400,15 @@ public class IngestServiceTests extends ESTestCase {
         Predicate<NodeFeature> featureTest,
         FailureStoreMetrics failureStoreMetrics
     ) {
+        return createWithProcessors(processors, featureTest, failureStoreMetrics, EmptySystemIndices.INSTANCE);
+    }
+
+    private static IngestService createWithProcessors(
+        Map<String, Processor.Factory> processors,
+        Predicate<NodeFeature> featureTest,
+        FailureStoreMetrics failureStoreMetrics,
+        SystemIndices systemIndices
+    ) {
         Client client = mock(Client.class);
         ThreadPool threadPool = mock(ThreadPool.class);
         when(threadPool.generic()).thenReturn(EsExecutors.DIRECT_EXECUTOR_SERVICE);
@@ -4319,7 +4436,8 @@ public class IngestServiceTests extends ESTestCase {
                 public boolean clusterHasFeature(ClusterState state, NodeFeature feature) {
                     return featureTest.test(feature);
                 }
-            }
+            },
+            systemIndices
         );
         if (randomBoolean()) {
             /*

@@ -1229,8 +1229,6 @@ public class AzureBlobStore implements BlobStore {
             // thread pool (azure_event_loop), so we need this to be atomic.
             final var bytesRead = new AtomicLong(0L);
 
-            assert length <= ByteSizeValue.ofMb(100L).getBytes() : length;
-            // length is at most 100MB so it's safe to cast back to an integer
             final int parts = Math.toIntExact(length / byteBufferSize);
             final long remaining = length % byteBufferSize;
 

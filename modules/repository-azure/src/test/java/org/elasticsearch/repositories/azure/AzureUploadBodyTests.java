@@ -22,6 +22,7 @@ import org.junit.Before;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.util.concurrent.TimeUnit;
 
@@ -69,6 +70,51 @@ public class AzureUploadBodyTests extends ESTestCase {
         body.flux().take(1).blockLast();
         // the full attempt no longer counts, so the check must not pass with its CRC-64
         assertThat(expectThrows(IOException.class, () -> body.crcOfRead().get()).getMessage(), containsString("expected " + data.length));
+    }
+
+    public void testProviderBodyOverOneHundredMegabytes() throws IOException {
+        // the one block of an atomic write can be as large as max_single_part_upload_size, which is 256 MB by default
+        final long length = ByteSizeUnit.MB.toBytes(100) + between(1, BUFFER_SIZE);
+        final byte[] pattern = randomByteArrayOfLength(between(1, BUFFER_SIZE));
+        final AzureBlobStore.UploadBody body = AzureBlobStore.providerBody(
+            "blob",
+            (offset, len) -> repeating(pattern, offset, len),
+            0L,
+            length,
+            0
+        );
+        final long[] crcAndLength = body.flux().reduce(new long[2], (sum, buffer) -> {
+            sum[0] = Crc64.update(sum[0], buffer.array(), buffer.arrayOffset() + buffer.position(), buffer.remaining());
+            sum[1] += buffer.remaining();
+            return sum;
+        }).block();
+        assertEquals(length, crcAndLength[1]);
+        assertEquals(crcAndLength[0], (long) body.crcOfRead().get());
+    }
+
+    /** A stream of {@code length} bytes, starting at {@code offset} in an endless repeat of {@code pattern}, without holding them all. */
+    private static InputStream repeating(byte[] pattern, long offset, long length) {
+        return new InputStream() {
+            private long position = offset;
+            private final long end = offset + length;
+
+            @Override
+            public int read() {
+                return position < end ? pattern[(int) (position++ % pattern.length)] & 0xff : -1;
+            }
+
+            @Override
+            public int read(byte[] bytes, int off, int len) {
+                if (position >= end) {
+                    return -1;
+                }
+                final int count = (int) Math.min(len, end - position);
+                for (int i = 0; i < count; i++) {
+                    bytes[off + i] = pattern[(int) (position++ % pattern.length)];
+                }
+                return count;
+            }
+        };
     }
 
     private static AzureBlobStore.UploadBody randomBody(byte[] data) {

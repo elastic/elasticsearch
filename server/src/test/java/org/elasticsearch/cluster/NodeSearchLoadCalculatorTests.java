@@ -142,10 +142,10 @@ public class NodeSearchLoadCalculatorTests extends ESTestCase {
         final Map<String, NodeSearchLoadCalculator.NodeLoad> nodeLoads = calculator(allocation).calculate();
 
         // The hosting node has no measurement of its own, so it is charged the cached per-replica share
-        final SearchCopyDemand share = allocation.perReplicaDemand(shardId);
+        final SearchCopyDemand share = allocation.searchCopyDemandResolver().perReplicaDemand(shardId);
         assertThat(share.cpuDemand(), equalTo(shareCpu));
         assertThat(share.threadDemand(), equalTo(shareThreads));
-        assertThat(allocation.perReplicaDemand(shardId), sameInstance(share));
+        assertThat(allocation.searchCopyDemandResolver().perReplicaDemand(shardId), sameInstance(share));
         final NodeSearchLoadCalculator.NodeLoad hostingNodeLoad = nodeLoads.get(hostingNodeName);
         assertThat(hostingNodeLoad.cpuCharge(), equalTo(share.cpuDemand()));
         assertThat(hostingNodeLoad.threadCharge(), equalTo(share.threadDemand()));
@@ -211,10 +211,10 @@ public class NodeSearchLoadCalculatorTests extends ESTestCase {
         assertNull(newCopy.relocatingNodeId());
         calculation.onShardStarted(newCopy);
 
-        final SearchCopyDemand share = allocation.perReplicaDemand(shardId);
+        final SearchCopyDemand share = allocation.searchCopyDemandResolver().perReplicaDemand(shardId);
         assertThat(share.cpuDemand(), equalTo(shardTotal.cpuDemand() / numberOfReplicas));
         assertThat(share.threadDemand(), equalTo(shardTotal.threadDemand() / numberOfReplicas));
-        assertThat(allocation.perReplicaDemand(shardId), sameInstance(share));
+        assertThat(allocation.searchCopyDemandResolver().perReplicaDemand(shardId), sameInstance(share));
         final NodeSearchLoadCalculator.NodeLoad newNodeLoad = calculation.calculation().get(newNodeName);
         assertThat(newNodeLoad.cpuCharge(), equalTo(share.cpuDemand()));
         assertThat(newNodeLoad.threadCharge(), equalTo(share.threadDemand()));
@@ -243,9 +243,9 @@ public class NodeSearchLoadCalculatorTests extends ESTestCase {
         );
         final Map<String, NodeSearchLoadCalculator.NodeLoad> nodeLoads = calculator(allocation).calculate();
 
-        final SearchCopyDemand share = allocation.perReplicaDemand(shardId);
+        final SearchCopyDemand share = allocation.searchCopyDemandResolver().perReplicaDemand(shardId);
         assertThat(share, equalTo(new SearchCopyDemand(0d, 0d)));
-        assertThat(allocation.perReplicaDemand(shardId), sameInstance(share));
+        assertThat(allocation.searchCopyDemandResolver().perReplicaDemand(shardId), sameInstance(share));
 
         final NodeSearchLoadCalculator.NodeLoad nodeLoad = nodeLoads.get(nodeName);
         assertThat(nodeLoad.cpuCharge(), equalTo(share.cpuDemand()));
@@ -278,9 +278,9 @@ public class NodeSearchLoadCalculatorTests extends ESTestCase {
             buildSearchCopy(indexMetadata, 0, hostingNodeName, STARTED),
             buildSearchCopy(indexMetadata, 0, reportingNodeName, STARTED)
         );
-        final SearchCopyDemand share = allocation.perReplicaDemand(shardId);
+        final SearchCopyDemand share = allocation.searchCopyDemandResolver().perReplicaDemand(shardId);
         assertThat(share, equalTo(new SearchCopyDemand(0d, 0d)));
-        assertThat(allocation.perReplicaDemand(shardId), sameInstance(share));
+        assertThat(allocation.searchCopyDemandResolver().perReplicaDemand(shardId), sameInstance(share));
         final Map<String, NodeSearchLoadCalculator.NodeLoad> nodeLoads = calculator(allocation).calculate();
 
         final NodeSearchLoadCalculator.NodeLoad hostingNodeLoad = nodeLoads.get(hostingNodeName);
@@ -372,10 +372,10 @@ public class NodeSearchLoadCalculatorTests extends ESTestCase {
                 .getTargetRelocatingShard()
         );
 
-        final SearchCopyDemand share = allocation.perReplicaDemand(shardId);
+        final SearchCopyDemand share = allocation.searchCopyDemandResolver().perReplicaDemand(shardId);
         assertThat(share.cpuDemand(), equalTo(shardTotal.cpuDemand() / numberOfReplicas));
         assertThat(share.threadDemand(), equalTo(shardTotal.threadDemand() / numberOfReplicas));
-        assertThat(allocation.perReplicaDemand(shardId), sameInstance(share));
+        assertThat(allocation.searchCopyDemandResolver().perReplicaDemand(shardId), sameInstance(share));
         final Map<String, NodeSearchLoadCalculator.NodeLoad> after = calculation.calculation();
         assertThat(after.get(targetNodeName).cpuCharge(), equalTo(share.cpuDemand()));
         assertThat(after.get(targetNodeName).threadCharge(), equalTo(share.threadDemand()));

@@ -13,7 +13,6 @@ import org.elasticsearch.cluster.ClusterInfo;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.DiskUsage;
 import org.elasticsearch.cluster.RestoreInProgress;
-import org.elasticsearch.cluster.SearchCopyDemand;
 import org.elasticsearch.cluster.metadata.DesiredNodes;
 import org.elasticsearch.cluster.metadata.Metadata;
 import org.elasticsearch.cluster.metadata.ProjectId;
@@ -255,11 +254,6 @@ public abstract sealed class RoutingAllocation permits ImmutableRoutingAllocatio
     /** Resolves search copy demands, bound to this allocation's metadata and original {@link ClusterInfo} */
     public SearchCopyDemandResolver searchCopyDemandResolver() {
         return searchCopyDemandResolver;
-    }
-
-    /** See {@link SearchCopyDemandResolver#perReplicaDemand} */
-    public SearchCopyDemand perReplicaDemand(ShardId shardId) {
-        return searchCopyDemandResolver.perReplicaDemand(shardId);
     }
 
     public SnapshotShardSizeInfo snapshotShardSizeInfo() {

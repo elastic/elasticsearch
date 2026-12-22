@@ -110,15 +110,15 @@ public class RoutingAllocationTests extends ESTestCase {
         );
         final RoutingAllocation allocation = allocation(index, Map.of(shard0, shard0Total, shard1, shard1Total));
 
-        final SearchCopyDemand share0 = allocation.perReplicaDemand(shard0);
+        final SearchCopyDemand share0 = allocation.searchCopyDemandResolver().perReplicaDemand(shard0);
         assertThat(share0, equalTo(new SearchCopyDemand(5d, 2d)));
-        assertThat(allocation.perReplicaDemand(shard0), sameInstance(share0));
+        assertThat(allocation.searchCopyDemandResolver().perReplicaDemand(shard0), sameInstance(share0));
         assertThat(allocation.searchCopyDemandResolver().perReplicaDemands, not(hasKey(shard1)));
 
-        final SearchCopyDemand share1 = allocation.perReplicaDemand(shard1);
+        final SearchCopyDemand share1 = allocation.searchCopyDemandResolver().perReplicaDemand(shard1);
         assertThat(share1.cpuDemand(), equalTo(shard1Total.cpuDemand() / 2d));
         assertThat(share1.threadDemand(), equalTo(shard1Total.threadDemand() / 2d));
-        assertThat(allocation.perReplicaDemand(shard0), sameInstance(share0));
+        assertThat(allocation.searchCopyDemandResolver().perReplicaDemand(shard0), sameInstance(share0));
     }
 
     public void testPerReplicaDemandWithReplicasBelowOne() {
@@ -131,9 +131,9 @@ public class RoutingAllocationTests extends ESTestCase {
         );
         final RoutingAllocation allocation = allocation(index, Map.of(shardId, total));
 
-        final SearchCopyDemand share = allocation.perReplicaDemand(shardId);
+        final SearchCopyDemand share = allocation.searchCopyDemandResolver().perReplicaDemand(shardId);
         assertThat(share, equalTo(new SearchCopyDemand(0d, 0d)));
-        assertThat(allocation.perReplicaDemand(shardId), sameInstance(share));
+        assertThat(allocation.searchCopyDemandResolver().perReplicaDemand(shardId), sameInstance(share));
         assertThat(allocation.searchCopyDemandResolver().perReplicaDemands.get(shardId), sameInstance(share));
     }
 
@@ -147,9 +147,9 @@ public class RoutingAllocationTests extends ESTestCase {
         );
         final RoutingAllocation allocation = allocation(index, Map.of(missing, total));
 
-        final SearchCopyDemand share = allocation.perReplicaDemand(missing);
+        final SearchCopyDemand share = allocation.searchCopyDemandResolver().perReplicaDemand(missing);
         assertThat(share, equalTo(new SearchCopyDemand(0d, 0d)));
-        assertThat(allocation.perReplicaDemand(missing), sameInstance(share));
+        assertThat(allocation.searchCopyDemandResolver().perReplicaDemand(missing), sameInstance(share));
         assertThat(allocation.searchCopyDemandResolver().perReplicaDemands.get(missing), sameInstance(share));
     }
 
@@ -163,7 +163,7 @@ public class RoutingAllocationTests extends ESTestCase {
             .build()
             .mutableCloneForSimulation();
 
-        final SearchCopyDemand share = allocation.perReplicaDemand(shardId);
+        final SearchCopyDemand share = allocation.searchCopyDemandResolver().perReplicaDemand(shardId);
         assertThat(share, equalTo(new SearchCopyDemand(5d, 2d)));
 
         final SearchCopyDemand replacement = randomValueOtherThan(
@@ -173,7 +173,7 @@ public class RoutingAllocationTests extends ESTestCase {
         allocation.setSimulatedClusterInfo(clusterInfo(Map.of(shardId, replacement)));
 
         assertThat(allocation.clusterInfo().getPerShardDemands().get(shardId), equalTo(replacement));
-        assertThat(allocation.perReplicaDemand(shardId), sameInstance(share));
+        assertThat(allocation.searchCopyDemandResolver().perReplicaDemand(shardId), sameInstance(share));
     }
 
     public void testDecisionPopulatesLabelForInterestingDecisionsWhenNotDebugging() {

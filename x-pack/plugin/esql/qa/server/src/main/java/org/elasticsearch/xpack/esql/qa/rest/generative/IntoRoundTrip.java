@@ -165,6 +165,11 @@ final class IntoRoundTrip {
             "timestamp field \\[@timestamp\\] is missing",
             attempt -> LOGSDB_MODES.contains(attempt.mode()) && hasNullTimestamp(attempt.ref())
         ),
+        // The timestamp of a logsdb index has one value, and an aggregation such as TOP can leave several in a column of that name.
+        new Refusal(
+            "data stream timestamp field \\[@timestamp\\] encountered multiple values",
+            attempt -> LOGSDB_MODES.contains(attempt.mode()) && hasMultiValuedTimestamp(attempt.ref())
+        ),
         new Refusal("INTO column \\[_id\\] must be of type", IntoRoundTrip::idIsNotAString)
     );
 
@@ -353,6 +358,12 @@ final class IntoRoundTrip {
             // The plain query carries the implicit limit while INTO does not, so the rows to compare with are asked for explicitly,
             // one more than were written so that a write that lost rows (or invented them) shows in the count.
             QueryExecuted reference = test.execute(ref.query() + " | LIMIT " + (totalWritten + 1), ref.depth());
+            if (reference.exception() != null && GenerativeRestTest.isAllowedError(reference.exception().getMessage())) {
+                // One of the errors that a generated query is allowed to fail with, which the limit that asks for all the rows can
+                // bring out: there is nothing to compare the write with.
+                logger.info("INTO [{}] not compared, as {} fails: {}", mode, reference.query(), shortReason(reference.exception()));
+                return;
+            }
             if (reference.exception() != null) {
                 throw new AssertionError(
                     Strings.format(
@@ -493,6 +504,11 @@ final class IntoRoundTrip {
     private static boolean hasNullTimestamp(QueryExecuted ref) {
         int timestamp = indexOf(ref.outputSchema(), "@timestamp");
         return timestamp >= 0 && ref.result().stream().anyMatch(row -> row.get(timestamp) == null);
+    }
+
+    private static boolean hasMultiValuedTimestamp(QueryExecuted ref) {
+        int timestamp = indexOf(ref.outputSchema(), "@timestamp");
+        return timestamp >= 0 && ref.result().stream().anyMatch(row -> row.get(timestamp) instanceof List<?> values && values.size() > 1);
     }
 
     private static boolean idIsNotAString(Attempt attempt) {

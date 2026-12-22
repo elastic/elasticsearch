@@ -97,6 +97,16 @@ public class IntoRoundTripTests extends ESTestCase {
         assertThat(IntoRoundTrip.refusalIsExplained(error, attempt(schema, rows, IndexMode.STANDARD)), equalTo(false));
     }
 
+    public void testAMultiValuedTimestampExplainsItsRefusalOnlyInALogsdbTarget() {
+        String error = "data stream timestamp field [@timestamp] encountered multiple values";
+        List<Column> schema = List.of(column("@timestamp", "date"));
+        List<List<Object>> several = List.of(row(List.of("2024-10-23T12:27:28.948Z", "2024-10-23T13:33:34.937Z")));
+        List<List<Object>> one = List.of(row("2024-10-23T12:27:28.948Z"));
+        assertThat(IntoRoundTrip.refusalIsExplained(error, attempt(schema, several, IndexMode.LOGSDB)), equalTo(true));
+        assertThat(IntoRoundTrip.refusalIsExplained(error, attempt(schema, several, IndexMode.STANDARD)), equalTo(false));
+        assertThat(IntoRoundTrip.refusalIsExplained(error, attempt(schema, one, IndexMode.LOGSDB)), equalTo(false));
+    }
+
     public void testAllTimestampsPresentDoNotExplainAMissingTimestamp() {
         List<Column> schema = List.of(column("@timestamp", "date"), column("a", "integer"));
         List<List<Object>> rows = List.of(row("2020-01-01T00:00:00.000Z", 1));

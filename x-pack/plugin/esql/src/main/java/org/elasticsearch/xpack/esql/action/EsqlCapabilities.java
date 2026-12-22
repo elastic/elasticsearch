@@ -5303,6 +5303,13 @@ public class EsqlCapabilities {
         NESTED_EXPAND_LOOKUP_JOIN(NESTED_EXPAND.isEnabled()),
 
         /**
+         * The nested parent of a {@code FORK} or of subqueries in {@code FROM} holds the nested objects of its row where every branch
+         * gives it the same nested fields, or fills it with nulls. Where branches give it different nested fields it is still an
+         * unsupported column of nulls.
+         */
+        NESTED_COLLECTION_VALUE_ACROSS_MERGES(NESTED_EXPAND.isEnabled()),
+
+        /**
          * A full-text function over a child of {@code NESTED_EXPAND} searches, and scores, the child documents with the mapping of the
          * field, as it does inside {@code NESTED_ANY}. Nodes without this reject it, so a mixed cluster must not run tests of the
          * new behavior.

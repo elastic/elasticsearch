@@ -161,14 +161,53 @@ public class AnalyzerNestedParentColumnTests extends AnalyzerTestCase {
         assertThat(columnsOfNulls(nestedAnalyzerWithoutValues().statement("FROM ne")), hasItems("items", "events"));
     }
 
-    public void testTheCollectionsOfAMergeAreColumnsOfNullsYet() {
+    /** Each branch reads the value of its own rows, so the merged column holds it where every branch gives the same nested fields. */
+    public void testTheCollectionOfAMergeHoldsAValueWhereEveryBranchHasTheSameNestedFields() {
+        for (String query : List.of(
+            "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | KEEP id, items",
+            "FROM (FROM ne), (FROM ne) | KEEP id, items",
+            "FROM (FROM ne | WHERE id == \"1\"), (FROM ne | WHERE id == \"2\") | KEEP id, items"
+        )) {
+            LogicalPlan plan = nestedAnalyzerWithValues().statement(query);
+            assertThat(query, names(plan), equalTo(List.of("id", "items")));
+            assertThat(query, types(plan), equalTo(List.of(DataType.KEYWORD, DataType.NESTED)));
+            assertThat(query, columnsOfNulls(plan), is(empty()));
+        }
+    }
+
+    /** A branch without the column fills it with nulls, which take the nested fields of the other branches. */
+    public void testTheCollectionOfAMergeHoldsAValueBesideABranchWithoutIt() {
+        String query = "FROM (FROM ne | KEEP id, items), (FROM ne_orders) | KEEP id, items";
+        LogicalPlan plan = nestedAnalyzerWithValues().statement(query);
+        assertThat(names(plan), equalTo(List.of("id", "items")));
+        assertThat(columnsOfNulls(plan), is(empty()));
+    }
+
+    public void testACopyOfTheCollectionOfAMergeHoldsItsValue() {
+        for (String query : List.of(
+            "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | EVAL o = items | KEEP id, o",
+            "FROM (FROM ne), (FROM ne) | RENAME items AS o | KEEP id, o"
+        )) {
+            LogicalPlan plan = nestedAnalyzerWithValues().statement(query);
+            assertThat(query, names(plan), equalTo(List.of("id", "o")));
+            assertThat(query, columnsOfNulls(plan), is(empty()));
+        }
+    }
+
+    /** Whose nested fields a merged column would hold is not decided yet, so branches that disagree on them give no value. */
+    public void testTheCollectionOfAMergeWhoseBranchesHaveDifferentNestedFieldsIsAColumnOfNulls() {
+        String query = "FROM (FROM ne | KEEP id, items), (FROM ne_attrs | KEEP id, items) | KEEP id, items";
+        LogicalPlan plan = nestedAnalyzerWithValues().statement(query);
+        assertThat(names(plan), equalTo(List.of("id", "items")));
+        assertThat(columnsOfNulls(plan), equalTo(List.of("items")));
+    }
+
+    public void testTheCollectionOfAMergeIsAColumnOfNullsWhereANodeCannotReadItsValue() {
         for (String query : List.of(
             "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | KEEP id, items",
             "FROM (FROM ne), (FROM ne) | KEEP id, items"
         )) {
-            LogicalPlan plan = nestedAnalyzerWithValues().statement(query);
-            assertThat(query, names(plan), equalTo(List.of("id", "items")));
-            assertThat(query, columnsOfNulls(plan), equalTo(List.of("items")));
+            assertThat(query, columnsOfNulls(nestedAnalyzerWithoutValues().statement(query)), equalTo(List.of("items")));
         }
     }
 

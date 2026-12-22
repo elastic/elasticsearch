@@ -53,7 +53,8 @@ public class QueryLoggingTemplateRegistry extends IndexTemplateRegistry {
     // version 20: peak memory under resources
     // version 21: view_settings under not indexable
     // version 22: cancelled
-    public static final int INDEX_TEMPLATE_VERSION = 22;
+    // version 23: kibana.execution_context, kibana.object
+    public static final int INDEX_TEMPLATE_VERSION = 23;
 
     public static final String QUERY_LOGGING_TEMPLATE_VERSION_VARIABLE = "xpack.stack.querylog.template.version";
 

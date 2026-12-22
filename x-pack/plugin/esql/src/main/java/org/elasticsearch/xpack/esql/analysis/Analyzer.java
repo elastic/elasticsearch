@@ -45,6 +45,8 @@ import org.elasticsearch.xpack.esql.analysis.rules.ResolvePromqlFunctions;
 import org.elasticsearch.xpack.esql.analysis.rules.ResolveUnmapped;
 import org.elasticsearch.xpack.esql.analysis.rules.ResolvedProjects;
 import org.elasticsearch.xpack.esql.analysis.rules.ViewUtils;
+import org.elasticsearch.xpack.esql.approximation.ApproximationColumns;
+import org.elasticsearch.xpack.esql.approximation.ApproximationSettings;
 import org.elasticsearch.xpack.esql.capabilities.ConfigurationAware;
 import org.elasticsearch.xpack.esql.capabilities.TranslationAware;
 import org.elasticsearch.xpack.esql.common.Failure;
@@ -169,6 +171,8 @@ import org.elasticsearch.xpack.esql.inference.ResolvedInference;
 import org.elasticsearch.xpack.esql.into.IntoDestinations;
 import org.elasticsearch.xpack.esql.into.IntoMappingCheck;
 import org.elasticsearch.xpack.esql.into.IntoOptions.Collisions;
+import org.elasticsearch.xpack.esql.optimizer.LogicalOptimizerContext;
+import org.elasticsearch.xpack.esql.optimizer.LogicalPlanOptimizer;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.ApplyWindowFilter;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.SubstituteSurrogateExpressions;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.TranslateTimeSeriesAggregate;
@@ -459,10 +463,75 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
 
     /**
      * Replaces every {@code DESCRIBE} with the table that describes its input. The input stays in the plan
-     * until then, so verification checks it as it would without {@code DESCRIBE}.
+     * until then, so verification checks it as it would without {@code DESCRIBE}. Rules after
+     * {@link ResolveDescribe} can add columns to the input, such as the {@code _timeseries} of a time series
+     * aggregation without grouping; these are described from the final input. The implicit limit of a query
+     * that ends with {@code DESCRIBE} becomes the number of rows of its table, see {@link AddImplicitLimit}.
      */
-    private static LogicalPlan replaceDescribe(LogicalPlan plan) {
-        return plan.transformUp(Describe.class, describe -> describe.table() == null ? describe : describe.table());
+    private LogicalPlan replaceDescribe(LogicalPlan plan) {
+        Describe bounding = boundingDescribe(plan);
+        assert bounding == null || plan instanceof Limit : "a query that ends with DESCRIBE has an implicit limit";
+        Holder<Integer> rows = new Holder<>();
+        LogicalPlan replaced = replaceDescribe(plan, bounding, rows);
+        if (rows.get() == null) {
+            return replaced;
+        }
+        Limit limit = (Limit) replaced;
+        return limit.withLimit(new Literal(limit.source(), rows.get(), DataType.INTEGER));
+    }
+
+    /**
+     * Replaces the {@code DESCRIBE}s of {@code plan}, and sets {@code rows} to the number of rows of the table of {@code bounding}.
+     * A query on the rows of a {@code DESCRIBE} is not approximated, which is decided on the input as written; the
+     * {@code DESCRIBE}s in the input are replaced before its columns are described.
+     */
+    private LogicalPlan replaceDescribe(LogicalPlan plan, @Nullable Describe bounding, Holder<Integer> rows) {
+        return plan.transformDown(Describe.class, describe -> {
+            if (describe.descriptions() == null) {
+                return describe;
+            }
+            boolean approximated = Describe.isDescribe(describe.child()) == false;
+            LogicalPlan input = replaceDescribe(describe.child(), bounding, rows);
+            Map<NameId, ColumnDescription> descriptions = new HashMap<>(describeColumns(input, context()));
+            descriptions.putAll(describe.descriptions());
+            LocalRelation table = describe.withDescriptions(descriptions).table(approximated ? approximationColumns(input) : List.of());
+            if (bounding != null && describe.output().equals(bounding.output())) {
+                rows.set(table.supplier().get().getPositionCount());
+            }
+            return table;
+        });
+    }
+
+    /**
+     * The description of each column of {@code plan}, from the index and lookup resolutions of {@code context}.
+     */
+    private static Map<NameId, ColumnDescription> describeColumns(LogicalPlan plan, AnalyzerContext context) {
+        List<IndexResolution> resolutions = new ArrayList<>(context.indexResolution().values());
+        resolutions.addAll(context.lookupResolution().values());
+        return ColumnDescription.collect(plan, resolutions, context.configuration().newFoldContext());
+    }
+
+    /**
+     * The columns that approximation adds to the output of {@code query}, if it is on: the columns that the optimizer's
+     * substitutions add and that approximation reports on.
+     */
+    private List<Attribute> approximationColumns(LogicalPlan query) {
+        Configuration configuration = context().configuration();
+        if (ApproximationSettings.isOn(QuerySettings.APPROXIMATION.get(configuration.resolvedSettings())) == false) {
+            return List.of();
+        }
+        var optimizerContext = new LogicalOptimizerContext(
+            configuration,
+            configuration.newFoldContext(),
+            context().minimumVersion(),
+            context().flags()
+        );
+        AttributeSet columns = query.outputSet();
+        return LogicalPlanOptimizer.substitute(query, optimizerContext)
+            .output()
+            .stream()
+            .filter(a -> columns.contains(a) == false && ApproximationColumns.approximation(a) != null)
+            .toList();
     }
 
     /**
@@ -657,21 +726,19 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
     }
 
     /**
-     * Computes the table that describes the resolved child of {@code DESCRIBE}. Runs once resolution is done,
-     * so the child's columns, renames and computed fields are final. The table replaces {@code DESCRIBE} after
-     * verification, see {@link #replaceDescribe}.
+     * Collects the description of each column of the resolved child of {@code DESCRIBE}. Runs once resolution is
+     * done, so the child's columns, renames and computed fields are final. {@link #replaceDescribe} turns them into
+     * the table after verification.
      */
     private static class ResolveDescribe extends ParameterizedAnalyzerRule<Describe, AnalyzerContext> {
         @Override
         protected LogicalPlan rule(Describe describe, AnalyzerContext context) {
-            if (describe.table() != null || describe.child().resolved() == false || describe.child().anyMatch(Into.class::isInstance)) {
+            if (describe.descriptions() != null
+                || describe.child().resolved() == false
+                || describe.child().anyMatch(Into.class::isInstance)) {
                 return describe;
             }
-            List<IndexResolution> resolutions = new ArrayList<>(context.indexResolution().values());
-            resolutions.addAll(context.lookupResolution().values());
-            return describe.withTable(
-                describe.describe(ColumnDescription.collect(describe.child(), resolutions, context.configuration().newFoldContext()))
-            );
+            return describe.withDescriptions(describeColumns(describe.child(), context));
         }
 
         @Override
@@ -4497,8 +4564,8 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
     }
 
     /**
-     * The {@code DESCRIBE} that {@code plan} ends with, followed only by commands that don't add rows and no {@code LIMIT},
-     * or {@code null}. Such a plan returns at most one row per column of the input of the {@code DESCRIBE}.
+     * The {@code DESCRIBE} that {@code plan} ends with, followed only by commands that don't add rows, or {@code null}. Such a
+     * plan returns at most one row per column of the input of the {@code DESCRIBE}.
      */
     @Nullable
     private static Describe boundingDescribe(LogicalPlan plan) {
@@ -4506,7 +4573,8 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             || plan instanceof Eval
             || plan instanceof Filter
             || plan instanceof OrderBy
-            || plan instanceof RegexExtract) {
+            || plan instanceof RegexExtract
+            || plan instanceof Limit) {
             plan = ((UnaryPlan) plan).child();
         }
         return plan instanceof Describe describe ? describe : null;
@@ -4537,7 +4605,8 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             }
             Describe describe = boundingDescribe(logicalPlan);
             if (describe != null) {
-                // DESCRIBE returns one row per column, so a lower limit would only drop columns.
+                // DESCRIBE returns one row per column, so a lower limit would only drop columns. Once the table is known,
+                // replaceDescribe sets the limit to its number of rows.
                 var source = logicalPlan.source();
                 return new Limit(source, new Literal(source, describe.child().output().size(), DataType.INTEGER), logicalPlan);
             }

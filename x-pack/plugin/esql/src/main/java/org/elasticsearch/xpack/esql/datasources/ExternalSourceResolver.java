@@ -268,6 +268,7 @@ public class ExternalSourceResolver {
      * clear, so a failure that reaches the caller is.
      */
     private volatile boolean objectChangeRetryAhead;
+    private volatile boolean forceUnboundedListing;
     /** The listings and file-metadata entries this query read from the caches, so a failure can drop exactly those. */
     private final Set<ListingCacheKey> usedListings = ConcurrentHashMap.newKeySet();
     private final Set<FileMetadataCacheKey> usedFileMetadata = ConcurrentHashMap.newKeySet();
@@ -434,6 +435,15 @@ public class ExternalSourceResolver {
     }
 
     /**
+     * Forces multi-file resolution to request {@link ListingExtents#UNBOUNDED} even for schema modes
+     * that could otherwise settle on a bounded prefix, while keeping {@link ResolutionDemand#ROWS}
+     * semantics for per-file footer reads. Used by background warming.
+     */
+    public void forceUnboundedListing(boolean forceUnboundedListing) {
+        this.forceUnboundedListing = forceUnboundedListing;
+    }
+
+    /**
      * Reserves this resolution's listing against the query's planning reservation, as it is listed.
      * <p>
      * The listing walk reserves a batch of entries at a time, so a dataset this node cannot hold trips the breaker
@@ -496,6 +506,10 @@ public class ExternalSourceResolver {
         }
         cacheService.invalidateListings(usedListings);
         cacheService.invalidateFileMetadata(usedFileMetadata);
+    }
+
+    Set<ListingCacheKey> usedListings() {
+        return Collections.unmodifiableSet(usedListings);
     }
 
     /** Maximum in-flight per-file metadata reads for a multi-file discovery. Visible for wiring tests. */
@@ -681,6 +695,36 @@ public class ExternalSourceResolver {
         @Nullable IntSupplier maxListedObjects,
         @Nullable IntSupplier maxDirectoryListings
     ) {
+        this(
+            executor,
+            dataSourceModule,
+            settings,
+            cacheService,
+            isCancelled,
+            metadataReadConcurrency,
+            threadContext,
+            maxDiscoveredFiles,
+            maxGlobExpansion,
+            maxListedObjects,
+            maxDirectoryListings,
+            null
+        );
+    }
+
+    public ExternalSourceResolver(
+        Executor executor,
+        DataSourceModule dataSourceModule,
+        Settings settings,
+        @Nullable ExternalSourceCacheService cacheService,
+        @Nullable BooleanSupplier isCancelled,
+        int metadataReadConcurrency,
+        @Nullable ThreadContext threadContext,
+        @Nullable IntSupplier maxDiscoveredFiles,
+        @Nullable IntSupplier maxGlobExpansion,
+        @Nullable IntSupplier maxListedObjects,
+        @Nullable IntSupplier maxDirectoryListings,
+        @Nullable DatasetListingService listingService
+    ) {
         if (metadataReadConcurrency < 1) {
             throw new IllegalArgumentException("metadataReadConcurrency must be >= 1, got: " + metadataReadConcurrency);
         }
@@ -691,14 +735,16 @@ public class ExternalSourceResolver {
         this.dataSourceModule = dataSourceModule;
         this.settings = settings;
         this.cacheService = cacheService;
-        this.listingService = new DatasetListingService(
-            settings,
-            cacheService,
-            maxDiscoveredFiles,
-            maxGlobExpansion,
-            maxListedObjects,
-            maxDirectoryListings
-        );
+        this.listingService = listingService != null
+            ? listingService
+            : new DatasetListingService(
+                settings,
+                cacheService,
+                maxDiscoveredFiles,
+                maxGlobExpansion,
+                maxListedObjects,
+                maxDirectoryListings
+            );
         this.isCancelled = isCancelled;
         this.metrics = dataSourceModule == null ? ExternalSourceMetrics.NOOP : dataSourceModule.externalSourceMetrics();
         this.metadataReadConcurrency = metadataReadConcurrency;
@@ -1211,6 +1257,22 @@ public class ExternalSourceResolver {
 
     private RuntimeException doMapResolveFailure(String path, Exception e) {
         if (e instanceof TaskCancelledException tce) {
+            if (leaderFailureAsCancellation) {
+                CircuitBreakingException breaking = (CircuitBreakingException) ExceptionsHelper.unwrap(tce, CircuitBreakingException.class);
+                if (breaking != null) {
+                    LOGGER.debug("Failed to resolve external source [{}]: {}", path, breaking.getMessage(), breaking);
+                    return new CircuitBreakingException(
+                        breaking.getMessage(),
+                        breaking.getBytesWanted(),
+                        breaking.getByteLimit(),
+                        breaking.getDurability()
+                    );
+                }
+                if (tce.getCause() != null) {
+                    LOGGER.debug("Background warming resolution aborted for [{}]", path, tce);
+                    return tce;
+                }
+            }
             LOGGER.debug("External source resolution cancelled for [{}]", path);
             return ExternalFailures.detach(tce);
         }
@@ -2520,12 +2582,19 @@ public class ExternalSourceResolver {
 
     /**
      * Lists a multi-file source via cache or direct expansion. When a prefix bound is active on an
-     * {@code EAGER_STATS} query and a complete unbounded listing is already cached, backs off to
-     * {@link ListingExtents#UNBOUNDED} so warm dataset-aggregate cache hits stay intact; otherwise, if
-     * the truncated sample detects any path-derived partition columns that are not proven fixed by
-     * {@link #templatePartitionSchemaFixedWithoutFullListing}, drops the bound and re-lists eagerly
-     * with {@link ListingExtents#UNBOUNDED} so partition detection sees every path; the discarded
-     * sample's planning memory is refunded first.
+     * {@code EAGER_STATS} query:
+     * <ul>
+     *   <li>For cacheable {@link #hivePartitionSchemaSampleable} configs, reuses a cached complete
+     *       unbounded listing only when it fits {@code extents.maxFiles()} or
+     *       {@link #hiveSampleMatchesCachedSchema} confirms its schema matches the sample; otherwise
+     *       keeps the bounded request as-is without backing off to {@link ListingExtents#UNBOUNDED}.</li>
+     *   <li>Otherwise, if a complete unbounded listing is already cached, backs off to
+     *       {@link ListingExtents#UNBOUNDED} so warm dataset-aggregate cache hits stay intact. If not,
+     *       and the truncated sample detects any path-derived partition columns that are not proven
+     *       fixed by {@link #templatePartitionSchemaFixedWithoutFullListing}, drops the bound and
+     *       re-lists eagerly with {@link ListingExtents#UNBOUNDED} so partition detection sees every
+     *       path; the discarded sample's planning memory is refunded first.</li>
+     * </ul>
      */
     private void listMultiFileAsync(
         String path,
@@ -2564,6 +2633,34 @@ public class ExternalSourceResolver {
             attempt.run(extents, planningMemory(), listener);
             return;
         }
+        if (cacheable && hivePartitionSchemaSampleable(config)) {
+            final FileList cached;
+            try {
+                cached = listingService.cachedUnboundedListingIfMatching(
+                    path,
+                    storagePath,
+                    provider,
+                    storageIdentity,
+                    secretIdentity,
+                    hints,
+                    config,
+                    folderRange,
+                    candidate -> candidate.fileCount() <= extents.maxFiles()
+                        || hiveSampleMatchesCachedSchema(candidate, extents.maxFiles(), config, planningReservation),
+                    planningMemory(),
+                    usedListings::add
+                );
+            } catch (Exception e) {
+                listener.onFailure(e);
+                return;
+            }
+            if (cached != null) {
+                listener.onResponse(cached);
+                return;
+            }
+            attempt.run(extents, planningMemory(), listener);
+            return;
+        }
         if (cacheable
             && listingService.hasCachedUnboundedListing(
                 path,
@@ -2581,6 +2678,7 @@ public class ExternalSourceResolver {
         ExternalPlanningReservation.Run sampleRun = planningReservation != null ? planningReservation.openRun() : null;
         ActionListener<FileList> sampleListener = ActionListener.wrap(listing -> {
             if (listing.isTruncated()
+                && hivePartitionSchemaSampleable(config) == false
                 && (hasPartitionColumns(listing) || templatePartitionSchemaFixedWithoutFullListing(path, config))
                 && templatePartitionSchemaFixedWithoutFullListing(path, config, listing.partitionMetadata()) == false) {
                 Releasables.close(sampleRun);
@@ -2596,6 +2694,47 @@ public class ExternalSourceResolver {
             listener.onFailure(e);
         });
         ActionListener.run(sampleListener, l -> attempt.run(extents, sampleRun != null ? sampleRun : planningMemory(), l));
+    }
+
+    private static boolean hiveSampleMatchesCachedSchema(
+        FileList cached,
+        int sampleSize,
+        Map<String, Object> config,
+        @Nullable ExternalPlanningReservation reservation
+    ) {
+        try (ExternalPlanningReservation.Run validationRun = reservation != null ? reservation.openRun() : null) {
+            if (validationRun != null) {
+                int colCount = sampleSize > 0 ? HivePartitionDetector.extractPartitions(cached.path(0)).size() : 0;
+                long sampleBytes = (long) sampleSize * FileList.LISTING_BYTES_PER_ENTRY;
+                long detectorBytes = (long) sampleSize * colCount * 16L;
+                validationRun.reserve(Math.addExact(sampleBytes, detectorBytes));
+            }
+            List<StorageEntry> sampleEntries = new ArrayList<>(sampleSize);
+            for (int i = 0; i < sampleSize; i++) {
+                sampleEntries.add(new StorageEntry(cached.path(i), cached.size(i), Instant.EPOCH));
+            }
+            PartitionConfig partitionConfig = PartitionConfig.fromConfig(config);
+            PartitionMetadata sampleMeta = HivePartitionDetector.of(partitionConfig.declaredTypes()).detect(sampleEntries, ignored -> {});
+            Map<String, DataType> cachedCols = cached.partitionMetadata() == null
+                ? Map.of()
+                : cached.partitionMetadata().partitionColumns();
+            return sampleMeta.partitionColumns().equals(cachedCols);
+        }
+    }
+
+    /**
+     * Whether the partition strategy can only yield Hive columns, whose sample-detected schema Phase 2 pages
+     * under ({@code valuedOver} plus per-page fit and missing-key warnings) exactly like a row query.
+     * {@link PartitionConfig.Strategy#AUTO} with a usable template is excluded: the full listing can collapse
+     * Hive and fall back to the template, renaming the columns.
+     */
+    static boolean hivePartitionSchemaSampleable(Map<String, Object> config) {
+        PartitionConfig pc = PartitionConfig.fromConfig(config);
+        return switch (pc.strategy()) {
+            case HIVE -> true;
+            case AUTO -> pc.pathTemplate() == null || TemplatePartitionDetector.parseTemplateColumns(pc.pathTemplate()).isEmpty();
+            case TEMPLATE, NONE -> false;
+        };
     }
 
     private static boolean hasPartitionColumns(FileList listing) {
@@ -2705,10 +2844,11 @@ public class ExternalSourceResolver {
      * can answer it. Either the query must not want dataset-wide statistics (which fold every file), or
      * {@code external_paged_reducers} is enabled for a registered reader (which bounds Phase 1 so Phase 2
      * can page, though Phase 2 may still list eagerly depending on distribution, partition walks, or
-     * listing shape; Phase 1 starts {@code UNBOUNDED} when {@code partition_types} or {@code TEMPLATE}
-     * partitioning is configured — unless {@link #templatePartitionSchemaFixedWithoutFullListing} holds —
-     * or drops the bound when the truncated sample detects any undeclared or variable-depth partition
-     * columns). And the
+     * listing shape; for template-capable strategies, Phase 1 starts {@code UNBOUNDED} when
+     * {@code partition_types} or {@code TEMPLATE} partitioning is configured — unless
+     * {@link #templatePartitionSchemaFixedWithoutFullListing} holds — or drops the bound when the
+     * truncated sample detects any undeclared or variable-depth partition columns; Hive-only strategies
+     * ({@link #hivePartitionSchemaSampleable}) keep the sample bound like row queries). And the
      * dataset must not have chosen its own file order: a prefix is a prefix in provider order, and any other order
      * makes the listing something other than the whole glob's front, which would move the file {@code FIRST_FILE_WINS}
      * reads. Filters still reach the expander and narrow which keys are kept; this prefix bound still applies, so a
@@ -2723,13 +2863,17 @@ public class ExternalSourceResolver {
         @Nullable String formatName,
         boolean externalPagedReducers
     ) {
+        if (forceUnboundedListing) {
+            return ListingExtents.UNBOUNDED;
+        }
         if (schemaAnswerableFromAPrefix(schemaResolution) == false) {
             return ListingExtents.UNBOUNDED;
         }
         // A dataset-wide aggregate folds every file, so this query needs the whole dataset listed - unless
         // external_paged_reducers is enabled and the format reader supports Phase 2 paging (both text/line
         // formats and footer-stats formats such as Parquet/ORC), in which case Phase 2 pages the full
-        // listing instead of holding it from Phase 1. Skip the throwaway sample when partition_types or
+        // listing instead of holding it from Phase 1. Hive-only strategies keep the sample bound like row
+        // queries. For template-capable strategies, skip the throwaway sample when partition_types or
         // TEMPLATE partitioning is explicitly configured unless every template column is declared and the
         // glob guarantees fixed directory depth, since Phase 1 would re-list UNBOUNDED anyway once
         // partitions are seen.
@@ -2739,6 +2883,7 @@ public class ExternalSourceResolver {
             }
             PartitionConfig partitionConfig = PartitionConfig.fromConfig(config);
             if ((partitionConfig.declaredTypes().isEmpty() == false || partitionConfig.strategy() == PartitionConfig.Strategy.TEMPLATE)
+                && hivePartitionSchemaSampleable(config) == false
                 && templatePartitionSchemaFixedWithoutFullListing(path, config) == false) {
                 return ListingExtents.UNBOUNDED;
             }
@@ -2988,10 +3133,22 @@ public class ExternalSourceResolver {
      */
     private Configured<StorageProvider> resolveProvider(StoragePath storagePath, Map<String, Object> config) {
         StorageProviderRegistry registry = dataSourceModule.storageProviderRegistry();
+        Configured<StorageProvider> resolved;
         if (config != null && config.isEmpty() == false) {
-            return registry.createProviderTrackingConsumedKeys(storagePath.scheme(), settings, storageConfig(config));
+            resolved = registry.createProviderTrackingConsumedKeys(storagePath.scheme(), settings, storageConfig(config));
+        } else {
+            resolved = Configured.empty(registry.provider(storagePath));
         }
-        return Configured.empty(registry.provider(storagePath));
+        FileSplitProvider.WarmingGate gate = BudgetedStorageProvider.currentGate();
+        if (gate == null) {
+            return resolved;
+        }
+        return new Configured<>(
+            BudgetedStorageProvider.wrap(resolved.value(), gate),
+            resolved.consumedKeys(),
+            resolved.identity(),
+            resolved.secretIdentity()
+        );
     }
 
     /**
@@ -5154,8 +5311,10 @@ public class ExternalSourceResolver {
         }
 
         Exception lastFailure = null;
+        List<ExternalSourceFactory> tried = new ArrayList<>(2);
         for (ExternalSourceFactory factory : dataSourceModule.sourceFactories().values()) {
-            if (factory.canHandle(path, config)) {
+            if (factory.canHandle(path, config) && containsFactoryIdentity(tried, factory) == false) {
+                tried.add(factory);
                 // Validate outside the try block so a user config error (unknown key) propagates
                 // immediately rather than being swallowed as a factory failure and retried against
                 // the next factory in the registry. Warnings are buffered, not emitted here: this
@@ -5164,6 +5323,9 @@ public class ExternalSourceResolver {
                 try {
                     return factory.resolveMetadata(path, config);
                 } catch (Exception e) {
+                    if (ExceptionsHelper.unwrap(e, TaskCancelledException.class) != null || isCancelled()) {
+                        throw e;
+                    }
                     LOGGER.debug("Factory [{}] claimed path [{}] but failed: {}", factory.type(), path, e.getMessage());
                     lastFailure = e;
                 }
@@ -5250,7 +5412,7 @@ public class ExternalSourceResolver {
             // Config-aware, like the synchronous resolveSingleSource: an explicit `format` names the reader
             // directly, so it must claim a resource whose extension alone says nothing. Every multi-file resolve
             // reaches here, so the path-only form would make `format` a no-op for all of them.
-            if (factory.canHandle(path, config)) {
+            if (factory.canHandle(path, config) && containsFactoryIdentity(candidates, factory) == false) {
                 candidates.add(factory);
             }
         }
@@ -5260,6 +5422,15 @@ public class ExternalSourceResolver {
             metadataNotices(speculation).addAll(meta.warnings());
             return meta;
         }));
+    }
+
+    private static boolean containsFactoryIdentity(List<ExternalSourceFactory> list, ExternalSourceFactory target) {
+        for (int i = 0; i < list.size(); i++) {
+            if (list.get(i) == target) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -5292,7 +5463,9 @@ public class ExternalSourceResolver {
         }
         ExternalSourceFactory factory = candidates.get(index);
         ActionListener<SourceMetadata> next = ActionListener.wrap(listener::onResponse, e -> {
-            if (speculation != null && anchorNeedsFallback(speculation, e)) {
+            if (ExceptionsHelper.unwrap(e, TaskCancelledException.class) != null
+                || isCancelled()
+                || (speculation != null && anchorNeedsFallback(speculation, e))) {
                 listener.onFailure(e);
                 return;
             }

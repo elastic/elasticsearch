@@ -297,6 +297,7 @@ public class FileSplitProviderScanListingTests extends ESTestCase {
             settings,
             null,
             listingService,
+            null,
             null
         );
     }
@@ -311,6 +312,7 @@ public class FileSplitProviderScanListingTests extends ESTestCase {
             registry,
             formatRegistry,
             settings,
+            null,
             null,
             null,
             null

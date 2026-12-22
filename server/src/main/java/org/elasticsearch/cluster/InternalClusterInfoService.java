@@ -377,9 +377,10 @@ public class InternalClusterInfoService implements ClusterInfoService, ClusterSt
                 runFetch(new ActionListener<SearchLoadMetrics>() {
                     @Override
                     public void onResponse(SearchLoadMetrics searchLoadMetrics) {
-                        searchCopyDemands = searchLoadMetrics.searchCopyDemands();
-                        nodeSearchCapacities = searchLoadMetrics.nodeSearchCapacities();
-                        perShardDemands = searchLoadMetrics.perShardDemands();
+                        final SearchLoadMetrics adjustedSearchLoadMetrics = adjustSearchLoadMetrics(searchLoadMetrics);
+                        searchCopyDemands = adjustedSearchLoadMetrics.searchCopyDemands();
+                        nodeSearchCapacities = adjustedSearchLoadMetrics.nodeSearchCapacities();
+                        perShardDemands = adjustedSearchLoadMetrics.perShardDemands();
                     }
 
                     @Override
@@ -724,6 +725,11 @@ public class InternalClusterInfoService implements ClusterInfoService, ClusterSt
     // allow tests to adjust the cache sizes and commitment stats on receipt
     CacheSizesAndCommitmentStats adjustCacheSizesAndCommitmentStats(CacheSizesAndCommitmentStats cacheSizesAndCommitmentStats) {
         return cacheSizesAndCommitmentStats;
+    }
+
+    // allow tests to replace the collected search load metrics on receipt
+    SearchLoadMetrics adjustSearchLoadMetrics(SearchLoadMetrics searchLoadMetrics) {
+        return searchLoadMetrics;
     }
 
     void refreshAsync(ActionListener<ClusterInfo> future) {

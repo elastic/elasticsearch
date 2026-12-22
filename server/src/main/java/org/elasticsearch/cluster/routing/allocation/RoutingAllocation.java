@@ -12,6 +12,7 @@ package org.elasticsearch.cluster.routing.allocation;
 import org.elasticsearch.cluster.ClusterInfo;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.DiskUsage;
+import org.elasticsearch.cluster.NodeSearchLoadCalculator;
 import org.elasticsearch.cluster.RestoreInProgress;
 import org.elasticsearch.cluster.SearchCopyDemandResolver;
 import org.elasticsearch.cluster.metadata.DesiredNodes;
@@ -67,6 +68,9 @@ public abstract sealed class RoutingAllocation permits ImmutableRoutingAllocatio
     final Map<String, Double> nodeMaxShardWriteLoadProportionCache = new ConcurrentHashMap<>();
 
     private final SearchCopyDemandResolver searchCopyDemandResolver;
+
+    // Lazily seeded from the routing table and the cluster info
+    NodeSearchLoadCalculator.IncrementalRoutingNodeSearchLoadCalculation searchLoadCalculation;
 
     private Map<ShardId, Set<String>> ignoredShardToNodes = null;
 
@@ -255,6 +259,39 @@ public abstract sealed class RoutingAllocation permits ImmutableRoutingAllocatio
     /** Resolves search copy demands, bound to this allocation's metadata and original {@link ClusterInfo} */
     public SearchCopyDemandResolver searchCopyDemandResolver() {
         return searchCopyDemandResolver;
+    }
+
+    /**
+     * The search load charged to this node. {@code null} when the node has no active search copy.
+     */
+    @Nullable
+    public NodeSearchLoadCalculator.NodeLoad searchNodeLoad(String nodeId) {
+        return searchLoadCalculation().nodeLoad(nodeId);
+    }
+
+    private NodeSearchLoadCalculator.IncrementalRoutingNodeSearchLoadCalculation searchLoadCalculation() {
+        if (searchLoadCalculation == null) {
+            searchLoadCalculation = new NodeSearchLoadCalculator.IncrementalRoutingNodeSearchLoadCalculation(
+                routingNodes(),
+                clusterInfo().getNodeSearchCapacities(),
+                searchCopyDemandResolver()
+            );
+        }
+        return searchLoadCalculation;
+    }
+
+    /** Drop the cached search load so the next read is seeded from the current routing table and cluster info. */
+    protected void invalidateSearchLoadCalculation() {
+        searchLoadCalculation = null;
+    }
+
+    /**
+     * A shard has started, so updates the search load on the starting node
+     */
+    protected void onSearchCopyStarted(ShardRouting initializingShard) {
+        if (searchLoadCalculation != null) {
+            searchLoadCalculation.onShardStarted(initializingShard);
+        }
     }
 
     public SnapshotShardSizeInfo snapshotShardSizeInfo() {

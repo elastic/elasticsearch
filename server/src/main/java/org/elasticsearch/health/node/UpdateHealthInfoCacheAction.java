@@ -36,8 +36,7 @@ import java.util.Objects;
 import static org.elasticsearch.health.node.HealthInfo.DATA_RECOVERY_HEALTH_INFO;
 import static org.elasticsearch.health.node.HealthInfo.DLM_FROZEN_TRANSITIONS_HEALTH_INFO;
 import static org.elasticsearch.health.node.HealthInfo.FILE_SETTINGS_HEALTH_INFO;
-import static org.elasticsearch.health.node.HealthInfo.LOCAL_RECOVERY_RETRIES_HEALTH_INFO;
-import static org.elasticsearch.indices.recovery.RecoveryState.RECOVERY_LOCAL_RETRY_COUNT_REMOVED_TRANSPORT_VERSION;
+import static org.elasticsearch.health.node.HealthInfo.transportHasLegacyLocalRetries;
 
 /**
  * This action allows a node to send their health info to the selected health node.
@@ -105,9 +104,7 @@ public class UpdateHealthInfoCacheAction extends ActionType<AcknowledgedResponse
             this.dataRecoveryHealthInfo = in.getTransportVersion().supports(DATA_RECOVERY_HEALTH_INFO)
                 ? in.readOptionalWriteable(DataRecoveryHealthInfo::new)
                 : null;
-            // the field existed on the wire only between these two versions; local recovery retries are no longer tracked, so discard it
-            if (in.getTransportVersion().supports(LOCAL_RECOVERY_RETRIES_HEALTH_INFO)
-                && in.getTransportVersion().supports(RECOVERY_LOCAL_RETRY_COUNT_REMOVED_TRANSPORT_VERSION) == false) {
+            if (transportHasLegacyLocalRetries(in.getTransportVersion())) {
                 in.readOptionalWriteable(LocalRecoveryRetriesHealthInfo::new);
             }
         }
@@ -164,9 +161,7 @@ public class UpdateHealthInfoCacheAction extends ActionType<AcknowledgedResponse
             if (out.getTransportVersion().supports(DATA_RECOVERY_HEALTH_INFO)) {
                 out.writeOptionalWriteable(dataRecoveryHealthInfo);
             }
-            // the field existed on the wire only between these two versions; local recovery retries are no longer tracked, so send nothing
-            if (out.getTransportVersion().supports(LOCAL_RECOVERY_RETRIES_HEALTH_INFO)
-                && out.getTransportVersion().supports(RECOVERY_LOCAL_RETRY_COUNT_REMOVED_TRANSPORT_VERSION) == false) {
+            if (transportHasLegacyLocalRetries(out.getTransportVersion())) {
                 out.writeOptionalWriteable(null);
             }
         }

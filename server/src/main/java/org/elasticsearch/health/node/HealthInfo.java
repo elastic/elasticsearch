@@ -52,6 +52,13 @@ public record HealthInfo(
     // path still goes through a node older than RECOVERY_LOCAL_RETRY_COUNT_REMOVED_TRANSPORT_VERSION.
     static final TransportVersion LOCAL_RECOVERY_RETRIES_HEALTH_INFO = TransportVersion.fromName("local_recovery_retries_health_info");
 
+    /// the `local_retries` field existed on the wire only between these two versions;
+    /// local recovery retries are no longer tracked, so send/receive nothing
+    static boolean transportHasLegacyLocalRetries(TransportVersion transportVersion) {
+        return transportVersion.supports(LOCAL_RECOVERY_RETRIES_HEALTH_INFO)
+            && transportVersion.supports(RECOVERY_LOCAL_RETRY_COUNT_REMOVED_TRANSPORT_VERSION) == false;
+    }
+
     public HealthInfo {
         requireNonNull(fileSettingsHealthInfo);
     }
@@ -90,13 +97,7 @@ public record HealthInfo(
                 ? input.readOptionalWriteable(DataRecoveryHealthInfo::new)
                 : null
         );
-        discardLegacyLocalRecoveryRetriesHealthInfo(input);
-    }
-
-    private static void discardLegacyLocalRecoveryRetriesHealthInfo(StreamInput input) throws IOException {
-        // the field existed on the wire only between these two versions; local recovery retries are no longer tracked, so discard it
-        if (input.getTransportVersion().supports(LOCAL_RECOVERY_RETRIES_HEALTH_INFO)
-            && input.getTransportVersion().supports(RECOVERY_LOCAL_RETRY_COUNT_REMOVED_TRANSPORT_VERSION) == false) {
+        if (transportHasLegacyLocalRetries(input.getTransportVersion())) {
             input.readMap(LocalRecoveryRetriesHealthInfo::new);
         }
     }
@@ -115,9 +116,7 @@ public record HealthInfo(
         if (output.getTransportVersion().supports(DATA_RECOVERY_HEALTH_INFO)) {
             output.writeOptionalWriteable(dataRecoveryHealthInfo);
         }
-        // the field existed on the wire only between these two versions; local recovery retries are no longer tracked, so send nothing
-        if (output.getTransportVersion().supports(LOCAL_RECOVERY_RETRIES_HEALTH_INFO)
-            && output.getTransportVersion().supports(RECOVERY_LOCAL_RETRY_COUNT_REMOVED_TRANSPORT_VERSION) == false) {
+        if (transportHasLegacyLocalRetries(output.getTransportVersion())) {
             output.writeMap(Map.of(), StreamOutput::writeWriteable);
         }
     }

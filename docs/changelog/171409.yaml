@@ -1,0 +1,5 @@
+area: Search
+issues: []
+pr: 171409
+summary: Preserve thread context on field caps retries
+type: bug

@@ -1683,7 +1683,7 @@ tx:integer | pod:keyword
 967        | two
 ;
 
-// The last of two groupings of the same name wins, see https://github.com/elastic/elasticsearch/issues/171217
+// The last of two groupings of the same name wins
 tsDuplicateGroupingNamesLastIsDimension
 required_capability: ts_command_v0
 required_capability: fix_aggs_multiple_input_fields

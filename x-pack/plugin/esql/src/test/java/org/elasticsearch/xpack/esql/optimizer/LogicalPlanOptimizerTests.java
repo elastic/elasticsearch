@@ -7610,9 +7610,7 @@ public class LogicalPlanOptimizerTests extends AbstractLogicalPlanOptimizerTests
     }
 
     /**
-     * Regression for https://github.com/elastic/elasticsearch/issues/153507:
-     * a TS STATS aggregate alias that collides with a grouping key must be shadowed (grouping wins)
-     * when TranslateTimeSeriesAggregate builds the PackDims Project, matching non-TS STATS behavior.
+     * A TS STATS aggregate alias that collides with a grouping key must be shadowed (grouping wins), matching non-TS STATS behavior.
      */
     public void testMetricsAggregateAliasCollidesWithGroupingKey() {
         assumeTrue(
@@ -7626,8 +7624,8 @@ public class LogicalPlanOptimizerTests extends AbstractLogicalPlanOptimizerTests
     }
 
     /**
-     * Regression for https://github.com/elastic/elasticsearch/issues/171217: the last of two groupings of the same name
-     * wins in TS STATS, as in a regular STATS. Grouping by a dimension used to fail in the optimizer.
+     * The last of two groupings of the same name wins in TS STATS, as in a regular STATS. Grouping by a dimension used to fail
+     * in the optimizer.
      */
     public void testMetricsDuplicateGroupingNamesOnDimension() {
         LogicalPlan plan = planMetricsStatement("TS k8s | STATS m = max(rate(network.total_cost)) BY pod = TO_UPPER(pod), pod");

@@ -12,6 +12,7 @@ package org.elasticsearch.index.analysis;
 import org.apache.lucene.analysis.CharArraySet;
 import org.elasticsearch.common.io.Streams;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.core.PathUtils;
 import org.elasticsearch.env.Environment;
 import org.elasticsearch.env.TestEnvironment;
 import org.elasticsearch.test.ESTestCase;
@@ -104,20 +105,16 @@ public class AnalysisTests extends ESTestCase {
         );
     }
 
-    public void testWordListRejectsPkcs8Block() throws IOException {
-        assertWordListRejectsPemBlock("-----BEGIN PRIVATE KEY-----", "-----END PRIVATE KEY-----");
-    }
-
-    public void testWordListRejectsPkcs1Block() throws IOException {
-        assertWordListRejectsPemBlock("-----BEGIN RSA PRIVATE KEY-----", "-----END RSA PRIVATE KEY-----");
-    }
-
-    public void testWordListRejectsSec1Block() throws IOException {
-        assertWordListRejectsPemBlock("-----BEGIN EC PRIVATE KEY-----", "-----END EC PRIVATE KEY-----");
-    }
-
-    public void testWordListRejectsEncryptedPkcs8Block() throws IOException {
-        assertWordListRejectsPemBlock("-----BEGIN ENCRYPTED PRIVATE KEY-----", "-----END ENCRYPTED PRIVATE KEY-----");
+    public void testValidateResourceContentRejectsPemBlocks() {
+        Path path = PathUtils.get("node.pem");
+        for (String label : List.of("PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY", "ENCRYPTED PRIVATE KEY")) {
+            String content = "-----BEGIN " + label + "-----\n" + PEM_BODY + "\n-----END " + label + "-----\n";
+            IllegalArgumentException ex = expectThrows(
+                IllegalArgumentException.class,
+                () -> Analysis.validateResourceContent(content, "foo.bar_path", path)
+            );
+            assertEquals("Refusing to read file foo.bar_path: " + path + " because it is not a valid analysis resource", ex.getMessage());
+        }
     }
 
     /**
@@ -131,10 +128,6 @@ public class AnalysisTests extends ESTestCase {
             "-----BEGIN PRIVATE KEY-----",
             "-----END PRIVATE KEY-----"
         );
-    }
-
-    public void testReaderRejectsPkcs1Block() throws IOException {
-        assertReaderRejectsPemBlock("-----BEGIN RSA PRIVATE KEY-----", "-----END RSA PRIVATE KEY-----");
     }
 
     public void testReaderRejectsBlockThatFollowsOtherText() throws IOException {

@@ -10,9 +10,12 @@
 package org.elasticsearch.index.mapper.coveringarray;
 
 import org.apache.lucene.index.DirectoryReader;
+import org.apache.lucene.index.DocValues;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.IndexableField;
+import org.apache.lucene.index.LeafReader;
+import org.apache.lucene.index.SortedNumericDocValues;
 import org.apache.lucene.search.Sort;
 import org.apache.lucene.store.Directory;
 import org.elasticsearch.common.bytes.BytesReference;
@@ -25,6 +28,7 @@ import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexSortConfig;
 import org.elasticsearch.index.codec.CodecService;
 import org.elasticsearch.index.fielddata.FieldDataContext;
+import org.elasticsearch.index.mapper.DateFieldMapper;
 import org.elasticsearch.index.mapper.IgnoredFieldMapper;
 import org.elasticsearch.index.mapper.MapperService;
 import org.elasticsearch.index.mapper.ParsedDocument;
@@ -42,15 +46,20 @@ import org.elasticsearch.xcontent.XContentType;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 
 import static org.apache.lucene.tests.util.LuceneTestCase.newDirectory;
+import static org.elasticsearch.index.mapper.coveringarray.CoveringArrayDocuments.TIMESTAMP;
 import static org.elasticsearch.index.mapper.coveringarray.CoveringArrayField.FIELD;
 import static org.elasticsearch.index.mapper.coveringarray.CoveringArrayField.OBJECT;
 import static org.elasticsearch.index.mapper.coveringarray.CoveringArrayParameters.ABSENT;
+import static org.elasticsearch.test.ESTestCase.assertNotNull;
 import static org.elasticsearch.test.ESTestCase.assertNull;
 import static org.elasticsearch.test.ESTestCase.assertThat;
+import static org.elasticsearch.test.ESTestCase.assertTrue;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
@@ -82,6 +91,16 @@ record CoveringArrayIndex(CoveringArrayField field) {
             .put("index.mapping.ignore_malformed", row.get("index.ignore_malformed"))
             .put("index.mapping.ignore_above", row.get("index.ignore_above"))
             .put("index.codec", row.get("codec"));
+        // the column exists only while the setting's feature flag is on (CoveringArrayParameters#STRICT_COLUMNAR)
+        if (IndexSettings.BINARY_NUMERIC_DOC_VALUES_FEATURE_FLAG.isEnabled()) {
+            b.put("index.binary_numeric_doc_values.enabled", row.get("index.binary_numeric_doc_values"));
+        }
+        if (row.is("index.sort", "default") == false) {
+            b.put("index.sort.field", field.path())
+                .put("index.sort.order", row.get("index.sort"))
+                .put("index.sort.mode", row.get("index.sort.mode"))
+                .put("index.sort.missing", row.get("index.sort.missing"));
+        }
         return b.build();
     }
 
@@ -164,7 +183,7 @@ record CoveringArrayIndex(CoveringArrayField field) {
         List<Input> indexed = new ArrayList<>();
         List<ParsedDocument> parsed = new ArrayList<>();
 
-        // parse each shape document; its id is its position among the accepted ones, which the checks also read as its Lucene doc id
+        // parse each shape document; its id is its position among the accepted ones
         for (Input input : documents.generate()) {
             SourceToParse source = new SourceToParse(
                 Integer.toString(indexed.size()),
@@ -230,8 +249,8 @@ record CoveringArrayIndex(CoveringArrayField field) {
             indexed.add(input);
             parsed.add(parsedDoc);
         }
-        // build the Lucene index as a shard does, with the index's sort, analyzers and codec. Each logsdb sort ends on @timestamp
-        // descending, and generate() gives decreasing timestamps, so doc ids keep the order documents are written in, which the checks need
+        // build the Lucene index as a shard does, with the index's sort, analyzers and codec. The sort decides the doc ids, so the checks
+        // get the documents in doc id order (inDocIdOrder)
         IndexSortConfig sortConfig = new IndexSortConfig(mapperService.getIndexSettings());
         Sort indexSort = sortConfig.buildIndexSort(
             mapperService::fieldType,
@@ -265,8 +284,33 @@ record CoveringArrayIndex(CoveringArrayField field) {
             ShardId shardId = new ShardId(new Index("index", "_na_"), 0);
             try (DirectoryReader reader = ElasticsearchDirectoryReader.wrap(DirectoryReader.open(dir), shardId)) {
                 assertThat("expected a single segment", reader.leaves().size(), equalTo(1));
-                check.check(reader, indexed, mapperService);
+                check.check(reader, inDocIdOrder(reader, indexed), mapperService);
             }
         }
+    }
+
+    /**
+     * Returns {@code indexed}, which is in the order the documents were written, reordered to the order Lucene stored them in after the
+     * index sort. Lucene keeps no record of which document got which doc id, so each doc id is matched back to its document by its
+     * timestamp, which is unique in this case. Whether that order is the sort's is the index sort oracle's check
+     * (IndexSortCoveringArrayTests).
+     */
+    private List<Input> inDocIdOrder(DirectoryReader reader, List<Input> indexed) throws IOException {
+        Map<Long, Input> byTimestamp = new HashMap<>();
+        for (Input input : indexed) {
+            byTimestamp.put(DateFieldMapper.DEFAULT_DATE_TIME_FORMATTER.parseMillis((String) input.source().get(TIMESTAMP)), input);
+        }
+
+        LeafReader leaf = reader.leaves().get(0).reader();
+        assertThat("one Lucene document per indexed document", leaf.maxDoc(), equalTo(indexed.size()));
+        SortedNumericDocValues timestamps = DocValues.getSortedNumeric(leaf, TIMESTAMP);
+        List<Input> ordered = new ArrayList<>();
+        for (int doc = 0; doc < leaf.maxDoc(); doc++) {
+            assertTrue("doc " + doc + " has no timestamp", timestamps.advanceExact(doc));
+            Input input = byTimestamp.get(timestamps.nextValue());
+            assertNotNull("doc " + doc + " has a timestamp no indexed document has", input);
+            ordered.add(input);
+        }
+        return ordered;
     }
 }

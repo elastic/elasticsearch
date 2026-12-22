@@ -14,4 +14,8 @@ public final class SearchEngineTestUtils {
     public static PrimaryTermAndGeneration getCurrentPrimaryTermAndGeneration(SearchEngine searchEngine) {
         return searchEngine.getCurrentPrimaryTermAndGeneration();
     }
+
+    public static boolean isReshardWarmingEnabled(SearchEngine searchEngine) {
+        return searchEngine.isReshardWarmingEnabled();
+    }
 }

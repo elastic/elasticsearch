@@ -84,6 +84,7 @@ public class EqlSearchRequest extends UntypedActionRequest implements IndicesReq
     private transient FieldCapabilitiesResponse preResolvedFieldCaps;
     private transient ExternalPointInTime externalPointInTime;
     private transient boolean fetchSource = true;
+    private transient boolean keepFetchCharge;
 
     // Async settings
     private TimeValue waitForCompletionTimeout = null;
@@ -420,6 +421,26 @@ public class EqlSearchRequest extends UntypedActionRequest implements IndicesReq
         return caps;
     }
 
+    /**
+     * Whether this request's supplied field-caps will be used, see {@link #reusesPreResolvedFieldCaps(FieldCapabilitiesResponse, Map)}.
+     * Reported as {@code field_caps_reused} in the ES|QL {@code EQL} command's profile output. Read it before the search runs:
+     * {@link #takePreResolvedFieldCaps()} clears the field-caps.
+     */
+    public boolean reusesPreResolvedFieldCaps() {
+        return reusesPreResolvedFieldCaps(preResolvedFieldCaps, runtimeMappings);
+    }
+
+    /**
+     * Whether the engine plans against supplied field-caps instead of resolving its own. Runtime mappings change the mapping it must
+     * plan against, so a request that defines them always resolves its own field-caps.
+     */
+    public static boolean reusesPreResolvedFieldCaps(
+        @Nullable FieldCapabilitiesResponse preResolvedFieldCaps,
+        @Nullable Map<String, Object> runtimeMappings
+    ) {
+        return preResolvedFieldCaps != null && (runtimeMappings == null || runtimeMappings.isEmpty());
+    }
+
     public EqlSearchRequest externalPointInTime(ExternalPointInTime externalPointInTime) {
         this.externalPointInTime = externalPointInTime;
         return this;
@@ -441,6 +462,15 @@ public class EqlSearchRequest extends UntypedActionRequest implements IndicesReq
     /** See {@link #fetchSource(boolean)}. */
     public boolean fetchSource() {
         return fetchSource;
+    }
+
+    public EqlSearchRequest keepFetchCharge(boolean keepFetchCharge) {
+        this.keepFetchCharge = keepFetchCharge;
+        return this;
+    }
+
+    public boolean keepFetchCharge() {
+        return keepFetchCharge;
     }
 
     public QueryBuilder filter() {
@@ -618,6 +648,7 @@ public class EqlSearchRequest extends UntypedActionRequest implements IndicesReq
         assert preResolvedFieldCaps == null : "pre-resolved field caps are coordinator-local and must never be serialized";
         assert externalPointInTime == null : "an external point in time is coordinator-local and must never be serialized";
         assert fetchSource : "turning off _source is coordinator-local and must never be serialized";
+        assert keepFetchCharge == false : "keeping the fetch charge is coordinator-local and must never be serialized";
         super.writeTo(out);
         out.writeStringArrayNullable(indices);
         indicesOptions.writeIndicesOptions(out);

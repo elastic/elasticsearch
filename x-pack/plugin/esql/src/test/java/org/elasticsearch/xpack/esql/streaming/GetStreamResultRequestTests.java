@@ -9,12 +9,13 @@ package org.elasticsearch.xpack.esql.streaming;
 
 import org.elasticsearch.action.ActionRequestValidationException;
 import org.elasticsearch.compute.data.Page;
-import org.elasticsearch.compute.operator.StreamFooter;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.action.EsqlStreamListener;
 import org.elasticsearch.xpack.esql.action.EsqlStreamSubscription;
+import org.elasticsearch.xpack.esql.action.StreamFooter;
 import org.elasticsearch.xpack.esql.action.StreamHeader;
+import org.elasticsearch.xpack.esql.action.StreamedQueryStats;
 
 import static org.elasticsearch.xpack.esql.streaming.GetStreamResultRequest.DEFAULT_WAIT_TIMEOUT;
 import static org.elasticsearch.xpack.esql.streaming.GetStreamResultRequest.MAX_WAIT_TIMEOUT;
@@ -35,13 +36,13 @@ public class GetStreamResultRequestTests extends ESTestCase {
         public void onStart(StreamHeader header, EsqlStreamSubscription subscription) {}
 
         @Override
-        public void onNext(Page page) {}
+        public void onNext(StreamedQueryStats stats, Page page) {}
 
         @Override
         public void onComplete(StreamFooter footer) {}
 
         @Override
-        public void onError(StreamFooter footer, Throwable throwable) {}
+        public void onError(StreamFooter footer, Exception e) {}
     };
 
     private static GetStreamResultRequest request(long maxRows, long maxBytes) {

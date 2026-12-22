@@ -10,6 +10,62 @@ Prior to version *8.16.0*, the connector release notes were published as part of
 ====
 
 [discrete]
+[[es-connectors-release-notes-8-19-27]]
+=== 8.19.27
+
+[discrete]
+[[es-connectors-release-notes-8-19-27-enhancements]]
+==== Enhancements
+
+* Added an *Attempt extraction for all file types* option to the Network Drive connector that skips file-extension filtering. The maximum file size limit still applies.
+See: https://github.com/elastic/connectors/pull/4990[*PR 4990*]
+
+[discrete]
+[[es-connectors-release-notes-8-19-27-bug-fixes]]
+===== Bug fixes
+
+* Fixed the Network Drive connector sending files again when a connection closed during a scan. Only the folder that failed is now retried, not the whole share.
+See: https://github.com/elastic/connectors/pull/5134[*PR 5134*]
+* Fixed the GitHub connector leaving files out of the index in large repositories when GitHub truncated the recursive file tree. The connector now walks the sub-trees.
+See: https://github.com/elastic/connectors/pull/5115[*PR 5115*]
+* Fixed the OneDrive connector missing groups of users who belong to more than 20 groups when DLS is on. The connector now pages through a user's groups.
+See: https://github.com/elastic/connectors/pull/5119[*PR 5119*]
+* Fixed the Outlook connector (Outlook Cloud) starting over from the first page of users and sending mailboxes twice when a page of users failed. Only the failed page is now retried.
+See: https://github.com/elastic/connectors/pull/5121[*PR 5121*]
+* Fixed the Outlook connector in Outlook Server mode skipping mailboxes past the first 1,000 Active Directory users. The connector now pages through the results.
+See: https://github.com/elastic/connectors/pull/5085[*PR 5085*]
+* Fixed the Notion connector not waiting for the `Retry-After` time when file downloads were rate limited.
+See: https://github.com/elastic/connectors/pull/5073[*PR 5073*]
+* Fixed the ServiceNow connector skipping or repeating records between pages, which could delete records from the index, when records shared the same creation time. Pages are now ordered by `sys_id` after `sys_created_on`.
+See: https://github.com/elastic/connectors/pull/5069[*PR 5069*]
+* Fixed the SharePoint Online connector failing requests for lists whose title contains an apostrophe.
+See: https://github.com/elastic/connectors/pull/5068[*PR 5068*]
+* Fixed Elastic Agent-based connectors not passing the output `headers` to the Elasticsearch client, which stopped agentless connectors from reaching Elastic Cloud Hosted deployments that use traffic filters.
+See: https://github.com/elastic/connectors/pull/5082[*PR 5082*]
+* Fixed Outlook Server loading whole folders into memory. Folders are now read in batches, which fixes memory growth and out-of-memory kills during full syncs of large mailboxes.
+See: https://github.com/elastic/connectors/pull/4972[*PR 4972*]
+* Fixed SharePoint Online site pages not being found on non-English sites. Site pages are now fetched by URL.
+See: https://github.com/elastic/connectors/pull/4963[*PR 4963*]
+* Fixed the SharePoint Online connector dropping the permissions of the other drive items in a batch when one drive item no longer existed.
+See: https://github.com/elastic/connectors/pull/5044[*PR 5044*]
+* Fixed the Google Drive connector not applying the file size limit to exported Google Docs, Sheets, and Slides.
+See: https://github.com/elastic/connectors/pull/5039[*PR 5039*]
+* Fixed the OneDrive connector not retrying throttled batch requests. Requests throttled with a 429 or 503 are now retried after their `Retry-After` time.
+See: https://github.com/elastic/connectors/pull/5046[*PR 5046*]
+* Fixed the SharePoint Server connector failing to fetch list item attachments whose name contains an apostrophe.
+See: https://github.com/elastic/connectors/pull/5041[*PR 5041*]
+* Fixed the Google Drive connector processing a file shared with several users once for each user instead of once.
+See: https://github.com/elastic/connectors/pull/5052[*PR 5052*]
+* Fixed the Redis connector failing to connect when the username or password contains URL-special characters.
+See: https://github.com/elastic/connectors/pull/5040[*PR 5040*]
+* Fixed basic sync rules with an invalid regular expression passing validation. These rules are now rejected.
+See: https://github.com/elastic/connectors/pull/5045[*PR 5045*]
+* Fixed Salesforce SOQL advanced sync rules not adding `Id` and `LastModifiedDate` to the `SELECT` clause when the field name appears only elsewhere in the query.
+See: https://github.com/elastic/connectors/pull/5043[*PR 5043*]
+* Fixed the Box connector failing on large folders and enterprise user lists because of the offset limit. Folder items and users are now paged by marker.
+See: https://github.com/elastic/connectors/pull/5042[*PR 5042*]
+
+[discrete]
 [[es-connectors-release-notes-8-19-26]]
 === 8.19.26
 

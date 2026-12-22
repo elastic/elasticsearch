@@ -189,3 +189,36 @@ steps:
       buildDirectory: /dev/shm/bk
       preemptible: true
       spotZones: 'asia-south2-c'
+  - label: part-1 c4d-standard-32 us-central1-a
+    command: .ci/scripts/run-gradle.sh -Dignore.tests.seed -Dtests.cachebust=$$BUILDKITE_JOB_ID checkPart1
+    timeout_in_minutes: 300
+    agents:
+      provider: gcp
+      image: family/elasticsearch-ubuntu-2404
+      machineType: c4d-standard-32
+      diskType: hyperdisk-balanced
+      buildDirectory: /dev/shm/bk
+      preemptible: true
+      spotZones: 'us-central1-a'
+  - label: part-1 c4d-standard-32 us-central1-b
+    command: .ci/scripts/run-gradle.sh -Dignore.tests.seed -Dtests.cachebust=$$BUILDKITE_JOB_ID checkPart1
+    timeout_in_minutes: 300
+    agents:
+      provider: gcp
+      image: family/elasticsearch-ubuntu-2404
+      machineType: c4d-standard-32
+      diskType: hyperdisk-balanced
+      buildDirectory: /dev/shm/bk
+      preemptible: true
+      spotZones: 'us-central1-b'
+  - label: part-1 c4d-standard-32 us-central1-c
+    command: .ci/scripts/run-gradle.sh -Dignore.tests.seed -Dtests.cachebust=$$BUILDKITE_JOB_ID checkPart1
+    timeout_in_minutes: 300
+    agents:
+      provider: gcp
+      image: family/elasticsearch-ubuntu-2404
+      machineType: c4d-standard-32
+      diskType: hyperdisk-balanced
+      buildDirectory: /dev/shm/bk
+      preemptible: true
+      spotZones: 'us-central1-c'

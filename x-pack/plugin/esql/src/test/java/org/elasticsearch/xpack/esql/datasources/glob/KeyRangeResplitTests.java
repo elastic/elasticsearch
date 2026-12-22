@@ -641,6 +641,105 @@ public class KeyRangeResplitTests extends ESTestCase {
         );
     }
 
+    public void testTotalRangeSliceCapChargesInitialRootsAndDynamicResplits() throws Exception {
+        // Skewed layout: R0 holds all 80 remaining data/a-* keys (8 pages at pageSize=10) while R1..R3
+        // finish in 1 page each. Parking R0 on page 3 forces the idle worker to split R0 repeatedly so
+        // the total 4 * concurrency (8) cap is hit deterministically with 4 initial roots + 4 resplits.
+        InMemoryRangeStorageProvider provider = new InMemoryRangeStorageProvider("s3", "bucket", 10);
+        for (int i = 0; i < 100; i++) {
+            provider.put(String.format(Locale.ROOT, "data/a-%04d.parquet", i), 16L);
+        }
+        provider.put("data/m-0000.parquet", 16L);
+        provider.put("data/z-0000.parquet", 16L);
+
+        int concurrency = 2;
+        int totalCap = 4 * concurrency;
+        Object rangeLock = new Object();
+        Set<String> distinctStarts = ConcurrentHashMap.newKeySet();
+        List<String[]> initialRanges = new ArrayList<>();
+        Set<String> resplitStarts = ConcurrentHashMap.newKeySet();
+        AtomicInteger r0Pages = new AtomicInteger();
+        CountDownLatch fourthResplitReturned = new CountDownLatch(1);
+        CountDownLatch extraResplitSeen = new CountDownLatch(1);
+
+        StorageProvider spy = new DelegatingStorageProvider() {
+            @Override
+            protected StorageProvider delegate() {
+                return provider;
+            }
+
+            @Override
+            public ListingPage listObjectsRangePage(
+                StoragePath dir,
+                String namePrefix,
+                boolean recursive,
+                String startAfter,
+                @Nullable String endInclusive,
+                int maxKeys,
+                @Nullable String token
+            ) throws IOException {
+                boolean isFourthResplit = false;
+                if (maxKeys != 1) {
+                    if (token == null) {
+                        synchronized (rangeLock) {
+                            if (distinctStarts.add(startAfter)) {
+                                boolean isResplit = false;
+                                for (String[] root : initialRanges) {
+                                    if (Utf8KeyOrder.compare(startAfter, root[0]) > 0
+                                        && (root[1] == null || Utf8KeyOrder.compare(startAfter, root[1]) < 0)) {
+                                        isResplit = true;
+                                        break;
+                                    }
+                                }
+                                if (isResplit) {
+                                    resplitStarts.add(startAfter);
+                                    if (resplitStarts.size() == 4) {
+                                        isFourthResplit = true;
+                                    } else if (resplitStarts.size() > 4) {
+                                        extraResplitSeen.countDown();
+                                    }
+                                } else {
+                                    initialRanges.add(new String[] { startAfter, endInclusive });
+                                }
+                            }
+                        }
+                    } else {
+                        distinctStarts.add(startAfter);
+                    }
+                    if (token != null && startAfter.startsWith("data/a-00") && r0Pages.incrementAndGet() == 2) {
+                        // This is R0's 3rd page call (pagesRead == 2); keep it splittable while the idle
+                        // worker exhausts the remaining 4 dynamic slots and re-checks dispatchHolder.
+                        try {
+                            assertTrue("4th dynamic resplit never completed", fourthResplitReturned.await(10, TimeUnit.SECONDS));
+                            extraResplitSeen.await(50, TimeUnit.MILLISECONDS);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            throw new AssertionError(e);
+                        }
+                    }
+                }
+                try {
+                    return provider.listObjectsRangePage(dir, namePrefix, recursive, startAfter, endInclusive, maxKeys, token);
+                } finally {
+                    if (isFourthResplit) {
+                        fourthResplitReturned.countDown();
+                    }
+                }
+            }
+
+            @Override
+            public void close() {}
+        };
+
+        String pattern = "s3://bucket/data/**";
+        FileList serial = runSerial(pattern, provider);
+        FileList parallel = runAsync(pattern, spy, concurrency, concurrency);
+        assertExactFileListParity(serial, parallel);
+        assertEquals("expected 4 initial Slot.Range roots", 4, initialRanges.size());
+        assertEquals("expected dynamic resplits to fill remaining 4 * concurrency budget", 4, resplitStarts.size());
+        assertEquals("total Slot.Range slices (initial + dynamic) must cap at 4 * concurrency", totalCap, distinctStarts.size());
+    }
+
     public void testFlatNonRecursiveGlobResplitsAndMatchesSerial() throws Exception {
         String pattern = "s3://bucket/mlhd/*";
         assertFalse(new GlobMatcher(StoragePath.of(pattern).globPart()).needsRecursion());

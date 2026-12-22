@@ -76,8 +76,11 @@ public final class EsqlStreamListenerAdapter implements EsqlStreamListener {
         if (footer == null) {
             return null;
         }
-        // TODO expose List<EsqlClusterInfo> clusters
-        return new EsqlStreamResponseListener.Footer(footer.tookMillis(), footer.isPartial(), null);
+        return new EsqlStreamResponseListener.Footer(
+            footer.tookMillis(),
+            footer.isPartial(),
+            EsqlResponseImpl.clusters(footer.executionInfo())
+        );
     }
 
     private static final class PageReader implements EsqlStreamResponseListener.PageReader, Releasable {

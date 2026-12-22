@@ -61,9 +61,9 @@ public interface EsqlStreamResponseListener {
      *
      * @param tookMillis the time that the query took, in milliseconds
      * @param isPartial  {@code true} if the result does not contain all the data, for example because a cluster or a shard failed
-     * @param clusters   the status of each cluster, only present if requested
+     * @param clusters   the status of each cluster, as in {@link EsqlResponse#clusters()}
      */
-    record Footer(long tookMillis, boolean isPartial, @Nullable List<EsqlClusterInfo> clusters) {}
+    record Footer(long tookMillis, boolean isPartial, List<EsqlClusterInfo> clusters) {}
 
     /**
      * Reads the values of one page. It is valid only during {@link EsqlStreamResponseListener#onPage}. A read after that fails.

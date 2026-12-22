@@ -1,7 +1,7 @@
 {
   "inference.put_azureaistudio": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-inference-put-azureaistudio",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-inference-put-azureaistudio",
       "description": "Create an Azure AI studio inference endpoint"
     },
     "stability": "stable",

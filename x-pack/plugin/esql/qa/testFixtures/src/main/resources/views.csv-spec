@@ -4091,3 +4091,61 @@ emp_no:integer | language_code:integer | language_name:keyword
 10003          | 4                     | German
 10005          | 1                     | English
 ;
+
+eqlViewReturnsTheEqlRows
+required_capability: views_with_no_branching
+required_capability: views_crud_as_index_actions
+required_capability: eql_command
+
+FROM eql_test_processes
+| SORT name
+;
+
+name:keyword   | pid:long | @timestamp:datetime
+cmd.exe        | 100      | 2026-07-22T10:00:00.000Z
+powershell.exe | 200      | 2026-07-22T10:00:02.000Z
+;
+
+eqlViewComposesWithDownstreamCommands
+required_capability: views_with_no_branching
+required_capability: views_crud_as_index_actions
+required_capability: eql_command
+
+FROM eql_test_processes
+| WHERE pid > 100
+| EVAL year = DATE_EXTRACT("year", @timestamp)
+| KEEP name, year
+;
+
+name:keyword   | year:long
+powershell.exe | 2026
+;
+
+eqlViewInAUnionWithAnIndex
+required_capability: views_with_branching
+required_capability: views_crud_as_index_actions
+required_capability: eql_command
+
+FROM eql_test_processes, languages
+| STATS rows = COUNT(*), named = COUNT(name), languages = COUNT(language_name)
+;
+
+rows:long | named:long | languages:long
+6         | 2          | 4
+;
+
+eqlViewUnderInlineStats
+required_capability: views_with_no_branching
+required_capability: views_crud_as_index_actions
+required_capability: eql_command
+required_capability: inline_stats
+
+FROM eql_test_processes
+| INLINE STATS total = COUNT(*), latest = MAX(@timestamp)
+| SORT name
+;
+
+name:keyword   | pid:long | @timestamp:datetime      | total:long | latest:datetime
+cmd.exe        | 100      | 2026-07-22T10:00:00.000Z | 2          | 2026-07-22T10:00:02.000Z
+powershell.exe | 200      | 2026-07-22T10:00:02.000Z | 2          | 2026-07-22T10:00:02.000Z
+;

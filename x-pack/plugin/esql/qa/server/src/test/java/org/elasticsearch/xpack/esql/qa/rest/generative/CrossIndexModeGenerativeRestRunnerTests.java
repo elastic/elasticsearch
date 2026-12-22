@@ -167,6 +167,13 @@ public class CrossIndexModeGenerativeRestRunnerTests extends ESTestCase {
         assertEquals(toCanonical(standard, schema), toCanonical(columnar, schema));
     }
 
+    public void testFlattenedScalarEqualsDuplicateArray() {
+        List<Column> schema = List.of(new Column("f", "flattened", List.of()));
+        List<List<Object>> standard = List.of(List.of(Map.of("k", "a")));
+        List<List<Object>> columnar = List.of(List.of(Map.of("k", List.of("a", "a"))));
+        assertEquals(toCanonical(standard, schema), toCanonical(columnar, schema));
+    }
+
     public void testFlattenedDifferentValueDetected() {
         List<Column> schema = List.of(new Column("f", "flattened", List.of()));
         List<List<Object>> ref = List.of(List.of(Map.of("host", Map.of("ip", List.of("a", "b")))));

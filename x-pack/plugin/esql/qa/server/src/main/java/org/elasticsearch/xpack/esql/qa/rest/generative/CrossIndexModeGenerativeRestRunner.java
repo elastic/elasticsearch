@@ -908,7 +908,8 @@ public abstract class CrossIndexModeGenerativeRestRunner extends GenerativeRestT
 
     /**
      * Canonical form of a {@code flattened} value: keys sorted, and every array sorted and
-     * deduplicated, as flattened leaves are keywords (see {@link #SORTED_SET_BACKED_TYPES}).
+     * deduplicated, as flattened leaves are keywords (see {@link #SORTED_SET_BACKED_TYPES}). An array
+     * with one distinct value collapses to that value.
      */
     @SuppressWarnings("unchecked")
     static String canonicalFlattened(Object val) {
@@ -920,7 +921,9 @@ public abstract class CrossIndexModeGenerativeRestRunner extends GenerativeRestT
             return sorted.toString();
         }
         if (val instanceof List<?> list) {
-            return list.stream().map(CrossIndexModeGenerativeRestRunner::canonicalFlattened).sorted().distinct().toList().toString();
+            List<String> distinct = list.stream().map(CrossIndexModeGenerativeRestRunner::canonicalFlattened).sorted().distinct().toList();
+            // Standard mode emits a scalar when one distinct value remains; columnar keeps the duplicate slots.
+            return distinct.size() == 1 ? distinct.get(0) : distinct.toString();
         }
         return canonicalValue(val);
     }

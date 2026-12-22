@@ -574,7 +574,10 @@ public class KeyRangeListingTests extends ESTestCase {
             3_000
         );
 
-        AtomicInteger rangePagesReturned = new AtomicInteger();
+        AtomicInteger probeCalls = new AtomicInteger();
+        AtomicLong warmReserved = new AtomicLong(-1L);
+        AtomicLong reservedAtFailure = new AtomicLong(-1L);
+        AtomicLong fallbackReserved = new AtomicLong();
         StorageProvider flakyRange = new DelegatingStorageProvider() {
             @Override
             protected StorageProvider delegate() {
@@ -591,8 +594,19 @@ public class KeyRangeListingTests extends ESTestCase {
                 int maxKeys,
                 @Nullable String token
             ) throws IOException {
-                if (token != null || rangePagesReturned.incrementAndGet() > 3) {
-                    throw new KeyRangeUnsupportedException("reject mid-fan-out");
+                if (maxKeys == 1) {
+                    probeCalls.incrementAndGet();
+                    return super.listObjectsRangePage(dir, namePrefix, recursive, startAfter, endInclusive, maxKeys, token);
+                }
+                long baseline = warmReserved.get();
+                if (baseline < 0L) {
+                    warmReserved.compareAndSet(-1L, fallbackReserved.get());
+                    return super.listObjectsRangePage(dir, namePrefix, recursive, startAfter, endInclusive, maxKeys, token);
+                }
+                long current = fallbackReserved.get();
+                if (current > baseline) {
+                    reservedAtFailure.compareAndSet(-1L, current);
+                    throw new KeyRangeUnsupportedException("reject mid-fan-out after drain reserved bytes");
                 }
                 return super.listObjectsRangePage(dir, namePrefix, recursive, startAfter, endInclusive, maxKeys, token);
             }
@@ -601,7 +615,6 @@ public class KeyRangeListingTests extends ESTestCase {
             public void close() {}
         };
 
-        AtomicLong fallbackReserved = new AtomicLong();
         CompletableFuture<FileList> future = new CompletableFuture<>();
         GlobExpander.expandAndCompactAsync(
             PATTERN,
@@ -623,6 +636,12 @@ public class KeyRangeListingTests extends ESTestCase {
             4
         );
         FileList parallelFallback = future.get(30, TimeUnit.SECONDS);
+        assertThat("expected maxKeys=1 probes to pass through before fan-out", probeCalls.get(), greaterThan(0));
+        assertThat(
+            "expected fan-out drain to reserve bytes before fallback triggered",
+            reservedAtFailure.get(),
+            greaterThan(warmReserved.get())
+        );
         assertEquals(serial.fileCount(), parallelFallback.fileCount());
         assertEquals(serialReserved.get(), fallbackReserved.get());
     }

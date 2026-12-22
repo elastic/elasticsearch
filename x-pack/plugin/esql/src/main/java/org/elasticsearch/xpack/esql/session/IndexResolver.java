@@ -733,11 +733,7 @@ public class IndexResolver {
             )
             : null;
         if (nestedNamespace != null) {
-            if (rootFields.containsKey(NestedScopeField.NAMESPACE)) {
-                throw new VerificationException("field [{}] conflicts with the nested scope", NestedScopeField.NAMESPACE);
-            }
             giveCollectionsTheirChildren(rootFields, nestedNamespace.getProperties());
-            rootFields.put(NestedScopeField.NAMESPACE, nestedNamespace);
         }
 
         boolean allEmpty = true;

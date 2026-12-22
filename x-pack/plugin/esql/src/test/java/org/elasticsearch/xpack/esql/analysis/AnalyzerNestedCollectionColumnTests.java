@@ -328,7 +328,7 @@ public class AnalyzerNestedCollectionColumnTests extends AnalyzerTestCase {
             "FROM ne | RENAME items AS i | NESTED_EXPAND items | KEEP id, items.sku",
             "FROM ne | DROP items | NESTED_EXPAND items"
         )) {
-            nestedAnalyzer().error(query, containsString("NESTED_EXPAND requires a mapped nested field, not [items]"));
+            nestedAnalyzer().error(query, containsString("Unknown column [items]"));
         }
     }
 

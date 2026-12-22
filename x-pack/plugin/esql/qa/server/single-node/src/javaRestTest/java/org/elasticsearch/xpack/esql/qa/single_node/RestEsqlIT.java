@@ -929,6 +929,8 @@ public class RestEsqlIT extends RestEsqlTestCase {
         shouldBeSupported.remove(DataType.DOUBLE_RANGE);
         shouldBeSupported.remove(DataType.TDIGEST);
         shouldBeSupported.remove(DataType.HISTOGRAM);
+        // A nested parent is read only by NESTED_EXPAND and NESTED_ANY, so it cannot be cast.
+        shouldBeSupported.remove(DataType.NESTED);
         if (EsqlCapabilities.Cap.FLATTENED_DATATYPE.isEnabled() == false) {
             shouldBeSupported.remove(DataType.FLATTENED);
         }

@@ -1,0 +1,14 @@
+{
+  "mappings": {
+    "properties": {
+      "i": { "type": "integer" },
+      "items": {
+        "type": "nested",
+        "properties": {
+          "sku": { "type": "keyword" },
+          "qty": { "type": "long" }
+        }
+      }
+    }
+  }
+}

@@ -100,9 +100,7 @@ public class ColumnInfoImpl implements ColumnInfo {
 
     public ColumnInfoImpl(String name, DataType type, @Nullable List<String> originalTypes, @Nullable Map<String, Object> meta) {
         this.name = name;
-        // A result shows a nested column as an unsupported column of nulls. The formatters read the type itself, and DESCRIBE reads
-        // DataType#outputType, which says unsupported too
-        this.type = type == DataType.NESTED ? DataType.UNSUPPORTED : type;
+        this.type = type;
         this.originalTypes = originalTypes;
         this.suggestedCast = calculateSuggestedCast(this.originalTypes);
         this.meta = meta;

@@ -42,11 +42,11 @@ import static org.hamcrest.Matchers.nullValue;
  */
 public class IndexResolverNestedScopeTests extends ESTestCase {
 
-    public void testNestedFieldsGoToThePrivateSchemaWhenNestedScopeIsSet() {
+    public void testNestedFieldsGoToTheParentColumnOnlyWhenNestedScopeIsSet() {
         assumeNestedType();
         Map<String, EsField> mapping = resolve(true, nestedIndex("ne"));
-        assertThat(mapping, hasKey(NestedScopeField.NAMESPACE));
-        assertThat(mapping.get(NestedScopeField.NAMESPACE).getProperties().get("items"), instanceOf(NestedScopeField.class));
+        assertThat(mapping, not(hasKey(NestedScopeField.NAMESPACE)));
+        assertThat(((NestedEsField) mapping.get("items")).scope(), instanceOf(NestedScopeField.class));
         assertThat(mapping, hasKey("id"));
         assertThat(mapping.get("items").getDataType(), equalTo(DataType.NESTED));
         assertThat(mapping.get("items").getProperties(), aMapWithSize(0));
@@ -151,6 +151,7 @@ public class IndexResolverNestedScopeTests extends ESTestCase {
     }
 
     public void testNestedParentKeepsTheNestedSchemaApart() {
+        assumeNestedType();
         Map<String, EsField> mapping = resolve(true, nestedIndex("ne"));
         assertThat(nestedLeaf(mapping, "items", "sku").getDataType(), equalTo(DataType.KEYWORD));
     }
@@ -184,6 +185,7 @@ public class IndexResolverNestedScopeTests extends ESTestCase {
     }
 
     public void testNestedLeafFollowsTheFlattenedKillSwitchLikeAnOrdinaryField() {
+        assumeNestedType();
         FieldCapabilitiesIndexResponse index = index(
             "ne",
             field("attrs", "flattened"),
@@ -198,7 +200,7 @@ public class IndexResolverNestedScopeTests extends ESTestCase {
         assertThat(nestedLeaf(enabled, "items", "attrs").getDataType(), equalTo(DataType.FLATTENED));
     }
 
-    public void testNestedLeafFollowsTheMinimumTransportVersionLikeAnOrdinaryField() {
+    public void testWithoutTheNestedTypeNoColumnCarriesTheNestedFields() {
         FieldCapabilitiesIndexResponse index = index(
             "ne",
             field("span", "date_range"),
@@ -207,10 +209,12 @@ public class IndexResolverNestedScopeTests extends ESTestCase {
         );
         Map<String, EsField> mapping = resolve(true, TransportVersion.minimumCompatible(), true, index);
         assertThat(mapping.get("span").getDataType(), equalTo(DataType.UNSUPPORTED));
-        assertThat(nestedLeaf(mapping, "items", "span").getDataType(), equalTo(DataType.UNSUPPORTED));
+        assertThat(mapping.get("items").getDataType(), equalTo(DataType.UNSUPPORTED));
+        assertThat(mapping.get("items"), not(instanceOf(NestedEsField.class)));
     }
 
     public void testNestedLeafIsTheFieldAnOrdinaryFieldWouldBe() {
+        assumeNestedType();
         String[][] typesPerIndex = {
             { "keyword" },
             { "long" },
@@ -234,19 +238,30 @@ public class IndexResolverNestedScopeTests extends ESTestCase {
         }
     }
 
-    public void testNestedLeafMergesOnlyTheOccurrencesInNestedScope() {
+    public void testNestedLeafMergesTheOccurrencesOfEveryIndex() {
+        assumeNestedType();
+        Map<String, EsField> mapping = resolve(
+            true,
+            index("a", field("items", "nested"), field("items.v", "integer")),
+            index("b", field("items", "nested"), field("items.v", "keyword"))
+        );
+        TypeConflictedField leaf = (TypeConflictedField) ((NestedScopeField) nestedLeaf(mapping, "items", "v")).leaf();
+        assertThat(leaf.getTypesToIndices(), equalTo(Map.of("integer", Set.of("a"), "keyword", Set.of("b"))));
+    }
+
+    public void testOrdinaryColumnMergesOnlyTheOccurrencesOutsideNestedScope() {
         Map<String, EsField> mapping = resolve(
             true,
             index("a", field("items", "nested"), field("items.v", "integer")),
             index("b", field("items", "nested"), field("items.v", "keyword")),
             index("c", field("items", "object"), field("items.v", "long"))
         );
-        TypeConflictedField leaf = (TypeConflictedField) ((NestedScopeField) nestedLeaf(mapping, "items", "v")).leaf();
-        assertThat(leaf.getTypesToIndices(), equalTo(Map.of("integer", Set.of("a"), "keyword", Set.of("b"))));
+        assertThat(mapping.get("items").getDataType(), equalTo(DataType.OBJECT));
         assertThat(mapping.get("items").getProperties().get("v").getDataType(), equalTo(DataType.LONG));
     }
 
     public void testSmallNumericLeafIsWidenedLikeAnOrdinaryColumn() {
+        assumeNestedType();
         Map<String, EsField> mapping = resolve(
             true,
             index("a", field("small", "short"), field("items", "nested"), field("items.small", "short"))
@@ -302,14 +317,16 @@ public class IndexResolverNestedScopeTests extends ESTestCase {
     }
 
     public void testRuntimeFieldNamedUnderANestedFieldIsAnOrdinaryColumnAndNoChild() {
+        assumeNestedType();
         Map<String, EsField> mapping = resolve(true, runtimeIndex("rt"));
         assertThat(ordinary(mapping, "items", "calc").getDataType(), equalTo(DataType.LONG));
-        assertThat(mapping.get(NestedScopeField.NAMESPACE).getProperties().get("items").getProperties(), aMapWithSize(1));
+        assertThat(collection(mapping, "items").getProperties(), aMapWithSize(1));
         assertThat(nestedLeaf(mapping, "items", "sku").getDataType(), equalTo(DataType.KEYWORD));
         assertThat(collection(mapping, "items").parentRuntimeFields(), equalTo(Set.of("items.calc")));
     }
 
     public void testNestedChildNamedLikeARuntimeFieldOfAnotherIndexIsAChildAndTheRuntimeFieldTheOrdinaryColumn() {
+        assumeNestedType();
         Map<String, EsField> mapping = resolve(true, runtimeIndex("rt"), childIndex("mp"));
         assertThat(ordinary(mapping, "items", "calc").getDataType(), equalTo(DataType.LONG));
         assertThat(ordinary(mapping, "items", "calc"), not(instanceOf(TypeConflictedField.class)));
@@ -318,6 +335,7 @@ public class IndexResolverNestedScopeTests extends ESTestCase {
     }
 
     public void testTheOrdinaryColumnTakesItsTypeFromTheRuntimeIndicesOnly() {
+        assumeNestedType();
         Map<String, EsField> mapping = resolve(
             true,
             index("rt", field("items", "nested"), field("items.sku", "keyword"), runtimeField("items.calc", "long")),
@@ -328,12 +346,14 @@ public class IndexResolverNestedScopeTests extends ESTestCase {
     }
 
     public void testTheOwnerOfANameCanDifferInEveryIndex() {
+        assumeNestedType();
         Map<String, EsField> mapping = resolve(true, runtimeIndex("a"), childIndex("b"), runtimeIndex("c"));
         assertThat(ordinary(mapping, "items", "calc").getDataType(), equalTo(DataType.LONG));
         assertThat(((NestedScopeField) nestedLeaf(mapping, "items", "calc")).conflict(), nullValue());
     }
 
     public void testFieldFromANodeThatDoesNotReportRuntimeFieldsStaysAChild() {
+        assumeNestedType();
         Map<String, EsField> mapping = resolve(true, childIndex("old"));
         assertThat(mapping.containsKey("items") ? mapping.get("items").getProperties() : Map.of(), not(hasKey("calc")));
         assertThat(nestedLeaf(mapping, "items", "calc").getDataType(), equalTo(DataType.LONG));
@@ -359,7 +379,7 @@ public class IndexResolverNestedScopeTests extends ESTestCase {
     }
 
     private static NestedScopeField collection(Map<String, EsField> mapping, String collection) {
-        return (NestedScopeField) mapping.get(NestedScopeField.NAMESPACE).getProperties().get(collection);
+        return ((NestedEsField) mapping.get(collection)).scope();
     }
 
     private static EsField ordinary(Map<String, EsField> mapping, String object, String name) {
@@ -367,6 +387,7 @@ public class IndexResolverNestedScopeTests extends ESTestCase {
     }
 
     public void testARuntimeFieldOfOneIndexHidesAKeyOfANestedFlattenedFieldOfAnother() {
+        assumeNestedType();
         FieldCapabilitiesIndexResponse runtime = index(
             "runtime",
             field("items", "nested"),
@@ -385,7 +406,7 @@ public class IndexResolverNestedScopeTests extends ESTestCase {
     }
 
     private static EsField nestedLeaf(Map<String, EsField> mapping, String collection, String name) {
-        return mapping.get(NestedScopeField.NAMESPACE).getProperties().get(collection).getProperties().get(name);
+        return collection(mapping, collection).getProperties().get(name);
     }
 
     private static FieldCapabilitiesIndexResponse nestedIndex(String name) {

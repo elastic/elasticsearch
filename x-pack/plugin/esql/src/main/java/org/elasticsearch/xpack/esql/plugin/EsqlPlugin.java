@@ -48,7 +48,6 @@ import org.elasticsearch.compute.operator.MetricsInfoOperator;
 import org.elasticsearch.compute.operator.MvExpandOperator;
 import org.elasticsearch.compute.operator.ParallelHashAggregationOperator;
 import org.elasticsearch.compute.operator.SampleOperator;
-import org.elasticsearch.compute.operator.StreamingPageOperator;
 import org.elasticsearch.compute.operator.TsInfoOperator;
 import org.elasticsearch.compute.operator.exchange.ExchangeService;
 import org.elasticsearch.compute.operator.exchange.ExchangeSinkOperator;
@@ -61,6 +60,7 @@ import org.elasticsearch.compute.operator.topn.TopNOperatorStatus;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.features.NodeFeature;
+import org.elasticsearch.index.IndexModule;
 import org.elasticsearch.indices.SystemIndexDescriptor;
 import org.elasticsearch.license.XPackLicenseState;
 import org.elasticsearch.logging.LogManager;
@@ -128,6 +128,7 @@ import org.elasticsearch.xpack.esql.datasources.DataSourceInventoryCounters;
 import org.elasticsearch.xpack.esql.datasources.DataSourceInventoryMetrics;
 import org.elasticsearch.xpack.esql.datasources.DataSourceModule;
 import org.elasticsearch.xpack.esql.datasources.DatasetListingService;
+import org.elasticsearch.xpack.esql.datasources.DatasetWarmingService;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceSettings;
 import org.elasticsearch.xpack.esql.datasources.Federation;
 import org.elasticsearch.xpack.esql.datasources.FederationLicense;
@@ -136,6 +137,7 @@ import org.elasticsearch.xpack.esql.datasources.FormatReaderRegistry;
 import org.elasticsearch.xpack.esql.datasources.LocalFileAccess;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalSourceCacheService;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalSourceCacheSettings;
+import org.elasticsearch.xpack.esql.datasources.cache.RecentUseHintStore;
 import org.elasticsearch.xpack.esql.datasources.dataset.CloseDatasetAction;
 import org.elasticsearch.xpack.esql.datasources.dataset.DatasetService;
 import org.elasticsearch.xpack.esql.datasources.dataset.DeleteDatasetAction;
@@ -182,6 +184,7 @@ import org.elasticsearch.xpack.esql.enrich.EnrichLookupService;
 import org.elasticsearch.xpack.esql.enrich.LookupFromIndexOperator;
 import org.elasticsearch.xpack.esql.enrich.LookupFromIndexService;
 import org.elasticsearch.xpack.esql.enrich.StreamingLookupFromIndexOperator;
+import org.elasticsearch.xpack.esql.eql.EqlSourceOperatorStatus;
 import org.elasticsearch.xpack.esql.execution.PlanExecutor;
 import org.elasticsearch.xpack.esql.expression.ExpressionWritables;
 import org.elasticsearch.xpack.esql.expression.function.EsqlFunctionRegistry;
@@ -203,6 +206,9 @@ import org.elasticsearch.xpack.esql.querylog.EsqlQueryLog;
 import org.elasticsearch.xpack.esql.session.EsqlLicenseChecker;
 import org.elasticsearch.xpack.esql.session.IndexResolver;
 import org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor;
+import org.elasticsearch.xpack.esql.streaming.ShardRefresher;
+import org.elasticsearch.xpack.esql.streaming.StreamWriteNotifier;
+import org.elasticsearch.xpack.esql.streaming.StreamingPageOperator;
 import org.elasticsearch.xpack.esql.telemetry.StreamMetrics;
 import org.elasticsearch.xpack.esql.timeseries.TransportTsidPrefixHistogramAction;
 import org.elasticsearch.xpack.esql.view.DeleteViewAction;
@@ -462,6 +468,8 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
     private final SetOnce<CircuitBreaker> storedStreamBreaker = new SetOnce<>();
     private final SetOnce<ClusterService> clusterService = new SetOnce<>();
     private final SetOnce<StreamMetrics> streamMetrics = new SetOnce<>();
+    private final SetOnce<StreamWriteNotifier> streamWriteNotifier = new SetOnce<>();
+    private final SetOnce<ShardRefresher> streamShardRefresher = new SetOnce<>();
     /** Set by {@link #createComponents}; closes its admission in {@link #startDrainOnShutdown()}. */
     private final SetOnce<ExchangeService> exchangeService = new SetOnce<>();
     /** Set by {@link #createComponents}; records the duration of the drain in {@link #startDrainOnShutdown()}. */
@@ -491,6 +499,13 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
         );
         this.storedStreamBreaker.set(services.bigArrays().breakerService().getBreaker(CircuitBreaker.REQUEST));
         this.clusterService.set(services.clusterService());
+        StreamWriteNotifier writeNotifier = new StreamWriteNotifier(services.threadPool());
+        ShardRefresher shardRefresher = new ShardRefresher(
+            services.threadPool(),
+            shardId -> services.indicesService().indexServiceSafe(shardId.getIndex()).getShard(shardId.id()).refresh("esql_stream_results")
+        );
+        this.streamWriteNotifier.set(writeNotifier);
+        this.streamShardRefresher.set(shardRefresher);
         // Streaming is unreleased: where its route is not registered, nothing could record these, so they are not registered either.
         this.streamMetrics.set(
             RestEsqlStreamQueryAction.ENABLED ? new StreamMetrics(services.telemetryProvider().getMeterRegistry()) : StreamMetrics.NOOP
@@ -645,7 +660,14 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
             services.threadPool().executor(externalBlobStorePool()),
             listingService,
             // The live flag, not the yml value: setEnabled doubles as the cache's clear operation.
-            cacheService::isEnabled
+            cacheService::isEnabled,
+            services.nodeEnvironment(),
+            clusterSettings
+        );
+        cacheService.attachDiskByteCache(
+            dataSourceModule.diskByteCache(),
+            maxDiscoveredFiles::get,
+            services.threadPool().getThreadContext()
         );
 
         EsqlFunctionRegistry functionRegistry = new EsqlFunctionRegistry();
@@ -736,6 +758,25 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
         allDataSourcePlugins.forEach(p -> secretNames.addAll(p.datasourceSecretSettingNames()));
         this.dataSourceSecretSettingNames = Set.copyOf(secretNames);
 
+        RecentUseHintStore hintStore = new RecentUseHintStore(
+            services.nodeEnvironment(),
+            services.threadPool(),
+            this.dataSourceSecretSettingNames
+        );
+        DatasetWarmingService datasetWarmingService = new DatasetWarmingService(
+            settings,
+            services.clusterService(),
+            services.threadPool(),
+            dataSourceModule,
+            cacheService,
+            listingService,
+            services.onlinePrewarmingService(),
+            hintStore,
+            services.bigArrays().breakerService().getBreaker(CircuitBreaker.REQUEST),
+            blockFactoryProvider.blockFactory(),
+            externalBlobStorePool()
+        );
+
         QueryMetricsListener collector = QueryMetricsListener.composite(metricsCollectors);
         ViewService viewService = new ViewService(services.clusterService(), parser, (statement, viewName, listener) -> {
             var request = PreparedEsqlQueryRequest.analyzeOnly(statement, "view [" + viewName + "]");
@@ -765,6 +806,8 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
         );
         shutdownAdmissionMetrics.set(new ShutdownAdmissionMetrics(services.telemetryProvider().getMeterRegistry(), exchangeService.get()));
         return List.of(
+            writeNotifier,
+            shardRefresher,
             new PlanExecutor(
                 new IndexResolver(services.client(), flattenedDataTypeEnabled::get),
                 services.telemetryProvider().getMeterRegistry(),
@@ -781,8 +824,10 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
                 maxDiscoveredFiles::get,
                 maxGlobExpansion::get,
                 maxListedObjects::get,
-                maxDirectoryListings::get
+                maxDirectoryListings::get,
+                datasetWarmingService
             ),
+            datasetWarmingService,
             exchangeService.get(),
             new ComputeExecutor(services.threadPool().executor(ESQL_WORKER_THREAD_POOL_NAME), services.threadPool().getThreadContext()),
             new ReplicaSelectionStats(
@@ -815,6 +860,18 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
                 Federation.isAvailable(settings)
             )
         );
+    }
+
+    @Override
+    public void onIndexModule(IndexModule indexModule) {
+        if (EsqlStreamResultsIndexDescriptor.INDEX.equals(indexModule.getIndex().getName())) {
+            StreamWriteNotifier notifier = streamWriteNotifier.get();
+            ShardRefresher refresher = streamShardRefresher.get();
+            assert notifier != null && refresher != null : "indices are created after the components";
+            indexModule.addIndexOperationListener(notifier);
+            indexModule.addIndexEventListener(notifier);
+            indexModule.addIndexEventListener(refresher);
+        }
     }
 
     private void setupSharedSecrets() {
@@ -1145,6 +1202,7 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
         entries.add(TsInfoOperator.Status.ENTRY);
         entries.add(LinearScoreEvalOperator.Status.ENTRY);
         entries.add(MMROperator.Status.ENTRY);
+        entries.add(EqlSourceOperatorStatus.ENTRY);
 
         entries.add(FileSplit.ENTRY);
         entries.add(CoalescedSplit.ENTRY);

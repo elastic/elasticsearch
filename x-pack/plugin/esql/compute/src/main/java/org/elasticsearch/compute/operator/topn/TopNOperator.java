@@ -291,16 +291,17 @@ public class TopNOperator implements Operator, Accountable {
     private SharedGlobalTopK globalTopK;
 
     /**
-     * Sort keys of rows that entered {@link #inputQueue} since the last global merge. Passed as
-     * the delta to {@link SharedGlobalTopK#mergeKeys} so that already-contributed rows are never
-     * re-added (which would create duplicates in the global heap and publish a bound that is too
-     * tight).
+     * Reusable scratch list of uncontributed sort-key views gathered from {@link #inputQueue}
+     * during {@link #flushPendingGlobalKeys()}. Walking only surviving uncontributed heap entries
+     * bounds each merge to at most {@code topCount} keys rather than all rows that ever entered
+     * the local heap.
      * <p>
      * {@code null} when no {@link GlobalTopKMergeConfig} is active.
      */
     @Nullable
     private final List<BytesRef> pendingGlobalKeys;
 
+    private int uncontributedGlobalKeys;
     private int globalTopKBatchPages;
     private int globalTopKMaxPendingKeys;
 
@@ -462,28 +463,33 @@ public class TopNOperator implements Operator, Accountable {
                 if (inputQueue.size() < inputQueue.topCount) {
                     // Heap not yet full, just add elements
                     rowFiller.writeValues(i, spare);
-                    if (pendingGlobalKeys != null) {
-                        pendingGlobalKeys.add(BytesRef.deepCopyOf(spare.keys.bytesRefView()));
-                        if (pendingGlobalKeys.size() >= globalTopKMaxPendingKeys) {
-                            flushPendingGlobalKeys();
-                        }
+                    if (globalTopK != null) {
+                        spare.contributed = false;
+                        uncontributedGlobalKeys++;
                     }
                     inputQueue.add(spare);
                     spare = null;
                     modified = true;
+                    if (globalTopK != null && uncontributedGlobalKeys >= globalTopKMaxPendingKeys) {
+                        flushPendingGlobalKeys();
+                    }
                 } else if (inputQueue.lessThan(inputQueue.top(), spare)) {
                     // Heap full AND this node fits in it.
                     TopNRow nextSpare = inputQueue.top();
                     rowFiller.writeValues(i, spare);
-                    if (pendingGlobalKeys != null) {
-                        pendingGlobalKeys.add(BytesRef.deepCopyOf(spare.keys.bytesRefView()));
-                        if (pendingGlobalKeys.size() >= globalTopKMaxPendingKeys) {
-                            flushPendingGlobalKeys();
+                    if (globalTopK != null) {
+                        boolean evictedWasUncontributed = nextSpare.contributed == false;
+                        spare.contributed = false;
+                        if (evictedWasUncontributed == false) {
+                            uncontributedGlobalKeys++;
                         }
                     }
                     inputQueue.updateTop(spare);
                     spare = nextSpare;
                     modified = true;
+                    if (globalTopK != null && uncontributedGlobalKeys >= globalTopKMaxPendingKeys) {
+                        flushPendingGlobalKeys();
+                    }
                 } else if (inputOrdering == InputOrdering.SORTED) {
                     /*
                      The queue (min-heap) is full and we have sorted input for the input page. Any other element that comes after the one
@@ -505,8 +511,11 @@ public class TopNOperator implements Operator, Accountable {
             page.releaseBlocks();
             pagesReceived++;
             rowsReceived += page.getPositionCount();
-            receiveNanos += System.nanoTime() - start;
-            maybeMergeGlobalTopK();
+            try {
+                maybeMergeGlobalTopK();
+            } finally {
+                receiveNanos += System.nanoTime() - start;
+            }
         }
     }
 
@@ -517,12 +526,21 @@ public class TopNOperator implements Operator, Accountable {
         flushPendingGlobalKeys();
     }
 
-    private void flushPendingGlobalKeys() {
-        if (pendingGlobalKeys != null && pendingGlobalKeys.isEmpty() == false) {
-            if (globalTopK.mergeKeys(pendingGlobalKeys)) {
-                minCompetitiveUpdates++;
+    void flushPendingGlobalKeys() {
+        if (globalTopK == null || pendingGlobalKeys == null || inputQueue == null || uncontributedGlobalKeys == 0) {
+            return;
+        }
+        pendingGlobalKeys.clear();
+        inputQueue.collectUncontributedKeys(pendingGlobalKeys);
+        uncontributedGlobalKeys = 0;
+        if (pendingGlobalKeys.isEmpty() == false) {
+            try {
+                if (globalTopK.mergeKeys(pendingGlobalKeys)) {
+                    minCompetitiveUpdates++;
+                }
+            } finally {
+                pendingGlobalKeys.clear();
             }
-            pendingGlobalKeys.clear();
         }
     }
 
@@ -558,15 +576,13 @@ public class TopNOperator implements Operator, Accountable {
 
     @Override
     public void finish() {
-        if (globalTopK != null && pendingGlobalKeys != null && pendingGlobalKeys.isEmpty() == false) {
-            if (globalTopK.mergeKeys(pendingGlobalKeys)) {
-                minCompetitiveUpdates++;
+        long start = System.nanoTime();
+        try {
+            flushPendingGlobalKeys();
+            if (output == null) {
+                output = buildResult();
             }
-            pendingGlobalKeys.clear();
-        }
-        if (output == null) {
-            long start = System.nanoTime();
-            output = buildResult();
+        } finally {
             emitNanos += System.nanoTime() - start;
         }
     }
@@ -726,19 +742,48 @@ public class TopNOperator implements Operator, Accountable {
         Collections.reverse(rows);
         inputQueue.close();
         inputQueue = null;
-        return new Result(rows);
+        long boundGeneration = pruneDominatedRows(rows, 0, 0L);
+        if (rows.isEmpty()) {
+            return ReleasableIterator.empty();
+        }
+        return new Result(rows, boundGeneration);
+    }
+
+    /**
+     * Drops trailing rows at index {@code >= minKeep} whose full encoded sort key is strictly
+     * worse than the published competitive bound. {@code rows} is sorted best-first in unsigned
+     * bytewise key order, matching {@link SharedMinCompetitive} and {@link TopNRow#compareTo}, so
+     * once a row is strictly worse every subsequent row is too. Ties ({@code compareTo == 0}) are
+     * kept intact.
+     */
+    private long pruneDominatedRows(List<TopNRow> rows, int minKeep, long lastGeneration) {
+        if (minCompetitive == null || rows.size() <= minKeep) {
+            return lastGeneration;
+        }
+        long gen = minCompetitive.generation();
+        if (gen == 0L || gen == lastGeneration) {
+            return lastGeneration;
+        }
+        int drop = minCompetitive.countStrictlyWorseTrailing(rows, minKeep);
+        for (int i = 0; i < drop; i++) {
+            rows.remove(rows.size() - 1).close();
+        }
+        return gen;
     }
 
     private class Result implements ReleasableIterator<Page> {
         private final List<TopNRow> rows;
         private int r;
+        private long boundGeneration;
 
-        private Result(List<TopNRow> rows) {
+        private Result(List<TopNRow> rows, long boundGeneration) {
             this.rows = rows;
+            this.boundGeneration = boundGeneration;
         }
 
         @Override
         public boolean hasNext() {
+            boundGeneration = pruneDominatedRows(rows, r, boundGeneration);
             return r < rows.size();
         }
 

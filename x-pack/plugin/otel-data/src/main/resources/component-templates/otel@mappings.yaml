@@ -20,6 +20,8 @@ template:
       event.dataset:
         type: alias
         path: data_stream.dataset
+      # Passthrough exposes attributes by short name. If names collide, the highest
+      # priority wins (resource > scope > record). Use the full path to select a source.
       attributes:
         type: passthrough
         dynamic: true

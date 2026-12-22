@@ -12,8 +12,8 @@ package org.elasticsearch.search.slice;
 import com.carrotsearch.hppc.BitMixer;
 
 import org.apache.lucene.index.DocValues;
+import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.index.LeafReaderContext;
-import org.apache.lucene.index.SortedNumericDocValues;
 import org.apache.lucene.search.ConstantScoreScorer;
 import org.apache.lucene.search.ConstantScoreWeight;
 import org.apache.lucene.search.DocIdSetIterator;
@@ -23,18 +23,34 @@ import org.apache.lucene.search.Scorer;
 import org.apache.lucene.search.ScorerSupplier;
 import org.apache.lucene.search.TwoPhaseIterator;
 import org.apache.lucene.search.Weight;
+import org.elasticsearch.core.CheckedFunction;
+import org.elasticsearch.index.fielddata.IndexNumericFieldData;
+import org.elasticsearch.index.fielddata.SortedNumericLongValues;
 
 import java.io.IOException;
 
 /**
- * A {@link SliceQuery} that uses the numeric doc values of a field to do the slicing.
+ * A {@link SliceQuery} that uses the numeric doc values of a field to do the slicing, including numeric values
+ * stored as binary doc values payloads, which it reads through the reader it is given.
  *
  * <b>NOTE</b>: With deterministic field values this query can be used across different readers safely.
  * If updates are accepted on the field you must ensure that the same reader is used for all `slice` queries.
  */
 public final class DocValuesSliceQuery extends SliceQuery {
-    public DocValuesSliceQuery(String field, int id, int max) {
+    private final CheckedFunction<LeafReader, SortedNumericLongValues, IOException> valuesReader;
+
+    /**
+     * @param valuesReader reads the field's stored values, as {@link IndexNumericFieldData#storedLongValues} does. It is not
+     *                     part of the query's identity: the field name fixes the layout within an index.
+     */
+    public DocValuesSliceQuery(
+        String field,
+        int id,
+        int max,
+        CheckedFunction<LeafReader, SortedNumericLongValues, IOException> valuesReader
+    ) {
         super(field, id, max);
+        this.valuesReader = valuesReader;
     }
 
     @Override
@@ -43,7 +59,7 @@ public final class DocValuesSliceQuery extends SliceQuery {
 
             @Override
             public ScorerSupplier scorerSupplier(LeafReaderContext context) throws IOException {
-                final SortedNumericDocValues values = DocValues.getSortedNumeric(context.reader(), getField());
+                final SortedNumericLongValues values = valuesReader.apply(context.reader());
                 final DocIdSetIterator approximation = DocIdSetIterator.all(context.reader().maxDoc());
                 final TwoPhaseIterator twoPhase = new TwoPhaseIterator(approximation) {
 

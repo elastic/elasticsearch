@@ -21,6 +21,7 @@ import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.cluster.metadata.ComposableIndexTemplate;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver;
+import org.elasticsearch.cluster.metadata.Template;
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.logging.HeaderWarning;
@@ -29,6 +30,7 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.CollectionUtils;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.datastreams.DataStreamsPlugin;
+import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexingPressure;
 import org.elasticsearch.index.shard.ShardId;
@@ -52,13 +54,17 @@ import org.junit.Before;
 
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
@@ -69,6 +75,7 @@ import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertResp
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.getValuesList;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.singleValue;
 import static org.elasticsearch.xpack.esql.action.EsqlQueryRequest.syncEsqlQueryRequest;
+import static org.hamcrest.Matchers.closeTo;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.endsWith;
@@ -108,6 +115,19 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
         }
         """;
 
+    /**
+     * Index modes a destination is created in, picked at random so that every mode takes the same writes. Time series is left out, as
+     * it needs dimensions and a routing path. The logsdb modes need a {@code @timestamp} in every document, so only a data stream
+     * gets them, and a data stream cannot be in lookup mode.
+     */
+    private static final List<IndexMode> DESTINATION_MODES = List.of(IndexMode.STANDARD, IndexMode.COLUMNAR, IndexMode.LOOKUP);
+    private static final List<IndexMode> DATA_STREAM_MODES = List.of(
+        IndexMode.STANDARD,
+        IndexMode.LOGSDB,
+        IndexMode.COLUMNAR,
+        IndexMode.LOGSDB_COLUMNAR
+    );
+
     @Override
     @SuppressWarnings("unchecked")
     protected Collection<Class<? extends Plugin>> nodePlugins() {
@@ -141,7 +161,7 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
     public void createDestination() {
         assumeTrue("INTO command required", EsqlCapabilities.Cap.INTO_COMMAND.isEnabled());
         assumeTrue("INTO writes through batch indexing", BatchIndexingEnabled.FEATURE_FLAG.isEnabled());
-        assertAcked(indicesAdmin().prepareCreate(DESTINATION).setMapping(MAPPING));
+        assertAcked(indicesAdmin().prepareCreate(DESTINATION).setSettings(destinationSettings()).setMapping(MAPPING));
     }
 
     public void testTypes() {
@@ -175,7 +195,7 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
         String resolvedDest = IndexNameExpressionResolver.resolveDateMathExpression(dateMathDest);
         assertAcked(
             indicesAdmin().prepareCreate(resolvedDest)
-
+                .setSettings(destinationSettings())
                 .setMapping("{\"properties\":{\"k\":{\"type\":\"keyword\"}}}")
         );
         assertIntoTarget("ROW k = \"x\"", dateMathDest, 1);
@@ -187,7 +207,7 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
         String resolvedDest = IndexNameExpressionResolver.resolveDateMathExpression(dateMathDest);
         assertAcked(
             indicesAdmin().prepareCreate(resolvedDest)
-
+                .setSettings(destinationSettings())
                 .setMapping("{\"properties\":{\"k\":{\"type\":\"keyword\"}}}")
         );
 
@@ -272,7 +292,9 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
     // A runtime field is computed at query time and never indexed, but a strict mapping accepts a value for it, which stays in _source
     public void testColumnNamedAsARuntimeFieldIsKeptInSource() {
         assertAcked(indicesAdmin().prepareDelete(DESTINATION));
-        assertAcked(indicesAdmin().prepareCreate(DESTINATION).setMapping("""
+        // The columnar modes do not take runtime fields in the mapping
+        Settings.Builder settings = destinationSettings(randomFrom(IndexMode.STANDARD, IndexMode.LOOKUP));
+        assertAcked(indicesAdmin().prepareCreate(DESTINATION).setSettings(settings).setMapping("""
             {"dynamic": "strict", "properties": {"k": {"type": "keyword"}}, "runtime": {"rt": {"type": "keyword"}}}"""));
         assertInto("ROW k = \"a\", rt = \"b\"", 1);
         assertSources(DESTINATION, List.of(Map.of("k", "a", "rt", "b")));
@@ -352,6 +374,205 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
         assertThat(dataNodeRequests, equalTo(0));
     }
 
+    private static final String SAMPLED_SOURCE = "src-into-sampled";
+    private static final int SAMPLED_GROUPS = 4;
+    /** The fewest rows that approximation can be asked to read. */
+    private static final int SAMPLE_ROWS = 10_000;
+    private static final String SAMPLED_SUMS = "FROM " + SAMPLED_SOURCE + " | STATS l = SUM(l) BY k";
+    /**
+     * Approximation only gives confidence intervals when it reads fewer than a tenth of the rows, so a source for them has a bit
+     * more than ten times {@link #SAMPLE_ROWS}. Without them it samples whenever the source has more rows than it reads.
+     */
+    private static final long ROWS_PER_GROUP_FOR_INTERVALS = 28_000;
+    private static final long ROWS_PER_GROUP = 5_000;
+
+    /**
+     * Rows of 1 in four groups of {@code rowsPerGroup}, so that the sum of a group is {@code rowsPerGroup} and an estimate of it is
+     * close to that. The rows are no more than a test needs, as the nodes of the test cluster share a small heap.
+     */
+    private void createSampledSource(long rowsPerGroup) {
+        assertAcked(indicesAdmin().prepareCreate(SAMPLED_SOURCE).setSettings(indexSettings(between(1, 3), 0)).setMapping(MAPPING));
+        long rows = SAMPLED_GROUPS * rowsPerGroup;
+        int bulkSize = 4_000;
+        for (long first = 0; first < rows; first += bulkSize) {
+            var bulk = client().prepareBulk();
+            for (long i = first; i < Math.min(rows, first + bulkSize); i++) {
+                bulk.add(client().prepareIndex(SAMPLED_SOURCE).setSource("k", "g" + i % SAMPLED_GROUPS, "l", 1));
+            }
+            assertFalse(bulk.get().hasFailures());
+        }
+        refresh(SAMPLED_SOURCE);
+    }
+
+    /** Asserts that {@code destination} holds an estimate of the sum of each group of {@link #SAMPLED_SOURCE}, and not the sums. */
+    private void assertEstimatesWritten(String destination, long rowsPerGroup) {
+        refresh(destination);
+        try (EsqlQueryResponse written = run("FROM " + destination + " | KEEP k, l | SORT k")) {
+            List<List<Object>> rows = getValuesList(written);
+            assertThat(rows.stream().map(List::getFirst).toList(), equalTo(List.of("g0", "g1", "g2", "g3")));
+            List<Long> estimates = rows.stream().map(row -> (Long) row.get(1)).toList();
+            // Ten standard deviations of the estimate of a count from a sample
+            double probability = (double) SAMPLE_ROWS / (SAMPLED_GROUPS * rowsPerGroup);
+            double tolerance = 10 * Math.sqrt(rowsPerGroup * (1 - probability) / probability);
+            for (long estimate : estimates) {
+                assertThat((double) estimate, closeTo(rowsPerGroup, tolerance));
+            }
+            assertThat("the sums are estimates", estimates, not(equalTo(Collections.nCopies(SAMPLED_GROUPS, rowsPerGroup))));
+        }
+    }
+
+    private static List<String> columnNames(EsqlQueryResponse response) {
+        return response.columns().stream().map(ColumnInfoImpl::name).toList();
+    }
+
+    private static final List<Long> EVERY_GROUP_WRITTEN = List.of((long) SAMPLED_GROUPS, (long) SAMPLED_GROUPS, 0L, 0L, 0L);
+
+    /**
+     * Approximation runs a query on a sample of its rows and returns estimates, with their confidence intervals. It applies to a
+     * query whatever its rows are sent to: INTO writes what the query would return, which is then the estimates and their
+     * confidence intervals.
+     * <p>
+     * The confidence intervals are columns that INTO writes like those of the query. So a strict destination that does not map
+     * them is refused when the query is planned, before any row is written, as for any column that it does not map: that is not
+     * a row that the destination refuses, so {@code keep_going} does not let it through. One that maps them takes them.
+     */
+    public void testApproximatedRowsAreWritten() {
+        assumeTrue("requires SET approximation", EsqlCapabilities.Cap.APPROXIMATION_V7.isEnabled());
+        createSampledSource(ROWS_PER_GROUP_FOR_INTERVALS);
+        String query = "SET approximation={\"rows\": " + SAMPLE_ROWS + "}; " + SAMPLED_SUMS;
+        List<String> returned;
+        try (EsqlQueryResponse estimates = run(query)) {
+            assertThat(estimates.approximationApplied(), equalTo(true));
+            returned = columnNames(estimates);
+            assertThat(returned, hasItem("_approximation_confidence_interval(l)"));
+        }
+
+        String dynamic = createDynamicDestination();
+        Written written = write(query + " | INTO " + dynamic);
+        assertThat(written.approximationApplied, equalTo(true));
+        assertThat(written.approximationWarnings(), empty());
+        assertThat(written.stats, equalTo(EVERY_GROUP_WRITTEN));
+        assertEstimatesWritten(dynamic, ROWS_PER_GROUP_FOR_INTERVALS);
+        try (EsqlQueryResponse readBack = run("FROM " + dynamic)) {
+            // A dynamic destination may map a string with a keyword sub-field, which is not a column of the query
+            Set<String> columns = new HashSet<>(columnNames(readBack));
+            columns.remove("k.keyword");
+            assertThat("every column that the query returns is written", columns, equalTo(Set.copyOf(returned)));
+        }
+
+        for (String options : List.of("", " WITH {\"keep_going\": true}")) {
+            VerificationException e = expectThrows(
+                VerificationException.class,
+                () -> run(query + " | INTO " + DESTINATION + options).close()
+            );
+            assertThat(
+                e.getMessage(),
+                containsString(
+                    "INTO cannot write column [_approximation_confidence_interval(l)]: ["
+                        + DESTINATION
+                        + "] does not map it and its root object is [dynamic: strict]"
+                )
+            );
+        }
+        assertReadBack(List.of());
+
+        String mapped = "dest-into-intervals";
+        assertAcked(indicesAdmin().prepareCreate(mapped).setSettings(destinationSettings()).setMapping("""
+            {
+              "dynamic": "strict",
+              "properties": {
+                "k": { "type": "keyword" },
+                "l": { "type": "long" },
+                "_approximation_confidence_interval(l)": { "type": "long" },
+                "_approximation_certified(l)": { "type": "boolean" }
+              }
+            }"""));
+        written = write(query + " | INTO " + mapped);
+        assertThat(written.approximationApplied, equalTo(true));
+        assertThat(written.approximationWarnings(), empty());
+        assertThat(written.stats, equalTo(EVERY_GROUP_WRITTEN));
+        assertEstimatesWritten(mapped, ROWS_PER_GROUP_FOR_INTERVALS);
+        try (
+            EsqlQueryResponse intervals = run(
+                "FROM " + mapped + " | EVAL bounds = MV_COUNT(`_approximation_confidence_interval(l)`) | KEEP bounds"
+            )
+        ) {
+            assertThat(getValuesList(intervals), equalTo(Collections.nCopies(SAMPLED_GROUPS, List.of(2))));
+        }
+    }
+
+    /** Without confidence intervals, an approximated query only has its own columns, which a strict destination that maps them takes. */
+    public void testApproximatedRowsWithoutConfidenceIntervalsAreWritten() {
+        assumeTrue("requires SET approximation", EsqlCapabilities.Cap.APPROXIMATION_V7.isEnabled());
+        createSampledSource(ROWS_PER_GROUP);
+        Written written = write(
+            "SET approximation={\"rows\": " + SAMPLE_ROWS + ", \"confidence_level\": null}; " + SAMPLED_SUMS + " | INTO " + DESTINATION
+        );
+        assertThat(written.approximationApplied, equalTo(true));
+        assertThat(written.approximationWarnings(), empty());
+        assertThat(written.stats, equalTo(EVERY_GROUP_WRITTEN));
+        assertEstimatesWritten(DESTINATION, ROWS_PER_GROUP);
+    }
+
+    /** The default of the cluster applies to a query with INTO as to any other. */
+    public void testApproximationByDefaultAppliesToInto() {
+        assumeTrue("requires SET approximation", EsqlCapabilities.Cap.APPROXIMATION_V7.isEnabled());
+        createSampledSource(ROWS_PER_GROUP);
+        updateClusterSettings(
+            Settings.builder().put("esql.query.settings.approximation", "{\"rows\": " + SAMPLE_ROWS + ", \"confidence_level\": null}")
+        );
+        try {
+            Written written = write(SAMPLED_SUMS + " | INTO " + DESTINATION);
+            assertThat(written.approximationApplied, equalTo(true));
+            assertThat(written.approximationWarnings(), empty());
+            assertThat(written.stats, equalTo(EVERY_GROUP_WRITTEN));
+            assertEstimatesWritten(DESTINATION, ROWS_PER_GROUP);
+        } finally {
+            updateClusterSettings(Settings.builder().putNull("esql.query.settings.approximation"));
+        }
+    }
+
+    /** A query that cannot be approximated runs on every row, with a warning that says why, and its rows are written. */
+    public void testQueryThatCannotBeApproximatedIsWritten() {
+        assumeTrue("requires SET approximation", EsqlCapabilities.Cap.APPROXIMATION_V7.isEnabled());
+        createSource();
+        Written written = write("SET approximation=true; FROM " + SOURCE + " | KEEP k, l | INTO " + DESTINATION);
+        assertThat(written.approximationApplied, equalTo(false));
+        assertThat(written.warnings, hasItem(containsString("approximation not supported: query must have [STATS]")));
+        assertThat(written.stats, equalTo(List.of(3L, 3L, 0L, 0L, 0L)));
+        assertReadBack("KEEP k, l | SORT k", List.of(List.of("a", 1L), List.of("b", 2L), List.of("c", 3L)));
+    }
+
+    /** A query that does not ask for approximation says nothing about it. */
+    public void testIntoWithoutApproximationSaysNothingAboutIt() {
+        createSource();
+        Written written = write("FROM " + SOURCE + " | KEEP k, l | INTO " + DESTINATION);
+        assertNull(written.approximationApplied);
+        assertThat(written.approximationWarnings(), empty());
+    }
+
+    /** What a query with INTO answered: its warnings, whether it was approximated, and the counts of its statistics row. */
+    private record Written(List<String> warnings, Boolean approximationApplied, List<Object> stats) {
+        /**
+         * The warnings about approximation, however they are worded. Not every warning: the response headers of a node also
+         * carry the warnings of the queries that other tests of this suite ran before.
+         */
+        List<String> approximationWarnings() {
+            return warnings.stream().filter(warning -> warning.toLowerCase(Locale.ROOT).contains("approximat")).toList();
+        }
+    }
+
+    private Written write(String query) {
+        AtomicReference<Boolean> approximationApplied = new AtomicReference<>();
+        AtomicReference<List<Object>> stats = new AtomicReference<>();
+        // The response is read on the thread that answers, so nothing is asserted there
+        List<String> warnings = warningsOf(syncEsqlQueryRequest(query), response -> {
+            approximationApplied.set(response.approximationApplied());
+            stats.set(List.copyOf(getValuesList(response).getFirst().subList(0, 5)));
+        });
+        return new Written(warnings, approximationApplied.get(), stats.get());
+    }
+
     public void testAllowPartialResultsRequestedForIntoIsIgnoredWithAWarning() {
         Matcher<Iterable<? super String>> warned = hasItem(containsString("allow_partial_results"));
 
@@ -363,7 +584,7 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
     public void testDescribeOutputIsWritten() {
         createSource();
         String describeDestination = "dest-describe";
-        assertAcked(indicesAdmin().prepareCreate(describeDestination).setMapping("""
+        assertAcked(indicesAdmin().prepareCreate(describeDestination).setSettings(destinationSettings()).setMapping("""
             {
               "dynamic": "strict",
               "properties": {
@@ -378,7 +599,13 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
                 "time_zone": { "type": "keyword" },
                 "description": { "type": "keyword" },
                 "original_types": { "type": "keyword" },
-                "suggested_cast": { "type": "keyword" }
+                "suggested_cast": { "type": "keyword" },
+                "approximation": {
+                  "properties": {
+                    "type": { "type": "keyword" },
+                    "column": { "type": "keyword" }
+                  }
+                }
               }
             }
             """));
@@ -792,8 +1019,11 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
 
     public void testUnknownColumnUnderFalseDynamicIsWrittenWithAWarning() throws Exception {
         String loose = "dest-into-loose";
+        // The columnar modes ignore [dynamic: false] and map the column
         assertAcked(
-            indicesAdmin().prepareCreate(loose).setMapping("{\"dynamic\": false, \"properties\": {\"k\": {\"type\": \"keyword\"}}}")
+            indicesAdmin().prepareCreate(loose)
+                .setSettings(destinationSettings(randomFrom(IndexMode.STANDARD, IndexMode.LOOKUP)))
+                .setMapping("{\"dynamic\": false, \"properties\": {\"k\": {\"type\": \"keyword\"}}}")
         );
         List<String> values = warningsOf("ROW k = \"x\", extra = 7 | INTO " + loose);
         assertThat(
@@ -821,7 +1051,11 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
 
     public void testMetadataColumnsAreDroppedWithAWarningAndIdNamesTheDocument() throws Exception {
         String dest = "dest-into-metadata";
-        assertAcked(indicesAdmin().prepareCreate(dest).setMapping("{\"properties\": {\"k\": {\"type\": \"keyword\"}}}"));
+        assertAcked(
+            indicesAdmin().prepareCreate(dest)
+                .setSettings(destinationSettings())
+                .setMapping("{\"properties\": {\"k\": {\"type\": \"keyword\"}}}")
+        );
         List<String> values = warningsOf("ROW k = \"x\", _score = 1.5, _id = \"doc-1\" | INTO " + dest);
         assertThat(values, hasItem("INTO dropped metadata column [_score] from the rows it writes"));
 
@@ -889,7 +1123,7 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
     public void testRefreshSkipsAClosedNonWriteMemberOfTheDestinationAlias() {
         String older = "dest-into-older";
         String alias = "dest-into-alias";
-        assertAcked(indicesAdmin().prepareCreate(older).setMapping(MAPPING));
+        assertAcked(indicesAdmin().prepareCreate(older).setSettings(destinationSettings()).setMapping(MAPPING));
         assertAcked(
             indicesAdmin().prepareAliases(TEST_REQUEST_TIMEOUT, TEST_REQUEST_TIMEOUT)
                 .addAliasAction(IndicesAliasesRequest.AliasActions.add().index(older).alias(alias).writeIndex(false))
@@ -927,10 +1161,11 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
         indexExistingDocument();
         ElasticsearchStatusException e = expectThrows(
             ElasticsearchStatusException.class,
-            equalTo(
-                "INTO ["
+            // A columnar destination names the document [id] in the conflict, and the other modes by its id
+            matchesPattern(
+                "INTO \\["
                     + DESTINATION
-                    + "] failed: [a]: version conflict, document already exists (current version [1]); "
+                    + "] failed: (\\[a]|id): version conflict, document already exists \\(current version \\[1]\\); "
                     + "to handle documents that already exist, use \"collisions\": \"keep\" or \"collisions\": \"replace\""
             ),
             () -> run(COLLIDING_ROWS + " | INTO " + DESTINATION + " WITH {\"collisions\": \"abort\"}").close()
@@ -1042,6 +1277,8 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
     }
 
     private void assertRefreshFalseLeavesThreeRowsInvisibleUntilRefreshed(String producer) {
+        // A replica refreshes when its recovery ends, which shows the rows that were written to it while it was recovering
+        ensureGreen(DESTINATION);
         try (EsqlQueryResponse response = run(producer + " | INTO " + DESTINATION + " WITH {\"refresh\": false}")) {
             assertStats(response, IntoStats.builder().total(3).created(3).build());
         }
@@ -1076,11 +1313,26 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
                 new TransportPutComposableIndexTemplateAction.Request("into-ds-template").indexTemplate(
                     ComposableIndexTemplate.builder()
                         .indexPatterns(List.of(DATA_STREAM_PREFIX + "*"))
+                        .template(Template.builder().settings(destinationSettings(randomFrom(DATA_STREAM_MODES))))
                         .dataStreamTemplate(new ComposableIndexTemplate.DataStreamTemplate())
                         .build()
                 )
             )
         );
+    }
+
+    private Settings.Builder destinationSettings() {
+        return destinationSettings(randomFrom(DESTINATION_MODES));
+    }
+
+    /** The settings of a destination in the given mode. Lookup mode needs a single shard. */
+    private Settings.Builder destinationSettings(IndexMode mode) {
+        logger.info("--> destination index mode [{}]", mode);
+        Settings.Builder settings = Settings.builder().put(IndexSettings.MODE.getKey(), mode.getName());
+        if (mode == IndexMode.LOOKUP) {
+            settings.put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 1);
+        }
+        return settings;
     }
 
     private int countDataNodeRequests(Runnable action) {
@@ -1117,7 +1369,7 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
     /** Creates a destination without mappings, which accepts any field. */
     private String createDynamicDestination() {
         String name = "dest-into-dynamic";
-        assertAcked(indicesAdmin().prepareCreate(name));
+        assertAcked(indicesAdmin().prepareCreate(name).setSettings(destinationSettings()));
         return name;
     }
 
@@ -1177,7 +1429,9 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
     private void createDestinationThatRefusesLargeNumbers() {
         assertAcked(indicesAdmin().prepareDelete(DESTINATION));
         assertAcked(
-            indicesAdmin().prepareCreate(DESTINATION).setMapping(MAPPING.replace("\"k\":", "\"n\": { \"type\": \"integer\" }, \"k\":"))
+            indicesAdmin().prepareCreate(DESTINATION)
+                .setSettings(destinationSettings())
+                .setMapping(MAPPING.replace("\"k\":", "\"n\": { \"type\": \"integer\" }, \"k\":"))
         );
     }
 
@@ -1204,7 +1458,7 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
 
         assertAcked(
             indicesAdmin().prepareCreate(pipelineDest)
-                .setSettings(Settings.builder().put(IndexSettings.DEFAULT_PIPELINE.getKey(), pipeline))
+                .setSettings(destinationSettings().put(IndexSettings.DEFAULT_PIPELINE.getKey(), pipeline))
                 .setMapping("""
                     {
                       "dynamic": "strict",
@@ -1218,11 +1472,17 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
     }
 
     private List<String> warningsOf(EsqlQueryRequest request) {
+        return warningsOf(request, response -> {});
+    }
+
+    /** Runs the request and returns the warnings it responded with, after {@code onResponse} has looked at the response. */
+    private List<String> warningsOf(EsqlQueryRequest request, Consumer<EsqlQueryResponse> onResponse) {
         // One client: each call to client() picks a random node, and the warnings are in the thread context of the node that ran it
         Client client = client();
         PlainActionFuture<List<String>> warnings = new PlainActionFuture<>();
         // The framework releases the response after the listener returns, so it is not closed here
         client.execute(EsqlQueryAction.INSTANCE, request, ActionListener.wrap(response -> {
+            onResponse.accept(response);
             warnings.onResponse(
                 client.threadPool()
                     .getThreadContext()

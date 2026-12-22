@@ -1,7 +1,7 @@
 {
   "cluster.allocation_explain": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-cluster-allocation-explain",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-cluster-allocation-explain",
       "description": "Explain the shard allocations"
     },
     "stability": "stable",

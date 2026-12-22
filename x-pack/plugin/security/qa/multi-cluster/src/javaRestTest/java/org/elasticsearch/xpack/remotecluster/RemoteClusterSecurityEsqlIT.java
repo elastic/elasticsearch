@@ -28,6 +28,7 @@ import org.elasticsearch.test.junit.RunnableTestRuleAdapter;
 import org.elasticsearch.test.rest.ObjectPath;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.json.JsonXContent;
+import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.junit.After;
 import org.junit.ClassRule;
 import org.junit.rules.RuleChain;
@@ -82,6 +83,8 @@ public class RemoteClusterSecurityEsqlIT extends AbstractRemoteClusterSecurityTe
             .setting("xpack.security.remote_cluster_server.ssl.key", "remote-cluster.key")
             .setting("xpack.security.remote_cluster_server.ssl.certificate", "remote-cluster.crt")
             .setting("xpack.security.authc.token.enabled", "true")
+            // the reaper checks every 100ms, so a reader of a query's snapshot that isn't renewed goes away within a test
+            .setting("search.keep_alive_interval", "100ms")
             .keystore("xpack.security.remote_cluster_server.ssl.secure_key_passphrase", "remote-cluster-password")
             .node(0, spec -> spec.setting("remote_cluster_server.enabled", "true"))
             .node(1, spec -> spec.setting("remote_cluster_server.enabled", () -> String.valueOf(NODE1_RCS_SERVER_ENABLED.get())))
@@ -1627,6 +1630,135 @@ public class RemoteClusterSecurityEsqlIT extends AbstractRemoteClusterSecurityTe
         // Clean up
         response = performRequestWithRemoteSearchUser(esqlAsyncDeleteRequest(asyncId));
         assertOK(response);
+    }
+
+    /**
+     * An INLINE STATS reads the remote cluster in two executions, through a snapshot that the query opens there with the cross
+     * cluster API key. A snapshot that fails to open fails the query. Both executions count the same rows, and the query frees
+     * the snapshot when it ends.
+     */
+    public void testQuerySnapshotOnTheRemoteCluster() throws Exception {
+        assumeTrue("needs the query snapshot", EsqlFlags.QUERY_SNAPSHOT_FEATURE_FLAG.isEnabled());
+        configureRemoteCluster();
+        populateData();
+
+        Response response = performRequestWithRemoteSearchUser(esqlRequest("""
+            FROM my_remote_cluster:employees
+            | INLINE STATS c = COUNT(*)
+            | STATS rows = COUNT(*), c = MAX(c)
+            | LIMIT 10"""));
+        assertCountedTwice(response, 5);
+        assertNoOpenContextsOnTheFulfillingCluster();
+    }
+
+    /**
+     * The document level security of the cross cluster API key applies to both executions of an INLINE STATS, which read the
+     * remote cluster through the snapshot.
+     */
+    public void testQuerySnapshotOnTheRemoteClusterWithDLS() throws Exception {
+        assumeTrue("needs the query snapshot", EsqlFlags.QUERY_SNAPSHOT_FEATURE_FLAG.isEnabled());
+        configureRemoteCluster();
+        populateData();
+        // the user may read employees3, which the API key limits to the engineering department
+        final var putRoleRequest = new Request("PUT", "/_security/role/" + REMOTE_SEARCH_ROLE);
+        putRoleRequest.setJsonEntity("""
+            {
+              "indices": [{"names": [""], "privileges": ["read"]}],
+              "remote_indices": [
+                {
+                  "names": ["employees*"],
+                  "privileges": ["read"],
+                  "clusters": ["my_remote_cluster"]
+                }
+              ]
+            }""");
+        assertOK(adminClient().performRequest(putRoleRequest));
+
+        Response response = performRequestWithRemoteSearchUser(esqlRequest("""
+            FROM my_remote_cluster:employees3
+            | INLINE STATS c = COUNT(*)
+            | STATS rows = COUNT(*), c = MAX(c)
+            | LIMIT 10"""));
+        // two of the four documents are in the engineering department
+        assertCountedTwice(response, 2);
+        assertNoOpenContextsOnTheFulfillingCluster();
+    }
+
+    /**
+     * A query that runs longer than the keep-alive of its snapshot's readers renews them on the fulfilling cluster with the
+     * cross cluster API key. The subquery waits on the query cluster for three times the keep-alive, after its read of the
+     * remote cluster ended, and before the main query reads it again. Without the renewals, the readers would be gone by
+     * then, and the query would fail.
+     */
+    public void testQuerySnapshotOnTheRemoteClusterIsRenewed() throws Exception {
+        assumeTrue("needs the query snapshot", EsqlFlags.QUERY_SNAPSHOT_FEATURE_FLAG.isEnabled());
+        assumeTrue("delay() is only available in snapshot builds", Build.current().isSnapshot());
+        configureRemoteCluster();
+        populateData();
+        // the query cluster sets the keep-alive of the snapshot's readers, also the remote ones
+        updateClusterSettings(
+            Settings.builder()
+                // the default can't be above the max
+                .put("search.default_keep_alive", "1s")
+                .put("search.max_keep_alive", "2s")
+                .build()
+        );
+        try {
+            Response response = performRequestWithRemoteSearchUser(esqlRequestAsync("""
+                FROM my_remote_cluster:employees
+                | WHERE emp_id IN (FROM my_remote_cluster:employees | SORT emp_id | LIMIT 1 | WHERE delay(6s) | KEEP emp_id)
+                | KEEP emp_id, department
+                | LIMIT 10"""));
+            Map<String, Object> started = entityAsMap(response);
+            assertThat(started.get("is_running"), equalTo(true));
+            String asyncId = (String) started.get("id");
+            try {
+                assertBusy(
+                    () -> assertThat("the snapshot is open on the fulfilling cluster", openContextsOnTheFulfillingCluster(), greaterThan(0))
+                );
+                Request get = new Request("GET", "_query/async/" + asyncId);
+                get.addParameter("wait_for_completion_timeout", "30s");
+                Map<String, Object> done = entityAsMap(performRequestWithRemoteSearchUser(get));
+                assertThat(done.get("is_running"), equalTo(false));
+                assertThat(done.get("values"), equalTo(List.of(List.of("1", "engineering"))));
+                assertThat(ObjectPath.evaluate(done, "_clusters.details.my_remote_cluster.status"), equalTo("successful"));
+            } finally {
+                performRequestWithRemoteSearchUser(esqlAsyncDeleteRequest(asyncId));
+            }
+        } finally {
+            updateClusterSettings(Settings.builder().putNull("search.default_keep_alive").putNull("search.max_keep_alive").build());
+        }
+        assertNoOpenContextsOnTheFulfillingCluster();
+    }
+
+    /**
+     * Checks the response to {@code STATS rows = COUNT(*), c = MAX(c)} after {@code INLINE STATS c = COUNT(*)}: both executions
+     * counted {@code count} rows on the remote cluster.
+     */
+    private static void assertCountedTwice(Response response, int count) throws IOException {
+        assertOK(response);
+        Map<String, Object> result = entityAsMap(response);
+        assertThat(result.get("values"), equalTo(List.of(List.of(count, count))));
+        assertThat(ObjectPath.evaluate(result, "_clusters.details.my_remote_cluster.status"), equalTo("successful"));
+    }
+
+    /**
+     * The search contexts open on the nodes of the fulfilling cluster, the readers of a point in time included.
+     */
+    private static int openContextsOnTheFulfillingCluster() throws IOException {
+        ObjectPath stats = ObjectPath.createFromResponse(
+            performRequestAgainstFulfillingCluster(new Request("GET", "/_nodes/stats/indices/search"))
+        );
+        Map<String, Object> nodes = stats.evaluate("nodes");
+        int contexts = 0;
+        for (String node : nodes.keySet()) {
+            contexts += (int) stats.evaluate("nodes." + node + ".indices.search.open_contexts");
+        }
+        return contexts;
+    }
+
+    private static void assertNoOpenContextsOnTheFulfillingCluster() throws Exception {
+        assertBusy(() -> assertThat("the snapshot was freed", openContextsOnTheFulfillingCluster(), equalTo(0)));
     }
 
     protected Request esqlRequest(String command) throws IOException {

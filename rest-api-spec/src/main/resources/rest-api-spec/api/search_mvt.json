@@ -1,7 +1,7 @@
 {
   "search_mvt": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-search-mvt",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-search-mvt",
       "description": "Search a vector tile"
     },
     "stability": "stable",

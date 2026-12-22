@@ -36,7 +36,6 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.function.Predicate;
-import java.util.function.ToIntFunction;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
@@ -62,7 +61,7 @@ final class IntoRoundTrip {
      * One step in this many is round-tripped, as a round trip runs three more queries and builds an index. 10 is about as often as
      * {@code rarely()}.
      */
-    private static final int ONE_STEP_IN = 10;
+    static final int ONE_STEP_IN = 10;
 
     /** Time series needs dimensions and a routing path, so it is out. */
     private static final List<IndexMode> MODES = List.of(
@@ -85,6 +84,18 @@ final class IntoRoundTrip {
         DataType.UNSIGNED_LONG,
         DataType.AGGREGATE_METRIC_DOUBLE,
         DataType.DENSE_VECTOR,
+        DataType.TDIGEST,
+        DataType.HISTOGRAM,
+        DataType.EXPONENTIAL_HISTOGRAM,
+        DataType.DATE_RANGE,
+        DataType.DOUBLE_RANGE
+    );
+
+    /** The types whose values are written as objects, so that a column named like one of their fields shares a field with them. */
+    private static final Set<DataType> WRITTEN_AS_OBJECTS = Set.of(
+        DataType.GEO_POINT,
+        DataType.FLATTENED,
+        DataType.AGGREGATE_METRIC_DOUBLE,
         DataType.TDIGEST,
         DataType.HISTOGRAM,
         DataType.EXPONENTIAL_HISTOGRAM,
@@ -199,9 +210,13 @@ final class IntoRoundTrip {
      */
     private static final int MAX_RESULT_ROWS = 10_000;
 
+    /** The column that {@code FROM} returns for an index that maps no field. */
+    private static final String NO_FIELDS = "<no-fields>";
+
     private static final Pattern SAMPLES_OR_TRUNCATES = Pattern.compile("\\b(SAMPLE|LIMIT)\\b", Pattern.CASE_INSENSITIVE);
 
     private final GenerativeRestTest test;
+    private final int oneStepIn;
     private int targets = 0;
     private boolean deterministic = true;
     private int writesAtDestination = 0;
@@ -210,7 +225,18 @@ final class IntoRoundTrip {
     private int compared = 0;
 
     IntoRoundTrip(GenerativeRestTest test) {
+        this(test, ONE_STEP_IN);
+    }
+
+    /** @param oneStepIn how many steps there are for each one that is round-tripped: 1 for every step */
+    IntoRoundTrip(GenerativeRestTest test, int oneStepIn) {
         this.test = test;
+        this.oneStepIn = oneStepIn;
+    }
+
+    /** The round trips whose rows were compared so far. */
+    int compared() {
+        return compared;
     }
 
     /**
@@ -227,7 +253,7 @@ final class IntoRoundTrip {
             && ref.exception() == null
             && ref.result() != null
             && ref.outputSchema() != null
-            && randomIntBetween(1, ONE_STEP_IN) == 1) {
+            && randomIntBetween(1, oneStepIn) == 1) {
             roundTrip(current, ref);
         }
     }
@@ -356,14 +382,6 @@ final class IntoRoundTrip {
                 "FROM " + target + (hasId ? " METADATA " + IdFieldMapper.NAME : "") + " | LIMIT " + (totalWritten + 1),
                 ref.depth()
             );
-            if (back.exception() != null
-                && back.exception().getMessage().contains("missing references [<no-fields>")
-                && allNull(reference, written)) {
-                // Nothing was mapped, since every value was null, and FROM on an index that holds documents but no
-                // fields trips an ES|QL planner check in every index mode. That has nothing to do with INTO.
-                logger.info("skipping the read-back of field-less [{}] target for {}", mode, ref.query());
-                return;
-            }
             if (back.exception() != null) {
                 throw new AssertionError(
                     Strings.format(
@@ -464,12 +482,6 @@ final class IntoRoundTrip {
         return e.getMessage().lines().findFirst().orElse(e.getMessage());
     }
 
-    private static boolean allNull(QueryExecuted ref, List<Column> columns) {
-        return columns.stream()
-            .map(column -> indexOf(ref.outputSchema(), column.name()))
-            .allMatch(index -> ref.result().stream().allMatch(row -> row.get(index) == null));
-    }
-
     /** The settings of a target index with the given {@code index.mode}; {@code standard} is the default and sets nothing. */
     private static Settings targetSettings(IndexMode mode) {
         Settings.Builder settings = Settings.builder().put("index.number_of_replicas", 0);
@@ -542,9 +554,11 @@ final class IntoRoundTrip {
         Set<String> writtenNames = written.stream().map(Column::name).collect(Collectors.toSet());
         backSchema.stream()
             .map(Column::name)
-            .filter(name -> writtenNames.contains(name) == false)
-            // Dynamic mapping adds a keyword multi-field to every string.
-            .filter(name -> (name.endsWith(".keyword") && writtenNames.contains(name.substring(0, name.length() - 8))) == false)
+            // A column below a written one is the keyword multi-field that dynamic mapping adds to every string, or a field of a
+            // value that is written as an object, such as the latitude of a point.
+            .filter(name -> isOrIsBelow(name, writtenNames) == false)
+            // What FROM returns for an index without fields, which is what a write of nulls only leaves.
+            .filter(name -> name.equals(NO_FIELDS) == false)
             // The logsdb modes add host.name to the default mapping, which reads back as a column of nulls.
             .filter(name -> (LOGSDB_MODES.contains(mode) && name.equals("host.name")) == false)
             .findFirst()
@@ -579,18 +593,20 @@ final class IntoRoundTrip {
                 column,
                 indexOf(ref.outputSchema(), column.name()),
                 backIndex,
+                // A value that is written as an object reads back as its fields, and not under the name of the column
+                backIndex >= 0 ? List.of(backIndex) : indicesBelow(backSchema, column.name()),
                 compareType(type),
-                PRESENCE_ONLY_TYPES.contains(type)
+                comparison(column, type, written)
             );
         }).toList();
         List<Column> compareSchema = columns.stream().map(ComparedColumn::asCompareColumn).toList();
         columns.stream()
-            .filter(c -> c.backIndex() < 0)
+            .filter(c -> c.comparison() == Comparison.VALUE && c.backIndex() < 0)
             .filter(c -> ref.result().stream().anyMatch(row -> row.get(c.refIndex()) != null))
             .findFirst()
             .ifPresent(c -> fail(Strings.format("column [%s] was written but is missing from the target%s", c.column().name(), context)));
-        List<List<Object>> refRows = project(ref.result(), columns, ComparedColumn::refIndex, true);
-        List<List<Object>> backRows = project(back.result(), columns, ComparedColumn::backIndex, false);
+        List<List<Object>> refRows = project(ref.result(), columns, true);
+        List<List<Object>> backRows = project(back.result(), columns, false);
         assertEquals("row count read back" + context, refRows.size(), backRows.size());
 
         List<List<String>> refCells = CrossIndexModeGenerativeRestRunner.toCanonicalCells(refRows, compareSchema);
@@ -619,31 +635,78 @@ final class IntoRoundTrip {
             );
     }
 
+    /** How the values of a written column are compared with what is read back. */
+    enum Comparison {
+        VALUE,
+        /** Only whether there is a value, for the types that dynamic mapping does not keep in a form that compares. */
+        PRESENCE,
+        /**
+         * Not at all, for a column that is named like a field of a written column whose values are objects. They are two columns of
+         * the query and one field of the document: a flattened column {@code a} with a key {@code b} is written as the object
+         * {@code a}, so its value for {@code b} is in the field {@code a.b}, together with the value of the column {@code a.b}.
+         */
+        NONE
+    }
+
+    static Comparison comparison(Column column, DataType type, List<Column> written) {
+        boolean belowAnObject = written.stream()
+            .anyMatch(other -> column.name().startsWith(other.name() + ".") && WRITTEN_AS_OBJECTS.contains(dataType(other)));
+        if (belowAnObject) {
+            return Comparison.NONE;
+        }
+        return PRESENCE_ONLY_TYPES.contains(type) ? Comparison.PRESENCE : Comparison.VALUE;
+    }
+
+    /** Whether {@code name} is one of the {@code columns}, or a path below one of them. */
+    static boolean isOrIsBelow(String name, Set<String> columns) {
+        for (int dot = name.length(); dot > 0; dot = name.lastIndexOf('.', dot - 1)) {
+            if (columns.contains(name.substring(0, dot))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** The positions of the columns of {@code schema} that are below {@code name}. */
+    private static List<Integer> indicesBelow(List<Column> schema, String name) {
+        return IntStream.range(0, schema.size()).filter(i -> schema.get(i).name().startsWith(name + ".")).boxed().toList();
+    }
+
     /**
      * A written column that is compared: where it is in the plain query's result and in the read-back (-1 if the target never mapped
-     * it, so it only ever held nulls), the type its values are compared as, and whether only the presence of its values is compared.
+     * it, so it only ever held nulls), the columns of the read-back that hold its values (itself, or its fields when its values are
+     * written as objects), the type its values are compared as, and how they are compared.
      */
-    private record ComparedColumn(Column column, int refIndex, int backIndex, DataType type, boolean presenceOnly) {
+    private record ComparedColumn(
+        Column column,
+        int refIndex,
+        int backIndex,
+        List<Integer> backValues,
+        DataType type,
+        Comparison comparison
+    ) {
         Column asCompareColumn() {
             return new Column(column.name(), type.typeName().toLowerCase(Locale.ROOT), column.originalTypes());
         }
     }
 
     /** Picks the compared columns out of each row; on the reference side, doubles are narrowed to the float they were mapped as. */
-    private static List<List<Object>> project(
-        List<List<Object>> rows,
-        List<ComparedColumn> columns,
-        ToIntFunction<ComparedColumn> position,
-        boolean reference
-    ) {
-        return rows.stream().map(row -> columns.stream().map(c -> cell(row, position.applyAsInt(c), c, reference)).toList()).toList();
+    private static List<List<Object>> project(List<List<Object>> rows, List<ComparedColumn> columns, boolean reference) {
+        return rows.stream().map(row -> columns.stream().map(c -> cell(row, c, reference)).toList()).toList();
     }
 
-    private static Object cell(List<Object> row, int index, ComparedColumn column, boolean reference) {
-        Object value = index < 0 ? null : row.get(index);
-        if (column.presenceOnly()) {
-            return value == null ? null : "present";
+    private static Object cell(List<Object> row, ComparedColumn column, boolean reference) {
+        if (column.comparison() == Comparison.NONE) {
+            return null;
         }
+        if (column.comparison() == Comparison.PRESENCE) {
+            boolean present = reference
+                ? row.get(column.refIndex()) != null
+                : column.backValues().stream().anyMatch(index -> row.get(index) != null);
+            return present ? "present" : null;
+        }
+        int index = reference ? column.refIndex() : column.backIndex();
+        Object value = index < 0 ? null : row.get(index);
         DataType type = column.type();
         if (value instanceof List<?> values) {
             // Strings come back from a keyword, which keeps one copy of each value; and a one-element list is

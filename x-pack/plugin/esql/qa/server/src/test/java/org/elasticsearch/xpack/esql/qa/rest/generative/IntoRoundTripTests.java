@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.qa.rest.generative;
 
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.generator.Column;
 import org.elasticsearch.xpack.esql.generator.QueryExecuted;
 import org.elasticsearch.xpack.esql.generator.command.CommandGenerator;
@@ -17,6 +18,7 @@ import org.elasticsearch.xpack.esql.generator.command.pipe.LimitGenerator;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.hamcrest.Matchers.equalTo;
 
@@ -114,6 +116,27 @@ public class IntoRoundTripTests extends ESTestCase {
         List<Column> schema = List.of(column("languages", "long"), column("languages.byte", "long"));
         IntoRoundTrip.Attempt attempt = attempt(schema, List.of(row(1L, 2L)), IndexMode.STANDARD);
         assertThat(IntoRoundTrip.refusalIsExplained("circuit_breaking_exception", attempt), equalTo(false));
+    }
+
+    public void testAColumnBelowAnObjectColumnIsNotCompared() {
+        Column flattened = new Column("attributes", "flattened", List.of());
+        Column keyword = new Column("name", "keyword", List.of());
+        Column belowFlattened = new Column("attributes.host", "keyword", List.of());
+        Column belowKeyword = new Column("name.first", "keyword", List.of());
+        List<Column> written = List.of(flattened, keyword, belowFlattened, belowKeyword);
+        assertThat(IntoRoundTrip.comparison(belowFlattened, DataType.KEYWORD, written), equalTo(IntoRoundTrip.Comparison.NONE));
+        assertThat(IntoRoundTrip.comparison(belowKeyword, DataType.KEYWORD, written), equalTo(IntoRoundTrip.Comparison.VALUE));
+        assertThat(IntoRoundTrip.comparison(keyword, DataType.KEYWORD, written), equalTo(IntoRoundTrip.Comparison.VALUE));
+        assertThat(IntoRoundTrip.comparison(flattened, DataType.FLATTENED, written), equalTo(IntoRoundTrip.Comparison.PRESENCE));
+    }
+
+    public void testColumnsBelowAWrittenColumn() {
+        Set<String> written = Set.of("point", "name");
+        assertThat(IntoRoundTrip.isOrIsBelow("point", written), equalTo(true));
+        assertThat(IntoRoundTrip.isOrIsBelow("point.lat", written), equalTo(true));
+        assertThat(IntoRoundTrip.isOrIsBelow("name.keyword", written), equalTo(true));
+        assertThat(IntoRoundTrip.isOrIsBelow("pointer", written), equalTo(false));
+        assertThat(IntoRoundTrip.isOrIsBelow("other.point", written), equalTo(false));
     }
 
     public void testSourcesMatchTheTarget() {

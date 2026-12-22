@@ -33,6 +33,7 @@ import java.util.Arrays;
 
 public final class BytesRefArray extends AbstractRefCounted implements Accountable, Releasable, Writeable {
     private static final long BASE_RAM_BYTES_USED = RamUsageEstimator.shallowSizeOfInstance(BytesRefArray.class);
+    private static final int DEFAULT_BYTES_PER_ENTRY = 3;
     private static final int HALF_PAGE_SIZE = PageCacheRecycler.PAGE_SIZE_IN_BYTES / 2;
     static long MAX_INT_OFFSET = Integer.MAX_VALUE - 1024; // package level for testing
 
@@ -57,7 +58,7 @@ public final class BytesRefArray extends AbstractRefCounted implements Accountab
         this.initialCapacity = initialCapacity;
         boolean success = false;
         try {
-            final long initialBytes = byteHint > 0 ? byteHint : initialCapacity * 3;
+            final long initialBytes = byteHint > 0 ? byteHint : initialCapacity * DEFAULT_BYTES_PER_ENTRY;
             bytes = new Bytes(bigArrays, initialBytes);
             success = true;
         } finally {
@@ -65,6 +66,19 @@ public final class BytesRefArray extends AbstractRefCounted implements Accountab
                 closeInternal();
             }
         }
+    }
+
+    /**
+     * Sizes the first buffer from an estimate rather than a known payload size. Avoid speculative promotion to a full
+     * recycled page, but keep the default allocation (zero hint) if it already avoids first-buffer growth.
+     */
+    public static int firstPageByteHint(int initialCapacity, long estimatedBytes) {
+        if (estimatedBytes <= 0 || (long) initialCapacity * DEFAULT_BYTES_PER_ENTRY >= HALF_PAGE_SIZE) {
+            return 0;
+        }
+        int hint = (int) Math.min(estimatedBytes, HALF_PAGE_SIZE - 1);
+        // If missing by even one byte would promote the buffer, use the remaining space below the threshold.
+        return ArrayUtil.oversize(hint + 1, Byte.BYTES) >= HALF_PAGE_SIZE ? HALF_PAGE_SIZE - 1 : hint;
     }
 
     public BytesRefArray(StreamInput in, BigArrays bigArrays) throws IOException {
@@ -484,7 +498,7 @@ public final class BytesRefArray extends AbstractRefCounted implements Accountab
         private void growFirstPage() {
             byte[] oldPage = pages[0];
             final int newSize = ArrayUtil.oversize((int) size + 1, Integer.BYTES) * Integer.BYTES;
-            if (newSize >= PageCacheRecycler.INT_PAGE_SIZE / 2) {
+            if (newSize >= HALF_PAGE_SIZE) {
                 bigArrays.adjustBreaker(PAGE_SIZE, false);
                 Recycler.V<byte[]> newPage = recycler.bytePage(false);
                 caches[0] = newPage;
@@ -752,8 +766,8 @@ public final class BytesRefArray extends AbstractRefCounted implements Accountab
 
         private void growFirstPage(long minSize) {
             byte[] oldPage = pages[0];
-            final int newSize = ArrayUtil.oversize((int) Math.min(minSize, PAGE_SIZE), Integer.BYTES) * Integer.BYTES;
-            if (newSize >= PageCacheRecycler.INT_PAGE_SIZE / 2) {
+            final int newSize = ArrayUtil.oversize((int) Math.min(minSize, PAGE_SIZE), Byte.BYTES);
+            if (newSize >= HALF_PAGE_SIZE) {
                 bigArrays.adjustBreaker(PAGE_SIZE, false);
                 Recycler.V<byte[]> newPage = recycler.bytePage(false);
                 caches[0] = newPage;

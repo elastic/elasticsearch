@@ -483,10 +483,21 @@ public abstract class CrossIndexModeGenerativeRestRunner extends GenerativeRestT
         }
         for (List<Object> row : prev.result()) {
             for (Object cell : row) {
-                if (cell instanceof List<?>) {
+                if (containsList(cell)) {
                     return true;
                 }
             }
+        }
+        return false;
+    }
+
+    /** A {@code flattened} cell is a map, so look for arrays inside it too. */
+    private static boolean containsList(Object cell) {
+        if (cell instanceof List<?>) {
+            return true;
+        }
+        if (cell instanceof Map<?, ?> map) {
+            return map.values().stream().anyMatch(CrossIndexModeGenerativeRestRunner::containsList);
         }
         return false;
     }
@@ -495,7 +506,7 @@ public abstract class CrossIndexModeGenerativeRestRunner extends GenerativeRestT
      * Returns {@code false} if value comparison can no longer be trusted for the remaining steps
      * in this pipeline iteration. The gate latches to {@code false} and never re-opens.
      */
-    private static boolean updateDeterminismGate(
+    static boolean updateDeterminismGate(
         boolean currentGate,
         CommandGenerator.CommandDescription current,
         QueryExecuted refResult,

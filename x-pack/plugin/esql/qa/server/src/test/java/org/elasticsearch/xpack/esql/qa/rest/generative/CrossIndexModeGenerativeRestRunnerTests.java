@@ -11,6 +11,8 @@ import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xcontent.json.JsonXContent;
 import org.elasticsearch.xpack.esql.generator.Column;
+import org.elasticsearch.xpack.esql.generator.QueryExecuted;
+import org.elasticsearch.xpack.esql.generator.command.CommandGenerator.CommandDescription;
 
 import java.io.IOException;
 import java.util.List;
@@ -25,6 +27,7 @@ import static org.elasticsearch.xpack.esql.qa.rest.generative.CrossIndexModeGene
 import static org.elasticsearch.xpack.esql.qa.rest.generative.CrossIndexModeGenerativeRestRunner.rowsMatchWithinRoundingTolerance;
 import static org.elasticsearch.xpack.esql.qa.rest.generative.CrossIndexModeGenerativeRestRunner.toCanonical;
 import static org.elasticsearch.xpack.esql.qa.rest.generative.CrossIndexModeGenerativeRestRunner.toCanonicalCells;
+import static org.elasticsearch.xpack.esql.qa.rest.generative.CrossIndexModeGenerativeRestRunner.updateDeterminismGate;
 import static org.elasticsearch.xpack.esql.qa.rest.generative.CrossIndexModeGenerativeRestRunner.withoutMappingParams;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
@@ -430,5 +433,56 @@ public class CrossIndexModeGenerativeRestRunnerTests extends ESTestCase {
                 )
             )
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // updateDeterminismGate — MV-order gates depend on multi-value input
+    // -----------------------------------------------------------------------
+
+    private static final List<List<Object>> SINGLE_VALUE_ROWS = List.of(List.of(1, "a"), List.of(2, "b"));
+    private static final List<List<Object>> MULTI_VALUE_ROWS = List.of(List.of(List.of(1, 2), "a"), List.of(3, "b"));
+
+    private static boolean gateStaysOpen(String commandName, String command, List<List<Object>> previousRows) {
+        QueryExecuted previous = new QueryExecuted("FROM idx", 0, List.of(), previousRows, null);
+        QueryExecuted current = new QueryExecuted("FROM idx" + command, 1, List.of(), previousRows, null);
+        CommandDescription description = new CommandDescription(commandName, null, command, Map.of());
+        return updateDeterminismGate(true, description, current, previous);
+    }
+
+    public void testMvFirstGateDependsOnMultiValueInput() {
+        assertTrue(gateStaysOpen("eval", " | EVAL x = MV_FIRST(a)", SINGLE_VALUE_ROWS));
+        assertFalse(gateStaysOpen("eval", " | EVAL x = MV_FIRST(a)", MULTI_VALUE_ROWS));
+    }
+
+    public void testLeastGateDependsOnMultiValueInput() {
+        assertTrue(gateStaysOpen("eval", " | EVAL x = LEAST(a, b)", SINGLE_VALUE_ROWS));
+        assertFalse(gateStaysOpen("eval", " | EVAL x = LEAST(a, b)", MULTI_VALUE_ROWS));
+    }
+
+    public void testDedupGateDependsOnMultiValueInput() {
+        assertTrue(gateStaysOpen("dedup", " | DEDUP a", SINGLE_VALUE_ROWS));
+        assertFalse(gateStaysOpen("dedup", " | DEDUP a", MULTI_VALUE_ROWS));
+    }
+
+    public void testFlattenedArrayCountsAsMultiValueInput() {
+        List<List<Object>> flattenedWithArray = List.of(List.of(Map.of("ip", List.of("b", "a"))));
+        List<List<Object>> flattenedScalar = List.of(List.of(Map.of("ip", "a")));
+        assertFalse(gateStaysOpen("dedup", " | DEDUP f", flattenedWithArray));
+        assertTrue(gateStaysOpen("dedup", " | DEDUP f", flattenedScalar));
+    }
+
+    public void testMissingPreviousResultCountsAsMultiValueInput() {
+        CommandDescription description = new CommandDescription("eval", null, " | EVAL x = MV_FIRST(a)", Map.of());
+        QueryExecuted current = new QueryExecuted("FROM idx", 0, List.of(), SINGLE_VALUE_ROWS, null);
+        assertFalse(updateDeterminismGate(true, description, current, null));
+    }
+
+    public void testValuesWithMvFunctionClosesGateOnSingleValueInput() {
+        assertFalse(gateStaysOpen("stats", " | STATS x = MV_FIRST(VALUES(a))", SINGLE_VALUE_ROWS));
+    }
+
+    public void testFirstAggregateClosesGateOnSingleValueInput() {
+        assertFalse(gateStaysOpen("stats", " | STATS f = first(a, ts)", SINGLE_VALUE_ROWS));
+        assertFalse(gateStaysOpen("stats", " | STATS f = first(mv_first(a), ts)", SINGLE_VALUE_ROWS));
     }
 }

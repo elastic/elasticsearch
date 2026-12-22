@@ -98,8 +98,6 @@ public final class NodeSearchLoadCalculator {
                             nodes.put(routingNode.nodeId(), nodeState);
                         }
                         final ShardId shardId = shardRouting.shardId();
-                        // Get the measured search demand for this search copy on this node. If that measurement does not exist,
-                        // then we compute the average demand from the other search copies.
                         final SearchCopyDemand searchCopyDemand = demandResolver.resolve(routingNode.nodeId(), shardId);
                         final boolean added = nodeState.add(shardId, searchCopyDemand.cpuDemand(), searchCopyDemand.threadDemand());
                         assert added : "search copy of " + shardId + " is already placed on [" + routingNode.nodeId() + "]";

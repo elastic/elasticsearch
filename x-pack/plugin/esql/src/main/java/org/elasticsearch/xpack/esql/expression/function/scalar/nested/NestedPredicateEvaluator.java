@@ -8,8 +8,6 @@
 package org.elasticsearch.xpack.esql.expression.function.scalar.nested;
 
 import org.elasticsearch.compute.data.Block;
-import org.elasticsearch.compute.data.DocBlock;
-import org.elasticsearch.compute.data.DocVector;
 import org.elasticsearch.compute.data.IntBlock;
 import org.elasticsearch.compute.data.IntVector;
 import org.elasticsearch.compute.data.Page;
@@ -18,17 +16,17 @@ import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.core.Releasables;
 
 /**
- * Evaluates a {@link NestedPredicate} for each parent of a page by reading the parent's child documents through
- * {@link NestedChildren}, running the body over each child, and reducing the results per parent with {@link NestedAnyFold}, the
+ * Evaluates a {@link NestedPredicate} for each parent of a page by reading the parent's nested objects through
+ * {@link ChildPages}, running the body over each of them, and reducing the results per parent with {@link NestedAnyFold}, the
  * reduction the dataset readers share. A parent stops being read once a page of its children has matched it.
  */
 final class NestedPredicateEvaluator implements ExpressionEvaluator {
     private final DriverContext context;
-    private final NestedChildren children;
+    private final ChildPages children;
     private final ExpressionEvaluator predicate;
     private final int[] fieldChannels;
 
-    NestedPredicateEvaluator(DriverContext context, NestedChildren children, ExpressionEvaluator predicate, int[] fieldChannels) {
+    NestedPredicateEvaluator(DriverContext context, ChildPages children, ExpressionEvaluator predicate, int[] fieldChannels) {
         this.context = context;
         this.children = children;
         this.predicate = predicate;
@@ -37,9 +35,8 @@ final class NestedPredicateEvaluator implements ExpressionEvaluator {
 
     @Override
     public Block eval(Page page) {
-        DocVector docs = docs(page);
-        NestedAnyFold fold = new NestedAnyFold(context.blockFactory(), docs.getPositionCount());
-        children.read(docs, position -> true, fold::needsMoreElements, loaded -> accept(fold, loaded));
+        NestedAnyFold fold = new NestedAnyFold(context.blockFactory(), page.getPositionCount());
+        children.read(page, fold::needsMoreElements, loaded -> accept(fold, loaded));
         return fold.build();
     }
 
@@ -54,15 +51,6 @@ final class NestedPredicateEvaluator implements ExpressionEvaluator {
         } finally {
             fields.releaseBlocks();
         }
-    }
-
-    private static DocVector docs(Page page) {
-        for (int i = 0; i < page.getBlockCount(); i++) {
-            if (page.getBlock(i) instanceof DocBlock doc) {
-                return doc.asVector();
-            }
-        }
-        throw new IllegalStateException("NESTED_ANY needs the parent documents, which this page does not carry");
     }
 
     @Override

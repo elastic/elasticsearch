@@ -56,6 +56,18 @@ public final class NestedChildSearchVerifier {
         if (plan instanceof Filter == false) {
             return cannotSearch(function, field, "it is a field of an expanded nested field, searched outside a WHERE");
         }
+        Attribute child = (Attribute) field;
+        if (plan.anyMatch(
+            p -> p instanceof NestedExpand expand
+                && expand.container() != null
+                && expand.expanded().stream().anyMatch(column -> column.id().equals(child.id()))
+        )) {
+            return cannotSearch(
+                function,
+                field,
+                "it is a field of the nested objects of a LOOKUP JOIN index, which are no documents of the index the query reads"
+            );
+        }
         return null;
     }
 

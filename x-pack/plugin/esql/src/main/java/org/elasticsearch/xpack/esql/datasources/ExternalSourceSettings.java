@@ -482,6 +482,33 @@ public final class ExternalSourceSettings {
      * trip on page 2. Prefetch LIST+filter of the next page is checked against this page alone
      * because those files are not resident until planned. {@link #MAX_LISTED_OBJECTS} stays
      * cumulative for every listing.
+     * <p>
+     * Coordinator listing memory bounds across shapes:
+     * <ul>
+     * <li><b>Phase 1 bounded prefix</b> (unfiltered {@code first_file_wins} or declared schema, no
+     * stats, default file order): {@code N = min(partition_sample_size, maxDiscoveredFiles)} kept
+     * files, charged {@link ExternalSourceResolver#listingPlanningCharge}
+     * ({@code max(N * 700, planningBytes()) + N * 320}; {@code ~1.02 MB (~0.97 MiB)} at default
+     * flat {@code N = 1,000}); filtered flat listings can also retain one-way reservations for
+     * rejected partition-value or folder-range entries while finding {@code N} kept files.</li>
+     * <li><b>Phase 2 single-prefix paged</b> ({@link ExternalSliceQueue}): {@code <= 3} pages (at
+     * most 2 planned plus 1 unplanned prefetch) on live single-prefix FIFO queues when
+     * {@code lowWater <= splitsPerPage} (such as {@code LIMIT} with {@code lowWater = 0} or
+     * standard 1,000-file pages), whereas warm-cache single-prefix scans
+     * ({@code openWarmPageOne} / {@code CachedListingPager}) also retain the cached listing
+     * snapshot reservation until close; when {@code lowWater > splitsPerPage}, or when
+     * ranked/best-first polling retains partially-drained pages across refills, additional planned
+     * pages can overlap until pending splits exceed {@code lowWater} or retained pages drain.</li>
+     * <li><b>Phase 2 fan-out paged</b> ({@link FileSplitProvider.SlotListingCoordinator}):
+     * {@code C = 16} when blob-store permits are disabled ({@code <= 0}), otherwise
+     * {@code min(16, blobStoreConcurrency) <= 16}, holding {@code <= C + 3} pages (at most 2
+     * planned plus {@code C + 1} unplanned) plus {@code slots * 700} for FIFO queues when
+     * {@code lowWater <= splitsPerPage}.</li>
+     * <li><b>Unpaged eager &amp; listing cache</b>: capped at {@link #MAX_DISCOVERED_FILES} (~15%
+     * heap default; flat-layout measured live-heap / query-held ratio {@code 0.48x-0.60x}), while
+     * listing-cache admission enforces a per-entry ceiling of roughly {@code slice / 4} on compact
+     * {@code estimatedBytes()}.</li>
+     * </ul>
      */
     public static final Setting<Integer> MAX_DISCOVERED_FILES = Setting.intSetting(
         "esql.external.max_discovered_files",

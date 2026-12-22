@@ -11,6 +11,8 @@ package org.elasticsearch.escf;
 
 import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.util.FixedBitSet;
+import org.elasticsearch.common.bytes.BytesReference;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.plugins.internal.MeteringModel;
 import org.elasticsearch.sourcebatch.SourceValueType;
 
@@ -123,6 +125,12 @@ final class EscfBoolColumn extends EscfColumn {
     @Override
     EscfColumn sliceInternal(int from, int count) {
         return new EscfBoolColumn(count, windowValidity(validity, from, count), windowBitSet(values, from, count));
+    }
+
+    @Override
+    @Nullable
+    BytesReference payload() {
+        return null;
     }
 
     @Override

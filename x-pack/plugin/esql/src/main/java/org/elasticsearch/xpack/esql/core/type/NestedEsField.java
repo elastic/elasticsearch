@@ -17,8 +17,8 @@ import java.util.SortedMap;
 import java.util.TreeMap;
 
 /**
- * The field of the parent of an index's nested objects, which holds the fields of one nested object. They are kept apart from
- * the properties, which are the fields of the parent documents that are named under the parent.
+ * The field of the parent of an index's nested objects, of the {@link DataType#NESTED} type, which holds the fields of one nested
+ * object. They are kept apart from the properties, which are the fields of the parent documents that are named under the parent.
  * <p>
  * It is written as the {@link EsField} it extends: a plan read back from the wire has that field, without the nested fields.
  */
@@ -40,7 +40,35 @@ public final class NestedEsField extends EsField implements ChildTypes {
             field.isPassthrough(),
             field.isStaticallySingleValued()
         );
+        assert field.getDataType() == DataType.NESTED
+            : "the parent of nested objects has the nested type, not [" + field.getDataType() + "]";
         this.nestedFields = nestedFields;
+    }
+
+    /** The field of the parent {@code field} of the nested objects that {@code collection}, of the private nested schema, holds. */
+    public static NestedEsField of(EsField field, NestedScopeField collection) {
+        assert collection.kind() == NestedScopeField.Kind.COLLECTION : "the nested objects are a collection";
+        return new NestedEsField(field, childrenOf(collection));
+    }
+
+    /**
+     * The children of a collection or of an object under it, as ordinary fields: a value is the field resolution made of it, an object
+     * holds its own children, and a collection under the collection is a column of the nested type with its own children.
+     */
+    private static Map<String, EsField> childrenOf(EsField scoped) {
+        Map<String, EsField> children = new TreeMap<>();
+        for (Map.Entry<String, EsField> entry : scoped.getProperties().entrySet()) {
+            String name = entry.getKey();
+            EsField child = entry.getValue();
+            if (child instanceof NestedScopeField field && field.kind() == NestedScopeField.Kind.VALUE) {
+                children.put(name, field.leaf());
+            } else if (child instanceof NestedScopeField field && field.kind() == NestedScopeField.Kind.COLLECTION) {
+                children.put(name, of(new EsField(name, DataType.NESTED, Map.of(), false, TimeSeriesFieldType.NONE), field));
+            } else {
+                children.put(name, new EsField(name, DataType.OBJECT, childrenOf(child), false, TimeSeriesFieldType.NONE));
+            }
+        }
+        return children;
     }
 
     /** The fields under this one are those of one nested object, by their name in it, and not the properties. */
@@ -95,11 +123,6 @@ public final class NestedEsField extends EsField implements ChildTypes {
     @Override
     public EsField withProperties(Map<String, EsField> newProperties) {
         return new NestedEsField(super.withProperties(newProperties), nestedFields);
-    }
-
-    @Override
-    public EsField withDataType(DataType esDataType) {
-        return esDataType == getDataType() ? this : new NestedEsField(super.withDataType(esDataType), nestedFields);
     }
 
     @Override

@@ -12,7 +12,9 @@ import org.elasticsearch.action.ActionRequest;
 import org.elasticsearch.action.ActionRequestValidationException;
 import org.elasticsearch.action.ActionResponse;
 import org.elasticsearch.action.ActionType;
+import org.elasticsearch.action.IndicesRequest;
 import org.elasticsearch.action.index.IndexRequest;
+import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.action.support.TransportAction;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.core.Nullable;
@@ -32,17 +34,23 @@ import java.util.Objects;
  */
 public class StoreUsageAction extends ActionType<ActionResponse.Empty> {
 
-    public static final String NAME = "cluster:admin/xpack/metering/usage/write";
+    public static final String NAME = "indices:data/write/metering/usage";
     public static final StoreUsageAction INSTANCE = new StoreUsageAction();
 
     /** The origin of internal callers, run as the internal {@code _xpack} user. Repeated in the security plugin's AuthorizationUtils. */
     public static final String METERING_ORIGIN = "metering";
 
+    /**
+     * The backing system index of the store, permitted to Kibana but inaccessible to users
+     * (pending on elastic/elasticsearch-team#6009).
+     */
+    public static final String USAGE_INDEX = ".metering-usage";
+
     private StoreUsageAction() {
         super(NAME);
     }
 
-    public static class Request extends ActionRequest {
+    public static class Request extends ActionRequest implements IndicesRequest {
 
         private final List<UsageRecord> records;
 
@@ -52,6 +60,16 @@ public class StoreUsageAction extends ActionType<ActionResponse.Empty> {
 
         public List<UsageRecord> records() {
             return records;
+        }
+
+        @Override
+        public String[] indices() {
+            return new String[] { USAGE_INDEX };
+        }
+
+        @Override
+        public IndicesOptions indicesOptions() {
+            return IndicesOptions.strictSingleIndexNoExpandForbidClosed();
         }
 
         /** Internal callers are trusted, see {@link UsageRecord#violation()}. */

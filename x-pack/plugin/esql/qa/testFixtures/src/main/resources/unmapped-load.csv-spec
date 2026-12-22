@@ -5349,3 +5349,63 @@ FROM partial_mapping_sample_data
 message:keyword | language_code:keyword | language_name:keyword | unmapped_message:keyword
 42              | 2                     | French                | 43
 ;
+
+// An INLINE STATS grouping alias named like the unmapped field that its definition reads. The field in the definition is an input
+// field, which is loaded, and the aggregate of that name is over the grouping.
+loadInlineStatsGroupingAliasOfTheUnmappedFieldItReads
+required_capability: inline_stats_fix_grouping_named_like_a_column_it_reads
+
+SET unmapped_fields="load"\;
+FROM partial_mapping_sample_data
+| INLINE STATS c = COUNT(*), m = MAX(unmapped_message) BY unmapped_message = TO_UPPER(unmapped_message)
+| KEEP @timestamp, c, m, unmapped_message
+| SORT @timestamp DESC
+;
+
+@timestamp:datetime      | c:long | m:keyword                  | unmapped_message:keyword
+2024-10-23T13:55:01.543Z | 1      | DISCONNECTED FROM 10.1.0.1 | DISCONNECTED FROM 10.1.0.1
+2024-10-23T13:53:55.832Z | 3      | DISCONNECTION ERROR        | DISCONNECTION ERROR
+2024-10-23T13:52:55.015Z | 3      | DISCONNECTION ERROR        | DISCONNECTION ERROR
+2024-10-23T13:51:54.732Z | 3      | DISCONNECTION ERROR        | DISCONNECTION ERROR
+2024-10-23T13:33:34.937Z | 1      | 43                         | 43
+2024-10-23T12:27:28.948Z | 1      | DISCONNECTED FROM 10.1.0.2 | DISCONNECTED FROM 10.1.0.2
+2024-10-23T12:15:03.360Z | 1      | DISCONNECTED FROM 10.1.0.3 | DISCONNECTED FROM 10.1.0.3
+;
+
+// The grouping is computed once from the loaded field: its definition is not applied to its own result.
+loadInlineStatsGroupingAliasOfTheUnmappedFieldItAppendsTo
+required_capability: inline_stats_fix_grouping_named_like_a_column_it_reads
+
+SET unmapped_fields="load"\;
+FROM partial_mapping_sample_data
+| INLINE STATS c = COUNT(*) BY unmapped_message = CONCAT(unmapped_message, "!")
+| KEEP @timestamp, c, unmapped_message
+| SORT @timestamp DESC
+| LIMIT 2
+;
+
+@timestamp:datetime      | c:long | unmapped_message:keyword
+2024-10-23T13:55:01.543Z | 1      | Disconnected from 10.1.0.1!
+2024-10-23T13:53:55.832Z | 3      | Disconnection error!
+;
+
+// The grouping has another type than the loaded field of the same name that it reads.
+loadInlineStatsGroupingAliasOfAnotherTypeThanTheUnmappedFieldItReads
+required_capability: inline_stats_fix_grouping_named_like_a_column_it_reads
+
+SET unmapped_fields="load"\;
+FROM partial_mapping_sample_data
+| INLINE STATS c = COUNT(*) BY unmapped_message = LENGTH(unmapped_message)
+| KEEP @timestamp, unmapped_message, c
+| SORT @timestamp DESC
+;
+
+@timestamp:datetime      | unmapped_message:integer | c:long
+2024-10-23T13:55:01.543Z | 26                       | 3
+2024-10-23T13:53:55.832Z | 19                       | 3
+2024-10-23T13:52:55.015Z | 19                       | 3
+2024-10-23T13:51:54.732Z | 19                       | 3
+2024-10-23T13:33:34.937Z | 2                        | 1
+2024-10-23T12:27:28.948Z | 26                       | 3
+2024-10-23T12:15:03.360Z | 26                       | 3
+;

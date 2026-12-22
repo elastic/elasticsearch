@@ -87,7 +87,7 @@ public class AnalyzerEqlTests extends ESTestCase {
 
         assertThat(
             names(output),
-            contains("_sequence", "_sequence_stage", "join_keys", "@timestamp", "category", "ingested", "name", "pid")
+            contains("_sequence", "_sequence_stage", "_join_keys", "@timestamp", "category", "ingested", "name", "pid")
         );
         assertThat(types(output), contains(LONG, INTEGER, KEYWORD, DATETIME, KEYWORD, DATETIME, KEYWORD, LONG));
     }
@@ -99,7 +99,7 @@ public class AnalyzerEqlTests extends ESTestCase {
 
         assertThat(
             names(output),
-            contains("_sequence", "_sequence_stage", "join_keys", "@timestamp", "category", "ingested", "name", "pid")
+            contains("_sequence", "_sequence_stage", "_join_keys", "@timestamp", "category", "ingested", "name", "pid")
         );
         assertThat(types(output), contains(LONG, INTEGER, KEYWORD, DATETIME, KEYWORD, DATETIME, KEYWORD, LONG));
     }
@@ -115,16 +115,19 @@ public class AnalyzerEqlTests extends ESTestCase {
     public void testSampleJoinKeysColumnShadowsMappedFieldOfAnotherType() {
         assumeTrue("requires EQL command support", EsqlCapabilities.Cap.EQL_COMMAND.isEnabled());
 
-        IndexResolution resolution = indexWith("eql_shadow", Map.of("join_keys", field("join_keys", LONG), "name", field("name", KEYWORD)));
+        IndexResolution resolution = indexWith(
+            "eql_shadow",
+            Map.of("_join_keys", field("_join_keys", LONG), "name", field("name", KEYWORD))
+        );
         LogicalPlan analyzed = analyze(
             "eql_shadow",
             resolution,
-            "EQL eql_shadow \"sample by name [process where true] [network where true]\" | EVAL keys = join_keys | KEEP keys"
+            "EQL eql_shadow \"sample by name [process where true] [network where true]\" | EVAL keys = _join_keys | KEEP keys"
         );
 
         assertThat(types(eqlLeafOutput(analyzed)), contains(LONG, INTEGER, KEYWORD, KEYWORD));
         assertThat(types(analyzed.output()), contains(KEYWORD));
-        assertWarnings(shadowedWarning("1:1", "join_keys"));
+        assertWarnings(shadowedWarning("1:1", "_join_keys"));
     }
 
     public void testEveryShadowedFieldIsReported() {
@@ -137,8 +140,10 @@ public class AnalyzerEqlTests extends ESTestCase {
                 field("_sequence", KEYWORD),
                 "_sequence_stage",
                 field("_sequence_stage", KEYWORD),
+                "_join_keys",
+                field("_join_keys", KEYWORD),
                 "join_keys",
-                field("join_keys", KEYWORD),
+                field("join_keys", LONG),
                 "name",
                 field("name", KEYWORD)
             )
@@ -147,9 +152,13 @@ public class AnalyzerEqlTests extends ESTestCase {
             analyze("eql_shadow", resolution, "FROM (EQL eql_shadow \"sequence [a where true] [b where true]\") | KEEP _sequence, name")
         );
 
-        assertThat(names(output), contains("_sequence", "_sequence_stage", "join_keys", "name"));
-        assertThat(types(output), contains(LONG, INTEGER, KEYWORD, KEYWORD));
-        assertWarnings(shadowedWarning("1:7", "_sequence"), shadowedWarning("1:7", "_sequence_stage"), shadowedWarning("1:7", "join_keys"));
+        assertThat(names(output), contains("_sequence", "_sequence_stage", "_join_keys", "join_keys", "name"));
+        assertThat(types(output), contains(LONG, INTEGER, KEYWORD, LONG, KEYWORD));
+        assertWarnings(
+            shadowedWarning("1:7", "_join_keys"),
+            shadowedWarning("1:7", "_sequence"),
+            shadowedWarning("1:7", "_sequence_stage")
+        );
     }
 
     public void testMetadataColumnShadowsMappedFieldOfTheSameName() {
@@ -257,7 +266,7 @@ public class AnalyzerEqlTests extends ESTestCase {
         // Synthetics first, mapped fields in the middle, metadata last.
         assertThat(
             names(output),
-            contains("_sequence", "_sequence_stage", "join_keys", "@timestamp", "category", "ingested", "name", "pid", "_id")
+            contains("_sequence", "_sequence_stage", "_join_keys", "@timestamp", "category", "ingested", "name", "pid", "_id")
         );
         assertThat(output.get(8), instanceOf(MetadataAttribute.class));
     }
@@ -439,7 +448,7 @@ public class AnalyzerEqlTests extends ESTestCase {
         // Order stays synthetics, mapped fields, then the unmapped column last.
         assertThat(
             names(output),
-            contains("_sequence", "_sequence_stage", "join_keys", "@timestamp", "category", "ingested", "name", "pid", "foo")
+            contains("_sequence", "_sequence_stage", "_join_keys", "@timestamp", "category", "ingested", "name", "pid", "foo")
         );
     }
 

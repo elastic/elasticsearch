@@ -1,7 +1,7 @@
 {
   "esql.get_view": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-esql-view-get",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-esql-get-view",
       "description": "Get a non-materialized VIEW for ESQL."
     },
     "stability": "experimental",

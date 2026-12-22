@@ -1,7 +1,7 @@
 {
   "mget": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-mget",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-mget",
       "description": "Get multiple documents"
     },
     "stability": "stable",

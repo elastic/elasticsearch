@@ -1,7 +1,7 @@
 {
   "inference.put_ai21": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-inference-put-ai21",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-inference-put-ai21",
       "description": "Create a AI21 inference endpoint"
     },
     "stability": "stable",

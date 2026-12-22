@@ -14,6 +14,7 @@ import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
+import org.elasticsearch.transport.TransportRequestOptions;
 
 import java.util.Objects;
 
@@ -24,7 +25,8 @@ import java.util.Objects;
  * the query.
  *
  * <p>A message that sends the rewritten query to another node holds a copy of the values for every clause that uses them, so each such
- * copy is charged as it is written as well.
+ * copy is charged as it is written as well, unless the caller charges its messages {@linkplain #chargeCopiesWhenSent() while it sends
+ * them}.
  *
  * <p>The values stay charged for as long as the reservation is {@linkplain #hold() held}, and are released when the last hold is
  * closed. A rewrite holds the reservation while it runs. A caller that keeps the rewritten query for longer, such as a search that goes
@@ -39,6 +41,7 @@ public final class LookupReservation {
     // guarded by this
     private int holds;
     private long reservedBytes;
+    private boolean copiesChargedWhenSent;
 
     public LookupReservation(CircuitBreaker breaker) {
         this.breaker = Objects.requireNonNull(breaker);
@@ -78,5 +81,28 @@ public final class LookupReservation {
             breaker.addEstimateBytesAndMaybeBreak(bytes, BREAKER_LABEL);
             reservedBytes += bytes;
         }
+    }
+
+    /**
+     * Charges {@code bytes} that a copy of the values takes in a message that carries the query, like {@link #reserve(long)}. The copy
+     * stays charged until the last hold is closed, since the reservation cannot tell when the message that holds it has been sent.
+     * Charges nothing once the caller charges its messages {@linkplain #chargeCopiesWhenSent() while it sends them}.
+     */
+    public synchronized void reserveCopy(long bytes) {
+        if (copiesChargedWhenSent == false) {
+            reserve(bytes);
+        }
+    }
+
+    /**
+     * Leaves the copies of the values to a caller that charges each message that carries the query for as long as it takes to send it,
+     * see {@link TransportRequestOptions#circuitBreaker()}, so {@link #reserveCopy(long)} charges nothing from here on. The values
+     * themselves stay charged until the last hold is closed.
+     *
+     * @return whether lookups have reserved values, so that the messages hold copies of them for the caller to charge
+     */
+    public synchronized boolean chargeCopiesWhenSent() {
+        copiesChargedWhenSent = true;
+        return reservedBytes > 0;
     }
 }

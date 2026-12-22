@@ -771,12 +771,13 @@ public class SearchQueryThenFetchAsyncActionTests extends ESTestCase {
         when(transportService.getLocalNode()).thenReturn(coordinator);
         doAnswer(invocation -> {
             Transport.Connection connection = invocation.getArgument(0);
-            batches.put(connection.getNode().getId(), invocation.getArgument(4));
+            batches.put(connection.getNode().getId(), invocation.getArgument(5));
             return null;
         }).when(transportService)
             .sendChildRequest(
                 any(Transport.Connection.class),
                 eq(SearchQueryThenFetchAsyncAction.NODE_SEARCH_ACTION_NAME),
+                any(),
                 any(),
                 any(),
                 any()
@@ -1102,13 +1103,14 @@ public class SearchQueryThenFetchAsyncActionTests extends ESTestCase {
             sentNodes.add(connection.getNode().getId());
             // The first node answers while the coordinator is still sending, and trips
             if (sentNodes.size() == 1) {
-                trip.set(ShardResponseReservationTests.tripWhileArriving((TransportResponseHandler<?>) invocation.getArgument(4)));
+                trip.set(ShardResponseReservationTests.tripWhileArriving((TransportResponseHandler<?>) invocation.getArgument(5)));
             }
             return null;
         }).when(transportService)
             .sendChildRequest(
                 any(Transport.Connection.class),
                 eq(SearchQueryThenFetchAsyncAction.NODE_SEARCH_ACTION_NAME),
+                any(),
                 any(),
                 any(),
                 any()
@@ -1246,12 +1248,13 @@ public class SearchQueryThenFetchAsyncActionTests extends ESTestCase {
         when(transportService.getLocalNode()).thenReturn(DiscoveryNodeUtils.create("coordinator"));
         doAnswer(invocation -> {
             failuresWhenSent.add(failures.size());
-            sentBatches.add(invocation.getArgument(4));
+            sentBatches.add(invocation.getArgument(5));
             return null;
         }).when(transportService)
             .sendChildRequest(
                 any(Transport.Connection.class),
                 eq(SearchQueryThenFetchAsyncAction.NODE_SEARCH_ACTION_NAME),
+                any(),
                 any(),
                 any(),
                 any()
@@ -1322,12 +1325,13 @@ public class SearchQueryThenFetchAsyncActionTests extends ESTestCase {
         var transportService = mockTransportService();
         when(transportService.getLocalNode()).thenReturn(DiscoveryNodeUtils.create("coordinator"));
         doAnswer(invocation -> {
-            batch.set(invocation.getArgument(4));
+            batch.set(invocation.getArgument(5));
             return null;
         }).when(transportService)
             .sendChildRequest(
                 any(Transport.Connection.class),
                 eq(SearchQueryThenFetchAsyncAction.NODE_SEARCH_ACTION_NAME),
+                any(),
                 any(),
                 any(),
                 any()
@@ -1390,9 +1394,9 @@ public class SearchQueryThenFetchAsyncActionTests extends ESTestCase {
         var transportService = mockTransportService();
         when(transportService.getLocalNode()).thenReturn(DiscoveryNodeUtils.create("coordinator"));
         doAnswer(invocation -> {
-            sent.add(invocation.getArgument(4));
+            sent.add(invocation.getArgument(5));
             return null;
-        }).when(transportService).sendChildRequest(any(Transport.Connection.class), eq(action), any(), any(), any());
+        }).when(transportService).sendChildRequest(any(Transport.Connection.class), eq(action), any(), any(), any(), any());
         SearchTransportService searchTransportService = new SearchTransportService(transportService, null, (connection, l) -> l);
 
         List<Exception> failures = Collections.synchronizedList(new ArrayList<>());

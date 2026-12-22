@@ -32,9 +32,11 @@ import org.elasticsearch.action.search.TransportSearchShardsAction;
 import org.elasticsearch.action.support.ActionFilter;
 import org.elasticsearch.action.support.ActionFilterChain;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
+import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.indices.TermsLookup;
@@ -49,13 +51,20 @@ import org.elasticsearch.tasks.TaskInfo;
 import org.elasticsearch.test.ESIntegTestCase;
 import org.elasticsearch.test.transport.MockTransportService;
 import org.elasticsearch.threadpool.ThreadPool;
+import org.elasticsearch.transport.Compression;
+import org.elasticsearch.transport.TransportMessageListener;
+import org.elasticsearch.transport.TransportRequest;
+import org.elasticsearch.transport.TransportRequestOptions;
 import org.elasticsearch.transport.TransportService;
+import org.elasticsearch.transport.TransportSettings;
 import org.junit.Before;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
@@ -86,6 +95,11 @@ public class TermsLookupReservationIT extends ESIntegTestCase {
     // enough values for a few lookups to go over a request breaker limit of 1mb
     private static final int VALUES_PER_LOOKUP_DOC = 4000;
     private static final String ORIGIN_HEADER = "test-origin";
+    /** The actions of the requests that send the query of a search to the data node. */
+    private static final Set<String> QUERY_ACTIONS = Set.of(
+        SearchTransportService.QUERY_ACTION_NAME,
+        SearchQueryThenFetchAsyncAction.NODE_SEARCH_ACTION_NAME
+    );
 
     private static final AtomicInteger fetchesRunning = new AtomicInteger();
     private static final AtomicInteger mostFetchesRunning = new AtomicInteger();
@@ -109,6 +123,9 @@ public class TermsLookupReservationIT extends ESIntegTestCase {
             .put(HierarchyCircuitBreakerService.REQUEST_CIRCUIT_BREAKER_TYPE_SETTING.getKey(), "memory")
             // One search thread, so that blocking it keeps a search from running its query.
             .put("thread_pool.search.size", 1)
+            // The transport charges a request for the bytes it sends, and the values of these lookups compress well, so the test cluster
+            // turning compression on would shrink the requests that the tests size the breaker for.
+            .put(TransportSettings.TRANSPORT_COMPRESS.getKey(), Compression.Enabled.FALSE)
             .build();
     }
 
@@ -126,7 +143,8 @@ public class TermsLookupReservationIT extends ESIntegTestCase {
     /**
      * The values of the lookups are in the rewritten request for as long as the search runs, so each lookup adds its values to the
      * charge, which is kept while the query waits to run and released once the search responds. Clauses that look up the same document
-     * keep its values once, but each writes its own copy of them into the request for the shard, so each adds that copy to the charge.
+     * keep its values once. Each of them writes its own copy of the values into the request for the shard, but the transport charges the
+     * request only until it is sent.
      */
     public void testLookupValuesStayChargedUntilTheSearchResponds() throws Exception {
         startCluster();
@@ -137,21 +155,15 @@ public class TermsLookupReservationIT extends ESIntegTestCase {
         int lookups = between(2, LOOKUP_DOCS);
         assertThat(chargedWhileTheQueryWaits(lookups(lookups)) - chargedWithoutLookups, equalTo(lookups * chargedPerLookup));
 
-        long chargedPerCopy = chargedWhileTheQueryWaits(sameLookup(2)) - chargedWithoutLookups - chargedPerLookup;
-        assertThat(chargedPerCopy, greaterThan(0L));
-        assertThat("the values are kept once, so a copy charges less than a lookup", chargedPerCopy, lessThan(chargedPerLookup));
-        int clauses = between(3, 2 * LOOKUP_DOCS);
-        assertThat(
-            chargedWhileTheQueryWaits(sameLookup(clauses)) - chargedWithoutLookups,
-            equalTo(chargedPerLookup + (clauses - 1) * chargedPerCopy)
-        );
+        int clauses = between(2, 2 * LOOKUP_DOCS);
+        assertThat(chargedWhileTheQueryWaits(sameLookup(clauses)) - chargedWithoutLookups, equalTo(chargedPerLookup));
     }
 
     /**
-     * The coordinating node sends the data node one request however many shards of the index it holds, so a lookup is charged for one
-     * copy of its values for that request, whatever the number of shards.
+     * The request that sends the query to the data node holds a copy of the lookup values only until it is sent, so a lookup is charged
+     * the same while the query waits, however many shards of the index the data node holds.
      */
-    public void testLookupValuesAreChargedOneCopyPerRequestSent() throws Exception {
+    public void testCopiesAreNotChargedOnceSent() throws Exception {
         startCluster();
         long oneShard = chargedForOneLookupOn(1);
         assertThat(oneShard, greaterThan(0L));
@@ -171,12 +183,13 @@ public class TermsLookupReservationIT extends ESIntegTestCase {
 
     /**
      * Explain, validate query and search shards also send the rewritten query on to the shards, so they keep the values of its lookups
-     * charged in the same way, until they respond.
+     * charged until they respond, along with the copy of the values in the one request that each of them sends here.
      */
     public void testLookupValuesStayChargedUntilOtherApisRespond() throws Exception {
         startCluster();
-        long chargedPerLookup = chargedWhileTheQueryWaits(lookups(1)) - chargedWhileTheQueryWaits(QueryBuilders.termQuery("id", "id-0"));
-        assertThat(chargedPerLookup, greaterThan(0L));
+        long valuesPerLookup = chargedWhileTheQueryWaits(lookups(1)) - chargedWhileTheQueryWaits(QueryBuilders.termQuery("id", "id-0"));
+        assertThat(valuesPerLookup, greaterThan(0L));
+        long chargedPerLookup = valuesPerLookup + copyBytes();
         int lookups = between(1, LOOKUP_DOCS);
 
         assertLookupsChargedWhileTheShardRequestWaits(
@@ -234,19 +247,17 @@ public class TermsLookupReservationIT extends ESIntegTestCase {
     }
 
     /**
-     * Clauses that look up the same document each write a copy of its values into the request for the shard. A search whose values fit
-     * while it is rewritten, but whose copies do not fit once the request is written, fails as a whole with a 429 rather than as failed
-     * shards, and leaves nothing charged.
+     * Clauses that look up the same document each write a copy of its values into the request for the shard, which the transport charges
+     * while it writes the request. A search whose values fit while it is rewritten, but whose request does not fit once it is written,
+     * fails as a whole with a 429 rather than as failed shards, and leaves nothing charged.
      */
     public void testCopiesOverTheRequestBreakerLimitFailTheSearch() throws Exception {
         startCluster();
         CircuitBreaker breaker = requestBreaker(coordinatingNode);
         long atRest = breaker.getUsed();
-        long chargedForOneClause = chargedWhileTheQueryWaits(sameLookup(1));
-        long chargedPerCopy = chargedWhileTheQueryWaits(sameLookup(2)) - chargedForOneClause;
-        assertThat(chargedPerCopy, greaterThan(0L));
-        // room for the values and the copy one clause writes, so a search with more clauses trips while its request is written
-        long limit = atRest + chargedForOneClause + chargedPerCopy / 2;
+        long chargedForValues = chargedWhileTheQueryWaits(sameLookup(1));
+        // room for the values and one copy of them, so a search with more clauses trips while its request is written
+        long limit = atRest + chargedForValues + copyBytes();
         updateClusterSettings(
             Settings.builder().put(HierarchyCircuitBreakerService.REQUEST_CIRCUIT_BREAKER_LIMIT_SETTING.getKey(), limit + "b")
         );
@@ -272,9 +283,9 @@ public class TermsLookupReservationIT extends ESIntegTestCase {
     }
 
     /**
-     * The fetch round sends the query to the shard again, so it writes another copy of the lookup values. A search whose copy fits when
-     * its query is sent, but not once its fetch request is written too, fails as a whole with a 429 rather than as a failed shard, and
-     * leaves nothing charged.
+     * The fetch round sends the query to the shard again, so its request holds another copy of the lookup values, which the transport
+     * charges while it writes the request. A search whose fetch request does not fit once it is written, because the room the query
+     * request had is taken by then, fails as a whole with a 429 rather than as a failed shard, and leaves nothing charged.
      */
     public void testCopiesOverTheRequestBreakerLimitWhileFetchingFailTheSearch() throws Exception {
         startCluster();
@@ -289,23 +300,38 @@ public class TermsLookupReservationIT extends ESIntegTestCase {
         refresh(index);
         CircuitBreaker breaker = requestBreaker(coordinatingNode);
         long atRest = breaker.getUsed();
-        long chargedForOneClause = chargedWhileTheQueryWaits(index, sameLookup(1));
-        long chargedPerCopy = chargedWhileTheQueryWaits(index, sameLookup(2)) - chargedForOneClause;
-        assertThat(chargedPerCopy, greaterThan(0L));
-        // room for the values and the copy the query round writes, but not for the copy the fetch round writes after it
-        long limit = atRest + chargedForOneClause + chargedPerCopy / 2;
+        long chargedForValues = chargedWhileTheQueryWaits(index, sameLookup(1));
+        // room for the values and for the query request, which holds a copy of them
+        long limit = atRest + chargedForValues + 8 * copyBytes();
+        // taken once the query request is sent, which leaves less room than the copy that the fetch request holds
+        long taken = limit - atRest - chargedForValues - copyBytes() / 2;
         updateClusterSettings(
             Settings.builder().put(HierarchyCircuitBreakerService.REQUEST_CIRCUIT_BREAKER_LIMIT_SETTING.getKey(), limit + "b")
         );
+        boolean roomTaken = false;
         try {
-            Exception e = expectThrows(
-                Exception.class,
-                client(coordinatingNode).prepareSearch(index)
-                    // a can_match round would write another copy, see chargedWhileTheQueryWaits
+            CountDownLatch blocked = new CountDownLatch(1);
+            CountDownLatch release = new CountDownLatch(1);
+            internalCluster().getInstance(ThreadPool.class, dataNode).executor(ThreadPool.Names.SEARCH).execute(() -> {
+                blocked.countDown();
+                safeAwait(release, TimeValue.timeValueSeconds(30));
+            });
+            ActionFuture<SearchResponse> search;
+            CountDownLatch querySent = new CountDownLatch(1);
+            try (Releasable ignored = onRequestSent(QUERY_ACTIONS, querySent)) {
+                safeAwait(blocked);
+                search = client(coordinatingNode).prepareSearch(index)
+                    // a can_match round would wait for the search thread that is blocked above
                     .setPreFilterShardSize(Integer.MAX_VALUE)
                     .setQuery(sameLookup(1))
-                    .execute()::actionGet
-            );
+                    .execute();
+                safeAwait(querySent);
+                breaker.addWithoutBreaking(taken);
+                roomTaken = true;
+            } finally {
+                release.countDown();
+            }
+            Exception e = expectThrows(Exception.class, search::actionGet);
             assertThat(ExceptionsHelper.unwrap(e, CircuitBreakingException.class), notNullValue());
             assertEquals(RestStatus.TOO_MANY_REQUESTS, ExceptionsHelper.status(e));
             SearchPhaseExecutionException phaseFailure = (SearchPhaseExecutionException) ExceptionsHelper.unwrap(
@@ -315,12 +341,15 @@ public class TermsLookupReservationIT extends ESIntegTestCase {
             assertThat(phaseFailure, notNullValue());
             assertThat("the copy tripped once the fetch request was written", phaseFailure.getPhaseName(), equalTo("fetch"));
             assertThat("the search fails as a whole rather than as a failed shard", phaseFailure.shardFailures(), empty());
-            assertBusy(() -> assertThat(breaker.getUsed(), equalTo(atRest)));
         } finally {
+            if (roomTaken) {
+                breaker.addWithoutBreaking(-taken);
+            }
             updateClusterSettings(
                 Settings.builder().putNull(HierarchyCircuitBreakerService.REQUEST_CIRCUIT_BREAKER_LIMIT_SETTING.getKey())
             );
         }
+        assertBusy(() -> assertThat(breaker.getUsed(), equalTo(atRest)));
     }
 
     /**
@@ -497,7 +526,7 @@ public class TermsLookupReservationIT extends ESIntegTestCase {
 
     /**
      * Runs a search of {@code query} against {@code index} and returns what the request breaker of the coordinating node holds for it once
-     * the search is rewritten and its query waits to run on the data node.
+     * the search is rewritten, its query request is sent, and the query waits to run on the data node.
      */
     private long chargedWhileTheQueryWaits(String index, QueryBuilder query) throws Exception {
         CircuitBreaker breaker = requestBreaker(coordinatingNode);
@@ -512,14 +541,16 @@ public class TermsLookupReservationIT extends ESIntegTestCase {
         });
         ActionFuture<SearchResponse> search;
         long charged;
-        try {
+        CountDownLatch sent = new CountDownLatch(1);
+        try (Releasable ignored = onRequestSent(QUERY_ACTIONS, sent)) {
             safeAwait(blocked);
             search = client(coordinatingNode).prepareSearch(index)
-                // the randomizing client can lower pre_filter_shard_size, which adds a can_match round that writes another copy
+                // the test cluster can lower pre_filter_shard_size, which adds a can_match round that waits for the search thread
                 .setPreFilterShardSize(Integer.MAX_VALUE)
                 .setQuery(query)
                 .execute();
             assertBusy(() -> assertThat(shardRequestsReceived(), greaterThan(shardRequestsBefore)));
+            safeAwait(sent);
             charged = breaker.getUsed() - before;
         } finally {
             release.countDown();
@@ -586,8 +617,8 @@ public class TermsLookupReservationIT extends ESIntegTestCase {
     }
 
     /**
-     * Sends a request with {@code send} and returns what the request breaker of the coordinating node holds for it while the data node
-     * holds back its shard request {@code shardAction}. The charge is released once the request responds.
+     * Sends a request with {@code send} and returns what the request breaker of the coordinating node holds for it once its shard request
+     * {@code shardAction} is sent and while the data node holds it back. The charge is released once the request responds.
      */
     private long chargedWhileTheShardRequestWaits(String shardAction, Supplier<ActionFuture<?>> send) throws Exception {
         CircuitBreaker breaker = requestBreaker(coordinatingNode);
@@ -602,9 +633,11 @@ public class TermsLookupReservationIT extends ESIntegTestCase {
         });
         ActionFuture<?> response;
         long charged;
-        try {
+        CountDownLatch sent = new CountDownLatch(1);
+        try (Releasable ignored = onRequestSent(Set.of(shardAction), sent)) {
             response = send.get();
             safeAwait(received);
+            safeAwait(sent);
             charged = breaker.getUsed() - before;
         } finally {
             release.countDown();
@@ -613,6 +646,39 @@ public class TermsLookupReservationIT extends ESIntegTestCase {
         safeGet(response);
         assertBusy(() -> assertThat("released once the request responds", breaker.getUsed(), equalTo(before)));
         return charged;
+    }
+
+    /**
+     * Counts {@code sent} down once the coordinating node has sent a request for one of {@code actions}. By then the transport has
+     * released what it charged for the request while it wrote it, so only what the search keeps for longer is still charged.
+     */
+    private Releasable onRequestSent(Set<String> actions, CountDownLatch sent) {
+        MockTransportService transport = MockTransportService.getInstance(coordinatingNode);
+        TransportMessageListener listener = new TransportMessageListener() {
+            @Override
+            public void onRequestSent(
+                DiscoveryNode node,
+                long requestId,
+                String action,
+                TransportRequest request,
+                TransportRequestOptions finalOptions,
+                int networkMessageSize
+            ) {
+                if (actions.contains(action)) {
+                    sent.countDown();
+                }
+            }
+        };
+        transport.addMessageListener(listener);
+        return () -> transport.removeMessageListener(listener);
+    }
+
+    /**
+     * What a copy of the values of a lookup document takes in a request that carries them.
+     */
+    private static long copyBytes() throws IOException {
+        List<Object> values = IntStream.range(0, VALUES_PER_LOOKUP_DOC).<Object>mapToObj(i -> "id-" + i).toList();
+        return TermsQueryBuilder.BinaryValues.serializedBytes(values);
     }
 
     private long shardRequestsReceived() {

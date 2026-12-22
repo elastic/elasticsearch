@@ -108,6 +108,32 @@ public class LookupReservationTests extends ESTestCase {
         assertThat(breaker.getUsed(), equalTo(0L));
     }
 
+    /**
+     * A copy of the values in a message stays charged until the last hold is closed, unless the caller charges its messages while it
+     * sends them. Then the copies charge nothing, and the values stay charged.
+     */
+    public void testCopiesAreLeftToACallerThatChargesWhenSent() {
+        CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofMb(1));
+        LookupReservation reservation = new LookupReservation(breaker);
+        long values = randomLongBetween(1, 1000);
+        long copy = randomLongBetween(1, 1000);
+
+        Releasable hold = reservation.hold();
+        assertFalse("no lookup has reserved values", new LookupReservation(breaker).chargeCopiesWhenSent());
+        reservation.reserve(values);
+        reservation.reserveCopy(copy);
+        assertThat(breaker.getUsed(), equalTo(values + copy));
+
+        assertTrue(reservation.chargeCopiesWhenSent());
+        reservation.reserveCopy(copy);
+        assertThat("the copy is not charged", breaker.getUsed(), equalTo(values + copy));
+        reservation.reserve(values);
+        assertThat("values still are", breaker.getUsed(), equalTo(2 * values + copy));
+
+        hold.close();
+        assertThat(breaker.getUsed(), equalTo(0L));
+    }
+
     public void testConcurrentLookupsAndHolds() {
         CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofGb(1));
         LookupReservation reservation = new LookupReservation(breaker);

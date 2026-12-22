@@ -28,6 +28,7 @@ public class SearchTask extends CancellableTask {
     private Supplier<SearchResponseMerger> searchResponseMergerSupplier;  // used for CCS minimize_roundtrips=true
     private volatile Supplier<DirectoryMetrics> directoryMetricsSoFar = () -> DirectoryMetrics.EMPTY;
     private volatile Consumer<SearchLoadMetrics> failedShardLoad = load -> {};
+    private volatile boolean chargeQueryRequestsWhileSent;
 
     public SearchTask(
         long id,
@@ -98,6 +99,18 @@ public class SearchTask extends CancellableTask {
 
     final void setFailedShardLoad(Consumer<SearchLoadMetrics> failedShardLoad) {
         this.failedShardLoad = failedShardLoad;
+    }
+
+    /**
+     * Whether the requests that carry the query of this search to other nodes are charged to the request breaker while they are sent,
+     * see {@link SearchTransportService#queryRequestOptions}.
+     */
+    final boolean chargeQueryRequestsWhileSent() {
+        return chargeQueryRequestsWhileSent;
+    }
+
+    final void setChargeQueryRequestsWhileSent() {
+        this.chargeQueryRequestsWhileSent = true;
     }
 
     /**

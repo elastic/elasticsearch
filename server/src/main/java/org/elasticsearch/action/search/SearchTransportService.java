@@ -142,6 +142,7 @@ public class SearchTransportService {
         ActionListener<? super SearchPhaseResult>,
         ActionListener<? super SearchPhaseResult>> responseWrapper;
     private SearchService searchService;
+    private TransportRequestOptions chargedRequestOptions = TransportRequestOptions.EMPTY;
     private final Map<String, Long> clientConnections = ConcurrentCollections.newConcurrentMapWithAggressiveConcurrency();
 
     public SearchTransportService(
@@ -159,6 +160,17 @@ public class SearchTransportService {
 
     public void setSearchService(SearchService searchService) {
         this.searchService = searchService;
+        this.chargedRequestOptions = TransportRequestOptions.of(null, TransportRequestOptions.Type.REG, searchService.getCircuitBreaker());
+    }
+
+    /**
+     * Options for a request that carries the query of the search of {@code task} to another node. A query whose lookups resolved
+     * values holds a copy of them for every clause that uses them, so such a request can be large, and the copy is gone once the
+     * request is sent. A search that resolved lookup values charges the request breaker for the serialized request until it is written,
+     * see {@link TransportRequestOptions#circuitBreaker()}. Any other search charges nothing.
+     */
+    TransportRequestOptions queryRequestOptions(@Nullable SearchTask task) {
+        return task != null && task.chargeQueryRequestsWhileSent() ? chargedRequestOptions : TransportRequestOptions.EMPTY;
     }
 
     public TransportService transportService() {
@@ -236,6 +248,7 @@ public class SearchTransportService {
             QUERY_CAN_MATCH_NODE_NAME,
             countingRequestForConnection(request, connection, requestBytesConsumer),
             task,
+            queryRequestOptions(task),
             new ActionListenerResponseHandler<>(
                 listener,
                 countingReader(CanMatchNodeResponse::new, resultBytesConsumer),
@@ -268,6 +281,7 @@ public class SearchTransportService {
             DFS_ACTION_NAME,
             countingRequestForConnection(request, connection, requestBytesConsumer),
             task,
+            queryRequestOptions(task),
             new ConnectionCountingHandler<>(
                 task,
                 listener,
@@ -305,6 +319,7 @@ public class SearchTransportService {
             QUERY_ACTION_NAME,
             countingRequestForConnection(request, connection, requestBytesConsumer),
             task,
+            queryRequestOptions(task),
             new ConnectionCountingHandler<>(
                 task,
                 handler,
@@ -350,6 +365,7 @@ public class SearchTransportService {
             QUERY_ID_ACTION_NAME,
             countingRequestForConnection(request, connection, requestBytesConsumer),
             task,
+            queryRequestOptions(task),
             new ConnectionCountingHandler<>(
                 task,
                 handler,
@@ -389,6 +405,7 @@ public class SearchTransportService {
             RANK_FEATURE_SHARD_ACTION_NAME,
             countingRequestForConnection(request, connection, requestBytesConsumer),
             task,
+            queryRequestOptions(task),
             new ConnectionCountingHandler<>(
                 task,
                 listener,
@@ -493,7 +510,8 @@ public class SearchTransportService {
                 headers,
                 requestBytesConsumer,
                 resultBytesConsumer,
-                e -> context.failOnCoordinatorTrip(FetchSearchPhase.NAME, e)
+                e -> context.failOnCoordinatorTrip(FetchSearchPhase.NAME, e),
+                queryRequestOptions(task)
             );
             transportService.sendChildRequest(
                 localConnection,
@@ -516,6 +534,7 @@ public class SearchTransportService {
                 connection,
                 FETCH_ID_ACTION_NAME,
                 countingRequestForConnection(shardFetchRequest, connection, requestBytesConsumer),
+                queryRequestOptions(task),
                 task,
                 context.newShardResponseReservation(FetchSearchPhase.NAME, ShardResponseReservation.FETCH_BREAKER_LABEL),
                 listener,
@@ -531,13 +550,23 @@ public class SearchTransportService {
         final ActionListener<FetchSearchResult> listener
     ) {
         // Scroll reserves nothing. The data nodes have moved the cursor by then, so a client retrying the 429 of a trip would skip a page.
-        sendExecuteFetch(connection, FETCH_ID_SCROLL_ACTION_NAME, request, task, null, listener, FetchSearchResult::new);
+        sendExecuteFetch(
+            connection,
+            FETCH_ID_SCROLL_ACTION_NAME,
+            request,
+            TransportRequestOptions.EMPTY,
+            task,
+            null,
+            listener,
+            FetchSearchResult::new
+        );
     }
 
     private void sendExecuteFetch(
         Transport.Connection connection,
         String action,
         final TransportRequest request,
+        TransportRequestOptions options,
         SearchTask task,
         @Nullable ShardResponseReservation reservation,
         final ActionListener<FetchSearchResult> listener,
@@ -548,6 +577,7 @@ public class SearchTransportService {
             action,
             request,
             task,
+            options,
             new ConnectionCountingHandler<>(task, listener, reader, connection, reservation)
         );
     }

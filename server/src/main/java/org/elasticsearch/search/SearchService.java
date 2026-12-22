@@ -2577,6 +2577,7 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
 
     private static void checkKeepAliveLimit(long keepAlive, long maxKeepAlive) {
         if (keepAlive > maxKeepAlive) {
+            // QuerySnapshots in ES|QL parses this message to learn the cap. Keep them in sync.
             throw new IllegalArgumentException(
                 "Keep alive for request ("
                     + TimeValue.timeValueMillis(keepAlive)

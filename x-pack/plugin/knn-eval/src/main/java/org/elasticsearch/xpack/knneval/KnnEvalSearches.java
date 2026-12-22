@@ -51,10 +51,14 @@ final class KnnEvalSearches {
         return searchRequest(source);
     }
 
-    /** The documents a search can return: those with a vector, within the filter if there is one. */
+    /**
+     * The documents a search can return: those with a vector, within the filter if there is one. The exists clause is a
+     * {@code must}, not a {@code filter}, so matches score 1: sampling multiplies this score by a random one, and a score of 0
+     * would make every sampled document tie and ignore the seed.
+     */
     private static QueryBuilder vectorDocsQuery(KnnEvalSpec spec) {
         QueryBuilder exists = QueryBuilders.existsQuery(spec.getField());
-        return spec.getFilter() == null ? exists : QueryBuilders.boolQuery().filter(exists).filter(spec.getFilter());
+        return spec.getFilter() == null ? exists : QueryBuilders.boolQuery().must(exists).filter(spec.getFilter());
     }
 
     static SearchRequest buildVectorCountRequest(KnnEvalSpec spec, BytesReference pointInTimeId) {

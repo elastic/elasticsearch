@@ -134,7 +134,8 @@ public class KnnEvalSearchesTests extends ESTestCase {
         KnnEvalSpec exactSpec = new KnnEvalSpec("emb", K, new KnnEvalQuerySource.DocsSource(sample), exact, candidates, true, filter);
         KnnEvalQuery query = new KnnEvalQuery("q0", VectorData.fromFloats(new float[] { 0 }));
         BytesReference pit = new BytesArray("test-pit");
-        QueryBuilder filteredVectorDocs = QueryBuilders.boolQuery().filter(QueryBuilders.existsQuery("emb")).filter(filter);
+        // the exists clause scores, which keeps the sample's random score from being multiplied by zero
+        QueryBuilder filteredVectorDocs = QueryBuilders.boolQuery().must(QueryBuilders.existsQuery("emb")).filter(filter);
 
         SearchRequest sampleRequest = KnnEvalSearches.buildSampleRequest(approximateSpec, sample, pit);
         assertEquals(filteredVectorDocs, ((FunctionScoreQueryBuilder) sampleRequest.source().query()).query());

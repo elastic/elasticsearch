@@ -110,6 +110,13 @@ public final class DatasetWarmingService extends AbstractLifecycleComponent impl
     private static final int MAX_COOLDOWN_TRACKED_KEYS = 256;
     private static final int MAX_CONSECUTIVE_ERRORS = 3;
 
+    static final long DEFAULT_ACTIVE_RECENCY_WINDOW_MS = TimeValue.timeValueMinutes(30).millis();
+
+    @FunctionalInterface
+    interface PollScheduler {
+        Scheduler.ScheduledCancellable schedule(TimeValue delay, Runnable command);
+    }
+
     private final Settings settings;
     private final ClusterService clusterService;
     private final ThreadPool threadPool;
@@ -124,6 +131,8 @@ public final class DatasetWarmingService extends AbstractLifecycleComponent impl
     private final int maxConcurrentWarms;
     private final LongSupplier jitterMillisSupplier;
     private final LongSupplier clockMillis;
+    private final PollScheduler pollScheduler;
+    private final long activeRecencyWindowMs;
 
     private final AtomicBoolean enabled = new AtomicBoolean();
     private final AtomicBoolean started = new AtomicBoolean();
@@ -131,16 +140,29 @@ public final class DatasetWarmingService extends AbstractLifecycleComponent impl
     private final AtomicBoolean startupScheduled = new AtomicBoolean();
     private final AtomicLong lastWarmDurationMs = new AtomicLong();
     private final Object queueLock = new Object();
+    private final Object pollLock = new Object();
     private int inFlightWarms;
+    private volatile long pollIntervalMs;
+    private long pollGeneration;
     private volatile long maxWarmBytesForTests = -1L;
     @Nullable
     private volatile Consumer<String> resolveTargetHookForTests;
     @Nullable
+    private volatile Consumer<String> beforeFooterDispatchHookForTests;
+    @Nullable
     private volatile Runnable onListingRefreshHandledForTests;
+    @Nullable
+    private volatile Runnable onBatchDrainCompleteForTests;
 
     private final ConcurrentHashMap<String, WarmRun> activeTargets = new ConcurrentHashMap<>();
     private final Deque<PendingWarmStart> pendingWarmStarts = new ArrayDeque<>();
     private final Map<String, Long> cooldownTimestamps = Collections.synchronizedMap(new LinkedHashMap<>(64, 0.75f, true) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<String, Long> eldest) {
+            return size() > MAX_COOLDOWN_TRACKED_KEYS;
+        }
+    });
+    private final Map<String, Long> lastWarmOrListTimestamps = Collections.synchronizedMap(new LinkedHashMap<>(64, 0.75f, true) {
         @Override
         protected boolean removeEldestEntry(Map.Entry<String, Long> eldest) {
             return size() > MAX_COOLDOWN_TRACKED_KEYS;
@@ -157,6 +179,8 @@ public final class DatasetWarmingService extends AbstractLifecycleComponent impl
 
     @Nullable
     private volatile Scheduler.ScheduledCancellable scheduledStartup;
+    @Nullable
+    private Scheduler.ScheduledCancellable scheduledPoll;
 
     public DatasetWarmingService(
         Settings settings,
@@ -203,6 +227,42 @@ public final class DatasetWarmingService extends AbstractLifecycleComponent impl
         LongSupplier jitterMillisSupplier,
         LongSupplier clockMillis
     ) {
+        this(
+            settings,
+            clusterService,
+            threadPool,
+            dataSourceModule,
+            cacheService,
+            listingService,
+            onlinePrewarmingService,
+            hintStore,
+            requestBreaker,
+            warmingBlockFactory,
+            externalIoPoolName,
+            jitterMillisSupplier,
+            clockMillis,
+            null,
+            DEFAULT_ACTIVE_RECENCY_WINDOW_MS
+        );
+    }
+
+    DatasetWarmingService(
+        Settings settings,
+        ClusterService clusterService,
+        ThreadPool threadPool,
+        DataSourceModule dataSourceModule,
+        ExternalSourceCacheService cacheService,
+        DatasetListingService listingService,
+        OnlinePrewarmingService onlinePrewarmingService,
+        RecentUseHintStore hintStore,
+        CircuitBreaker requestBreaker,
+        BlockFactory warmingBlockFactory,
+        String externalIoPoolName,
+        LongSupplier jitterMillisSupplier,
+        LongSupplier clockMillis,
+        @Nullable PollScheduler pollScheduler,
+        long activeRecencyWindowMs
+    ) {
         this.settings = Objects.requireNonNull(settings, "settings");
         this.clusterService = Objects.requireNonNull(clusterService, "clusterService");
         this.threadPool = Objects.requireNonNull(threadPool, "threadPool");
@@ -216,6 +276,10 @@ public final class DatasetWarmingService extends AbstractLifecycleComponent impl
         this.maxConcurrentWarms = Math.min(2, Math.max(1, ExternalSourceSettings.externalIoThreads(settings) / 4));
         this.jitterMillisSupplier = Objects.requireNonNull(jitterMillisSupplier, "jitterMillisSupplier");
         this.clockMillis = Objects.requireNonNull(clockMillis, "clockMillis");
+        this.pollScheduler = pollScheduler != null
+            ? pollScheduler
+            : (delay, command) -> threadPool.schedule(command, delay, threadPool.executor(ThreadPool.Names.GENERIC));
+        this.activeRecencyWindowMs = Math.max(0L, activeRecencyWindowMs);
         this.splitProvider = new FileSplitProvider(
             FileSplitProvider.DEFAULT_TARGET_SPLIT_SIZE,
             dataSourceModule.codecRegistry(),
@@ -228,8 +292,11 @@ public final class DatasetWarmingService extends AbstractLifecycleComponent impl
             warmingBlockFactory
         );
         this.enabled.set(ExternalSourceCacheSettings.WARMING_ENABLED.get(settings));
+        this.pollIntervalMs = Math.max(0L, ExternalSourceCacheSettings.WARMING_POLL_INTERVAL.get(settings).millis());
         clusterService.getClusterSettings()
             .initializeAndWatchIfRegistered(ExternalSourceCacheSettings.WARMING_ENABLED, this::onEnabledChanged);
+        clusterService.getClusterSettings()
+            .initializeAndWatchIfRegistered(ExternalSourceCacheSettings.WARMING_POLL_INTERVAL, this::onPollIntervalChanged);
     }
 
     @Override
@@ -237,11 +304,14 @@ public final class DatasetWarmingService extends AbstractLifecycleComponent impl
         started.set(true);
         clusterService.addListener(this);
         listingService.setListingRefreshObserver(this::onListingRefreshed);
+        cacheService.setEnabledChangeObserver(this::onCacheEnabledChanged);
+        reschedulePoll();
     }
 
     @Override
     protected void doStop() {
         closed.set(true);
+        cacheService.setEnabledChangeObserver(null);
         listingService.setListingRefreshObserver(null);
         clusterService.removeListener(this);
         cancelAllInFlight(DataSourceUsageAccumulator.WARMING_ABORT_DISABLED);
@@ -377,10 +447,138 @@ public final class DatasetWarmingService extends AbstractLifecycleComponent impl
         boolean prev = enabled.getAndSet(newEnabled);
         if (newEnabled == false) {
             cancelAllInFlight(DataSourceUsageAccumulator.WARMING_ABORT_DISABLED);
-        } else if (prev == false && started.get() && isRecovered(clusterService.state())) {
-            startupScheduled.set(false);
-            scheduleStartupMruIfNeeded();
+        } else if (prev == false && started.get()) {
+            if (isRecovered(clusterService.state())) {
+                startupScheduled.set(false);
+                scheduleStartupMruIfNeeded();
+            }
+            reschedulePoll();
         }
+    }
+
+    private void onCacheEnabledChanged(boolean cacheEnabled) {
+        if (cacheEnabled == false) {
+            cancelAllInFlight(DataSourceUsageAccumulator.WARMING_ABORT_DISABLED);
+        } else if (started.get()) {
+            reschedulePoll();
+        }
+    }
+
+    private void onPollIntervalChanged(TimeValue newInterval) {
+        long nextIntervalMs = newInterval == null ? 0L : Math.max(0L, newInterval.millis());
+        this.pollIntervalMs = nextIntervalMs;
+        reschedulePoll();
+        if (nextIntervalMs <= 0L) {
+            cancelInvalidPollRuns();
+        }
+    }
+
+    private boolean isPollGenerationValid(long expectedGeneration) {
+        synchronized (pollLock) {
+            return expectedGeneration == pollGeneration && started.get() && isEnabled() && pollIntervalMs > 0L;
+        }
+    }
+
+    private void reschedulePoll() {
+        synchronized (pollLock) {
+            cancelScheduledPollLocked();
+            long delayMs = pollIntervalMs;
+            if (started.get() == false || isEnabled() == false || delayMs <= 0L) {
+                return;
+            }
+            long generation = ++pollGeneration;
+            try {
+                scheduledPoll = pollScheduler.schedule(TimeValue.timeValueMillis(delayMs), () -> onPollTick(generation));
+            } catch (EsRejectedExecutionException e) {
+                logger.debug("skipping external dataset warming poll scheduling; scheduler rejected execution", e);
+            }
+        }
+    }
+
+    private void cancelScheduledPollLocked() {
+        pollGeneration++;
+        Scheduler.ScheduledCancellable pending = scheduledPoll;
+        scheduledPoll = null;
+        if (pending != null) {
+            pending.cancel();
+        }
+    }
+
+    private void onPollTick(long expectedGeneration) {
+        synchronized (pollLock) {
+            if (expectedGeneration != pollGeneration || started.get() == false || isEnabled() == false || pollIntervalMs <= 0L) {
+                return;
+            }
+            scheduledPoll = null;
+        }
+        if (executeOnIoPool(() -> {
+            try {
+                if (isPollGenerationValid(expectedGeneration) == false) {
+                    return;
+                }
+                runPollCycle(expectedGeneration);
+            } finally {
+                reschedulePollIfSameGeneration(expectedGeneration);
+            }
+        }) == false) {
+            reschedulePollIfSameGeneration(expectedGeneration);
+        }
+    }
+
+    private void reschedulePollIfSameGeneration(long expectedGeneration) {
+        synchronized (pollLock) {
+            long delayMs = pollIntervalMs;
+            if (expectedGeneration == pollGeneration && scheduledPoll == null && started.get() && isEnabled() && delayMs > 0L) {
+                try {
+                    scheduledPoll = pollScheduler.schedule(TimeValue.timeValueMillis(delayMs), () -> onPollTick(expectedGeneration));
+                } catch (EsRejectedExecutionException e) {
+                    logger.debug("skipping external dataset warming poll rescheduling; scheduler rejected execution", e);
+                }
+            }
+        }
+    }
+
+    private void runPollCycle(long pollGeneration) {
+        if (isPollGenerationValid(pollGeneration) == false || isRecovered(clusterService.state()) == false) {
+            return;
+        }
+        List<RecentUseHintStore.HintEntry> entries = hintStore.entries();
+        if (entries.isEmpty()) {
+            return;
+        }
+        long now = clockMillis.getAsLong();
+        long listingTtlMs = ExternalSourceCacheSettings.LISTING_TTL.get(settings).millis();
+        List<WarmTarget> eligible = new ArrayList<>();
+        for (RecentUseHintStore.HintEntry entry : entries) {
+            if (now - entry.lastUsedEpochMs() > activeRecencyWindowMs) {
+                continue;
+            }
+            WarmTarget target = WarmTarget.fromHint(entry);
+            String targetId = target.targetId();
+            if (activeTargets.containsKey(targetId)) {
+                continue;
+            }
+            Long lastAt = lastWarmOrListTimestamps.get(targetId);
+            if (lastAt != null && now - lastAt < listingTtlMs) {
+                continue;
+            }
+            eligible.add(target);
+        }
+        if (eligible.isEmpty()) {
+            return;
+        }
+        long ttlMs = minListingAndFooterTtlMs();
+        if (checkTtlEligible(ttlMs) == false) {
+            recordAborted(DataSourceUsageAccumulator.WARMING_ABORT_TTL);
+            return;
+        }
+        if (isCacheAtOrAboveFillCeiling() || permitsLow()) {
+            recordAborted(DataSourceUsageAccumulator.WARMING_ABORT_BUDGET);
+            return;
+        }
+        WarmBudget budget = newWarmBudget();
+        scheduleTtlHalfTimer(budget, ttlMs);
+        drainTargetsSequentially(eligible, 0, budget, true, () -> isPollGenerationValid(pollGeneration));
     }
 
     private void triggerPrewarm(WarmTarget target) {
@@ -458,12 +656,19 @@ public final class DatasetWarmingService extends AbstractLifecycleComponent impl
         for (RecentUseHintStore.HintEntry entry : entries) {
             targets.add(WarmTarget.fromHint(entry));
         }
-        drainTargetsSequentially(targets, 0, budget);
+        drainTargetsSequentially(targets, 0, budget, false, () -> true);
     }
 
-    private void drainTargetsSequentially(List<WarmTarget> targets, int index, WarmBudget budget) {
-        if (index >= targets.size() || isEnabled() == false || budget.isStopped()) {
+    private void drainTargetsSequentially(
+        List<WarmTarget> targets,
+        int index,
+        WarmBudget budget,
+        boolean diffOnly,
+        BooleanSupplier batchValid
+    ) {
+        if (index >= targets.size() || isEnabled() == false || budget.isStopped() || batchValid.getAsBoolean() == false) {
             budget.cancelTtlTimer();
+            notifyBatchDrainCompleteForTests();
             return;
         }
         if (isCacheAtOrAboveFillCeiling() || permitsLow()) {
@@ -476,9 +681,11 @@ public final class DatasetWarmingService extends AbstractLifecycleComponent impl
             target,
             budget,
             ActionListener.wrap(
-                ignored -> executeOnIoPool(() -> drainTargetsSequentially(targets, index + 1, budget)),
-                e -> executeOnIoPool(() -> drainTargetsSequentially(targets, index + 1, budget))
-            )
+                ignored -> executeOnIoPool(() -> drainTargetsSequentially(targets, index + 1, budget, diffOnly, batchValid)),
+                e -> executeOnIoPool(() -> drainTargetsSequentially(targets, index + 1, budget, diffOnly, batchValid))
+            ),
+            diffOnly,
+            batchValid
         );
     }
 
@@ -497,7 +704,13 @@ public final class DatasetWarmingService extends AbstractLifecycleComponent impl
             }
             WarmBudget budget = newWarmBudget();
             scheduleTtlHalfTimer(budget, ttlMs);
-            warmTargetAsync(target, budget, ActionListener.wrap(ignored -> budget.cancelTtlTimer(), e -> budget.cancelTtlTimer()));
+            warmTargetAsync(
+                target,
+                budget,
+                ActionListener.wrap(ignored -> budget.cancelTtlTimer(), e -> budget.cancelTtlTimer()),
+                false,
+                () -> true
+            );
         });
     }
 
@@ -526,6 +739,7 @@ public final class DatasetWarmingService extends AbstractLifecycleComponent impl
             notifyListingRefreshHandledForTests();
             return;
         }
+        lastWarmOrListTimestamps.put(targetId, clockMillis.getAsLong());
         executeOnIoPool(() -> {
             try {
                 if (isEnabled() == false || activeTargets.containsKey(targetId)) {
@@ -538,10 +752,10 @@ public final class DatasetWarmingService extends AbstractLifecycleComponent impl
                         return;
                     }
                     previousSnapshot = seenFilesByListingKey.get(refreshed.listingKey());
-                    seenFilesByListingKey.put(refreshed.listingKey(), currentSnapshot);
-                }
-                if (previousSnapshot == null) {
-                    return;
+                    if (previousSnapshot == null) {
+                        seenFilesByListingKey.put(refreshed.listingKey(), currentSnapshot);
+                        return;
+                    }
                 }
                 int[] newIndices = findNewVersionedIndices(listing, previousSnapshot, refreshed.config());
                 if (newIndices.length == 0) {
@@ -551,7 +765,15 @@ public final class DatasetWarmingService extends AbstractLifecycleComponent impl
                     recordAborted(DataSourceUsageAccumulator.WARMING_ABORT_TTL);
                     return;
                 }
-                warmDiffFilesAsync(targetId, datasetName, refreshed.path(), refreshed.config(), listing, newIndices);
+                warmDiffFilesAsync(
+                    targetId,
+                    datasetName,
+                    refreshed.path(),
+                    refreshed.config(),
+                    listing,
+                    newIndices,
+                    () -> publishListingSnapshot(currentSnapshot, List.of(refreshed.listingKey()))
+                );
             } finally {
                 notifyListingRefreshHandledForTests();
             }
@@ -565,13 +787,21 @@ public final class DatasetWarmingService extends AbstractLifecycleComponent impl
         }
     }
 
+    private void notifyBatchDrainCompleteForTests() {
+        Runnable hook = onBatchDrainCompleteForTests;
+        if (hook != null) {
+            hook.run();
+        }
+    }
+
     private void warmDiffFilesAsync(
         String targetId,
         @Nullable String datasetName,
         String path,
         Map<String, Object> config,
         FileList listing,
-        int[] newIndices
+        int[] newIndices,
+        Runnable onWarmSuccess
     ) {
         if (isEnabled() == false) {
             return;
@@ -604,7 +834,7 @@ public final class DatasetWarmingService extends AbstractLifecycleComponent impl
             ).formatName();
             SourceMetadata sourceMeta = new SimpleSourceMetadata(List.of(), sourceType, path, null, null, Map.of(), config);
             run.inPhase2.set(true);
-            runSplitDiscoveryWarm(run, sourceMeta, subset, config);
+            runSplitDiscoveryWarm(run, sourceMeta, subset, config, onWarmSuccess);
         });
     }
 
@@ -623,19 +853,35 @@ public final class DatasetWarmingService extends AbstractLifecycleComponent impl
         }
     }
 
-    private void warmTargetAsync(WarmTarget target, WarmBudget budget, ActionListener<Void> listener) {
-        if (isEnabled() == false) {
+    private void warmTargetAsync(
+        WarmTarget target,
+        WarmBudget budget,
+        ActionListener<Void> listener,
+        boolean diffOnly,
+        BooleanSupplier batchValid
+    ) {
+        if (isEnabled() == false || batchValid.getAsBoolean() == false) {
             listener.onResponse(null);
             return;
         }
         String targetId = target.targetId();
         String datasetName = target.kind() == RecentUseHintStore.Kind.DATASET ? target.dataset() : null;
-        WarmRun run = new WarmRun(targetId, target.projectId(), datasetName, budget, minListingAndFooterTtlMs(), listener);
+        WarmRun run = new WarmRun(targetId, target.projectId(), datasetName, budget, minListingAndFooterTtlMs(), listener, batchValid);
         if (registerActiveRun(targetId, run) == false) {
             listener.onResponse(null);
             return;
         }
         enqueueOrStartRun(run, () -> {
+            if (run.cancelled.get()) {
+                run.finish(null);
+                return;
+            }
+            if (isEnabled() == false || run.batchValid.getAsBoolean() == false) {
+                run.budget.stop();
+                run.cancel(DataSourceUsageAccumulator.WARMING_ABORT_DISABLED);
+                run.finish(null);
+                return;
+            }
             ResolvedTarget resolvedTarget = resolveTargetFromClusterState(target);
             if (resolvedTarget == null) {
                 run.finish(null);
@@ -684,17 +930,16 @@ public final class DatasetWarmingService extends AbstractLifecycleComponent impl
                             run.finish(null);
                             return;
                         }
+                        ListingSnapshot currentSnapshot = null;
+                        List<ListingCacheKey> usedListings = List.of();
                         if (DatasetDiscovery.shared(source.fileList()).schemaListingIsComplete()) {
-                            ListingSnapshot snapshot = snapshotFiles(source.fileList());
-                            synchronized (seenFilesByListingKey) {
-                                for (ListingCacheKey key : resolver.usedListings()) {
-                                    seenFilesByListingKey.put(key, snapshot);
-                                }
-                            }
+                            currentSnapshot = snapshotFiles(source.fileList());
+                            usedListings = List.copyOf(resolver.usedListings());
                         }
-                        if (source.fileList().isEmpty()) {
-                            run.finish(null);
-                            return;
+                        ListingSnapshot previousSnapshot = readPreviousListingSnapshot(usedListings);
+                        Consumer<String> beforeFooterDispatchHook = beforeFooterDispatchHookForTests;
+                        if (beforeFooterDispatchHook != null) {
+                            beforeFooterDispatchHook.accept(targetId);
                         }
                         if (run.cancelledSupplier.getAsBoolean()) {
                             run.finish(null);
@@ -709,21 +954,42 @@ public final class DatasetWarmingService extends AbstractLifecycleComponent impl
                             run.finish(null);
                             return;
                         }
+                        if (source.fileList().isEmpty()) {
+                            publishListingSnapshot(currentSnapshot, usedListings);
+                            lastWarmOrListTimestamps.put(targetId, clockMillis.getAsLong());
+                            run.finish(null);
+                            return;
+                        }
                         Map<String, Object> splitConfig = source.metadata().config() != null
                             ? source.metadata().config()
                             : resolvedTarget.config();
-                        int[] indices = selectNewestRangeAwareIndices(
-                            source.fileList(),
-                            splitConfig,
-                            ExternalSourceCacheSettings.WARMING_MAX_FILES_PER_DATASET.get(settings)
-                        );
-                        if (indices.length == 0 || run.cancelledSupplier.getAsBoolean()) {
+                        int[] indices = diffOnly && previousSnapshot != null
+                            ? findNewVersionedIndices(source.fileList(), previousSnapshot, splitConfig)
+                            : selectNewestRangeAwareIndices(
+                                source.fileList(),
+                                splitConfig,
+                                ExternalSourceCacheSettings.WARMING_MAX_FILES_PER_DATASET.get(settings)
+                            );
+                        if (run.cancelledSupplier.getAsBoolean()) {
+                            run.finish(null);
+                            return;
+                        }
+                        if (indices.length == 0) {
+                            publishListingSnapshot(currentSnapshot, usedListings);
+                            lastWarmOrListTimestamps.put(targetId, clockMillis.getAsLong());
                             run.finish(null);
                             return;
                         }
                         FileList subset = FileLists.subset(source.fileList(), indices);
                         run.inPhase2.set(true);
-                        runSplitDiscoveryWarm(run, source.metadata(), subset, splitConfig);
+                        ListingSnapshot snapshotToCommit = currentSnapshot;
+                        List<ListingCacheKey> keysToCommit = usedListings;
+                        runSplitDiscoveryWarm(run, source.metadata(), subset, splitConfig, () -> {
+                            if (run.cancelled.get() == false && budget.isStopped() == false) {
+                                publishListingSnapshot(snapshotToCommit, keysToCommit);
+                                lastWarmOrListTimestamps.put(targetId, clockMillis.getAsLong());
+                            }
+                        });
                     } catch (Throwable t) {
                         run.finish(t);
                         if (t instanceof Error err) {
@@ -735,7 +1001,44 @@ public final class DatasetWarmingService extends AbstractLifecycleComponent impl
         });
     }
 
+    @Nullable
+    private ListingSnapshot readPreviousListingSnapshot(List<ListingCacheKey> usedListings) {
+        if (usedListings.isEmpty()) {
+            return null;
+        }
+        synchronized (seenFilesByListingKey) {
+            for (ListingCacheKey key : usedListings) {
+                ListingSnapshot existing = seenFilesByListingKey.get(key);
+                if (existing != null) {
+                    return existing;
+                }
+            }
+        }
+        return null;
+    }
+
+    private void publishListingSnapshot(@Nullable ListingSnapshot snapshot, List<ListingCacheKey> usedListings) {
+        if (snapshot == null || usedListings.isEmpty()) {
+            return;
+        }
+        synchronized (seenFilesByListingKey) {
+            for (ListingCacheKey key : usedListings) {
+                seenFilesByListingKey.put(key, snapshot);
+            }
+        }
+    }
+
     private void runSplitDiscoveryWarm(WarmRun run, SourceMetadata sourceMetadata, FileList subset, Map<String, Object> config) {
+        runSplitDiscoveryWarm(run, sourceMetadata, subset, config, () -> {});
+    }
+
+    private void runSplitDiscoveryWarm(
+        WarmRun run,
+        SourceMetadata sourceMetadata,
+        FileList subset,
+        Map<String, Object> config,
+        Runnable onWarmSuccess
+    ) {
         runWithContextAndCancelHooks(run, () -> {
             SplitDiscoveryContext context = new SplitDiscoveryContext(
                 sourceMetadata,
@@ -761,12 +1064,15 @@ public final class DatasetWarmingService extends AbstractLifecycleComponent impl
                 false,
                 List.of()
             );
-            splitProvider.discoverSplitsForWarmAsync(
-                context,
-                run.runExecutor,
-                run.warmingGate,
-                ActionListener.wrap(ignored -> { run.finish(null); }, run::finish)
-            );
+            splitProvider.discoverSplitsForWarmAsync(context, run.runExecutor, run.warmingGate, ActionListener.wrap(ignored -> {
+                try {
+                    if (run.cancelled.get() == false && run.abortRecorded.get() == false) {
+                        onWarmSuccess.run();
+                    }
+                } finally {
+                    run.finish(null);
+                }
+            }, run::finish));
         });
     }
 
@@ -887,14 +1193,16 @@ public final class DatasetWarmingService extends AbstractLifecycleComponent impl
         }
     }
 
-    private void executeOnIoPool(Runnable task) {
+    private boolean executeOnIoPool(Runnable task) {
         if (closed.get()) {
-            return;
+            return false;
         }
         try {
             externalIoExecutor.execute(task);
+            return true;
         } catch (EsRejectedExecutionException e) {
             logger.debug("skipping external dataset warming task; executor rejected execution", e);
+            return false;
         }
     }
 
@@ -945,11 +1253,50 @@ public final class DatasetWarmingService extends AbstractLifecycleComponent impl
         }
     }
 
+    private void cancelInvalidPollRuns() {
+        for (WarmRun run : activeTargets.values()) {
+            if (run.batchValid.getAsBoolean() == false) {
+                run.budget.stop();
+                run.cancel(DataSourceUsageAccumulator.WARMING_ABORT_DISABLED);
+            }
+        }
+        List<WarmRun> queuedToFinish = null;
+        synchronized (queueLock) {
+            if (pendingWarmStarts.isEmpty() == false) {
+                List<PendingWarmStart> kept = new ArrayList<>(pendingWarmStarts.size());
+                for (PendingWarmStart pending : pendingWarmStarts) {
+                    if (pending.run.batchValid.getAsBoolean() == false) {
+                        if (queuedToFinish == null) {
+                            queuedToFinish = new ArrayList<>();
+                        }
+                        queuedToFinish.add(pending.run);
+                    } else {
+                        kept.add(pending);
+                    }
+                }
+                if (queuedToFinish != null) {
+                    pendingWarmStarts.clear();
+                    pendingWarmStarts.addAll(kept);
+                }
+            }
+        }
+        if (queuedToFinish != null) {
+            for (WarmRun run : queuedToFinish) {
+                run.budget.stop();
+                run.cancel(DataSourceUsageAccumulator.WARMING_ABORT_DISABLED);
+                run.finish(null);
+            }
+        }
+    }
+
     private void cancelAllInFlight(int reasonIndex) {
         Scheduler.ScheduledCancellable pending = scheduledStartup;
         scheduledStartup = null;
         if (pending != null) {
             pending.cancel();
+        }
+        synchronized (pollLock) {
+            cancelScheduledPollLocked();
         }
         for (WarmRun run : activeTargets.values()) {
             run.budget.cancelTtlTimer();
@@ -1056,8 +1403,18 @@ public final class DatasetWarmingService extends AbstractLifecycleComponent impl
     }
 
     // Visible for testing
+    void setBeforeFooterDispatchHookForTests(@Nullable Consumer<String> hook) {
+        this.beforeFooterDispatchHookForTests = hook;
+    }
+
+    // Visible for testing
     void setOnListingRefreshHandledForTests(@Nullable Runnable hook) {
         this.onListingRefreshHandledForTests = hook;
+    }
+
+    // Visible for testing
+    void setOnBatchDrainCompleteForTests(@Nullable Runnable hook) {
+        this.onBatchDrainCompleteForTests = hook;
     }
 
     // Visible for testing
@@ -1319,6 +1676,7 @@ public final class DatasetWarmingService extends AbstractLifecycleComponent impl
         final long startMs;
         final long ttlMs;
         final ActionListener<Void> outerListener;
+        final BooleanSupplier batchValid;
         final BooleanSupplier cancelledSupplier;
         final Executor runExecutor;
         final FileSplitProvider.WarmingGate warmingGate;
@@ -1332,6 +1690,18 @@ public final class DatasetWarmingService extends AbstractLifecycleComponent impl
             long ttlMs,
             ActionListener<Void> outerListener
         ) {
+            this(targetId, projectId, datasetName, budget, ttlMs, outerListener, () -> true);
+        }
+
+        WarmRun(
+            String targetId,
+            ProjectId projectId,
+            @Nullable String datasetName,
+            WarmBudget budget,
+            long ttlMs,
+            ActionListener<Void> outerListener,
+            BooleanSupplier batchValid
+        ) {
             this.targetId = targetId;
             this.projectId = projectId == null ? ProjectId.DEFAULT : projectId;
             this.datasetName = datasetName;
@@ -1340,6 +1710,7 @@ public final class DatasetWarmingService extends AbstractLifecycleComponent impl
             this.startMs = clockMillis.getAsLong();
             this.ttlMs = ttlMs;
             this.outerListener = ActionListener.notifyOnce(outerListener);
+            this.batchValid = Objects.requireNonNull(batchValid, "batchValid");
             this.cancelledSupplier = this::checkCancelled;
             this.runExecutor = ExternalIoExecutors.preserving(externalIoExecutor, command -> {
                 try {
@@ -1447,6 +1818,11 @@ public final class DatasetWarmingService extends AbstractLifecycleComponent impl
                 return true;
             }
             if (closed.get() || isEnabled() == false) {
+                triggerLazyCancel(DataSourceUsageAccumulator.WARMING_ABORT_DISABLED);
+                return true;
+            }
+            if (batchValid.getAsBoolean() == false) {
+                budget.stop();
                 triggerLazyCancel(DataSourceUsageAccumulator.WARMING_ABORT_DISABLED);
                 return true;
             }

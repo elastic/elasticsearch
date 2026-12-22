@@ -594,3 +594,18 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: test {csv-spec:exemplars.metricOnlyInDataStreamWithoutExemplars}
   issue: https://github.com/elastic/elasticsearch/issues/171355
+- class: org.elasticsearch.xpack.esql.action.ExternalPagedReducerMultiNodeIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: testFirstPageReservationReleasedOnCancelBeforeInitialHandoff
+  issue: https://github.com/elastic/elasticsearch/issues/171379
+- class: org.elasticsearch.xpack.esql.datasources.FileSplitProviderPagedListingTests
+  tasks:
+  - :x-pack:plugin:esql:test
+  method: testMultiPagePrefixReleasesPagerAfterFinalCachedSliceSoLiveTailFits
+  issue: https://github.com/elastic/elasticsearch/issues/171390
+- class: org.elasticsearch.compute.operator.ParallelHashAggregationOperatorTests
+  tasks:
+  - :x-pack:plugin:esql:compute:test
+  method: testBytesRefPromotionClosesOriginBeforeWorkersConsume
+  issue: https://github.com/elastic/elasticsearch/issues/171366

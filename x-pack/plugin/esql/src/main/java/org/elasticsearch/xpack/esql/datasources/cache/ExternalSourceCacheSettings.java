@@ -337,6 +337,18 @@ public final class ExternalSourceCacheSettings {
     );
 
     /**
+     * Optional periodic polling interval for checking active recently-used datasets once their
+     * listing TTL has elapsed ({@code 0s} disables polling).
+     */
+    public static final Setting<TimeValue> WARMING_POLL_INTERVAL = Setting.timeSetting(
+        "esql.external.cache.warming.poll_interval",
+        TimeValue.ZERO,
+        TimeValue.ZERO,
+        Setting.Property.NodeScope,
+        Setting.Property.Dynamic
+    );
+
+    /**
      * Maximum number of newest versioned files per dataset whose footers are warmed in one pass.
      */
     public static final Setting<Integer> WARMING_MAX_FILES_PER_DATASET = Setting.intSetting(
@@ -376,6 +388,7 @@ public final class ExternalSourceCacheSettings {
             FOOTER_CACHE_TTL,
             FOOTER_COALESCE,
             WARMING_ENABLED,
+            WARMING_POLL_INTERVAL,
             WARMING_MAX_FILES_PER_DATASET,
             WARMING_MAX_REQUESTS
         );

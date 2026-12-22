@@ -1160,9 +1160,10 @@ public class DiskSlabByteCacheTests extends ESTestCase {
                 cache.offerMetadataAsync("grow-" + i, randomByteArrayOfLength(1024), 0L, null, null);
             }
             cache.awaitPendingWritesForTests(5000);
+            assertNull("write that fits in active slab must not land at headroom", cache.getMetadata("grow-0"));
             assertFalse("slab 1 must not open when usable space is at headroom", Files.exists(dir.resolve("meta-slab-1.bin")));
             assertTrue("pressure event must be recorded when headroom blocks slab growth", cache.isUnderWritePressure());
-            assertTrue("refused writes must count as drops", cache.drops() > 0L);
+            assertTrue("refused writes must count as drops", cache.drops() >= 8L);
             assertArrayEquals("existing slab 0 entry must stay readable", first, cache.getMetadata("first"));
         }
     }

@@ -152,6 +152,14 @@ final class IntoRoundTrip {
         ),
         // Dynamic mapping types a whole number as long, which cannot take an unsigned long above Long.MAX_VALUE.
         new Refusal("failed to parse field|document_parsing_exception", attempt -> hasUnsignedLong(attempt.written())),
+        // Dynamic mapping types a fraction as float, which cannot take a double that is out of its range.
+        new Refusal("failed to parse field \\[[^\\]]+] of type \\[float]", IntoRoundTrip::hasDoubleOutOfFloatRange),
+        // A flattened value is written as an object, and dynamic mapping types each of its keys by the first row that has it. A later
+        // row can hold an object under a key that was mapped as a value, or the other way around.
+        new Refusal(
+            "failed to parse field|mapper_parsing_exception|document_parsing_exception|can't merge|mapping update|object mapping",
+            attempt -> hasFlattened(attempt.written())
+        ),
         new Refusal("version conflict, document already exists", IntoRoundTrip::hasDuplicateIds),
         new Refusal(
             "timestamp field \\[@timestamp\\] is missing",
@@ -391,7 +399,7 @@ final class IntoRoundTrip {
                     )
                 );
             }
-            compareRows(current, reference, written, back, mode);
+            compareRows(current, reference, written, back, mode, producer);
         } finally {
             test.deleteIntoTarget(target);
         }
@@ -442,6 +450,35 @@ final class IntoRoundTrip {
 
     private static boolean hasUnsignedLong(List<Column> written) {
         return written.stream().anyMatch(column -> dataType(column) == DataType.UNSIGNED_LONG);
+    }
+
+    private static boolean hasFlattened(List<Column> written) {
+        return written.stream().anyMatch(column -> dataType(column) == DataType.FLATTENED);
+    }
+
+    /**
+     * Whether a double column holds a value that is not finite as a float. The rows are those of the plain query, so when its
+     * implicit limit may have cut them, the value can be in a row that is not among them, and a double column is enough.
+     */
+    private static boolean hasDoubleOutOfFloatRange(Attempt attempt) {
+        List<Column> schema = attempt.ref().outputSchema();
+        List<Integer> doubles = IntStream.range(0, schema.size())
+            .filter(i -> attempt.written().contains(schema.get(i)) && dataType(schema.get(i)) == DataType.DOUBLE)
+            .boxed()
+            .toList();
+        if (doubles.isEmpty()) {
+            return false;
+        }
+        List<List<Object>> rows = attempt.ref().result();
+        return IMPLICIT_LIMITS.contains(rows.size())
+            || rows.stream().anyMatch(row -> doubles.stream().anyMatch(i -> outOfFloatRange(row.get(i))));
+    }
+
+    private static boolean outOfFloatRange(Object value) {
+        if (value instanceof List<?> values) {
+            return values.stream().anyMatch(IntoRoundTrip::outOfFloatRange);
+        }
+        return value instanceof Number number && Double.isFinite(number.doubleValue()) && Float.isInfinite((float) number.doubleValue());
     }
 
     private static boolean hasDuplicateIds(Attempt attempt) {
@@ -541,7 +578,8 @@ final class IntoRoundTrip {
         QueryExecuted ref,
         List<Column> written,
         QueryExecuted back,
-        IndexMode mode
+        IndexMode mode,
+        String producer
     ) {
         List<Column> backSchema = back.outputSchema();
         String context = Strings.format(
@@ -617,22 +655,57 @@ final class IntoRoundTrip {
             || CrossIndexModeGenerativeRestRunner.rowsMatchWithinRoundingTolerance(refCells, backCells, compareSchema)) {
             return;
         }
+        // Tell INTO apart from the plain query: the write runs the query again, without the columns that are not written.
+        String withoutInto = rowsWithoutInto(producer, ref, columns, compareSchema, refCanon, backCanon);
         IntStream.range(0, refCanon.size())
             .filter(row -> refCanon.get(row).equals(backCanon.get(row)) == false)
             .findFirst()
             .ifPresent(
                 row -> fail(
                     Strings.format(
-                        "INTO round trip divergence at sorted row %d in [%s]:\n  written:   %s\n  read back: %s\n  columns: %s%s",
+                        "INTO round trip divergence at sorted row %d in [%s]:\n  written:   %s\n  read back: %s\n  columns: %s\n"
+                            + "  the query that INTO ran returns, without INTO: %s%s",
                         row,
                         current.commandName(),
                         refCanon.get(row),
                         backCanon.get(row),
                         compareSchema.stream().map(c -> c.name() + ":" + c.type()).toList(),
+                        withoutInto,
                         context
                     )
                 )
             );
+    }
+
+    /** Which side of a divergence the rows of the {@code producer} match, when it is run without {@code INTO}. */
+    private String rowsWithoutInto(
+        String producer,
+        QueryExecuted ref,
+        List<ComparedColumn> columns,
+        List<Column> compareSchema,
+        List<String> refCanon,
+        List<String> backCanon
+    ) {
+        QueryExecuted withoutInto = test.execute(producer, ref.depth());
+        if (withoutInto.result() == null) {
+            return "an error: " + withoutInto.exception();
+        }
+        // Put the rows in the order of the plain query's columns, as the producer dropped some of them.
+        List<Integer> positions = ref.outputSchema().stream().map(c -> indexOf(withoutInto.outputSchema(), c.name())).toList();
+        List<List<Object>> aligned = new ArrayList<>();
+        for (List<Object> row : withoutInto.result()) {
+            List<Object> alignedRow = new ArrayList<>();
+            for (int position : positions) {
+                alignedRow.add(position < 0 ? null : row.get(position));
+            }
+            aligned.add(alignedRow);
+        }
+        List<String> canon = CrossIndexModeGenerativeRestRunner.toCanonicalCells(project(aligned, columns, true), compareSchema)
+            .stream()
+            .map(cells -> String.join(" | ", cells))
+            .sorted()
+            .toList();
+        return canon.equals(refCanon) ? "the written rows" : canon.equals(backCanon) ? "the rows read back" : "other rows";
     }
 
     /** How the values of a written column are compared with what is read back. */
@@ -641,9 +714,10 @@ final class IntoRoundTrip {
         /** Only whether there is a value, for the types that dynamic mapping does not keep in a form that compares. */
         PRESENCE,
         /**
-         * Not at all, for a column that is named like a field of a written column whose values are objects. They are two columns of
-         * the query and one field of the document: a flattened column {@code a} with a key {@code b} is written as the object
-         * {@code a}, so its value for {@code b} is in the field {@code a.b}, together with the value of the column {@code a.b}.
+         * Not at all, for a column that is named like a field of a written column whose values are objects, and for that column. They
+         * are two columns of the query and one field of the document: a flattened column {@code a} with a key {@code b} is written as
+         * the object {@code a}, so its value for {@code b} is in the field {@code a.b}, together with the value of the column
+         * {@code a.b}. So a row where {@code a} is null and {@code a.b} is not reads back with a value below {@code a}.
          */
         NONE
     }
@@ -651,7 +725,9 @@ final class IntoRoundTrip {
     static Comparison comparison(Column column, DataType type, List<Column> written) {
         boolean belowAnObject = written.stream()
             .anyMatch(other -> column.name().startsWith(other.name() + ".") && WRITTEN_AS_OBJECTS.contains(dataType(other)));
-        if (belowAnObject) {
+        boolean anObjectAboveAColumn = WRITTEN_AS_OBJECTS.contains(dataType(column))
+            && written.stream().anyMatch(other -> other.name().startsWith(column.name() + "."));
+        if (belowAnObject || anObjectAboveAColumn) {
             return Comparison.NONE;
         }
         return PRESENCE_ONLY_TYPES.contains(type) ? Comparison.PRESENCE : Comparison.VALUE;

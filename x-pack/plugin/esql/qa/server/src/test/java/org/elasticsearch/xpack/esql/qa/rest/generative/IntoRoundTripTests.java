@@ -127,7 +127,39 @@ public class IntoRoundTripTests extends ESTestCase {
         assertThat(IntoRoundTrip.comparison(belowFlattened, DataType.KEYWORD, written), equalTo(IntoRoundTrip.Comparison.NONE));
         assertThat(IntoRoundTrip.comparison(belowKeyword, DataType.KEYWORD, written), equalTo(IntoRoundTrip.Comparison.VALUE));
         assertThat(IntoRoundTrip.comparison(keyword, DataType.KEYWORD, written), equalTo(IntoRoundTrip.Comparison.VALUE));
+        assertThat(IntoRoundTrip.comparison(flattened, DataType.FLATTENED, written), equalTo(IntoRoundTrip.Comparison.NONE));
+    }
+
+    public void testAnObjectColumnWithoutAColumnBelowItIsComparedByPresence() {
+        Column flattened = new Column("attributes", "flattened", List.of());
+        Column keyword = new Column("attributes_host", "keyword", List.of());
+        List<Column> written = List.of(flattened, keyword);
         assertThat(IntoRoundTrip.comparison(flattened, DataType.FLATTENED, written), equalTo(IntoRoundTrip.Comparison.PRESENCE));
+    }
+
+    public void testADoubleOutOfFloatRangeExplainsAFloatParseFailure() {
+        String error = "failed to parse field [d] of type [float] in document with id 'x'";
+        List<Column> schema = List.of(column("d", "double"));
+        assertThat(
+            IntoRoundTrip.refusalIsExplained(error, attempt(schema, List.of(row(1.5), row(3.5e39)), IndexMode.STANDARD)),
+            equalTo(true)
+        );
+        assertThat(
+            IntoRoundTrip.refusalIsExplained(error, attempt(schema, List.of(row(List.of(1.5, -3.5e39))), IndexMode.STANDARD)),
+            equalTo(true)
+        );
+        assertThat(
+            IntoRoundTrip.refusalIsExplained(error, attempt(schema, List.of(row(1.5), row(2.5)), IndexMode.STANDARD)),
+            equalTo(false)
+        );
+    }
+
+    public void testAFlattenedColumnExplainsAParseFailure() {
+        String error = "failed to parse field [attributes.host] of type [text]";
+        List<Column> flattened = List.of(column("attributes", "flattened"));
+        List<Column> keyword = List.of(column("attributes", "keyword"));
+        assertThat(IntoRoundTrip.refusalIsExplained(error, attempt(flattened, List.of(row("{}")), IndexMode.STANDARD)), equalTo(true));
+        assertThat(IntoRoundTrip.refusalIsExplained(error, attempt(keyword, List.of(row("a")), IndexMode.STANDARD)), equalTo(false));
     }
 
     public void testColumnsBelowAWrittenColumn() {

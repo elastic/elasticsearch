@@ -157,6 +157,19 @@
         "split_discovery_probes" : {
           "type" : "integer"
         },
+        "external_listing_mode" : {
+          "enum" : [
+            "eager",
+            "paged_local",
+            "paged_broker"
+          ]
+        },
+        "external_listing_refill_pages" : {
+          "type" : "integer"
+        },
+        "external_listing_empty_waits" : {
+          "type" : "integer"
+        },
         "cost" : {
           "type" : "object",
           "properties" : {

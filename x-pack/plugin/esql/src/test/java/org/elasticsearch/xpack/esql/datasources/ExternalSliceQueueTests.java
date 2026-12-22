@@ -1370,6 +1370,60 @@ public class ExternalSliceQueueTests extends ESTestCase {
 
         assertEquals(new ExternalPlanningIo.RefillScanStats(2, 3, 768L), io.snapshotAndResetRefillScanStats());
         assertEquals(new ExternalPlanningIo.RefillScanStats(0, 0, 0L), io.snapshotAndResetRefillScanStats());
+        assertEquals(new ExternalPlanningIo.RefillPagingStats(2, 0), io.snapshotAndResetRefillPagingStats());
+        assertEquals(new ExternalPlanningIo.RefillPagingStats(0, 0), io.snapshotAndResetRefillPagingStats());
+    }
+
+    public void testEmptyWaitCountedOnlyAtParkSiteNotLowWaterOrReadyPrefetch() {
+        ExternalPlanningIo io = new ExternalPlanningIo();
+        SplitDiscoveryContext seed = new SplitDiscoveryContext(
+            new SimpleSourceMetadata(List.of(), "csv", "s3://bucket/*.csv"),
+            FileList.EMPTY,
+            Map.of(),
+            PartitionMetadata.EMPTY,
+            List.of()
+        ).withPagedListing(true);
+        ListingContinuation cont = new ListingContinuation(seed, new ListingResume("tok-1", 0, 0), io);
+        // lowWater = 1 so claiming the single initial split triggers a fire-and-forget low-water kick.
+        ExternalSliceQueue queue = new ExternalSliceQueue(List.of(fileSplit("s3://bucket/p1.csv")), cont, 1, 0);
+
+        AtomicInteger refillCalls = new AtomicInteger();
+        AtomicReference<ActionListener<SplitDiscoveryResult>> pendingRefill = new AtomicReference<>();
+        FileSplit p2 = fileSplit("s3://bucket/p2.csv");
+        FileSplit p3 = fileSplit("s3://bucket/p3.csv");
+        queue.setRefill((c, cancelled, listener) -> {
+            if (refillCalls.getAndIncrement() == 0) {
+                // First refill (low-water kick) stays in flight.
+                pendingRefill.set(listener);
+            } else {
+                // Second refill completes synchronously (ready/prefetched path).
+                listener.onResponse(new SplitDiscoveryResult(List.of(p3), 1, false, 0L, null, null, List.of()));
+            }
+        });
+
+        // Claiming p1 triggers a low-water kick; no consumer parked yet.
+        assertNotNull(queue.nextSplit());
+        assertEquals(new ExternalPlanningIo.RefillPagingStats(0, 0), io.snapshotAndResetRefillPagingStats());
+
+        // Consumer calls refill while empty and the first refill is still in flight: genuinely parks.
+        SubscribableListener<Void> parked = queue.refill(() -> false);
+        assertFalse(parked.isDone());
+        queue.recordEmptyWait();
+        assertEquals(new ExternalPlanningIo.RefillPagingStats(0, 1), io.snapshotAndResetRefillPagingStats());
+
+        // Complete page 2 (still has tok-2); refill page increments, no extra empty wait.
+        pendingRefill.get()
+            .onResponse(
+                new SplitDiscoveryResult(List.of(p2), 1, false, 0L, null, null, List.of()).withResume(new ListingResume("tok-2", 1, 1))
+            );
+        assertTrue(parked.isDone());
+        assertEquals(new ExternalPlanningIo.RefillPagingStats(1, 0), io.snapshotAndResetRefillPagingStats());
+
+        // Claiming p2 with lowWater=1 triggers a synchronous low-water refill for p3: 1 refill page, 0 empty waits.
+        assertSame(p2, queue.nextSplit());
+        assertTrue(queue.refill(() -> false).isDone());
+        assertSame(p3, queue.nextSplit());
+        assertEquals(new ExternalPlanningIo.RefillPagingStats(1, 0), io.snapshotAndResetRefillPagingStats());
     }
 
     public void testAppendPageComputesRefillStatsOutsideQueueLock() throws Exception {

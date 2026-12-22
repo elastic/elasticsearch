@@ -8,6 +8,8 @@
 package org.elasticsearch.compute.data;
 
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.simdjson.SimdJsonSupport;
+import org.elasticsearch.simdjson.SimdJsonUtf8Validator;
 import org.elasticsearch.test.ESTestCase;
 
 import java.nio.ByteBuffer;
@@ -220,6 +222,84 @@ public class Utf8SanitizerTests extends ESTestCase {
         byte[] bad = { (byte) 0xFF, 'a' };
         assertFalse(Utf8Sanitizer.isPackedWellFormed(bad, 0, 2, new int[] { 1, 2 }, 2));
         assertTrue(Utf8Sanitizer.isPackedWellFormed(new byte[0], 0, 0, new int[] { 0, 0 }, 2));
+
+        // Large packed payloads (>= 64 B) exercising simdjson path + split continuation invariants.
+        byte[] large = new byte[1024 + 10];
+        Arrays.fill(large, (byte) 'a');
+        int off = 5;
+        int len = 1024;
+        // Valid 2-byte, 3-byte, and 4-byte UTF-8 sequences inside slice with invalid guard bytes outside.
+        large[0] = (byte) 0xFF;
+        large[off + len] = (byte) 0xFF;
+        large[off + 100] = (byte) 0xC3;
+        large[off + 101] = (byte) 0xA9; // é
+        large[off + 300] = (byte) 0xE2;
+        large[off + 301] = (byte) 0x82;
+        large[off + 302] = (byte) 0xAC; // €
+        large[off + 600] = (byte) 0xF0;
+        large[off + 601] = (byte) 0x9F;
+        large[off + 602] = (byte) 0x98;
+        large[off + 603] = (byte) 0x80; // 😀
+        assertTrue(Utf8Sanitizer.isWellFormed(large, off, len));
+        assertTrue(Utf8Sanitizer.isPackedWellFormed(large, off, len, new int[] { 102, 303, 604, len }, 4));
+        // Split right inside 2-byte, 3-byte, and 4-byte sequences must fail despite valid concatenation.
+        assertFalse(Utf8Sanitizer.isPackedWellFormed(large, off, len, new int[] { 101, len }, 2));
+        assertFalse(Utf8Sanitizer.isPackedWellFormed(large, off, len, new int[] { 301, len }, 2));
+        assertFalse(Utf8Sanitizer.isPackedWellFormed(large, off, len, new int[] { 302, len }, 2));
+        assertFalse(Utf8Sanitizer.isPackedWellFormed(large, off, len, new int[] { 601, len }, 2));
+        assertFalse(Utf8Sanitizer.isPackedWellFormed(large, off, len, new int[] { 603, len }, 2));
+        // Invalid byte near end (surrogate ED A0 80) must be caught.
+        large[off + 900] = (byte) 0xED;
+        large[off + 901] = (byte) 0xA0;
+        large[off + 902] = (byte) 0x80;
+        assertFalse(Utf8Sanitizer.isWellFormed(large, off, len));
+        assertFalse(Utf8Sanitizer.isPackedWellFormed(large, off, len, new int[] { len }, 1));
+    }
+
+    public void testNativeDispatchAndScalarFallback() {
+        assertEquals(SimdJsonUtf8Validator.isSupported(), Utf8Sanitizer.isUsingSimdJson());
+        if (Runtime.version().feature() < 22) {
+            assertFalse("native UTF-8 validation must stay disabled on JDK < 22", SimdJsonUtf8Validator.isSupported());
+            assertFalse("Utf8Sanitizer must use scalar fallback on JDK < 22", Utf8Sanitizer.isUsingSimdJson());
+        } else if (SimdJsonUtf8Validator.isSupported()) {
+            assertTrue("expected Utf8Sanitizer to dispatch to native simdjson", Utf8Sanitizer.isUsingSimdJson());
+            String impl = SimdJsonUtf8Validator.activeImplementation();
+            assertNotEquals("unavailable", impl);
+            assertNotEquals("unsupported", impl);
+            assertNotEquals("best_supported_detector", impl);
+        } else if (SimdJsonSupport.isSupported()) {
+            assertFalse("Utf8Sanitizer must use scalar fallback when only stage 1 is available", Utf8Sanitizer.isUsingSimdJson());
+        }
+
+        // Multi-chunk (> 256 KiB) parity between dispatch path and explicit scalar fallback.
+        int len = 256 * 1024 + 4096;
+        int off = 5;
+        byte[] buf = new byte[off + len + 5];
+        Arrays.fill(buf, (byte) 'a');
+        int boundary = off + 256 * 1024;
+        // 4-byte emoji straddling the 256 KiB critical chunk boundary.
+        buf[boundary - 2] = (byte) 0xF0;
+        buf[boundary - 1] = (byte) 0x9F;
+        buf[boundary] = (byte) 0x98;
+        buf[boundary + 1] = (byte) 0x80;
+        assertTrue(Utf8Sanitizer.isWellFormedScalar(buf, off, len));
+        assertTrue(Utf8Sanitizer.isWellFormed(buf, off, len));
+        assertTrue(Utf8Sanitizer.isPackedWellFormed(buf, off, len, new int[] { len }, 1, false));
+        assertTrue(Utf8Sanitizer.isPackedWellFormed(buf, off, len, new int[] { len }, 1, Utf8Sanitizer.isUsingSimdJson()));
+        // Splitting inside the straddling emoji must fail on both paths.
+        int splitEnd = 256 * 1024;
+        assertFalse(Utf8Sanitizer.isPackedWellFormed(buf, off, len, new int[] { splitEnd, len }, 2, false));
+        assertFalse(Utf8Sanitizer.isPackedWellFormed(buf, off, len, new int[] { splitEnd, len }, 2, Utf8Sanitizer.isUsingSimdJson()));
+
+        // Invalid surrogate straddling the chunk boundary must fail on both paths.
+        buf[boundary - 2] = (byte) 'a';
+        buf[boundary - 1] = (byte) 0xED;
+        buf[boundary] = (byte) 0xA0;
+        buf[boundary + 1] = (byte) 0x80;
+        assertFalse(Utf8Sanitizer.isWellFormedScalar(buf, off, len));
+        assertFalse(Utf8Sanitizer.isWellFormed(buf, off, len));
+        assertFalse(Utf8Sanitizer.isPackedWellFormed(buf, off, len, new int[] { len }, 1, false));
+        assertFalse(Utf8Sanitizer.isPackedWellFormed(buf, off, len, new int[] { len }, 1, Utf8Sanitizer.isUsingSimdJson()));
     }
 
     public void testAsciiBlockThenTwoByteRunThenAscii() {
@@ -494,5 +574,358 @@ public class Utf8SanitizerTests extends ESTestCase {
             pos += p.length;
         }
         return out;
+    }
+
+    public void testIsSafeForRawStatsPruningCases() {
+        // ASC: unsafe when thresholdBound[0..k] contains any byte >= 0xEF.
+        assertFalse(
+            Utf8Sanitizer.isSafeForRawStatsPruning(
+                new BytesRef(new byte[] { (byte) 0xFF }),
+                new BytesRef(new byte[] { (byte) 0xF0, (byte) 0x9F, (byte) 0x98, (byte) 0x80 }),
+                true
+            )
+        );
+        assertFalse(
+            Utf8Sanitizer.isSafeForRawStatsPruning(
+                new BytesRef(new byte[] { (byte) 0xF0, (byte) 0x9F }),
+                new BytesRef(new byte[] { (byte) 0xEF, (byte) 0xBF, (byte) 0xBD }),
+                true
+            )
+        );
+        assertFalse(
+            Utf8Sanitizer.isSafeForRawStatsPruning(
+                new BytesRef(new byte[] { (byte) 0xEF, (byte) 0xBF, (byte) 0xBE }),
+                new BytesRef(new byte[] { (byte) 0xEF, (byte) 0xBF, (byte) 0xBD }),
+                true
+            )
+        );
+        // ASC: safe for ASCII and valid non-ASCII prefixes strictly below 0xEF.
+        assertTrue(Utf8Sanitizer.isSafeForRawStatsPruning(new BytesRef("bob"), new BytesRef("alice"), true));
+        assertTrue(Utf8Sanitizer.isSafeForRawStatsPruning(new BytesRef("a"), new BytesRef(""), true));
+        assertTrue(
+            Utf8Sanitizer.isSafeForRawStatsPruning(
+                new BytesRef(new byte[] { 'c', 'a', 'f', (byte) 0xC3, (byte) 0xB0 }),
+                new BytesRef(new byte[] { 'c', 'a', 'f', (byte) 0xC3, (byte) 0xA9 }),
+                true
+            )
+        );
+        // ASC: thresholdBound is a strict prefix of statBound, all bytes < 0xEF.
+        assertTrue(
+            Utf8Sanitizer.isSafeForRawStatsPruning(
+                new BytesRef(new byte[] { (byte) 0xC3, (byte) 0xA9, 'x' }),
+                new BytesRef(new byte[] { (byte) 0xC3, (byte) 0xA9 }),
+                true
+            )
+        );
+
+        // DESC: unsafe when statBound[0..k-1] has any non-ASCII byte, or statBound[k] >= 0x80 with thresholdBound[k] <= 0xEF.
+        assertFalse(
+            Utf8Sanitizer.isSafeForRawStatsPruning(
+                new BytesRef(new byte[] { (byte) 0x80 }),
+                new BytesRef(new byte[] { (byte) 0xC2, (byte) 0x80 }),
+                false
+            )
+        );
+        assertFalse(
+            Utf8Sanitizer.isSafeForRawStatsPruning(
+                new BytesRef(new byte[] { 'b', (byte) 0xC4, (byte) 0x80 }),
+                new BytesRef(new byte[] { 'b', (byte) 0xC4, (byte) 0x81 }),
+                false
+            )
+        );
+        // DESC: safe when statBound[0..k] is ASCII, or statBound[0..k-1] is ASCII and thresholdBound[k] > 0xEF.
+        assertTrue(Utf8Sanitizer.isSafeForRawStatsPruning(new BytesRef("alice"), new BytesRef("bob"), false));
+        assertTrue(Utf8Sanitizer.isSafeForRawStatsPruning(new BytesRef("a"), new BytesRef(new byte[] { 'a', 0 }), false));
+        assertTrue(
+            Utf8Sanitizer.isSafeForRawStatsPruning(
+                new BytesRef(new byte[] { 'a', (byte) 0xC3, (byte) 0xA9 }),
+                new BytesRef(new byte[] { 'a', (byte) 0xF0, (byte) 0x9F, (byte) 0x98, (byte) 0x80 }),
+                false
+            )
+        );
+    }
+
+    public void testIsSafeForRawStatsPruningFuzz() {
+        int[] interesting = {
+            0x00,
+            0x01,
+            'a',
+            'z',
+            0x7F,
+            0x80,
+            0x8F,
+            0x9F,
+            0xA0,
+            0xBF,
+            0xC0,
+            0xC1,
+            0xC2,
+            0xC3,
+            0xDF,
+            0xE0,
+            0xED,
+            0xEE,
+            0xEF,
+            0xF0,
+            0xF4,
+            0xF5,
+            0xFE,
+            0xFF };
+        int iterations = 2_000;
+        for (int iter = 0; iter < iterations; iter++) {
+            int count = randomIntBetween(1, 16);
+            BytesRef[] raws = new BytesRef[count];
+            BytesRef[] sanitized = new BytesRef[count];
+            BytesRef rawMin = null;
+            BytesRef rawMax = null;
+            for (int i = 0; i < count; i++) {
+                byte[] b = randomEdgeBytes(interesting, randomIntBetween(0, 8));
+                raws[i] = new BytesRef(b);
+                sanitized[i] = Utf8Sanitizer.sanitize(raws[i]);
+                if (rawMin == null || raws[i].compareTo(rawMin) < 0) {
+                    rawMin = raws[i];
+                }
+                if (rawMax == null || raws[i].compareTo(rawMax) > 0) {
+                    rawMax = raws[i];
+                }
+            }
+            // Optionally loosen rawMin (truncate prefix) / rawMax (increment byte), mirroring Parquet truncated stats.
+            BytesRef statMin = rawMin;
+            if (rarely() && rawMin.length > 0) {
+                statMin = new BytesRef(rawMin.bytes, rawMin.offset, randomIntBetween(0, rawMin.length));
+            }
+            BytesRef statMax = rawMax;
+            if (rarely() && rawMax.length > 0) {
+                int len = randomIntBetween(1, rawMax.length);
+                byte[] up = Arrays.copyOfRange(rawMax.bytes, rawMax.offset, rawMax.offset + len);
+                if ((up[len - 1] & 0xFF) < 0xFF) {
+                    up[len - 1] = (byte) ((up[len - 1] & 0xFF) + 1);
+                    statMax = new BytesRef(up);
+                }
+            }
+            for (int t = 0; t < 8; t++) {
+                BytesRef bound = new BytesRef(randomEdgeBytes(interesting, randomIntBetween(0, 8)));
+                if (randomBoolean()) {
+                    bound = Utf8Sanitizer.sanitize(bound);
+                }
+                if (statMin.compareTo(bound) > 0 && Utf8Sanitizer.isSafeForRawStatsPruning(statMin, bound, true)) {
+                    for (BytesRef s : sanitized) {
+                        assertTrue("ASC false prune: statMin=" + statMin + " bound=" + bound + " sanitized=" + s, s.compareTo(bound) > 0);
+                    }
+                }
+                if (statMax.compareTo(bound) < 0 && Utf8Sanitizer.isSafeForRawStatsPruning(statMax, bound, false)) {
+                    for (BytesRef s : sanitized) {
+                        assertTrue("DESC false prune: statMax=" + statMax + " bound=" + bound + " sanitized=" + s, s.compareTo(bound) < 0);
+                    }
+                }
+            }
+        }
+    }
+
+    private byte[] randomEdgeBytes(int[] alphabet, int len) {
+        byte[] out = new byte[len];
+        for (int i = 0; i < len; i++) {
+            out[i] = randomBoolean() ? (byte) alphabet[randomIntBetween(0, alphabet.length - 1)] : (byte) randomIntBetween(0, 255);
+        }
+        return out;
+    }
+
+    public void testIsExactRawMinMaxCases() {
+        // [0x80, 0xC3 0xA9]: malformed MIN repairs to U+FFFD > U+00E9, so neither MIN nor MAX is exact.
+        assertFalse(Utf8Sanitizer.isExactRawMin(new BytesRef(new byte[] { (byte) 0x80 }), new BytesRef("\u00E9")));
+        assertFalse(Utf8Sanitizer.isExactRawMax(new BytesRef(new byte[] { (byte) 0x80 }), new BytesRef("\u00E9")));
+
+        // Valid endpoints ["a", "\u00E9"] enclose interior 0x80 -> U+FFFD > U+00E9: MIN exact, MAX not.
+        assertTrue(Utf8Sanitizer.isExactRawMin(new BytesRef("a"), new BytesRef("\u00E9")));
+        assertFalse(Utf8Sanitizer.isExactRawMax(new BytesRef("a"), new BytesRef("\u00E9")));
+
+        // Valid endpoints ["😀a", "🙿"] enclose F0 9F 98 FF -> U+FFFD U+FFFD < "😀a": neither exact.
+        assertFalse(Utf8Sanitizer.isExactRawMin(new BytesRef("\uD83D\uDE00a"), new BytesRef("\uD83D\uDE7F")));
+        assertFalse(Utf8Sanitizer.isExactRawMax(new BytesRef("\uD83D\uDE00a"), new BytesRef("\uD83D\uDE7F")));
+
+        // Complete valid UTF-8 common prefix with pure-ASCII tail: both exact.
+        assertTrue(Utf8Sanitizer.isExactRawMin(new BytesRef("\uD83D\uDE00a"), new BytesRef("\uD83D\uDE00z")));
+        assertTrue(Utf8Sanitizer.isExactRawMax(new BytesRef("\uD83D\uDE00a"), new BytesRef("\uD83D\uDE00z")));
+
+        // Singleton well-formed endpoints (including non-ASCII / 0xEF / 0xF0): both exact.
+        assertTrue(Utf8Sanitizer.isExactRawMin(new BytesRef("\uD83D\uDE00"), new BytesRef("\uD83D\uDE00")));
+        assertTrue(Utf8Sanitizer.isExactRawMax(new BytesRef("\uD83D\uDE00"), new BytesRef("\uD83D\uDE00")));
+        assertTrue(Utf8Sanitizer.isExactRawMin(new BytesRef("\uFFFD"), new BytesRef("\uFFFD")));
+        assertTrue(Utf8Sanitizer.isExactRawMax(new BytesRef("\uFFFD"), new BytesRef("\uFFFD")));
+
+        // Distinct endpoints starting at >= 0xEF: unsafe for both MIN and MAX.
+        assertFalse(Utf8Sanitizer.isExactRawMin(new BytesRef("\uFFFD"), new BytesRef("\uFFFE")));
+        assertFalse(Utf8Sanitizer.isExactRawMax(new BytesRef("\uFFFD"), new BytesRef("\uFFFE")));
+
+        // Pure ASCII range: both exact.
+        assertTrue(Utf8Sanitizer.isExactRawMin(new BytesRef("a"), new BytesRef("z")));
+        assertTrue(Utf8Sanitizer.isExactRawMax(new BytesRef("a"), new BytesRef("z")));
+
+        // Valid non-ASCII below 0xEF: MIN exact, MAX not (interior malformed byte lifts past max).
+        assertTrue(Utf8Sanitizer.isExactRawMin(new BytesRef("caf\u00E9"), new BytesRef("caf\u00F0")));
+        assertFalse(Utf8Sanitizer.isExactRawMax(new BytesRef("caf\u00E9"), new BytesRef("caf\u00F0")));
+        assertTrue(Utf8Sanitizer.isExactRawMin(new BytesRef("caf\u00E9"), new BytesRef("caf\u00E9")));
+        assertTrue(Utf8Sanitizer.isExactRawMax(new BytesRef("caf\u00E9"), new BytesRef("caf\u00E9")));
+
+        // Inverted bounds fail closed.
+        assertFalse(Utf8Sanitizer.isExactRawMin(new BytesRef("z"), new BytesRef("a")));
+        assertFalse(Utf8Sanitizer.isExactRawMax(new BytesRef("z"), new BytesRef("a")));
+
+        // Respects BytesRef offset/length slices.
+        byte[] backing = { (byte) 0xFF, 'a', 'z', (byte) 0xFF };
+        BytesRef minSlice = new BytesRef(backing, 1, 1);
+        BytesRef maxSlice = new BytesRef(backing, 2, 1);
+        assertTrue(Utf8Sanitizer.isExactRawMin(minSlice, maxSlice));
+        assertTrue(Utf8Sanitizer.isExactRawMax(minSlice, maxSlice));
+    }
+
+    public void testIsExactRawMinMaxExhaustiveOneByte() {
+        BytesRef[] singles = new BytesRef[256];
+        BytesRef[] sanitizedSingles = new BytesRef[256];
+        for (int b = 0; b < 256; b++) {
+            singles[b] = new BytesRef(new byte[] { (byte) b });
+            sanitizedSingles[b] = Utf8Sanitizer.sanitize(singles[b]);
+        }
+        int[] interestingExt = { 0x00, 0x7F, 0x80, 0xBF, 0xC0, 0xC2, 0xC3, 0xE0, 0xED, 0xEF, 0xF0, 0xF4, 0xFF };
+        BytesRef[][] twoBytes = new BytesRef[255][interestingExt.length];
+        BytesRef[][] sanitizedTwoBytes = new BytesRef[255][interestingExt.length];
+        for (int s = 0; s < 255; s++) {
+            for (int e = 0; e < interestingExt.length; e++) {
+                BytesRef two = new BytesRef(new byte[] { (byte) s, (byte) interestingExt[e] });
+                twoBytes[s][e] = two;
+                sanitizedTwoBytes[s][e] = Utf8Sanitizer.sanitize(two);
+            }
+        }
+        for (int lo = 0; lo < 256; lo++) {
+            BytesRef min = singles[lo];
+            for (int hi = lo; hi < 256; hi++) {
+                BytesRef max = singles[hi];
+                boolean exactMin = Utf8Sanitizer.isExactRawMin(min, max);
+                boolean exactMax = Utf8Sanitizer.isExactRawMax(min, max);
+                if (exactMin == false && exactMax == false) {
+                    continue;
+                }
+                if (exactMin) {
+                    assertEquals(min, sanitizedSingles[lo]);
+                }
+                if (exactMax) {
+                    assertEquals(max, sanitizedSingles[hi]);
+                }
+                for (int s = lo; s <= hi; s++) {
+                    if (exactMin && sanitizedSingles[s].compareTo(min) < 0) {
+                        fail("MIN violation: min=" + min + " max=" + max + " s=" + s);
+                    }
+                    if (exactMax && sanitizedSingles[s].compareTo(max) > 0) {
+                        fail("MAX violation: min=" + min + " max=" + max + " s=" + s);
+                    }
+                    if (s < hi) {
+                        BytesRef[] sanRow = sanitizedTwoBytes[s];
+                        for (int e = 0; e < interestingExt.length; e++) {
+                            BytesRef san = sanRow[e];
+                            if (exactMin && san.compareTo(min) < 0) {
+                                fail("MIN 2-byte violation: min=" + min + " max=" + max + " s=" + twoBytes[s][e]);
+                            }
+                            if (exactMax && san.compareTo(max) > 0) {
+                                fail("MAX 2-byte violation: min=" + min + " max=" + max + " s=" + twoBytes[s][e]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    public void testIsExactRawMinMaxDifferentialFuzz() {
+        int[] interesting = {
+            0x00,
+            0x01,
+            'a',
+            'z',
+            0x7F,
+            0x80,
+            0x8F,
+            0x9F,
+            0xA0,
+            0xBF,
+            0xC0,
+            0xC1,
+            0xC2,
+            0xC3,
+            0xDF,
+            0xE0,
+            0xED,
+            0xEE,
+            0xEF,
+            0xF0,
+            0xF4,
+            0xF5,
+            0xFE,
+            0xFF };
+        int iterations = 5_000;
+        for (int iter = 0; iter < iterations; iter++) {
+            BytesRef a = new BytesRef(randomEdgeBytes(interesting, randomIntBetween(0, 8)));
+            BytesRef b = new BytesRef(randomEdgeBytes(interesting, randomIntBetween(0, 8)));
+            if (rarely()) {
+                a = Utf8Sanitizer.sanitize(a);
+            }
+            if (rarely()) {
+                b = Utf8Sanitizer.sanitize(b);
+            }
+            BytesRef rawMin = a.compareTo(b) <= 0 ? a : b;
+            BytesRef rawMax = a.compareTo(b) <= 0 ? b : a;
+            boolean exactMin = Utf8Sanitizer.isExactRawMin(rawMin, rawMax);
+            boolean exactMax = Utf8Sanitizer.isExactRawMax(rawMin, rawMax);
+            if (exactMin) {
+                assertEquals("exact MIN must be well-formed", rawMin, Utf8Sanitizer.sanitize(rawMin));
+                assertTrue("exact MIN must be <= sanitized max", Utf8Sanitizer.sanitize(rawMax).compareTo(rawMin) >= 0);
+            }
+            if (exactMax) {
+                assertEquals("exact MAX must be well-formed", rawMax, Utf8Sanitizer.sanitize(rawMax));
+                assertTrue("exact MAX must be >= sanitized min", Utf8Sanitizer.sanitize(rawMin).compareTo(rawMax) <= 0);
+            }
+            if (exactMin == false && exactMax == false) {
+                continue;
+            }
+            // Synthesize adversarial interior candidates: mutations of rawMin/rawMax, extensions, and random bytes.
+            for (int c = 0; c < 12; c++) {
+                BytesRef cand = switch (c % 4) {
+                    case 0 -> new BytesRef(randomEdgeBytes(interesting, randomIntBetween(0, 8)));
+                    case 1 -> mutateOneByte(rawMin, interesting[randomIntBetween(0, interesting.length - 1)]);
+                    case 2 -> mutateOneByte(rawMax, interesting[randomIntBetween(0, interesting.length - 1)]);
+                    default -> extendWithByte(rawMin, (byte) interesting[randomIntBetween(0, interesting.length - 1)]);
+                };
+                if (cand.compareTo(rawMin) < 0 || cand.compareTo(rawMax) > 0) {
+                    continue;
+                }
+                BytesRef san = Utf8Sanitizer.sanitize(cand);
+                if (exactMin) {
+                    assertTrue(
+                        "MIN violation: rawMin=" + rawMin + " rawMax=" + rawMax + " cand=" + cand + " san=" + san,
+                        san.compareTo(rawMin) >= 0
+                    );
+                }
+                if (exactMax) {
+                    assertTrue(
+                        "MAX violation: rawMin=" + rawMin + " rawMax=" + rawMax + " cand=" + cand + " san=" + san,
+                        san.compareTo(rawMax) <= 0
+                    );
+                }
+            }
+        }
+    }
+
+    private BytesRef mutateOneByte(BytesRef src, int newByte) {
+        if (src.length == 0) {
+            return new BytesRef(new byte[] { (byte) newByte });
+        }
+        byte[] copy = Arrays.copyOfRange(src.bytes, src.offset, src.offset + src.length);
+        copy[randomIntBetween(0, copy.length - 1)] = (byte) newByte;
+        return new BytesRef(copy);
+    }
+
+    private static BytesRef extendWithByte(BytesRef src, byte extra) {
+        byte[] copy = Arrays.copyOfRange(src.bytes, src.offset, src.offset + src.length + 1);
+        copy[src.length] = extra;
+        return new BytesRef(copy);
     }
 }

@@ -29,11 +29,13 @@ import org.elasticsearch.transport.RemoteClusterAware;
 import org.elasticsearch.xpack.querysampling.QuerySamplingSettings;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Random;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.function.Function;
 import java.util.function.LongSupplier;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
@@ -68,6 +70,7 @@ public final class QueryCaptureSink extends QuerySink<QueryCaptureContext> {
 
     private final Predicate<CapturedSearch> handoff;
     private final Supplier<Random> random;
+    private final Function<SearchRequest, String[]> indexResolver;
     private volatile boolean enabled;
     private volatile double captureRate;
     private final LongSupplier millis;
@@ -77,11 +80,17 @@ public final class QueryCaptureSink extends QuerySink<QueryCaptureContext> {
     private final LongAdder captured = new LongAdder();
 
     /**
-     * @param handoff takes a capture and says whether it took it: it may drop one, for example when its queue is full
-     * @param millis  a clock in milliseconds, to log a failure to capture at most once a minute
+     * @param handoff         takes a capture and says whether it took it: it may drop one, for example when its queue is full
+     * @param millis          a clock in milliseconds, to log a failure to capture at most once a minute
+     * @param indexResolver   Resolve the search request to the concrete indices
      */
-    public QueryCaptureSink(ClusterSettings clusterSettings, Predicate<CapturedSearch> handoff, LongSupplier millis) {
-        this(clusterSettings, handoff, millis, Randomness::get);
+    public QueryCaptureSink(
+        ClusterSettings clusterSettings,
+        Predicate<CapturedSearch> handoff,
+        LongSupplier millis,
+        Function<SearchRequest, String[]> indexResolver
+    ) {
+        this(clusterSettings, handoff, millis, Randomness::get, indexResolver);
     }
 
     /** {@code random} is for the benchmark: {@link Randomness#get()} does not work in a JVM that has the test framework but no test. */
@@ -89,11 +98,13 @@ public final class QueryCaptureSink extends QuerySink<QueryCaptureContext> {
         ClusterSettings clusterSettings,
         Predicate<CapturedSearch> handoff,
         LongSupplier millis,
-        Supplier<Random> random
+        Supplier<Random> random,
+        Function<SearchRequest, String[]> indexResolver
     ) {
         super(() -> "query sampling capture");
         this.handoff = handoff;
         this.random = random;
+        this.indexResolver = indexResolver;
         this.millis = millis;
         clusterSettings.initializeAndWatch(QuerySamplingSettings.ENABLED, value -> this.enabled = value);
         clusterSettings.initializeAndWatch(QuerySamplingSettings.CAPTURE_RATE, value -> this.captureRate = value);
@@ -138,13 +149,33 @@ public final class QueryCaptureSink extends QuerySink<QueryCaptureContext> {
         if (response == null || isComplete(response) == false) {
             return;
         }
+        String[] indices = resolveIndices(request);
+        if (indices == null) {
+            return;
+        }
         try {
             // counted only once it is handed on: a search that the handoff drops, or fails to take, is not captured
-            if (handoff.test(captureResults(capture(context, request, knn), response, rate))) {
+            if (handoff.test(captureResults(capture(context, indices, knn), response, rate))) {
                 captured.increment();
             }
         } catch (Exception e) {
             warn("failed to capture kNN search", e);
+        }
+    }
+
+    // Resolve index expressions to the list of concrete indices
+    private String[] resolveIndices(SearchRequest request) {
+        try {
+            String[] resolved = indexResolver.apply(request);
+            if (resolved == null || resolved.length == 0) {
+                return null;
+            }
+            String[] sorted = resolved.clone();
+            Arrays.sort(sorted);
+            return sorted;
+        } catch (Exception e) {
+            logger.debug("query sampling could not resolve the indices of a kNN search, so it is not captured", e);
+            return null;
         }
     }
 
@@ -262,10 +293,10 @@ public final class QueryCaptureSink extends QuerySink<QueryCaptureContext> {
         return Math.min(knn.k(), size);
     }
 
-    private static CapturedQuery capture(SearchCaptureContext context, SearchRequest request, KnnSearchBuilder knn) {
+    private static CapturedQuery capture(SearchCaptureContext context, String[] indices, KnnSearchBuilder knn) {
+        SearchRequest request = context.getRequest();
         return new CapturedQuery(
-            request.indices().clone(),
-            request.indicesOptions(),
+            indices,
             knn.getField(),
             knn.getQueryVector().floatVector().clone(),
             knn.k(),

@@ -106,8 +106,8 @@ public class SampleIndexTests extends ESTestCase {
         try (XContentParser parser = JsonXContent.jsonXContent.createParser(XContentParserConfiguration.EMPTY, SampleIndex.mappings())) {
             properties = (Map<String, Object>) ((Map<String, Object>) parser.map().get("_doc")).get("properties");
         }
-        // not kept: the indices are stored as they expanded to, so how they expand does not matter
-        Set<String> notKept = Set.of("indicesOptions");
+        // not kept: nothing at the moment
+        Set<String> notKept = Set.of();
         // kept under another name
         Map<String, String> renamed = Map.of("queryVector", "vector");
         for (RecordComponent component : CapturedQuery.class.getRecordComponents()) {

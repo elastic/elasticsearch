@@ -8,6 +8,9 @@
 package org.elasticsearch.xpack.querysampling;
 
 import org.apache.lucene.util.SetOnce;
+import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver;
+import org.elasticsearch.cluster.project.ProjectResolver;
+import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.Randomness;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Setting;
@@ -100,7 +103,17 @@ public class KnnQuerySamplingPlugin extends Plugin implements SystemIndexPlugin 
             pipeline,
             services.threadPool()::relativeTimeInMillis
         );
-        captureSink.set(new QueryCaptureSink(clusterSettings, handoff::offer, services.threadPool()::relativeTimeInMillis));
+        IndexNameExpressionResolver resolver = services.indexNameExpressionResolver();
+        ClusterService clusterService = services.clusterService();
+        ProjectResolver projectResolver = services.projectResolver();
+        captureSink.set(
+            new QueryCaptureSink(
+                clusterSettings,
+                handoff::offer,
+                services.threadPool()::relativeTimeInMillis,
+                request -> resolver.concreteIndexNames(projectResolver.getProjectMetadata(clusterService.state()), request)
+            )
+        );
         return List.of();
     }
 

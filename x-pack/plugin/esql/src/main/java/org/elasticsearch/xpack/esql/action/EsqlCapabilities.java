@@ -5367,12 +5367,6 @@ public class EsqlCapabilities {
         USAGE_REST_ORIGINS,
 
         /**
-         * The usage information for ESQL has an {@code index_modes} section that counts the queries that read an index of each
-         * {@code index.mode}.
-         */
-        USAGE_INDEX_MODES,
-
-        /**
          * A warning when a query names a new column with a leading {@code _}, e.g. {@code EVAL _x = 1}, and when a view
          * definition that does so is stored. Such names are reserved for internal columns like {@code _index}, {@code _score}
          * or {@code _fork}. Only the test of the warning itself requires this: other tests allow the warning, so they keep

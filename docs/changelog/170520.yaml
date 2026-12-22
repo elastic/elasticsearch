@@ -1,5 +1,5 @@
 area: ES|QL
 issues: []
 pr: 170520
-summary: Count ES|QL queries by index mode in usage stats
+summary: Count ES|QL queries by index mode in APM metrics
 type: enhancement

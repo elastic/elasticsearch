@@ -52,6 +52,9 @@ import org.elasticsearch.search.scheduling.QueryScheduler;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskId;
+import org.elasticsearch.telemetry.InstrumentType;
+import org.elasticsearch.telemetry.Measurement;
+import org.elasticsearch.telemetry.RecordingMeterRegistry;
 import org.elasticsearch.telemetry.metric.MeterRegistry;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.threadpool.ThreadPool;
@@ -110,7 +113,9 @@ import static org.elasticsearch.xpack.esql.EsqlTestUtils.queryClusterSettings;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.withDefaultLimitWarning;
 import static org.elasticsearch.xpack.esql.action.EsqlExecutionInfoTests.createEsqlExecutionInfo;
 import static org.elasticsearch.xpack.esql.querylog.EsqlQueryLogTests.mockLogFieldProvider;
+import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.mockito.ArgumentMatchers.any;
@@ -288,7 +293,6 @@ public class PlanExecutorMetricsTests extends ESTestCase {
             assertEquals(1, planExecutor.metrics().stats().get("source_commands.from.failed"));
             assertEquals(1, planExecutor.metrics().stats().get("source_commands.from.total"));
             assertEquals(0, planExecutor.metrics().stats().get("source_commands.unknown.total"));
-            assertEquals(0, planExecutor.metrics().stats().get("index_modes.standard"));
 
             // fix the failing query: foo field does exist
             request.query("from test | stats m = max(foo)");
@@ -334,7 +338,6 @@ public class PlanExecutorMetricsTests extends ESTestCase {
             assertEquals(1, planExecutor.metrics().stats().get("features.stats"));
             assertEquals(1, planExecutor.metrics().stats().get("source_commands.from.failed"));
             assertEquals(2, planExecutor.metrics().stats().get("source_commands.from.total"));
-            assertEquals(1, planExecutor.metrics().stats().get("index_modes.standard"));
         }
     }
 
@@ -953,7 +956,8 @@ public class PlanExecutorMetricsTests extends ESTestCase {
             DataSourceModule dataSourceModule = makeDataSourceModule();
             InMemoryViewService viewService = InMemoryViewService.makeViewService()
         ) {
-            var planExecutor = buildPlanExecutor(indexResolver, dataSourceModule);
+            RecordingMeterRegistry meterRegistry = new RecordingMeterRegistry();
+            var planExecutor = buildPlanExecutor(indexResolver, dataSourceModule, CrossProjectModeDecider.NOOP, meterRegistry);
             var request = new EsqlQueryRequest();
             request.query("from logs-* | stats m = max(foo)");
             request.allowPartialResults(false);
@@ -983,9 +987,60 @@ public class PlanExecutorMetricsTests extends ESTestCase {
                 ActionListener.wrap(r -> {}, e -> fail("unexpected failure: " + e))
             );
 
-            assertEquals(1, planExecutor.metrics().stats().get("index_modes.logsdb"));
-            assertEquals(1, planExecutor.metrics().stats().get("index_modes.standard"));
-            assertEquals(0, planExecutor.metrics().stats().get("index_modes.time_series"));
+            List<Measurement> measurements = meterRegistry.getRecorder()
+                .getMeasurements(InstrumentType.LONG_COUNTER, PlanTelemetryManager.INDEX_MODE_METRICS);
+            assertThat(
+                measurements.stream().map(Measurement::attributes).toList(),
+                containsInAnyOrder(
+                    Map.of(PlanTelemetryManager.INDEX_MODE, "logsdb", PlanTelemetryManager.SUCCESS, true),
+                    Map.of(PlanTelemetryManager.INDEX_MODE, "standard", PlanTelemetryManager.SUCCESS, true)
+                )
+            );
+            measurements.forEach(measurement -> assertThat(measurement.getLong(), equalTo(1L)));
+        }
+    }
+
+    public void testExplainDoesNotCountIndexModes() throws Exception {
+        IndexResolver indexResolver = new IndexResolver(mockClient(Map.of("logs-a", IndexMode.LOGSDB)), () -> true);
+        try (
+            DataSourceModule dataSourceModule = makeDataSourceModule();
+            InMemoryViewService viewService = InMemoryViewService.makeViewService()
+        ) {
+            RecordingMeterRegistry meterRegistry = new RecordingMeterRegistry();
+            var planExecutor = buildPlanExecutor(indexResolver, dataSourceModule, CrossProjectModeDecider.NOOP, meterRegistry);
+            var request = new EsqlQueryRequest();
+            request.query("EXPLAIN (from logs-* | limit 1)");
+            request.allowPartialResults(false);
+            var executionInfo = createEsqlExecutionInfo(randomBoolean());
+
+            planExecutor.esql(
+                request,
+                randomAlphaOfLength(10),
+                TransportVersion.current(),
+                queryClusterSettings(),
+                mockEnrichResolver(),
+                viewService.getViewResolver(),
+                noDatasetsResolver(),
+                executionInfo,
+                (indicesOptions, indexExpressions, returnLocalAll) -> Map.of(
+                    "",
+                    new OriginalIndices(new String[] { "logs-*" }, IndicesOptions.DEFAULT)
+                ),
+                (role, p, configuration, foldContext, planTimeProfile, maxResultSize, r) -> r.onResponse(
+                    createPlanRunnerResult(configuration, executionInfo)
+                ),
+                MOCK_TRANSPORT_ACTION_SERVICES,
+                EsExecutors.DIRECT_EXECUTOR_SERVICE,
+                1,
+                new CancellableTask(1, "transport", "esql", "test", TaskId.EMPTY_TASK_ID, Map.of()),
+                NoopCircuitBreaker.INSTANCE,
+                ActionListener.wrap(r -> {}, e -> fail("unexpected failure: " + e))
+            );
+
+            assertThat(
+                meterRegistry.getRecorder().getMeasurements(InstrumentType.LONG_COUNTER, PlanTelemetryManager.INDEX_MODE_METRICS),
+                empty()
+            );
         }
     }
 
@@ -1058,9 +1113,18 @@ public class PlanExecutorMetricsTests extends ESTestCase {
         DataSourceModule dataSourceModule,
         CrossProjectModeDecider cpsDecider
     ) {
+        return buildPlanExecutor(indexResolver, dataSourceModule, cpsDecider, MeterRegistry.NOOP);
+    }
+
+    private PlanExecutor buildPlanExecutor(
+        IndexResolver indexResolver,
+        DataSourceModule dataSourceModule,
+        CrossProjectModeDecider cpsDecider,
+        MeterRegistry meterRegistry
+    ) {
         return new PlanExecutor(
             indexResolver,
-            MeterRegistry.NOOP,
+            meterRegistry,
             new XPackLicenseState(() -> 0L),
             mockQueryLog(),
             List.of(),

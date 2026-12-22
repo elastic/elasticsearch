@@ -10,7 +10,6 @@ package org.elasticsearch.xpack.esql.telemetry;
 import org.elasticsearch.Build;
 import org.elasticsearch.common.metrics.CounterMetric;
 import org.elasticsearch.common.util.Maps;
-import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.xpack.core.watcher.common.stats.Counters;
 import org.elasticsearch.xpack.esql.expression.function.EsqlFunctionRegistry;
 import org.elasticsearch.xpack.esql.expression.function.FunctionDefinition;
@@ -48,7 +47,6 @@ public class Metrics {
     protected static final String QUERIES_PREFIX = "queries.";
     protected static final String REST_ORIGINS_PREFIX = "rest_origins.";
     protected static final String SOURCE_COMMANDS_PREFIX = "source_commands.";
-    protected static final String INDEX_MODES_PREFIX = "index_modes.";
     protected static final String FEATURES_PREFIX = "features.";
     protected static final String SETTINGS_PREFIX = "settings.";
     protected static final String RESOLVED_SETTINGS_PREFIX = "resolved_settings.";
@@ -62,7 +60,6 @@ public class Metrics {
     private final Map<QueryMetric, Map<OperationType, CounterMetric>> opsByTypeMetrics;
     private final Map<RestOrigin, Map<OperationType, CounterMetric>> restOriginMetrics;
     private final Map<QuerySourceCommand, Map<OperationType, CounterMetric>> sourceCommandMetrics;
-    private final Map<IndexMode, CounterMetric> indexModeMetrics;
     // map that holds one counter per esql query "feature" (eval, sort, limit, where....)
     private final Map<FeatureMetric, CounterMetric> featuresMetrics;
     // map that holds one counter per FILLNULL usage detail (target form, fill value, cap rejection)
@@ -105,12 +102,6 @@ public class Metrics {
         opsByTypeMetrics = initOperationMetrics(QueryMetric.values());
         restOriginMetrics = initOperationMetrics(RestOrigin.values());
         sourceCommandMetrics = initOperationMetrics(QuerySourceCommand.values());
-
-        Map<IndexMode, CounterMetric> imMap = Maps.newLinkedHashMapWithExpectedSize(IndexMode.availableModes().length);
-        for (IndexMode indexMode : IndexMode.availableModes()) {
-            imMap.put(indexMode, new CounterMetric());
-        }
-        indexModeMetrics = Collections.unmodifiableMap(imMap);
 
         Map<FeatureMetric, CounterMetric> fMap = Maps.newLinkedHashMapWithExpectedSize(FeatureMetric.values().length);
         for (FeatureMetric featureMetric : FeatureMetric.values()) {
@@ -220,18 +211,6 @@ public class Metrics {
         sourceCommandMetrics.get(sourceCommand).get(OperationType.FAILED).inc();
     }
 
-    /**
-     * Counts one more query under each of the given index modes.
-     */
-    public void incIndexModes(Set<IndexMode> indexModes) {
-        for (IndexMode indexMode : indexModes) {
-            CounterMetric counter = indexModeMetrics.get(indexMode);
-            if (counter != null) {
-                counter.inc();
-            }
-        }
-    }
-
     public void inc(FeatureMetric metric) {
         this.featuresMetrics.get(metric).inc();
     }
@@ -314,10 +293,6 @@ public class Metrics {
             for (OperationType type : OperationType.values()) {
                 counters.inc(REST_ORIGINS_PREFIX + entry.getKey() + "." + type, entry.getValue().get(type).count());
             }
-        }
-
-        for (Entry<IndexMode, CounterMetric> entry : indexModeMetrics.entrySet()) {
-            counters.inc(INDEX_MODES_PREFIX + entry.getKey().getName(), entry.getValue().count());
         }
 
         for (Entry<QuerySourceCommand, Map<OperationType, CounterMetric>> entry : sourceCommandMetrics.entrySet()) {

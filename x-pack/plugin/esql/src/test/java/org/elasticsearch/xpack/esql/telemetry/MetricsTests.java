@@ -7,13 +7,11 @@
 
 package org.elasticsearch.xpack.esql.telemetry;
 
-import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.MapMatcher;
 import org.elasticsearch.xpack.core.watcher.common.stats.Counters;
 
 import java.util.EnumMap;
-import java.util.EnumSet;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
@@ -98,32 +96,6 @@ public class MetricsTests extends ESTestCase {
         assertMap(sourceCommands(metrics.stats()), expected);
     }
 
-    public void testIndexModesStartAtZeroWithModeNamesAsKeys() {
-        MapMatcher expected = matchesMap();
-        for (IndexMode indexMode : IndexMode.availableModes()) {
-            expected = expected.entry(indexMode.getName(), 0L);
-        }
-        assertMap(indexModes(newMetrics().stats()), expected);
-    }
-
-    public void testIndexModesCountEachModeOncePerQuery() {
-        Metrics metrics = newMetrics();
-        metrics.incIndexModes(EnumSet.of(IndexMode.STANDARD, IndexMode.TIME_SERIES));
-        metrics.incIndexModes(EnumSet.of(IndexMode.STANDARD));
-        metrics.incIndexModes(EnumSet.noneOf(IndexMode.class));
-
-        MapMatcher expected = matchesMap();
-        for (IndexMode indexMode : IndexMode.availableModes()) {
-            long count = switch (indexMode) {
-                case STANDARD -> 2L;
-                case TIME_SERIES -> 1L;
-                case LOGSDB, LOOKUP, COLUMNAR, LOGSDB_COLUMNAR, VECTORDB_DOCUMENT, VECTORDB_COLUMNAR -> 0L;
-            };
-            expected = expected.entry(indexMode.getName(), count);
-        }
-        assertMap(indexModes(metrics.stats()), expected);
-    }
-
     public void testQueriesKeysAreUnchanged() {
         Metrics metrics = newMetrics();
         metrics.total(randomFrom(RestOrigin.values()));
@@ -143,11 +115,6 @@ public class MetricsTests extends ESTestCase {
     @SuppressWarnings("unchecked")
     private static Map<String, Object> restOrigins(Counters stats) {
         return (Map<String, Object>) stats.toNestedMap().get("rest_origins");
-    }
-
-    @SuppressWarnings("unchecked")
-    private static Map<String, Object> indexModes(Counters stats) {
-        return (Map<String, Object>) stats.toNestedMap().get("index_modes");
     }
 
     @SuppressWarnings("unchecked")

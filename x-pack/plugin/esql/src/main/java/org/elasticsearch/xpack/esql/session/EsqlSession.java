@@ -211,7 +211,6 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
-import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -993,7 +992,7 @@ public class EsqlSession {
                     // PROMQL→TS conversion done, but surrogate rewrites haven't fired yet.
                     planSnapshot = planSnapshot.withAnalyzed(plan);
                     if (explainContext == null && request.analyzeOnly() == false) {
-                        gatherIndexModeMetrics(plan);
+                        plan.forEachDown(EsRelation.class, relation -> planTelemetry.indexModes(relation.resolvedIndexModes()));
                     }
                     // Flag external-source usage on the execution info so the coordinator emits external-source-scoped
                     // operational metrics and query metering for any query whose analyzed plan references one, even if
@@ -1513,15 +1512,6 @@ public class EsqlSession {
             boolean dropRowCount = externalSourceResolver.resolvesToSkipRow(relation.sourceType(), relation.metadata().config());
             collectPinnedReads(relation, dropRowCount, into);
         });
-    }
-
-    private void gatherIndexModeMetrics(LogicalPlan plan) {
-        if (metrics == null) {
-            return;
-        }
-        Set<IndexMode> indexModes = EnumSet.noneOf(IndexMode.class);
-        plan.forEachDown(EsRelation.class, relation -> indexModes.addAll(relation.resolvedIndexModes()));
-        metrics.incIndexModes(indexModes);
     }
 
     /**

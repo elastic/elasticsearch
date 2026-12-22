@@ -51,7 +51,6 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.common.Strings;
-import org.elasticsearch.common.blobstore.Headers;
 import org.elasticsearch.common.util.FeatureFlag;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.SuppressForbidden;
@@ -201,7 +200,10 @@ public class GoogleCloudStorageClientBuilder {
         }
 
         // "Last" since we want to wrap the final response stream and don't want anyone else to touch it.
-        httpClientBuilder.addExecInterceptorLast(DiscardConnectionOnIncompleteResponse.NAME, new DiscardConnectionOnIncompleteResponse());
+        httpClientBuilder.addExecInterceptorLast(
+            DiscardConnectionOnIncompleteResponseHandler.NAME,
+            new DiscardConnectionOnIncompleteResponseHandler()
+        );
 
         return new Apache5HttpTransport(httpClientBuilder.build());
     }
@@ -216,7 +218,7 @@ public class GoogleCloudStorageClientBuilder {
     private static final String ALT_MEDIA = "alt=media";
 
     /// Wraps the response stream to be able to discard it and close the connection if an incomplete response was received.
-    private static final class DiscardConnectionOnIncompleteResponse implements ExecChainHandler {
+    static final class DiscardConnectionOnIncompleteResponseHandler implements ExecChainHandler {
         static final String NAME = "discard-connection-on-incomplete-response";
 
         @Override
@@ -229,13 +231,41 @@ public class GoogleCloudStorageClientBuilder {
             if (entity != null
                 && isMediaDownload(request)
                 && (response.getCode() == HttpStatus.SC_OK || response.getCode() == HttpStatus.SC_PARTIAL_CONTENT)) {
+
                 Header contentRange = response.getFirstHeader(HttpHeaders.CONTENT_RANGE);
-                long length = contentRange != null
-                    ? Headers.getResponseLengthFromContentRange(contentRange.getValue(), -1, -1)
-                    : entity.getContentLength();
+                long lengthFromContentRange = contentRange != null ? getResponseLengthFromContentRange(contentRange.getValue()) : -1;
+
+                long length = lengthFromContentRange >= 0 ? lengthFromContentRange : entity.getContentLength();
                 response.setEntity(new DiscardOnIncompleteResponseEntity(entity, length, scope.execRuntime));
             }
             return response;
+        }
+    }
+
+    // This is best effort so that we don't fail requests on malformed Content-Range.
+    static long getResponseLengthFromContentRange(String contentRangeHeader) {
+        if (contentRangeHeader.startsWith("bytes ") == false) {
+            return -1;
+        }
+
+        // Range can be absent: Content-Range: <unit> */<size>.
+        final var hyphenPos = contentRangeHeader.indexOf('-');
+        if (hyphenPos == -1) {
+            return -1;
+        }
+        final var slashPos = contentRangeHeader.indexOf('/');
+        if (slashPos == -1) {
+            return -1;
+        }
+
+        try {
+            final var rangeStart = Long.parseLong(contentRangeHeader, "bytes ".length(), hyphenPos, 10);
+            final var rangeEnd = Long.parseLong(contentRangeHeader, hyphenPos + 1, slashPos, 10);
+
+            // Content-Range is inclusive on both sides.
+            return rangeEnd - rangeStart + 1;
+        } catch (NumberFormatException ignored) {
+            return -1;
         }
     }
 
@@ -266,7 +296,7 @@ public class GoogleCloudStorageClientBuilder {
         return false;
     }
 
-    private static final class DiscardOnIncompleteResponseEntity extends HttpEntityWrapper {
+    static final class DiscardOnIncompleteResponseEntity extends HttpEntityWrapper {
         private final ExecRuntime execRuntime;
         private final long length;
 

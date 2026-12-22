@@ -8,6 +8,8 @@
  */
 package org.elasticsearch.repositories.gcs;
 
+import com.google.api.client.http.HttpTransport;
+import com.google.api.client.http.LowLevelHttpRequest;
 import com.google.api.services.storage.StorageScopes;
 import com.google.auth.oauth2.ServiceAccountCredentials;
 
@@ -20,6 +22,7 @@ import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
 
+import java.io.IOException;
 import java.io.InputStream;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
@@ -378,7 +381,12 @@ public class GoogleCloudStorageClientSettings {
             }
             try (InputStream credStream = credentialsFileSetting.get(settings)) {
                 final Collection<String> scopes = Collections.singleton(StorageScopes.DEVSTORAGE_FULL_CONTROL);
-                final ServiceAccountCredentials credentials = ServiceAccountCredentials.fromStream(credStream);
+
+                // The caller should replace the transport factory with the correct fully configured transport.
+                // So we assert that this default one is not used.
+                var assertingTransport = new AssertingHttpTransport();
+                final ServiceAccountCredentials credentials = ServiceAccountCredentials.fromStream(credStream, () -> assertingTransport);
+
                 if (credentials.createScopedRequired()) {
                     return (ServiceAccountCredentials) credentials.createScoped(scopes);
                 }
@@ -392,5 +400,13 @@ public class GoogleCloudStorageClientSettings {
     private static <T> T getConfigValue(final Settings settings, final String clientName, final Setting.AffixSetting<T> clientSetting) {
         final Setting<T> concreteSetting = clientSetting.getConcreteSettingForNamespace(clientName);
         return concreteSetting.get(settings);
+    }
+
+    private static class AssertingHttpTransport extends HttpTransport {
+        @Override
+        protected LowLevelHttpRequest buildRequest(String method, String url) throws IOException {
+            assert false : "Should not be called";
+            throw new UnsupportedOperationException();
+        }
     }
 }

@@ -78,6 +78,8 @@ public class AbortOnIncompleteResponseInputStreamTests extends ESTestCase {
         var wrapped = new CloseTrackingStream(new byte[0]);
         var stream = new AbortOnIncompleteResponseInputStream(wrapped, 0, () -> connectionClosed.set(true));
 
+        assertTrue(stream.isFullyConsumed());
+
         stream.close();
 
         assertTrue(wrapped.closed);
@@ -93,6 +95,7 @@ public class AbortOnIncompleteResponseInputStreamTests extends ESTestCase {
         var stream = new AbortOnIncompleteResponseInputStream(wrapped, dataLength, () -> connectionClosed.set(true));
 
         stream.skip(dataLength);
+        assertTrue(stream.isFullyConsumed());
 
         stream.close();
 
@@ -105,6 +108,7 @@ public class AbortOnIncompleteResponseInputStreamTests extends ESTestCase {
         var connectionClosed = new AtomicBoolean(false);
         var wrapped = new CloseTrackingStream(randomData(dataLength));
         var stream = new AbortOnIncompleteResponseInputStream(wrapped, lengthKnown ? dataLength : -1, () -> connectionClosed.set(true));
+
         if (randomBoolean()) {
             stream.readAllBytes();
         } else {
@@ -118,6 +122,7 @@ public class AbortOnIncompleteResponseInputStreamTests extends ESTestCase {
                 }
             } while (read != -1);
         }
+        assertTrue(stream.isFullyConsumed());
 
         stream.close();
 
@@ -146,6 +151,7 @@ public class AbortOnIncompleteResponseInputStreamTests extends ESTestCase {
                 bytesRead++;
             }
         }
+        assertFalse(stream.isFullyConsumed());
 
         stream.close();
 

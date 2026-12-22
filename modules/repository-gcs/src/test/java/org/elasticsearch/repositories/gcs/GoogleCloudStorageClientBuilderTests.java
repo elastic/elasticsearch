@@ -18,11 +18,25 @@ import com.google.cloud.storage.StorageRetryStrategy;
 
 import org.apache.hc.client5.http.ConnectTimeoutException;
 import org.apache.hc.client5.http.HttpHostConnectException;
+import org.apache.hc.client5.http.HttpRoute;
+import org.apache.hc.client5.http.classic.ExecChain;
+import org.apache.hc.client5.http.classic.ExecRuntime;
+import org.apache.hc.client5.http.protocol.HttpClientContext;
+import org.apache.hc.core5.concurrent.CancellableDependency;
+import org.apache.hc.core5.function.Supplier;
+import org.apache.hc.core5.http.ClassicHttpRequest;
+import org.apache.hc.core5.http.ClassicHttpResponse;
 import org.apache.hc.core5.http.ConnectionClosedException;
 import org.apache.hc.core5.http.ConnectionRequestTimeoutException;
+import org.apache.hc.core5.http.Header;
+import org.apache.hc.core5.http.HttpEntity;
+import org.apache.hc.core5.http.HttpException;
+import org.apache.hc.core5.http.HttpHost;
+import org.apache.hc.core5.http.HttpStatus;
 import org.apache.hc.core5.http.Method;
 import org.apache.hc.core5.http.NoHttpResponseException;
 import org.apache.hc.core5.http.message.BasicClassicHttpRequest;
+import org.apache.hc.core5.http.message.BasicClassicHttpResponse;
 import org.apache.http.HttpRequest;
 import org.apache.http.HttpResponse;
 import org.apache.http.entity.ContentType;
@@ -42,13 +56,18 @@ import org.elasticsearch.test.ClusterServiceUtils;
 import org.elasticsearch.test.ESTestCase;
 import org.hamcrest.Matchers;
 
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Proxy;
 import java.net.SocketException;
 import java.net.SocketTimeoutException;
+import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 
 import javax.net.ssl.SSLException;
 
@@ -275,7 +294,7 @@ public class GoogleCloudStorageClientBuilderTests extends ESTestCase {
         var nonGet = new BasicClassicHttpRequest(Method.POST, "https://storage.googleapis.com/storage/v1/b/bucket/o/object?alt=media");
         assertFalse(GoogleCloudStorageClientBuilder.isMediaDownload(nonGet));
 
-        var emptyQuery = new BasicClassicHttpRequest(Method.POST, "https://storage.googleapis.com/storage/v1/b/bucket/o/object?");
+        var emptyQuery = new BasicClassicHttpRequest(Method.GET, "https://storage.googleapis.com/storage/v1/b/bucket/o/object?");
         assertFalse(GoogleCloudStorageClientBuilder.isMediaDownload(emptyQuery));
 
         var beginningAltMedia = new BasicClassicHttpRequest(
@@ -310,6 +329,230 @@ public class GoogleCloudStorageClientBuilderTests extends ESTestCase {
             "https://storage.googleapis.com/storage/v1/b/bucket/o/object?alt=mediaa"
         );
         assertFalse(GoogleCloudStorageClientBuilder.isMediaDownload(fakeAltMedia2));
+    }
+
+    public void testGetResponseLengthFromContentRange() {
+        int totalObjectSize = randomIntBetween(100, 10000);
+        assertEquals(100, GoogleCloudStorageClientBuilder.getResponseLengthFromContentRange("bytes 0-99/" + totalObjectSize));
+        assertEquals(-1, GoogleCloudStorageClientBuilder.getResponseLengthFromContentRange("hey"));
+        assertEquals(-1, GoogleCloudStorageClientBuilder.getResponseLengthFromContentRange("bytes */" + totalObjectSize));
+        assertEquals(-1, GoogleCloudStorageClientBuilder.getResponseLengthFromContentRange("bytes 99/" + totalObjectSize));
+        assertEquals(-1, GoogleCloudStorageClientBuilder.getResponseLengthFromContentRange("bytes /" + totalObjectSize));
+        assertEquals(-1, GoogleCloudStorageClientBuilder.getResponseLengthFromContentRange("bytes bb-cc/" + totalObjectSize));
+    }
+
+    public void testDiscardConnectionOnIncompleteResponseHandler() throws HttpException, IOException {
+        var sut = new GoogleCloudStorageClientBuilder.DiscardConnectionOnIncompleteResponseHandler();
+        var execRuntime = new RecordingExecRuntime();
+        var scope = new ExecChain.Scope(
+            "exchangeId",
+            new HttpRoute(new HttpHost("localhost", 2020)),
+            new BasicClassicHttpRequest(Method.GET, "/path"),
+            execRuntime,
+            new HttpClientContext()
+        );
+
+        var mediaRequest = new BasicClassicHttpRequest(Method.GET, "/path?alt=media");
+        var normalResponse = new BasicClassicHttpResponse(HttpStatus.SC_OK);
+        normalResponse.setEntity(new org.apache.hc.core5.http.io.entity.StringEntity("hello"));
+
+        var resultWithNoEntity = sut.execute(mediaRequest, scope, new DummyExecChain(new BasicClassicHttpResponse(HttpStatus.SC_OK)));
+        assertNull(resultWithNoEntity.getEntity());
+
+        var nonMediaRequest = new BasicClassicHttpRequest(Method.GET, "path");
+        var resultWithNonMediaRequest = sut.execute(nonMediaRequest, scope, new DummyExecChain(normalResponse));
+        assertTrue(resultWithNonMediaRequest.getEntity() instanceof org.apache.hc.core5.http.io.entity.StringEntity);
+
+        var failedResponse = new BasicClassicHttpResponse(HttpStatus.SC_BAD_REQUEST);
+        failedResponse.setEntity(new org.apache.hc.core5.http.io.entity.StringEntity("hello"));
+
+        var resultWithFailedResponse = sut.execute(mediaRequest, scope, new DummyExecChain(failedResponse));
+        assertTrue(resultWithFailedResponse.getEntity() instanceof org.apache.hc.core5.http.io.entity.StringEntity);
+
+        var resultWithOkResponse = sut.execute(mediaRequest, scope, new DummyExecChain(normalResponse));
+        assertTrue(resultWithOkResponse.getEntity() instanceof GoogleCloudStorageClientBuilder.DiscardOnIncompleteResponseEntity);
+
+        var normalPartialResponse = new BasicClassicHttpResponse(HttpStatus.SC_PARTIAL_CONTENT);
+        normalPartialResponse.setEntity(new org.apache.hc.core5.http.io.entity.StringEntity("hello"));
+
+        var resultWithPartialResponse = sut.execute(mediaRequest, scope, new DummyExecChain(normalPartialResponse));
+        assertTrue(resultWithPartialResponse.getEntity() instanceof GoogleCloudStorageClientBuilder.DiscardOnIncompleteResponseEntity);
+    }
+
+    private static class DummyExecChain implements ExecChain {
+        private final ClassicHttpResponse response;
+
+        private DummyExecChain(ClassicHttpResponse response) {
+            this.response = response;
+        }
+
+        @Override
+        public ClassicHttpResponse proceed(ClassicHttpRequest request, Scope scope) throws IOException, HttpException {
+            return response;
+        }
+    }
+
+    public void testDiscardOnIncompleteResponseEntity() throws IOException {
+        var entity = new TestHttpEntity();
+        var execRuntime = new RecordingExecRuntime();
+
+        var zeroLength = new GoogleCloudStorageClientBuilder.DiscardOnIncompleteResponseEntity(entity, 0, execRuntime);
+        zeroLength.close();
+        assertEquals(1, entity.closed);
+        assertEquals(0, execRuntime.discardedEndpoints);
+
+        var unreadEntityNonZeroLength = new GoogleCloudStorageClientBuilder.DiscardOnIncompleteResponseEntity(entity, 5, execRuntime);
+        unreadEntityNonZeroLength.close();
+        assertEquals(1, entity.closed);
+        assertEquals(1, execRuntime.discardedEndpoints);
+
+        entity.content = new ByteArrayInputStream(new byte[10]);
+        var fullyConsumedContent = new GoogleCloudStorageClientBuilder.DiscardOnIncompleteResponseEntity(entity, 5, execRuntime);
+        fullyConsumedContent.getContent().readAllBytes();
+        fullyConsumedContent.close();
+        assertEquals(2, entity.closed);
+        assertEquals(1, execRuntime.discardedEndpoints);
+
+        entity.content = new ByteArrayInputStream(new byte[10]);
+        var incompleteContent = new GoogleCloudStorageClientBuilder.DiscardOnIncompleteResponseEntity(entity, 5, execRuntime);
+        incompleteContent.getContent().read();
+        incompleteContent.close();
+        assertEquals(2, entity.closed);
+        assertEquals(2, execRuntime.discardedEndpoints);
+    }
+
+    private static class TestHttpEntity implements HttpEntity {
+        InputStream content = null;
+        long closed = 0;
+
+        @Override
+        public boolean isRepeatable() {
+            return false;
+        }
+
+        @Override
+        public InputStream getContent() throws UnsupportedOperationException {
+            return content;
+        }
+
+        @Override
+        public void writeTo(OutputStream outStream) throws IOException {
+
+        }
+
+        @Override
+        public boolean isStreaming() {
+            return false;
+        }
+
+        @Override
+        public Supplier<List<? extends Header>> getTrailers() {
+            return null;
+        }
+
+        @Override
+        public void close() throws IOException {
+            closed++;
+        }
+
+        @Override
+        public long getContentLength() {
+            return 0;
+        }
+
+        @Override
+        public String getContentType() {
+            return "";
+        }
+
+        @Override
+        public String getContentEncoding() {
+            return "";
+        }
+
+        @Override
+        public boolean isChunked() {
+            return false;
+        }
+
+        @Override
+        public Set<String> getTrailerNames() {
+            return Set.of();
+        }
+    }
+
+    private static class RecordingExecRuntime implements ExecRuntime {
+        long discardedEndpoints = 0;
+
+        @Override
+        public boolean isExecutionAborted() {
+            return false;
+        }
+
+        @Override
+        public boolean isEndpointAcquired() {
+            return false;
+        }
+
+        @Override
+        public void acquireEndpoint(String id, HttpRoute route, Object state, HttpClientContext context) {
+
+        }
+
+        @Override
+        public void releaseEndpoint() {
+
+        }
+
+        @Override
+        public void discardEndpoint() {
+            discardedEndpoints++;
+        }
+
+        @Override
+        public boolean isEndpointConnected() {
+            return false;
+        }
+
+        @Override
+        public void disconnectEndpoint() throws IOException {
+
+        }
+
+        @Override
+        public void connectEndpoint(HttpClientContext context) throws IOException {
+
+        }
+
+        @Override
+        public void upgradeTls(HttpClientContext context) throws IOException {
+
+        }
+
+        @Override
+        public ClassicHttpResponse execute(String id, ClassicHttpRequest request, HttpClientContext context) {
+            return null;
+        }
+
+        @Override
+        public boolean isConnectionReusable() {
+            return false;
+        }
+
+        @Override
+        public void markConnectionReusable(Object state, org.apache.hc.core5.util.TimeValue validityTime) {
+
+        }
+
+        @Override
+        public void markConnectionNonReusable() {
+
+        }
+
+        @Override
+        public ExecRuntime fork(CancellableDependency cancellableAware) {
+            return null;
+        }
     }
 
     /// Shape produced by `JsonResumableSessionPutTask` when a chunk PUT throws an `IOException`

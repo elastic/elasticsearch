@@ -71,11 +71,8 @@ public class BaseInternalPluginBuildPlugin implements Plugin<Project> {
                         // Derive qa sub-project paths from the filesystem, mirroring the inclusion rules of settings.gradle
                         // (directory containing build.gradle and no settings.gradle), to avoid cross-project access.
                         final var checkTaskProvider = proj.getTasks().named("check");
-                        File qaDir = new File(proj.getProjectDir(), "qa");
-                        if (isProjectDir(qaDir)) {
-                            for (String qaPath : qaDescendantPaths(proj.getPath() + ":qa", qaDir)) {
-                                checkTaskProvider.configure(task -> task.dependsOn(qaPath + ":check"));
-                            }
+                        for (String qaPath : qaProjectPaths(proj.getPath(), proj.getProjectDir())) {
+                            checkTaskProvider.configure(task -> task.dependsOn(qaPath + ":check"));
                         }
                     }
                 }
@@ -95,6 +92,14 @@ public class BaseInternalPluginBuildPlugin implements Plugin<Project> {
         if (isModule == false || isXPackModule) {
             addNoticeGeneration(project, extension);
         }
+    }
+
+    /**
+     * Returns the paths of all qa sub-projects below {@code projectDir/qa}, applying the inclusion rules of settings.gradle.
+     */
+    static List<String> qaProjectPaths(String projectPath, File projectDir) {
+        File qaDir = new File(projectDir, "qa");
+        return isProjectDir(qaDir) ? qaDescendantPaths(projectPath + ":qa", qaDir) : List.of();
     }
 
     private static boolean isProjectDir(File dir) {

@@ -299,7 +299,9 @@ public class SearchContextStats implements SearchStats {
         boolean mapped = false;
         for (SearchExecutionContext context : contexts) {
             if (context.isMappedField(field.string())) {
-                if (context.getFieldType(field.string()).isSearchable() == false) {
+                MappedFieldType fieldType = context.getFieldType(field.string());
+                // A runtime field under a nested path is computed from the parent document, so the child documents cannot run it.
+                if (fieldType instanceof AbstractScriptFieldType || fieldType.isSearchable() == false) {
                     return false;
                 }
                 mapped = true;
@@ -320,6 +322,20 @@ public class SearchContextStats implements SearchStats {
             if (fieldType != null
                 && (dataType(fieldType) != type
                     || fieldType instanceof KeywordFieldMapper.KeywordFieldType keyword && keyword.hasNormalizer())) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    @Override
+    public boolean nestedFieldIsSearchableAs(FieldName field, DataType type) {
+        if (nestedFieldIsSearchable(field) == false) {
+            return false;
+        }
+        for (SearchExecutionContext context : contexts) {
+            MappedFieldType fieldType = context.getFieldType(field.string());
+            if (fieldType != null && dataType(fieldType) != type) {
                 return false;
             }
         }
@@ -372,7 +388,7 @@ public class SearchContextStats implements SearchStats {
     }
 
     /** The type ES|QL reads a field of {@code fieldType} as. A key of a {@code flattened} field is a {@code keyword}. */
-    private static DataType dataType(MappedFieldType fieldType) {
+    public static DataType dataType(MappedFieldType fieldType) {
         if (fieldType instanceof FlattenedFieldMapper.KeyedFlattenedFieldType) {
             return DataType.KEYWORD;
         }

@@ -339,6 +339,20 @@ public final class CompositeIndexEventListener implements IndexEventListener {
     }
 
     @Override
+    public void onRecoveryCancellationRequested(IndexShard indexShard) {
+        for (IndexEventListener listener : listeners) {
+            try {
+                listener.onRecoveryCancellationRequested(indexShard);
+            } catch (Exception e) {
+                logger.warn(
+                    () -> format("[%s] on recovery cancellation requested listener [%s] failed", indexShard.shardId(), listener),
+                    e
+                );
+            }
+        }
+    }
+
+    @Override
     public void afterFilesRestoredFromRepository(IndexShard indexShard) {
         for (IndexEventListener listener : listeners) {
             try {

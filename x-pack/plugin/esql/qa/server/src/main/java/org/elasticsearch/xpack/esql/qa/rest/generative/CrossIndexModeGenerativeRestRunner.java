@@ -34,7 +34,9 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -102,7 +104,7 @@ public abstract class CrossIndexModeGenerativeRestRunner extends GenerativeRestT
      * but produce legitimately different results, or are too heavy for the generative suite.
      *
      * <p>Other historically excluded datasets (geo precision, text→keyword / short→long wildcard
-     * conflicts, COUNT-on-MV bugs, etc.) are covered by value-skipping, the determinism gate, or
+     * conflicts, COUNT-on-MV bugs, etc.) are covered by the determinism gate, or
      * automatic skip-on-cand-creation-failure — verified empirically with {@code -Dtests.iters=20+}
      * and a follow-up 100-iter run.
      */
@@ -117,6 +119,8 @@ public abstract class CrossIndexModeGenerativeRestRunner extends GenerativeRestT
         "many_numbers",
         // 240 000 documents in 40 000 time series, like many_numbers. See reasoning as above.
         "many_series",
+        // 240 000 documents in 2 000 time series, like many_numbers. See reasoning as above.
+        "few_series",
         // cartesian_shape cannot be stored via doc values for synthetic source, leaving the cand
         // index with 0 documents while ref has the full dataset.
         "cartesian_multipolygons"
@@ -140,9 +144,6 @@ public abstract class CrossIndexModeGenerativeRestRunner extends GenerativeRestT
         // Long-running queries on very large synthetic result sets may time out on the cand side
         // while completing on the ref side. Known performance difference, not a correctness bug.
         "milliseconds timeout on connection",
-        // semantic_text fields reject full-text match queries (qstr/MATCH) in columnar mode with
-        // "does not support match queries", while standard mode handles them. Known mode difference.
-        "does not support match queries",
         // DateExtract.resolveType incorrectly handles null field types (server-side bug). Produces
         // a 500 error on any shard that encounters a null-typed unmapped field in a date_extract()
         // expression. Affects both modes equally but can surface as partial results on one side
@@ -208,17 +209,10 @@ public abstract class CrossIndexModeGenerativeRestRunner extends GenerativeRestT
 
     /**
      * Returns the settings applied on top of each dataset's own settings when creating the
-     * candidate-side index. Default: {@code index.mode=columnar}, with batch indexing disabled.
-     *
-     * <p>Batch indexing is switched off because columnar indices enable it by default, and the ESCF batch path
-     * does not preserve the lexical form of floating-point numbers: a {@code keyword} sub-field of a {@code double}
-     * is built from the parsed double, so {@code -2.30} becomes {@code -2.3}. That is a known difference between the
-     * indexing paths, not a columnar storage bug, and it would fail every run at the first {@code FROM} over the
-     * employees datasets. See <a href="https://github.com/elastic/elasticsearch/issues/163555">#163555</a>. Remove
-     * the override once that issue is fixed.
+     * candidate-side index. Default: {@code index.mode=columnar}.
      */
     protected Settings candidateSettings() {
-        return Settings.builder().put("index.mode", "columnar").put("index.batch_indexing", false).build();
+        return Settings.builder().put("index.mode", "columnar").build();
     }
 
     // -----------------------------------------------------------------------------------------
@@ -844,25 +838,6 @@ public abstract class CrossIndexModeGenerativeRestRunner extends GenerativeRestT
     }
 
     /**
-     * Column types whose values are skipped in the row comparison.
-     *
-     * <ul>
-     *   <li>{@code geo_point}, {@code cartesian_point}: read from stored {@code _source} (standard
-     *       mode) versus synthetic source (columnar mode) can differ at the last displayed decimal
-     *       place due to Lucene's 32-bit integer encoding. Values that sit exactly on a rounding
-     *       boundary (e.g. {@code -171.75 → "-171.7"} vs {@code "-171.8"}) produce differences
-     *       that no fixed significant-figure rounding can reconcile without becoming too coarse to
-     *       catch real bugs.</li>
-     *   <li>{@code flattened}: object values contain nested arrays (e.g. {@code host.ip}) whose
-     *       element order differs between columnar mode (source-insertion order, via the array-order
-     *       block loader) and standard mode (ascending doc-values order). Skipping prevents
-     *       false-positive failures while schema divergence (missing or renamed column) is still
-     *       caught by the schema check.</li>
-     * </ul>
-     */
-    private static final Set<String> SKIP_VALUE_COLUMN_TYPES = Set.of("geo_point", "cartesian_point", "flattened");
-
-    /**
      * Column types backed by {@code SortedSetDocValues} in standard mode: ES|QL loads these via
      * an ordinality-based block loader that returns values in ascending sorted order and drops
      * duplicates. In columnar mode the array-order block loader is used instead, returning values
@@ -894,9 +869,8 @@ public abstract class CrossIndexModeGenerativeRestRunner extends GenerativeRestT
      * standard mode also deduplicates; cells of those types are additionally deduplicated here so
      * that e.g. columnar's {@code ["b","a","a"]} and standard's {@code ["a","b"]} compare equal.
      *
-     * <p>Columns whose type is in {@link #SKIP_VALUE_COLUMN_TYPES} are replaced by a constant
-     * placeholder so that inherent precision differences (stored vs synthetic source coordinate
-     * encoding) do not produce false-positive failures.
+     * <p>{@code flattened} cells are canonicalised by {@link #canonicalFlattened}. Point coordinates
+     * differ in the last decimals; {@link #rowsMatchWithinRoundingTolerance} absorbs that.
      */
     static List<String> toCanonical(List<List<Object>> rows, List<Column> schema) {
         return joinRows(toCanonicalCells(rows, schema));
@@ -910,12 +884,10 @@ public abstract class CrossIndexModeGenerativeRestRunner extends GenerativeRestT
             List<String> cells = new ArrayList<>(row.size());
             for (int i = 0; i < row.size(); i++) {
                 String colType = i < schema.size() ? schema.get(i).type() : null;
-                if (SKIP_VALUE_COLUMN_TYPES.contains(colType)) {
-                    cells.add("~");
-                    continue;
-                }
                 Object val = row.get(i);
-                if (val instanceof List) {
+                if ("flattened".equals(colType)) {
+                    cells.add(canonicalFlattened(val));
+                } else if (val instanceof List) {
                     List<String> strs = new ArrayList<>();
                     for (Object v : (List<Object>) val) {
                         strs.add(canonicalValue(v));
@@ -935,6 +907,49 @@ public abstract class CrossIndexModeGenerativeRestRunner extends GenerativeRestT
             result.add(cells);
         }
         return result;
+    }
+
+    /**
+     * Canonical form of a {@code flattened} value: keys sorted, and every array sorted and
+     * deduplicated, as flattened leaves are keywords (see {@link #SORTED_SET_BACKED_TYPES}). An array
+     * with one distinct value collapses to that value. Nulls are dropped, as standard mode drops them
+     * from arrays; a key left without any value is dropped too.
+     */
+    static String canonicalFlattened(Object val) {
+        String canonical = canonicalFlattenedOrNull(val);
+        return canonical == null ? canonicalValue(null) : canonical;
+    }
+
+    /** Returns {@code null} when {@code val} holds no non-null value. */
+    @SuppressWarnings("unchecked")
+    private static String canonicalFlattenedOrNull(Object val) {
+        if (val == null) {
+            return null;
+        }
+        if (val instanceof Map<?, ?> map) {
+            Map<String, String> sorted = new TreeMap<>();
+            for (Map.Entry<String, Object> e : ((Map<String, Object>) map).entrySet()) {
+                String canonical = canonicalFlattenedOrNull(e.getValue());
+                if (canonical != null) {
+                    sorted.put(e.getKey(), canonical);
+                }
+            }
+            return sorted.toString();
+        }
+        if (val instanceof List<?> list) {
+            List<String> distinct = list.stream()
+                .map(CrossIndexModeGenerativeRestRunner::canonicalFlattenedOrNull)
+                .filter(Objects::nonNull)
+                .sorted()
+                .distinct()
+                .toList();
+            if (distinct.isEmpty()) {
+                return null;
+            }
+            // Standard mode emits a scalar when one distinct value remains; columnar keeps the duplicate slots.
+            return distinct.size() == 1 ? distinct.get(0) : distinct.toString();
+        }
+        return canonicalValue(val);
     }
 
     private static List<String> joinRows(List<List<String>> cells) {

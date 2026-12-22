@@ -48,6 +48,7 @@ import org.elasticsearch.xcontent.XContentFactory;
 import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xpack.analytics.AnalyticsPlugin;
 import org.elasticsearch.xpack.analytics.aggregations.ExponentialHistogramAggregatorTestCase;
+import org.elasticsearch.xpack.core.exponentialhistogram.ExponentialHistogramEscfSchema;
 import org.elasticsearch.xpack.core.exponentialhistogram.fielddata.ExponentialHistogramValuesReader;
 import org.junit.AssumptionViolatedException;
 
@@ -523,6 +524,19 @@ public class ExponentialHistogramFieldMapperTests extends MapperTestCase {
                 "max field must be null if the histogram is empty, but got 42.0"
             )
         );
+    }
+
+    /** What {@link ExponentialHistogramEscfSchema.Writer} writes is a histogram for this mapper, wherever it was written to. */
+    public void testParseWhatTheEscfSchemaWrites() throws Exception {
+        DocumentMapper mapper = createDocumentMapper(fieldMapping(this::minimalMapping));
+        ExponentialHistogramEscfSchema.Writer writer = new ExponentialHistogramEscfSchema.Writer();
+        for (int i = 0; i < 20; i++) {
+            ExponentialHistogram histogram = ExponentialHistogramTestUtils.randomHistogram();
+            for (SourceToParse source : sourcesOfWrittenObject("field", sink -> writer.write(sink, histogram))) {
+                ParsedDocument doc = mapper.parse(source);
+                assertNotNull(doc.rootDoc().getField("field"));
+            }
+        }
     }
 
     public void testCannotBeUsedInMultifields() {

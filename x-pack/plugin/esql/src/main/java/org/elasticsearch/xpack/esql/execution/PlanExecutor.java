@@ -35,7 +35,9 @@ import org.elasticsearch.xpack.esql.analysis.PreAnalyzer;
 import org.elasticsearch.xpack.esql.analysis.Verifier;
 import org.elasticsearch.xpack.esql.common.Failures;
 import org.elasticsearch.xpack.esql.datasources.DataSourceModule;
+import org.elasticsearch.xpack.esql.datasources.DatasetListingService;
 import org.elasticsearch.xpack.esql.datasources.DatasetResolver;
+import org.elasticsearch.xpack.esql.datasources.DatasetWarmingService;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolver;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceSettings;
 import org.elasticsearch.xpack.esql.datasources.QueryFailureTelemetry;
@@ -96,6 +98,8 @@ public class PlanExecutor {
     private final IntSupplier maxListedObjects;
     @Nullable
     private final IntSupplier maxDirectoryListings;
+    @Nullable
+    private final DatasetWarmingService datasetWarmingService;
 
     public PlanExecutor(
         IndexResolver indexResolver,
@@ -163,6 +167,7 @@ public class PlanExecutor {
             maxDiscoveredFiles,
             maxGlobExpansion,
             maxListedObjects,
+            null,
             null
         );
     }
@@ -183,7 +188,8 @@ public class PlanExecutor {
         @Nullable IntSupplier maxDiscoveredFiles,
         @Nullable IntSupplier maxGlobExpansion,
         @Nullable IntSupplier maxListedObjects,
-        @Nullable IntSupplier maxDirectoryListings
+        @Nullable IntSupplier maxDirectoryListings,
+        @Nullable DatasetWarmingService datasetWarmingService
     ) {
         this.indexResolver = indexResolver;
         this.parser = parser;
@@ -203,6 +209,7 @@ public class PlanExecutor {
         this.maxGlobExpansion = maxGlobExpansion;
         this.maxListedObjects = maxListedObjects;
         this.maxDirectoryListings = maxDirectoryListings;
+        this.datasetWarmingService = datasetWarmingService;
     }
 
     /**
@@ -283,6 +290,7 @@ public class PlanExecutor {
         @Nullable IntSupplier maxListedObjects,
         @Nullable IntSupplier maxDirectoryListings
     ) {
+        DatasetListingService sharedListingService = dataSourceModule != null ? dataSourceModule.datasetListingService() : null;
         return new ExternalSourceResolver(
             externalSourceExecutor,
             dataSourceModule,
@@ -294,7 +302,8 @@ public class PlanExecutor {
             maxDiscoveredFiles,
             maxGlobExpansion,
             maxListedObjects,
-            maxDirectoryListings
+            maxDirectoryListings,
+            sharedListingService != null && sharedListingService.cacheService() == cacheService ? sharedListingService : null
         );
     }
 
@@ -381,7 +390,8 @@ public class PlanExecutor {
             indicesExpressionGrouper,
             services.projectResolver().getProjectMetadata(services.clusterService().state()),
             services.plannerSettings().get(),
-            services
+            services,
+            datasetWarmingService
         );
         ActionListener<Versioned<Result>> releasingListener = bindPlanningReservation(
             planningBreaker,
@@ -393,6 +403,7 @@ public class PlanExecutor {
 
         if (request.analyzeOnly() == false) {
             metrics.total(restOrigin);
+            metrics.incDirectClientTotal(restOrigin, request.directClient());
             var begin = System.nanoTime();
             executeListener = wrap(
                 x -> onQuerySuccess(request, releasingListener, x, planTelemetry, services.usageService(), executionInfo, begin, client),
@@ -493,6 +504,7 @@ public class PlanExecutor {
         // them would alter dashboards outside the datasource telemetry. The external-source metrics split by client from the
         // X-elastic-product-origin header with their own labels (see clientOf), so the two families can differ for the same query.
         metrics.failed(restOrigin);
+        metrics.incDirectClientFailed(restOrigin, request.directClient());
         metrics.incSourceCommandFailed(planTelemetry.sourceCommand());
         planTelemetryManager.publish(planTelemetry, false);
         recordQuery(request, planTelemetry, executionInfo, outcomeOf(ex));

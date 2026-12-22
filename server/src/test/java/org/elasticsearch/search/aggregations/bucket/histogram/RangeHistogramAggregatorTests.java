@@ -19,6 +19,7 @@ import org.apache.lucene.tests.index.RandomIndexWriter;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.network.InetAddresses;
 import org.elasticsearch.core.CheckedConsumer;
+import org.elasticsearch.index.mapper.IndexType;
 import org.elasticsearch.index.mapper.RangeFieldMapper;
 import org.elasticsearch.index.mapper.RangeType;
 import org.elasticsearch.search.aggregations.AggregationBuilder;
@@ -29,8 +30,11 @@ import org.elasticsearch.search.aggregations.metrics.MinAggregationBuilder;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.function.Consumer;
 
 import static org.hamcrest.Matchers.equalTo;
@@ -261,6 +265,125 @@ public class RangeHistogramAggregatorTests extends AggregatorTestCase {
             }
         }
 
+    }
+
+    /** Strict columnar indices store the ranges in source order with duplicates, and each bucket still counts the document once. */
+    public void testMultipleRangesInSourceOrder() throws Exception {
+        RangeType rangeType = randomFrom(RangeType.LONG, RangeType.INTEGER, RangeType.DOUBLE, RangeType.FLOAT);
+        try (Directory dir = newDirectory(); RandomIndexWriter w = new RandomIndexWriter(random(), dir)) {
+            Document doc = new Document();
+            BytesRef encodedRange = rangeType.encodeRangesInOrder(
+                List.of(
+                    sourceOrderRange(rangeType, 22, 29), // bucket 20, 25
+                    sourceOrderRange(rangeType, 4, 13), // bucket 0, 5, 10
+                    sourceOrderRange(rangeType, 22, 29), // bucket 20, 25
+                    sourceOrderRange(rangeType, -3, 4), // bucket -5, 0
+                    sourceOrderRange(rangeType, 4, 13) // bucket 0, 5, 10
+                )
+            );
+            doc.add(new BinaryDocValuesField("field", encodedRange));
+            w.addDocument(doc);
+
+            HistogramAggregationBuilder aggBuilder = new HistogramAggregationBuilder("my_agg").field("field").interval(5);
+
+            try (IndexReader reader = w.getReader()) {
+                InternalHistogram histogram = searchAndReduce(reader, new AggTestConfig(aggBuilder, columnarRangeField(rangeType)));
+                assertEquals(
+                    List.of(-5d, 0d, 5d, 10d, 15d, 20d, 25d),
+                    histogram.getBuckets().stream().map(InternalHistogram.Bucket::getKey).toList()
+                );
+                assertEquals(
+                    List.of(1L, 1L, 1L, 1L, 0L, 1L, 1L),
+                    histogram.getBuckets().stream().map(InternalHistogram.Bucket::getDocCount).toList()
+                );
+            }
+        }
+    }
+
+    /**
+     * Documents whose ranges are stored in source order, shuffled, duplicated, overlapping and nested, each count once in every bucket
+     * one of their ranges reaches. The expected buckets are computed per document from the ranges themselves.
+     */
+    public void testRandomRangesInSourceOrder() throws Exception {
+        RangeType rangeType = randomFrom(RangeType.LONG, RangeType.INTEGER, RangeType.DOUBLE, RangeType.FLOAT);
+        int interval = randomIntBetween(1, 10);
+        Map<Double, Long> expected = new TreeMap<>();
+        try (Directory dir = newDirectory(); RandomIndexWriter w = new RandomIndexWriter(random(), dir)) {
+            int numDocs = randomIntBetween(1, 20);
+            for (int d = 0; d < numDocs; d++) {
+                List<RangeFieldMapper.Range> ranges = new ArrayList<>();
+                Set<Double> keys = new HashSet<>();
+                int numRanges = randomIntBetween(1, 8);
+                for (int r = 0; r < numRanges; r++) {
+                    int from = randomIntBetween(-50, 50);
+                    int to = randomIntBetween(from, 60);
+                    RangeFieldMapper.Range range = sourceOrderRange(rangeType, from, to);
+                    ranges.add(range);
+                    if (randomBoolean()) {
+                        ranges.add(range);
+                    }
+                    for (long key = Math.floorDiv(from, interval); key <= Math.floorDiv(to, interval); key++) {
+                        keys.add((double) key * interval);
+                    }
+                }
+                Collections.shuffle(ranges, random());
+                w.addDocument(List.of(new BinaryDocValuesField("field", rangeType.encodeRangesInOrder(ranges))));
+                for (double key : keys) {
+                    expected.merge(key, 1L, Long::sum);
+                }
+            }
+
+            HistogramAggregationBuilder aggBuilder = new HistogramAggregationBuilder("my_agg").field("field")
+                .interval(interval)
+                .minDocCount(1);
+            try (IndexReader reader = w.getReader()) {
+                InternalHistogram histogram = searchAndReduce(reader, new AggTestConfig(aggBuilder, columnarRangeField(rangeType)));
+                Map<Double, Long> actual = new TreeMap<>();
+                for (InternalHistogram.Bucket bucket : histogram.getBuckets()) {
+                    actual.put((Double) bucket.getKey(), bucket.getDocCount());
+                }
+                assertEquals(expected, actual);
+            }
+        }
+    }
+
+    /** A range above the upper hard bound, stored before the ranges inside the bounds, leaves their buckets counted. */
+    public void testHardBoundsInSourceOrder() throws Exception {
+        RangeType rangeType = randomFrom(RangeType.LONG, RangeType.INTEGER, RangeType.DOUBLE, RangeType.FLOAT);
+        try (Directory dir = newDirectory(); RandomIndexWriter w = new RandomIndexWriter(random(), dir)) {
+            BytesRef encodedRange = rangeType.encodeRangesInOrder(
+                List.of(
+                    sourceOrderRange(rangeType, 100, 120), // above the bounds
+                    sourceOrderRange(rangeType, 4, 13), // bucket 0, 5, 10
+                    sourceOrderRange(rangeType, -3, 4) // bucket 0, from the lower bound
+                )
+            );
+            w.addDocument(List.of(new BinaryDocValuesField("field", encodedRange)));
+
+            HistogramAggregationBuilder aggBuilder = new HistogramAggregationBuilder("my_agg").field("field")
+                .interval(5)
+                .hardBounds(new DoubleBounds(0d, 30d));
+            try (IndexReader reader = w.getReader()) {
+                InternalHistogram histogram = searchAndReduce(reader, new AggTestConfig(aggBuilder, columnarRangeField(rangeType)));
+                assertEquals(List.of(0d, 5d, 10d), histogram.getBuckets().stream().map(InternalHistogram.Bucket::getKey).toList());
+                assertEquals(List.of(1L, 1L, 1L), histogram.getBuckets().stream().map(InternalHistogram.Bucket::getDocCount).toList());
+            }
+        }
+    }
+
+    /** A field of a strict columnar index, whose doc values hold each document's ranges in source order. */
+    private static RangeFieldMapper.RangeFieldType columnarRangeField(RangeType rangeType) {
+        return new RangeFieldMapper.RangeFieldType("field", rangeType, IndexType.points(true, true), false, false, true, Map.of());
+    }
+
+    private static RangeFieldMapper.Range sourceOrderRange(RangeType rangeType, int from, int to) {
+        return switch (rangeType) {
+            case LONG -> new RangeFieldMapper.Range(rangeType, (long) from, (long) to, true, true);
+            case INTEGER -> new RangeFieldMapper.Range(rangeType, from, to, true, true);
+            case DOUBLE -> new RangeFieldMapper.Range(rangeType, (double) from, (double) to, true, true);
+            case FLOAT -> new RangeFieldMapper.Range(rangeType, (float) from, (float) to, true, true);
+            default -> throw new AssertionError("unexpected range type [" + rangeType + "]");
+        };
     }
 
     public void testMultipleRangesLotsOfOverlap() throws Exception {

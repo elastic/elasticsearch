@@ -1,0 +1,5 @@
+area: Reindex
+issues: []
+pr: 170295
+summary: Preserve external versioning for scripted deletes during reindex
+type: bug

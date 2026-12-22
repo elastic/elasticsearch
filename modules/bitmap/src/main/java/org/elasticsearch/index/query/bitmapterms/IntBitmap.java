@@ -11,6 +11,8 @@ package org.elasticsearch.index.query.bitmapterms;
 
 import org.apache.lucene.util.NumericUtils;
 import org.apache.lucene.util.RamUsageEstimator;
+import org.roaringbitmap.ArrayContainer;
+import org.roaringbitmap.ContainerPointer;
 import org.roaringbitmap.PeekableIntIterator;
 import org.roaringbitmap.RoaringBitmap;
 
@@ -29,8 +31,17 @@ public final class IntBitmap implements BitmapValues {
 
     private static final long SHALLOW_SIZE = RamUsageEstimator.shallowSizeOfInstance(IntBitmap.class);
 
+    /**
+     * Heap that each container takes beyond what {@link RoaringBitmap#getLongSizeInBytes()} reports, which is close to the
+     * serialized size: the container object, the header of its array, and its slots in the bitmap's key and container arrays.
+     * A sparse bitmap has about one container per value, so without this its size would be underestimated several times over.
+     */
+    static final long CONTAINER_OVERHEAD = RamUsageEstimator.shallowSizeOfInstance(ArrayContainer.class)
+        + RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + Character.BYTES + RamUsageEstimator.NUM_BYTES_OBJECT_REF;
+
     private final RoaringBitmap bitmap;
     private final long cardinality;
+    private final long ramBytesUsed;
 
     IntBitmap(RoaringBitmap bitmap) {
         this.bitmap = bitmap;
@@ -38,6 +49,19 @@ public final class IntBitmap implements BitmapValues {
         // container, and every run within a run container, while the queries ask for it once per
         // segment to size their cost estimate.
         this.cardinality = bitmap.getLongCardinality();
+        this.ramBytesUsed = SHALLOW_SIZE + ramBytesUsed(bitmap);
+    }
+
+    /**
+     * Estimates the heap that {@code bitmap} takes, including the per-container overhead that
+     * {@link RoaringBitmap#getLongSizeInBytes()} leaves out. Walks the containers, not the values.
+     */
+    static long ramBytesUsed(RoaringBitmap bitmap) {
+        long containers = 0;
+        for (ContainerPointer pointer = bitmap.getContainerPointer(); pointer.getContainer() != null; pointer.advance()) {
+            containers++;
+        }
+        return RamUsageEstimator.shallowSizeOf(bitmap) + bitmap.getLongSizeInBytes() + containers * CONTAINER_OVERHEAD;
     }
 
     /**
@@ -172,7 +196,7 @@ public final class IntBitmap implements BitmapValues {
 
     @Override
     public long ramBytesUsed() {
-        return SHALLOW_SIZE + bitmap.getLongSizeInBytes();
+        return ramBytesUsed;
     }
 
     @Override

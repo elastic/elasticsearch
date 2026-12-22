@@ -75,6 +75,7 @@ import org.elasticsearch.repositories.ShardGeneration;
 import org.elasticsearch.repositories.ShardSnapshotResult;
 import org.elasticsearch.repositories.SnapshotShardContext;
 import org.elasticsearch.repositories.blobstore.BlobStoreRepository;
+import org.elasticsearch.repositories.blobstore.BlobStoreRepository.RepositoryDataPublicationHandler;
 import org.elasticsearch.tasks.TaskManager;
 import org.elasticsearch.telemetry.metric.LongWithAttributes;
 import org.elasticsearch.telemetry.metric.MeterRegistry;
@@ -323,6 +324,7 @@ public class SnapshotDeletionStartBatcherTests extends ESTestCase {
             Set<SnapshotId> snapshotIds,
             long repositoryDataGeneration,
             IndexVersion minimumNodeVersion,
+            RepositoryDataPublicationHandler repositoryDataPublicationHandler,
             ActionListener<RepositoryData> repositoryDataUpdateListener,
             Runnable onCompletion
         ) {
@@ -346,7 +348,7 @@ public class SnapshotDeletionStartBatcherTests extends ESTestCase {
 
         @Override
         public boolean isReadOnly() {
-            throw new AssertionError("should not be called");
+            return RepositoriesService.isReadOnly(metadata.settings());
         }
 
         @Override
@@ -1250,7 +1252,7 @@ public class SnapshotDeletionStartBatcherTests extends ESTestCase {
         assertTrue(deleteAllFuture.isSuccess());
     }
 
-    public void testPermitsNoOpDeleteOnReadOnlyRepository() {
+    public void testRejectsNoOpDeleteOnReadOnlyRepository() {
         updateClusterState(currentState -> {
             final var projectMetadata = currentState.projectState(ProjectId.DEFAULT).metadata();
             final var oldRepoMetadata = RepositoriesMetadata.get(projectMetadata).repository(repoName);
@@ -1269,7 +1271,8 @@ public class SnapshotDeletionStartBatcherTests extends ESTestCase {
 
         deterministicTaskQueue.runAllTasksInTimeOrder();
 
-        assertTrue(deleteFuture.isSuccess());
+        final var failure = asInstanceOf(IllegalArgumentException.class, safeAwaitFailure(deleteFuture));
+        assertEquals("[" + repoName + "] repository is readonly", failure.getMessage());
         assertTrue(snapshotEndNotifications.isEmpty());
         assertTrue(snapshotAbortNotifications.isEmpty());
         assertTrue(startedDeletions.isEmpty());

@@ -1,7 +1,7 @@
 {
   "indices.disk_usage": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-disk-usage",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-disk-usage",
       "description": "Analyze the index disk usage"
     },
     "stability": "experimental",

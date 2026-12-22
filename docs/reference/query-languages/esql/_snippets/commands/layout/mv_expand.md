@@ -1,8 +1,3 @@
-```yaml {applies_to}
-stack: preview 9.0-9.3, ga 9.4+
-serverless: ga
-```
-
 The `MV_EXPAND` processing command expands multivalued columns into one row per
 value, duplicating other columns.
 

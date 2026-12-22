@@ -16,6 +16,7 @@ import org.elasticsearch.action.support.WriteRequest;
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
+import org.elasticsearch.compute.operator.OperatorStatus;
 import org.elasticsearch.index.query.BoolQueryBuilder;
 import org.elasticsearch.index.query.ExistsQueryBuilder;
 import org.elasticsearch.index.query.MatchAllQueryBuilder;
@@ -25,8 +26,13 @@ import org.elasticsearch.index.query.TermQueryBuilder;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.test.FailingFieldPlugin;
+import org.elasticsearch.test.XContentTestUtils;
+import org.elasticsearch.test.xcontent.JsonSchemaTestValidator;
 import org.elasticsearch.transport.RemoteClusterAware;
 import org.elasticsearch.transport.TransportService;
+import org.elasticsearch.xcontent.XContentParser;
+import org.elasticsearch.xcontent.XContentParserConfiguration;
+import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xpack.eql.action.EqlSearchAction;
 import org.elasticsearch.xpack.eql.action.EqlSearchRequest;
 import org.elasticsearch.xpack.eql.action.EqlSearchResponse;
@@ -37,8 +43,11 @@ import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo;
 import org.elasticsearch.xpack.esql.action.EsqlQueryAction;
 import org.elasticsearch.xpack.esql.action.EsqlQueryRequest;
 import org.elasticsearch.xpack.esql.action.EsqlQueryResponse;
+import org.elasticsearch.xpack.esql.eql.EqlSourceOperatorStatus;
 import org.junit.Before;
 
+import java.io.IOException;
+import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
@@ -182,14 +191,14 @@ public class EqlCommandIT extends AbstractEsqlIntegTestCase {
         try (EsqlQueryResponse resp = run(query)) {
             assertColumnNames(
                 resp.columns(),
-                List.of("_sequence", "_sequence_stage", "join_keys", "@timestamp", "event.category", "process.name", "process.pid")
+                List.of("_sequence", "_sequence_stage", "_join_keys", "@timestamp", "event.category", "process.name", "process.pid")
             );
             assertColumnTypes(resp.columns(), List.of("long", "integer", "keyword", "date", "keyword", "keyword", "long"));
 
             List<List<Object>> rows = getValuesList(resp);
             assertThat(rows, hasSize(2)); // one sequence, two events (process then network), unnested
 
-            // Row 0: the process event (stage 0). join_keys is the pid the sequence matched on.
+            // Row 0: the process event (stage 0). _join_keys is the pid the sequence matched on.
             assertEquals(0L, rows.get(0).get(0));
             assertEquals(0, rows.get(0).get(1));
             assertEquals("100", Objects.toString(rows.get(0).get(2)));
@@ -202,6 +211,134 @@ public class EqlCommandIT extends AbstractEsqlIntegTestCase {
             assertEquals(1, rows.get(1).get(1));
             assertEquals("network", Objects.toString(rows.get(1).get(4)));
             assertNull(rows.get(1).get(5));
+        }
+    }
+
+    public void testProfileShowsTheEqlSourceOperator() {
+        String query = "EQL " + INDEX + " \"sequence by process.pid [process where true] [network where true]\" | KEEP process.name";
+        try (EsqlQueryResponse resp = run(syncEsqlQueryRequest(query).profile(true))) {
+            List<OperatorStatus> eqlSources = resp.profile()
+                .drivers()
+                .stream()
+                .flatMap(driver -> driver.operators().stream())
+                .filter(operator -> operator.operator().equals("EqlSourceOperator[mode=SEQUENCE, indices=" + INDEX + "]"))
+                .toList();
+            assertThat(eqlSources, hasSize(1));
+            OperatorStatus eqlSource = eqlSources.getFirst();
+            EqlSourceOperatorStatus status = (EqlSourceOperatorStatus) eqlSource.status();
+            assertThat(status.mode(), equalTo("sequence"));
+            assertThat(status.indices(), equalTo(List.of(INDEX)));
+            assertThat(status.size(), equalTo(10));
+            assertTrue(status.fieldCapsReused());
+            assertThat(status.search().matches(), equalTo(1L));
+            assertFalse(status.search().timedOut());
+            assertThat(status.search().shardFailures(), equalTo(0));
+            assertThat(status.pagesEmitted(), equalTo(1));
+            assertThat(status.rowsEmitted(), equalTo(2L));
+            long rowsOfTheOtherOperators = resp.profile()
+                .drivers()
+                .stream()
+                .flatMap(driver -> driver.operators().stream())
+                .filter(operator -> operator != eqlSource)
+                .mapToLong(OperatorStatus::rowsEmitted)
+                .sum();
+            assertThat(resp.rowsEmitted(), equalTo(rowsOfTheOtherOperators + 2));
+        }
+    }
+
+    public void testProfileCountsEveryEqlPage() {
+        QueryPragmas onePerPage = new QueryPragmas(Settings.builder().put(QueryPragmas.PAGE_SIZE.getKey(), 1).build());
+        String query = "EQL " + INDEX + " \"sequence by process.pid [process where true] [network where true]\"";
+        try (EsqlQueryResponse resp = run(syncEsqlQueryRequest(query).profile(true).pragmas(onePerPage))) {
+            List<EqlSourceOperatorStatus> statuses = eqlSourceStatuses(resp);
+            assertThat(statuses, hasSize(1));
+            EqlSourceOperatorStatus status = statuses.getFirst();
+            assertThat(status.search().matches(), equalTo(1L));
+            assertThat(status.pagesEmitted(), equalTo(2));
+            assertThat(status.rowsEmitted(), equalTo(2L));
+        }
+    }
+
+    public void testProfileCountsTheShardsTheEqlSearchLost() {
+        setupFailingShardIndices();
+        try (EsqlQueryResponse resp = run(syncEsqlQueryRequest(partialQuery(PARTIAL_EVENT)).allowPartialResults(true).profile(true))) {
+            List<EqlSourceOperatorStatus> statuses = eqlSourceStatuses(resp);
+            assertThat(statuses, hasSize(1));
+            EqlSourceOperatorStatus status = statuses.getFirst();
+            assertThat(status.indices(), equalTo(List.of(PARTIAL_PATTERN)));
+            assertThat(status.search().matches(), equalTo(1L));
+            assertFalse(status.search().timedOut());
+            assertThat(status.search().shardFailures(), equalTo(1));
+            assertThat(status.rowsEmitted(), equalTo(1L));
+        }
+    }
+
+    public void testProfileShowsEachEqlSourceOfAUnion() {
+        String query = "FROM (EQL "
+            + INDEX
+            + " \"process where true\" WITH {\"size\": 5} | KEEP process.name), (EQL "
+            + INDEX
+            + " \"sequence by process.pid [process where true] [network where true]\" | KEEP process.name)";
+        try (EsqlQueryResponse resp = run(syncEsqlQueryRequest(query).profile(true))) {
+            Map<String, EqlSourceOperatorStatus> byMode = eqlSourceStatuses(resp).stream()
+                .collect(Collectors.toMap(EqlSourceOperatorStatus::mode, status -> status));
+            assertThat(byMode.keySet(), containsInAnyOrder("event", "sequence"));
+            assertThat(byMode.values().stream().map(EqlSourceOperatorStatus::fieldCapsReused).toList(), everyItem(equalTo(true)));
+
+            EqlSourceOperatorStatus event = byMode.get("event");
+            assertThat(event.size(), equalTo(5));
+            assertThat(event.search().matches(), equalTo(2L));
+            assertThat(event.rowsEmitted(), equalTo(2L));
+
+            EqlSourceOperatorStatus sequence = byMode.get("sequence");
+            assertThat(sequence.size(), equalTo(10));
+            assertThat(sequence.search().matches(), equalTo(1L));
+            assertThat(sequence.rowsEmitted(), equalTo(2L));
+        }
+    }
+
+    public void testEqlProfileMatchesThePublishedSchema() throws IOException {
+        String query = "EQL " + INDEX + " \"sequence by process.pid [process where true] [network where true]\" | KEEP process.name";
+        try (EsqlQueryResponse resp = run(syncEsqlQueryRequest(query).profile(true))) {
+            assertThat(eqlSourceStatuses(resp), hasSize(1));
+            Object profile = XContentTestUtils.convertToMap(resp).get("profile");
+            Map<String, Object> schema;
+            try (InputStream in = EqlCommandIT.class.getResourceAsStream("/esql_profile.schema.json")) {
+                assertNotNull("missing [/esql_profile.schema.json] on the test classpath", in);
+                try (XContentParser parser = XContentType.JSON.xContent().createParser(XContentParserConfiguration.EMPTY, in)) {
+                    schema = parser.map();
+                }
+            }
+            @SuppressWarnings("unchecked")
+            Map<String, Object> renderedProfile = (Map<String, Object>) profile;
+            List<String> errors = JsonSchemaTestValidator.draft7(schema)
+                .validate(XContentTestUtils.convertToXContent(renderedProfile, XContentType.JSON));
+            assertEquals(
+                "The EQL profile does not match the published schema. Update its PROFILE_SCHEMA and regenerate "
+                    + "the schema with ./gradlew :x-pack:plugin:esql:profile-schema:updateProfileSchema",
+                List.of(),
+                errors
+            );
+        }
+    }
+
+    public void testRowsConvertedOneRowPerPageMatchTheDefaultPages() {
+        QueryPragmas onePerPage = new QueryPragmas(Settings.builder().put(QueryPragmas.PAGE_SIZE.getKey(), 1).build());
+        String sequence = "\"sequence by process.pid [process where true] [network where true]\"";
+        for (String query : List.of(
+            "EQL " + INDEX + " \"any where true\"",
+            "EQL " + INDEX + " " + sequence,
+            "EQL " + INDEX + " " + sequence + " | LIMIT 1",
+            "EQL " + INDEX + " \"sample by process.pid [process where true] [network where true]\""
+        )) {
+            List<List<Object>> expected;
+            try (EsqlQueryResponse resp = run(syncEsqlQueryRequest(query))) {
+                expected = getValuesList(resp);
+            }
+            assertThat(query, expected, not(empty()));
+            try (EsqlQueryResponse resp = run(syncEsqlQueryRequest(query).pragmas(onePerPage))) {
+                assertThat(query, getValuesList(resp), equalTo(expected));
+            }
         }
     }
 
@@ -748,6 +885,17 @@ public class EqlCommandIT extends AbstractEsqlIntegTestCase {
         assertThat(cluster.getSuccessfulShards(), equalTo(successful));
         assertThat(cluster.getSkippedShards(), equalTo(skipped));
         assertThat(cluster.getFailedShards(), equalTo(failed));
+    }
+
+    private static List<EqlSourceOperatorStatus> eqlSourceStatuses(EsqlQueryResponse resp) {
+        return resp.profile()
+            .drivers()
+            .stream()
+            .flatMap(driver -> driver.operators().stream())
+            .map(OperatorStatus::status)
+            .filter(EqlSourceOperatorStatus.class::isInstance)
+            .map(EqlSourceOperatorStatus.class::cast)
+            .toList();
     }
 
     private static List<String> ids(CapturedQuery result) {

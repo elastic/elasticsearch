@@ -32,6 +32,8 @@ import org.hamcrest.MatcherAssert;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -99,6 +101,71 @@ public class CompoundAnalysisTests extends ESTestCase {
             List<String> terms = analyze(settings, "hyphenationDecompoundingAnalyzerNoOverlappingMatches", "kaffeemaschine fussballpumpe");
             MatcherAssert.assertThat(terms, hasItems("kaffeemaschine", "kaffee", "maschine", "fussballpumpe", "fussball", "pumpe"));
         }
+    }
+
+    public void testHyphenationPatternsPathRejectsPemBlock() throws IOException {
+        Path home = createTempDir();
+        Path pem = home.resolve("config").resolve("node.pem");
+        Files.createDirectories(pem.getParent());
+        Files.write(
+            pem,
+            List.of(
+                "Bag Attributes",
+                "-----BEGIN PRIVATE KEY-----",
+                "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7",
+                "-----END PRIVATE KEY-----"
+            ),
+            StandardCharsets.UTF_8
+        );
+        IllegalArgumentException ex = expectThrows(IllegalArgumentException.class, () -> hyphenationFactory(home, "node.pem"));
+        assertEquals("Exception while reading hyphenation_patterns_path.", ex.getMessage());
+        assertEquals(
+            "Refusing to read file hyphenation_patterns_path: " + pem + " because it is not a valid analysis resource",
+            ex.getCause().getMessage()
+        );
+        assertNull(ex.getCause().getCause());
+    }
+
+    /**
+     * Hyphenation patterns are XML that may declare an encoding other than UTF-8, so validating their content must not refuse a
+     * file that does not decode as UTF-8.
+     */
+    public void testHyphenationPatternsInLatin1AreAccepted() throws IOException {
+        Path home = createTempDir();
+        Path patterns = home.resolve("config").resolve("latin1.xml");
+        Files.createDirectories(patterns.getParent());
+        String xml = """
+            <?xml version="1.0" encoding="iso-8859-1"?>
+            <hyphenation-info>
+            <hyphen-char value="-"/>
+            <hyphen-min before="2" after="2"/>
+            <classes>
+            aA
+            \u00fc\u00dc
+            </classes>
+            <patterns>
+            a1\u00fc
+            </patterns>
+            </hyphenation-info>
+            """;
+        Files.write(patterns, xml.getBytes(StandardCharsets.ISO_8859_1));
+        expectThrows(CharacterCodingException.class, () -> Files.readAllLines(patterns, StandardCharsets.UTF_8));
+        assertNotNull(hyphenationFactory(home, "latin1.xml"));
+    }
+
+    private static HyphenationCompoundWordTokenFilterFactory hyphenationFactory(Path home, String patternsPath) {
+        Settings nodeSettings = Settings.builder().put(Environment.PATH_HOME_SETTING.getKey(), home).build();
+        Settings indexSettings = Settings.builder().put(IndexMetadata.SETTING_VERSION_CREATED, IndexVersion.current()).build();
+        Settings filterSettings = Settings.builder()
+            .put("hyphenation_patterns_path", patternsPath)
+            .putList("word_list", "kaffee", "maschine")
+            .build();
+        return new HyphenationCompoundWordTokenFilterFactory(
+            IndexSettingsModule.newIndexSettings("test", indexSettings),
+            TestEnvironment.newEnvironment(nodeSettings),
+            "hyphenation",
+            filterSettings
+        );
     }
 
     private List<String> analyze(Settings settings, String analyzerName, String text) throws IOException {

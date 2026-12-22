@@ -8,6 +8,8 @@
 package org.elasticsearch.xpack.esql.action;
 
 import org.elasticsearch.ElasticsearchTimeoutException;
+import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.common.util.CollectionUtils;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.plugins.Plugin;
@@ -26,17 +28,7 @@ public class IntoAsyncIT extends IntoIT {
 
     @Override
     public EsqlQueryResponse run(EsqlQueryRequest original, TimeValue timeout) {
-        EsqlQueryRequest request = EsqlQueryRequest.asyncEsqlQueryRequest(original.query());
-        request.pragmas(original.pragmas());
-        request.acceptedPragmaRisks(true);
-        request.profile(original.profile());
-        if (original.allowPartialResults() != null) {
-            request.allowPartialResults(original.allowPartialResults());
-        }
-        // So short that the write usually outlives it, and the result has to be asked for
-        request.waitForCompletionTimeout(TimeValue.timeValueNanos(1));
-        request.keepOnCompletion(false);
-        EsqlQueryResponse response = super.run(request, timeout);
+        EsqlQueryResponse response = super.run(async(original), timeout);
         if (response.asyncExecutionId().isEmpty() || response.isRunning() == false) {
             return response;
         }
@@ -48,5 +40,34 @@ public class IntoAsyncIT extends IntoIT {
         } catch (ElasticsearchTimeoutException e) {
             throw new AssertionError("timeout", e);
         }
+    }
+
+    /** The warnings of a query that was still running when it was started are those of the request that asks for its result. */
+    @Override
+    protected void execute(Client client, EsqlQueryRequest original, ActionListener<EsqlQueryResponse> listener) {
+        client.execute(EsqlQueryAction.INSTANCE, async(original), listener.delegateFailureAndWrap((l, response) -> {
+            if (response.asyncExecutionId().isEmpty() || response.isRunning() == false) {
+                l.onResponse(response);
+                return;
+            }
+            GetAsyncResultRequest get = new GetAsyncResultRequest(response.asyncExecutionId().get()).setWaitForCompletionTimeout(
+                TimeValue.timeValueSeconds(30)
+            );
+            client.execute(EsqlAsyncGetResultAction.INSTANCE, get, l);
+        }));
+    }
+
+    private static EsqlQueryRequest async(EsqlQueryRequest original) {
+        EsqlQueryRequest request = EsqlQueryRequest.asyncEsqlQueryRequest(original.query());
+        request.pragmas(original.pragmas());
+        request.acceptedPragmaRisks(true);
+        request.profile(original.profile());
+        if (original.allowPartialResults() != null) {
+            request.allowPartialResults(original.allowPartialResults());
+        }
+        // So short that the write usually outlives it, and the result has to be asked for
+        request.waitForCompletionTimeout(TimeValue.timeValueNanos(1));
+        request.keepOnCompletion(false);
+        return request;
     }
 }

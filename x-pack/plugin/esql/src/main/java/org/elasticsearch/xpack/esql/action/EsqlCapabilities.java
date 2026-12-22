@@ -3220,7 +3220,7 @@ public class EsqlCapabilities {
          * _id, _source}). Adds the requested provenance columns, pulled from the EQL response envelope. Snapshot-only,
          * gated together with {@link #EQL_COMMAND}.
          */
-        EQL_COMMAND_METADATA(Build.current().isSnapshot()),
+        EQL_COMMAND_METADATA(EQL_COMMAND.isEnabled()),
 
         /**
          * The EQL source command honours {@code SET unmapped_fields} (NULLIFY / LOAD) for fields referenced by
@@ -3229,7 +3229,7 @@ public class EsqlCapabilities {
          * {@code PotentiallyUnmappedKeywordEsField} regardless of the setting), matching {@code FROM}. Snapshot-only,
          * gated together with {@link #EQL_COMMAND}.
          */
-        EQL_COMMAND_UNMAPPED_FIELDS(Build.current().isSnapshot()),
+        EQL_COMMAND_UNMAPPED_FIELDS(EQL_COMMAND.isEnabled()),
 
         /**
          * The EQL source command is legal as a subquery source: {@code FROM (EQL idx "..." | ...)} and
@@ -3243,34 +3243,34 @@ public class EsqlCapabilities {
          * ({@code EQL ... | FORK (...) (...)}) and as a view body ({@code FROM <view-with-eql-body>}) need no
          * grammar change and are covered by {@link #EQL_COMMAND} alone.
          */
-        EQL_IN_SUBQUERY(Build.current().isSnapshot()),
+        EQL_IN_SUBQUERY(EQL_COMMAND.isEnabled()),
 
         /**
          * The EQL source command honours the request {@code filter}. Snapshot-only, gated together with {@link #EQL_COMMAND}.
          */
-        EQL_COMMAND_REQUEST_FILTER(Build.current().isSnapshot()),
+        EQL_COMMAND_REQUEST_FILTER(EQL_COMMAND.isEnabled()),
 
         /**
          * LOOKUP JOIN after the EQL source command resolves its lookup index on the local cluster. Fixes #166162.
          */
-        EQL_COMMAND_LOOKUP_JOIN(Build.current().isSnapshot()),
+        EQL_COMMAND_LOOKUP_JOIN(EQL_COMMAND.isEnabled()),
 
         /**
          * The EQL source command takes its number of matches only from {@code WITH {"size"}} (EQL's default of 10, with a warning when
          * used) and {@code LIMIT} only trims rows. Snapshot-only, gated together with {@link #EQL_COMMAND}. Added in #165563.
          */
-        EQL_COMMAND_SIZE_INDEPENDENT_OF_LIMIT(Build.current().isSnapshot()),
+        EQL_COMMAND_SIZE_INDEPENDENT_OF_LIMIT(EQL_COMMAND.isEnabled()),
 
         /**
          * EQL source command errors give positions in both queries, a view named as its target is rejected pointing to {@code FROM},
          * and its synthetic columns shadow mapped fields of the same name, with a warning. Part of #165570.
          */
-        EQL_COMMAND_ERRORS_AND_SHADOWED_FIELDS(Build.current().isSnapshot()),
+        EQL_COMMAND_ERRORS_AND_SHADOWED_FIELDS(EQL_COMMAND.isEnabled()),
 
         /**
          * The join-keys column of an EQL sequence or sample is named {@code _join_keys}. Added in #171347.
          */
-        EQL_COMMAND_UNDERSCORE_JOIN_KEYS(Build.current().isSnapshot()),
+        EQL_COMMAND_UNDERSCORE_JOIN_KEYS(EQL_COMMAND.isEnabled()),
 
         /**
          * Support for the EXTERNAL command (datasource access).

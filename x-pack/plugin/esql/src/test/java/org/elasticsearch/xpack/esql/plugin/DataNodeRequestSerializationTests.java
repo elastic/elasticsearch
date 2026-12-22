@@ -25,6 +25,7 @@ import org.elasticsearch.index.query.TermQueryBuilder;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.search.SearchModule;
 import org.elasticsearch.search.internal.AliasFilter;
+import org.elasticsearch.search.internal.ShardSearchContextId;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.test.AbstractWireSerializingTestCase;
 import org.elasticsearch.test.ESTestCase;
@@ -65,6 +66,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Supplier;
 
 import static org.elasticsearch.xpack.esql.ConfigurationTestUtils.randomConfiguration;
 import static org.elasticsearch.xpack.esql.ConfigurationTestUtils.randomTables;
@@ -108,12 +110,15 @@ public class DataNodeRequestSerializationTests extends AbstractWireSerializingTe
             | eval c = first_name
             | stats x = avg(salary)
             """);
+        // the coordinator names a reader for every shard of a request or for none
+        Supplier<ShardSearchContextId> reader = randomBoolean() ? () -> null : DataNodeRequestSerializationTests::randomReaderId;
         List<DataNodeRequest.Shard> shards = randomList(
             1,
             10,
             () -> new DataNodeRequest.Shard(
                 new ShardId("index-" + between(1, 10), "n/a", between(1, 10)),
-                SplitShardCountSummary.fromInt(randomIntBetween(0, 1024))
+                SplitShardCountSummary.fromInt(randomIntBetween(0, 1024)),
+                reader.get()
             )
         );
         PhysicalPlan physicalPlan = mapAndMaybeOptimize(parse(query));
@@ -148,8 +153,8 @@ public class DataNodeRequestSerializationTests extends AbstractWireSerializingTe
      * versions sends it after the dropped decline flag.
      */
     public void testClusterStateVersionAcrossTheReadinessVersions() throws IOException {
-        // a request for fetch contexts never reaches a node that old
-        DataNodeRequest request = withReaderContextKeepAlive(createTestInstance(), null);
+        // a request for fetch contexts or for a snapshot never reaches a node that old
+        DataNodeRequest request = withoutSnapshot(withReaderContextKeepAlive(createTestInstance(), null));
         DataNodeRequest old = copyInstance(
             request,
             TransportVersionUtils.getPreviousVersion(DataNodeRequest.ESQL_EXTERNAL_WORKER_READINESS)
@@ -183,12 +188,83 @@ public class DataNodeRequestSerializationTests extends AbstractWireSerializingTe
      */
     public void testFetchContextsNeverReachAnOlderNode() throws IOException {
         TransportVersion older = TransportVersionUtils.getPreviousVersion(DataNodeRequest.ESQL_FETCH_CONTEXTS);
-        DataNodeRequest withoutContexts = withReaderContextKeepAlive(createTestInstance(), null);
+        // a request for a snapshot never reaches a node that old either
+        DataNodeRequest withoutContexts = withoutSnapshot(withReaderContextKeepAlive(createTestInstance(), null));
         assertFalse(copyInstance(withoutContexts, older).keepFetchContexts());
 
         DataNodeRequest withContexts = withReaderContextKeepAlive(withoutContexts, randomPositiveTimeValue());
         IllegalStateException e = expectThrows(IllegalStateException.class, () -> copyInstance(withContexts, older));
         assertThat(e.getMessage(), containsString("for fetch contexts"));
+    }
+
+    /**
+     * A shard that names a reader of the query's snapshot must read that reader, or the executions of the query read
+     * different versions of it. A node older than the snapshot can't read one, so the request must not reach it as if
+     * it read the shard's latest version. From the first version that carries it, the reader round-trips.
+     */
+    public void testSnapshotReaderNeverReachesAnOlderNode() throws IOException {
+        TransportVersion older = TransportVersionUtils.getPreviousVersion(DataNodeRequest.ESQL_QUERY_SNAPSHOT);
+        DataNodeRequest withoutReaders = withoutSnapshot(createTestInstance());
+        DataNodeRequest copy = copyInstance(withoutReaders, older);
+        assertThat(copy.shards(), equalTo(withoutReaders.shards()));
+        assertFalse(copy.readsSnapshot());
+
+        DataNodeRequest withReaders = withShards(
+            withoutReaders,
+            withReaders(withoutReaders.shards(), DataNodeRequestSerializationTests::randomReaderId)
+        );
+        IllegalStateException e = expectThrows(IllegalStateException.class, () -> copyInstance(withReaders, older));
+        assertThat(e.getMessage(), containsString("to read a snapshot"));
+
+        DataNodeRequest first = copyInstance(withReaders, DataNodeRequest.ESQL_QUERY_SNAPSHOT);
+        assertThat(first.shards(), equalTo(withReaders.shards()));
+        assertTrue(first.readsSnapshot());
+    }
+
+    /**
+     * A reader of the query's snapshot. Only one with a searcher id can be reopened on another copy of its shard.
+     */
+    private static ShardSearchContextId randomReaderId() {
+        return new ShardSearchContextId(randomAlphaOfLength(10), randomNonNegativeLong(), randomBoolean() ? null : randomAlphaOfLength(10));
+    }
+
+    /**
+     * The shards, each read from the reader {@code reader} gives, or from its latest version when it gives {@code null}.
+     */
+    private static List<DataNodeRequest.Shard> withReaders(List<DataNodeRequest.Shard> shards, Supplier<ShardSearchContextId> reader) {
+        return shards.stream()
+            .map(shard -> new DataNodeRequest.Shard(shard.shardId(), shard.splitShardCountSummary(), reader.get()))
+            .toList();
+    }
+
+    /**
+     * The request with every shard read from its latest version, as a node older than the snapshot reads it.
+     */
+    private static DataNodeRequest withoutSnapshot(DataNodeRequest in) {
+        return withShards(in, withReaders(in.shards(), () -> null));
+    }
+
+    private static DataNodeRequest withShards(DataNodeRequest in, List<DataNodeRequest.Shard> shards) {
+        DataNodeRequest request = new DataNodeRequest(
+            in.sessionId(),
+            in.queryId(),
+            in.configuration(),
+            in.clusterAlias(),
+            shards,
+            in.aliasFilters(),
+            in.plan(),
+            in.indices(),
+            in.indicesOptions(),
+            in.runNodeLevelReduction(),
+            in.reductionLateMaterialization(),
+            in.singleNodeOptimizations(),
+            in.externalSplits(),
+            in.requiredClusterStateVersion(),
+            in.readerContextKeepAlive(),
+            in.dynamicSplitSourceRef()
+        );
+        request.setParentTask(in.getParentTask());
+        return request;
     }
 
     public void testDynamicSplitSourceRefRoundTripsAndNeverReachesOlderNode() throws IOException {
@@ -258,8 +334,8 @@ public class DataNodeRequestSerializationTests extends AbstractWireSerializingTe
      * older coordinator is ignored.
      */
     public void testTheDeclineFlagIsWrittenFalseAndIgnoredAtTheReadinessVersion() throws IOException {
-        // a request for fetch contexts never reaches a node that old
-        DataNodeRequest request = withReaderContextKeepAlive(createTestInstance(), null);
+        // a request for fetch contexts or for a snapshot never reaches a node that old
+        DataNodeRequest request = withoutSnapshot(withReaderContextKeepAlive(createTestInstance(), null));
         TransportVersion withFlag = TransportVersionUtils.getPreviousVersion(DataNodeRequest.ESQL_EXTERNAL_WORKER_GATING);
         byte[] flagged = serialize(request, withFlag);
         byte[] current = serialize(request, DataNodeRequest.ESQL_EXTERNAL_WORKER_GATING);
@@ -416,7 +492,8 @@ public class DataNodeRequestSerializationTests extends AbstractWireSerializingTe
         EsRelation esRel = PruningConditionsTests.esRel(List.of(attr)).withPruningConditions(conds);
         ExternalRelation externalRel = PruningConditionsTests.extRel(List.of(attr)).withPruningConditions(conds);
 
-        DataNodeRequest template = createTestInstance();
+        // a request for a snapshot never reaches a node that old
+        DataNodeRequest template = withoutSnapshot(createTestInstance());
         for (PhysicalPlan plan : List.of(
             new FragmentExec(esRel),
             new FragmentExec(externalRel),
@@ -482,7 +559,7 @@ public class DataNodeRequestSerializationTests extends AbstractWireSerializingTe
         var readerContextKeepAlive = in.readerContextKeepAlive();
         TaskId parentTask = in.getParentTask();
 
-        switch (between(0, 13)) {
+        switch (between(0, 14)) {
             case 0 -> sessionId = randomValueOtherThan(sessionId, () -> randomAlphaOfLength(20));
             case 1 -> configuration = randomValueOtherThan(configuration, () -> randomConfiguration());
             case 2 -> shards = randomValueOtherThan(
@@ -540,6 +617,13 @@ public class DataNodeRequestSerializationTests extends AbstractWireSerializingTe
                 readerContextKeepAlive,
                 () -> randomBoolean() ? randomPositiveTimeValue() : null
             );
+            case 14 -> {
+                var previousShards = shards;
+                shards = randomValueOtherThan(
+                    previousShards,
+                    () -> withReaders(previousShards, randomBoolean() ? () -> null : DataNodeRequestSerializationTests::randomReaderId)
+                );
+            }
             default -> throw new AssertionError("invalid value");
         }
 

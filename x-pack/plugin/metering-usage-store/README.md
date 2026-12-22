@@ -103,7 +103,7 @@ This is a temporary workaround until a common metering system is available in 9.
 ```java
 Client meteringClient = new OriginSettingClient(client, StoreUsageAction.METERING_ORIGIN);
 List<StoreUsageAction.UsageRecord> records = List.of(
-    new StoreUsageAction.UsageRecord("esql_df", null, "esql_df" + ":" + nodeId + ":" + timestamp, timestamp, cpuMillis)
+    new StoreUsageAction.UsageRecord("esql_df" + ":" + nodeId + ":" + timestamp, timestamp, "esql_df", null, cpuMillis)
 );
 meteringClient.execute(StoreUsageAction.INSTANCE, new StoreUsageAction.Request(records), listener);
 ```

@@ -7,16 +7,22 @@
 
 package org.elasticsearch.xpack.esql.datasources;
 
+import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.tree.Node;
+import org.elasticsearch.xpack.esql.expression.function.UnresolvedFunction;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.AggregateFunction;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
+import org.elasticsearch.xpack.esql.plan.logical.Describe;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.InlineStats;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
+import org.elasticsearch.xpack.esql.plan.logical.LimitBy;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.Sample;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedExternalRelation;
 
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
 
 /**
@@ -76,6 +82,13 @@ public final class ExternalStatsRequirementExtractor {
     }
 
     private static void collect(Node<?> node, boolean ungroupedAggAbove, Set<ExternalSourceSpec> result) {
+        if (node instanceof Describe
+            || (node instanceof Limit limit && SchemaDiscoveryPathExtractor.isLiteralZero(limit.limit()))
+            || (node instanceof LimitBy limitBy && SchemaDiscoveryPathExtractor.isLiteralZero(limitBy.limitPerGroup()))
+            || (node instanceof Filter filter && SchemaDiscoveryPathExtractor.isConstantFalseOrNull(filter.condition()))) {
+            return;
+        }
+
         // INLINESTATS wraps its embedded Aggregate as its child (UnaryPlan child). That embedded
         // aggregate produces an InlineJoin, not the ungrouped-aggregate metadata fast path, so it
         // must not flip the flag — skip the Aggregate node and walk below it with the flag unchanged.
@@ -84,7 +97,7 @@ public final class ExternalStatsRequirementExtractor {
             return;
         }
 
-        if (node instanceof Aggregate aggregate && aggregate.groupings().isEmpty()) {
+        if (node instanceof Aggregate aggregate && aggregate.groupings().isEmpty() && mayContainAggregateFunction(aggregate.aggregates())) {
             // Covers Aggregate and its subclass TimeSeriesAggregate; a grouped/TS aggregate has
             // non-empty groupings, so it does not set the flag.
             ungroupedAggAbove = true;
@@ -118,6 +131,23 @@ public final class ExternalStatsRequirementExtractor {
      */
     private static boolean blocksEagerHarvest(Node<?> node) {
         return node instanceof Filter || node instanceof Limit || node instanceof Sample;
+    }
+
+    /**
+     * Checks whether an unresolved aggregate's output expressions may contain an aggregate function.
+     * Pre-analysis runs before function resolution, so {@code COUNT(*)} appears as {@link UnresolvedFunction}.
+     * Empty aggregate lists are allowed to preserve synthetic plan tests.
+     */
+    private static boolean mayContainAggregateFunction(List<? extends NamedExpression> aggregates) {
+        if (aggregates.isEmpty()) {
+            return true;
+        }
+        for (NamedExpression agg : aggregates) {
+            if (agg.anyMatch(e -> e instanceof UnresolvedFunction || e instanceof AggregateFunction)) {
+                return true;
+            }
+        }
+        return false;
     }
 
 }

@@ -378,7 +378,16 @@ public class DocValuesUpdateRecoverySourceTests extends IndexShardTestCase {
     /** Reads the operation at {@code seqNo} back from the operation history, exactly as peer recovery and CCR do, returning its source. */
     private static Map<String, Object> reconstructSource(IndexShard shard, long seqNo) throws IOException {
         try (
-            Translog.Snapshot snapshot = shard.newChangesSnapshot("test", seqNo, seqNo, true, true, false, ByteSizeValue.ofMb(1).getBytes())
+            Translog.Snapshot snapshot = shard.newChangesSnapshot(
+                "test",
+                seqNo,
+                seqNo,
+                true,
+                true,
+                false,
+                ByteSizeValue.ofMb(1).getBytes(),
+                ByteSizeValue.ofMb(1).getBytes()
+            )
         ) {
             final Translog.Operation op = snapshot.next();
             assertThat(op, notNullValue());

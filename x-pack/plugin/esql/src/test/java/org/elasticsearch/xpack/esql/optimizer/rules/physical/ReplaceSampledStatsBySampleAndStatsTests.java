@@ -239,17 +239,24 @@ public class ReplaceSampledStatsBySampleAndStatsTests extends ESTestCase {
             fieldAttribute("@timestamp", DataType.DATETIME),
             TimeSeriesAggregate.Origin.TS_COMMAND,
             probability,
-            seed,
+            randomLong(),
             false
         );
         SampledTimeSeriesAggregateExec timeSeriesAggregate = sampledTimeSeriesAggregateExec(
             new ExchangeExec(Source.EMPTY, new FragmentExec(fragmentAggregate)),
             tsid,
             probability,
-            seed
+            randomLong()
         );
         Alias count = countApproximateAlias(Literal.keyword(Source.EMPTY, "*"));
-        SampledAggregateExec sampledAgg = sampledAggregate(timeSeriesAggregate, List.of(count), List.of(), AggregatorMode.SINGLE, 0.25);
+        SampledAggregateExec sampledAgg = sampledAggregate(
+            timeSeriesAggregate,
+            List.of(count),
+            List.of(),
+            AggregatorMode.SINGLE,
+            0.25,
+            seed
+        );
 
         PhysicalPlan result = applyRule(sampledAgg);
 
@@ -287,10 +294,17 @@ public class ReplaceSampledStatsBySampleAndStatsTests extends ESTestCase {
             new EvalExec(Source.EMPTY, source, List.of()),
             tsid,
             probability,
-            seed
+            randomLong()
         );
         Alias count = countApproximateAlias(Literal.keyword(Source.EMPTY, "*"));
-        SampledAggregateExec sampledAgg = sampledAggregate(timeSeriesAggregate, List.of(count), List.of(), AggregatorMode.SINGLE, 0.25);
+        SampledAggregateExec sampledAgg = sampledAggregate(
+            timeSeriesAggregate,
+            List.of(count),
+            List.of(),
+            AggregatorMode.SINGLE,
+            0.25,
+            seed
+        );
 
         PhysicalPlan result = applyRule(sampledAgg);
 
@@ -334,7 +348,7 @@ public class ReplaceSampledStatsBySampleAndStatsTests extends ESTestCase {
         assertThat(lessThan.left(), instanceOf(TsidHash.class));
         TsidHash hash = (TsidHash) lessThan.left();
         assertThat(hash.tsid(), equalTo(tsid));
-        // The seed of the sampled time-series aggregate, which is picked once on the coordinator, so that all nodes keep
+        // The seed of the sampled aggregate, which is picked once on the coordinator, so that all nodes keep
         // the same time series.
         assertThat(hash.seed(), is(Literal.fromLong(Source.EMPTY, seed)));
     }
@@ -392,6 +406,17 @@ public class ReplaceSampledStatsBySampleAndStatsTests extends ESTestCase {
         AggregatorMode mode,
         double probability
     ) {
+        return sampledAggregate(child, originalAggregates, groupings, mode, probability, randomLong());
+    }
+
+    private static SampledAggregateExec sampledAggregate(
+        PhysicalPlan child,
+        List<? extends NamedExpression> originalAggregates,
+        List<? extends Expression> groupings,
+        AggregatorMode mode,
+        double probability,
+        long seed
+    ) {
         List<NamedExpression> allAggregates = withBuckets(originalAggregates);
         return new SampledAggregateExec(
             Source.EMPTY,
@@ -400,6 +425,7 @@ public class ReplaceSampledStatsBySampleAndStatsTests extends ESTestCase {
             allAggregates,
             originalAggregates,
             new Literal(Source.EMPTY, probability, DataType.DOUBLE),
+            seed,
             mode,
             AbstractPhysicalOperationProviders.intermediateAttributes(allAggregates, groupings),
             AbstractPhysicalOperationProviders.intermediateAttributes(originalAggregates, groupings),

@@ -77,6 +77,7 @@ import org.elasticsearch.index.codec.TrackingPostingsInMemoryBytesCodec;
 import org.elasticsearch.index.mapper.BatchMappingContext;
 import org.elasticsearch.index.mapper.DocumentParser;
 import org.elasticsearch.index.mapper.DocumentSource;
+import org.elasticsearch.index.mapper.DynamicMappingUpdate;
 import org.elasticsearch.index.mapper.LuceneDocument;
 import org.elasticsearch.index.mapper.Mapper;
 import org.elasticsearch.index.mapper.MappingLookup;
@@ -767,7 +768,7 @@ public abstract class Engine implements Closeable {
         private final long seqNo;
         private final Exception failure;
         private final SetOnce<Boolean> freeze = new SetOnce<>();
-        private final CompressedXContent requiredMappingUpdate;
+        private final DynamicMappingUpdate requiredMappingUpdate;
         private final String id;
         private Translog.Location translogLocation;
         private long took;
@@ -794,7 +795,7 @@ public abstract class Engine implements Closeable {
             this.id = id;
         }
 
-        protected Result(Operation.TYPE operationType, CompressedXContent requiredMappingUpdate, String id) {
+        protected Result(Operation.TYPE operationType, DynamicMappingUpdate requiredMappingUpdate, String id) {
             this.operationType = operationType;
             this.version = Versions.NOT_FOUND;
             this.seqNo = UNASSIGNED_SEQ_NO;
@@ -833,6 +834,14 @@ public abstract class Engine implements Closeable {
          * that are required to complete the operation as serialized {@link CompressedXContent}.
          */
         public CompressedXContent getRequiredMappingUpdate() {
+            return requiredMappingUpdate == null ? null : requiredMappingUpdate.source();
+        }
+
+        /**
+         * If the operation was aborted due to missing mappings, this method will return the update together with the paths that it
+         * registers.
+         */
+        public DynamicMappingUpdate getRequiredDynamicMappingUpdate() {
             return requiredMappingUpdate;
         }
 
@@ -914,7 +923,7 @@ public abstract class Engine implements Closeable {
             this.batchAborted = batchAborted;
         }
 
-        public IndexResult(CompressedXContent requiredMappingUpdate, String id) {
+        public IndexResult(DynamicMappingUpdate requiredMappingUpdate, String id) {
             super(Operation.TYPE.INDEX, requiredMappingUpdate, id);
             this.created = false;
             this.batchAborted = false;
@@ -1289,7 +1298,7 @@ public abstract class Engine implements Closeable {
      * @param source    the source of the request
      * @param fromSeqNo the start sequence number (inclusive)
      * @param toSeqNo   the end sequence number (inclusive)
-     * @see #newChangesSnapshot(String, long, long, boolean, boolean, boolean, long)
+     * @see #newChangesSnapshot(String, long, long, boolean, boolean, boolean, long, long)
      */
     public abstract int countChanges(String source, long fromSeqNo, long toSeqNo) throws IOException;
 
@@ -1304,7 +1313,8 @@ public abstract class Engine implements Closeable {
         boolean requiredFullRange,
         boolean singleConsumer,
         boolean accessStats,
-        long maxChunkSize
+        long maxChunkSize,
+        long maxPreloadedSourceBytes
     ) throws IOException;
 
     /**

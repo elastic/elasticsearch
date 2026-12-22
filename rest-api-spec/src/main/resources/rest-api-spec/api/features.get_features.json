@@ -1,7 +1,7 @@
 {
   "features.get_features": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-features-get-features",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-features-get-features",
       "description": "Get the features"
     },
     "stability": "stable",

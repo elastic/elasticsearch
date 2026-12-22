@@ -293,6 +293,11 @@ setup:
       esql.query:
         body:
           query: 'FROM nested_expand | KEEP id, items.sku'
+  - do:
+      catch: /Unknown column \[items\]/
+      esql.query:
+        body:
+          query: 'FROM nested_expand | KEEP id, items'
 
 ---
 "NESTED_EXPAND of an unknown field reports the unknown column":
@@ -2147,6 +2152,70 @@ setup:
   - match: { values.2: ["not-a-number"] }
 
 ---
+"A search of a child searches a key of a flattened field only where the key is the type of the column":
+  - requires:
+      test_runner_features: [capabilities]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [nested_searches_child_of_column_type, flattened_keys]
+      reason: "Expanded children are searched only where a shard holds them as the type of their column"
+  - do:
+      indices.create:
+        index: ne_label_keyword
+        body:
+          settings:
+            number_of_shards: 1
+          mappings:
+            properties:
+              items:
+                type: nested
+                properties:
+                  attrs:
+                    properties:
+                      label:
+                        type: keyword
+                      score:
+                        type: long
+  - do:
+      indices.create:
+        index: ne_label_flattened
+        body:
+          settings:
+            number_of_shards: 1
+          mappings:
+            properties:
+              items:
+                type: nested
+                properties:
+                  attrs:
+                    type: flattened
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - { "index": { "_index": "ne_label_keyword", "_id": "1" } }
+          - { "items": [ { "attrs": { "label": "red", "score": 7 } }, { "attrs": { "label": "blue", "score": 8 } } ] }
+          - { "index": { "_index": "ne_label_flattened", "_id": "1" } }
+          - { "items": [ { "attrs": { "label": "red", "score": "not-a-number" } }, { "attrs": { "label": "green" } } ] }
+  - match: { errors: false }
+  - do:
+      esql.query:
+        body:
+          query: 'FROM ne_label_* METADATA _index | NESTED_EXPAND items | WHERE MATCH(items.attrs.label, "red") | KEEP _index, items.attrs.label | SORT _index | LIMIT 10'
+  - length: { values: 2 }
+  - match: { values.0: ["ne_label_flattened", "red"] }
+  - match: { values.1: ["ne_label_keyword", "red"] }
+  - do:
+      catch: bad_request
+      esql.query:
+        allow_partial_results: false
+        body:
+          query: 'FROM ne_label_* | NESTED_EXPAND items | WHERE MATCH(items.attrs.score, "not-a-number") | KEEP items.attrs.score | LIMIT 10'
+  - match: { error.reason: "/(?s).*NESTED_EXPAND\\scannot\\ssearch\\s\\[items\\.attrs\\.score\\]\\swith\\s\\[MATCH\\]:\\sit\\sis\\sa\\s\\[keyword\\]\\sfield\\sin\\s\\[ne_label_flattened.*\\]\\srather\\sthan\\s\\[long\\].*/" }
+
+---
 "An object in one index and a leaf of the same name in another give a column each":
   - do:
       indices.create:
@@ -2197,3 +2266,87 @@ setup:
           query: 'FROM ne_code_leaf, ne_code_object | NESTED_EXPAND items | WHERE items.code == "x" | KEEP items.code, items.code.label | LIMIT 10'
   - length: { values: 1 }
   - match: { values.0: ["x", null] }
+
+---
+"A column that names a nested collection is not a value":
+  - requires:
+      test_runner_features: [capabilities]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [nested_collection_column]
+      reason: "a nested collection column is not known to older nodes"
+  - do:
+      catch: /is a nested collection \[items\]/
+      esql.query:
+        body:
+          query: 'FROM nested_expand | WHERE NESTED_ANY(items.qty > 0) | WHERE items IS NOT NULL'
+
+---
+"KEEP of the nested parent by name or by pattern keeps it as an unsupported column of nulls":
+  - requires:
+      test_runner_features: [capabilities, allowed_warnings_regex]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [nested_collection_column]
+      reason: "a nested collection column is not known to older nodes"
+  - do:
+      allowed_warnings_regex:
+        - "No limit defined, adding default limit of \\[.*\\]"
+      esql.query:
+        body:
+          query: 'FROM nested_expand | NESTED_EXPAND items | KEEP id, items | SORT id'
+  - length: { columns: 2 }
+  - match: { columns.0.name: "id" }
+  - match: { columns.1.name: "items" }
+  - match: { columns.1.type: "unsupported" }
+  - length: { values: 3 }
+  - match: { values.0.1: null }
+  - do:
+      allowed_warnings_regex:
+        - "No limit defined, adding default limit of \\[.*\\]"
+      esql.query:
+        body:
+          query: 'FROM nested_expand | WHERE NESTED_ANY(items.qty > 1) | KEEP items'
+  - length: { columns: 1 }
+  - match: { columns.0.type: "unsupported" }
+  - length: { values: 1 }
+  - match: { values.0.0: null }
+  - do:
+      allowed_warnings_regex:
+        - "No limit defined, adding default limit of \\[.*\\]"
+      esql.query:
+        body:
+          query: 'FROM nested_expand | NESTED_EXPAND items | KEEP i* | SORT id, items.sku'
+  - match: { columns.0.name: "id" }
+  - match: { columns.1.name: "items" }
+  - match: { columns.2.name: "items.qty" }
+  - match: { columns.3.name: "items.sku" }
+
+---
+"A name that is nested in only some indices is a value of the others and cannot be expanded":
+  - requires:
+      test_runner_features: [capabilities, allowed_warnings_regex]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [nested_collection_column]
+      reason: "a nested collection column is not known to older nodes"
+  - do:
+      allowed_warnings_regex:
+        - "No limit defined, adding default limit of \\[.*\\]"
+      esql.query:
+        body:
+          query: 'FROM ne_long, ne_nested_x | NESTED_EXPAND items | EVAL v = x::long | KEEP v | SORT v'
+  - length: { values: 2 }
+  - match: { values.0: [7] }
+  - match: { values.1: [null] }
+  - do:
+      catch: '/NESTED_EXPAND cannot read \[x\]: \[x\] is \[nested\] in/'
+      esql.query:
+        body:
+          query: 'FROM ne_long, ne_nested_x | NESTED_EXPAND x'

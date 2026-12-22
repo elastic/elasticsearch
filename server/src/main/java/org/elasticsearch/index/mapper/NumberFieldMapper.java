@@ -3239,7 +3239,7 @@ public class NumberFieldMapper extends FieldMapper {
             case SourceValueType.LONG -> XContentDataHelper.encodeIntegral(source.getLongValue(doc));
             // A FLOAT is a lossless compaction of a double, so store it as the double, as BatchMalformedValues does.
             case SourceValueType.FLOAT -> XContentDataHelper.encodeDouble(source.getFloatValue(doc));
-            case SourceValueType.DOUBLE -> XContentDataHelper.encodeDouble(source.getDoubleValue(doc));
+            case SourceValueType.DOUBLE, SourceValueType.DOUBLE_TEXT -> XContentDataHelper.encodeDouble(source.getDoubleValue(doc));
             // The converter only reports the rows above as malformed; any other type falls back to the row path.
             case SourceValueType.NULL, SourceValueType.TRUE, SourceValueType.FALSE, SourceValueType.BINARY, SourceValueType.KEY_VALUE,
                 SourceValueType.FIXED_ARRAY, SourceValueType.UNION_ARRAY, SourceValueType.ABSENT -> throw new UnsupportedOperationException(

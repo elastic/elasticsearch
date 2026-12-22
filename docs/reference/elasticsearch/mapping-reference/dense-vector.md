@@ -810,6 +810,8 @@ Dynamic float array mapping
 `index.store.preload`
 :   Set to `["vex", "veq", "veb", "cenivf"]`. These vector index file extensions (HNSW graph, scalar-quantized data, binary-quantized data, and IVF centroid data) are preloaded into the file system cache.
 
+    These files can be large. Preloading them can fill the file system cache and evict other Lucene segment files. Size data nodes so they have enough off-heap RAM for this working set. For guidance, refer to [Ensure data nodes have enough capacity](docs-content://deploy-manage/production-guidance/optimize-performance/approximate-knn-search.md#_ensure_data_nodes_have_enough_memory).
+
 `index.merge.intra_merge_parallelism_enabled`
 :   Set to `true`. Enables parallel execution within a single merge operation, which speeds up merging of segments.
 

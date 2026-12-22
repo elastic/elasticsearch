@@ -6378,6 +6378,7 @@ emp_no:integer | first_name:integer | c:long
 
 // The grouping is computed once from the column of the same name: its definition is not applied to its own result.
 groupingThatAppendsToTheColumnOfTheSameNameItReads
+skip_flattened_rewrite: aggregate_reads_grouping_alias
 required_capability: inline_stats
 
 FROM employees

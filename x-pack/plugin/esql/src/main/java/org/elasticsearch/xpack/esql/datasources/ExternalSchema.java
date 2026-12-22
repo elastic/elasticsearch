@@ -94,12 +94,14 @@ public final class ExternalSchema implements Iterable<DatasetField> {
 
     /**
      * The schema fields for {@code attributes}, one per attribute, in order. A field is nullable unless its attribute
-     * says {@link Nullability#FALSE}.
+     * says {@link Nullability#FALSE}. A {@link DataType#NESTED} column, a list of structs, is {@link DataType#UNSUPPORTED}, the type
+     * the source gives it, so that a reader gives null for it.
      */
     public static List<DatasetField> fieldsOf(List<? extends Attribute> attributes) {
         List<DatasetField> fields = new ArrayList<>(attributes.size());
         for (Attribute attr : attributes) {
-            fields.add(DatasetField.value(attr.name(), attr.dataType(), attr.nullable() != Nullability.FALSE));
+            DataType type = attr.dataType() == DataType.NESTED ? DataType.UNSUPPORTED : attr.dataType();
+            fields.add(DatasetField.value(attr.name(), type, attr.nullable() != Nullability.FALSE));
         }
         return fields;
     }

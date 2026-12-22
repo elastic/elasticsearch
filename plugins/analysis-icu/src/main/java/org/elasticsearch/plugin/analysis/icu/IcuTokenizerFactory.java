@@ -24,6 +24,7 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.env.Environment;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.analysis.AbstractTokenizerFactory;
+import org.elasticsearch.index.analysis.Analysis;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -100,7 +101,11 @@ public class IcuTokenizerFactory extends AbstractTokenizerFactory {
     private static BreakIterator parseRules(String filename, Environment env) throws IOException {
 
         final Path path = env.configDir().resolve(filename);
-        String rules = Files.readAllLines(path).stream().filter((v) -> v.startsWith("#") == false).collect(Collectors.joining("\n"));
+        final List<String> lines = Files.readAllLines(path);
+        for (String line : lines) {
+            Analysis.validateResourceContent(line, RULE_FILES, path);
+        }
+        String rules = lines.stream().filter((v) -> v.startsWith("#") == false).collect(Collectors.joining("\n"));
 
         return new RuleBasedBreakIterator(rules.toString());
     }

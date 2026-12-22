@@ -226,18 +226,13 @@ final class MutableRoutingAllocation extends RoutingAllocation {
     }
 
     /**
-     * Updates the cached search load calculation when a shard starts, and drops it when a relocation starts.
+     * Updates the cached search load calculation when a shard starts
      */
     private class SearchLoadCalculationObserver implements RoutingChangesObserver {
 
         @Override
         public void shardStarted(ShardRouting initializingShard, ShardRouting startedShard) {
             onSearchCopyStarted(initializingShard);
-        }
-
-        @Override
-        public void relocationStarted(ShardRouting startedShard, ShardRouting targetRelocatingShard, MoveReason reason) {
-            invalidateSearchLoadCalculation();
         }
     }
 }

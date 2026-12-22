@@ -340,7 +340,8 @@ public final class PushDownAndCombineFilters extends OptimizerRules.Parameterize
     /**
      * A search that stays above the join adds to {@code _score} only once its filter has filtered, so a filter that would be pushed
      * below the join and reads {@code _score} stays above with it to see that score, as above a unary plan (see
-     * {@link #maybePushDownPastUnary}). The filters on the right side and on both sides stay above the join.
+     * {@link #maybePushDownPastUnary}). The common and right filters stay above the join; for an InlineJoin the common filters are
+     * the left only ones and the left filters are the ones on the groupings (see {@link #scopeInlineStatsFilter}).
      */
     private static ScopedFilter keepScorePredicatesWithSearchAbove(ScopedFilter scoped) {
         boolean scoringSearchStays = false;

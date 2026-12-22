@@ -3196,6 +3196,29 @@ emp_no:integer | language_name:keyword | _score:double
 10008          | French                | 1.0
 ;
 
+matchOnRuntimeLookupJoinColumnThenScoreFilterInLaterWhere
+required_capability: match_function
+required_capability: metadata_score
+required_capability: fn_match_runtime_score
+required_capability: join_lookup_v12
+required_capability: fix_score_predicate_pushed_below_join
+
+// the two filters combine above the join, so the _score filter stays above it with the match, as in one WHERE
+FROM employees METADATA _score
+| WHERE emp_no <= 10010
+| EVAL language_code = languages
+| LOOKUP JOIN languages_lookup ON language_code
+| WHERE MATCH(TO_TEXT(language_name), "French")
+| WHERE _score > 0
+| KEEP emp_no, language_name, _score
+| SORT emp_no
+;
+
+emp_no:integer | language_name:keyword | _score:double
+10001          | French                | 1.0
+10008          | French                | 1.0
+;
+
 matchOnRuntimeTextAfterInlineStatsByScoreAndScoreFilterInOneWhere
 required_capability: match_function
 required_capability: metadata_score
@@ -3209,6 +3232,27 @@ FROM employees METADATA _score
 | WHERE emp_no <= 10010
 | INLINE STATS c = COUNT(*) BY _score, gender
 | WHERE MATCH(TO_TEXT(first_name), "Georgi") AND _score > 0 AND gender == "M"
+| KEEP emp_no, first_name, gender, c, _score
+;
+
+emp_no:integer | first_name:keyword | gender:keyword | c:long | _score:double
+10001          | Georgi             | M              | 5      | 1.0
+;
+
+matchOnRuntimeTextAfterInlineStatsByScoreThenScoreFilterInLaterWhere
+required_capability: match_function
+required_capability: metadata_score
+required_capability: fn_match_runtime_score
+required_capability: inline_stats
+required_capability: full_text_functions_after_inline_stats
+required_capability: fix_score_predicate_pushed_below_join
+
+// the two filters combine above the join, so the _score filter stays above it with the match, as in one WHERE
+FROM employees METADATA _score
+| WHERE emp_no <= 10010
+| INLINE STATS c = COUNT(*) BY _score, gender
+| WHERE MATCH(TO_TEXT(first_name), "Georgi")
+| WHERE _score > 0 AND gender == "M"
 | KEEP emp_no, first_name, gender, c, _score
 ;
 

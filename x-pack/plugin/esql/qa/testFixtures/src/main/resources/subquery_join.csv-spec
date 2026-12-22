@@ -495,6 +495,28 @@ emp_no:integer | language_name:keyword | _score:double
 10008          | French                | 1.0
 ;
 
+innerJoinSubqueryThenSearchOnConvertedSubqueryColumnAndScoreFilter
+required_capability: join_on_subquery
+required_capability: inner_join_on_subquery
+required_capability: metadata_score
+required_capability: fn_match_runtime_score
+required_capability: fix_score_predicate_pushed_below_join
+// An INNER join also pushes its left filters below it, so the _score filter stays above it with the search.
+
+FROM employees METADATA _score
+| WHERE emp_no <= 10010
+| EVAL language_code = languages
+| INNER JOIN (FROM languages_lookup) ON language_code
+| WHERE MATCH(TO_TEXT(language_name), "French") AND _score > 0
+| KEEP emp_no, language_name, _score
+| SORT emp_no
+;
+
+emp_no:integer | language_name:keyword | _score:double
+10001          | French                | 1.0
+10008          | French                | 1.0
+;
+
 leftOuterJoinSubqueryThenInlineStats
 required_capability: join_on_subquery
 required_capability: inline_stats

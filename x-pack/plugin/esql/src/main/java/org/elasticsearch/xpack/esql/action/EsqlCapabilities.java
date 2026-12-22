@@ -5067,9 +5067,10 @@ public class EsqlCapabilities {
         RUNTIME_SCORE_FIX,
 
         /**
-         * A {@code _score} predicate in the same {@code WHERE} as a search that stays above a {@code LOOKUP JOIN} or a
-         * {@code JOIN} on a subquery, such as a runtime {@code MATCH} on a column the join adds, stays above the join with that
-         * search and sees its score, rather than being pushed below the join where it sees the score from before it.
+         * A {@code _score} predicate in the same or a later {@code WHERE} than a search that stays above a {@code LOOKUP JOIN}, a
+         * {@code JOIN} on a subquery or an {@code INLINE STATS} grouped by {@code _score}, such as a runtime {@code MATCH}, stays
+         * above the join with that search and sees its score, rather than being pushed below the join where it sees the score from
+         * before it.
          */
         FIX_SCORE_PREDICATE_PUSHED_BELOW_JOIN,
 

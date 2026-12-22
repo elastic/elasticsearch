@@ -430,6 +430,8 @@ public final class QuerySearchResult extends SearchPhaseResult {
 
     public void readFromWithId(ShardSearchContextId id, StreamInput in) throws IOException {
         readFromWithId(id, in, false);
+        // a request cache hit skips the query phase, so release the aggregation context here instead of in aggregations()
+        releaseAggsContext();
     }
 
     private void readFromWithId(ShardSearchContextId id, StreamInput in, boolean delayedAggregations) throws IOException {
@@ -483,8 +485,6 @@ public final class QuerySearchResult extends SearchPhaseResult {
             }
             readDirectoryMetrics(in);
             success = true;
-            // a request cache hit skips the query phase, so release the aggregation context here instead of in aggregations()
-            releaseAggsContext();
         } finally {
             if (success == false) {
                 // in case we were not able to deserialize the full message we must release the aggregation buffer

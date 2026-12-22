@@ -57,11 +57,26 @@ ProjectDirectoriesService.of(project).projectPaths.each { projectPath ->
  *****************************************************************************/
 
 // Concatenates the dependencies CSV files into a single file
+def dependencyInfoArtifacts = configurations.dependencyInfos.incoming.artifactView {
+  lenient = true
+  attributes.attribute(ArtifactTypeDefinition.ARTIFACT_TYPE_ATTRIBUTE, 'csv')
+}.artifacts
 tasks.register("generateDependenciesReport", ConcatFilesTask) {
-  files = configurations.dependencyInfos.incoming.artifactView {
-    lenient = true
-    attributes.attribute(ArtifactTypeDefinition.ARTIFACT_TYPE_ATTRIBUTE, 'csv')
-  }.files
+  files = dependencyInfoArtifacts.artifactFiles
+  doFirst {
+    // The view is lenient so projects without dependency info drop out: they either have no matching variant or only
+    // variants that say nothing about the requested attributes (e.g. test cluster variants), which makes the selection
+    // ambiguous. A failure that involves the dependenciesInfoFiles variant itself, or any other kind of resolution
+    // failure, must not silently remove a project's rows from the report.
+    def unexpected = dependencyInfoArtifacts.failures.findAll { failure ->
+      String message = failure.cause?.message ?: failure.message
+      boolean noDependencyInfo = message.contains('No matching variant') || message.contains('cannot choose between') || message.contains('several available matching variants')
+      !noDependencyInfo || message.contains('dependenciesInfoFiles')
+    }
+    if (unexpected) {
+      throw new GradleException("Failed to resolve dependency info files: ${unexpected*.message}")
+    }
+  }
   headerLine = "name,version,url,license,sourceURL"
   target = new File(
     providers.systemProperty('csv')

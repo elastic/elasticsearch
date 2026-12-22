@@ -45,6 +45,17 @@ class ProjectDirectoriesSettingsPluginTests extends AbstractProjectBuilderPlugin
         ":a:b:c"      | ":a:b"
     }
 
+    def "child and descendant queries"() {
+        given:
+        def paths = [":", ":modules", ":modules:a", ":modules:a:qa", ":modules:b", ":plugins", ":modulesx"]
+
+        expect:
+        ProjectDirectoriesService.childPaths(paths, ":modules") == [":modules:a", ":modules:b"]
+        ProjectDirectoriesService.descendantPaths(paths, ":modules") == [":modules:a", ":modules:a:qa", ":modules:b"]
+        ProjectDirectoriesService.childPaths(paths, ":") == [":modules", ":plugins", ":modulesx"]
+        ProjectDirectoriesService.descendantPaths(paths, ":") == paths - ":"
+    }
+
     private static ProjectDescriptor projectDescriptor(String path, File projectDir, Set<ProjectDescriptor> children) {
         // ProjectDescriptor instances are created by Gradle during settings initialization and
         // cannot be directly instantiated in unit tests, so this small interface-backed test

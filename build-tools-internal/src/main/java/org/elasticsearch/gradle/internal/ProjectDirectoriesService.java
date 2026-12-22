@@ -15,6 +15,7 @@ import org.gradle.api.services.BuildService;
 import org.gradle.api.services.BuildServiceParameters;
 
 import java.io.File;
+import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
@@ -66,13 +67,22 @@ public abstract class ProjectDirectoriesService implements BuildService<ProjectD
 
     /** Sorted paths of the direct children of the given project path. */
     public List<String> getChildPaths(String parentPath) {
-        return projectDirs.keySet().stream().filter(p -> parentPath.equals(parentPath(p))).toList();
+        return childPaths(projectDirs.keySet(), parentPath);
     }
 
     /** Sorted paths of all descendants of the given project path. */
     public List<String> getDescendantPaths(String ancestorPath) {
+        return descendantPaths(projectDirs.keySet(), ancestorPath);
+    }
+
+    static List<String> childPaths(Collection<String> paths, String parentPath) {
+        // the root path is its own parent by construction, so exclude it explicitly
+        return paths.stream().filter(p -> p.equals(parentPath) == false && parentPath.equals(parentPath(p))).toList();
+    }
+
+    static List<String> descendantPaths(Collection<String> paths, String ancestorPath) {
         String prefix = ancestorPath.equals(Project.PATH_SEPARATOR) ? Project.PATH_SEPARATOR : ancestorPath + Project.PATH_SEPARATOR;
-        return projectDirs.keySet().stream().filter(p -> p.equals(ancestorPath) == false && p.startsWith(prefix)).toList();
+        return paths.stream().filter(p -> p.equals(ancestorPath) == false && p.startsWith(prefix)).toList();
     }
 
     static String parentPath(String path) {

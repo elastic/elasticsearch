@@ -881,6 +881,9 @@ public class S3StorageProvider implements StorageProvider {
         boolean allowHeal
     ) throws IOException {
         validateS3Scheme(dir);
+        if (endInclusive != null && Utf8KeyOrder.compare(endInclusive, startAfter) <= 0) {
+            return new ListingPage(List.of(), null);
+        }
         String bucket = dir.host();
         String keyPrefix = listingKeyPrefix(dir, namePrefix);
         String pathPrefix = bucketPathPrefix(dir.scheme(), bucket);

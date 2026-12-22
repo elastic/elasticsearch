@@ -63,6 +63,7 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.escf.EscfColumn;
 import org.elasticsearch.escf.EscfColumnBuilder;
 import org.elasticsearch.escf.EscfColumnBuilder.CollisionPolicy;
+import org.elasticsearch.escf.EscfColumnCursor;
 import org.elasticsearch.escf.EscfColumnData;
 import org.elasticsearch.escf.EscfColumnKind;
 import org.elasticsearch.escf.EscfColumnTransforms;
@@ -104,6 +105,7 @@ import org.elasticsearch.index.mapper.blockloader.docvalues.BytesRefsFromBinaryM
 import org.elasticsearch.index.mapper.blockloader.docvalues.BytesRefsFromCustomBinaryBlockLoader;
 import org.elasticsearch.index.query.SearchExecutionContext;
 import org.elasticsearch.lucene.search.FuzzyQueries;
+import org.elasticsearch.lucene.search.cost.TermsQueryCostEstimator;
 import org.elasticsearch.search.aggregations.support.CoreValuesSourceType;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentParser;
@@ -1333,7 +1335,7 @@ public class WildcardFieldMapper extends FieldMapper {
         @Override
         public Query termsQuery(Collection<?> values, @Nullable SearchExecutionContext context) {
             final BytesRef[] terms = buildTerms(values);
-            final Query aproxQuery;
+            final Query approxQuery;
             if (terms.length < WILDCARD_TERMS_EXPANSION_LIMIT) {
                 // If there are few terms, we can approximate each term using a BooleanQuery.
                 final BooleanQuery.Builder builder = new BooleanQuery.Builder();
@@ -1348,7 +1350,7 @@ public class WildcardFieldMapper extends FieldMapper {
                         builder.add(rewritten.build(), Occur.SHOULD);
                     }
                 }
-                aproxQuery = builder.build();
+                approxQuery = builder.build();
             } else {
                 // If there are too many terms, we cannot rewrite approximate into a BooleanQuery as it will use too much memory.
                 // Instead, we generate a TermInSetQuery. In order to match the necessary documents we need to add at least one token
@@ -1366,10 +1368,18 @@ public class WildcardFieldMapper extends FieldMapper {
                     }
                     tokens.clear();
                 }
-                aproxQuery = new TermInSetQuery(name(), tokenList);
+                final TermInSetQuery tokensQuery = new TermInSetQuery(name(), tokenList);
+                if (context != null) {
+                    context.addCircuitBreakerMemory(
+                        new TermsQueryCostEstimator(tokensQuery.ramBytesUsed()).estimate(),
+                        ChildMemoryCircuitBreaker.CATEGORY_TERMS
+                    );
+                    context.markQueryMemoryPreCharged(tokensQuery);
+                }
+                approxQuery = tokensQuery;
             }
             final Query confirmed = BinaryDvConfirmedQuery.fromTerms(
-                new ConstantScoreQuery(aproxQuery),
+                new ConstantScoreQuery(approxQuery),
                 name(),
                 arrayOrderBinaryDocValues,
                 terms
@@ -1666,6 +1676,8 @@ public class WildcardFieldMapper extends FieldMapper {
             boolean hasNonNull = false;
             final boolean strictColumnar = indexMode.isStrictColumnar();
             final boolean dropsNulls = ColumnarNullPolicy.dropsNulls(indexMode, indexVersionCreated);
+            // Follows the value cursor to each finished document, to tell whether its field was a bare null.
+            final EscfColumnCursor columnCursor = strictColumnar ? source.cursor() : null;
 
             while (true) {
                 final int nextDoc = cursor.nextDoc();
@@ -1673,7 +1685,10 @@ public class WildcardFieldMapper extends FieldMapper {
                     if (docSlotCount > 0) {
                         // A bare null is the field being absent, matching the row path: the document keeps no slot for it. Only a
                         // null written inside the field's own array keeps its place. See keepsNullSlot.
-                        final boolean bareNull = strictColumnar && hasNonNull == false && source.isNull(currentDoc);
+                        final boolean bareNull = strictColumnar
+                            && hasNonNull == false
+                            && columnCursor.advanceTo(currentDoc)
+                            && columnCursor.isNull();
                         if (bareNull == false) {
                             dvCounts.setLong(currentDoc, docSlotCount);
                             if (hasNonNull) {

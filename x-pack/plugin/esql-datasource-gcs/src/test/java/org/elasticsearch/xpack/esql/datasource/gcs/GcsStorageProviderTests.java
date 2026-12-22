@@ -43,6 +43,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 /**
@@ -461,6 +462,37 @@ public class GcsStorageProviderTests extends ESTestCase {
             KeyRangeUnsupportedException.class,
             () -> provider.listObjectsRangePage(StoragePath.of("gs://bucket/data"), "p-", true, "data/p-1", null, 10, null)
         );
+    }
+
+    public void testListObjectsRangePageReturnsEmptyWithoutListForEmptyOrReversedBounds() throws IOException {
+        Storage storage = mock(Storage.class);
+        GcsStorageProvider provider = new GcsStorageProvider(storage);
+
+        ListingPage equalBounds = provider.listObjectsRangePage(
+            StoragePath.of("gs://bucket/data"),
+            "p-",
+            true,
+            "data/p-1",
+            "data/p-1",
+            10,
+            null
+        );
+        assertEquals(List.of(), equalBounds.entries());
+        assertNull(equalBounds.nextToken());
+
+        ListingPage reversedBounds = provider.listObjectsRangePage(
+            StoragePath.of("gs://bucket/data"),
+            "p-",
+            true,
+            "data/p-2",
+            "data/p-1",
+            10,
+            "tok-ignored"
+        );
+        assertEquals(List.of(), reversedBounds.entries());
+        assertNull(reversedBounds.nextToken());
+
+        verifyNoInteractions(storage);
     }
 
     public void testTestConnectionAnonymousIsUntestable() {

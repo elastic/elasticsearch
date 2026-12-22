@@ -257,13 +257,11 @@ final class EscfUnionColumn extends EscfColumn {
      */
     @Override
     public boolean hasMultiValueDoc(boolean countNulls) {
-        for (int row = 0; row < docCount; row++) {
-            if (isAbsent(row)) {
-                continue;
-            }
-            final byte type = byteAt(typeVec, row);
+        final EscfColumnCursor rows = cursor();
+        while (rows.nextPresent()) {
+            final byte type = rows.typeByte();
             if ((type == SourceValueType.FIXED_ARRAY || type == SourceValueType.UNION_ARRAY)
-                && countLeaves(getArrayValue(row), 0, countNulls) > 1) {
+                && countLeaves(rows.arrayValue(), 0, countNulls) > 1) {
                 return true;
             }
         }
@@ -338,24 +336,19 @@ final class EscfUnionColumn extends EscfColumn {
 
     @Override
     public void addMeteredSizes(long[] sizes, MeteringModel model) {
-        if (validity == null) {
-            for (int d = 0; d < docCount; d++) {
-                sizes[d] += meteredSizeOfPresent(d, model);
-            }
-            return;
-        }
-        PresentDocIterator present = presentDocs();
-        for (int d = present.nextDoc(); d != DocIdSetIterator.NO_MORE_DOCS; d = present.nextDoc()) {
-            sizes[d] += meteredSizeOfPresent(d, model);
+        final EscfColumnCursor rows = cursor();
+        while (rows.nextPresent()) {
+            sizes[rows.row()] += meteredSizeOfPresent(rows, model);
         }
     }
 
     /**
      * Settled per cell on its type: a string or binary by its payload length, a scalar by the model's constant, and an inline
-     * array or object by walking its values.
+     * array or object by walking its values. {@code rows} is on the present row to size.
      */
-    private long meteredSizeOfPresent(int row, MeteringModel model) {
-        final byte type = byteAt(typeVec, row);
+    private long meteredSizeOfPresent(EscfColumnCursor rows, MeteringModel model) {
+        final int row = rows.row();
+        final byte type = rows.typeByte();
         return switch (type) {
             case SourceValueType.STRING -> model.stringBytes(payloadLength(row));
             case SourceValueType.BINARY -> model.binaryBytes(payloadLength(row));
@@ -363,8 +356,8 @@ final class EscfUnionColumn extends EscfColumn {
                 model.numberBytes();
             case SourceValueType.TRUE, SourceValueType.FALSE -> model.booleanBytes();
             case SourceValueType.NULL -> 0;
-            case SourceValueType.UNION_ARRAY, SourceValueType.FIXED_ARRAY -> meteredSize(getArrayValue(row), model);
-            case SourceValueType.KEY_VALUE -> meteredSize(getKeyValue(row), model);
+            case SourceValueType.UNION_ARRAY, SourceValueType.FIXED_ARRAY -> meteredSize(rows.arrayValue(), model);
+            case SourceValueType.KEY_VALUE -> meteredSize(rows.keyValue(), model);
             default -> throw new IllegalStateException("unexpected union value type [" + SourceValueType.name(type) + "]");
         };
     }

@@ -10966,10 +10966,10 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
         );
     }
 
-    public void testGcsPagedListingMultiPageAndTokenRejection() throws Exception {
-        // Exercises the GcsStorageProvider paged-listing contract (supportsDurableContinuation=false):
-        // multi-page walk covers every entry without prefix caching, and a 400 continuation-token
-        // rejection propagates cleanly on page 2.
+    public void testNonDurableContinuationMultiPageAndTokenRejection() throws Exception {
+        // Exercises the generic non-durable continuation contract (supportsDurableContinuation=false):
+        // multi-page walk covers every entry without prefix caching, and a canned continuation-token
+        // rejection propagates cleanly on page 2. Real GCS provider coverage lives in GcsStorageProviderTests.
         withFaultEnv(env -> {
             env.harness().setSupportsDurableContinuation(false);
             ListingCacheKey key = defaultPrefixKey();
@@ -10980,7 +10980,7 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
 
             SplitDiscoveryResult p1 = env.fsp().discoverSplits(env.ctx());
             assertNotNull(p1.resume());
-            env.nextIo().set(invalidToken("GCS rejected continuation token"));
+            env.nextIo().set(invalidToken("Provider rejected continuation token"));
             expectThrows(RuntimeException.class, () -> env.fsp().discoverSplits(env.ctx().withResume(p1.resume())));
             assertNull(env.cache().getPrefixListingIfPresent(key));
         });

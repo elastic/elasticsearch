@@ -1370,7 +1370,7 @@ public class LocalExecutionPlanner {
             SharedMinCompetitive.Supplier minCompetitive = tryBuildExternalMinCompetitive(topNExec, source, topNExec.minCompetitive());
             TopNOperator.GlobalTopKMergeConfig globalTopKMerge = null;
             if (minCompetitive != null) {
-                if (common.limit > 1) {
+                if (common.limit > 1 && context.plannerSettings().minCompetitiveGlobalMergeEnabled()) {
                     SharedGlobalTopK.Supplier globalTopK = new SharedGlobalTopK.Supplier(
                         blockFactory.breaker(),
                         common.limit,
@@ -1384,7 +1384,9 @@ public class LocalExecutionPlanner {
                 }
             } else if (luceneMinCompetitivePilot != null) {
                 minCompetitive = luceneMinCompetitivePilot.supplier();
-                if (luceneMinCompetitivePilot.globalTopK() != null && common.limit > 1) {
+                if (luceneMinCompetitivePilot.globalTopK() != null
+                    && common.limit > 1
+                    && context.plannerSettings().minCompetitiveGlobalMergeEnabled()) {
                     globalTopKMerge = new TopNOperator.GlobalTopKMergeConfig(
                         luceneMinCompetitivePilot.globalTopK(),
                         context.plannerSettings().minCompetitiveGlobalMergeBatchPages(),

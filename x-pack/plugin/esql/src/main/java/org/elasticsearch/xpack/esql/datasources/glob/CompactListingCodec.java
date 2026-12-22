@@ -357,7 +357,7 @@ public final class CompactListingCodec {
             if (warningCount == 0) {
                 warnings = List.of();
             } else {
-                in.reserveArray(warningCount, 4L);
+                in.reserveArray(warningCount, 8L);
                 ArrayList<String> list = new ArrayList<>(warningCount);
                 for (int i = 0; i < warningCount; i++) {
                     list.add(in.readRequiredString());
@@ -380,7 +380,7 @@ public final class CompactListingCodec {
                 if (tokenCount <= 0 || tokenCount > MAX_UNSIGNED_SHORT_ENTRIES) {
                     throw new IOException("invalid tokenCount [" + tokenCount + "]");
                 }
-                in.reserveArray(tokenCount, 4L);
+                in.reserveArray(tokenCount, 8L);
                 String[] tokens = new String[tokenCount];
                 for (int i = 0; i < tokenCount; i++) {
                     tokens[i] = in.readRequiredString();
@@ -445,7 +445,7 @@ public final class CompactListingCodec {
                 if (groupDirCount <= 0 || groupDirCount > MAX_UNSIGNED_SHORT_ENTRIES) {
                     throw new IOException("invalid groupDirCount [" + groupDirCount + "]");
                 }
-                in.reserveArray(groupDirCount, 4L);
+                in.reserveArray(groupDirCount, 8L);
                 String[] groupDirs = new String[groupDirCount];
                 for (int i = 0; i < groupDirCount; i++) {
                     groupDirs[i] = in.readRequiredString();
@@ -472,7 +472,7 @@ public final class CompactListingCodec {
                 } else {
                     throw new IOException("invalid mtimeMode [" + mtimeMode + "]");
                 }
-                in.reserveArray(fileCount, 4L);
+                in.reserveArray(fileCount, 8L);
                 String[] leafNames = new String[fileCount];
                 for (int i = 0; i < fileCount; i++) {
                     leafNames[i] = in.readRequiredString();
@@ -691,7 +691,7 @@ public final class CompactListingCodec {
             throw new IOException("invalid hasFileToRow flag [" + hasFileToRow + "]");
         }
         LinkedHashMap<String, DataType> columns = new LinkedHashMap<>();
-        in.reserveArray(colCount, 16L);
+        in.reserveArray(colCount, 64L);
         for (int c = 0; c < colCount; c++) {
             String name = in.readRequiredString();
             String typeName = in.readRequiredString();
@@ -705,7 +705,8 @@ public final class CompactListingCodec {
         }
         long totalCells = checkedMul(colCount, rowCount);
         in.ensureRemaining(totalCells); // at least 1 tag byte per scalar
-        in.reserveBytes(checkedMul(totalCells, 4L));
+        long valuesHeaderBytes = colCount > 0 ? checkedAdd(16L, checkedMul(colCount, 24L)) : 0L;
+        in.reserveBytes(checkedAdd(valuesHeaderBytes, checkedMul(totalCells, 8L)));
         Object[][] valuesByColumn = new Object[colCount][rowCount];
         for (int c = 0; c < colCount; c++) {
             for (int r = 0; r < rowCount; r++) {
@@ -763,9 +764,18 @@ public final class CompactListingCodec {
         return switch (tag) {
             case SCALAR_NULL -> null;
             case SCALAR_STRING -> in.readRequiredString();
-            case SCALAR_INT -> in.readInt();
-            case SCALAR_LONG -> in.readLong();
-            case SCALAR_DOUBLE -> Double.longBitsToDouble(in.readLong());
+            case SCALAR_INT -> {
+                in.reserveBytes(16L);
+                yield in.readInt();
+            }
+            case SCALAR_LONG -> {
+                in.reserveBytes(24L);
+                yield in.readLong();
+            }
+            case SCALAR_DOUBLE -> {
+                in.reserveBytes(24L);
+                yield Double.longBitsToDouble(in.readLong());
+            }
             case SCALAR_BOOLEAN -> {
                 byte b = in.readByte();
                 if (b == 0) {
@@ -856,7 +866,7 @@ public final class CompactListingCodec {
             throw new IOException("versions length [" + len + "] != fileCount [" + fileCount + "]");
         }
         if (mode == VERSIONS_RAW) {
-            in.reserveArray(len, 4L);
+            in.reserveArray(len, 8L);
             String[] raw = new String[len];
             for (int i = 0; i < len; i++) {
                 raw[i] = in.readNullableString();
@@ -896,7 +906,7 @@ public final class CompactListingCodec {
         int[] opaqueOrdinals = null;
         String[] opaqueValues = null;
         if (opaqueCount > 0) {
-            in.reserveBytes(checkedMul(opaqueCount, Integer.BYTES + 4L));
+            in.reserveBytes(checkedAdd(32L, checkedMul(opaqueCount, Integer.BYTES + 8L)));
             opaqueOrdinals = new int[opaqueCount];
             opaqueValues = new String[opaqueCount];
             int prev = -1;
@@ -962,6 +972,14 @@ public final class CompactListingCodec {
             return Byte.BYTES;
         }
         return Math.addExact(Byte.BYTES, requiredStringLength(s));
+    }
+
+    private static long checkedAdd(long a, long b) throws IOException {
+        try {
+            return Math.addExact(a, b);
+        } catch (ArithmeticException e) {
+            throw new IOException("compact listing size overflow", e);
+        }
     }
 
     private static long checkedMul(long a, long b) throws IOException {
@@ -1103,7 +1121,10 @@ public final class CompactListingCodec {
         }
 
         private void reserveArray(int count, long elemBytes) throws IOException {
-            reserveBytes(checkedMul(count, elemBytes));
+            if (count == 0) {
+                return;
+            }
+            reserveBytes(checkedAdd(16L, checkedMul(count, elemBytes)));
         }
 
         private void releaseBudget() {
@@ -1193,7 +1214,8 @@ public final class CompactListingCodec {
             }
             long byteLen = checkedMul(charLen, Character.BYTES);
             ensureRemaining(byteLen);
-            reserveBytes(byteLen);
+            // Transient char[] (16 + 2*len) + String header (24) + backing byte[] (16 + up to 2*len UTF-16).
+            reserveBytes(checkedAdd(56L, checkedMul(charLen, 4L)));
             char[] chars = new char[charLen];
             for (int i = 0; i < charLen; i++) {
                 int b0 = readByte() & 0xFF;

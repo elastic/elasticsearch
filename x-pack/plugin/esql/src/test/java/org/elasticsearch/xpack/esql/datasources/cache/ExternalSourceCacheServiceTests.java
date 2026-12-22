@@ -17,6 +17,7 @@ import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.unit.MemorySizeValue;
 import org.elasticsearch.compute.operator.ThreadCpuTimer;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.test.ESTestCase;
@@ -31,12 +32,16 @@ import org.elasticsearch.xpack.esql.datasources.PartitionMetadata;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.SplitStats;
 import org.elasticsearch.xpack.esql.datasources.StorageEntry;
+import org.elasticsearch.xpack.esql.datasources.StorageRetryCancellation;
 import org.elasticsearch.xpack.esql.datasources.WarningSinks;
 import org.elasticsearch.xpack.esql.datasources.glob.CompactListingCodec;
 import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
 import org.elasticsearch.xpack.esql.datasources.spi.Configured;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
+import org.elasticsearch.xpack.esql.datasources.spi.ExternalPlanningIo;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
+import org.elasticsearch.xpack.esql.datasources.spi.RowGroupIo;
+import org.elasticsearch.xpack.esql.datasources.spi.StorageIoAffinity;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 
 import java.io.IOException;
@@ -64,6 +69,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.function.LongFunction;
 
@@ -6598,6 +6604,11 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
     // === Wave-3 PR4: SSD listing spill ===
 
     private static DiskSlabByteCache newTestDiskCache(Path dir, AtomicLong clockNanos) throws IOException {
+        return newTestDiskCache(dir, clockNanos, 32L * 1024L * 1024L);
+    }
+
+    private static DiskSlabByteCache newTestDiskCache(Path dir, AtomicLong clockNanos, long maxPendingStreamingHeapBytes)
+        throws IOException {
         DiskSlabByteCache.Layout layout = new DiskSlabByteCache.Layout(1024L * 1024L, 2, 1024L * 1024L, 2, 1024, 512);
         return new DiskSlabByteCache(
             dir,
@@ -6607,7 +6618,7 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
             64,
             DiskSlabByteCache.DataAdmission.ALWAYS,
             16,
-            32L * 1024L * 1024L,
+            maxPendingStreamingHeapBytes,
             TimeUnit.SECONDS.toNanos(1),
             clockNanos::get,
             Files::deleteIfExists,
@@ -6674,19 +6685,41 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
             assertNull("oversize SSD hit must not be stuffed into heap", service.getListingIfPresent(key));
 
             // Concurrent async callers coalesce onto one leader SSD decode (zero origin calls)
+            CountDownLatch leaderInDecode = new CountDownLatch(1);
+            CountDownLatch followerSubscribed = new CountDownLatch(1);
             PlainActionFuture<FileList> f1 = new PlainActionFuture<>();
             PlainActionFuture<FileList> f2 = new PlainActionFuture<>();
             long hitsBefore = disk.hits();
-            service.getOrComputeListingAsync(key, l -> {
-                originCalls.incrementAndGet();
-                l.onResponse(large);
-            }, f1);
-            service.getOrComputeListingAsync(key, l -> {
-                originCalls.incrementAndGet();
-                l.onResponse(large);
-            }, f2);
-            assertEquals(400, f1.get(5, TimeUnit.SECONDS).fileCount());
-            assertEquals(400, f2.get(5, TimeUnit.SECONDS).fileCount());
+            service.setBeforeSsdDecodeHandoffForTests(() -> {
+                leaderInDecode.countDown();
+                try {
+                    assertTrue(followerSubscribed.await(5, TimeUnit.SECONDS));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError("interrupted waiting for follower", e);
+                }
+            });
+            service.setOnListingWaiterSubscribedForTests(subscribedKey -> {
+                if (subscribedKey.equals(key)) {
+                    followerSubscribed.countDown();
+                }
+            });
+            try {
+                service.getOrComputeListingAsync(key, l -> {
+                    originCalls.incrementAndGet();
+                    l.onResponse(large);
+                }, f1);
+                assertTrue(leaderInDecode.await(5, TimeUnit.SECONDS));
+                service.getOrComputeListingAsync(key, l -> {
+                    originCalls.incrementAndGet();
+                    l.onResponse(large);
+                }, f2);
+                assertEquals(400, f1.get(5, TimeUnit.SECONDS).fileCount());
+                assertEquals(400, f2.get(5, TimeUnit.SECONDS).fileCount());
+            } finally {
+                service.setBeforeSsdDecodeHandoffForTests(null);
+                service.setOnListingWaiterSubscribedForTests(null);
+            }
             assertEquals(1, originCalls.get());
             assertEquals(hitsBefore + 1L, disk.hits());
 
@@ -7085,6 +7118,171 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
             assertTrue("expected IOException on close, got: " + ex.getCause(), ex.getCause() instanceof IOException);
         } finally {
             releaseBlockers.countDown();
+        }
+    }
+
+    public void testAsyncSsdFallbackRestoresOriginContext() throws Exception {
+        AtomicLong clockNanos = new AtomicLong(0L);
+        Settings tinyHeap = Settings.builder()
+            .put("esql.external.cache.enabled", true)
+            .put("esql.external.cache.size", "64kb")
+            .put("esql.external.cache.listing.ttl", "60s")
+            .build();
+        try (
+            DiskSlabByteCache disk = newTestDiskCache(createTempDir(), clockNanos);
+            ExternalSourceCacheService service = new ExternalSourceCacheService(tinyHeap, clockNanos::get, true)
+        ) {
+            service.attachDiskByteCache(disk, () -> 10_000);
+            ListingCacheKey key = ListingCacheKey.build("s3", "bucket", "/fallback-ctx/*.parquet", "ep1", "", Map.of(), "unbounded");
+            FileList large = makeCompactListing("fallback-ctx", 400);
+            service.getOrComputeListing(key, k -> large);
+            disk.awaitPendingWritesForTests(5_000);
+            assertEquals(1, disk.indexSize());
+
+            // Force async SSD decode failure so the worker falls back to the origin compute lambda.
+            service.setListingDecodeBudgetForTests(new CompactListingCodec.DecodeBudget(16L));
+
+            ExternalPlanningIo io = new ExternalPlanningIo();
+            RowGroupIo lease = new RowGroupIo();
+            BooleanSupplier cancelled = () -> false;
+            CacheInsertionObserver observer = new CacheInsertionObserver() {
+                @Override
+                public void onListingInserted() {}
+
+                @Override
+                public void onSchemaInserted() {}
+
+                @Override
+                public void onFooterBytesInserted() {}
+
+                @Override
+                public void onParsedFooterInserted() {}
+            };
+            AtomicReference<ExternalPlanningIo> seenIo = new AtomicReference<>();
+            AtomicReference<RowGroupIo> seenLease = new AtomicReference<>();
+            AtomicReference<BooleanSupplier> seenCancelled = new AtomicReference<>();
+            AtomicReference<CacheInsertionObserver> seenObserver = new AtomicReference<>();
+            PlainActionFuture<FileList> future = new PlainActionFuture<>();
+
+            try (
+                Releasable ignoredIo = ExternalPlanningIo.activate(io);
+                StorageIoAffinity.Scope ignoredScope = StorageIoAffinity.open(lease, false);
+                Releasable ignoredObserver = CacheInsertionObserver.activate(observer)
+            ) {
+                StorageRetryCancellation.runWithCancellation(cancelled, () -> service.getOrComputeListingAsync(key, listener -> {
+                    seenIo.set(ExternalPlanningIo.current());
+                    StorageIoAffinity.Scope scope = StorageIoAffinity.current();
+                    seenLease.set(scope == null ? null : scope.lease());
+                    seenCancelled.set(StorageRetryCancellation.current());
+                    seenObserver.set(CacheInsertionObserver.current());
+                    listener.onResponse(large);
+                }, future));
+            }
+
+            assertEquals(400, future.get(5, TimeUnit.SECONDS).fileCount());
+            assertSame(io, seenIo.get());
+            assertSame(lease, seenLease.get());
+            assertSame(cancelled, seenCancelled.get());
+            assertSame(observer, seenObserver.get());
+        }
+    }
+
+    public void testOversizeSpillAdmissionRetiresResidentPrefixAndRefusalKeepsIt() throws Exception {
+        AtomicLong clockNanos = new AtomicLong(0L);
+        Settings tinyHeap = Settings.builder()
+            .put("esql.external.cache.enabled", true)
+            .put("esql.external.cache.size", "64kb")
+            .put("esql.external.cache.listing.ttl", "60s")
+            .build();
+        List<StorageEntry> p1 = new ArrayList<>();
+        List<StorageEntry> p2 = new ArrayList<>();
+        for (int i = 0; i < 10; i++) {
+            p1.add(new StorageEntry(StoragePath.of("s3://bucket/prefix-retire/p=1/a-" + i + ".parquet"), 10, Instant.EPOCH));
+        }
+        for (int i = 0; i < 10; i++) {
+            p2.add(new StorageEntry(StoragePath.of("s3://bucket/prefix-retire/p=2/b-" + i + ".parquet"), 10, Instant.EPOCH));
+        }
+        FileList large = makeCompactListing("prefix-retire", 400);
+
+        // Accepted oversize spill must retire the resident prefix so the old token cannot promote.
+        try (
+            DiskSlabByteCache disk = newTestDiskCache(createTempDir(), clockNanos);
+            ExternalSourceCacheService service = new ExternalSourceCacheService(tinyHeap, clockNanos::get, true)
+        ) {
+            service.attachDiskByteCache(disk, () -> 10_000);
+            assertTrue(large.estimatedBytes() > service.listingMaxEntryBytes());
+            ListingCacheKey key = ListingCacheKey.build("s3", "bucket", "/prefix-retire/*.parquet", "ep1", "", Map.of(), "unbounded");
+            long gen = service.captureListingGeneration(key);
+            long chain = service.publishPrefixListingIfLonger(key, p1, "t1", 10, gen);
+            assertTrue(chain > 0L);
+            assertNotNull(service.getPrefixListingIfPresent(key));
+
+            assertEquals(400, service.getOrComputeListing(key, k -> large).fileCount());
+            assertNull("accepted oversize spill must retire resident prefix", service.getPrefixListingIfPresent(key));
+            assertFalse(service.promotePrefixToCompleteListing(key, "t1", p2, chain, 20L, 10_000, 10_000, entries -> large));
+            disk.awaitPendingWritesForTests(5_000);
+            assertEquals(1, disk.indexSize());
+        }
+
+        // Refused oversize spill must keep the resident prefix intact.
+        try (
+            DiskSlabByteCache disk = newTestDiskCache(createTempDir(), clockNanos, 100L);
+            ExternalSourceCacheService service = new ExternalSourceCacheService(tinyHeap, clockNanos::get, true)
+        ) {
+            service.attachDiskByteCache(disk, () -> 10_000);
+            ListingCacheKey key = ListingCacheKey.build("s3", "bucket", "/prefix-keep/*.parquet", "ep1", "", Map.of(), "unbounded");
+            long gen = service.captureListingGeneration(key);
+            long chain = service.publishPrefixListingIfLonger(key, p1, "t2", 10, gen);
+            assertTrue(chain > 0L);
+
+            assertEquals(400, service.getOrComputeListing(key, k -> large).fileCount());
+            ExternalSourceCacheService.PrefixListingEntry retained = service.getPrefixListingIfPresent(key);
+            assertNotNull("refused oversize spill must keep resident prefix", retained);
+            assertEquals(p1.size(), retained.entries().size());
+            disk.awaitPendingWritesForTests(5_000);
+            assertEquals(0, disk.indexSize());
+        }
+    }
+
+    public void testProducerBudgetChargesPartitionMetadataAndRefusesSpill() throws Exception {
+        AtomicLong clockNanos = new AtomicLong(0L);
+        Settings tinyHeap = Settings.builder()
+            .put("esql.external.cache.enabled", true)
+            .put("esql.external.cache.size", "64kb")
+            .put("esql.external.cache.listing.ttl", "60s")
+            .build();
+        String pattern = "s3://bucket/pm-budget/" + "**" + "/*.parquet";
+        List<StorageEntry> entries = new ArrayList<>(400);
+        for (int i = 0; i < 400; i++) {
+            String path = "s3://bucket/pm-budget/c0=" + i
+                + "/c1=v" + (i % 7)
+                + "/c2=v" + (i % 5)
+                + "/c3=v" + (i % 3)
+                + "/c4=v" + (i % 11)
+                + "/c5=v" + (i % 13)
+                + "/c6=v" + (i % 17)
+                + "/c7=v" + (i % 19)
+                + "/part-" + i + ".parquet";
+            entries.add(new StorageEntry(StoragePath.of(path), 100L + i, Instant.ofEpochMilli(1_700_000_000L + i)));
+        }
+        FileList withMeta = GlobExpander.compactedListingOf(entries, pattern, HIVE_ON);
+        assertNotNull("expected partition metadata to be detected", withMeta.partitionMetadata());
+        long estimated = withMeta.estimatedBytes();
+        long planning = withMeta.planningBytes();
+        assertTrue("expected planningBytes > estimatedBytes, got " + planning + " <= " + estimated, planning > estimated);
+        long budgetBetween = estimated + (planning - estimated) / 2L;
+
+        try (
+            DiskSlabByteCache disk = newTestDiskCache(createTempDir(), clockNanos, budgetBetween);
+            ExternalSourceCacheService service = new ExternalSourceCacheService(tinyHeap, clockNanos::get, true)
+        ) {
+            service.attachDiskByteCache(disk, () -> 10_000);
+            assertTrue(estimated > service.listingMaxEntryBytes());
+            ListingCacheKey key = ListingCacheKey.build("s3", "bucket", "/pm-budget/*.parquet", "ep1", "", Map.of(), "unbounded");
+            assertEquals(400, service.getOrComputeListing(key, k -> withMeta).fileCount());
+            disk.awaitPendingWritesForTests(5_000);
+            assertEquals(0, disk.indexSize());
+            assertTrue("expected spill refused by producer budget", disk.drops() >= 1L);
         }
     }
 }

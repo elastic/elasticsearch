@@ -32,7 +32,6 @@ import org.elasticsearch.xpack.esql.datasources.cache.SourceStatsContribution.Pr
 import org.elasticsearch.xpack.esql.datasources.glob.CompactListingCodec;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalFailures;
-import org.elasticsearch.xpack.esql.datasources.spi.ExternalPlanningIo;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceStatistics;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
@@ -355,44 +354,30 @@ public class ExternalSourceCacheService implements Closeable {
     }
 
     private static <T> ActionListener<T> inheritFollowerContext(ActionListener<T> listener) {
-        ExternalPlanningIo callerIo = ExternalPlanningIo.current();
+        StorageRetryCancellation.ContextSnapshot callerContext = StorageRetryCancellation.captureContext();
         CacheInsertionObserver callerObserver = CacheInsertionObserver.current();
-        BooleanSupplier callerCancelled = StorageRetryCancellation.current();
-        List<Releasable> callerHooks = StorageRetryCancellation.currentCancelHooks();
         ActionListener<T> wrapped = BudgetedStorageProvider.inheritGate(PlanningCpuTracker.inheritMeteredCpu(listener));
         return new ActionListener<>() {
             @Override
             public void onResponse(T response) {
-                try (
-                    Releasable ignoredIo = ExternalPlanningIo.activate(callerIo);
-                    Releasable ignoredObserver = CacheInsertionObserver.activate(callerObserver)
-                ) {
-                    StorageRetryCancellation.runWithCancellation(
-                        callerCancelled,
-                        () -> StorageRetryCancellation.callWithCancelHooks(callerHooks, () -> {
-                            wrapped.onResponse(response);
-                            return null;
-                        })
-                    );
-                }
+                runWithOriginContext(callerContext, callerObserver, () -> wrapped.onResponse(response));
             }
 
             @Override
             public void onFailure(Exception e) {
-                try (
-                    Releasable ignoredIo = ExternalPlanningIo.activate(callerIo);
-                    Releasable ignoredObserver = CacheInsertionObserver.activate(callerObserver)
-                ) {
-                    StorageRetryCancellation.runWithCancellation(
-                        callerCancelled,
-                        () -> StorageRetryCancellation.callWithCancelHooks(callerHooks, () -> {
-                            wrapped.onFailure(e);
-                            return null;
-                        })
-                    );
-                }
+                runWithOriginContext(callerContext, callerObserver, () -> wrapped.onFailure(e));
             }
         };
+    }
+
+    private static void runWithOriginContext(
+        StorageRetryCancellation.ContextSnapshot callerContext,
+        @Nullable CacheInsertionObserver callerObserver,
+        Runnable action
+    ) {
+        try (Releasable ignoredObserver = CacheInsertionObserver.activate(callerObserver)) {
+            callerContext.run(action);
+        }
     }
 
     /**
@@ -836,6 +821,8 @@ public class ExternalSourceCacheService implements Closeable {
             return;
         }
         BooleanSupplier cancelled = StorageRetryCancellation.current();
+        StorageRetryCancellation.ContextSnapshot callerContext = StorageRetryCancellation.captureContext();
+        CacheInsertionObserver callerObserver = CacheInsertionObserver.current();
         ActionListener<ListingCacheEntry> wrapped = inheritFollowerContext(innerListener);
         AtomicBoolean finished = new AtomicBoolean();
         DiskSlabByteCache.ReadTask readTask = new DiskSlabByteCache.ReadTask() {
@@ -849,35 +836,37 @@ public class ExternalSourceCacheService implements Closeable {
                     wrapped.onFailure(new IOException("disk cache closed"));
                     return;
                 }
-                ExpiringListingEntry hit;
-                try {
-                    hit = decodeLease(cache, lease, maxDiscoveredFilesForDecode.getAsInt(), cancelled);
-                } catch (TaskCancelledException e) {
-                    wrapped.onFailure(e);
-                    return;
-                } catch (Throwable t) {
-                    logger.debug("unexpected error decoding spilled listing for key [{}]", key, t);
-                    hit = null;
-                }
-                if (hit != null) {
-                    Runnable hook = beforeSsdDecodeHandoffForTests;
-                    if (hook != null) {
-                        hook.run();
-                    }
-                    if (cancelled != null && cancelled.getAsBoolean()) {
-                        wrapped.onFailure(new TaskCancelledException("Listing cancelled"));
+                runWithOriginContext(callerContext, callerObserver, () -> {
+                    ExpiringListingEntry hit;
+                    try {
+                        hit = decodeLease(cache, lease, maxDiscoveredFilesForDecode.getAsInt(), cancelled);
+                    } catch (TaskCancelledException e) {
+                        wrapped.onFailure(e);
                         return;
+                    } catch (Throwable t) {
+                        logger.debug("unexpected error decoding spilled listing for key [{}]", key, t);
+                        hit = null;
                     }
-                    if (isSsdHitStillValid(cache, lease, key, capturedGen, hit)) {
-                        wrapped.onResponse(hit);
-                        return;
+                    if (hit != null) {
+                        Runnable hook = beforeSsdDecodeHandoffForTests;
+                        if (hook != null) {
+                            hook.run();
+                        }
+                        if (cancelled != null && cancelled.getAsBoolean()) {
+                            wrapped.onFailure(new TaskCancelledException("Listing cancelled"));
+                            return;
+                        }
+                        if (isSsdHitStillValid(cache, lease, key, capturedGen, hit)) {
+                            wrapped.onResponse(hit);
+                            return;
+                        }
                     }
-                }
-                try {
-                    compute.accept(wrapped.map(ExternalSourceCacheService.this::newCompleteListingEntry));
-                } catch (Throwable t) {
-                    wrapped.onFailure(t instanceof Exception ex ? ex : new RuntimeException(t));
-                }
+                    try {
+                        compute.accept(wrapped.map(ExternalSourceCacheService.this::newCompleteListingEntry));
+                    } catch (Throwable t) {
+                        wrapped.onFailure(t instanceof Exception ex ? ex : new RuntimeException(t));
+                    }
+                });
             }
 
             @Override
@@ -895,7 +884,11 @@ public class ExternalSourceCacheService implements Closeable {
                 readTask.abort();
             } else if (finished.compareAndSet(false, true)) {
                 lease.close();
-                compute.accept(wrapped.map(this::newCompleteListingEntry));
+                runWithOriginContext(
+                    callerContext,
+                    callerObserver,
+                    () -> compute.accept(wrapped.map(this::newCompleteListingEntry))
+                );
             }
         }
     }
@@ -1042,7 +1035,11 @@ public class ExternalSourceCacheService implements Closeable {
             }
             return putResult.retained();
         }
-        return tryEnqueueSpill(cache, key, stamped, partitionGen, true);
+        boolean queued = tryEnqueueSpill(cache, key, stamped, partitionGen, true);
+        if (queued) {
+            listingStore.invalidate(key);
+        }
+        return queued;
     }
 
     private void onListingHeapRemoved(RemovalNotification<ListingCacheKey, ListingCacheEntry> notification) {
@@ -1121,7 +1118,7 @@ public class ExternalSourceCacheService implements Closeable {
         boolean queued = cache.offerStreamingAsync(
             diskKey,
             exactLen,
-            entry.estimatedBytes(),
+            entry.producerHeapBytes(),
             hasExpiry,
             expiresAt,
             ticket,
@@ -1306,6 +1303,19 @@ public class ExternalSourceCacheService implements Closeable {
 
         int encodedLength() {
             return encodedLength;
+        }
+
+        long producerHeapBytes() {
+            long base = saturatingAdd(LISTING_ENTRY_SHALLOW_BYTES, fileList.planningBytes());
+            return saturatingAdd(base, fileList.listingWarningBytes());
+        }
+
+        private static long saturatingAdd(long a, long b) {
+            long sum = a + b;
+            if (((a ^ sum) & (b ^ sum)) < 0L) {
+                return Long.MAX_VALUE;
+            }
+            return sum;
         }
 
         long admittedPartitionGeneration() {

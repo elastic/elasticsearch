@@ -371,6 +371,52 @@ public class CompactListingCodecTests extends ESTestCase {
         return new StorageEntry(StoragePath.of("s3://bucket/" + name), 1L, Instant.EPOCH, version);
     }
 
+    public void testTightDecodeBudgetRejectsShortStringsAndNumericCellsAndReleases() throws Exception {
+        String base = "s3://bucket/data/";
+        String[] tokens = { "part-0.parquet" };
+        short[] pathTokens = { 0 };
+        int[] pathStarts = { 0, 1 };
+        long[] sizes = { 10L };
+        long[] mtimes = { 1_700_000_000L };
+        LinkedHashMap<String, DataType> cols = new LinkedHashMap<>();
+        cols.put("s", DataType.KEYWORD);
+        cols.put("i", DataType.INTEGER);
+        cols.put("l", DataType.LONG);
+        cols.put("d", DataType.DOUBLE);
+        Object[][] values = new Object[][] {
+            new Object[] { "abcdefgh" },
+            new Object[] { Integer.valueOf(7) },
+            new Object[] { Long.valueOf(99L) },
+            new Object[] { Double.valueOf(1.5d) }
+        };
+        PartitionMetadata pm = PartitionMetadata.fromColumnar(cols, values, 1, 1, null, 4);
+        DictionaryFileList list = new DictionaryFileList(
+            base,
+            tokens,
+            pathTokens,
+            pathStarts,
+            sizes,
+            mtimes,
+            null,
+            ".parquet",
+            base + "*.parquet",
+            pm,
+            1,
+            null,
+            List.of()
+        );
+        byte[] encoded = encodeWithScratch(list, 32);
+
+        // Budget large enough for raw UTF-16 bytes + 4 bytes/cell, but smaller than object/string reserves.
+        long oldUnderestimate = 256L;
+        expectDecodeFailure(encoded, 10, new CompactListingCodec.DecodeBudget(oldUnderestimate));
+
+        CompactListingCodec.DecodeBudget generous = new CompactListingCodec.DecodeBudget(DEFAULT_BUDGET);
+        FileList decoded = decodeWithTinyChunks(encoded, 10, generous, 32, 7);
+        assertListingEquals(list, decoded);
+        assertEquals(0L, generous.inProgressBytes());
+    }
+
     private static byte[] encodeWithScratch(FileList list, int scratchBytes) throws IOException {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         CompactListingCodec.writeTo(list, out::write, scratchBytes);

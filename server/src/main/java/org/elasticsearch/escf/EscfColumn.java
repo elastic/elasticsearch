@@ -206,8 +206,13 @@ public abstract class EscfColumn implements SliceableColumn {
         if (isDense() == false) {
             return true;
         }
-        for (int d = 0; d < docCount; d++) {
-            if (isNull(d)) {
+        if (constantTypeByte != SourceValueType.NONE) {
+            // A column of a single type holds no nulls
+            return false;
+        }
+        final EscfColumnCursor rows = cursor();
+        while (rows.next()) {
+            if (rows.isNull()) {
                 return true;
             }
         }

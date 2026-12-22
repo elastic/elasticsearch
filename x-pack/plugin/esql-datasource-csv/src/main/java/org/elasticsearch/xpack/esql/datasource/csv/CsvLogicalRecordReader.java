@@ -211,7 +211,7 @@ final class CsvLogicalRecordReader {
         }
     }
 
-    private static final String LINE_SPANNING_RECORD_MESSAGE = "A quoted field or an escaped line break spans several lines, "
+    static final String LINE_SPANNING_RECORD_MESSAGE = "A quoted field or an escaped line break spans several lines, "
         + "but [multiline_fields] is not [true], so files are read and split on the assumption that no value does. Set "
         + "[multiline_fields] to [true] to read such values";
 

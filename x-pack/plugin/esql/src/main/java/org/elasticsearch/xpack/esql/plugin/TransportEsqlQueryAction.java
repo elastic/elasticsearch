@@ -451,7 +451,7 @@ public class TransportEsqlQueryAction extends HandledTransportAction<EsqlQueryRe
         AtomicBoolean metricsCollected = new AtomicBoolean();
         // the completion info of the final compute, once it completed
         AtomicReference<DriverCompletionInfo> finalWork = new AtomicReference<>();
-        PlanRunner planRunner = (role, plan, configuration, foldCtx, planTimeProfile, maxResultSize, resultListener) -> computeService
+        PlanRunner planRunner = (role, plan, configuration, foldCtx, planTimeProfile, resultLimit, resultListener) -> computeService
             .execute(
                 sessionId,
                 (CancellableTask) task,
@@ -461,7 +461,7 @@ public class TransportEsqlQueryAction extends HandledTransportAction<EsqlQueryRe
                 foldCtx,
                 executionInfo,
                 planTimeProfile,
-                maxResultSize,
+                resultLimit,
                 resultListener
             );
         planExecutor.esql(

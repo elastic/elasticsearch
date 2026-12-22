@@ -14,4 +14,9 @@ final class ListDecodingException extends ParquetDecodingException implements Pa
     ListDecodingException(String message, ParquetDecodingException cause) {
         super(message, cause);
     }
+
+    @Override
+    public RuntimeException failure() {
+        return this;
+    }
 }

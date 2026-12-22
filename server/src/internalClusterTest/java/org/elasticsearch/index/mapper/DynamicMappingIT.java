@@ -8,10 +8,13 @@
  */
 package org.elasticsearch.index.mapper;
 
+import org.elasticsearch.action.ActionFuture;
 import org.elasticsearch.action.DocWriteRequest;
 import org.elasticsearch.action.DocWriteResponse;
 import org.elasticsearch.action.admin.cluster.health.ClusterHealthRequest;
 import org.elasticsearch.action.admin.indices.mapping.get.GetMappingsResponse;
+import org.elasticsearch.action.admin.indices.mapping.put.PutMappingRequest;
+import org.elasticsearch.action.admin.indices.mapping.put.TransportAutoPutMappingAction;
 import org.elasticsearch.action.bulk.BulkItemResponse;
 import org.elasticsearch.action.bulk.BulkRequest;
 import org.elasticsearch.action.bulk.BulkResponse;
@@ -19,10 +22,12 @@ import org.elasticsearch.action.delete.DeleteRequest;
 import org.elasticsearch.action.fieldcaps.FieldCapabilities;
 import org.elasticsearch.action.fieldcaps.FieldCapabilitiesResponse;
 import org.elasticsearch.action.index.IndexRequest;
+import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.action.support.WriteRequest;
 import org.elasticsearch.action.update.UpdateRequest;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.ClusterStateUpdateTask;
+import org.elasticsearch.cluster.action.index.MappingUpdatedAction;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.MappingMetadata;
 import org.elasticsearch.cluster.service.ClusterService;
@@ -44,6 +49,8 @@ import org.elasticsearch.script.field.WriteField;
 import org.elasticsearch.search.SearchHit;
 import org.elasticsearch.test.ESIntegTestCase;
 import org.elasticsearch.test.InternalSettingsPlugin;
+import org.elasticsearch.test.transport.MockTransportService;
+import org.elasticsearch.transport.TransportChannel;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentFactory;
 import org.elasticsearch.xcontent.XContentType;
@@ -60,6 +67,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
@@ -70,6 +78,7 @@ import static org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper.BBQ_
 import static org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper.MIN_DIMS_FOR_DYNAMIC_FLOAT_MAPPING;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertHitCount;
+import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertNoFailures;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertResponse;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertSearchHits;
 import static org.hamcrest.Matchers.aMapWithSize;
@@ -86,7 +95,7 @@ public class DynamicMappingIT extends ESIntegTestCase {
 
     @Override
     protected Collection<Class<? extends Plugin>> nodePlugins() {
-        return Collections.singleton(InternalSettingsPlugin.class);
+        return List.of(InternalSettingsPlugin.class, MockTransportService.TestPlugin.class);
     }
 
     public void testConflictingDynamicMappings() {
@@ -1348,5 +1357,76 @@ public class DynamicMappingIT extends ESIntegTestCase {
             assertTrue(new WriteField("properties.vector", () -> updatedMappings).exists());
             assertTrue(new WriteField("properties.vector.index_options.type", () -> updatedMappings).get("").toString().equals("bbq_hnsw"));
         });
+    }
+
+    /// (regression test) In the past we had rejected combined mapping updates retrying from the management thread pool, but the
+    /// management thread pool is used to handle the responses from the update mappings, so this led to deadlocks.
+    public void testRejectedCombinedMappingUpdateDoesNotBlockManagementThread() throws Exception {
+        String dataNode = internalCluster().startDataOnlyNode(
+            Settings.builder()
+                .put("thread_pool.management.core", 1)
+                .put("thread_pool.management.max", 1)
+                .put(MappingUpdatedAction.INDICES_MAX_IN_FLIGHT_UPDATES_SETTING.getKey(), 1)
+                .build()
+        );
+        Settings indexSettings = indexSettings(1, 0).put(IndexMetadata.INDEX_ROUTING_REQUIRE_GROUP_SETTING.getKey() + "_name", dataNode)
+            .build();
+        createIndex(
+            "combined",
+            Settings.builder().put(indexSettings).put(MapperService.INDEX_MAPPING_COMBINE_DYNAMIC_UPDATES_SETTING.getKey(), true).build()
+        );
+        createIndex("other", indexSettings);
+        ensureGreen("combined", "other");
+
+        MappingUpdatedAction mappingUpdatedAction = internalCluster().getInstance(MappingUpdatedAction.class, dataNode);
+        AtomicInteger combinedIndexUpdates = new AtomicInteger();
+        PlainActionFuture<TransportChannel> combinedUpdate = new PlainActionFuture<>();
+        MockTransportService masterTransportService = MockTransportService.getInstance(internalCluster().getMasterName());
+        masterTransportService.<PutMappingRequest>addRequestHandlingBehavior(
+            TransportAutoPutMappingAction.TYPE.name(),
+            (handler, request, channel, task) -> {
+                if (request.getConcreteIndex().getName().equals("combined") && combinedIndexUpdates.incrementAndGet() == 2) {
+                    // The master holds the second mapping update of the combined index (i.e., the combined update of `field_1`
+                    // and `field_2`). Note that the first update of a bulk, `field_0` is sent on its own
+                    // (see `shouldLookAheadForMappingUpdates`).
+                    // Hold the second update so the combined bulk keeps the only permit while the other bulk waits for it.
+                    // When we reject it, the permit goes to the other bulk,
+                    // and the combined bulk's retry of `field_1` has to wait for a permit.
+                    combinedUpdate.onResponse(channel);
+                } else {
+                    handler.messageReceived(request, channel, task);
+                }
+            }
+        );
+
+        try {
+            // the combined bulk sends the update of its first operation, then the combined update, which holds the only permit
+            ActionFuture<BulkResponse> combinedBulk = client().prepareBulk()
+                .add(prepareIndex("combined").setSource(Map.of("field_0", 0)))
+                .add(prepareIndex("combined").setSource(Map.of("field_1", 1)))
+                .add(prepareIndex("combined").setSource(Map.of("field_2", 2)))
+                .execute();
+            TransportChannel combinedUpdateChannel = safeGet(combinedUpdate);
+
+            // a write thread of the other bulk waits for the permit because there's only one permit
+            ActionFuture<BulkResponse> otherBulk = client().prepareBulk()
+                .add(prepareIndex("other").setSource(Map.of("other", 1)))
+                .execute();
+            assertBusy(() -> assertThat(mappingUpdatedAction.blockedThreads(), equalTo(1)));
+
+            // the master rejects the combined update and the management thread releases the permit, which goes to the other bulk
+            combinedUpdateChannel.sendResponse(new IllegalArgumentException("combined update rejected"));
+
+            // The management thread must be free to handle the response to the other bulk's update, and the combined bulk sends the
+            // updates of its remaining operations on their own. Otherwise, we would have a deadlock.
+            assertNoFailures(safeGet(otherBulk));
+            assertNoFailures(safeGet(combinedBulk));
+
+            // 4 = (1 for `field_0`) + (1 for the combined updated of `field_1` and `field_2` that the master rejected)
+            // + (1 for the `field_1` retry after the rejected update) + (1 for `field_2` alone)
+            assertThat(combinedIndexUpdates.get(), equalTo(4));
+        } finally {
+            masterTransportService.clearAllRules();
+        }
     }
 }

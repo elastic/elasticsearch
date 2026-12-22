@@ -15,6 +15,8 @@ import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.FixedBitSet;
 import org.apache.lucene.util.IntsRef;
+import org.elasticsearch.common.bytes.BytesReference;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.plugins.internal.MeteringModel;
 import org.elasticsearch.sourcebatch.ArrayReader;
 import org.elasticsearch.sourcebatch.SourceValueType;
@@ -24,6 +26,9 @@ import org.elasticsearch.sourcebatch.SourceValueType;
  * columnar list layout: a per-row element-range offset vector ({@code offsets}) over a single dense
  * primitive {@code child} sub-column. Row {@code d}'s elements are the child elements in
  * {@code [offsets[d], offsets[d + 1])}. There are no inline arrays.
+ *
+ * <p>The child is a LONG, DOUBLE, FLOAT, STRING or BINARY column without absent rows; an array of any other elements is
+ * stored in a {@link EscfColumnKind#UNION} column instead.
  */
 final class EscfArrayColumn extends EscfColumn {
 
@@ -32,8 +37,17 @@ final class EscfArrayColumn extends EscfColumn {
 
     EscfArrayColumn(int docCount, FixedBitSet validity, EscfColumn child, IntsRef rowOffsets) {
         super(docCount, validity, SourceValueType.FIXED_ARRAY);
+        assert isValidChildKind(child.kind()) : "invalid array child kind [" + EscfColumnKind.name(child.kind()) + "]";
+        assert child.validity == null : "array child must not have absent rows";
         this.child = child;
         this.rowOffsets = rowOffsets;
+    }
+
+    private static boolean isValidChildKind(byte kind) {
+        return switch (kind) {
+            case EscfColumnKind.LONG, EscfColumnKind.DOUBLE, EscfColumnKind.FLOAT, EscfColumnKind.STRING, EscfColumnKind.BINARY -> true;
+            default -> false;
+        };
     }
 
     EscfColumn child() {
@@ -78,26 +92,43 @@ final class EscfArrayColumn extends EscfColumn {
 
     @Override
     public ArrayReader getArrayValue(int row) {
-        int elemFrom = intAt(rowOffsets, row);
-        int elemTo = intAt(rowOffsets, row + 1);
-        return new ColumnarArrayReader(child, elemFrom, elemTo);
+        final int from = intAt(rowOffsets, row);
+        final EscfColumnCursor elements = child.cursor();
+        elements.advanceTo(from);
+        return new ColumnarArrayReader(elements, intAt(rowOffsets, row + 1) - from);
     }
 
     @Override
     public float[] numericArrayAsFloats(int row, int length) {
-        int elemFrom = intAt(rowOffsets, row);
-        if (intAt(rowOffsets, row + 1) - elemFrom != length) {
+        return readFloats(child.cursor(), row, length);
+    }
+
+    /**
+     * The elements of {@code row} narrowed to floats, read in bulk through {@code elements}, a cursor over the child that is not
+     * past the row's first element and is moved to it, or {@code null} when the child is not numeric or the row does not have
+     * exactly {@code length} elements.
+     */
+    @Nullable
+    private float[] readFloats(EscfColumnCursor elements, int row, int length) {
+        final int from = intAt(rowOffsets, row);
+        if (intAt(rowOffsets, row + 1) - from != length) {
             return null;
         }
-        if (child instanceof EscfFloatColumn floats) {
-            float[] values = new float[length];
-            floats.readFloats(elemFrom, values);
-            return values;
+        if (elements instanceof EscfFloatColumn.FloatCursor floats) {
+            final float[] dst = new float[length];
+            if (length > 0) {
+                floats.advanceTo(from);
+                floats.readFloats(dst);
+            }
+            return dst;
         }
-        if (child instanceof AbstractFixed64Column numbers) {
-            float[] values = new float[length];
-            numbers.readFloats(elemFrom, values);
-            return values;
+        if (elements instanceof AbstractFixed64Column.Fixed64Cursor numbers) {
+            final float[] dst = new float[length];
+            if (length > 0) {
+                numbers.advanceTo(from);
+                numbers.readFloats(dst);
+            }
+            return dst;
         }
         return null;
     }
@@ -112,15 +143,23 @@ final class EscfArrayColumn extends EscfColumn {
         return new ArrayCursor(this);
     }
 
-    /** The cursor of an ARRAY column, which reads the run of child elements the row it is on holds. */
+    /**
+     * The cursor of an ARRAY column, which reads the run of child elements the row it is on holds. It keeps a cursor over the
+     * child, which every row moves forward to its first element and hands a copy of to its {@link ColumnarArrayReader}, so the
+     * element cursor walks the child once along with the rows.
+     */
     private static final class ArrayCursor extends EscfColumnCursor {
+
+        private final EscfColumnCursor elements;
 
         ArrayCursor(EscfArrayColumn column) {
             super(column);
+            this.elements = column.child.cursor();
         }
 
         private ArrayCursor(ArrayCursor other) {
             super(other);
+            this.elements = other.elements.copy();
         }
 
         private EscfArrayColumn column() {
@@ -134,12 +173,16 @@ final class EscfArrayColumn extends EscfColumn {
 
         @Override
         public ArrayReader arrayValue() {
-            return column().getArrayValue(current());
+            final int row = current();
+            final IntsRef rowOffsets = column().rowOffsets;
+            final int from = intAt(rowOffsets, row);
+            elements.advanceTo(from);
+            return new ColumnarArrayReader(elements.copy(), intAt(rowOffsets, row + 1) - from);
         }
 
         @Override
         public float[] numericArrayAsFloats(int length) {
-            return column().numericArrayAsFloats(current(), length);
+            return column().readFloats(elements, current(), length);
         }
 
         @Override
@@ -212,8 +255,8 @@ final class EscfArrayColumn extends EscfColumn {
      * binary element counts 0 bytes, as it is not a fixed-width element type). The child is a dense
      * column of one kind, so {@code childKind} settles the per-element size for the whole range: a string
      * child is sized from its cumulative offsets and a fixed-64 child from the element count, without a
-     * per-element type lookup. Other child kinds, which the encoder does not produce, fall back to
-     * walking the elements.
+     * per-element type lookup. Any other kind is promoted to {@link EscfColumnKind#UNION} in
+     * {@link EscfColumnBuilder#addArray}.
      */
     private int elementsSizeInBytes(byte childKind, int elemFrom, int elemTo) {
         return switch (childKind) {
@@ -222,17 +265,8 @@ final class EscfArrayColumn extends EscfColumn {
             // that the size does not depend on how the batch stores them.
             case EscfColumnKind.LONG, EscfColumnKind.DOUBLE, EscfColumnKind.FLOAT -> (elemTo - elemFrom) * Long.BYTES;
             case EscfColumnKind.BINARY -> 0;
-            default -> {
-                int size = 0;
-                ArrayReader array = new ColumnarArrayReader(child, elemFrom, elemTo);
-                while (array.next()) {
-                    byte type = array.type();
-                    size += type == SourceValueType.STRING
-                        ? array.textValue().bytes().length()
-                        : Math.max(SourceValueType.elemDataSize(type), 0);
-                }
-                yield size;
-            }
+            // Any other kind is promoted to a union
+            default -> throw new IllegalStateException("unexpected array child kind [" + EscfColumnKind.name(childKind) + "]");
         };
     }
 
@@ -359,8 +393,14 @@ final class EscfArrayColumn extends EscfColumn {
 
     @Override
     EscfColumn sliceInternal(int from, int count) {
-        // Child stays full/unsliced — ColumnarArrayReader uses absolute element indices.
+        // Child stays full/unsliced — the element cursors walk it by absolute element indices.
         return new EscfArrayColumn(count, windowValidity(validity, from, count), child, sliceOffsets(rowOffsets, from, count));
+    }
+
+    @Override
+    @Nullable
+    BytesReference payload() {
+        return null;
     }
 
     @Override

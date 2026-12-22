@@ -101,10 +101,10 @@ public class RestStoreUsageAction extends BaseRestHandler {
                 throw invalid(index, "usage.sub_type", "sub_type must be printable ASCII");
             }
             StoreUsageAction.UsageRecord record = new StoreUsageAction.UsageRecord(
-                usageType,
-                subType,
                 namespacedId(usageType, id),
                 usageTimestamp,
+                usageType,
+                subType,
                 quantity
             );
             StoreUsageAction.UsageRecord.Violation violation = record.violation();

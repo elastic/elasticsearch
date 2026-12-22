@@ -345,7 +345,7 @@ public class UsageRecordsParserTests extends ESTestCase {
     }
 
     private static StoreUsageAction.UsageRecord parsed(String type, String subType, String id, Instant usageTimestamp, long quantity) {
-        return new StoreUsageAction.UsageRecord(type, subType, id, usageTimestamp, quantity);
+        return new StoreUsageAction.UsageRecord(id, usageTimestamp, type, subType, quantity);
     }
 
     private static List<StoreUsageAction.UsageRecord> parse(String json) throws IOException {

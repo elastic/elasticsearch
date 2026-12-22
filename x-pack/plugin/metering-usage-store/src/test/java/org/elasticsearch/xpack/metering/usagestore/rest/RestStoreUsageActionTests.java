@@ -59,8 +59,8 @@ public class RestStoreUsageActionTests extends RestActionTestCase {
         assertThat(
             written.get().records(),
             contains(
-                new StoreUsageAction.UsageRecord("workflows", null, "workflows\u001Fid-1", usageTimestamp, 3),
-                new StoreUsageAction.UsageRecord("workflows", "managed", "workflows\u001Fid-2", usageTimestamp, 2)
+                new StoreUsageAction.UsageRecord("workflows\u001Fid-1", usageTimestamp, "workflows", null, 3),
+                new StoreUsageAction.UsageRecord("workflows\u001Fid-2", usageTimestamp, "workflows", "managed", 2)
             )
         );
     }
@@ -99,7 +99,7 @@ public class RestStoreUsageActionTests extends RestActionTestCase {
     public void testAValidRecordIsReturnedWithItsIdNamespaced() {
         assertThat(
             validate(record("workflows", "id-1")),
-            equalTo(new StoreUsageAction.UsageRecord("workflows", null, "workflows\u001Fid-1", NOW, 3))
+            equalTo(new StoreUsageAction.UsageRecord("workflows\u001Fid-1", NOW, "workflows", null, 3))
         );
     }
 
@@ -111,7 +111,7 @@ public class RestStoreUsageActionTests extends RestActionTestCase {
         String value = new String(chars);
         assertThat(
             validate(record(value, value, value)),
-            equalTo(new StoreUsageAction.UsageRecord(value, value, value + "\u001F" + value, NOW, 3))
+            equalTo(new StoreUsageAction.UsageRecord(value + "\u001F" + value, NOW, value, value, 3))
         );
     }
 
@@ -183,10 +183,10 @@ public class RestStoreUsageActionTests extends RestActionTestCase {
         Instant earliest = NOW.minus(Duration.ofDays(7));
         Instant latest = NOW.plus(Duration.ofDays(1));
         for (Instant accepted : List.of(earliest, latest)) {
-            assertThat(validate(new StoreUsageAction.UsageRecord("workflows", null, "id-1", accepted, 3)), notNullValue());
+            assertThat(validate(new StoreUsageAction.UsageRecord("id-1", accepted, "workflows", null, 3)), notNullValue());
         }
         for (Instant rejected : List.of(earliest.minusNanos(1), latest.plusNanos(1), Instant.EPOCH)) {
-            assertInvalid(new StoreUsageAction.UsageRecord("workflows", null, "id-1", rejected, 3), message);
+            assertInvalid(new StoreUsageAction.UsageRecord("id-1", rejected, "workflows", null, 3), message);
         }
     }
 
@@ -207,14 +207,14 @@ public class RestStoreUsageActionTests extends RestActionTestCase {
     }
 
     private static StoreUsageAction.UsageRecord record(String type, String subType, String id) {
-        return new StoreUsageAction.UsageRecord(type, subType, id, NOW, 3);
+        return new StoreUsageAction.UsageRecord(id, NOW, type, subType, 3);
     }
 
     private static StoreUsageAction.UsageRecord validate(StoreUsageAction.UsageRecord record) {
         return new RestStoreUsageAction.RecordValidator(NOW).validate(
             0,
             record.id(),
-            record.usageTimestamp(),
+            record.timestamp(),
             record.type(),
             record.subType(),
             record.quantity()

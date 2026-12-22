@@ -86,18 +86,14 @@ public class StoreUsageAction extends ActionType<ActionResponse.Empty> {
 
     /**
      * Usage record for persistence.
-     * <p>
-     * Contract for producers (REST validation holds Kibana to the same): a resend keeps its id, usage timestamp and sub-type,
-     * and sub-types are low cardinality. Load-bearing with compaction (9.8): the sub-type is a compaction key, and a resend
-     * under a changed sub-type or timestamp whose original was already compacted is counted twice.
      *
-     * @param type usage type
-     * @param subType optional sub-type breaking down usage within its type, absent on most records; must be low cardinality
-     * @param id deduplication id; prefixed with type by the REST api; otherwise obligation of the producer
-     * @param usageTimestamp usage timestamp
-     * @param quantity metered quantity
+     * @param id         deduplication id; prefixed with type by the REST api; otherwise obligation of the producer
+     * @param timestamp  usage timestamp
+     * @param type       usage type
+     * @param subType    optional, low cardinality usage sub-type breaking down usage within its type
+     * @param quantity   metered quantity
      */
-    public record UsageRecord(String type, @Nullable String subType, String id, Instant usageTimestamp, long quantity) {
+    public record UsageRecord(String id, Instant timestamp, String type, @Nullable String subType, long quantity) {
 
         /** The longest id. Ids are ASCII: one byte per char. */
         public static final int MAX_ID_LENGTH = IndexRequest.MAX_DOCUMENT_ID_LENGTH_IN_BYTES;
@@ -127,7 +123,7 @@ public class StoreUsageAction extends ActionType<ActionResponse.Empty> {
         public UsageRecord {
             Objects.requireNonNull(type, "type");
             Objects.requireNonNull(id, "id");
-            Objects.requireNonNull(usageTimestamp, "usageTimestamp");
+            Objects.requireNonNull(timestamp, "usageTimestamp");
         }
 
         @Nullable

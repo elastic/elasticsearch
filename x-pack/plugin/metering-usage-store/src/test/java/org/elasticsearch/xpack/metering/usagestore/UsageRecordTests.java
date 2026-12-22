@@ -23,8 +23,8 @@ public class UsageRecordTests extends ESTestCase {
 
     public void testAValidRecordHasNoViolation() {
         assertThat(record("workflows", "abc").violation(), nullValue());
-        assertThat(new StoreUsageAction.UsageRecord("workflows", null, "abc", Instant.EPOCH, -1).violation(), nullValue());
-        assertThat(new StoreUsageAction.UsageRecord("workflows", "managed", "abc", Instant.EPOCH, 1).violation(), nullValue());
+        assertThat(new StoreUsageAction.UsageRecord("abc", Instant.EPOCH, "workflows", null, -1).violation(), nullValue());
+        assertThat(new StoreUsageAction.UsageRecord("abc", Instant.EPOCH, "workflows", "managed", 1).violation(), nullValue());
     }
 
     public void testEmptyId() {
@@ -83,6 +83,6 @@ public class UsageRecordTests extends ESTestCase {
     }
 
     private static StoreUsageAction.UsageRecord record(String type, String subType, String id) {
-        return new StoreUsageAction.UsageRecord(type, subType, id, Instant.EPOCH, 1);
+        return new StoreUsageAction.UsageRecord(id, Instant.EPOCH, type, subType, 1);
     }
 }

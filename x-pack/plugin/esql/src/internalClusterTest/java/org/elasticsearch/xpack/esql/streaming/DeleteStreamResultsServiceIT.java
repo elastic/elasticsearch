@@ -7,7 +7,6 @@
 
 package org.elasticsearch.xpack.esql.streaming;
 
-import org.apache.logging.log4j.Level;
 import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.ResourceNotFoundException;
@@ -15,6 +14,11 @@ import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionRequest;
 import org.elasticsearch.action.ActionResponse;
 import org.elasticsearch.action.ActionType;
+import org.elasticsearch.action.DocWriteRequest;
+import org.elasticsearch.action.bulk.BulkItemResponse;
+import org.elasticsearch.action.bulk.BulkRequest;
+import org.elasticsearch.action.bulk.BulkResponse;
+import org.elasticsearch.action.bulk.TransportBulkAction;
 import org.elasticsearch.action.delete.DeleteRequest;
 import org.elasticsearch.action.get.GetResponse;
 import org.elasticsearch.action.get.TransportGetAction;
@@ -39,7 +43,6 @@ import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskAwareRequest;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.tasks.TaskManager;
-import org.elasticsearch.test.MockLog;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.xpack.esql.action.AbstractEsqlIntegTestCase;
@@ -64,10 +67,12 @@ import java.util.function.Consumer;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.INDEX;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
+import static org.hamcrest.Matchers.sameInstance;
 
 /**
  * {@link DeleteStreamResultsService} against the real stream index and the real {@link TaskManager} of one node. Streams are stored
@@ -88,6 +93,9 @@ public class DeleteStreamResultsServiceIT extends AbstractEsqlIntegTestCase {
 
     private final List<Runnable> cleanups = new ArrayList<>();
 
+    /** The writers that {@link #scheduleWriter} scheduled and that have not run yet. */
+    private final AtomicInteger scheduledWriters = new AtomicInteger();
+
     @Before
     public void chooseNode() {
         nodeName = randomFrom(internalCluster().getNodeNames());
@@ -97,45 +105,67 @@ public class DeleteStreamResultsServiceIT extends AbstractEsqlIntegTestCase {
     }
 
     @After
-    public void unregisterTasks() {
+    public void unregisterTasks() throws Exception {
+        // A test that failed before its delete waited for the writer leaves that writer scheduled. It must run before the next test
+        // starts, which would be blamed for what it throws.
+        assertTrue("a scheduled writer did not run", waitUntil(() -> scheduledWriters.get() == 0));
         cleanups.forEach(Runnable::run);
     }
 
     // ---- which stream ----
 
     public void testUnknownIdIsNotFound() {
-        StreamId id = streamId();
-        assertNotFound(id, deleteFailure(service(client(nodeName)), id, false));
+        assertDeleteIsNotFound(streamId().encoded());
+    }
+
+    public void testDeleteBeforeTheStreamIsStoredIsNotFoundAndCanBeRepeated() {
+        // The stream task has ended already and the first write of its writer has not arrived: nothing is stored to delete yet.
+        StreamId streamId = streamId();
+        assertDeleteIsNotFound(streamId.encoded());
+
+        int pages = randomIntBetween(0, 3);
+        String id = store(started(streamId), pages, randomFrom(Final.values()));
+        assertThat(delete(id), is(AcknowledgedResponse.TRUE));
+        assertNothingStored(id, pages);
     }
 
     public void testStoredStreamIsDeletedWithItsPagesAndASecondDeleteIsNotFound() {
         int pages = randomIntBetween(0, 5);
         String id = storeStream(pages, randomFrom(Final.values()));
-        assertThat(delete(service(client(nodeName)), id, false), is(AcknowledgedResponse.TRUE));
+        assertThat(delete(id), is(AcknowledgedResponse.TRUE));
         assertNothingStored(id, pages);
-        assertNotFound(StreamId.decode(id), deleteFailure(service(client(nodeName)), StreamId.decode(id), false));
+        assertDeleteIsNotFound(id);
     }
 
     // ---- a stream without a stream task ----
 
     public void testRunningStreamWithoutStreamTaskIsAConflictUnlessForced() {
+        // Its writer failed and dropped the final status, or is storing it right now: without a stream task the service cannot tell.
         String id = storeStream(2, null);
-        ElasticsearchStatusException e = as(
-            deleteFailure(service(client(nodeName)), StreamId.decode(id), false),
-            ElasticsearchStatusException.class
-        );
+        ElasticsearchStatusException e = as(deleteFailure(id), ElasticsearchStatusException.class);
         assertThat(e.status(), is(RestStatus.CONFLICT));
-        assertThat(metadata(id).status(), is(StreamMetadata.Status.RUNNING));
+        assertThat("the stream is not tombstoned", metadata(id).expiration().isAfter(Instant.now()), is(true));
 
-        // The page count is stored with the final status, so a forced delete only tombstones. SystemIndexStreamDeleter has a TODO.
         assertThat(delete(service(client(nodeName)), id, true), is(AcknowledgedResponse.TRUE));
+        // The page count is stored with the final status, so the pages and the metadata stay for the reaper.
         assertTombstoned(id);
+        assertThat(metadata(id).status(), is(StreamMetadata.Status.RUNNING));
+        assertThat(pageExists(id, 0), is(true));
+        // Readers no longer find it, and neither does another delete, forced or not.
+        assertDeleteIsNotFound(id);
+    }
+
+    public void testForceDeletesAStreamWithAFinalStatusAsWithoutForce() {
+        int pages = randomIntBetween(0, 3);
+        String id = storeStream(pages, randomFrom(Final.values()));
+        assertThat(delete(service(client(nodeName)), id, true), is(AcknowledgedResponse.TRUE));
+        assertNothingStored(id, pages);
     }
 
     public void testExpiredStreamIsNotFoundAndStaysStored() {
         String id = storeStream(1, Final.COMPLETE, Instant.now().minusSeconds(3600));
         // The reader still finds an expired stream, the deleter does not delete it: what is stored is left for the reaper.
-        assertNotFound(StreamId.decode(id), deleteFailure(service(client(nodeName)), StreamId.decode(id), false));
+        assertDeleteIsNotFound(id);
         assertThat(metadata(id), notNullValue());
         assertThat(pageExists(id, 0), is(true));
     }
@@ -149,16 +179,11 @@ public class DeleteStreamResultsServiceIT extends AbstractEsqlIntegTestCase {
         Final finalStatus = randomFrom(Final.values());
         AtomicBoolean finalStatusStored = new AtomicBoolean();
         writerFinishesAfterCancel(task, () -> {
-            StreamMetadata started = metadata(id);
-            indexMetadata(switch (finalStatus) {
-                case COMPLETE -> started.complete(false, 10, 2, 2);
-                case FAILED -> started.failed(10, 2, 2, new RuntimeException("test"));
-                case CANCELED -> started.canceled(10, 2, 2);
-            });
+            indexMetadata(finalStatus.of(metadata(id), 2));
             finalStatusStored.set(true);
         });
 
-        assertThat(delete(service(client(nodeName)), id, false), is(AcknowledgedResponse.TRUE));
+        assertThat(delete(id), is(AcknowledgedResponse.TRUE));
         assertThat("the delete waited for the final status", finalStatusStored.get(), is(true));
         assertThat(task.isCancelled(), is(true));
         assertNothingStored(id, 2);
@@ -173,14 +198,14 @@ public class DeleteStreamResultsServiceIT extends AbstractEsqlIntegTestCase {
             indexMetadata(metadata(id).canceled(10, 1, 1));
         });
 
-        assertThat(delete(service(client(nodeName)), id, false), is(AcknowledgedResponse.TRUE));
+        assertThat(delete(id), is(AcknowledgedResponse.TRUE));
         assertNothingStored(id, 1);
     }
 
     public void testCancelledStreamTaskWithoutWriterIsNotWaitedFor() {
         EsqlStreamQueryRequestTask task = registerStreamTask();
         assertThat(task.writerCompletion(), nullValue());
-        assertThat(delete(service(client(nodeName), SHORT_WAIT), task.streamId().encoded(), false), is(AcknowledgedResponse.TRUE));
+        assertThat(delete(service(client(nodeName), SHORT_WAIT), task.streamId().encoded()), is(AcknowledgedResponse.TRUE));
         assertThat(task.isCancelled(), is(true));
     }
 
@@ -189,18 +214,7 @@ public class DeleteStreamResultsServiceIT extends AbstractEsqlIntegTestCase {
         String id = storeStream(task, 2, null);
         // The writer failed: it completed without a final status.
         writerFinishesAfterCancel(task, () -> {});
-        try (var mockLog = MockLog.capture(DeleteStreamResultsService.class)) {
-            mockLog.addExpectation(
-                new MockLog.SeenEventExpectation(
-                    "no final status",
-                    DeleteStreamResultsService.class.getCanonicalName(),
-                    Level.WARN,
-                    "*has no final status after its writer finished*"
-                )
-            );
-            assertThat(delete(service(client(nodeName)), id, false), is(AcknowledgedResponse.TRUE));
-            mockLog.assertAllExpectationsMatched();
-        }
+        assertThat(delete(id), is(AcknowledgedResponse.TRUE));
         assertTombstoned(id);
     }
 
@@ -208,7 +222,7 @@ public class DeleteStreamResultsServiceIT extends AbstractEsqlIntegTestCase {
         EsqlStreamQueryRequestTask task = registerStreamTask();
         String id = storeStream(task, 0, null);
         writerFinishesAfterCancel(task, () -> removeMetadata(id));
-        assertThat(delete(service(client(nodeName)), id, false), is(AcknowledgedResponse.TRUE));
+        assertThat(delete(id), is(AcknowledgedResponse.TRUE));
     }
 
     // ---- a stream task that ends on its own before the cancel ----
@@ -222,7 +236,7 @@ public class DeleteStreamResultsServiceIT extends AbstractEsqlIntegTestCase {
             finalStatusStored.set(true);
         });
 
-        assertThat(delete(service(endingTheStream), id, false), is(AcknowledgedResponse.TRUE));
+        assertThat(delete(service(endingTheStream), id), is(AcknowledgedResponse.TRUE));
         assertThat("the delete waited for the final status", finalStatusStored.get(), is(true));
         assertThat("the stream task had ended, there was nothing to cancel", task.isCancelled(), is(false));
         assertNothingStored(id, 2);
@@ -235,7 +249,7 @@ public class DeleteStreamResultsServiceIT extends AbstractEsqlIntegTestCase {
         String id = storeStream(task, 2, null);
         // The writer never finishes.
         startWriter(task);
-        Exception e = deleteFailure(service(client(nodeName), SHORT_WAIT), task.streamId(), false);
+        Exception e = deleteFailure(service(client(nodeName), SHORT_WAIT), task.streamId().encoded());
         ElasticsearchStatusException elasticsearchStatusException = as(e, ElasticsearchStatusException.class);
         assertThat(elasticsearchStatusException.status(), is(RestStatus.CONFLICT));
         assertThat(task.isCancelled(), is(true));
@@ -243,8 +257,22 @@ public class DeleteStreamResultsServiceIT extends AbstractEsqlIntegTestCase {
         assertThat(pageExists(id, 0), is(true));
         // The writer finishes late. A retry finds no stream task and a stream that is final now, and deletes it.
         indexMetadata(metadata(id).canceled(10, 2, 2));
-        assertThat(delete(service(client(nodeName)), id, false), is(AcknowledgedResponse.TRUE));
+        assertThat(delete(id), is(AcknowledgedResponse.TRUE));
         assertNothingStored(id, 2);
+    }
+
+    public void testForcedDeleteTombstonesTheStreamWhenTheWaitGivesUp() {
+        EsqlStreamQueryRequestTask task = registerStreamTask();
+        String id = storeStream(task, 2, null);
+        // The writer never finishes.
+        startWriter(task);
+        assertThat(delete(service(client(nodeName), SHORT_WAIT), id, true), is(AcknowledgedResponse.TRUE));
+        assertThat(task.isCancelled(), is(true));
+        // What the writer has stored, and what it still stores, is left for the reaper.
+        assertTombstoned(id);
+        assertThat(metadata(id).status(), is(StreamMetadata.Status.RUNNING));
+        assertThat(pageExists(id, 0), is(true));
+        assertDeleteIsNotFound(id);
     }
 
     public void testDeleteContinuesInTheContextOfTheCallerAfterTheWriterFinished() throws Exception {
@@ -283,7 +311,7 @@ public class DeleteStreamResultsServiceIT extends AbstractEsqlIntegTestCase {
 
     public void testStreamTaskOfAnotherProjectIsNotCancelled() {
         EsqlStreamQueryRequestTask task = registerStreamTask("another-project");
-        assertNotFound(task.streamId(), inDefaultProject(l -> multiProjectService().delete(task.streamId(), false, l)).failure);
+        assertNotFound(task.streamId().encoded(), inDefaultProject(l -> multiProjectService().delete(task.streamId(), false, l)).failure);
         assertThat(task.isCancelled(), is(false));
     }
 
@@ -311,7 +339,7 @@ public class DeleteStreamResultsServiceIT extends AbstractEsqlIntegTestCase {
         Exception failure = randomBoolean()
             ? new IllegalStateException("simulated failure of the read")
             : new EsRejectedExecutionException("simulated rejection");
-        Exception e = deleteFailure(service(failingGets(failure)), StreamId.decode(id), false);
+        Exception e = deleteFailure(service(failingGets(failure)), id);
         assertThat(e, equalTo(failure));
         assertThat(
             ExceptionsHelper.status(e),
@@ -319,7 +347,7 @@ public class DeleteStreamResultsServiceIT extends AbstractEsqlIntegTestCase {
         );
         assertThat(metadata(id), notNullValue());
         // A retry works.
-        assertThat(delete(service(client(nodeName)), id, false), is(AcknowledgedResponse.TRUE));
+        assertThat(delete(id), is(AcknowledgedResponse.TRUE));
         assertNothingStored(id, 2);
     }
 
@@ -344,8 +372,45 @@ public class DeleteStreamResultsServiceIT extends AbstractEsqlIntegTestCase {
             }
         };
         writerFinishesAfterCancel(task, () -> {});
-        assertThat(deleteFailure(service(client), task.streamId(), false), equalTo(failure));
+        assertThat(deleteFailure(service(client), task.streamId().encoded()), equalTo(failure));
         assertThat(metadata(id), notNullValue());
+    }
+
+    public void testPageFailureWithANotFoundStatusIsPassedOn() {
+        String id = storeStream(2, Final.COMPLETE);
+        ResourceNotFoundException pageFailure = new ResourceNotFoundException("simulated failure of a page");
+        Client failingPages = new FilterClient(client(nodeName)) {
+            @Override
+            protected <Request extends ActionRequest, Response extends ActionResponse> void doExecute(
+                ActionType<Response> action,
+                Request request,
+                ActionListener<Response> listener
+            ) {
+                if (action == TransportBulkAction.TYPE) {
+                    BulkRequest bulk = (BulkRequest) request;
+                    BulkItemResponse[] items = new BulkItemResponse[bulk.requests().size()];
+                    for (int i = 0; i < items.length; i++) {
+                        DocWriteRequest<?> item = bulk.requests().get(i);
+                        items[i] = BulkItemResponse.failure(
+                            i,
+                            item.opType(),
+                            new BulkItemResponse.Failure(item.index(), item.id(), pageFailure)
+                        );
+                    }
+                    // the action is the bulk action, so the response of the listener is a bulk response
+                    @SuppressWarnings("unchecked")
+                    Response response = (Response) new BulkResponse(items, 1);
+                    listener.onResponse(response);
+                } else {
+                    super.doExecute(action, request, listener);
+                }
+            }
+        };
+        Exception e = deleteFailure(service(failingPages), id);
+        // The stream is tombstoned and its pages are left: that is not the 404 of a stream that is not stored.
+        assertThat(e.getMessage(), containsString("failed to delete [2] pages of stream [" + id + "]"));
+        assertThat(e.getCause(), sameInstance(pageFailure));
+        assertThat(pageExists(id, 0), is(true));
     }
 
     // ---- helpers: the service ----
@@ -364,12 +429,24 @@ public class DeleteStreamResultsServiceIT extends AbstractEsqlIntegTestCase {
         );
     }
 
+    private AcknowledgedResponse delete(String id) {
+        return delete(service(client(nodeName)), id, false);
+    }
+
+    private AcknowledgedResponse delete(DeleteStreamResultsService service, String id) {
+        return delete(service, id, false);
+    }
+
     private AcknowledgedResponse delete(DeleteStreamResultsService service, String id, boolean forceDelete) {
         return safeAwait(l -> service.delete(StreamId.decode(id), forceDelete, l));
     }
 
-    private Exception deleteFailure(DeleteStreamResultsService service, StreamId id, boolean forceDelete) {
-        return safeAwaitFailure(AcknowledgedResponse.class, l -> service.delete(id, forceDelete, l));
+    private Exception deleteFailure(String id) {
+        return deleteFailure(service(client(nodeName)), id);
+    }
+
+    private Exception deleteFailure(DeleteStreamResultsService service, String id) {
+        return safeAwaitFailure(AcknowledgedResponse.class, l -> service.delete(StreamId.decode(id), false, l));
     }
 
     private record Outcome(AcknowledgedResponse response, Exception failure) {}
@@ -466,10 +543,22 @@ public class DeleteStreamResultsServiceIT extends AbstractEsqlIntegTestCase {
     /** Starts the writer of the stream task: a moment after the task ends, it runs {@code stores} and completes, as the POST's does. */
     private void writerFinishesAfterCancel(EsqlStreamQueryRequestTask task, Runnable stores) {
         SubscribableListener<Void> writerCompletion = startWriter(task);
-        task.addListener(() -> threadPool.schedule(() -> {
+        task.addListener(() -> scheduleWriter(() -> {
             stores.run();
             writerCompletion.onResponse(null);
-        }, TimeValue.timeValueMillis(200), threadPool.generic()));
+        }));
+    }
+
+    /** Runs the writer of a stream a moment later on another thread, and lets the teardown wait for it. */
+    private void scheduleWriter(Runnable writer) {
+        scheduledWriters.incrementAndGet();
+        threadPool.schedule(() -> {
+            try {
+                writer.run();
+            } finally {
+                scheduledWriters.decrementAndGet();
+            }
+        }, TimeValue.timeValueMillis(200), threadPool.generic());
     }
 
     /**
@@ -488,10 +577,10 @@ public class DeleteStreamResultsServiceIT extends AbstractEsqlIntegTestCase {
             ) {
                 if (action == TransportGetAction.TYPE && ended.compareAndSet(false, true)) {
                     taskManager.unregister(task);
-                    threadPool.schedule(() -> {
+                    scheduleWriter(() -> {
                         writerDoes.run();
                         writerCompletion.onResponse(null);
-                    }, TimeValue.timeValueMillis(200), threadPool.generic());
+                    });
                 }
                 super.doExecute(action, request, listener);
             }
@@ -523,7 +612,16 @@ public class DeleteStreamResultsServiceIT extends AbstractEsqlIntegTestCase {
     private enum Final {
         COMPLETE,
         FAILED,
-        CANCELED
+        CANCELED;
+
+        /** The stream with this final status and that many pages. */
+        StreamMetadata of(StreamMetadata started, int pages) {
+            return switch (this) {
+                case COMPLETE -> started.complete(false, 10, pages, pages);
+                case FAILED -> started.failed(10, pages, pages, new RuntimeException("test"));
+                case CANCELED -> started.canceled(10, pages, pages);
+            };
+        }
     }
 
     private StreamId streamId() {
@@ -569,11 +667,7 @@ public class DeleteStreamResultsServiceIT extends AbstractEsqlIntegTestCase {
             indexPage(id, seq);
         }
         if (status != null) {
-            indexMetadata(switch (status) {
-                case COMPLETE -> started.complete(false, 10, pages, pages);
-                case FAILED -> started.failed(10, pages, pages, new RuntimeException("test"));
-                case CANCELED -> started.canceled(10, pages, pages);
-            });
+            indexMetadata(status.of(started, pages));
         }
         // The first write creates the index, and its replica may not have started yet: wait for it, so every copy has the stream.
         ensureGreen(INDEX);
@@ -658,8 +752,12 @@ public class DeleteStreamResultsServiceIT extends AbstractEsqlIntegTestCase {
         assertThat(stored.expiration(), equalTo(Instant.EPOCH));
     }
 
-    private static void assertNotFound(StreamId id, Exception e) {
+    private void assertDeleteIsNotFound(String id) {
+        assertNotFound(id, deleteFailure(id));
+    }
+
+    private static void assertNotFound(String id, Exception e) {
         ResourceNotFoundException resourceNotFoundException = as(e, ResourceNotFoundException.class);
-        assertThat(resourceNotFoundException.getMessage(), equalTo(id.encoded()));
+        assertThat(resourceNotFoundException.getMessage(), equalTo(id));
     }
 }

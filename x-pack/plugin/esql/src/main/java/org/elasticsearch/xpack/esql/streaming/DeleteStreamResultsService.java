@@ -34,8 +34,11 @@ import static org.elasticsearch.xpack.core.ClientHelper.ESQL_ORIGIN;
  * <p>
  * It does not check who the caller is, so it must not be reachable from an action yet.
  * <p>
- * Unlike the async service, it does not turn every failure into a {@code 404}: a client would read that as "gone" while the stream
- * may still be stored.
+ * A stream that is still {@code RUNNING} when it is deleted, with force or after its writer failed, is only tombstoned, as it has no
+ * number of pages yet: readers no longer find it, and the reaper of expired streams removes what is stored.
+ * <p>
+ * Unlike the async service, it does not turn every failure into a {@code 404}. A {@code 404} says that nothing is stored under the id
+ * now: a delete that comes before the first write of the stream can be repeated.
  */
 public class DeleteStreamResultsService {
 
@@ -45,7 +48,6 @@ public class DeleteStreamResultsService {
     static final TimeValue WRITER_TIMEOUT = TimeValue.timeValueSeconds(30);
 
     private final CancelStreamTaskService cancelService;
-    private final SystemIndexStreamReader reader;
     private final SystemIndexStreamDeleter deleter;
     private final ThreadPool threadPool;
     private final TimeValue writerTimeout;
@@ -62,9 +64,7 @@ public class DeleteStreamResultsService {
 
     DeleteStreamResultsService(CancelStreamTaskService cancelService, Client client, ThreadPool threadPool, TimeValue writerTimeout) {
         this.cancelService = Objects.requireNonNull(cancelService);
-        Client storeClient = new OriginSettingClient(client, ESQL_ORIGIN);
-        this.reader = new SystemIndexStreamReader(storeClient);
-        this.deleter = new SystemIndexStreamDeleter(storeClient);
+        this.deleter = new SystemIndexStreamDeleter(new OriginSettingClient(client, ESQL_ORIGIN));
         this.threadPool = Objects.requireNonNull(threadPool);
         this.writerTimeout = writerTimeout;
     }
@@ -73,34 +73,39 @@ public class DeleteStreamResultsService {
      * Deletes the stream, after cancelling its stream task if it runs on this node.
      *
      * @param streamId    the stream to delete. Its task id names the node this must run on.
-     * @param forceDelete tombstone a {@code RUNNING} stream that has no stream task here, instead of failing with a {@code 409}. Only
-     *                    for a stream whose node has left, so that nothing writes it any more.
+     * @param forceDelete delete the stream whatever its status, instead of failing with a {@code 409}: a {@code RUNNING} stream that
+     *                    has no stream task here is tombstoned, and so is one whose writer is not done when the wait for it gives up.
+     *                    For a stream that nothing writes any more: its writer failed, or its node has left or restarted.
      * @param listener    gets {@link AcknowledgedResponse#TRUE}. It fails with a {@code 404} if the stream is not stored or has
      *                    expired, and with a {@code 409} if it may still be written.
      */
     public void delete(StreamId streamId, boolean forceDelete, ActionListener<AcknowledgedResponse> listener) {
         final String id = streamId.encoded();
-        final ActionListener<AcknowledgedResponse> answer = listener.delegateResponse((l, e) -> l.onFailure(asFailure(id, e)));
+        final ActionListener<AcknowledgedResponse> answer = listener.delegateResponse((l, e) -> {
+            logFailure(id, e);
+            l.onFailure(e);
+        });
         // Looked up before the cancel: the task leaves the task manager when it ends. A stream task of another project is not found.
         final EsqlStreamQueryRequestTask task = cancelService.findStreamTask(streamId);
         if (task == null) {
-            deleteStoredStream(id, false, false, forceDelete, answer);
+            // without a stream task here, the caller decides whether a RUNNING stream is tombstoned
+            deleteStoredStream(id, forceDelete, false, answer);
             return;
         }
         // The writer is waited for even if the cancel did nothing: a stream task that just ended may still be storing its final status.
-        cancelService.cancel(
-            task,
-            answer.delegateFailureAndWrap(
-                (l, cancelledRunningStreamTask) -> waitForWriter(
-                    id,
-                    task,
-                    l.delegateFailureAndWrap((ll, ignored) -> deleteStoredStream(id, cancelledRunningStreamTask, true, forceDelete, ll))
-                )
-            )
-        );
+        SubscribableListener.<Boolean>newForked(l -> cancelService.cancel(task, l))
+            .<Boolean>andThen((l, cancelled) -> waitForWriter(id, task, forceDelete, l.map(ignored -> cancelled)))
+            // With force: nothing writes the stream once its writer is done, so one that a failed writer left RUNNING is tombstoned. So
+            // is one whose writer was not done when a forced delete gave up waiting.
+            .<AcknowledgedResponse>andThen((l, cancelled) -> deleteStoredStream(id, true, cancelled, l))
+            .addListener(answer);
     }
 
-    private void waitForWriter(String id, EsqlStreamQueryRequestTask task, ActionListener<Void> listener) {
+    /**
+     * @param forceDelete go on when the wait gives up, instead of failing with a {@code 409}: the stream is then tombstoned, and what
+     *                    its writer still stores is left for the reaper
+     */
+    private void waitForWriter(String id, EsqlStreamQueryRequestTask task, boolean forceDelete, ActionListener<Void> listener) {
         // null: no writer was started, and none will be, see EsqlStreamQueryRequestTask#writerCompletion
         final SubscribableListener<Void> writerCompletion = task.writerCompletion();
         if (writerCompletion == null) {
@@ -116,80 +121,45 @@ public class DeleteStreamResultsService {
         finished.addListener(
             new ContextPreservingActionListener<>(
                 threadPool.getThreadContext().newRestorableContext(false),
-                listener.delegateResponse(
-                    (l, e) -> l.onFailure(
-                        new ElasticsearchStatusException(
-                            "stream [{}] is still being stored [{}] after its stream task ended, try again",
-                            RestStatus.CONFLICT,
-                            id,
-                            writerTimeout
-                        )
-                    )
-                )
+                listener.delegateResponse((l, e) -> {
+                    if (forceDelete) {
+                        l.onResponse(null);
+                    } else {
+                        l.onFailure(
+                            new ElasticsearchStatusException(
+                                "stream [{}] is still being stored [{}] after its stream task ended, try again",
+                                RestStatus.CONFLICT,
+                                id,
+                                writerTimeout
+                            )
+                        );
+                    }
+                })
             )
         );
     }
 
     /**
-     * @param cancelled  this delete cancelled the stream task
-     * @param writerDone a stream task was found here and its writer writes nothing more
+     * @param force     tombstone the stream if it is {@code RUNNING}, instead of failing with a {@code 409}
+     * @param cancelled this delete cancelled the stream task
      */
-    private void deleteStoredStream(
-        String id,
-        boolean cancelled,
-        boolean writerDone,
-        boolean forceDelete,
-        ActionListener<AcknowledgedResponse> listener
-    ) {
-        getStreamMetadata(id, listener.delegateFailureAndWrap((l, metadata) -> {
-            if (metadata == null) {
-                nothingLeft(id, cancelled, l);
-                return;
-            }
-            final boolean running = metadata.status() == StreamMetadata.Status.RUNNING;
-            // The writer failed and dropped its final status. Nothing writes the stream any more, so it is tombstoned with force.
-            if (writerDone && running) {
-                logger.warn("stream [{}] has no final status after its writer finished, deleting it anyway", id);
-            }
-            deleter.delete(id, writerDone ? running : forceDelete, l.delegateFailureAndWrap((ll, deleted) -> {
-                if (deleted) {
-                    ll.onResponse(AcknowledgedResponse.TRUE);
-                } else {
-                    // the stream has expired, or another delete got there first
-                    nothingLeft(id, cancelled, ll);
-                }
-            }));
-        }));
-    }
-
-    private static void nothingLeft(String id, boolean cancelled, ActionListener<AcknowledgedResponse> listener) {
-        // After a cancel, stopping the stream is what the caller asked for. Otherwise this delete did nothing.
-        if (cancelled) {
-            listener.onResponse(AcknowledgedResponse.TRUE);
-        } else {
-            listener.onFailure(new ResourceNotFoundException(id));
-        }
-    }
-
-    private void getStreamMetadata(String id, ActionListener<StreamMetadata> listener) {
-        reader.getStreamMetadata(id, listener.delegateResponse((l, e) -> {
-            if (e instanceof ResourceNotFoundException) {
-                l.onResponse(null);
+    private void deleteStoredStream(String id, boolean force, boolean cancelled, ActionListener<AcknowledgedResponse> listener) {
+        deleter.delete(id, force, listener.delegateFailureAndWrap((l, deleted) -> {
+            // Not deleted: the stream is not stored, has expired, or another delete got there first. After a cancel that is no failure,
+            // as stopping the stream is what the caller asked for.
+            if (deleted || cancelled) {
+                l.onResponse(AcknowledgedResponse.TRUE);
             } else {
-                l.onFailure(e);
+                l.onFailure(new ResourceNotFoundException(id));
             }
         }));
     }
 
-    private static Exception asFailure(String id, Exception e) {
-        // Any not-found is the same 404. Other failures are kept, and the server's own are logged.
-        final RestStatus status = ExceptionsHelper.status(ExceptionsHelper.unwrapCause(e));
-        if (status == RestStatus.NOT_FOUND) {
-            return new ResourceNotFoundException(id);
-        }
-        if (status.getStatus() >= 500) {
+    private static void logFailure(String id, Exception e) {
+        // Failures are passed on as they are, also a 404 of the store: it is not the 404 of a stream that is not stored. The server's
+        // own are logged.
+        if (ExceptionsHelper.status(ExceptionsHelper.unwrapCause(e)).getStatus() >= 500) {
             logger.warn(() -> Strings.format("failed to delete stream [%s]", id), e);
         }
-        return e;
     }
 }

@@ -23,8 +23,8 @@ import org.elasticsearch.common.lucene.search.Queries;
 import org.elasticsearch.common.time.DateMathParser;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.escf.EscfColumn;
+import org.elasticsearch.escf.EscfColumnCursor;
 import org.elasticsearch.escf.EscfNumbers;
-import org.elasticsearch.escf.PresentDocIterator;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.fielddata.FieldDataContext;
@@ -956,34 +956,38 @@ public class AggregateMetricDoubleFieldMapper extends FieldMapper {
         for (Metric metric : columnsByMetric.keySet()) {
             errors.put(metric, message -> unsupported("[" + metric + "] " + message));
         }
-        final EscfColumn minColumn = columnsByMetric.get(Metric.min);
-        final EscfColumn maxColumn = columnsByMetric.get(Metric.max);
-        final EscfColumn valueCountColumn = columnsByMetric.get(Metric.value_count);
+        final EnumMap<Metric, EscfColumnCursor> cursorsByMetric = new EnumMap<>(Metric.class);
+        for (Map.Entry<Metric, EscfColumn> entry : columnsByMetric.entrySet()) {
+            cursorsByMetric.put(entry.getKey(), entry.getValue().cursor());
+        }
+        final EscfColumnCursor minCursor = cursorsByMetric.get(Metric.min);
+        final EscfColumnCursor maxCursor = cursorsByMetric.get(Metric.max);
+        final EscfColumnCursor valueCountCursor = cursorsByMetric.get(Metric.value_count);
         for (int row = 0; row < docCount; row++) {
             int presentMetrics = 0;
-            for (EscfColumn column : columnsByMetric.values()) {
-                if (column.isPresent(row)) {
+            for (EscfColumnCursor cursor : cursorsByMetric.values()) {
+                if (cursor.next() && cursor.isPresent()) {
                     presentMetrics++;
                 }
             }
             if (presentMetrics == 0) {
                 continue;
             }
-            if (presentMetrics != columnsByMetric.size()) {
+            if (presentMetrics != cursorsByMetric.size()) {
                 throw unsupported("in document [" + row + "] must contain all metrics " + metrics);
             }
             // parseCreateField demands a number for each metric before its number mapper parses it, so no string or null is coerced.
-            for (Map.Entry<Metric, EscfColumn> entry : columnsByMetric.entrySet()) {
-                EscfNumbers.doubleValue(entry.getValue(), row, errors.get(entry.getKey()));
+            for (Map.Entry<Metric, EscfColumnCursor> entry : cursorsByMetric.entrySet()) {
+                EscfNumbers.doubleValue(entry.getValue(), errors.get(entry.getKey()));
             }
-            if (minColumn != null && maxColumn != null) {
-                final double min = EscfNumbers.doubleValue(minColumn, row, errors.get(Metric.min));
-                final double max = EscfNumbers.doubleValue(maxColumn, row, errors.get(Metric.max));
+            if (minCursor != null && maxCursor != null) {
+                final double min = EscfNumbers.doubleValue(minCursor, errors.get(Metric.min));
+                final double max = EscfNumbers.doubleValue(maxCursor, errors.get(Metric.max));
                 if (max < min) {
                     throw unsupported("in document [" + row + "] max value cannot be smaller than min value");
                 }
             }
-            if (valueCountColumn != null && EscfNumbers.longValue(valueCountColumn, row, errors.get(Metric.value_count)) < 0) {
+            if (valueCountCursor != null && EscfNumbers.longValue(valueCountCursor, errors.get(Metric.value_count)) < 0) {
                 throw unsupported("in document [" + row + "] [" + Metric.value_count + "] cannot be a negative number");
             }
         }
@@ -996,9 +1000,9 @@ public class AggregateMetricDoubleFieldMapper extends FieldMapper {
      */
     @Override
     protected void doMapColumnBatch(BatchMappingContext ctx, EscfColumn column) {
-        final PresentDocIterator presentDocs = column.presentDocs();
-        for (int row = presentDocs.nextDoc(); row != DocIdSetIterator.NO_MORE_DOCS; row = presentDocs.nextDoc()) {
-            if (column.isNull(row) == false) {
+        final EscfColumnCursor cursor = column.cursor();
+        while (cursor.nextPresent()) {
+            if (cursor.isNull() == false) {
                 throw unsupported("at own path uses an unsupported value form for columnar batch indexing");
             }
         }

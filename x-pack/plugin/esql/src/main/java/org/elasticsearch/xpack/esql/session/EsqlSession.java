@@ -22,7 +22,6 @@ import org.elasticsearch.action.search.OpenPointInTimeRequest;
 import org.elasticsearch.action.search.ShardSearchFailure;
 import org.elasticsearch.action.support.ContextPreservingActionListener;
 import org.elasticsearch.action.support.IndicesOptions;
-import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.action.support.ThreadedActionListener;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.cluster.metadata.DatasetMapping;
@@ -116,6 +115,7 @@ import org.elasticsearch.xpack.esql.core.tree.Node;
 import org.elasticsearch.xpack.esql.core.tree.NodeStringMapper;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.util.Holder;
+import org.elasticsearch.xpack.esql.core.util.ListenerChains;
 import org.elasticsearch.xpack.esql.datasources.DatasetClosedException;
 import org.elasticsearch.xpack.esql.datasources.DatasetResolver;
 import org.elasticsearch.xpack.esql.datasources.DatasetWarmingService;
@@ -1034,84 +1034,87 @@ public class EsqlSession {
                     var physicalPlanOptimizer = new PhysicalPlanOptimizer(new PhysicalOptimizerContext(configuration, minimumVersion));
 
                     var columnMetadata = new Holder<Map<NameId, Map<String, Object>>>();
-                    SubscribableListener.<LogicalPlan>newForked(l -> preOptimizedPlan(plan, logicalPlanPreOptimizer, planTimeProfile, l))
-                        .<LogicalPlan>andThen((l, p) -> {
-                            assert planningCpu.isMeteringCurrentThread() : "logical optimizer reached on an unmetered thread";
-                            preMapper.preMapper(
-                                new Versioned<>(optimizedPlan(p, logicalPlanOptimizer, planTimeProfile), minimumVersion),
-                                planningCpu.meteredCpu(l)
-                            );
-                        })
-                        .<LogicalPlan>andThen(
-                            (l, p) -> LogicalPlanPostOptimizer.INSTANCE.postOptimize(
-                                p,
-                                new LogicalPostOptimizerContext(
-                                    finalConfiguration,
-                                    request.filter(),
-                                    flags,
-                                    minimumVersion,
-                                    transportService,
-                                    queryTask
-                                ),
-                                planningCpu.meteredCpu(l)
-                            )
-                        )
-                        .<Result>andThen((l, p) -> {
-                            columnMetadata.set(
-                                createColumnMetadata(
+                    ListenerChains.runChain(
+                        null,
+                        start -> start.<LogicalPlan>andThen(l -> preOptimizedPlan(plan, logicalPlanPreOptimizer, planTimeProfile, l))
+                            .<LogicalPlan>andThen((l, p) -> {
+                                assert planningCpu.isMeteringCurrentThread() : "logical optimizer reached on an unmetered thread";
+                                preMapper.preMapper(
+                                    new Versioned<>(optimizedPlan(p, logicalPlanOptimizer, planTimeProfile), minimumVersion),
+                                    planningCpu.meteredCpu(l)
+                                );
+                            })
+                            .<LogicalPlan>andThen(
+                                (l, p) -> LogicalPlanPostOptimizer.INSTANCE.postOptimize(
                                     p,
-                                    foldContext,
-                                    QuerySettings.COLUMN_METADATA.get(finalConfiguration.resolvedSettings())
+                                    new LogicalPostOptimizerContext(
+                                        finalConfiguration,
+                                        request.filter(),
+                                        flags,
+                                        minimumVersion,
+                                        transportService,
+                                        queryTask
+                                    ),
+                                    planningCpu.meteredCpu(l)
                                 )
-                            );
-                            planRunner.columnMetadata(columnMetadata.get());
-                            executeOnSnapshot(
-                                request,
-                                executionInfo,
-                                queryTask,
-                                p,
-                                finalConfiguration,
-                                minimumVersion,
-                                l,
-                                ll -> executeOptimizedPlan(
+                            )
+                            .<Result>andThen((l, p) -> {
+                                columnMetadata.set(
+                                    createColumnMetadata(
+                                        p,
+                                        foldContext,
+                                        QuerySettings.COLUMN_METADATA.get(finalConfiguration.resolvedSettings())
+                                    )
+                                );
+                                planRunner.columnMetadata(columnMetadata.get());
+                                executeOnSnapshot(
                                     request,
                                     executionInfo,
-                                    planRunner,
+                                    queryTask,
                                     p,
-                                    executionConfiguration,
-                                    foldContext,
-                                    new Holder<ApproximationDriver>(),
-                                    logicalPlanOptimizer.context(),
-                                    physicalPlanOptimizer,
-                                    planTimeProfile,
-                                    ll
-                                )
-                            );
-                        })
-                        .<Versioned<Result>>andThen((l, r) -> {
-                            Boolean approximationApplied;
-                            if (ApproximationSettings.isOn(
-                                QuerySettings.APPROXIMATION.get(finalConfiguration.resolvedSettings())
-                            ) == false) {
-                                approximationApplied = null;
-                            } else {
-                                boolean approximationAppliedCoordinator = physicalPlanOptimizer.approximationApplied();
-                                boolean approximationAppliedDataNode = r.completionInfo() != null
-                                    && r.completionInfo().approximationApplied();
-                                approximationApplied = approximationAppliedCoordinator || approximationAppliedDataNode;
-                            }
-                            Versioned<Result> withAdditionalData = attachAdditionalData(
-                                r,
-                                columnMetadata.get(),
-                                approximationApplied,
-                                minimumVersion
-                            );
-                            // The completion info is the query total, rolled up on every node whether or not profiles are kept.
-                            executionInfo.queryProfile().bytesScanned(withAdditionalData.inner().completionInfo().externalBytesRead());
-                            executionInfo.queryProfile().foldCompletionExternalStats(executionInfo.externalPlanning());
-                            l.onResponse(withAdditionalData);
-                        })
-                        .addListener(listener);
+                                    finalConfiguration,
+                                    minimumVersion,
+                                    l,
+                                    ll -> executeOptimizedPlan(
+                                        request,
+                                        executionInfo,
+                                        planRunner,
+                                        p,
+                                        executionConfiguration,
+                                        foldContext,
+                                        new Holder<ApproximationDriver>(),
+                                        logicalPlanOptimizer.context(),
+                                        physicalPlanOptimizer,
+                                        planTimeProfile,
+                                        ll
+                                    )
+                                );
+                            })
+                            .<Versioned<Result>>andThen((l, r) -> {
+                                Boolean approximationApplied;
+                                if (ApproximationSettings.isOn(
+                                    QuerySettings.APPROXIMATION.get(finalConfiguration.resolvedSettings())
+                                ) == false) {
+                                    approximationApplied = null;
+                                } else {
+                                    boolean approximationAppliedCoordinator = physicalPlanOptimizer.approximationApplied();
+                                    boolean approximationAppliedDataNode = r.completionInfo() != null
+                                        && r.completionInfo().approximationApplied();
+                                    approximationApplied = approximationAppliedCoordinator || approximationAppliedDataNode;
+                                }
+                                Versioned<Result> withAdditionalData = attachAdditionalData(
+                                    r,
+                                    columnMetadata.get(),
+                                    approximationApplied,
+                                    minimumVersion
+                                );
+                                // The completion info is the query total, rolled up on every node whether or not profiles are kept.
+                                executionInfo.queryProfile().bytesScanned(withAdditionalData.inner().completionInfo().externalBytesRead());
+                                executionInfo.queryProfile().foldCompletionExternalStats(executionInfo.externalPlanning());
+                                l.onResponse(withAdditionalData);
+                            }),
+                        listener
+                    );
                 }
 
                 @Override
@@ -2624,147 +2627,150 @@ public class EsqlSession {
         // view does not count here: the view's own settings nullify its body (ViewQuerySettings#from), and must not
         // change how the caller's query resolves.
         boolean nullify = exemplars || callerScopeHasPromql(parsed);
-        SubscribableListener.<PreAnalysisResult>newForked(
-            l -> preAnalyzeMainIndices(
-                preAnalysis,
-                configuration,
-                executionInfo,
-                trackedUnmappedFieldIndices,
-                configuration.flattenedKeys()
-                    ? new IndexResolver.NamedFields(FieldNameUtils.namedFields(parsed), result.parentPaths())
-                    : null,
-                result,
-                requestFilter,
-                queryTimeFilters,
-                viewInternalIndexPatterns(parsed),
-                l
-            )
-        ).andThenApply(r -> {
-            if (r.indexResolution.isEmpty() == false // Rule out ROW case with no FROM clauses
-                && executionInfo.isCrossClusterSearch()
-                && executionInfo.getRunningClusterAliases().findAny().isEmpty()) {
-                LOGGER.debug("No more clusters to search, ending analysis stage");
-                throw new NoClustersToSearchException();
-            }
-            // Check if a subquery need to be pruned. If some but not all the subqueries has invalid index resolution,
-            // try to prune it by setting IndexResolution to EMPTY_SUBQUERY. Analyzer.PruneEmptyUnionAllBranch will
-            // take care of removing the subquery during analysis.
-            // If all subqueries have invalid index resolution, we should fail in Analyzer's verifier.
-            if (r.indexResolution.isEmpty() == false // it is not a row
-                && r.indexResolution.size() > 1 // there is a subquery
-                && executionInfo.isCrossClusterSearch()) {
-                Collection<IndexResolution> indexResolutions = r.indexResolution.values();
-                boolean hasInvalid = indexResolutions.stream().anyMatch(ir -> ir.isValid() == false);
-                boolean hasValid = indexResolutions.stream().anyMatch(IndexResolution::isValid);
-                // Only if there is partial invalid index resolutions in subqueries
-                if (hasInvalid && hasValid) {
-                    // iterate the index resolution and replace it with EMPTY_SUBQUERY if the index resolution is invalid
-                    r.indexResolution.forEach((indexPattern, indexResolution) -> {
-                        if (indexResolution.isValid() == false) {
-                            LOGGER.debug("Index pattern [{}] does not match valid indices, pruning the subquery", indexPattern);
-                            r.withIndices(indexPattern, IndexResolution.EMPTY_SUBQUERY);
-                        }
-                    });
-                    // check if there is a cluster that does not have any valid index resolution, if so mark it as skipped
-                    executionInfo.getRunningClusterAliases().forEach(clusterAlias -> {
-                        boolean clusterHasValidIndex = r.indexResolution.values()
-                            .stream()
-                            .anyMatch(ir -> ir.isValid() && ir.get().originalIndices().get(clusterAlias) != null);
-                        if (clusterHasValidIndex == false) {
-                            String errorMsg = "no valid indices found in any subquery {}";
-                            LOGGER.debug(errorMsg, EsqlCCSUtils.inClusterName(clusterAlias));
-                            EsqlCCSUtils.markClusterWithFinalStateAndNoShards(
-                                executionInfo,
-                                clusterAlias,
-                                EsqlExecutionInfo.Cluster.Status.SKIPPED,
-                                new VerificationException(errorMsg, EsqlCCSUtils.inClusterName(clusterAlias))
-                            );
-                        }
-                    });
-                }
-            }
-            return r;
-        }).<PreAnalysisResult>andThen((l, r) -> {
-            if (exemplars) {
-                preAnalyzeExemplarIndices(preAnalysis, executionInfo, r, requestFilter, l);
-            } else {
-                l.onResponse(r);
-            }
-        })
-            .<PreAnalysisResult>andThen(
-                (l, r) -> preAnalyzeLookupIndices(
-                    preAnalysis.lookupIndices().iterator(),
-                    parsed,
-                    preAnalysis.needsFieldSemantics(),
-                    r,
-                    executionInfo,
-                    l
-                )
-            )
-            .andThenApply(r -> {
-                executionInfo.queryProfile().indicesResolutionMarker().stop();
-                return r;
-            })
-            .<PreAnalysisResult>andThen(
-                (l, r) -> preAnalyzeExternalSources(
-                    externalSourceResolver,
-                    parsed,
+        ListenerChains.runChain(
+            null,
+            start -> start.<PreAnalysisResult>andThen(
+                l -> preAnalyzeMainIndices(
                     preAnalysis,
-                    r,
-                    // A nested no-op when the resolver meters its own continuations; keeps stub resolvers covered.
-                    planningCpu.meteredCpu(l.map(preAnalysisResult -> {
-                        ExternalSourceResolution resolution = preAnalysisResult.externalSourceResolution();
-                        externalSourceWarnings = resolution == null ? List.of() : resolution.warnings();
-                        return preAnalysisResult;
-                    })),
-                    configuration,
-                    functionRegistry,
-                    listingBounds
-                )
-            )
-            .<PreAnalysisResult>andThen((l, r) -> {
-                // Do not update PreAnalysisResult.minimumTransportVersion, that's already been determined during main index resolution.
-                executionInfo.queryProfile().enrichResolutionMarker().start();
-                enrichPolicyResolver.resolvePolicies(
-                    preAnalysis.enriches(),
-                    computeEnrichScopes(preAnalysis.enriches(), r.indexResolution(), executionInfo),
-                    executionInfo,
-                    r.minimumTransportVersion(),
-                    planningCpu.meteredCpu(l.delegateFailureAndWrap((ll, enrichResolution) -> {
-                        executionInfo.queryProfile().enrichResolutionMarker().stop();
-                        ll.onResponse(r.withEnrichResolution(enrichResolution));
-                    }))
-                );
-            })
-            .<PreAnalysisResult>andThen((l, r) -> {
-                executionInfo.queryProfile().inferenceResolutionMarker().start();
-                inferenceService.resolveInferenceIds(
-                    preAnalysis.inferenceIds(),
-                    planningCpu.meteredCpu(l.delegateFailureAndWrap((ll, inferenceResolution) -> {
-                        executionInfo.queryProfile().inferenceResolutionMarker().stop();
-                        ll.onResponse(r.withInferenceResolution(inferenceResolution));
-                    }))
-                );
-            })
-            .<Versioned<LogicalPlan>>andThen((l, r) -> {
-                analyzeWithRetry(
-                    parsed,
-                    nullify ? UnmappedResolution.NULLIFY : unmappedResolution,
-                    viewSettings,
                     configuration,
                     executionInfo,
-                    description,
+                    trackedUnmappedFieldIndices,
+                    configuration.flattenedKeys()
+                        ? new IndexResolver.NamedFields(FieldNameUtils.namedFields(parsed), result.parentPaths())
+                        : null,
+                    result,
                     requestFilter,
                     queryTimeFilters,
-                    timestampBounds,
-                    listingBounds,
-                    preserveViewBoundaries,
-                    preAnalysis,
-                    r,
+                    viewInternalIndexPatterns(parsed),
                     l
-                );
+                )
+            ).andThenApply(r -> {
+                if (r.indexResolution.isEmpty() == false // Rule out ROW case with no FROM clauses
+                    && executionInfo.isCrossClusterSearch()
+                    && executionInfo.getRunningClusterAliases().findAny().isEmpty()) {
+                    LOGGER.debug("No more clusters to search, ending analysis stage");
+                    throw new NoClustersToSearchException();
+                }
+                // Check if a subquery need to be pruned. If some but not all the subqueries has invalid index resolution,
+                // try to prune it by setting IndexResolution to EMPTY_SUBQUERY. Analyzer.PruneEmptyUnionAllBranch will
+                // take care of removing the subquery during analysis.
+                // If all subqueries have invalid index resolution, we should fail in Analyzer's verifier.
+                if (r.indexResolution.isEmpty() == false // it is not a row
+                    && r.indexResolution.size() > 1 // there is a subquery
+                    && executionInfo.isCrossClusterSearch()) {
+                    Collection<IndexResolution> indexResolutions = r.indexResolution.values();
+                    boolean hasInvalid = indexResolutions.stream().anyMatch(ir -> ir.isValid() == false);
+                    boolean hasValid = indexResolutions.stream().anyMatch(IndexResolution::isValid);
+                    // Only if there is partial invalid index resolutions in subqueries
+                    if (hasInvalid && hasValid) {
+                        // iterate the index resolution and replace it with EMPTY_SUBQUERY if the index resolution is invalid
+                        r.indexResolution.forEach((indexPattern, indexResolution) -> {
+                            if (indexResolution.isValid() == false) {
+                                LOGGER.debug("Index pattern [{}] does not match valid indices, pruning the subquery", indexPattern);
+                                r.withIndices(indexPattern, IndexResolution.EMPTY_SUBQUERY);
+                            }
+                        });
+                        // check if there is a cluster that does not have any valid index resolution, if so mark it as skipped
+                        executionInfo.getRunningClusterAliases().forEach(clusterAlias -> {
+                            boolean clusterHasValidIndex = r.indexResolution.values()
+                                .stream()
+                                .anyMatch(ir -> ir.isValid() && ir.get().originalIndices().get(clusterAlias) != null);
+                            if (clusterHasValidIndex == false) {
+                                String errorMsg = "no valid indices found in any subquery {}";
+                                LOGGER.debug(errorMsg, EsqlCCSUtils.inClusterName(clusterAlias));
+                                EsqlCCSUtils.markClusterWithFinalStateAndNoShards(
+                                    executionInfo,
+                                    clusterAlias,
+                                    EsqlExecutionInfo.Cluster.Status.SKIPPED,
+                                    new VerificationException(errorMsg, EsqlCCSUtils.inClusterName(clusterAlias))
+                                );
+                            }
+                        });
+                    }
+                }
+                return r;
+            }).<PreAnalysisResult>andThen((l, r) -> {
+                if (exemplars) {
+                    preAnalyzeExemplarIndices(preAnalysis, executionInfo, r, requestFilter, l);
+                } else {
+                    l.onResponse(r);
+                }
             })
-            .addListener(logicalPlanListener);
+                .<PreAnalysisResult>andThen(
+                    (l, r) -> preAnalyzeLookupIndices(
+                        preAnalysis.lookupIndices().iterator(),
+                        parsed,
+                        preAnalysis.needsFieldSemantics(),
+                        r,
+                        executionInfo,
+                        l
+                    )
+                )
+                .andThenApply(r -> {
+                    executionInfo.queryProfile().indicesResolutionMarker().stop();
+                    return r;
+                })
+                .<PreAnalysisResult>andThen(
+                    (l, r) -> preAnalyzeExternalSources(
+                        externalSourceResolver,
+                        parsed,
+                        preAnalysis,
+                        r,
+                        // A nested no-op when the resolver meters its own continuations; keeps stub resolvers covered.
+                        planningCpu.meteredCpu(l.map(preAnalysisResult -> {
+                            ExternalSourceResolution resolution = preAnalysisResult.externalSourceResolution();
+                            externalSourceWarnings = resolution == null ? List.of() : resolution.warnings();
+                            return preAnalysisResult;
+                        })),
+                        configuration,
+                        functionRegistry,
+                        listingBounds
+                    )
+                )
+                .<PreAnalysisResult>andThen((l, r) -> {
+                    // Do not update PreAnalysisResult.minimumTransportVersion, that's already been determined during main index resolution.
+                    executionInfo.queryProfile().enrichResolutionMarker().start();
+                    enrichPolicyResolver.resolvePolicies(
+                        preAnalysis.enriches(),
+                        computeEnrichScopes(preAnalysis.enriches(), r.indexResolution(), executionInfo),
+                        executionInfo,
+                        r.minimumTransportVersion(),
+                        planningCpu.meteredCpu(l.delegateFailureAndWrap((ll, enrichResolution) -> {
+                            executionInfo.queryProfile().enrichResolutionMarker().stop();
+                            ll.onResponse(r.withEnrichResolution(enrichResolution));
+                        }))
+                    );
+                })
+                .<PreAnalysisResult>andThen((l, r) -> {
+                    executionInfo.queryProfile().inferenceResolutionMarker().start();
+                    inferenceService.resolveInferenceIds(
+                        preAnalysis.inferenceIds(),
+                        planningCpu.meteredCpu(l.delegateFailureAndWrap((ll, inferenceResolution) -> {
+                            executionInfo.queryProfile().inferenceResolutionMarker().stop();
+                            ll.onResponse(r.withInferenceResolution(inferenceResolution));
+                        }))
+                    );
+                })
+                .<Versioned<LogicalPlan>>andThen((l, r) -> {
+                    analyzeWithRetry(
+                        parsed,
+                        nullify ? UnmappedResolution.NULLIFY : unmappedResolution,
+                        viewSettings,
+                        configuration,
+                        executionInfo,
+                        description,
+                        requestFilter,
+                        queryTimeFilters,
+                        timestampBounds,
+                        listingBounds,
+                        preserveViewBoundaries,
+                        preAnalysis,
+                        r,
+                        l
+                    );
+                }),
+            logicalPlanListener
+        );
     }
 
     /**

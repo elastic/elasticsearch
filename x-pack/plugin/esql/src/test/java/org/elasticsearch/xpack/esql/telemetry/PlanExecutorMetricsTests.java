@@ -19,6 +19,7 @@ import org.elasticsearch.action.fieldcaps.FieldCapabilitiesResponse;
 import org.elasticsearch.action.fieldcaps.IndexFieldCapabilitiesBuilder;
 import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.action.support.PlainActionFuture;
+import org.elasticsearch.action.support.master.AcknowledgedResponse;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.cluster.ClusterName;
 import org.elasticsearch.cluster.ClusterState;
@@ -29,6 +30,7 @@ import org.elasticsearch.cluster.project.ProjectResolver;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
+import org.elasticsearch.common.logging.HeaderWarning;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
@@ -54,6 +56,7 @@ import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.telemetry.metric.MeterRegistry;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.usage.UsageService;
@@ -102,6 +105,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_FUNCTION_REGISTRY;
@@ -112,6 +116,7 @@ import static org.elasticsearch.xpack.esql.action.EsqlExecutionInfoTests.createE
 import static org.elasticsearch.xpack.esql.querylog.EsqlQueryLogTests.mockLogFieldProvider;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -612,6 +617,127 @@ public class PlanExecutorMetricsTests extends ESTestCase {
             assertEquals(0, planExecutor.metrics().stats().get("settings.time_zone"));
             assertEquals(0, planExecutor.metrics().stats().get("resolved_settings.time_zone.default"));
             assertEquals(0, planExecutor.metrics().stats().get("resolved_settings.time_zone.set"));
+        }
+    }
+
+    /**
+     * A warning added while field resolution completes on another thread, before the rest of the chain is wired,
+     * must still reach the response. Only that warning fails without the fix: analysis runs on the caller here.
+     */
+    public void testWarningsPreservedWhenResolveFieldsCompletesOnAnotherThread() throws Exception {
+        String[] indices = new String[] { "test" };
+        String asyncStageWarning = "resolve-fields async warning";
+        TestThreadPool resolveThreadPool = new TestThreadPool("resolve-fields-test", threadContext, Settings.EMPTY);
+        try {
+            Client esqlClient = mock(Client.class);
+            doAnswer((Answer<Void>) invocation -> {
+                @SuppressWarnings("unchecked")
+                ActionListener<EsqlResolveFieldsResponse> listener = (ActionListener<EsqlResolveFieldsResponse>) invocation
+                    .getArguments()[2];
+                FieldCapabilitiesResponse fcResponse = FieldCapabilitiesResponse.builder()
+                    .withIndexResponses(indexFieldCapabilities(indices))
+                    .withResolvedLocally(new ResolvedIndexExpressions(List.of(), null))
+                    .build();
+                AtomicReference<Throwable> workerError = new AtomicReference<>();
+                var latch = new CountDownLatch(1);
+                resolveThreadPool.executor(ThreadPool.Names.SEARCH_COORDINATION).execute(() -> {
+                    try (ThreadContext.StoredContext ignored = threadContext.stashContext()) {
+                        HeaderWarning.addWarning("{}", asyncStageWarning);
+                        listener.onResponse(new EsqlResolveFieldsResponse(fcResponse));
+                    } catch (Throwable t) {
+                        workerError.set(t);
+                    } finally {
+                        latch.countDown();
+                    }
+                });
+                safeAwait(latch);
+                if (workerError.get() != null) {
+                    throw workerError.get();
+                }
+                return null;
+            }).when(esqlClient).execute(eq(EsqlResolveFieldsAction.TYPE), any(), any());
+
+            IndexResolver indexResolver = new IndexResolver(esqlClient, () -> true);
+            try (
+                DataSourceModule dataSourceModule = makeDataSourceModule();
+                InMemoryViewService viewService = InMemoryViewService.makeViewService()
+            ) {
+                var planExecutor = buildPlanExecutor(indexResolver, dataSourceModule);
+                ESTestCase.<AcknowledgedResponse>safeAwait(
+                    l -> viewService.putView(
+                        ProjectId.DEFAULT,
+                        new PutViewAction.Request(
+                            TEST_REQUEST_TIMEOUT,
+                            TEST_REQUEST_TIMEOUT,
+                            new View("v_pass_through", "FROM test", null)
+                        ),
+                        l
+                    )
+                );
+
+                var request = new EsqlQueryRequest();
+                request.query("SET unmapped_fields=\"load\"; FROM v_pass_through | KEEP foo, note | LIMIT 10");
+                request.allowPartialResults(false);
+                var executionInfo = createEsqlExecutionInfo(false);
+
+                PlainActionFuture<List<String>> warningsFuture = new PlainActionFuture<>();
+                executeEsql(
+                    planExecutor,
+                    MOCK_TRANSPORT_ACTION_SERVICES,
+                    viewService,
+                    request,
+                    executionInfo,
+                    planRunnerFor(executionInfo),
+                    NoopCircuitBreaker.INSTANCE,
+                    ActionListener.wrap(
+                        r -> warningsFuture.onResponse(List.copyOf(threadContext.getResponseHeaders().getOrDefault("Warning", List.of()))),
+                        warningsFuture::onFailure
+                    )
+                );
+
+                List<String> observedWarnings = safeGet(warningsFuture);
+                assertThat(observedWarnings, hasItem(containsString(asyncStageWarning)));
+                assertThat(observedWarnings, hasItem(containsString("v_pass_through")));
+                assertThat(observedWarnings, hasItem(containsString("note")));
+            }
+        } finally {
+            terminate(resolveThreadPool);
+        }
+    }
+
+    /**
+     * A warning added while the plan runner completes on another thread, before the rest of the chain is attached,
+     * must still reach the response.
+     */
+    public void testWarningsPreservedWhenPlanRunnerCompletesOnAnotherThread() throws Exception {
+        String runnerWarning = "plan runner async warning";
+        try (DataSourceModule dataSourceModule = makeDataSourceModule()) {
+            var planExecutor = buildPlanExecutor(mockIndexResolver(), dataSourceModule);
+            var request = new EsqlQueryRequest();
+            request.query("ROW x = 1");
+            request.allowPartialResults(false);
+            var executionInfo = createEsqlExecutionInfo(false);
+            EsqlSession.PlanRunner runner = (role, p, configuration, foldContext, planTimeProfile, maxResultSize, r) -> {
+                Thread worker = new Thread(() -> {
+                    try (ThreadContext.StoredContext ignored = threadContext.stashContext()) {
+                        HeaderWarning.addWarning("{}", runnerWarning);
+                        r.onResponse(createPlanRunnerResult(configuration, executionInfo));
+                    }
+                });
+                worker.start();
+                safeJoin(worker);
+            };
+
+            PlainActionFuture<List<String>> warnings = new PlainActionFuture<>();
+            executeEsql(
+                planExecutor,
+                request,
+                executionInfo,
+                runner,
+                warnings.map(r -> List.copyOf(threadContext.getResponseHeaders().getOrDefault("Warning", List.of())))
+            );
+
+            assertThat(safeGet(warnings), hasItem(containsString(runnerWarning)));
         }
     }
 

@@ -18,8 +18,10 @@ import org.elasticsearch.cluster.metadata.Dataset;
 import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.cluster.project.TestProjectResolvers;
+import org.elasticsearch.common.logging.HeaderWarning;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
+import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.compute.operator.ThreadCpuTimer;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.license.License;
@@ -58,6 +60,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.instanceOf;
 
 /**
@@ -405,6 +408,59 @@ public class DatasetResolverTests extends ESTestCase {
             )
         );
         assertTrue("the rewrite must run inside the dispatching query's measurement", safeGet(meteredAtCompletion));
+    }
+
+    /**
+     * Each lookup adds a warning and completes on another thread before the client call returns. The lookup's warning
+     * and the view warning must both reach the listener, which runs on the thread that completed the last lookup.
+     */
+    public void testWarningsReachListenerWhenLookupsCompleteOnAnotherThread() {
+        String lookupWarning = "warning from the dataset lookup";
+        Executor otherThreadAddingWarning = command -> {
+            Thread worker = new Thread(() -> {
+                try (ThreadContext.StoredContext ignored = threadContext.stashContext()) {
+                    HeaderWarning.addWarning("{}", lookupWarning);
+                    command.run();
+                }
+            });
+            worker.start();
+            try {
+                worker.join();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new AssertionError(e);
+            }
+        };
+        AtomicInteger localCalls = new AtomicInteger();
+        DatasetResolver resolver = new DatasetResolver(
+            localActionClient(localCalls, Set.of(DATASET_NAME), otherThreadAddingWarning),
+            EsExecutors.DIRECT_EXECUTOR_SERVICE,
+            crossProjectEnabled(false),
+            true,
+            new FederationLicense(DatasetResolverTests::enterpriseLicenseState)
+        );
+        LinkedHashMap<String, LogicalPlan> branches = new LinkedHashMap<>();
+        branches.put("main", relationOf("log*"));
+        branches.put("logs_view", relationOf("log*"));
+        BranchPlan plan = new BranchPlan(Source.EMPTY, branches, Map.of("logs_view", BranchIdentity.view("logs_view")), List.of());
+        IndexViewOrigins origins = new IndexViewOrigins(Map.of("log*", Set.of(List.of("logs_view"))));
+
+        PlainActionFuture<List<String>> warnings = new PlainActionFuture<>();
+        resolver.replaceDatasets(
+            plan,
+            project(),
+            true,
+            Map.of(),
+            origins,
+            QueryPragmas.EMPTY,
+            EsqlFlags.DEFAULTS,
+            warnings.map(rewritten -> List.copyOf(threadContext.getResponseHeaders().getOrDefault("Warning", List.of())))
+        );
+
+        List<String> observed = safeGet(warnings);
+        assertEquals("the caller's wildcard is resolved and the view body's is only looked up", 2, localCalls.get());
+        assertThat(observed, hasItem(containsString(lookupWarning)));
+        assertThat(observed, hasItem(containsString("does not affect the contents of view [logs_view]")));
     }
 
     // --- harness ---

@@ -236,10 +236,9 @@ public class RoutingAllocationTests extends ESTestCase {
     }
 
     /**
-     * Starting a search copy should update the cached calculation.
-     * Starting a relocation should drop the cache, and the next read still charges the
-     * relocating copy to its source.
-     * Starting the relocation target keeps that calculation and moves the charge onto the target.
+     * Starting a search copy should update the cached calculation in place.
+     * Starting a relocation should keep the cache, and the source node should stay charged.
+     * Starting the relocation target keeps that calculation, clears the source, and charges the target once.
      */
     public void testSearchLoadOnStartAndRelocation() {
         final String sourceSearchNodeId = randomIdentifier();
@@ -284,16 +283,15 @@ public class RoutingAllocationTests extends ESTestCase {
                 RecoveryPriority.RELOCATION_CAN_REMAIN_NO
             );
 
-        assertNull(allocation.searchLoadCalculation);
+        assertSame(searchLoadCalculationBeforeShardStart, allocation.searchLoadCalculation);
         assertThat(allocation.searchNodeLoad(sourceSearchNodeId).cpuCharge(), equalTo(measuredCpuDemand));
-        final NodeSearchLoadCalculator.IncrementalRoutingNodeSearchLoadCalculation searchLoadCalculationWhileTheCopyIsRelocating =
-            allocation.searchLoadCalculation;
-        assertNotNull(searchLoadCalculationWhileTheCopyIsRelocating);
+        assertThat(allocation.searchNodeLoad(sourceSearchNodeId).threadCharge(), equalTo(measuredThreadDemand));
+        assertNull(allocation.searchNodeLoad(targetSearchNodeId));
 
         allocation.routingNodes()
             .startShard(allocation.routingNodes().node(targetSearchNodeId).getByShardId(shardId), allocation.changes(), 0L);
 
-        assertSame(searchLoadCalculationWhileTheCopyIsRelocating, allocation.searchLoadCalculation);
+        assertSame(searchLoadCalculationBeforeShardStart, allocation.searchLoadCalculation);
         assertNull(allocation.searchNodeLoad(sourceSearchNodeId));
         assertThat(allocation.searchNodeLoad(targetSearchNodeId).cpuCharge(), equalTo(measuredCpuDemand));
         assertThat(allocation.searchNodeLoad(targetSearchNodeId).threadCharge(), equalTo(measuredThreadDemand));

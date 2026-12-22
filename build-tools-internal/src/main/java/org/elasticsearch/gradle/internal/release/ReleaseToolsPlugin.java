@@ -26,7 +26,6 @@ import org.gradle.api.file.ProjectLayout;
 import org.gradle.api.provider.Provider;
 import org.gradle.api.tasks.util.PatternSet;
 
-import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
@@ -73,7 +72,7 @@ public class ReleaseToolsPlugin implements Plugin<Project> {
                 task.setDescription("Validate that the changelog YAML files comply with the changelog schema");
                 task.setInputFiles(yamlFiles);
                 task.setJsonSchema(projectLayout.getSettingsDirectory().file(RESOURCES + "changelog-schema.json").getAsFile());
-                task.setReport(new File(project.getBuildDir(), "reports/validateYaml.txt"));
+                task.setReport(project.getLayout().getBuildDirectory().file("reports/validateYaml.txt").get().getAsFile());
             });
 
         final Action<BundleChangelogsTask> configureBundleTask = task -> {

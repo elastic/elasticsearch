@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.analysis;
 
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.cluster.metadata.DataSourceReference;
 import org.elasticsearch.cluster.metadata.Dataset;
 import org.elasticsearch.cluster.metadata.ProjectId;
@@ -14,11 +15,12 @@ import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.common.util.CollectionUtils;
 import org.elasticsearch.indices.TestIndexNameExpressionResolver;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.esql.TestAnalyzer;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.DatasetFieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.DatasetNestedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.ExternalMetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
@@ -29,8 +31,11 @@ import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedMetadataAttributeExpression;
+import org.elasticsearch.xpack.esql.core.expression.UnsupportedAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.type.EsField;
+import org.elasticsearch.xpack.esql.core.type.UnsupportedEsField;
 import org.elasticsearch.xpack.esql.datasources.ExternalMetadataColumns;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolution;
@@ -48,6 +53,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.Match;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.MatchPhrase;
 import org.elasticsearch.xpack.esql.index.EsIndex;
+import org.elasticsearch.xpack.esql.index.EsIndexGenerator;
 import org.elasticsearch.xpack.esql.index.FieldSemantics;
 import org.elasticsearch.xpack.esql.index.IndexResolution;
 import org.elasticsearch.xpack.esql.optimizer.LogicalPlanOptimizer;
@@ -1272,14 +1278,24 @@ public class AnalyzerExternalTests extends ESTestCase {
     }
 
     /**
-     * {@code query}, with every {@code FROM sales} read as a dataset over {@code schema}, analyzed.
+     * {@code query}, with every {@code FROM sales} read as a dataset over {@code schema}, analyzed for nodes that do not know the
+     * nested type, where a list of structs is an unsupported column. {@link AnalyzerNestedExpandDatasetTests} covers it as a nested
+     * column.
      */
     private LogicalPlan analyzeOverDataset(List<DatasetField> schema, String query) {
         assumeTrue("requires dataset-in-FROM support", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
         Map<ExternalSourceSpec, ExternalSourceResolution.ResolvedSource> sources = new HashMap<>();
         LogicalPlan plan = TEST_PARSER.parseQuery(query)
             .transformUp(UnresolvedRelation.class, r -> datasetRead(sources, "sales", schema, List.of()));
-        return analyzer().externalSourceResolution(new ExternalSourceResolution(sources)).buildAnalyzer().analyze(plan);
+        return withoutTheNestedType(analyzer()).externalSourceResolution(new ExternalSourceResolution(sources))
+            .buildAnalyzer()
+            .analyze(plan);
+    }
+
+    private static final TransportVersion NESTED_TYPE = TransportVersion.fromName("esql_nested_data_type");
+
+    private static TestAnalyzer withoutTheNestedType(TestAnalyzer analyzer) {
+        return analyzer.minimumTransportVersion(TransportVersionUtils.randomVersionNotSupporting(NESTED_TYPE));
     }
 
     /**
@@ -1406,7 +1422,7 @@ public class AnalyzerExternalTests extends ESTestCase {
             DatasetField.value("odd", UNSUPPORTED, true)
         )) {
             ReferenceAttribute attribute = Analyzer.datasetFieldAsAttribute(source, field);
-            Nullability nullability = field.nullable() ? Nullability.TRUE : Nullability.FALSE;
+            Nullability nullability = DatasetNestedAttribute.nullability(field);
             assertThat(
                 attribute,
                 equalTo(new ReferenceAttribute(source, null, field.name(), field.dataType(), nullability, attribute.id(), false))
@@ -1421,8 +1437,8 @@ public class AnalyzerExternalTests extends ESTestCase {
         DatasetField required = DatasetField.list("required", false, DatasetField.value("e", LONG, true));
         for (DatasetField field : List.of(ANSWERS, TAGS, required)) {
             ReferenceAttribute attribute = Analyzer.datasetFieldAsAttribute(Source.EMPTY, field);
-            assertThat(attribute, instanceOf(DatasetFieldAttribute.class));
-            assertSame(field, ((DatasetFieldAttribute) attribute).field());
+            assertThat(attribute, instanceOf(DatasetNestedAttribute.class));
+            assertSame(field, ((DatasetNestedAttribute) attribute).field());
             ReferenceAttribute asValue = Analyzer.datasetFieldAsAttribute(
                 Source.EMPTY,
                 DatasetField.value(field.name(), UNSUPPORTED, field.nullable())
@@ -1508,28 +1524,152 @@ public class AnalyzerExternalTests extends ESTestCase {
     }
 
     /**
-     * The column a union makes from two datasets carries no field: the two may hold different fields under one name.
+     * The column a union makes from two datasets carries no field: the two may hold different fields under one name. A list of
+     * structs, a nested column where every node knows that type, beside a list of values is an unsupported column, as it is when
+     * two files of one dataset disagree so.
      */
     public void testUnionOfDatasetsDoesNotCarryAField() {
         assumeTrue("requires dataset-in-FROM support", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
-        Map<ExternalSourceSpec, ExternalSourceResolution.ResolvedSource> sources = new HashMap<>();
         DatasetField otherAnswers = DatasetField.list("answers", true, DatasetField.value("e", LONG, true));
-        List<LogicalPlan> reads = List.of(
-            datasetRead(sources, "sales", List.of(ANSWERS), List.of()),
-            datasetRead(sources, "returns", List.of(otherAnswers), List.of())
+        for (boolean nestedType : new boolean[] { true, false }) {
+            Map<ExternalSourceSpec, ExternalSourceResolution.ResolvedSource> sources = new HashMap<>();
+            List<LogicalPlan> reads = List.of(
+                datasetRead(sources, "sales", List.of(ANSWERS), List.of()),
+                datasetRead(sources, "returns", List.of(otherAnswers), List.of())
+            );
+            TestAnalyzer analyzer = nestedType ? analyzer().minimumTransportVersion(NESTED_TYPE) : withoutTheNestedType(analyzer());
+            LogicalPlan plan = analyzeUnion(analyzer.externalSourceResolution(new ExternalSourceResolution(sources)), reads);
+
+            var leaves = new ArrayList<ExternalRelation>();
+            plan.forEachDown(ExternalRelation.class, leaves::add);
+            assertThat(leaves, hasSize(2));
+            assertSame(ANSWERS, ((DatasetNestedAttribute) leaves.get(0).output().get(0)).field());
+            boolean nested = nestedType && EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled();
+            assertThat(leaves.get(0).output().get(0).dataType(), equalTo(nested ? DataType.NESTED : UNSUPPORTED));
+            assertSame(otherAnswers, ((DatasetNestedAttribute) leaves.get(1).output().get(0)).field());
+
+            Attribute merged = plan.output().get(0);
+            assertThat(merged.name(), equalTo("answers"));
+            assertThat(merged.dataType(), equalTo(UNSUPPORTED));
+            assertThat(merged.getClass(), equalTo(ReferenceAttribute.class));
+        }
+    }
+
+    /** A list of structs beside a value of its name is a column of conflicting types, as it is where a node does not know the type. */
+    public void testUnionOfAListOfStructsAndAValueConflicts() {
+        assumeTrue("requires dataset-in-FROM support", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
+        for (boolean nestedType : new boolean[] { true, false }) {
+            Map<ExternalSourceSpec, ExternalSourceResolution.ResolvedSource> sources = new HashMap<>();
+            List<LogicalPlan> reads = List.of(
+                datasetRead(sources, "sales", List.of(ANSWERS), List.of()),
+                datasetRead(sources, "returns", List.of(DatasetField.value("answers", LONG, true)), List.of())
+            );
+            TestAnalyzer analyzer = nestedType ? analyzer().minimumTransportVersion(NESTED_TYPE) : withoutTheNestedType(analyzer());
+            LogicalPlan plan = analyzeUnion(analyzer.externalSourceResolution(new ExternalSourceResolution(sources)), reads);
+
+            UnsupportedAttribute merged = as(plan.output().get(0), UnsupportedAttribute.class);
+            assertThat(merged.unresolvedMessage(), containsString("Column [answers] has conflicting data types in subqueries"));
+        }
+    }
+
+    /**
+     * Where a union has a list of structs beside a column of another type and of its name, the list merges as the unsupported column
+     * it is where a node does not know the nested type, so every query reads the merged column as it does there: in the same place,
+     * of the same type and, where the types conflict, with the same original types. The other column is a dataset's list of values,
+     * map or value, or an index's field of an unsupported type, in either order; beside the index's field the merged column reads as
+     * it does there with the list first, whichever comes first. The list is read directly, or as a column of a merge:
+     * after a {@code FORK}, or of a union with a dataset without it that a {@code LIMIT} keeps apart.
+     */
+    public void testUnionOfAListOfStructsAndAnotherColumnIsAsWithoutTheNestedType() {
+        assumeTrue("requires dataset-in-FROM support", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
+        for (String other : List.of("list", "map", "value", "index")) {
+            for (boolean listFirst : new boolean[] { true, false }) {
+                for (String merged : List.of("", "fork", "union")) {
+                    for (String tail : List.of(
+                        "",
+                        "| KEEP id",
+                        "| DROP answers",
+                        "| WHERE answers IS NULL",
+                        "| SORT answers",
+                        "| MV_EXPAND answers",
+                        "| RENAME answers AS a",
+                        "| EVAL x = answers",
+                        "| STATS c = COUNT(*) BY answers",
+                        "| DEDUP"
+                    )) {
+                        String query = "FROM sales " + tail;
+                        // Without the nested type, the merge takes the first of two unsupported columns, and the index's is unreadable
+                        boolean asListFirst = listFirst || (other.equals("index") && EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
+                        assertThat(
+                            other + " list first [" + listFirst + "] merged [" + merged + "] " + query,
+                            unionOutcome(true, other, listFirst, merged, query),
+                            equalTo(unionOutcome(false, other, asListFirst, merged, query))
+                        );
+                    }
+                }
+            }
+        }
+        assertThat(
+            unionOutcome(true, "map", true, "", "FROM sales | WHERE answers IS NULL"),
+            equalTo("output [id:ReferenceAttribute:LONG, answers:ReferenceAttribute:UNSUPPORTED, m:ReferenceAttribute:LONG]")
         );
-        LogicalPlan plan = analyzeUnion(analyzer().externalSourceResolution(new ExternalSourceResolution(sources)), reads);
+    }
 
-        var leaves = new ArrayList<ExternalRelation>();
-        plan.forEachDown(ExternalRelation.class, leaves::add);
-        assertThat(leaves, hasSize(2));
-        assertSame(ANSWERS, ((DatasetFieldAttribute) leaves.get(0).output().get(0)).field());
-        assertSame(otherAnswers, ((DatasetFieldAttribute) leaves.get(1).output().get(0)).field());
-
-        Attribute merged = plan.output().get(0);
-        assertThat(merged.name(), equalTo("answers"));
-        assertThat(merged.dataType(), equalTo(UNSUPPORTED));
-        assertThat(merged.getClass(), equalTo(ReferenceAttribute.class));
+    /**
+     * The output of {@code query} over a union of {@link #ANSWERS}, between {@code id} and {@code m}, and the {@code answers} of
+     * {@code other}: a dataset's list of values, map or value, or the field of an unsupported type of the index {@code network}. Or
+     * the error it fails with. The list is read directly, after a {@code FORK} if {@code merged} is {@code fork}, or in a union with a
+     * dataset without it, under a {@code LIMIT}, if it is {@code union}.
+     */
+    private String unionOutcome(boolean nestedType, String other, boolean listFirst, String merged, String query) {
+        Map<ExternalSourceSpec, ExternalSourceResolution.ResolvedSource> sources = new HashMap<>();
+        DatasetField id = DatasetField.value("id", LONG, true);
+        LogicalPlan read = datasetRead(sources, "sales", List.of(id, ANSWERS, DatasetField.value("m", LONG, true)), List.of());
+        LogicalPlan lists = switch (merged) {
+            case "" -> read;
+            case "fork" -> TEST_PARSER.parseQuery("FROM sales | FORK (WHERE true) (WHERE true) | DROP _fork")
+                .transformUp(UnresolvedRelation.class, r -> read);
+            case "union" -> {
+                LogicalPlan ids = datasetRead(sources, "ids", List.of(id), List.of());
+                yield TEST_PARSER.parseQuery("FROM sales | LIMIT 1000")
+                    .transformUp(UnresolvedRelation.class, r -> new UnionAll(r.source(), List.of(read, ids), List.of()));
+            }
+            default -> throw new IllegalArgumentException("unknown merge [" + merged + "]");
+        };
+        LogicalPlan otherRead = switch (other) {
+            case "list" -> datasetRead(
+                sources,
+                "returns",
+                List.of(id, DatasetField.list("answers", true, DatasetField.value("e", LONG, true))),
+                List.of()
+            );
+            case "map" -> datasetRead(sources, "returns", List.of(id, TAGS.withName("answers")), List.of());
+            case "value" -> datasetRead(sources, "returns", List.of(id, DatasetField.value("answers", LONG, true)), List.of());
+            case "index" -> TEST_PARSER.parseQuery("FROM network | KEEP id, answers");
+            default -> throw new IllegalArgumentException("unknown branch [" + other + "]");
+        };
+        List<LogicalPlan> reads = listFirst ? List.of(lists, otherRead) : List.of(otherRead, lists);
+        TestAnalyzer analyzer = nestedType ? analyzer().minimumTransportVersion(NESTED_TYPE) : withoutTheNestedType(analyzer());
+        Map<String, EsField> network = Map.of(
+            "id",
+            new EsField("id", LONG, Map.of(), true, EsField.TimeSeriesFieldType.NONE),
+            "answers",
+            new UnsupportedEsField("answers", List.of("ip_range"))
+        );
+        LogicalPlan plan = TEST_PARSER.parseQuery(query)
+            .transformUp(UnresolvedRelation.class, r -> new UnionAll(r.source(), reads, List.of()));
+        try {
+            plan = analyzer.addIndex("network", IndexResolution.valid(EsIndexGenerator.esIndex("network", network)))
+                .externalSourceResolution(new ExternalSourceResolution(sources))
+                .buildAnalyzer()
+                .analyze(plan);
+        } catch (VerificationException e) {
+            return "error " + e.getMessage();
+        }
+        return "output " + plan.output().stream().map(a -> {
+            String column = a.name() + ":" + a.getClass().getSimpleName() + ":" + a.dataType();
+            return a instanceof UnsupportedAttribute ua ? column + ua.originalTypes() : column;
+        }).toList();
     }
 
     private static final DatasetField ANSWERS = DatasetField.list(
@@ -1548,8 +1688,8 @@ public class AnalyzerExternalTests extends ESTestCase {
     private static DatasetField fieldOf(LogicalPlan plan, String name) {
         for (Attribute attribute : plan.output()) {
             if (attribute.name().equals(name)) {
-                assertThat(attribute, instanceOf(DatasetFieldAttribute.class));
-                return ((DatasetFieldAttribute) attribute).field();
+                assertThat(attribute, instanceOf(DatasetNestedAttribute.class));
+                return ((DatasetNestedAttribute) attribute).field();
             }
         }
         throw new AssertionError("no column [" + name + "] in " + plan.output());

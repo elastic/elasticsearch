@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.approximation;
 
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
 
@@ -66,22 +67,38 @@ public class ApproximationColumns {
     }
 
     /**
-     * Returns the {@code _meta} map for an approximation column, or {@code null}
-     * if the column name does not match an approximation pattern.
+     * What an approximation column reports, {@code confidence_interval} or {@code certified}, and the column it reports on.
      */
-    static Map<String, Object> createColumnMetadata(Attribute column) {
+    public record Approximation(String type, String column) {}
+
+    /**
+     * What {@code column} reports, or {@code null} if it isn't a column that approximation adds.
+     */
+    @Nullable
+    public static Approximation approximation(Attribute column) {
         if (column.synthetic() == false) {
             return null;
         }
         String columnName = column.name();
         if (columnName.startsWith(CONFIDENCE_INTERVAL_COLUMN_PREFIX) && columnName.endsWith(")")) {
             String sourceColumn = columnName.substring(CONFIDENCE_INTERVAL_COLUMN_PREFIX.length(), columnName.length() - 1);
-            return Map.of("approximation", Map.of("type", "confidence_interval", "column", sourceColumn));
+            return new Approximation("confidence_interval", sourceColumn);
         }
         if (columnName.startsWith(CERTIFIED_COLUMN_PREFIX) && columnName.endsWith(")")) {
             String sourceColumn = columnName.substring(CERTIFIED_COLUMN_PREFIX.length(), columnName.length() - 1);
-            return Map.of("approximation", Map.of("type", "certified", "column", sourceColumn));
+            return new Approximation("certified", sourceColumn);
         }
         return null;
+    }
+
+    /**
+     * Returns the {@code _meta} map for an approximation column, or {@code null}
+     * if the column name does not match an approximation pattern.
+     */
+    static Map<String, Object> createColumnMetadata(Attribute column) {
+        Approximation approximation = approximation(column);
+        return approximation == null
+            ? null
+            : Map.of("approximation", Map.of("type", approximation.type(), "column", approximation.column()));
     }
 }

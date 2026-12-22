@@ -7,9 +7,9 @@
 
 package org.elasticsearch.xpack.esql.action;
 
+import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.common.UUIDs;
 import org.elasticsearch.compute.data.Page;
-import org.elasticsearch.compute.operator.StreamFooter;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.test.ESTestCase;
@@ -28,6 +28,7 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.nullValue;
+import static org.hamcrest.Matchers.sameInstance;
 
 public class EsqlStreamQueryRequestTests extends ESTestCase {
 
@@ -36,13 +37,13 @@ public class EsqlStreamQueryRequestTests extends ESTestCase {
         public void onStart(StreamHeader header, EsqlStreamSubscription subscription) {}
 
         @Override
-        public void onNext(Page page) {}
+        public void onNext(StreamedQueryStats stats, Page page) {}
 
         @Override
         public void onComplete(StreamFooter footer) {}
 
         @Override
-        public void onError(StreamFooter footer, Throwable throwable) {}
+        public void onError(StreamFooter footer, Exception e) {}
     };
 
     public void testDropNullColumnsStoredOnRequest() {
@@ -107,6 +108,24 @@ public class EsqlStreamQueryRequestTests extends ESTestCase {
 
         assertThat(task.originHeaders(), equalTo(headers));
         expectThrows(AssertionError.class, containsString("set once"), () -> task.setOriginHeaders(Map.of()));
+    }
+
+    public void testWriterCompletionIsNullUntilAWriterStarts() {
+        EsqlStreamQueryRequestTask task = as(
+            new EsqlStreamQueryRequest(EsqlQueryRequest.syncEsqlQueryRequest("FROM test"), NOOP_LISTENER, false).createTask(
+                randomTaskId(),
+                "transport",
+                EsqlStreamQueryAction.NAME,
+                TaskId.EMPTY_TASK_ID,
+                Map.of()
+            ),
+            EsqlStreamQueryRequestTask.class
+        );
+        assertThat("nothing is stored before a writer starts", task.writerCompletion(), nullValue());
+
+        SubscribableListener<Void> writerCompletion = new SubscribableListener<>();
+        task.onWriterCreated(writerCompletion);
+        assertThat(task.writerCompletion(), sameInstance(writerCompletion));
     }
 
     /** A task id as the task manager makes it: the id of a node and a task number on that node. */

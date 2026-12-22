@@ -80,7 +80,7 @@ public final class SourceRowToXContent {
             // holds for any value stored as FLOAT.
             case SourceValueType.FLOAT -> builder.field(leafName, (double) row.getFloatValue(leafIdx));
             case SourceValueType.LONG -> builder.field(leafName, row.getLongValue(leafIdx));
-            case SourceValueType.DOUBLE -> {
+            case SourceValueType.DOUBLE, SourceValueType.DOUBLE_TEXT -> {
                 if (builder.contentType() == XContentType.JSON) {
                     writeDoubleText(builder.field(leafName), row.getDoubleValue(leafIdx), row.getStringValue(leafIdx).string());
                 } else {
@@ -136,7 +136,7 @@ public final class SourceRowToXContent {
             case SourceValueType.INT -> builder.value(array.intValue());
             case SourceValueType.FLOAT -> builder.value((double) array.floatValue());
             case SourceValueType.LONG -> builder.value(array.longValue());
-            case SourceValueType.DOUBLE -> {
+            case SourceValueType.DOUBLE, SourceValueType.DOUBLE_TEXT -> {
                 if (builder.contentType() == XContentType.JSON) {
                     writeDoubleText(builder, array.doubleValue(), array.textValue().string());
                 } else {
@@ -171,6 +171,14 @@ public final class SourceRowToXContent {
             case SourceValueType.FLOAT -> builder.value((double) kv.floatValue());
             case SourceValueType.LONG -> builder.value(kv.longValue());
             case SourceValueType.DOUBLE -> builder.value(kv.doubleValue());
+            case SourceValueType.DOUBLE_TEXT -> {
+                // The client's spelling is a JSON number token; only the JSON generator writes one raw (see writeLeafValue).
+                if (builder.contentType() == XContentType.JSON) {
+                    writeDoubleText(builder, kv.doubleValue(), kv.stringValue());
+                } else {
+                    builder.value(kv.doubleValue());
+                }
+            }
             case SourceValueType.STRING -> builder.value(kv.stringValue());
             case SourceValueType.TRUE -> builder.value(true);
             case SourceValueType.FALSE -> builder.value(false);

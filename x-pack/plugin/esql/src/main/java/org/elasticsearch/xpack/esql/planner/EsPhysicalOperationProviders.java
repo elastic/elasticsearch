@@ -12,6 +12,8 @@ import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.MatchNoDocsQuery;
 import org.apache.lucene.search.Query;
+import org.elasticsearch.common.ParsingException;
+import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.logging.HeaderWarning;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
@@ -41,6 +43,7 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.RefCounted;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.index.IndexSettings;
+import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.analysis.AnalysisRegistry;
 import org.elasticsearch.index.codec.tsdb.PartitionedDocValues;
 import org.elasticsearch.index.fielddata.fieldcomparator.LongValuesComparatorSource;
@@ -51,6 +54,7 @@ import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.mapper.MappingLookup;
 import org.elasticsearch.index.mapper.MetadataFieldMapper;
 import org.elasticsearch.index.mapper.NestedLookup;
+import org.elasticsearch.index.mapper.NestedPathFieldMapper;
 import org.elasticsearch.index.mapper.SourceFieldMapper;
 import org.elasticsearch.index.mapper.SourceLoader;
 import org.elasticsearch.index.mapper.UnmappedFields;
@@ -60,9 +64,12 @@ import org.elasticsearch.index.mapper.blockloader.Warnings;
 import org.elasticsearch.index.query.BoolQueryBuilder;
 import org.elasticsearch.index.query.ConstantScoreQueryBuilder;
 import org.elasticsearch.index.query.ExistsQueryBuilder;
+import org.elasticsearch.index.query.InnerHitsRewriteContext;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.QueryBuilders;
+import org.elasticsearch.index.query.QueryShardException;
 import org.elasticsearch.index.query.RangeQueryBuilder;
+import org.elasticsearch.index.query.Rewriteable;
 import org.elasticsearch.index.query.SearchExecutionContext;
 import org.elasticsearch.index.query.TermQueryBuilder;
 import org.elasticsearch.index.query.TermsQueryBuilder;
@@ -182,6 +189,11 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
          * Convert a {@link QueryBuilder} into a real {@link Query lucene query}.
          */
         public abstract Query toQuery(QueryBuilder queryBuilder);
+
+        /**
+         * Convert a {@link QueryBuilder} into a {@link Query lucene query} that evaluates documents already selected.
+         */
+        public abstract Query toEvaluatorQuery(QueryBuilder queryBuilder);
 
         /**
          * A {@link Query lucene query} for the documents that have a value for {@code fieldName}. Unlike {@link #toQuery}
@@ -886,8 +898,9 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
         @Nullable
         private final UnmappedFields.Walk sourceWalk;
         private final LongAdder rowsEmitted;
-        /** Whether this context's queries select the child documents of nested objects: see {@link #childDocuments()}. */
-        private final boolean childDocuments;
+        /** Set when this context's queries select the child documents of nested objects: see {@link #childDocuments()}. */
+        @Nullable
+        private final ChildDocuments childDocuments;
 
         public DefaultShardContext(int index, Releasable releasable, SearchExecutionContext ctx, AliasFilter aliasFilter) {
             this(index, releasable, ctx, aliasFilter, new LongAdder());
@@ -909,10 +922,10 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
             this.shardSearchStats = ctx.stats();
             this.sourceWalk = null;
             this.rowsEmitted = rowsEmitted;
-            this.childDocuments = false;
+            this.childDocuments = null;
         }
 
-        private DefaultShardContext(DefaultShardContext context, UnmappedFields.Walk sourceWalk, boolean childDocuments) {
+        private DefaultShardContext(DefaultShardContext context, UnmappedFields.Walk sourceWalk, @Nullable ChildDocuments childDocuments) {
             this.index = context.index;
             this.releasable = context.releasable;
             this.ctx = context.ctx;
@@ -922,6 +935,18 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
             this.sourceWalk = sourceWalk;
             this.rowsEmitted = context.rowsEmitted;
             this.childDocuments = childDocuments;
+        }
+
+        /** The query of a context that selects child documents, kept to those of the nested field at {@code path} when it is set. */
+        private record ChildDocuments(@Nullable String path) {
+            Query keep(Query query, IndexVersion indexVersion) {
+                if (path == null) {
+                    return query;
+                }
+                return new BooleanQuery.Builder().add(query, BooleanClause.Occur.MUST)
+                    .add(NestedPathFieldMapper.filter(indexVersion, path), BooleanClause.Occur.FILTER)
+                    .build();
+            }
         }
 
         /** This context, reading the fields it reads from {@code _source} through {@code sourceWalk} when it reads them. */
@@ -935,7 +960,15 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
          * match the children of parents that were already selected.
          */
         public DefaultShardContext childDocuments() {
-            return childDocuments ? this : new DefaultShardContext(this, sourceWalk, true);
+            return childDocuments != null ? this : new DefaultShardContext(this, sourceWalk, new ChildDocuments(null));
+        }
+
+        /**
+         * As {@link #childDocuments()}, and a query only matches the child documents of the nested field at {@code path}: a
+         * document that is not one of them, such as a parent that indexes a field of the same name, does not match.
+         */
+        public DefaultShardContext childDocuments(String path) {
+            return new DefaultShardContext(this, sourceWalk, new ChildDocuments(path));
         }
 
         /** The context this shard resolves field names with. */
@@ -1103,8 +1136,8 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
         @Override
         public Query toQuery(QueryBuilder queryBuilder) {
             Query query = ctx.toQuery(queryBuilder).query();
-            if (childDocuments) {
-                return query;
+            if (childDocuments != null) {
+                return childDocuments.keep(query, ctx.indexVersionCreated());
             }
             if (ctx.nestedLookup() != NestedLookup.EMPTY && NestedHelper.mightMatchNestedDocs(query, ctx)) {
                 // filter out nested documents
@@ -1119,6 +1152,21 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
                     .build();
             }
             return query;
+        }
+
+        @Override
+        public Query toEvaluatorQuery(QueryBuilder queryBuilder) {
+            QueryBuilder rewritten;
+            try {
+                rewritten = Rewriteable.rewrite(queryBuilder, ctx, true);
+                // Reuse the inner hits rewrite, which is for documents already selected
+                rewritten = Rewriteable.rewrite(rewritten, new InnerHitsRewriteContext(ctx.getParserConfig(), ctx::nowInMillis), true);
+            } catch (QueryShardException | ParsingException | CircuitBreakingException e) {
+                throw e;
+            } catch (Exception e) {
+                throw new QueryShardException(ctx, "failed to create query: {}", e, e.getMessage());
+            }
+            return toQuery(rewritten);
         }
 
         @Override

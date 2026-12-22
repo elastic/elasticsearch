@@ -117,20 +117,22 @@ public class ValueStreamTests extends ESTestCase {
         assertRoundTrip(values, randomFrom(8, 32, 128), randomChunkCodec(), 256);
     }
 
-    public void testBlockBuffersAreReleasedAfterAnOutlierBlock() throws IOException {
+    public void testRunsBlockBufferIsKeptWhileBlocksAreLargeThenReleased() throws IOException {
+        assertBlockBufferFollowsTheBlocks(true);
+    }
+
+    public void testPackedBlockBufferIsKeptWhileBlocksAreLargeThenReleased() throws IOException {
+        assertBlockBufferFollowsTheBlocks(false);
+    }
+
+    private void assertBlockBufferFollowsTheBlocks(boolean runs) throws IOException {
         final int perBlock = 8;
-        final boolean runs = randomBoolean();
-        // Two runs of equal values when asked for runs, otherwise all distinct and packed.
-        final int valuesPerRun = runs ? perBlock / 2 : 1;
-        final List<BytesRef> outlier = new ArrayList<>();
-        for (int i = 0; i < perBlock; i += valuesPerRun) {
-            final BytesRef value = new BytesRef(Character.toString((char) ('a' + i)).repeat(between(300_000, 400_000)));
-            for (int r = 0; r < valuesPerRun; r++) {
-                outlier.add(value);
-            }
-        }
+        final long bound = ValueStream.RETAINED_BLOCK_BYTES;
+        final List<BytesRef> first = outlierBlock(perBlock, runs);
+        final List<BytesRef> second = outlierBlock(perBlock, runs);
         final List<BytesRef> small = values(perBlock, 1, 20);
-        final List<BytesRef> all = new ArrayList<>(outlier);
+        final List<BytesRef> all = new ArrayList<>(first);
+        all.addAll(second);
         all.addAll(small);
 
         try (Directory dir = newDirectory()) {
@@ -143,29 +145,75 @@ public class ValueStreamTests extends ESTestCase {
                     perBlock,
                     out.outputs()
                 );
-                for (int i = 0; i < perBlock - 1; i++) {
-                    writer.add(outlier.get(i));
+                for (BytesRef value : first.subList(0, perBlock - 1)) {
+                    writer.add(value);
                 }
-                assertThat("the block is buffered whole", writer.retainedBytes(), greaterThan((long) ValueStream.RETAINED_BLOCK_BYTES));
-                writer.add(outlier.get(perBlock - 1));
-                assertThat(
-                    "the outlier block is let go",
-                    writer.retainedBytes(),
-                    lessThanOrEqualTo((long) ValueStream.RETAINED_BLOCK_BYTES)
-                );
+                assertThat("the block is buffered whole", writer.retainedBytes(), greaterThan(bound));
+                writer.add(first.get(perBlock - 1));
+                assertThat("kept for the next block, which may be as large", writer.retainedBytes(), greaterThan(bound));
+                for (BytesRef value : second) {
+                    writer.add(value);
+                }
+                assertThat("kept while blocks stay large", writer.retainedBytes(), greaterThan(bound));
                 for (BytesRef value : small) {
                     writer.add(value);
                 }
-                assertThat(writer.retainedBytes(), lessThanOrEqualTo((long) ValueStream.RETAINED_BLOCK_BYTES));
+                assertThat("let go after a small block", writer.retainedBytes(), lessThanOrEqualTo(bound));
                 metadata = writer.finish();
             }
-            try (ColumnTestFiles.Inputs in = ColumnTestFiles.open(dir, FILE, SEGMENT_ID)) {
-                final ValueStream.Reader reader = metadata.open(in.inputs());
-                final BytesRef read = new BytesRef();
-                for (int i = 0; i < all.size(); i++) {
-                    reader.get(i, read);
-                    assertEquals("at " + i, all.get(i), read);
+            assertReadsBack(dir, metadata, all);
+        }
+    }
+
+    public void testRunsBlocksAcrossWindowStarts() throws IOException {
+        final BlockWindows windows = BlockWindows.of(randomFrom(4, 16, 64));
+        final List<BytesRef> values = new ArrayList<>();
+        while (values.size() < 2000) {
+            final BytesRef value = new BytesRef(randomAlphaOfLengthBetween(0, 40));
+            for (int r = between(1, 100); r > 0; r--) {
+                values.add(value);
+            }
+        }
+        try (Directory dir = newDirectory()) {
+            final ValueStream.Metadata metadata;
+            try (ColumnTestFiles.Outputs out = ColumnTestFiles.create(dir, FILE, SEGMENT_ID)) {
+                final ValueStream.Writer writer = new ValueStream.Writer(
+                    randomChunkCodec(),
+                    ChunkBounds.ofBytes(randomFrom(64, 512)),
+                    windows,
+                    randomFrom(8, 32),
+                    out.outputs()
+                );
+                for (int doc = 0; doc < values.size(); doc++) {
+                    writer.startDoc(doc);
+                    writer.add(values.get(doc));
                 }
+                metadata = writer.finish();
+            }
+            assertReadsBack(dir, metadata, values);
+        }
+    }
+
+    /** Values that fill a block with outsized values: two runs of equal ones when {@code runs}, otherwise all distinct. */
+    private static List<BytesRef> outlierBlock(int perBlock, boolean runs) {
+        final int valuesPerRun = runs ? perBlock / 2 : 1;
+        final List<BytesRef> block = new ArrayList<>();
+        for (int i = 0; i < perBlock; i += valuesPerRun) {
+            final BytesRef value = new BytesRef(Character.toString((char) ('a' + i)).repeat(between(300_000, 400_000)));
+            for (int r = 0; r < valuesPerRun; r++) {
+                block.add(value);
+            }
+        }
+        return block;
+    }
+
+    private static void assertReadsBack(Directory dir, ValueStream.Metadata metadata, List<BytesRef> expected) throws IOException {
+        try (ColumnTestFiles.Inputs in = ColumnTestFiles.open(dir, FILE, SEGMENT_ID)) {
+            final ValueStream.Reader reader = metadata.open(in.inputs());
+            final BytesRef read = new BytesRef();
+            for (int i = 0; i < expected.size(); i++) {
+                reader.get(i, read);
+                assertEquals("at " + i, expected.get(i), read);
             }
         }
     }

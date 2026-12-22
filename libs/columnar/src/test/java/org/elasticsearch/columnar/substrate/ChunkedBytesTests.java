@@ -874,9 +874,10 @@ public class ChunkedBytesTests extends ESTestCase {
         for (ChunkCodec codec : codecs()) {
             for (int target : new int[] { 64, 1024, 16 * 1024 }) {
                 try (Directory dir = newDirectory()) {
-                    appendInPieces(dir, "whole", codec, target, all, all.length);
+                    appendInPieces(dir, "whole", codec, target, all, 0);
                     appendInPieces(dir, "pieces", codec, target, all, 3 * target);
                     for (String extension : new String[] { ".bin", ".nav" }) {
+                        assertThat(readFile(dir, "whole" + extension).length, greaterThan(0));
                         assertArrayEquals(
                             "codec=" + codec + " target=" + target + " " + extension,
                             readFile(dir, "whole" + extension),
@@ -896,7 +897,7 @@ public class ChunkedBytesTests extends ESTestCase {
             final ChunkedBytesWriter writer = new ChunkedBytesWriter(codec, ChunkBounds.ofBytes(target), BlockWindows.NONE, out, nav);
             int at = 0;
             while (at < all.length) {
-                final int piece = Math.min(between(1, maxPiece), all.length - at);
+                final int piece = maxPiece == 0 ? all.length - at : Math.min(between(1, maxPiece), all.length - at);
                 writer.append(all, at, piece);
                 at += piece;
             }

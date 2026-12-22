@@ -164,7 +164,7 @@ public final class ValueStream {
         }
     }
 
-    /** Appends values in order, closing a chunk only on a block boundary so no block spans two chunks. */
+    /** Appends values in order, a block at a time. A chunk closes at its byte target, so a block can span chunks. */
     public static final class Writer {
 
         private final ChunkedBytesWriter chunks;
@@ -215,7 +215,7 @@ public final class ValueStream {
             }
         }
 
-        /** The chunk that holds the first byte of the block emitted last, which is all of it unless a value outgrows a chunk. */
+        /** The chunk that holds the first byte of the block emitted last; a block that outgrows a chunk continues in the next. */
         int lastBlockChunk() {
             return lastBlockChunk;
         }
@@ -268,11 +268,15 @@ public final class ValueStream {
             endBlock();
         }
 
-        /** Starts the next block, letting go of buffers that grew too large because of outlier values. */
+        /**
+         * Starts the next block, letting go of buffers that grew too large for outlier values. The block buffer stays while
+         * blocks keep filling more than half of it, so a column of large values does not regrow it for every block.
+         */
         private void endBlock() {
+            final int blockBytes = pendingLength;
             pendingCount = 0;
             pendingLength = 0;
-            if (pendingBytes.length > RETAINED_BLOCK_BYTES) {
+            if (pendingBytes.length > RETAINED_BLOCK_BYTES && blockBytes <= pendingBytes.length / 2) {
                 pendingBytes = new byte[INITIAL_BLOCK_BYTES];
             }
             if (scratch.length > RETAINED_BLOCK_BYTES) {
@@ -350,8 +354,7 @@ public final class ValueStream {
                 header += ByteArrayInts.writeVInt(runReps[r], scratch, header);
             }
             chunks.append(scratch, 0, header);
-            // The values follow the header straight from the block buffer, so the block is not copied a second
-            // time, which for large values is as big as the block itself.
+            // Values go straight from the block buffer, so the block is not copied a second time.
             for (int r = 0; r < runCount; r++) {
                 chunks.append(pendingBytes, runStarts[r], runLens[r]);
             }

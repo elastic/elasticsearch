@@ -63,12 +63,12 @@ public abstract class AbstractAllByIntGroupingState extends AbstractAllByKeyGrou
     }
 
     /** Whether an incoming row replaces the row kept for {@code group} under {@code LAST} rules. */
-    protected final boolean lastWins(int group, boolean keyPresent, int key) {
+    protected final boolean lastReplacesGroup(int group, boolean keyPresent, int key) {
         return collected(group) == false || lastWins(true, nullKey(group) == false, key(group), keyPresent, key);
     }
 
     /** Whether an incoming row replaces the row kept for {@code group} under {@code FIRST} rules. */
-    protected final boolean firstWins(int group, boolean keyPresent, int key) {
+    protected final boolean firstReplacesGroup(int group, boolean keyPresent, int key) {
         return collected(group) == false || firstWins(true, nullKey(group) == false, key(group), keyPresent, key);
     }
 

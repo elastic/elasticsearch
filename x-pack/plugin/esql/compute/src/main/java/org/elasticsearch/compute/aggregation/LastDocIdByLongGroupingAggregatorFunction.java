@@ -147,7 +147,7 @@ public final class LastDocIdByLongGroupingAggregatorFunction implements Grouping
     private void collect(int group, int position, DocVector docs, LongBlock sort) {
         boolean sortPresent = sort.isNull(position) == false;
         long sortValue = sortPresent ? AbstractAllByLongGroupingState.dominantLastKey(position, sort) : 0L;
-        if (state.lastWins(group, sortPresent, sortValue) == false) {
+        if (state.lastReplacesGroup(group, sortPresent, sortValue) == false) {
             return;
         }
         int shard = docs.shards().getInt(position);

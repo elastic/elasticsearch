@@ -185,7 +185,7 @@ public class AllFirstBytesRefByLongAggregator {
         }
 
         void collectValue(int group, boolean timestampPresent, long timestamp, int position, BytesRefBlock valuesBlock) {
-            if (firstWins(group, timestampPresent, timestamp)) {
+            if (firstReplacesGroup(group, timestampPresent, timestamp)) {
                 ensureGroupCapacity(group);
                 updateValue(group, timestampPresent, timestamp, valuesBlock, position);
                 trackGroupId(group);

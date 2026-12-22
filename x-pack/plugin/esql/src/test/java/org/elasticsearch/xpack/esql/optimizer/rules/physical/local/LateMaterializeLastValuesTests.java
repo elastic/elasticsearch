@@ -8,26 +8,42 @@
 package org.elasticsearch.xpack.esql.optimizer.rules.physical.local;
 
 import org.elasticsearch.compute.aggregation.AggregatorMode;
+import org.elasticsearch.compute.data.DocVector;
+import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.xpack.esql.common.Failures;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.FoldContext;
+import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.type.EsField;
+import org.elasticsearch.xpack.esql.core.type.PotentiallyUnmappedKeywordEsField;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Last;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.LastDocId;
 import org.elasticsearch.xpack.esql.optimizer.AbstractLocalPhysicalPlanOptimizerTests;
+import org.elasticsearch.xpack.esql.optimizer.LocalPhysicalOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.PhysicalVerifier;
 import org.elasticsearch.xpack.esql.plan.physical.AggregateExec;
 import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
+import org.elasticsearch.xpack.esql.plan.physical.EsSourceExec;
+import org.elasticsearch.xpack.esql.plan.physical.EstimatesRowSize;
 import org.elasticsearch.xpack.esql.plan.physical.EvalExec;
 import org.elasticsearch.xpack.esql.plan.physical.FieldExtractExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 import org.elasticsearch.xpack.esql.plan.physical.ProjectExec;
+import org.elasticsearch.xpack.esql.planner.AggregateMapper;
+import org.elasticsearch.xpack.esql.planner.PlannerSettings;
+import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.elasticsearch.xpack.esql.session.Configuration;
+import org.elasticsearch.xpack.esql.stats.SearchStats;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
 
@@ -35,7 +51,9 @@ import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
+import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.not;
 
 /**
  * Checks where {@link LateMaterializeLastValues} reads {@code LAST}'s fields after the data node aggregation, and
@@ -86,18 +104,174 @@ public class LateMaterializeLastValuesTests extends AbstractLocalPhysicalPlanOpt
         assertThat(extractedBelow(initial), empty());
         assertThat(extractedAbove(plan, initial), contains(List.of("first_name"), List.of("first_name")));
         assertStackedExtractions(plan, initial, 2);
+        List<FieldAttribute> extracted = new ArrayList<>();
+        plan.forEachDown(FieldExtractExec.class, extract -> {
+            if (extract.anyMatch(node -> node == initial)) {
+                extracted.add((FieldAttribute) extract.attributesToExtract().getFirst());
+            }
+        });
+        assertThat(extracted.stream().filter(Attribute::synthetic).toList(), hasSize(1));
+        FieldAttribute synthetic = extracted.stream().filter(Attribute::synthetic).findFirst().orElseThrow();
+        assertThat(synthetic.name(), not(equalTo("first_name")));
+        assertThat(synthetic.fieldName().string(), equalTo("first_name"));
     }
 
     public void testAggregateOutputShadowingExtractedField() {
-        PhysicalPlan plan = plannerOptimizer.plan("""
-            FROM test
-            | STATS first_name = COUNT(*), a = LAST(first_name, hire_date) BY languages
-            """);
+        FieldAttribute doc = new FieldAttribute(
+            Source.EMPTY,
+            null,
+            null,
+            "_doc",
+            new EsField("_doc", DataType.DOC_DATA_TYPE, Map.of(), false, EsField.TimeSeriesFieldType.UNKNOWN),
+            true
+        );
+        FieldAttribute group = new FieldAttribute(
+            Source.EMPTY,
+            null,
+            null,
+            "first_name",
+            new EsField("languages", DataType.LONG, Map.of(), true, EsField.TimeSeriesFieldType.UNKNOWN)
+        );
+        FieldAttribute sort = new FieldAttribute(
+            Source.EMPTY,
+            null,
+            null,
+            "hire_date",
+            new EsField("hire_date", DataType.DATETIME, Map.of(), true, EsField.TimeSeriesFieldType.UNKNOWN)
+        );
+        FieldAttribute field = new FieldAttribute(
+            Source.EMPTY,
+            null,
+            null,
+            "first_name",
+            new EsField("first_name", DataType.KEYWORD, Map.of(), true, EsField.TimeSeriesFieldType.UNKNOWN)
+        );
+        EsSourceExec source = new EsSourceExec(Source.EMPTY, "test", IndexMode.STANDARD, List.of(doc), null);
+        List<NamedExpression> aggs = List.of(group, new Alias(Source.EMPTY, "a", new Last(Source.EMPTY, field, sort)));
+        List<Attribute> intermediates = new ArrayList<>();
+        intermediates.add(group);
+        intermediates.addAll(Expressions.asAttributes(AggregateMapper.mapGrouping(aggs.subList(1, aggs.size()))));
+        AggregateExec aggregate = new AggregateExec(
+            Source.EMPTY,
+            source,
+            List.of(group),
+            aggs,
+            AggregatorMode.INITIAL,
+            intermediates,
+            null
+        );
+        LocalPhysicalOptimizerContext ctx = new LocalPhysicalOptimizerContext(
+            PlannerSettings.DEFAULTS,
+            EsqlFlags.DEFAULTS,
+            config,
+            FoldContext.small(),
+            SearchStats.EMPTY
+        );
 
-        AggregateExec initial = initialAggregate(plan);
+        PhysicalPlan rewritten = new LateMaterializeLastValues().apply(aggregate, ctx);
+        AggregateExec initial = initialAggregate(rewritten);
         assertThat(lastDocIds(initial), hasSize(1));
-        assertThat(extractedBelow(initial), empty());
-        assertThat(extractedAbove(plan, initial), contains(List.of("first_name")));
+        assertThat(extractedAbove(rewritten, initial), contains(List.of("first_name")));
+        List<FieldExtractExec> extracts = new ArrayList<>();
+        rewritten.forEachDown(FieldExtractExec.class, extract -> {
+            if (extract.anyMatch(node -> node == initial)) {
+                extracts.add(extract);
+            }
+        });
+        assertThat(extracts, hasSize(1));
+        FieldAttribute extracted = (FieldAttribute) extracts.getFirst().attributesToExtract().getFirst();
+        assertTrue("grouping attribute named 'first_name' forces a synthetic attribute", extracted.synthetic());
+        assertThat(extracted.name(), not(equalTo("first_name")));
+        assertThat(extracted.fieldName().string(), equalTo("first_name"));
+    }
+
+    public void testRowSizeEstimateAccountsForStackedSorts() {
+        PhysicalPlan oneSort = EstimatesRowSize.estimateRowSize(0, plannerOptimizer.plan("""
+            FROM test
+            | STATS a = LAST(first_name, hire_date), b = LAST(last_name, hire_date) BY languages
+            """));
+        PhysicalPlan twoSorts = EstimatesRowSize.estimateRowSize(0, plannerOptimizer.plan("""
+            FROM test
+            | EVAL later = hire_date + 1 day
+            | STATS a = LAST(first_name, hire_date), b = LAST(last_name, later) BY languages
+            """));
+
+        int oneSortSize = initialAggregate(oneSort).estimatedRowSize();
+        int twoSortsSize = initialAggregate(twoSorts).estimatedRowSize();
+        assertThat(
+            twoSortsSize - oneSortSize,
+            equalTo(DataType.DOC_DATA_TYPE.estimatedSize() + DocVector.SHARD_SEGMENT_DOC_MAP_PER_ROW_OVERHEAD)
+        );
+    }
+
+    public void testLegacyDottedUnmappedKeywordFieldAcrossSorts() {
+        FieldAttribute doc = new FieldAttribute(
+            Source.EMPTY,
+            null,
+            null,
+            "_doc",
+            new EsField("_doc", DataType.DOC_DATA_TYPE, Map.of(), false, EsField.TimeSeriesFieldType.UNKNOWN),
+            true
+        );
+        FieldAttribute group = new FieldAttribute(
+            Source.EMPTY,
+            null,
+            null,
+            "g",
+            new EsField("g", DataType.LONG, Map.of(), true, EsField.TimeSeriesFieldType.UNKNOWN)
+        );
+        FieldAttribute sort1 = new FieldAttribute(
+            Source.EMPTY,
+            null,
+            null,
+            "s1",
+            new EsField("s1", DataType.LONG, Map.of(), true, EsField.TimeSeriesFieldType.UNKNOWN)
+        );
+        FieldAttribute sort2 = new FieldAttribute(
+            Source.EMPTY,
+            null,
+            null,
+            "s2",
+            new EsField("s2", DataType.LONG, Map.of(), true, EsField.TimeSeriesFieldType.UNKNOWN)
+        );
+        // Simulates a pre-esql_unmapped_keyword_leaf_name coordinator: parentName is "obj" and EsField name is full "obj.value".
+        FieldAttribute legacyDotted = new FieldAttribute(
+            Source.EMPTY,
+            "obj",
+            null,
+            "obj.value",
+            new PotentiallyUnmappedKeywordEsField("obj.value"),
+            false
+        );
+        EsSourceExec source = new EsSourceExec(Source.EMPTY, "test", IndexMode.STANDARD, List.of(doc), null);
+        List<NamedExpression> aggs = List.of(
+            group,
+            new Alias(Source.EMPTY, "a", new Last(Source.EMPTY, legacyDotted, sort1)),
+            new Alias(Source.EMPTY, "b", new Last(Source.EMPTY, legacyDotted, sort2))
+        );
+        List<Attribute> intermediates = new ArrayList<>();
+        intermediates.add(group);
+        intermediates.addAll(Expressions.asAttributes(AggregateMapper.mapGrouping(aggs.subList(1, aggs.size()))));
+        AggregateExec aggregate = new AggregateExec(
+            Source.EMPTY,
+            source,
+            List.of(group),
+            aggs,
+            AggregatorMode.INITIAL,
+            intermediates,
+            null
+        );
+        LocalPhysicalOptimizerContext ctx = new LocalPhysicalOptimizerContext(
+            PlannerSettings.DEFAULTS,
+            EsqlFlags.DEFAULTS,
+            config,
+            FoldContext.small(),
+            SearchStats.EMPTY
+        );
+        PhysicalPlan rewritten = new LateMaterializeLastValues().apply(aggregate, ctx);
+        AggregateExec rewrittenAgg = initialAggregate(rewritten);
+        assertThat(extractedAbove(rewritten, rewrittenAgg), contains(List.of("obj.value"), List.of("obj.value")));
+        assertStackedExtractions(rewritten, rewrittenAgg, 2);
     }
 
     public void testFieldExtractExecRequiresDocSourceAttribute() {

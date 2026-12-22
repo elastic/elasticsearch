@@ -122,6 +122,9 @@ public class FieldExtractExec extends UnaryExec implements EstimatesRowSize {
 
     @Override
     public void writeTo(StreamOutput out) throws IOException {
+        if (Objects.equals(sourceAttribute, extractSourceAttributesFrom(child())) == false) {
+            throw new UnsupportedOperationException("FieldExtractExec with an explicit sourceAttribute is local-only and not serialized");
+        }
         Source.EMPTY.writeTo(out);
         out.writeNamedWriteable(child());
         out.writeNamedWriteableCollection(attributesToExtract());
@@ -155,11 +158,14 @@ public class FieldExtractExec extends UnaryExec implements EstimatesRowSize {
 
     @Override
     public UnaryExec replaceChild(PhysicalPlan newChild) {
+        Attribute newSourceAttribute = sourceAttribute != null && newChild.outputSet().contains(sourceAttribute)
+            ? sourceAttribute
+            : extractSourceAttributesFrom(newChild);
         return new FieldExtractExec(
             source(),
             newChild,
             attributesToExtract,
-            sourceAttribute,
+            newSourceAttribute,
             defaultPreference,
             docValuesAttributes,
             boundsAttributes,
@@ -256,7 +262,7 @@ public class FieldExtractExec extends UnaryExec implements EstimatesRowSize {
 
     @Override
     public PhysicalPlan estimateRowSize(State state) {
-        state.add(true, attributesToExtract);
+        state.add(sourceAttribute, attributesToExtract);
         return this;
     }
 

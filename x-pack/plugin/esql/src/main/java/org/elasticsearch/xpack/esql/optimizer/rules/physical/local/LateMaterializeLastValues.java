@@ -196,9 +196,12 @@ public class LateMaterializeLastValues extends PhysicalOptimizerRules.Parameteri
                     for (int suffix = 1; usedNames.add(name) == false; suffix++) {
                         name = baseName + "$" + suffix;
                     }
+                    // Legacy PotentiallyUnmappedKeywordEsField from older coordinators stores the full dotted path
+                    // in field.getName() while also carrying parentName; omit parentName so fieldName() isn't doubled.
+                    String parentName = field.field().getName().equals(field.fieldName().string()) ? null : field.parentName();
                     FieldAttribute fresh = new FieldAttribute(
                         field.source(),
-                        field.parentName(),
+                        parentName,
                         field.qualifier(),
                         name,
                         field.field(),

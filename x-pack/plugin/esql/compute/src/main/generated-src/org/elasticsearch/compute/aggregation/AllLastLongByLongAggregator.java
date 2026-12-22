@@ -173,7 +173,7 @@ public class AllLastLongByLongAggregator {
         }
 
         void collectValue(int group, boolean timestampPresent, long timestamp, int position, LongBlock valuesBlock) {
-            if (lastWins(group, timestampPresent, timestamp)) {
+            if (lastReplacesGroup(group, timestampPresent, timestamp)) {
                 ensureGroupCapacity(group);
                 updateValue(group, timestampPresent, timestamp, valuesBlock, position);
                 trackGroupId(group);

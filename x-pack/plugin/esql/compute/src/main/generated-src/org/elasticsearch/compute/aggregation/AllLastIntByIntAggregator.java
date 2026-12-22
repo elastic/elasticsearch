@@ -173,7 +173,7 @@ public class AllLastIntByIntAggregator {
         }
 
         void collectValue(int group, boolean timestampPresent, int timestamp, int position, IntBlock valuesBlock) {
-            if (lastWins(group, timestampPresent, timestamp)) {
+            if (lastReplacesGroup(group, timestampPresent, timestamp)) {
                 ensureGroupCapacity(group);
                 updateValue(group, timestampPresent, timestamp, valuesBlock, position);
                 trackGroupId(group);

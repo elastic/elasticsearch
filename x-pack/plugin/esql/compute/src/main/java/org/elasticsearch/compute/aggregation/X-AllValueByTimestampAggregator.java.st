@@ -244,7 +244,7 @@ public class $Prefix$$Occurrence$$v1_Type$By$v2_Type$Aggregator {
         }
 
         void collectValue(int group, boolean timestampPresent, $v2_type$ timestamp, int position, $v1_Type$Block valuesBlock) {
-            if ($occurrence$Wins(group, timestampPresent, timestamp)) {
+            if ($occurrence$ReplacesGroup(group, timestampPresent, timestamp)) {
                 ensureGroupCapacity(group);
                 updateValue(group, timestampPresent, timestamp, valuesBlock, position);
                 trackGroupId(group);

@@ -133,7 +133,7 @@ public final class FusedLastBytesRefByLongGroupingAggregatorFunction implements 
     private void collect(int group, int position, BytesRefBlock[] values, LongBlock sort) {
         boolean sortPresent = sort.isNull(position) == false;
         long sortValue = sortPresent ? AbstractAllByLongGroupingState.dominantLastKey(position, sort) : 0L;
-        if (states[0].lastWins(group, sortPresent, sortValue) == false) {
+        if (states[0].lastReplacesGroup(group, sortPresent, sortValue) == false) {
             return;
         }
         for (int i = 0; i < states.length; i++) {

@@ -1,4 +1,4 @@
-area: EQL
+area: ES|QL
 issues: []
 pr: 171368
 summary: Share LAST tie/null rules and pass explicit `_doc` to `FieldExtractExec`

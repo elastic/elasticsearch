@@ -178,7 +178,7 @@ public class AllFirstBooleanByIntAggregator {
         }
 
         void collectValue(int group, boolean timestampPresent, int timestamp, int position, BooleanBlock valuesBlock) {
-            if (firstWins(group, timestampPresent, timestamp)) {
+            if (firstReplacesGroup(group, timestampPresent, timestamp)) {
                 ensureGroupCapacity(group);
                 updateValue(group, timestampPresent, timestamp, valuesBlock, position);
                 trackGroupId(group);

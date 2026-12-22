@@ -46,10 +46,18 @@ public abstract class AbstractAllByKeyGroupingState extends AbstractArrayState {
         enableGroupIdTracking(new SeenGroupIds.Empty());
     }
 
+    /**
+     * Whether a value has been stored for {@code group}, not merely whether {@code group} is within
+     * allocated capacity (another aggregator in the same {@code STATS} may have created a higher id).
+     */
     protected final boolean collected(int group) {
         return group <= maxGroupId && hasValue(group);
     }
 
+    /**
+     * Grows subclass storage to accommodate {@code group} and advances {@code maxGroupId}.
+     * This is the only place {@code maxGroupId} advances, so subclasses should not maintain their own copy.
+     */
     protected final void ensureGroupCapacity(int group) {
         if (group > maxGroupId) {
             grow(group);

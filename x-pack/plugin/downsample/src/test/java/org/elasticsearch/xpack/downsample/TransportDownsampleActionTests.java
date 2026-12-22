@@ -44,6 +44,8 @@ import org.elasticsearch.index.mapper.MapperService;
 import org.elasticsearch.index.mapper.MappingLookup;
 import org.elasticsearch.index.mapper.TimeSeriesParams;
 import org.elasticsearch.indices.IndicesService;
+import org.elasticsearch.indices.SystemIndexDescriptorUtils;
+import org.elasticsearch.indices.SystemIndices;
 import org.elasticsearch.persistent.PersistentTasksCustomMetadata;
 import org.elasticsearch.persistent.PersistentTasksService;
 import org.elasticsearch.search.aggregations.bucket.histogram.DateHistogramInterval;
@@ -89,6 +91,7 @@ import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 public class TransportDownsampleActionTests extends ESTestCase {
@@ -144,6 +147,8 @@ public class TransportDownsampleActionTests extends ESTestCase {
         "\"_meta\":{\"downsample.forcemerge.enabled\":false},"
     );
 
+    private static final String SYSTEM_INDEX_PATTERN = ".test-system-*";
+
     private TransportDownsampleAction action;
 
     private AutoCloseable mocks;
@@ -170,6 +175,15 @@ public class TransportDownsampleActionTests extends ESTestCase {
             IndexScopedSettings.DEFAULT_SCOPED_SETTINGS,
             persistentTaskService,
             downsampleMetrics,
+            new SystemIndices(
+                List.of(
+                    new SystemIndices.Feature(
+                        "test-feature",
+                        "a feature that owns a system index",
+                        List.of(SystemIndexDescriptorUtils.createUnmanaged(SYSTEM_INDEX_PATTERN, "a system index"))
+                    )
+                )
+            ),
             taskQueue,
             System::currentTimeMillis
         );
@@ -476,6 +490,32 @@ public class TransportDownsampleActionTests extends ESTestCase {
         assertTrue("the request did not complete", completedRequest.await(30, TimeUnit.SECONDS));
         assertThat("a target without provenance must not be acknowledged as a completed downsampling", response.get(), nullValue());
         assertThat(failure.get(), notNullValue());
+    }
+
+    public void testDownsamplingFailsWhenTargetIsSystemName() {
+        String systemTarget = ".test-system-" + randomAlphaOfLength(5).toLowerCase(Locale.ROOT);
+        var clusterState = ClusterState.builder(ClusterState.EMPTY_STATE)
+            .metadata(Metadata.builder().put(createSourceIndexMetadata(sourceIndex, primaryShards, replicaShards)))
+            .blocks(ClusterBlocks.builder().addIndexBlock(sourceIndex, IndexMetadata.INDEX_WRITE_BLOCK))
+            .build();
+
+        PlainActionFuture<AcknowledgedResponse> listener = new PlainActionFuture<>();
+        action.masterOperation(
+            task,
+            new DownsampleAction.Request(
+                ESTestCase.TEST_REQUEST_TIMEOUT,
+                sourceIndex,
+                systemTarget,
+                TimeValue.timeValueHours(1),
+                new DownsampleConfig(new DateHistogramInterval("5m"))
+            ),
+            clusterState,
+            listener
+        );
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, listener::actionGet);
+        assertThat(e.getMessage(), containsString("Downsampling into [" + systemTarget + "] is not allowed"));
+        // Nothing has been done for the request: no index is created and no mapping is read.
+        verifyNoInteractions(taskQueue, indicesAdminClient);
     }
 
     public void testDownsamplingWhenTargetIndexGetsDeleted() throws IOException {

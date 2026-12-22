@@ -1124,6 +1124,9 @@ public class AzureBlobStore implements BlobStore {
         } catch (IOException e) {
             throw uploadCheckFailed(blobName, what, e.getMessage(), e);
         }
+        if (azureCrc == null) {
+            throw uploadCheckFailed(blobName, what, format("we read bytes with CRC-64 [%s] but Azure returned no CRC-64", ourCrc), null);
+        }
         if (ourCrc.equals(azureCrc) == false) {
             throw uploadCheckFailed(blobName, what, format("we read bytes with CRC-64 [%s] but Azure stored [%s]", ourCrc, azureCrc), null);
         }

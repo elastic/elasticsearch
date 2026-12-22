@@ -110,8 +110,6 @@ import static org.hamcrest.Matchers.notNullValue;
 
 public class SearchCommitPrefetcherIT extends AbstractStatelessPluginIntegTestCase {
 
-    /// Whether the nodes started by the test use a [CapturingCacheService]. It is read when a node's cache service is created, so a test
-    /// has to set it before starting its nodes.
     private static volatile boolean captureFills = false;
 
     @After

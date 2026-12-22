@@ -44,6 +44,7 @@ import java.util.function.Consumer;
 import static java.util.Collections.emptyList;
 import static org.elasticsearch.xpack.esql.common.Failure.fail;
 import static org.elasticsearch.xpack.esql.core.type.DataType.DENSE_VECTOR;
+import static org.elasticsearch.xpack.esql.core.type.DataType.NESTED;
 import static org.elasticsearch.xpack.esql.expression.NamedExpressions.mergeOutputAttributes;
 import static org.elasticsearch.xpack.esql.plan.logical.Filter.checkFilterConditionDataType;
 
@@ -283,7 +284,8 @@ public class Aggregate extends UnaryPlan
         checkUnsupportedGroupingType(e, failures);
         // BlockHash cannot group dense_vector values. LIMIT BY and DEDUP encode their keys row by row, which can,
         // so the type stays groupable and only STATS rejects it. Remove this exception when BlockHash supports it.
-        if (e.dataType() == DENSE_VECTOR) {
+        // Neither can it group the packed nested objects of a row, which LIMIT BY and DEDUP compare as one value.
+        if (e.dataType() == DENSE_VECTOR || e.dataType() == NESTED) {
             failures.add(fail(e, "cannot group by on [{}] type for grouping [{}]", e.dataType().typeName(), e.sourceText()));
         }
     }

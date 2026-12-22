@@ -147,7 +147,7 @@ order:keyword | items.sku:keyword | items.qty:long
 
 dropParentBeforeExpand
 required_capability: nested_expand
-required_capability: nested_collection_column
+required_capability: nested_collection_value
 
 FROM nested_orders
 | DROP id
@@ -155,16 +155,16 @@ FROM nested_orders
 | SORT items.sku NULLS LAST
 ;
 
-events:unsupported | items:unsupported | items.qty:long | items.sku:keyword
-null               | null              | 1              | a
-null               | null              | 2              | b
-null               | null              | 5              | c
-null               | null              | null           | null
+events:nested                     | items:unsupported | items.qty:long | items.sku:keyword
+"[{""start"":10}]"                | null              | 1              | a
+"[{""start"":10}]"                | null              | 2              | b
+"[{""start"":30},{""start"":31}]" | null              | 5              | c
+null                              | null              | null           | null
 ;
 
 dropParentAfterExpand
 required_capability: nested_expand
-required_capability: nested_collection_column
+required_capability: nested_collection_value
 
 FROM nested_orders
 | NESTED_EXPAND items
@@ -172,11 +172,11 @@ FROM nested_orders
 | SORT items.sku NULLS LAST
 ;
 
-events:unsupported | items:unsupported | items.qty:long | items.sku:keyword
-null               | null              | 1              | a
-null               | null              | 2              | b
-null               | null              | 5              | c
-null               | null              | null           | null
+events:nested                     | items:unsupported | items.qty:long | items.sku:keyword
+"[{""start"":10}]"                | null              | 1              | a
+"[{""start"":10}]"                | null              | 2              | b
+"[{""start"":30},{""start"":31}]" | null              | 5              | c
+null                              | null              | null           | null
 ;
 
 filterOnParentRenamedBeforeExpand
@@ -967,10 +967,11 @@ id:keyword | items.note:text
 a          | hello world
 ;
 
-terminalKeepOfTheMappedParentKeepsAColumnOfNulls
+terminalKeepOfTheMappedParentReturnsItsNestedObjects
 required_capability: nested_expand
 required_capability: nested_collection_column
 required_capability: fn_nested_any
+required_capability: nested_collection_value
 
 FROM nested_orders
 | WHERE NESTED_ANY(items.qty > 1)
@@ -978,15 +979,51 @@ FROM nested_orders
 | SORT id
 ;
 
-id:keyword | items:unsupported
-1          | null
-3          | null
+id:keyword | items:nested
+1          | "[{""qty"":1,""sku"":""a""},{""qty"":2,""sku"":""b""}]"
+3          | "[{""qty"":5,""sku"":""c""}]"
+;
+
+forkReturnsTheNestedObjectsOfEachBranchParent
+required_capability: nested_expand
+required_capability: fn_nested_any
+required_capability: nested_collection_value_across_merges
+
+FROM nested_orders
+| WHERE NESTED_ANY(items.qty > 1)
+| FORK (WHERE id == "1") (WHERE id == "3")
+| KEEP _fork, id, items
+| SORT _fork, id
+;
+
+_fork:keyword | id:keyword | items:nested
+fork1         | 1          | "[{""qty"":1,""sku"":""a""},{""qty"":2,""sku"":""b""}]"
+fork2         | 3          | "[{""qty"":5,""sku"":""c""}]"
+;
+
+subqueriesReturnTheNestedObjectsBesideABranchWithoutTheParent
+required_capability: nested_expand
+required_capability: fn_nested_any
+required_capability: subquery_in_from_command
+required_capability: nested_collection_value_across_merges
+
+FROM (FROM nested_orders | WHERE NESTED_ANY(items.qty > 1) | EVAL b = "with" | KEEP b, id, items),
+     (FROM nested_orders | WHERE id == "1" | EVAL b = "without" | KEEP b, id)
+| EVAL o = items
+| KEEP b, id, o
+| SORT b, id
+;
+
+b:keyword | id:keyword | o:nested
+with      | 1          | "[{""qty"":1,""sku"":""a""},{""qty"":2,""sku"":""b""}]"
+with      | 3          | "[{""qty"":5,""sku"":""c""}]"
+without   | 1          | null
 ;
 
 
-describeAfterNestedExpandShowsTheCollectionColumnsAsUnsupported
+describeAfterNestedExpandShowsTheExpandedCollectionAsUnsupported
 required_capability: nested_expand
-required_capability: nested_collection_column
+required_capability: nested_collection_value
 
 FROM nested_orders
 | NESTED_EXPAND items
@@ -996,11 +1033,28 @@ FROM nested_orders
 ;
 
 name:keyword | type:keyword
-events       | unsupported
+events       | nested
 id           | keyword
 items        | unsupported
 items.qty    | long
 items.sku    | keyword
+;
+
+
+dedupComparesTheObjectsOfAParent
+required_capability: nested_expand
+required_capability: nested_collection_value
+required_capability: dedup_command
+
+FROM nested_orders
+| NESTED_EXPAND items
+| KEEP events
+| DEDUP
+| STATS rows = COUNT(*)
+;
+
+rows:long
+3
 ;
 
 
@@ -1045,10 +1099,11 @@ id:keyword | items.sku:keyword
 ;
 
 
-parentColumnIsAColumnOfNullsWhenUnmappedFieldsAreNullified
+expandedParentIsAColumnOfNullsWhenUnmappedFieldsAreNullified
 required_capability: nested_expand
 required_capability: nested_collection_column
 required_capability: optional_fields_nullify_tech_preview
+required_capability: nested_collection_value
 
 SET unmapped_fields="nullify"\;
 FROM nested_orders
@@ -1058,15 +1113,16 @@ FROM nested_orders
 | LIMIT 1
 ;
 
-events:unsupported | id:keyword | items:unsupported | items.qty:long | items.sku:keyword
-null               | 1          | null              | 1              | a
+events:nested      | id:keyword | items:unsupported | items.qty:long | items.sku:keyword
+"[{""start"":10}]" | 1          | null              | 1              | a
 ;
 
 
-parentColumnIsAColumnOfNullsWhenUnmappedFieldsAreLoaded
+expandedParentIsAColumnOfNullsWhenUnmappedFieldsAreLoaded
 required_capability: nested_expand
 required_capability: nested_collection_column
 required_capability: optional_fields_fix_partially_unmapped_small_numeric
+required_capability: nested_collection_value
 
 SET unmapped_fields="load"\;
 FROM nested_orders
@@ -1076,46 +1132,48 @@ FROM nested_orders
 | LIMIT 1
 ;
 
-events:unsupported | id:keyword | items:unsupported | items.qty:long | items.sku:keyword
-null               | 1          | null              | 1              | a
+events:nested      | id:keyword | items:unsupported | items.qty:long | items.sku:keyword
+"[{""start"":10}]" | 1          | null              | 1              | a
 ;
 
 
-forkOfExpansionsKeepsTheCollectionColumnsAsColumnsOfNulls
+forkOfExpansionsKeepsTheExpandedCollectionAsAColumnOfNulls
 required_capability: nested_expand
 required_capability: nested_collection_column
 required_capability: fork_v9
+required_capability: nested_collection_value_across_merges
 
 FROM nested_orders
 | FORK (NESTED_EXPAND items) (NESTED_EXPAND items)
 ;
 ignoreOrder:true
 
-events:unsupported | id:keyword | items:unsupported | items.qty:long | items.sku:keyword | _fork:keyword
-null               | 1          | null              | 1              | a                 | fork1
-null               | 1          | null              | 2              | b                 | fork1
-null               | 2          | null              | null           | null              | fork1
-null               | 3          | null              | 5              | c                 | fork1
-null               | 1          | null              | 1              | a                 | fork2
-null               | 1          | null              | 2              | b                 | fork2
-null               | 2          | null              | null           | null              | fork2
-null               | 3          | null              | 5              | c                 | fork2
+events:nested                     | id:keyword | items:unsupported | items.qty:long | items.sku:keyword | _fork:keyword
+"[{""start"":10}]"                | 1          | null              | 1              | a                 | fork1
+"[{""start"":10}]"                | 1          | null              | 2              | b                 | fork1
+null                              | 2          | null              | null           | null              | fork1
+"[{""start"":30},{""start"":31}]" | 3          | null              | 5              | c                 | fork1
+"[{""start"":10}]"                | 1          | null              | 1              | a                 | fork2
+"[{""start"":10}]"                | 1          | null              | 2              | b                 | fork2
+null                              | 2          | null              | null           | null              | fork2
+"[{""start"":30},{""start"":31}]" | 3          | null              | 5              | c                 | fork2
 ;
 
 
-subqueriesOfExpansionsKeepTheCollectionColumnsAsColumnsOfNulls
+subqueriesOfExpansionsKeepTheExpandedCollectionAsAColumnOfNulls
 required_capability: nested_expand
 required_capability: nested_collection_column
 required_capability: subquery_in_from_command
+required_capability: nested_collection_value_across_merges
 
 FROM (FROM nested_orders | WHERE id == "1" | NESTED_EXPAND items), (FROM nested_orders | WHERE id == "3" | NESTED_EXPAND items)
 | SORT id, items.sku
 ;
 
-events:unsupported | id:keyword | items:unsupported | items.qty:long | items.sku:keyword
-null               | 1          | null              | 1              | a
-null               | 1          | null              | 2              | b
-null               | 3          | null              | 5              | c
+events:nested                     | id:keyword | items:unsupported | items.qty:long | items.sku:keyword
+"[{""start"":10}]"                | 1          | null              | 1              | a
+"[{""start"":10}]"                | 1          | null              | 2              | b
+"[{""start"":30},{""start"":31}]" | 3          | null              | 5              | c
 ;
 
 copyOfTheParentExpandsWhenUnmappedFieldsAreLoaded
@@ -1572,11 +1630,12 @@ id:keyword | z:keyword | o.sku:keyword
 3          | null      | c
 ;
 
-terminalKeepOfTheAliasOfTheParentKeepsAColumnOfNulls
+terminalKeepOfTheAliasOfTheParentReturnsItsNestedObjects
 required_capability: nested_expand
 required_capability: nested_collection_column
 required_capability: nested_collection_reference
 required_capability: fn_nested_any
+required_capability: nested_collection_value
 
 FROM nested_orders
 | EVAL o = items
@@ -1585,7 +1644,196 @@ FROM nested_orders
 | SORT id
 ;
 
-id:keyword | o:unsupported
-1          | null
-3          | null
+id:keyword | o:nested
+1          | "[{""qty"":1,""sku"":""a""},{""qty"":2,""sku"":""b""}]"
+3          | "[{""qty"":5,""sku"":""c""}]"
+;
+
+expandEachObjectOfALookupDocument
+required_capability: nested_expand
+required_capability: nested_expand_lookup_join
+
+FROM nested_orders
+| KEEP id
+| LOOKUP JOIN nested_orders_lookup ON id
+| NESTED_EXPAND items
+| KEEP id, items.sku, items.qty
+| SORT id, items.sku
+;
+
+id:keyword | items.sku:keyword | items.qty:long
+1          | a                 | 1
+1          | b                 | 2
+2          | null              | null
+3          | c                 | 5
+;
+
+expandTheSecondCollectionOfALookupDocument
+required_capability: nested_expand
+required_capability: nested_expand_lookup_join
+
+FROM nested_orders
+| KEEP id
+| LOOKUP JOIN nested_orders_lookup ON id
+| NESTED_EXPAND events
+| KEEP id, events.start
+| SORT id, events.start
+;
+
+id:keyword | events.start:integer
+1          | 10
+2          | null
+3          | 30
+3          | 31
+;
+
+filterOnTheChildOfALookupDocument
+required_capability: nested_expand
+required_capability: nested_expand_lookup_join
+
+FROM nested_orders
+| KEEP id
+| LOOKUP JOIN nested_orders_lookup ON id
+| NESTED_EXPAND items
+| WHERE items.qty > 1
+| KEEP id, items.sku
+| SORT id
+;
+
+id:keyword | items.sku:keyword
+1          | b
+3          | c
+;
+
+expandALookupDocumentAfterRename
+required_capability: nested_expand
+required_capability: nested_expand_lookup_join
+
+FROM nested_orders
+| KEEP id
+| LOOKUP JOIN nested_orders_lookup ON id
+| RENAME items AS i
+| NESTED_EXPAND i
+| KEEP id, i.sku
+| SORT id, i.sku
+;
+
+id:keyword | i.sku:keyword
+1          | a
+1          | b
+2          | null
+3          | c
+;
+
+expandALookupDocumentAfterRenameWhenUnmappedFieldsAreNullified
+required_capability: nested_expand
+required_capability: nested_expand_lookup_join
+required_capability: optional_fields_nullify_tech_preview
+
+SET unmapped_fields="nullify"\;
+FROM nested_orders
+| KEEP id
+| LOOKUP JOIN nested_orders_lookup ON id
+| RENAME items AS i
+| NESTED_EXPAND i
+| KEEP id, i.sku
+| SORT id, i.sku
+;
+
+id:keyword | i.sku:keyword
+1          | a
+1          | b
+2          | null
+3          | c
+;
+
+expandALookupDocumentOfAnUnmatchedRowGivesNullChildren
+required_capability: nested_expand
+required_capability: nested_expand_lookup_join
+
+FROM nested_orders
+| KEEP id
+| EVAL id = CASE(id == "3", "9", id)
+| LOOKUP JOIN nested_orders_lookup ON id
+| NESTED_EXPAND items
+| KEEP id, items.sku
+| SORT id, items.sku
+;
+
+id:keyword | items.sku:keyword
+1          | a
+1          | b
+2          | null
+9          | null
+;
+
+statsOverTheExpandedChildrenOfALookupDocument
+required_capability: nested_expand
+required_capability: nested_expand_lookup_join
+
+FROM nested_orders
+| KEEP id
+| LOOKUP JOIN nested_orders_lookup ON id
+| NESTED_EXPAND items
+| STATS total = SUM(items.qty), children = COUNT(items.sku) BY id
+| SORT id
+;
+
+total:long | children:long | id:keyword
+3          | 2             | 1
+null       | 0             | 2
+5          | 1             | 3
+;
+
+expandOneCollectionOfALookupDocumentAndFilterOnTheOther
+required_capability: nested_expand
+required_capability: fn_nested_any
+required_capability: nested_expand_lookup_join
+
+FROM nested_orders
+| KEEP id
+| LOOKUP JOIN nested_orders_lookup ON id
+| WHERE NESTED_ANY(events.start > 20)
+| NESTED_EXPAND items
+| KEEP id, items.sku
+;
+
+id:keyword | items.sku:keyword
+3          | c
+;
+
+expandALookupDocumentWithoutKeepReturnsTheNestedObjectsOfBothParents
+required_capability: nested_expand
+required_capability: nested_expand_lookup_join
+
+FROM nested_orders
+| KEEP id
+| LOOKUP JOIN nested_orders_lookup ON id
+| NESTED_EXPAND items
+| SORT id, items.sku
+;
+
+id:keyword | events:nested                         | items:nested                                             | items.qty:long | items.sku:keyword
+1          | "[{""start"":10}]"                    | "[{""qty"":1,""sku"":""a""},{""qty"":2,""sku"":""b""}]" | 1              | a
+1          | "[{""start"":10}]"                    | "[{""qty"":1,""sku"":""a""},{""qty"":2,""sku"":""b""}]" | 2              | b
+2          | null                                  | null                                                     | null           | null
+3          | "[{""start"":30},{""start"":31}]"     | "[{""qty"":5,""sku"":""c""}]"                            | 5              | c
+;
+
+keepTheParentOfALookupDocumentReturnsItsNestedObjects
+required_capability: nested_expand
+required_capability: nested_expand_lookup_join
+
+FROM nested_orders
+| KEEP id
+| LOOKUP JOIN nested_orders_lookup ON id
+| WHERE id IS NOT NULL OR NESTED_ANY(items.qty > 0)
+| KEEP id, items
+| SORT id
+;
+
+id:keyword | items:nested
+1          | "[{""qty"":1,""sku"":""a""},{""qty"":2,""sku"":""b""}]"
+2          | null
+3          | "[{""qty"":5,""sku"":""c""}]"
 ;

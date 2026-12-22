@@ -17,6 +17,7 @@ import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.type.NestedEsField;
 import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
 import org.elasticsearch.xpack.esql.core.type.TextEsField;
 import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
@@ -126,16 +127,17 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
         );
     }
 
-    /** A union's output holds the nested schema as reference attributes, which the predicate does not read. */
-    public void testPredicateAfterSubqueryIsRejected() {
-        nestedAnalyzer().error(
+    /** The rows of a merge have no nested documents of their own, so a collection cannot be read after one yet. */
+    public void testPredicateAfterAMergeIsRejected() {
+        for (String query : List.of(
             "FROM ne, (FROM ne | WHERE id == \"1\") | WHERE NESTED_ANY(items.sku == \"a\")",
-            containsString("Unknown column [items.sku]")
-        );
-        nestedAnalyzer().error(
             "FROM ne, (FROM ne_orders) | WHERE NESTED_ANY(items.sku == \"a\")",
-            containsString("Unknown column [items.sku]")
-        );
+            "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | WHERE NESTED_ANY(items.sku == \"a\") | KEEP id",
+            "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | EVAL h = NESTED_ANY(items.qty > 1) | KEEP id, h",
+            "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | WHERE NESTED_ANY(items, items.sku == \"a\") | KEEP id"
+        )) {
+            nestedAnalyzer().error(query, containsString("cannot be read after a FORK or a subquery yet"));
+        }
     }
 
     public void testChildNamesAreNotColumns() {
@@ -497,8 +499,12 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
         );
     }
 
+    /**
+     * A node that cannot read the value of a nested parent cannot read a lookup document's nested objects, see
+     * {@link AnalyzerNestedLookupTests}.
+     */
     public void testCollectionOfALookupIndexIsRejected() {
-        nestedAnalyzer().error(
+        nestedAnalyzer(TransportVersionUtils.getPreviousVersion(NestedEsField.ESQL_NESTED_CONTAINER)).error(
             "FROM ne_orders | LOOKUP JOIN ne_lookup ON id | WHERE NESTED_ANY(items.qty > 1)",
             containsString("NESTED_ANY cannot read [items.qty] from a LOOKUP JOIN index")
         );
@@ -515,7 +521,7 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
     public void testAssignmentEarlierInTheSameEvalReplacesTheCollection() {
         nestedAnalyzer().error(
             "FROM ne | EVAL items = 1, h = NESTED_ANY(items, true) | KEEP id, h",
-            containsString("NESTED_ANY cannot use [items]: a column of that name replaces it here")
+            containsString("NESTED_ANY requires a nested collection first, not [items]")
         );
     }
 
@@ -544,8 +550,12 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
         assertThat(predicate(plan).path(), equalTo("items"));
     }
 
+    /**
+     * A node that cannot read the value of a nested parent cannot read a lookup document's nested objects, see
+     * {@link AnalyzerNestedLookupTests}.
+     */
     public void testNamedCollectionOfALookupIndexIsRejected() {
-        nestedAnalyzer().error(
+        nestedAnalyzer(TransportVersionUtils.getPreviousVersion(NestedEsField.ESQL_NESTED_CONTAINER)).error(
             "FROM ne_orders | LOOKUP JOIN ne_lookup ON id | WHERE NESTED_ANY(items, true)",
             containsString("NESTED_ANY cannot read [items] from a LOOKUP JOIN index")
         );
@@ -559,7 +569,7 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
     public void testColumnNamedLikeTheCollectionIsRejected() {
         nestedAnalyzer().error(
             "FROM ne | EVAL items = 1 | WHERE NESTED_ANY(items, items.sku == \"a\")",
-            containsString("NESTED_ANY cannot use [items]: a column of that name replaces it here")
+            containsString("Unknown column [items.sku]")
         );
     }
 
@@ -692,6 +702,16 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
             );
             assertThat(mode, predicate(plan).path(), equalTo("items"));
             assertThat(mode, predicate(plan).relativePaths(), equalTo(List.of("sku")));
+        }
+    }
+
+    public void testAChildInsideNestedAnyIsNoUnmappedFieldToLoadOrNullify() {
+        for (String mode : List.of("load", "load_all", "nullify")) {
+            LogicalPlan plan = nestedAnalyzer().statement(
+                "SET unmapped_fields=\"" + mode + "\"; FROM ne | WHERE NESTED_ANY(items.sku == \"a\") | KEEP id"
+            );
+            assertThat(mode, predicate(plan).relativePaths(), equalTo(List.of("sku")));
+            plan.forEachDown(node -> assertThat(mode, names(node.output()), not(hasItem("items.sku"))));
         }
     }
 

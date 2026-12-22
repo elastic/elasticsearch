@@ -114,6 +114,7 @@ import org.elasticsearch.xpack.esql.core.querydsl.QueryDslTimestampBoundsExtract
 import org.elasticsearch.xpack.esql.core.tree.Node;
 import org.elasticsearch.xpack.esql.core.tree.NodeStringMapper;
 import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.core.type.NestedEsField;
 import org.elasticsearch.xpack.esql.core.util.Holder;
 import org.elasticsearch.xpack.esql.datasources.DatasetClosedException;
 import org.elasticsearch.xpack.esql.datasources.DatasetResolver;
@@ -2840,6 +2841,7 @@ public class EsqlSession {
             qualifiedPattern,
             result.wildcardJoinIndices().contains(localPattern) ? IndexResolver.ALL_FIELDS : result.fieldNames,
             needsFieldSemantics,
+            lookupNestedScope(result),
             // We use the minimum version determined in the main index resolution, because for remote LOOKUP JOIN, we're only considering
             // remote lookup indices in the field caps request - but the coordinating cluster must be considered, too!
             // The main index resolution should already have taken the version of the coordinating cluster into account and this should
@@ -4285,6 +4287,15 @@ public class EsqlSession {
         } else {
             listener.onResponse(result);
         }
+    }
+
+    /**
+     * Whether a lookup index's nested parents and fields are discovered: only where every node reads the value of a nested parent,
+     * as nothing else can read a lookup document's nested objects. Elsewhere they stay hidden, so they do not replace the columns of
+     * the same name of the joined rows.
+     */
+    static boolean lookupNestedScope(PreAnalysisResult result) {
+        return result.nestedScope() && result.minimumTransportVersion().supports(NestedEsField.ESQL_NESTED_CONTAINER);
     }
 
     public record PreAnalysisResult(

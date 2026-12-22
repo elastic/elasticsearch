@@ -14,9 +14,12 @@ import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.DatasetNestedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.type.EsField;
+import org.elasticsearch.xpack.esql.core.type.NestedEsField;
 import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 
@@ -37,7 +40,15 @@ public class NestedExpandSerializationTests extends AbstractLogicalPlanSerializa
         Source source = randomSource();
         LogicalPlan child = randomChild(0);
         int size = between(0, 3);
-        return new NestedExpand(source, child, null, randomAlphaOfLength(5), randomExpanded(size), randomPaths(size));
+        return new NestedExpand(
+            source,
+            child,
+            null,
+            randomAlphaOfLength(5),
+            randomExpanded(size),
+            randomPaths(size),
+            randomBoolean() ? null : randomContainer()
+        );
     }
 
     @Override
@@ -46,8 +57,13 @@ public class NestedExpandSerializationTests extends AbstractLogicalPlanSerializa
         String path = instance.path();
         List<Attribute> expanded = instance.expanded();
         List<String> paths = instance.paths();
+        Attribute container = instance.container();
         int size = paths.size();
-        switch (size == 0 ? between(0, 2) : between(0, 4)) {
+        int mutation = size == 0 ? between(0, 3) : between(0, 5);
+        if (size == 0 && mutation == 3) {
+            mutation = 5;
+        }
+        switch (mutation) {
             case 0 -> child = randomValueOtherThan(child, () -> randomChild(0));
             case 1 -> path = randomValueOtherThan(path, () -> randomAlphaOfLength(5));
             case 2 -> {
@@ -56,9 +72,10 @@ public class NestedExpandSerializationTests extends AbstractLogicalPlanSerializa
             }
             case 3 -> expanded = randomValueOtherThan(expanded, () -> randomExpanded(size));
             case 4 -> paths = randomValueOtherThan(paths, () -> randomPaths(size));
+            case 5 -> container = container == null ? randomContainer() : null;
             default -> throw new UnsupportedOperationException();
         }
-        return new NestedExpand(instance.source(), child, null, path, expanded, paths);
+        return new NestedExpand(instance.source(), child, null, path, expanded, paths, container);
     }
 
     @Override
@@ -115,6 +132,34 @@ public class NestedExpandSerializationTests extends AbstractLogicalPlanSerializa
         Attribute converted = expand.expanded().stream().filter(a -> a.name().contains("converted_to")).findFirst().orElseThrow();
         assertThat(((FieldAttribute) converted).field(), instanceOf(UnionTypeEsField.class));
         SerializationTestUtils.assertSerialization(expand);
+    }
+
+    /** The nested parent column of a lookup index, whose value holds the nested objects an expansion over it reads. */
+    public static Attribute randomContainer() {
+        EsField qty = new EsField("qty", DataType.LONG, Map.of(), true, EsField.TimeSeriesFieldType.NONE);
+        EsField sku = new EsField("sku", DataType.KEYWORD, Map.of(), true, EsField.TimeSeriesFieldType.NONE);
+        NestedEsField items = new NestedEsField(
+            new EsField("items", DataType.NESTED, Map.of(), false, EsField.TimeSeriesFieldType.NONE),
+            Map.of("qty", qty, "sku", sku)
+        );
+        return new FieldAttribute(Source.EMPTY, null, null, randomAlphaOfLength(5), items, Nullability.TRUE, new NameId(), false);
+    }
+
+    public void testWriteToRefusesAContainerWithoutNestedContainerSupport() {
+        NestedExpand expand = new NestedExpand(
+            randomSource(),
+            randomChild(0),
+            null,
+            "items",
+            randomExpanded(1),
+            randomPaths(1),
+            randomContainer()
+        );
+        IOException e = expectThrows(
+            IOException.class,
+            () -> copyInstance(expand, TransportVersionUtils.getPreviousVersion(NestedEsField.ESQL_NESTED_CONTAINER))
+        );
+        assertThat(e.getMessage(), containsString("requires nested container transport support"));
     }
 
     public static NestedExpand analyzedExpand(String query) {

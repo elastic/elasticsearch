@@ -306,7 +306,10 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
         );
     }
 
-    /** These fail for an index as well, at the same place and with the same words. */
+    /**
+     * These fail for an index as well, at the same place and with the same words. Over an index, a lookup index's collection fails
+     * only where a node cannot read the value of a nested parent, see {@link AnalyzerNestedLookupTests}.
+     */
     public void testSameErrorsAsAnIndex() {
         for (String tail : List.of(
             "KEEP id | NESTED_EXPAND items",
@@ -315,7 +318,10 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
             "NESTED_EXPAND missing"
         )) {
             String index = withoutSuggestions(
-                expectThrows(VerificationException.class, () -> nestedAnalyzer().query("FROM ne | " + tail)).getMessage()
+                expectThrows(
+                    VerificationException.class,
+                    () -> AnalyzerNestedParentColumnTests.nestedAnalyzerWithoutValues().query("FROM ne | " + tail)
+                ).getMessage()
             );
             String dataset = withoutSuggestions(expectThrows(VerificationException.class, () -> analyze("FROM ds | " + tail)).getMessage());
             assertThat(tail, dataset, equalTo(index));
@@ -353,7 +359,7 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
         );
         assertError(
             "FROM ne | WHERE id IN (FROM ds | KEEP id) | NESTED_EXPAND items.sku",
-            equalTo("1:59: NESTED_EXPAND requires a mapped nested field, not [items.sku]")
+            equalTo("1:59: Unknown column [items.sku], did you mean [items]?")
         );
         assertError(
             "FROM ne | WHERE id IN (FROM ds | KEEP id) | NESTED_EXPAND items | NESTED_EXPAND items",

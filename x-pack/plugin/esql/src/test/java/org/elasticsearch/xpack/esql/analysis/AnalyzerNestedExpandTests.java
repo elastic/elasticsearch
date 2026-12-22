@@ -25,6 +25,7 @@ import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.expression.UnsupportedAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.type.NestedEsField;
 import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
 import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
 import org.elasticsearch.xpack.esql.index.IndexResolution;
@@ -297,16 +298,16 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
         );
     }
 
-    /** A union's output holds the nested schema as reference attributes, which the expansion does not read. */
-    public void testExpansionAfterSubqueryIsRejected() {
-        nestedAnalyzer().error(
+    /** The rows of a merge have no nested documents of their own, so a collection cannot be expanded after one yet. */
+    public void testExpansionAfterAMergeIsRejected() {
+        for (String query : List.of(
             "FROM ne, (FROM ne | WHERE id == \"1\") | NESTED_EXPAND items | KEEP items.sku",
-            containsString("NESTED_EXPAND requires a mapped nested field, not [items]")
-        );
-        nestedAnalyzer().error(
             "FROM ne, (FROM ne_orders) | NESTED_EXPAND items | KEEP items.sku",
-            containsString("NESTED_EXPAND requires a mapped nested field, not [items]")
-        );
+            "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | NESTED_EXPAND items | KEEP id, items.sku",
+            "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | RENAME items AS i | NESTED_EXPAND i | KEEP id, i.sku"
+        )) {
+            nestedAnalyzer().error(query, containsString("cannot be read after a FORK or a subquery yet"));
+        }
     }
 
     /**
@@ -588,10 +589,7 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
     }
 
     public void testChildOfNestedField() {
-        nestedAnalyzer().error(
-            "FROM ne | NESTED_EXPAND items.sku",
-            equalTo("1:25: NESTED_EXPAND requires a mapped nested field, not [items.sku]")
-        );
+        nestedAnalyzer().error("FROM ne | NESTED_EXPAND items.sku", equalTo("1:25: Unknown column [items.sku], did you mean [items]?"));
     }
 
     public void testOneNestingLevel() {
@@ -616,9 +614,13 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
         );
     }
 
-    /** The lookup index's documents are not the rows being read, so the collection it brings has no children for them. */
+    /**
+     * The lookup index's documents are not the rows being read, so the collection it brings has no children for them, and a node
+     * that cannot read the value of a nested parent cannot read them from that value either. {@link AnalyzerNestedLookupTests}
+     * covers the clusters that can.
+     */
     public void testCollectionOfALookupIndex() {
-        nestedAnalyzer().error(
+        nestedAnalyzer(TransportVersionUtils.getPreviousVersion(NestedEsField.ESQL_NESTED_CONTAINER)).error(
             "FROM ne_orders | LOOKUP JOIN ne_lookup ON id | NESTED_EXPAND items",
             equalTo("1:62: NESTED_EXPAND cannot read [items] from a LOOKUP JOIN index; that index's documents are not the rows being read")
         );
@@ -647,7 +649,7 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
     public void testColumnNamedLikeTheCollection() {
         nestedAnalyzer().error(
             "FROM ne | EVAL items = 1 | NESTED_EXPAND items",
-            equalTo("1:42: NESTED_EXPAND cannot use [items]: a column of that name replaces it here")
+            equalTo("1:42: NESTED_EXPAND requires a mapped nested field, not [items]")
         );
     }
 
@@ -988,6 +990,20 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
                 resolution(
                     "ne_lookup",
                     index("ne_lookup", IndexMode.LOOKUP, field("id", "keyword"), field("items", "nested"), field("items.qty", "long"))
+                )
+            )
+            .addLookupIndex(
+                "ne_lookup_two",
+                resolution(
+                    "ne_lookup_two",
+                    index(
+                        "ne_lookup_two",
+                        IndexMode.LOOKUP,
+                        field("id", "keyword"),
+                        field("items", "nested"),
+                        field("items.qty", "long"),
+                        field("items.sku", "keyword")
+                    )
                 )
             )
             .addLookupIndex(

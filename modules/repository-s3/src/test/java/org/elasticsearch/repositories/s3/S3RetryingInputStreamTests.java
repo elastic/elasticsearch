@@ -17,6 +17,7 @@ import software.amazon.awssdk.services.s3.model.GetObjectResponse;
 import software.amazon.awssdk.services.s3.model.S3Exception;
 
 import org.elasticsearch.cluster.metadata.RepositoryMetadata;
+import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.blobstore.OperationPurpose;
 import org.elasticsearch.common.io.Streams;
 import org.elasticsearch.common.settings.Settings;
@@ -29,6 +30,8 @@ import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.Arrays;
+import java.util.function.BiConsumer;
+import java.util.function.ToLongFunction;
 
 import static org.elasticsearch.repositories.blobstore.BlobStoreTestUtil.randomPurpose;
 import static org.elasticsearch.repositories.blobstore.BlobStoreTestUtil.randomRetryingPurpose;
@@ -117,6 +120,45 @@ public class S3RetryingInputStreamTests extends ESTestCase {
             try (var stream = createInputStream(bytes, position, length)) {
                 assertThat(Streams.consumeFully(stream), equalTo((long) maxLength));
             }
+        }
+    }
+
+    public void testContentRangeValidation() throws IOException {
+        final byte[] bytes = randomByteArrayOfLength(between(101, 200));
+        final int position = between(0, 100);
+        final int length = between(1, 100);
+        try (var stream = createInputStream(bytes, position, length)) {
+
+            final ToLongFunction<String> lengthSupplier = contentRangeHeader -> stream.tryGetStreamLength(
+                GetObjectResponse.builder().contentRange(contentRangeHeader).build()
+            );
+
+            final var fakeLength = between(1, length);
+            assertEquals(fakeLength, lengthSupplier.applyAsLong("bytes " + position + "-" + (position + fakeLength - 1) + "/*"));
+            assertEquals(fakeLength, stream.tryGetStreamLength(GetObjectResponse.builder().contentLength((long) fakeLength).build()));
+
+            final BiConsumer<String, String> failureMessageAsserter = (contentRangeHeader, expectedMessage) -> assertEquals(
+                expectedMessage,
+                expectThrows(IllegalArgumentException.class, () -> lengthSupplier.applyAsLong(contentRangeHeader)).getMessage()
+            );
+
+            failureMessageAsserter.accept("invalid", "unexpected Content-range header [invalid], should have started with [bytes ]");
+            failureMessageAsserter.accept("bytes invalid", "could not parse Content-range header [bytes invalid], missing hyphen");
+            failureMessageAsserter.accept("bytes 0-1", "could not parse Content-range header [bytes 0-1], missing slash");
+
+            final var badStartPos = randomValueOtherThan(position, () -> between(0, 100));
+            final var badStartHeader = Strings.format("bytes %d-%d/*", badStartPos, between(badStartPos, 200));
+            failureMessageAsserter.accept(
+                badStartHeader,
+                "unexpected Content-range header [" + badStartHeader + "], should have started at " + position
+            );
+
+            final var badEndPos = between(position + length + 1, 201);
+            final var badEndHeader = Strings.format("bytes %d-%d/*", position, badEndPos);
+            failureMessageAsserter.accept(
+                badEndHeader,
+                "unexpected Content-range header [" + badEndHeader + "], should have ended no later than " + (position + length - 1)
+            );
         }
     }
 

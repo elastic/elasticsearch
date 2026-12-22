@@ -21,7 +21,6 @@ import org.elasticsearch.action.fieldcaps.FieldCapabilitiesResponse;
 import org.elasticsearch.action.search.OpenPointInTimeRequest;
 import org.elasticsearch.action.search.ShardSearchFailure;
 import org.elasticsearch.action.support.ContextPreservingActionListener;
-import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.action.support.ThreadedActionListener;
 import org.elasticsearch.client.internal.Client;
@@ -854,17 +853,8 @@ public class EsqlSession {
 
         ZoneId timeZone = QuerySettings.TIME_ZONE.get(resolved);
         boolean hasInto = viewResolution.plan().anyMatch(Into.class::isInstance);
-        try {
-            VerificationException remoteSource = hasInto ? remoteSourceOfInto(viewResolution.plan()) : null;
-            if (remoteSource != null) {
-                listener.onFailure(remoteSource);
-                return;
-            }
-        } catch (Exception e) {
-            listener.onFailure(e);
-            return;
-        }
         if (hasInto) {
+            // Before the indices are resolved, so that a remote cluster that is unavailable fails the query and is not skipped.
             executionInfo.markWritesInto();
         }
         if (hasInto && request.allowPartialResultsRequested()) {
@@ -4180,29 +4170,6 @@ public class EsqlSession {
                 throw new VerificationException(List.of(Failure.fail(into, message, into.destination(), source.indexPattern())));
             }
         }
-    }
-
-    /**
-     * A remote cluster that is unavailable and can be skipped leaves no index to resolve, so planning can finish without analysis,
-     * and the verification of {@code INTO} never runs. This groups the index patterns as they were written by the cluster they
-     * target, as the resolution does, so that a remote that the query excludes, like {@code -remote:*}, is not a remote source.
-     * With cross-project search the verification stays the only check.
-     */
-    @Nullable
-    private VerificationException remoteSourceOfInto(LogicalPlan parsed) {
-        if (crossProjectModeDecider.crossProjectEnabled()) {
-            return null;
-        }
-        for (Into into : parsed.collect(Into.class)) {
-            for (UnresolvedRelation relation : into.child().collect(UnresolvedRelation.class)) {
-                String[] patterns = Strings.splitStringByCommaToArray(relation.indexPattern().indexPattern());
-                var clusters = indicesExpressionGrouper.groupIndices(IndicesOptions.DEFAULT, patterns, false).keySet();
-                if (clusters.stream().anyMatch(cluster -> RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY.equals(cluster) == false)) {
-                    return new VerificationException(List.of(Failure.fail(into, Into.UNSUPPORTED_SOURCE)));
-                }
-            }
-        }
-        return null;
     }
 
     private LogicalPlan optimizedPlan(LogicalPlan logicalPlan, LogicalPlanOptimizer logicalPlanOptimizer, PlanTimeProfile planTimeProfile) {

@@ -321,7 +321,7 @@ steps:
         timeout_in_minutes: 300
         matrix:
           setup:
-            BWC_VERSION: ["8.19.27", "9.5.9", "9.6.1", "9.7.0"]
+            BWC_VERSION: ["8.19.28", "9.5.10", "9.6.1", "9.7.0"]
             PART: ["1", "2", "3", "4", "5", "6"]
         agents:
           provider: gcp

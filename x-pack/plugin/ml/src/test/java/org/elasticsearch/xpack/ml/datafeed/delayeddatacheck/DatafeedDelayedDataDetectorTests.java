@@ -242,6 +242,60 @@ public class DatafeedDelayedDataDetectorTests extends ESTestCase {
         );
     }
 
+    public void testRangeReadShouldCountOnlyTheRangeAndKeepTheHighestCountOfOtherBuckets() {
+        Bucket outside = newBucket(LATEST_FINALIZED_BUCKET_MS - 3 * BUCKET_SPAN_MS, 3L);
+        Bucket inside = newBucket(LATEST_FINALIZED_BUCKET_MS - BUCKET_SPAN_MS, 2L);
+        long insideEnd = inside.getTimestamp().getTime() + BUCKET_SPAN_MS;
+        Map<Long, Long> counts = new HashMap<>(Map.of(outside.getTimestamp().getTime(), 5L, inside.getTimestamp().getTime(), 2L));
+        AtomicLong now = new AtomicLong(LATEST_FINALIZED_BUCKET_MS + BUCKET_SPAN_MS);
+        List<long[]> readRanges = new ArrayList<>();
+        DatafeedDelayedDataDetector detector = new DatafeedDelayedDataDetector(
+            BUCKET_SPAN_MS,
+            WINDOW_MS,
+            "job",
+            clientRespondingWith(List.of(outside, inside)),
+            (start, end) -> {
+                readRanges.add(new long[] { start, end });
+                Map<Long, Long> read = new HashMap<>();
+                counts.forEach((bucketStartMs, count) -> {
+                    if (bucketStartMs >= start && bucketStartMs < end) {
+                        read.put(bucketStartMs, count);
+                    }
+                });
+                return new BucketEventCounter.BucketEventCounts(read, true);
+            },
+            now::get
+        );
+        detector.detectMissingData(LATEST_FINALIZED_BUCKET_MS);
+
+        counts.put(inside.getTimestamp().getTime(), 6L);
+        now.set(LATEST_FINALIZED_BUCKET_MS + 4 * BUCKET_SPAN_MS);
+        long rangeStart = inside.getTimestamp().getTime();
+        List<BucketWithMissingData> missing = detector.detectMissingData(LATEST_FINALIZED_BUCKET_MS, rangeStart, insideEnd);
+
+        assertThat(readRanges.get(1)[0], equalTo(rangeStart));
+        assertThat(readRanges.get(1)[1], equalTo(insideEnd));
+        assertThat(
+            missing,
+            equalTo(
+                List.of(
+                    BucketWithMissingData.fromMissingAndBucket(2L, outside),
+                    BucketWithMissingData.fromMissingAndBucket(4L, inside, now.get() - insideEnd)
+                )
+            )
+        );
+    }
+
+    public void testRangeReadShouldNotReportABucketThatWasNeverRead() {
+        Bucket outside = newBucket(LATEST_FINALIZED_BUCKET_MS - 3 * BUCKET_SPAN_MS, 3L);
+        Map<Long, Long> counts = new HashMap<>(Map.of(outside.getTimestamp().getTime(), 5L));
+        AtomicLong now = new AtomicLong(LATEST_FINALIZED_BUCKET_MS + BUCKET_SPAN_MS);
+        DatafeedDelayedDataDetector detector = detector(() -> List.of(outside), counts, now);
+
+        long rangeStart = LATEST_FINALIZED_BUCKET_MS - BUCKET_SPAN_MS;
+        assertThat(detector.detectMissingData(LATEST_FINALIZED_BUCKET_MS, rangeStart, LATEST_FINALIZED_BUCKET_MS), empty());
+    }
+
     private DatafeedDelayedDataDetector detector(Supplier<List<Bucket>> finalizedBuckets, Map<Long, Long> counts, AtomicLong now) {
         return detector(finalizedBuckets, counts, now, new AtomicBoolean(true));
     }

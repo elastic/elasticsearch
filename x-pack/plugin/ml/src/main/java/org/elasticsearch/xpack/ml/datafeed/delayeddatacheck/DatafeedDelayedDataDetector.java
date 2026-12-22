@@ -85,35 +85,58 @@ public class DatafeedDelayedDataDetector implements DelayedDataDetector {
      */
     @Override
     public List<BucketWithMissingData> detectMissingData(long latestFinalizedBucketMs) {
+        return detectMissingData(latestFinalizedBucketMs, Long.MIN_VALUE, Long.MAX_VALUE);
+    }
+
+    /**
+     * Same as {@link #detectMissingData(long)}, but counts the source events only for the buckets in {@code [readStartMs, readEndMs)}.
+     * A bucket outside that range uses the highest count of earlier reads, and is not reported if no read since the start saw it.
+     */
+    @Override
+    public List<BucketWithMissingData> detectMissingData(long latestFinalizedBucketMs, long readStartMs, long readEndMs) {
         final long end = Intervals.alignToFloor(latestFinalizedBucketMs, bucketSpan);
         final long start = Intervals.alignToFloor(latestFinalizedBucketMs - window, bucketSpan);
 
         if (end <= start) {
             return Collections.emptyList();
         }
+        final long readStart = Intervals.alignToFloor(Math.max(readStartMs, start), bucketSpan);
+        final long readEnd = Intervals.alignToCeil(Math.min(readEndMs, end), bucketSpan);
 
         List<Bucket> finalizedBuckets = checkBucketEvents(start, end);
-        BucketEventCounter.BucketEventCounts read = bucketEventCounter.countBucketEvents(start, end);
+        BucketEventCounter.BucketEventCounts read = readStart < readEnd
+            ? bucketEventCounter.countBucketEvents(readStart, readEnd)
+            : new BucketEventCounter.BucketEventCounts(Map.of(), false);
         Map<Long, Long> currentCounts = read.counts();
         long readTimeMs = currentTimeMillis.getAsLong();
         history.keySet().removeIf(bucketStartMs -> bucketStartMs < start);
 
         List<BucketWithMissingData> missingData = new ArrayList<>();
         for (Bucket bucket : finalizedBuckets) {
-            long missing = calculateMissing(currentCounts, bucket);
-            BucketReadHistory bucketHistory = read.complete()
-                ? updateHistory(bucket, currentCounts, missing, readTimeMs)
-                : history.get(bucket.getEpoch() * 1000);
+            long bucketStartMs = bucket.getEpoch() * 1000;
+            BucketReadHistory bucketHistory;
+            long missing;
+            if (bucketStartMs >= readStart && bucketStartMs < readEnd) {
+                missing = calculateMissing(currentCounts, bucket);
+                bucketHistory = read.complete() ? updateHistory(bucket, currentCounts, missing, readTimeMs) : history.get(bucketStartMs);
+            } else {
+                bucketHistory = history.get(bucketStartMs);
+                if (bucketHistory == null) {
+                    continue;
+                }
+                missing = bucketHistory.highestCount() - bucket.getEventCount();
+            }
             // We only care about the situation when data is added to the indices
             // Older data could have been removed from the indices, and should not be considered "missing data"
             if (missing > 0) {
-                long bucketEndMs = bucket.getEpoch() * 1000 + bucketSpan;
+                long bucketEndMs = bucketStartMs + bucketSpan;
                 Long riseTimeMs = bucketHistory == null ? null : bucketHistory.riseTimeMs();
                 Long observedDelayMs = riseTimeMs == null ? null : riseTimeMs - bucketEndMs;
                 missingData.add(BucketWithMissingData.fromMissingAndBucket(missing, bucket, observedDelayMs));
             }
         }
-        firstCheckDone |= read.complete();
+        // Only a complete read of the whole window builds the history.
+        firstCheckDone |= read.complete() && readStart == start && readEnd == end;
         return missingData;
     }
 

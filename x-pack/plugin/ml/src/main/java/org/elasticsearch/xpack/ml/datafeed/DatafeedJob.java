@@ -36,6 +36,8 @@ import org.elasticsearch.xpack.core.ml.job.results.Bucket;
 import org.elasticsearch.xpack.core.ml.utils.Intervals;
 import org.elasticsearch.xpack.core.security.user.InternalUsers;
 import org.elasticsearch.xpack.ml.annotations.AnnotationPersister;
+import org.elasticsearch.xpack.ml.datafeed.delayeddatacheck.DelayedDataCheckSchedule;
+import org.elasticsearch.xpack.ml.datafeed.delayeddatacheck.DelayedDataCheckSchedule.ReadRange;
 import org.elasticsearch.xpack.ml.datafeed.delayeddatacheck.DelayedDataDetector;
 import org.elasticsearch.xpack.ml.datafeed.delayeddatacheck.DelayedDataDetectorFactory.BucketWithMissingData;
 import org.elasticsearch.xpack.ml.datafeed.delayeddatacheck.QueryDelayRecommender;
@@ -103,6 +105,8 @@ class DatafeedJob {
     private volatile long lookbackStartTimeMs;
     private volatile long latestFinalBucketEndTimeMs;
     private volatile long lastDataCheckTimeMs;
+    // The last realtime run that evaluated the age ladder, for bucket spans that use it.
+    private volatile long lastAgeLadderRunMs;
     private volatile Tuple<String, Annotation> lastDataCheckAnnotationWithId;
     private volatile Long lastEndTimeMs;
     private final LongUnaryOperator lastEndTimeForRecord;
@@ -303,7 +307,13 @@ class DatafeedJob {
         request.setAdvanceTime(String.valueOf(end));
         // A record posted after a long gap makes autodetect write the gap's empty buckets too, so skip before extracting.
         skipLongEmptyGapBefore(start);
-        run(start, end, request);
+        try {
+            run(start, end, request);
+        } catch (EmptyDataCountException e) {
+            // Late documents arrive also while no new data comes in, so a due check runs after an empty run too.
+            checkForMissingDataIfNecessary();
+            throw e;
+        }
         checkForMissingDataIfNecessary();
         return nextRealtimeTimestamp();
     }
@@ -395,11 +405,8 @@ class DatafeedJob {
     }
 
     private void checkForMissingDataIfNecessary() {
-        if (isRunning() && isIsolated == false && checkForMissingDataTriggered()) {
-
-            // Keep track of the last bucket time for which we did a missing data check
-            this.lastDataCheckTimeMs = this.currentTimeSupplier.get();
-            List<BucketWithMissingData> missingDataBuckets = delayedDataDetector.detectMissingData(latestFinalBucketEndTimeMs);
+        List<BucketWithMissingData> missingDataBuckets = isRunning() && isIsolated == false ? readBucketsWithMissingData() : null;
+        if (missingDataBuckets != null) {
             if (missingDataBuckets.isEmpty() == false) {
                 long totalRecordsMissing = missingDataBuckets.stream().mapToLong(BucketWithMissingData::getMissingDocumentCount).sum();
                 Bucket lastBucket = missingDataBuckets.get(missingDataBuckets.size() - 1).getBucket();
@@ -464,6 +471,40 @@ class DatafeedJob {
         }
     }
 
+    /**
+     * Reads the source counts when a check is due, or returns {@code null} if no check is due. The first check after a start reads
+     * the whole window, to build the read history of the detector.
+     */
+    @Nullable
+    private List<BucketWithMissingData> readBucketsWithMissingData() {
+        long nowMs = currentTimeSupplier.get();
+        if (usesAgeLadder() && lastDataCheckTimeMs > 0) {
+            long previousRunMs = lastAgeLadderRunMs;
+            lastAgeLadderRunMs = nowMs;
+            long windowEndMs = Intervals.alignToFloor(latestFinalBucketEndTimeMs, bucketSpanMs);
+            long windowStartMs = Intervals.alignToFloor(latestFinalBucketEndTimeMs - delayedDataDetector.getWindow(), bucketSpanMs);
+            ReadRange range = DelayedDataCheckSchedule.ageLadderRange(
+                previousRunMs,
+                nowMs,
+                windowStartMs,
+                windowEndMs,
+                bucketSpanMs,
+                frequencyMs
+            );
+            if (range == null) {
+                return null;
+            }
+            lastDataCheckTimeMs = nowMs;
+            return delayedDataDetector.detectMissingData(latestFinalBucketEndTimeMs, range.startMs(), range.endMs());
+        }
+        if (checkForMissingDataTriggered()) {
+            lastDataCheckTimeMs = nowMs;
+            lastAgeLadderRunMs = nowMs;
+            return delayedDataDetector.detectMissingData(latestFinalBucketEndTimeMs);
+        }
+        return null;
+    }
+
     private boolean shouldWriteDelayedDataAudit() {
         if (consecutiveDelayedDataBuckets < 3) {
             return true;
@@ -499,21 +540,20 @@ class DatafeedJob {
     }
 
     /**
-     * We wait for `delayedDataCheckFreq` interval till the next missing data check.
-     *
-     * However, if our delayed data window is smaller than that, we will probably want to check at every available window (if freq. allows).
-     * This is to help to miss as few buckets in the delayed data check as possible.
-     *
-     * If our frequency/query delay are longer then our default interval or window size, we will end up looking for missing data on
-     * every real-time trigger. This should be OK as the we are pulling from the Index as such a slow pace, another query will
-     * probably not even be noticeable at such a large timescale.
+     * A full window check is due once per {@link DelayedDataCheckSchedule#checkInterval}. A short window or a long frequency gives an
+     * interval of 0, so the check runs after every realtime run.
      */
     private boolean checkForMissingDataTriggered() {
         return this.currentTimeSupplier.get() > this.lastDataCheckTimeMs + delayedDataCheckInterval();
     }
 
     private long delayedDataCheckInterval() {
-        return Math.min(delayedDataCheckFreq, delayedDataDetector.getWindow());
+        return DelayedDataCheckSchedule.checkInterval(delayedDataCheckFreq, delayedDataDetector.getWindow(), frequencyMs);
+    }
+
+    /** Long bucket spans read the buckets whose age crossed a ladder step after each realtime run, not the full window. */
+    private boolean usesAgeLadder() {
+        return delayedDataDetector.getWindow() > 0 && DelayedDataCheckSchedule.usesAgeLadder(bucketSpanMs);
     }
 
     /**

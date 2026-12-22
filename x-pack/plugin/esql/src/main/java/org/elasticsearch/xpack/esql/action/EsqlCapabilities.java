@@ -5559,6 +5559,12 @@ public class EsqlCapabilities {
         NO_FIELDS_ON_DATA_NODE,
 
         /**
+         * Triple-quoted string literals ({@code """..."""}) may contain raw {@code \r} and {@code \n} characters.
+         * See <a href="https://github.com/elastic/esql-planning/issues/3097">esql-planning#3097</a>.
+         */
+        MULTILINE_TRIPLE_QUOTED_STRINGS,
+
+        /**
          * A scored {@code AND} adds the score of its searches only for the rows where it is true, so a false or null
          * {@code AND} no longer adds a score to a row that an enclosing {@code OR} keeps through its other side.
          */

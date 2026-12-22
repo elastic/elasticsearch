@@ -338,6 +338,40 @@ public class SearchLoadConstraintDeciderTests extends ESTestCase {
     }
 
     /**
+     * A search copy already started on the target has already been charged, so canAllocate should not add its demand again.
+     */
+    public void testAlreadyActiveSearchCopyIsNotChargedTwice() {
+        final String searchNodeId = randomIdentifier();
+        final String indexNodeId = randomValueOtherThan(searchNodeId, ESTestCase::randomIdentifier);
+        final int replicas = randomIntBetween(1, 4);
+        final double cpuDemand = randomDoubleBetween(0.2d, 2d, true);
+        final double threadDemand = randomDoubleBetween(0.05d, 0.3d, true);
+        final double cpuCapacity = cpuDemand / randomDoubleBetween(0.3d, 0.45d, true);
+        final double threadBudget = threadDemand / randomDoubleBetween(0.05d, 0.2d, true);
+        final IndexMetadata index = index(2, replicas);
+        final ShardId startedShardId = new ShardId(index.getIndex(), 0);
+        final SearchCopyDemand demand = new SearchCopyDemand(cpuDemand, threadDemand);
+        final SearchCopyDemand shardTotal = new SearchCopyDemand(cpuDemand * replicas, threadDemand * replicas);
+        final ShardRouting startedSearchCopy = searchCopy(index, 0, searchNodeId, STARTED);
+        final RoutingAllocation allocation = allocation(
+            Map.of(searchNodeId, Set.of(DiscoveryNodeRole.SEARCH_ROLE), indexNodeId, Set.of(DiscoveryNodeRole.INDEX_ROLE)),
+            Map.of(searchNodeId, new NodeSearchCapacity(cpuCapacity, threadBudget)),
+            Map.of(startedShardId, shardTotal, new ShardId(index.getIndex(), 1), shardTotal),
+            Map.of(new ClusterInfo.NodeAndShard(searchNodeId, startedShardId), demand),
+            index,
+            primary(index, 0, indexNodeId),
+            primary(index, 1, indexNodeId),
+            startedSearchCopy
+        );
+        final Settings settings = enabled(0.5d, 1.0d);
+        assertThat(decide(settings, allocation, startedSearchCopy, searchNodeId).type(), equalTo(Decision.Type.YES));
+        assertThat(
+            decide(settings, allocation, searchCopy(index, 1, searchNodeId, INITIALIZING), searchNodeId).type(),
+            equalTo(Decision.Type.NOT_PREFERRED)
+        );
+    }
+
+    /**
      * Two initializing search copies in one pass each see an empty node. Starting both updates the cached load, so a third copy sees
      * both charges.
      */

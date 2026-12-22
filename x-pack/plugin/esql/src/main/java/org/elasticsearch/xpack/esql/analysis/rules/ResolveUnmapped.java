@@ -14,6 +14,7 @@ import org.elasticsearch.xpack.esql.analysis.Analyzer;
 import org.elasticsearch.xpack.esql.analysis.AnalyzerContext;
 import org.elasticsearch.xpack.esql.analysis.AnalyzerRules;
 import org.elasticsearch.xpack.esql.analysis.ChildReads;
+import org.elasticsearch.xpack.esql.analysis.Scope;
 import org.elasticsearch.xpack.esql.analysis.UnmappedResolution;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
@@ -30,8 +31,8 @@ import org.elasticsearch.xpack.esql.core.expression.UnresolvedTimestamp;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
 import org.elasticsearch.xpack.esql.core.type.PotentiallyUnmappedKeywordEsField;
+import org.elasticsearch.xpack.esql.core.util.Holder;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedAny;
-import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.BranchIdentity;
 import org.elasticsearch.xpack.esql.plan.logical.BranchPlan;
 import org.elasticsearch.xpack.esql.plan.logical.Enrich;
@@ -47,7 +48,6 @@ import org.elasticsearch.xpack.esql.plan.logical.Row;
 import org.elasticsearch.xpack.esql.plan.logical.UnaryPlan;
 import org.elasticsearch.xpack.esql.plan.logical.UnionAll;
 import org.elasticsearch.xpack.esql.plan.logical.join.AbstractInSubqueryJoin;
-import org.elasticsearch.xpack.esql.plan.logical.join.IndependentSubqueryJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.Join;
 import org.elasticsearch.xpack.esql.plan.logical.join.LookupJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.SubqueryJoin;
@@ -102,7 +102,9 @@ import static org.elasticsearch.xpack.esql.core.util.CollectionUtils.combine;
  * null ({@link #nullFillViewBoundaries}) — the virtual index has no {@code _source} to load from.
  * Re-enabled inside a body only by a future SET unmapped_fields in the view definition itself.
  * <p>
- * A name that a map-like column answers is the child of that column and never an unmapped field, see {@link #isChild}.
+ * A name that a map-like column answers is the child of that column and never an unmapped field, see {@link Scope#meaning}. This
+ * does not depend on whether ResolveRefs has been at the command yet, nor on whether the command takes a child where the name is:
+ * where it does not, the name stays an unknown column.
  * <p>
  * The subquery of a {@link SubqueryJoin} is a scope of its own too, but under the same setting: a reference written in it is
  * nullified or loaded in its own sources, while a reference after the join that neither side outputs is nullified or loaded on
@@ -225,8 +227,7 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
      * IN is walked: the join an IN becomes outputs none of the subquery's columns, so a field added in there can't replace a left one.
      */
     private static boolean isOtherScope(LogicalPlan parent, int childIndex) {
-        return ViewUtils.isViewBody(parent, childIndex)
-            || (parent instanceof SubqueryJoin && childIndex == IndependentSubqueryJoin.SUBQUERY_CHILD_INDEX);
+        return Scope.isOtherScope(parent, childIndex);
     }
 
     /** Applies {@code rule} bottom-up to the nodes of {@code plan}'s own scope: see {@link #isOtherScope}. */
@@ -244,7 +245,7 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
             return plan;
         }
 
-        LinkedHashMap<String, List<UnresolvedAttribute>> unresolvedByName = collectUnresolved(plan);
+        LinkedHashMap<String, List<UnresolvedAttribute>> unresolvedByName = collectUnresolved(plan, ChildReads.enabled(context));
         if (unresolvedByName.isEmpty()) {
             return plan;
         }
@@ -254,14 +255,8 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
         // All UAs (multiple per name) for refreshPlan (which needs to refresh every occurrence in the plan).
         Set<UnresolvedAttribute> allUnresolved = new HashSet<>();
         for (List<UnresolvedAttribute> uas : unresolvedByName.values()) {
-            List<UnresolvedAttribute> unmapped = uas.stream().filter(ua -> isChild(plan, ua, context) == false).toList();
-            if (unmapped.isEmpty() == false) {
-                unresolved.add(unmapped.getFirst());
-                allUnresolved.addAll(unmapped);
-            }
-        }
-        if (unresolved.isEmpty()) {
-            return plan;
+            unresolved.add(uas.getFirst());
+            allUnresolved.addAll(uas);
         }
 
         var transformed = load ? load(plan, unresolved, observedOnly(plan, onViewNullFill)) : nullify(plan, unresolved);
@@ -271,96 +266,23 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
     }
 
     /**
-     * Whether {@code name} is the child of a map-like column, see {@link ChildReads}, in the scope that {@code plan} resolves it
-     * in. A child comes before an unmapped field. This does not depend on whether ResolveRefs has been at {@code plan} yet, nor on
-     * whether {@code plan} takes a child where the name is: where it does not, the name stays an unknown column.
-     */
-    private static boolean isChild(LogicalPlan plan, UnresolvedAttribute name, AnalyzerContext context) {
-        if (ChildReads.enabled(context) == false) {
-            return false;
-        }
-        // Only a name with a dot can be under a map; checked first, as building the scope is not free
-        if (name.name().indexOf('.') < 0 || name.qualifier() != null) {
-            return false;
-        }
-        if (plan instanceof UnaryPlan unary) {
-            return ChildReads.mayBeChild(name, scopeOf(unary, name));
-        }
-        // A join asks each of its sides on its own: a map on either one makes the name a child. A column of that name on the
-        // other side does not hide the map, as it would in the merged output of both sides.
-        for (int i = 0; i < plan.children().size(); i++) {
-            if (isOtherScope(plan, i) == false && ChildReads.mayBeChild(name, plan.children().get(i).output())) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    /**
-     * The columns that ResolveRefs resolves {@code name} against in {@code plan}: the output of the child and, in the commands
-     * that define names for the rest of themselves, those names. One that is not resolved yet is an {@link UnresolvedAttribute}.
-     */
-    private static List<Attribute> scopeOf(UnaryPlan plan, UnresolvedAttribute name) {
-        List<Attribute> scope = new ArrayList<>(plan.child().output());
-        if (plan instanceof Eval eval) {
-            // A field sees the names of the fields before it: stop at the field that the name is written in
-            for (Alias field : eval.fields()) {
-                if (isWrittenIn(field, name)) {
-                    break;
-                }
-                define(scope, field.toAttribute());
-            }
-        } else if (plan instanceof Aggregate aggregate) {
-            // An aggregate sees the groupings, a grouping does not
-            if (aggregate.groupings().stream().noneMatch(grouping -> isWrittenIn(grouping, name))) {
-                for (Expression grouping : aggregate.groupings()) {
-                    if (grouping instanceof NamedExpression named) {
-                        define(scope, named.toAttribute());
-                    }
-                }
-            }
-        } else if (plan instanceof ResolvingProject project && project.kind() == ResolvingProject.Kind.RENAME) {
-            // A renaming sees the renamings before it
-            for (NamedExpression renaming : project.writtenProjections()) {
-                if (renaming instanceof Alias alias && alias.child() instanceof UnresolvedAttribute from) {
-                    if (from.name().equals(name.name())) {
-                        break;
-                    }
-                    Attribute renamed = scope.stream().filter(column -> column.name().equals(from.name())).findFirst().orElse(null);
-                    scope.remove(renamed);
-                    // A renamed name that is not resolved yet stays one under its new name
-                    boolean pending = renamed == null || renamed instanceof UnresolvedAttribute;
-                    define(scope, pending ? new UnresolvedAttribute(alias.source(), alias.name()) : renamed.withName(alias.name()));
-                }
-            }
-        }
-        return scope;
-    }
-
-    /** Whether this very occurrence of {@code name} is in {@code expression}; another name spelled the same does not count. */
-    private static boolean isWrittenIn(Expression expression, UnresolvedAttribute name) {
-        return expression.anyMatch(e -> e == name);
-    }
-
-    /** Adds {@code column} to {@code scope}, where it hides a column of the same name. */
-    private static void define(List<Attribute> scope, Attribute column) {
-        scope.removeIf(hidden -> hidden.name().equals(column.name()));
-        scope.add(column);
-    }
-
-    /**
      * Passes on only fills of names that something other than a {@code DROP} references: a field the query drops is not in its
      * result, so whether the view would have loaded it does not matter.
      */
     private static BiConsumer<BranchIdentity, String> observedOnly(LogicalPlan plan, BiConsumer<BranchIdentity, String> onViewNullFill) {
-        Set<String> observed = new HashSet<>();
-        ViewUtils.forEachOutsideViews(plan, node -> {
-            if ((node instanceof ResolvingProject rp && rp.kind() == ResolvingProject.Kind.DROP) == false) {
-                collectLoadCandidates(node, ua -> observed.add(ua.name()));
-            }
-        });
+        // Only a fill at a view asks, so the names are collected when the first one does
+        Holder<Set<String>> observed = new Holder<>();
         return (identity, fieldName) -> {
-            if (observed.contains(fieldName)) {
+            if (observed.get() == null) {
+                Set<String> names = new HashSet<>();
+                ViewUtils.forEachOutsideViews(plan, node -> {
+                    if ((node instanceof ResolvingProject rp && rp.kind() == ResolvingProject.Kind.DROP) == false) {
+                        collectLoadCandidates(node, false, ua -> names.add(ua.name()));
+                    }
+                });
+                observed.set(names);
+            }
+            if (observed.get().contains(fieldName)) {
                 onViewNullFill.accept(identity, fieldName);
             }
         };
@@ -700,38 +622,90 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
      * @return all the {@link UnresolvedAttribute}s in the given node / {@code plan}, grouped by name (preserving insertion order), but
      * excluding the {@link UnresolvedPattern} and {@link UnresolvedTimestamp} subtypes, and those inside view bodies: a reference
      * written in a view body fails resolution exactly as it would without the setting, which does not reach through the view boundary.
+     * With {@code children}, those that are the child of a map-like column are excluded too.
      */
-    private static LinkedHashMap<String, List<UnresolvedAttribute>> collectUnresolved(LogicalPlan plan) {
-        Set<UnresolvedAttribute> exportedGroupingAliases = exportedGroupingAliases(plan);
-
+    private static LinkedHashMap<String, List<UnresolvedAttribute>> collectUnresolved(LogicalPlan plan, boolean children) {
         LinkedHashMap<String, List<UnresolvedAttribute>> unresolved = new LinkedHashMap<>();
         Consumer<UnresolvedAttribute> sink = ua -> {
-            if (leaveUnresolved(ua) == false
-                // The aggs will "export" the aliases as UnresolvedAttributes part of their .aggregates(); we don't need to consider those
-                // as they'll be resolved as refs once the aliased expression is resolved. Only those exports are skipped, and not every
-                // reference with the name of a grouping alias: a reference inside the definition of a grouping alias, as in
-                // `BY tag = TO_UPPER(tag)`, or a bare grouping, as in `BY tag = TO_UPPER(x), tag`, names an input field, which may be
-                // unmapped, and so does a reference outside the aggregation that has the name of an alias that another one exports.
-                && exportedGroupingAliases.contains(ua) == false) {
+            if (leaveUnresolved(ua) == false) {
                 unresolved.computeIfAbsent(ua.name(), k -> new ArrayList<>()).add(ua);
             }
         };
         if (plan instanceof PromqlCommand promqlCommand) {
             // The expressions of the PromqlCommand itself are not relevant here.
             // The promqlPlan is a separate tree and its children may contain UnresolvedAttribute expressions
-            promqlCommand.promqlPlan().forEachExpressionDown(UnresolvedAttribute.class, sink);
+            List<Scope> inputs = Scope.ofInputs(promqlCommand, children);
+            promqlCommand.promqlPlan().forEachExpressionDown(UnresolvedAttribute.class, ua -> {
+                if (isChild(ua, inputs) == false) {
+                    sink.accept(ua);
+                }
+            });
         } else {
-            ViewUtils.forEachOutsideViews(plan, node -> collectLoadCandidates(node, sink));
+            ViewUtils.forEachOutsideViews(plan, node -> collectLoadCandidates(node, children, sink));
         }
         return unresolved;
     }
 
     /**
      * Per-node walk: which unresolved attributes from this node's local context (its own expressions or join config)
-     * cannot be resolved against its immediate children's outputs, and so are candidates for {@code _source} loading?
-     * UAs whose names match a child's output are skipped — ResolveRefs will wire them up on the next iteration.
+     * does their scope not answer, see {@link Scope#meaning}, and so are candidates for {@code _source} loading?
+     * UAs that their scope answers are skipped — ResolveRefs will wire them up on the next iteration.
+     *
+     * @param children whether a name under a map-like column is a child of it, which is no candidate
      */
-    private static void collectLoadCandidates(LogicalPlan node, Consumer<UnresolvedAttribute> sink) {
+    private static void collectLoadCandidates(LogicalPlan node, boolean children, Consumer<UnresolvedAttribute> sink) {
+        if (node instanceof LookupJoin || node instanceof AbstractInSubqueryJoin || node instanceof SubqueryJoin) {
+            // Which side a key is looked for on is the join's to say. A join asks each of its sides on its own whether the name is a
+            // child: a map on either one makes it one. A column of that name on the other side does not hide the map, as it would in
+            // the merged output of both sides.
+            List<Scope> sides = Scope.ofInputs(node, children);
+            collectJoinLoadCandidates((Join) node, ua -> {
+                if (isChild(ua, sides) == false) {
+                    sink.accept(ua);
+                }
+            });
+        } else {
+            // The nested field that NESTED_EXPAND names, or that a NESTED_ANY predicate reads, binds to the private nested scope that the
+            // child outputs, and ResolveRefs does that later than this rule can run. Until then the name is unresolved, but it is not an
+            // unmapped field to load or nullify: that would make a column that replaces the nested field, and the command would reject it.
+            // The name of an ENRICH policy that cannot be resolved is a placeholder that carries the policy error. It is not a field
+            // to load or nullify either, which would replace the policy error with "Unknown column".
+            Set<UnresolvedAttribute> boundToNestedScope = Collections.newSetFromMap(new IdentityHashMap<>());
+            Set<UnresolvedAttribute> policyName = Collections.newSetFromMap(new IdentityHashMap<>());
+            for (Expression expr : node.expressions()) {
+                if (node instanceof NestedExpand expand && expr == expand.target()) {
+                    expr.forEachDown(UnresolvedAttribute.class, boundToNestedScope::add);
+                }
+                expr.forEachDown(NestedAny.class, nestedAny -> nestedAny.forEachDown(UnresolvedAttribute.class, boundToNestedScope::add));
+                if (node instanceof Enrich enrich && expr == enrich.policyName()) {
+                    expr.forEachDown(UnresolvedAttribute.class, policyName::add);
+                }
+            }
+            // A name that its scope answers is one that ResolveRefs resolves, or will: a column of the input, or a name that the
+            // command defines before it, such as a field of an EVAL or the grouping that an aggregate refers to. A name in the
+            // definition of a grouping, as in `BY tag = TO_UPPER(tag)`, is in the scope of the input.
+            Scope.forEachName(node, children, (ua, scopes) -> {
+                if (policyName.contains(ua) == false
+                    && scopes.stream().allMatch(scope -> scope.meaning(ua) instanceof Scope.Nothing)
+                    && (boundToNestedScope.contains(ua) && hasNestedScopeField(scopes, ua)) == false) {
+                    sink.accept(ua);
+                }
+            });
+        }
+    }
+
+    private static boolean isChild(UnresolvedAttribute name, List<Scope> scopes) {
+        return scopes.stream().anyMatch(scope -> scope.meaning(name) instanceof Scope.Child);
+    }
+
+    private static boolean hasNestedScopeField(List<Scope> scopes, UnresolvedAttribute name) {
+        UnresolvedAttribute field = new UnresolvedAttribute(name.source(), NestedScopeField.PREFIX + name.name());
+        // The column of that name: a nested scope field is no child, and a column comes before a child anyway
+        return scopes.stream().anyMatch(scope -> scope.meaning(field) instanceof Scope.Column);
+    }
+
+    /** The {@link #collectLoadCandidates} of a join that has them among its keys. */
+    private static void collectJoinLoadCandidates(Join node, Consumer<UnresolvedAttribute> sink) {
         if (node instanceof LookupJoin lj) {
             Set<String> leftOutputNames = new HashSet<>(Expressions.names(lj.left().output()));
             Set<String> rightOutputNames = new HashSet<>(Expressions.names(lj.right().output()));
@@ -761,36 +735,6 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
             Set<String> rightOutputNames = new HashSet<>(Expressions.names(sj.right().output()));
             if (sj.config().rightFields().stream().allMatch(key -> key.resolved() || rightOutputNames.contains(key.name()))) {
                 collectUnresolvedLeftKeys(sj, new HashSet<>(Expressions.names(sj.left().output())), sink);
-            }
-        } else {
-            Set<String> childOutputNames = new HashSet<>();
-            for (LogicalPlan child : node.children()) {
-                for (Attribute a : child.output()) {
-                    childOutputNames.add(a.name());
-                }
-            }
-            // The nested field that NESTED_EXPAND names, or that a NESTED_ANY predicate reads, binds to the private nested scope that the
-            // child outputs, and ResolveRefs does that later than this rule can run. Until then the name is unresolved, but it is not an
-            // unmapped field to load or nullify: that would make a column that replaces the nested field, and the command would reject it.
-            Set<UnresolvedAttribute> boundToNestedScope = Collections.newSetFromMap(new IdentityHashMap<>());
-            for (Expression expr : node.expressions()) {
-                if (node instanceof NestedExpand expand && expr == expand.target()) {
-                    expr.forEachDown(UnresolvedAttribute.class, boundToNestedScope::add);
-                }
-                expr.forEachDown(NestedAny.class, nestedAny -> nestedAny.forEachDown(UnresolvedAttribute.class, boundToNestedScope::add));
-            }
-            for (Expression expr : node.expressions()) {
-                // The name of an ENRICH policy that cannot be resolved is a placeholder that carries the policy error. It is not a field
-                // to load or nullify, which would replace the policy error with "Unknown column".
-                if (node instanceof Enrich enrich && expr == enrich.policyName()) {
-                    continue;
-                }
-                expr.forEachUp(UnresolvedAttribute.class, ua -> {
-                    if (childOutputNames.contains(ua.name()) == false
-                        && (boundToNestedScope.contains(ua) && childOutputNames.contains(NestedScopeField.PREFIX + ua.name())) == false) {
-                        sink.accept(ua);
-                    }
-                });
             }
         }
     }
@@ -825,49 +769,5 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
         return attribute instanceof UnresolvedPattern || attribute instanceof UnresolvedTimestamp
         // Exclude metadata fields so they fail with a proper verification error instead of being silently nullified/loaded.
             || MetadataAttribute.isSupported(attribute.name());
-    }
-
-    /**
-     * The names in the aggregates of an Aggregate, outside view bodies, that refer to one of its own aliased groupings and so are no
-     * input fields. They are returned by identity.
-     * <p>
-     * In {@code STATS s = SUM(x) + g BY g = TO_UPPER(y)}, the {@code g} in {@code SUM(x) + g} is the grouping. So is the reference to
-     * {@code g} that the aggregates get for the grouping itself.
-     * <p>
-     * A name inside a grouping is an input field, also when it has the name of the grouping: in {@code BY y = TO_UPPER(y)}, the
-     * {@code y} in {@code TO_UPPER(y)} is the field. The aggregates can hold such a name too: an {@code INLINE STATS} has the grouping
-     * {@code y = TO_UPPER(y)} in its aggregates a second time, and a bare grouping {@code BY y} is the same reference in both. These
-     * are input fields as well and are not returned. They are recognized as the very references that the groupings hold: while it is
-     * not resolved, the copy of a grouping can be another {@link Alias} than the grouping, as each is rewritten on its own, but it
-     * still holds the same {@link UnresolvedAttribute}.
-     * <p>
-     * The names of other nodes are not returned either, even when they have the name of a grouping alias: they are looked for in
-     * the output of their own children.
-     */
-    private static Set<UnresolvedAttribute> exportedGroupingAliases(LogicalPlan plan) {
-        Set<UnresolvedAttribute> exported = Collections.newSetFromMap(new IdentityHashMap<>());
-        ViewUtils.forEachOutsideViews(plan, p -> {
-            if (p instanceof Aggregate agg) {
-                Set<String> aliasNames = new HashSet<>();
-                // The references inside the groupings, by identity: they read the input wherever the plan holds them
-                Set<UnresolvedAttribute> inputReferencesOfGroupings = Collections.newSetFromMap(new IdentityHashMap<>());
-                for (var grouping : agg.groupings()) {
-                    grouping.forEachDown(UnresolvedAttribute.class, inputReferencesOfGroupings::add);
-                    if (grouping instanceof Alias alias) {
-                        aliasNames.add(alias.name());
-                    }
-                }
-                if (aliasNames.isEmpty() == false) {
-                    for (NamedExpression aggregate : agg.aggregates()) {
-                        aggregate.forEachDown(UnresolvedAttribute.class, ua -> {
-                            if (aliasNames.contains(ua.name()) && inputReferencesOfGroupings.contains(ua) == false) {
-                                exported.add(ua);
-                            }
-                        });
-                    }
-                }
-            }
-        });
-        return exported;
     }
 }

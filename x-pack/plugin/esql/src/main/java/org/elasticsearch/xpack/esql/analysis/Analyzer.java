@@ -5916,7 +5916,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
         /**
          * Names of every {@link VirtualAttribute} that appears in the projections of some
          * {@link Keep} node: the virtual columns a KEEP listed, including {@code KEEP *} which
-         * keeps {@link ExternalMetadataAttribute}. Used to decision which virtual columns survive
+         * keeps {@link ExternalMetadataAttribute}. Used to decide which virtual columns survive
          * into the final output instead of being hidden as default-output noise.
          * <p>
          * Scanning {@link Keep} specifically (not every {@link Project}) is the provenance gate: a

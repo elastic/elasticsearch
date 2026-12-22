@@ -1565,7 +1565,7 @@ public class LocalExecutionPlanner {
     }
 
     /**
-     * Decision whether the {@code TopNExec} qualifies for the specialised {@link NumericTopNOperator}
+     * Decide whether the {@code TopNExec} qualifies for the specialised {@link NumericTopNOperator}
      * and, if so, return its factory; otherwise {@code null} and the caller falls back to the
      * generic operator. The predicate is intentionally narrow — every check has a documented
      * reason — so any plan that fails to qualify gets the functionally-correct generic path.

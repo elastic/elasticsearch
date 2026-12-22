@@ -8,6 +8,10 @@
 package org.elasticsearch.xpack.esql.action;
 
 import org.elasticsearch.Build;
+import org.elasticsearch.ElasticsearchException;
+import org.elasticsearch.ExceptionsHelper;
+import org.elasticsearch.ResourceNotFoundException;
+import org.elasticsearch.action.ActionFuture;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionRequest;
 import org.elasticsearch.action.ActionResponse;
@@ -17,14 +21,20 @@ import org.elasticsearch.action.bulk.BatchIndexingEnabled;
 import org.elasticsearch.action.bulk.EscfBulkService;
 import org.elasticsearch.action.get.GetResponse;
 import org.elasticsearch.action.index.IndexRequestBuilder;
-import org.elasticsearch.client.Request;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.client.internal.FilterClient;
+import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.xcontent.XContentHelper;
+import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.compute.operator.DriverSleeps;
+import org.elasticsearch.compute.operator.DriverStatus;
+import org.elasticsearch.compute.operator.DriverTaskRunner;
+import org.elasticsearch.compute.operator.StreamFooter;
 import org.elasticsearch.core.RestApiVersion;
+import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.index.IndexingPressure;
 import org.elasticsearch.indices.breaker.CircuitBreakerService;
@@ -33,15 +43,23 @@ import org.elasticsearch.rest.RestRequest;
 import org.elasticsearch.search.SearchHit;
 import org.elasticsearch.search.sort.SortOrder;
 import org.elasticsearch.tasks.Task;
+import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.xcontent.json.JsonXContent;
 import org.elasticsearch.xpack.core.security.authc.Authentication;
 import org.elasticsearch.xpack.core.security.authc.AuthenticationField;
 import org.elasticsearch.xpack.core.security.authc.support.AuthenticationContextSerializer;
 import org.elasticsearch.xpack.core.security.user.User;
+import org.elasticsearch.xpack.core.watcher.common.stats.Counters;
 import org.elasticsearch.xpack.esql.plan.QuerySettings;
+import org.elasticsearch.xpack.esql.plugin.EsqlStatsAction;
+import org.elasticsearch.xpack.esql.plugin.EsqlStatsRequest;
+import org.elasticsearch.xpack.esql.plugin.EsqlStatsResponse;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
+import org.elasticsearch.xpack.esql.plugin.TransportEsqlStreamGetResultsAction;
 import org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor;
+import org.elasticsearch.xpack.esql.streaming.GetStreamResultRequest;
 import org.elasticsearch.xpack.esql.streaming.StreamId;
+import org.elasticsearch.xpack.esql.streaming.StreamIdTests;
 import org.elasticsearch.xpack.esql.streaming.StreamMetadata;
 import org.junit.After;
 import org.junit.Before;
@@ -53,6 +71,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.elasticsearch.index.query.QueryBuilders.termQuery;
@@ -70,13 +90,18 @@ import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescr
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_TOTAL_PAGES;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_TOTAL_ROWS;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_ZONE_ID;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasKey;
 import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.notNullValue;
+import static org.hamcrest.Matchers.nullValue;
+import static org.hamcrest.Matchers.sameInstance;
 
 public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase {
 
@@ -108,6 +133,41 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
                 equalTo(enabled)
             );
         }
+    }
+
+    public void testBatchSettingsAndStoredReadsExistOnlyWhenStoredResultsAreEnabled() {
+        boolean enabled = EsqlStreamResultsIndexDescriptor.FEATURE_FLAG.isEnabled();
+        String rowsKey = TransportEsqlStreamGetResultsAction.STREAM_MAX_BATCH_ROWS_SETTING.getKey();
+        String bytesKey = TransportEsqlStreamGetResultsAction.STREAM_MAX_BATCH_BYTES_SETTING.getKey();
+        for (ClusterService clusterService : internalCluster().getInstances(ClusterService.class)) {
+            assertThat(rowsKey, clusterService.getClusterSettings().isDynamicSetting(rowsKey), equalTo(enabled));
+            assertThat(bytesKey, clusterService.getClusterSettings().isDynamicSetting(bytesKey), equalTo(enabled));
+        }
+        if (enabled) {
+            // TransportEsqlStreamGetResultsActionIT covers what the settings do
+            return;
+        }
+        for (String key : List.of(rowsKey, bytesKey)) {
+            Exception e = expectThrows(Exception.class, () -> updateClusterSettings(Settings.builder().put(key, "20")));
+            Throwable cause = ExceptionsHelper.unwrapCause(e);
+            assertThat(cause, instanceOf(IllegalArgumentException.class));
+            assertThat(cause.getMessage(), containsString("[" + key + "], not recognized"));
+        }
+        String streamId = StreamIdTests.randomStreamId().encoded();
+        GetStreamResultRequest request = new GetStreamResultRequest(
+            streamId,
+            0,
+            GetStreamResultRequest.NO_LIMIT,
+            GetStreamResultRequest.NO_LIMIT,
+            null
+        );
+        Exception e = expectThrows(
+            Exception.class,
+            () -> client().execute(EsqlStreamGetResultAction.INSTANCE, request).actionGet(TimeValue.timeValueSeconds(30))
+        );
+        ResourceNotFoundException resourceNotFoundException = as(ExceptionsHelper.unwrapCause(e), ResourceNotFoundException.class);
+        assertThat(resourceNotFoundException.getMessage(), containsString(streamId));
+        assertFalse("nothing is stored, and nothing was read", indexExists(INDEX));
     }
 
     public void testStoreNone() throws Exception {
@@ -249,6 +309,8 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
             assertThat(query, task.getAction(), equalTo(EsqlStreamQueryAction.NAME));
             assertThat("the stream is started with the id of the task", task.streamId(), equalTo(idOfStartedStream.get()));
             assertThat("the id names the task that holds it", task.streamId().taskId().getId(), equalTo(task.getId()));
+            assertThat("the task is told of the writer of its stream", task.writerCompletion(), notNullValue());
+            safeAwait(task.writerCompletion());
 
             String streamId = (String) parseJson(lines.getFirst()).get(STREAM_ID_FIELD);
             assertThat("the response returns the id of the task", streamId, equalTo(task.streamId().encoded()));
@@ -287,8 +349,200 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
             }
         );
 
-        as(taskAtStart.get(), EsqlStreamQueryRequestTask.class);
+        EsqlStreamQueryRequestTask task = as(taskAtStart.get(), EsqlStreamQueryRequestTask.class);
         assertThat("the owner is empty when the stream starts, not missing", ownerAtStart.get(), equalTo(Map.of()));
+        assertThat("a stream that stores nothing has no writer", task.writerCompletion(), nullValue());
+    }
+
+    public void testConsumerFailureFailsTheAction() {
+        int docCount = indexDocs();
+        AtomicReference<EsqlStreamSubscription> subscriptionRef = new AtomicReference<>();
+        CountDownLatch firstPage = new CountDownLatch(1);
+        var consumer = new EsqlStreamListener() {
+            @Override
+            public void onStart(StreamHeader header, EsqlStreamSubscription subscription) {
+                subscriptionRef.set(subscription);
+                subscription.request(1);
+            }
+
+            @Override
+            public void onNext(StreamedQueryStats stats, Page page) {
+                page.releaseBlocks();
+                firstPage.countDown();
+            }
+
+            @Override
+            public void onComplete(StreamFooter footer) {}
+
+            @Override
+            public void onError(StreamFooter footer, Throwable throwable) {}
+        };
+        EsqlQueryRequest request = EsqlQueryRequest.syncEsqlQueryRequest("FROM " + SOURCE_INDEX + " | LIMIT " + docCount)
+            .pragmas(new QueryPragmas(Settings.builder().put(QueryPragmas.PAGE_SIZE.getKey(), 10).build()));
+        ActionFuture<ActionResponse.Empty> future = client().execute(
+            EsqlStreamQueryAction.INSTANCE,
+            new EsqlStreamQueryRequest(request, consumer, false)
+        );
+
+        safeAwait(firstPage);
+        subscriptionRef.get().fail(new ElasticsearchException("the consumer failed"));
+
+        expectThrows(ElasticsearchException.class, containsString("the consumer failed"), () -> future.actionGet(TEST_REQUEST_TIMEOUT));
+    }
+
+    public void testConsumerFailureAfterTheQueryFinishedFailsTheAction() throws Exception {
+        AtomicReference<EsqlStreamSubscription> subscriptionRef = new AtomicReference<>();
+        AtomicReference<Throwable> streamError = new AtomicReference<>();
+        AtomicReference<StreamFooter> errorFooter = new AtomicReference<>();
+        CountDownLatch firstPage = new CountDownLatch(1);
+        var consumer = new EsqlStreamListener() {
+            @Override
+            public void onStart(StreamHeader header, EsqlStreamSubscription subscription) {
+                subscriptionRef.set(subscription);
+                subscription.request(1);
+            }
+
+            @Override
+            public void onNext(StreamedQueryStats stats, Page page) {
+                page.releaseBlocks();
+                firstPage.countDown();
+            }
+
+            @Override
+            public void onComplete(StreamFooter footer) {}
+
+            @Override
+            public void onError(StreamFooter footer, Throwable throwable) {
+                errorFooter.set(footer);
+                streamError.set(throwable);
+            }
+        };
+        long tookBefore = tookCount();
+        ActionFuture<ActionResponse.Empty> future = client().execute(
+            EsqlStreamQueryAction.INSTANCE,
+            new EsqlStreamQueryRequest(EsqlQueryRequest.syncEsqlQueryRequest("ROW a = 1"), consumer, false)
+        );
+
+        safeAwait(firstPage);
+        // The drivers end before the action sets the footer, so wait for the took metric, which the action records after the footer.
+        assertBusy(() -> assertThat(tookCount(), greaterThan(tookBefore)));
+        ElasticsearchException failure = new ElasticsearchException("the consumer failed");
+        subscriptionRef.get().fail(failure);
+
+        assertThat(streamError.get(), sameInstance(failure));
+        assertThat(errorFooter.get().error(), sameInstance(failure));
+        assertFalse(errorFooter.get().complete());
+        expectThrows(ElasticsearchException.class, containsString("the consumer failed"), () -> future.actionGet(TEST_REQUEST_TIMEOUT));
+    }
+
+    public void testCancellationAfterTheQueryFinishedFailsTheAction() throws Exception {
+        AtomicReference<Throwable> streamError = new AtomicReference<>();
+        CountDownLatch firstPage = new CountDownLatch(1);
+        CountDownLatch errored = new CountDownLatch(1);
+        var consumer = new EsqlStreamListener() {
+            @Override
+            public void onStart(StreamHeader header, EsqlStreamSubscription subscription) {
+                subscription.request(1);
+            }
+
+            @Override
+            public void onNext(StreamedQueryStats stats, Page page) {
+                page.releaseBlocks();
+                firstPage.countDown();
+            }
+
+            @Override
+            public void onComplete(StreamFooter footer) {}
+
+            @Override
+            public void onError(StreamFooter footer, Throwable throwable) {
+                streamError.set(throwable);
+                errored.countDown();
+            }
+        };
+        ActionFuture<ActionResponse.Empty> future = client().execute(
+            EsqlStreamQueryAction.INSTANCE,
+            new EsqlStreamQueryRequest(EsqlQueryRequest.syncEsqlQueryRequest("ROW a = 1"), consumer, false)
+        );
+
+        safeAwait(firstPage);
+        assertBusy(
+            () -> assertThat(
+                client().admin().cluster().prepareListTasks().setActions(DriverTaskRunner.ACTION_NAME).get().getTasks(),
+                empty()
+            )
+        );
+        clusterAdmin().prepareCancelTasks().setActions(EsqlStreamQueryAction.NAME).get(TEST_REQUEST_TIMEOUT);
+
+        safeAwait(errored);
+        assertThat(streamError.get(), instanceOf(TaskCancelledException.class));
+        expectThrows(TaskCancelledException.class, () -> future.actionGet(TEST_REQUEST_TIMEOUT));
+    }
+
+    public void testConsumerDemandHoldsBackTheQuery() throws Exception {
+        int docCount = indexDocs();
+        AtomicReference<EsqlStreamSubscription> subscriptionRef = new AtomicReference<>();
+        AtomicInteger pages = new AtomicInteger();
+        AtomicInteger rows = new AtomicInteger();
+        CountDownLatch completed = new CountDownLatch(1);
+        var consumer = new EsqlStreamListener() {
+            @Override
+            public void onStart(StreamHeader header, EsqlStreamSubscription subscription) {
+                subscriptionRef.set(subscription);
+                subscription.request(1);
+            }
+
+            @Override
+            public void onNext(StreamedQueryStats stats, Page page) {
+                pages.incrementAndGet();
+                rows.addAndGet(page.getPositionCount());
+                page.releaseBlocks();
+            }
+
+            @Override
+            public void onComplete(StreamFooter footer) {
+                completed.countDown();
+            }
+
+            @Override
+            public void onError(StreamFooter footer, Throwable throwable) {}
+        };
+        EsqlQueryRequest request = EsqlQueryRequest.syncEsqlQueryRequest("FROM " + SOURCE_INDEX + " | LIMIT " + docCount)
+            .pragmas(new QueryPragmas(Settings.builder().put(QueryPragmas.PAGE_SIZE.getKey(), 10).build()));
+        ActionFuture<ActionResponse.Empty> future = client().execute(
+            EsqlStreamQueryAction.INSTANCE,
+            new EsqlStreamQueryRequest(request, consumer, false)
+        );
+
+        assertBusy(
+            () -> assertTrue(
+                client().admin()
+                    .cluster()
+                    .prepareListTasks()
+                    .setActions(DriverTaskRunner.ACTION_NAME)
+                    .setDetailed(true)
+                    .get()
+                    .getTasks()
+                    .stream()
+                    .anyMatch(task -> waitsForTheConsumer((DriverStatus) task.status()))
+            )
+        );
+        assertThat(pages.get(), equalTo(1));
+        assertFalse(future.isDone());
+
+        subscriptionRef.get().request(Long.MAX_VALUE);
+        future.actionGet(TEST_REQUEST_TIMEOUT);
+        safeAwait(completed);
+        assertThat(rows.get(), equalTo(docCount));
+    }
+
+    private static boolean waitsForTheConsumer(DriverStatus status) {
+        List<DriverSleeps.Sleep> sleeps = status.sleeps().last();
+        if (sleeps.isEmpty()) {
+            return false;
+        }
+        DriverSleeps.Sleep sleep = sleeps.getLast();
+        return sleep.isStillSleeping() && sleep.reason().equals("streaming_page_consumer");
     }
 
     public void testStoreOverflow() throws Exception {
@@ -376,7 +630,7 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
         assertThat(lines, hasSize(docCount + 2));// + header and footer
         Map<String, Object> footer = parseJson(lines.getLast());
         assertThat(footer.get("complete"), equalTo(true));
-        assertThat(footer.get("next_offset"), equalTo(docCount));
+        assertThat(footer, not(hasKey("next_offset")));
         String streamId = (String) parseJson(lines.getFirst()).get(STREAM_ID_FIELD);
         assertNotNull("the first line must carry the stream id", streamId);
 
@@ -395,7 +649,7 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
         assertThat(lines, hasSize(2));// header and footer
         Map<String, Object> footer = parseJson(lines.getLast());
         assertThat(footer.get("complete"), equalTo(true));
-        assertThat(footer.get("next_offset"), equalTo(0));
+        assertThat(footer, not(hasKey("next_offset")));
         String streamId = (String) parseJson(lines.getFirst()).get(STREAM_ID_FIELD);
         assertNotNull("the first line must carry the stream id", streamId);
 
@@ -429,8 +683,15 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
     }
 
     public void testStoreFailureIsReportedInTheLastLine() throws Exception {
+        assertStoreFailureIsReportedInTheLastLine(false);
+    }
+
+    public void testStoreFailureAtTheLimitIsReportedInTheLastLine() throws Exception {
+        assertStoreFailureIsReportedInTheLastLine(true);
+    }
+
+    private void assertStoreFailureIsReportedInTheLastLine(boolean limited) throws Exception {
         int docCount = indexDocs();
-        boolean limited = randomBoolean();
         int maxRows = limited ? randomIntBetween(10, docCount - 1) : docCount;
         StreamOptions options = new StreamOptions(
             randomFrom(StreamOptions.Store.OVERFLOW, StreamOptions.Store.ALL),
@@ -438,11 +699,15 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
             StreamOptions.NO_LIMIT
         );
 
-        List<String> lines = executeStream(
+        AtomicReference<Task> taskAtStart = new AtomicReference<>();
+        List<String> lines = StreamQueryTestUtils.executeStreamRequestOverRest(
+            client(),
             failingClient(),
             directExecutorBulks(),
-            "FROM " + SOURCE_INDEX + " | LIMIT " + docCount,
-            options
+            internalCluster().getInstance(CircuitBreakerService.class).getBreaker(CircuitBreaker.REQUEST),
+            EsqlQueryRequest.syncEsqlQueryRequest("FROM " + SOURCE_INDEX + " | LIMIT " + docCount),
+            options,
+            started -> taskAtStart.set(StreamQueryTestUtils.taskOfStream(internalCluster(), started.streamId()))
         );
 
         assertThat(lines, hasSize(maxRows + 2));
@@ -450,6 +715,10 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
         assertThat(last.get("complete"), equalTo(false));
         assertThat(last.get("status"), equalTo(500));
         assertThat(last, hasKey("error"));
+        // Every bulk failed, so the writer writes nothing more and is done.
+        EsqlStreamQueryRequestTask task = as(taskAtStart.get(), EsqlStreamQueryRequestTask.class);
+        assertThat("a storing stream has a writer", task.writerCompletion(), notNullValue());
+        safeAwait(task.writerCompletion());
     }
 
     private Client failingClient() {
@@ -471,6 +740,22 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
             Runnable::run,
             BigArrays.NON_RECYCLING_INSTANCE.bytesRefRecycler()
         );
+    }
+
+    /** Counts the queries in every {@code took} bucket of every node, which is the number of queries that recorded a took time. */
+    private long tookCount() throws Exception {
+        EsqlStatsRequest request = new EsqlStatsRequest();
+        request.includeStats(true);
+        long total = 0;
+        for (EsqlStatsResponse.NodeStatsResponse node : client().execute(EsqlStatsAction.INSTANCE, request).get().getNodes()) {
+            Counters stats = node.getStats();
+            if (stats != null && stats.toNestedMap().get("took") instanceof Map<?, ?> took) {
+                for (Object count : took.values()) {
+                    total += ((Number) count).longValue();
+                }
+            }
+        }
+        return total;
     }
 
     private static Map<String, Object> parseJson(String header) {
@@ -505,9 +790,6 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
         return executeStream(client(), storeClient, bulks, queryRequest, options);
     }
 
-    /**
-     * @param queryClient the client that runs the query, which carries the headers of the user who starts it
-     */
     private List<String> executeStream(
         Client queryClient,
         Client storeClient,

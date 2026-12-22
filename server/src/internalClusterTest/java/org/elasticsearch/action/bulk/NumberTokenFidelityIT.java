@@ -12,6 +12,7 @@ package org.elasticsearch.action.bulk;
 import com.carrotsearch.randomizedtesting.annotations.Name;
 import com.carrotsearch.randomizedtesting.annotations.ParametersFactory;
 
+import org.elasticsearch.action.index.IndexRequest;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
@@ -33,6 +34,7 @@ import java.util.Map;
 import java.util.TreeSet;
 
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
+import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertNoFailures;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertResponse;
 import static org.hamcrest.Matchers.equalTo;
 
@@ -41,14 +43,17 @@ import static org.hamcrest.Matchers.equalTo;
  *
  * <p>Each combination of scenario, {@link SourceMode} and {@link Check} is its own test, so the test report lists exactly which ones
  * pass and which fail. A scenario indexes one document whose only content is a single number (or an array of them), written exactly as
- * the client would write it. The number is mapped both as a number and as a {@code keyword} multi-field, so the spelling is visible to
- * {@code term} queries and aggregations as well as in {@code _source}.
+ * the client would write it, or a few such documents in one bulk request. The number is mapped both as a number and as a
+ * {@code keyword} multi-field, so the spelling is visible to {@code term} queries and aggregations as well as in {@code _source}.
  *
- * <p>There are two groups of scenarios:
+ * <p>There are three groups of scenarios:
  * <ul>
  *   <li>JSON numbers in spellings other than the one a double prints as, such as {@code 12.40} or {@code 1e3}.
  *   <li>float32 tokens, which only exist in the binary formats (SMILE and CBOR). JSON can't express them: every JSON decimal is a
  *       double, even one that happens to be exact as a float32.
+ *   <li>Numbers in the shapes that the batch path stores inline, one value with its own type: an array whose elements differ in
+ *       type, an array in an array, an object in an array, and a field whose values differ in type across the documents of one bulk
+ *       request, such as a number in one document and an array or a string in the next.
  * </ul>
  *
  * <p>Synthetic source is covered because a batch can't be rendered back to the client's bytes there either, and because it exercises
@@ -61,13 +66,22 @@ import static org.hamcrest.Matchers.equalTo;
  * when the {@code batch_indexing} feature flag is off). On the batch path a dense DOUBLE column keeps a scalar floating-point
  * number's spelling next to its value whenever the spelling is not the canonical {@code Double.toString} rendering, so the keyword
  * terms match the sequential path, and a rebuilt JSON source keeps it too. Known limitations of the batch path are skipped rather
- * than failed: a binary-format source is rebuilt from the value, so a float32 comes back at double width; an integer larger than
- * a long comes back as a string; and array elements do not carry their spelling yet.
+ * than failed: a binary-format source is rebuilt from the value, so a float32 comes back at double width, and an integer larger
+ * than a long comes back as a string.
  */
 @ESIntegTestCase.ClusterScope(scope = ESIntegTestCase.Scope.SUITE, numDataNodes = 1)
 public class NumberTokenFidelityIT extends ESIntegTestCase {
 
     private static final String INDEX = "numbers";
+
+    /** The test cluster switches batch indexing off at random; with it off, the {@code batch=true} cases would index sequentially. */
+    @Override
+    protected Settings nodeSettings(int nodeOrdinal, Settings otherSettings) {
+        return Settings.builder()
+            .put(super.nodeSettings(nodeOrdinal, otherSettings))
+            .put(BatchIndexingEnabled.BATCH_INDEXING.getKey(), BatchIndexingEnabled.FEATURE_FLAG.isEnabled())
+            .build();
+    }
 
     private enum SourceMode {
         /** The default: {@code _source} is stored as the client sent it. */
@@ -92,18 +106,31 @@ public class NumberTokenFidelityIT extends ESIntegTestCase {
     }
 
     /**
-     * One document to index, and what should be true of it afterwards.
+     * The documents to index in one bulk request, and what should be true of them afterwards.
      *
-     * @param field         the mapped field the number is written to: {@code n} (a double) or {@code f} (a float)
-     * @param contentType   the format of {@code source}
-     * @param source        the bytes the client sends
+     * @param field         the mapped field the numbers are written to: {@code n} (a double), {@code f} (a float) or {@code o.n} (a
+     *                      double in an object)
+     * @param contentType   the format of {@code sources}
+     * @param sources       the bytes the client sends, one document each
      * @param expectedTerms the terms the field's {@code keyword} multi-field should end up with
      */
-    private record Scenario(String field, XContentType contentType, BytesReference source, List<String> expectedTerms) {
+    private record Scenario(String field, XContentType contentType, List<BytesReference> sources, List<String> expectedTerms) {
 
         /** A JSON document whose only content is {@code token}, written exactly as given, to the double field {@code n}. */
         static Scenario json(String token) {
-            return new Scenario("n", XContentType.JSON, new BytesArray("{\"n\":" + token + "}"), List.of(token));
+            return new Scenario("n", XContentType.JSON, List.of(new BytesArray("{\"n\":" + token + "}")), List.of(token));
+        }
+
+        /**
+         * JSON documents, each written exactly as given, indexed in one bulk request so that their values for {@code field} end up
+         * in one column.
+         */
+        static Scenario jsonDocs(String field, List<String> docs, List<String> expectedTerms) {
+            List<BytesReference> sources = new ArrayList<>();
+            for (String doc : docs) {
+                sources.add(new BytesArray(doc));
+            }
+            return new Scenario(field, XContentType.JSON, sources, expectedTerms);
         }
 
         /** A document in a binary format with float32 tokens in the float field {@code f}: one value, or an array of several. */
@@ -120,7 +147,46 @@ public class NumberTokenFidelityIT extends ESIntegTestCase {
                 for (float value : values) {
                     expectedTerms.add(Float.toString(value));
                 }
-                return new Scenario("f", contentType, BytesReference.bytes(builder), expectedTerms);
+                return new Scenario("f", contentType, List.of(BytesReference.bytes(builder)), expectedTerms);
+            } catch (IOException e) {
+                throw new AssertionError(e);
+            }
+        }
+
+        /**
+         * A document in a binary format with a float32 and a float64 in one array of the float field {@code f}, or in an array
+         * nested in it.
+         */
+        static Scenario float32AndDouble(XContentType contentType, boolean nested) {
+            try (XContentBuilder builder = XContentBuilder.builder(contentType.xContent())) {
+                builder.startObject().startArray("f");
+                if (nested) {
+                    builder.startArray();
+                }
+                builder.value(1.1f).value(2.5d);
+                if (nested) {
+                    builder.endArray();
+                }
+                builder.endArray().endObject();
+                return new Scenario("f", contentType, List.of(BytesReference.bytes(builder)), List.of("1.1", "2.5"));
+            } catch (IOException e) {
+                throw new AssertionError(e);
+            }
+        }
+
+        /**
+         * Two documents in a binary format in one bulk request: a string in the float field {@code f}, then an array of float32
+         * tokens, which arrives at a column that already holds something other than numbers.
+         */
+        static Scenario float32ArrayAfterString(XContentType contentType) {
+            try (
+                XContentBuilder string = XContentBuilder.builder(contentType.xContent());
+                XContentBuilder array = XContentBuilder.builder(contentType.xContent())
+            ) {
+                string.startObject().field("f", "1.5").endObject();
+                array.startObject().array("f", 1.1f, 2.2f).endObject();
+                List<BytesReference> sources = List.of(BytesReference.bytes(string), BytesReference.bytes(array));
+                return new Scenario("f", contentType, sources, List.of("1.5", "1.1", "2.2"));
             } catch (IOException e) {
                 throw new AssertionError(e);
             }
@@ -147,6 +213,66 @@ public class NumberTokenFidelityIT extends ESIntegTestCase {
         SCENARIOS.put("cbor_float32", Scenario.float32(XContentType.CBOR, 123.42f));
         SCENARIOS.put("smile_float32_array", Scenario.float32(XContentType.SMILE, 1.1f, 2.2f));
         SCENARIOS.put("cbor_float32_array", Scenario.float32(XContentType.CBOR, 1.1f, 2.2f));
+        // A float32 next to a float64 in one array, at the top level and nested: the float32 should keep its own text.
+        SCENARIOS.put("smile_float32_and_double_array", Scenario.float32AndDouble(XContentType.SMILE, false));
+        SCENARIOS.put("cbor_float32_and_double_array", Scenario.float32AndDouble(XContentType.CBOR, false));
+        SCENARIOS.put("smile_nested_float32_and_double_array", Scenario.float32AndDouble(XContentType.SMILE, true));
+        SCENARIOS.put("cbor_nested_float32_and_double_array", Scenario.float32AndDouble(XContentType.CBOR, true));
+        // One document whose array the batch path stores inline, because its elements differ in type or it holds an array or an
+        // object. Each number carries its own spelling there.
+        SCENARIOS.put("json_array_of_long_and_double", Scenario.jsonDocs("n", List.of("{\"n\":[1,2.50]}"), List.of("1", "2.50")));
+        SCENARIOS.put(
+            "json_array_of_double_and_string",
+            Scenario.jsonDocs("n", List.of("{\"n\":[2.50,\"3.10\"]}"), List.of("2.50", "3.10"))
+        );
+        SCENARIOS.put("json_array_of_null_and_double", Scenario.jsonDocs("n", List.of("{\"n\":[null,1.0e2]}"), List.of("1.0e2")));
+        SCENARIOS.put("json_nested_array", Scenario.jsonDocs("n", List.of("{\"n\":[[1.5,2.50],[3],[]]}"), List.of("1.5", "2.50", "3")));
+        SCENARIOS.put(
+            "json_object_in_array",
+            Scenario.jsonDocs("o.n", List.of("{\"o\":[{\"n\":7.50},{\"n\":2.5}]}"), List.of("7.50", "2.5"))
+        );
+        SCENARIOS.put(
+            "json_array_in_object_in_array",
+            Scenario.jsonDocs("o.n", List.of("{\"o\":[{\"n\":[0.5,1.0e2]}]}"), List.of("0.5", "1.0e2"))
+        );
+        // Several documents in one bulk request whose values for the field differ in type, so that its column holds a type for each
+        // row. The first document decides what the column starts as, and a later one changes it.
+        SCENARIOS.put(
+            "json_bulk_double_then_string",
+            Scenario.jsonDocs("n", List.of("{\"n\":1.30}", "{\"n\":\"2.50\"}"), List.of("1.30", "2.50"))
+        );
+        SCENARIOS.put(
+            "json_bulk_long_then_doubles",
+            Scenario.jsonDocs("n", List.of("{\"n\":5}", "{\"n\":1.50}", "{\"n\":2e0}"), List.of("5", "1.50", "2e0"))
+        );
+        SCENARIOS.put("json_bulk_double_then_null", Scenario.jsonDocs("n", List.of("{\"n\":1.30}", "{\"n\":null}"), List.of("1.30")));
+        SCENARIOS.put(
+            "json_bulk_double_then_arrays_then_double",
+            Scenario.jsonDocs(
+                "n",
+                List.of("{\"n\":1.190}", "{\"n\":[-7.23,11.17]}", "{\"n\":[14.25,12.40]}", "{\"n\":-3.90}"),
+                List.of("1.190", "-7.23", "11.17", "14.25", "12.40", "-3.90")
+            )
+        );
+        SCENARIOS.put(
+            "json_bulk_arrays_then_double",
+            Scenario.jsonDocs(
+                "n",
+                List.of("{\"n\":[14.25,12.40]}", "{\"n\":[2.5,3.5]}", "{\"n\":1.190}"),
+                List.of("14.25", "12.40", "2.5", "3.5", "1.190")
+            )
+        );
+        SCENARIOS.put(
+            "json_bulk_array_of_doubles_then_array_of_longs",
+            Scenario.jsonDocs("n", List.of("{\"n\":[1.20,1.34]}", "{\"n\":[1,2]}"), List.of("1.20", "1.34", "1", "2"))
+        );
+        SCENARIOS.put(
+            "json_bulk_array_of_doubles_then_array_of_long_and_double",
+            Scenario.jsonDocs("n", List.of("{\"n\":[1.20,1.34]}", "{\"n\":[1,2.50]}"), List.of("1.20", "1.34", "1", "2.50"))
+        );
+        // An array of float32 tokens that arrives at a column which is no longer an array of numbers.
+        SCENARIOS.put("smile_float32_array_after_string", Scenario.float32ArrayAfterString(XContentType.SMILE));
+        SCENARIOS.put("cbor_float32_array_after_string", Scenario.float32ArrayAfterString(XContentType.CBOR));
     }
 
     @ParametersFactory
@@ -199,10 +325,6 @@ public class NumberTokenFidelityIT extends ESIntegTestCase {
                 check == Check.SOURCE
                     && (scenario.contentType() != XContentType.JSON || scenarioName.equals("json_integer_larger_than_a_long"))
             );
-            assumeFalse(
-                "array elements do not carry their spelling yet",
-                check == Check.KEYWORD_TERMS && scenario.expectedTerms().size() > 1
-            );
             settings.put("index.batch_indexing", true);
         }
         if (sourceMode != SourceMode.STORED) {
@@ -213,12 +335,21 @@ public class NumberTokenFidelityIT extends ESIntegTestCase {
             {
               "properties": {
                 "n": { "type": "double", "fields": { "k": { "type": "keyword" } }%s },
-                "f": { "type": "float", "fields": { "k": { "type": "keyword" } }%s }
+                "f": { "type": "float", "fields": { "k": { "type": "keyword" } }%s },
+                "o": { "properties": { "n": { "type": "double", "fields": { "k": { "type": "keyword" } }%s } }%s }
               }
             }
-            """, keep, keep)));
-        prepareIndex(INDEX).setId(scenarioName).setSource(scenario.source(), scenario.contentType()).get();
+            """, keep, keep, keep, keep)));
+        BulkRequestBuilder bulk = client().prepareBulk();
+        for (int i = 0; i < scenario.sources().size(); i++) {
+            bulk.add(new IndexRequest(INDEX).id(docId(i)).source(scenario.sources().get(i), scenario.contentType()));
+        }
+        assertNoFailures(bulk.get());
         refresh(INDEX);
+    }
+
+    private String docId(int doc) {
+        return scenarioName + "-" + doc;
     }
 
     public void test() throws IOException {
@@ -234,13 +365,16 @@ public class NumberTokenFidelityIT extends ESIntegTestCase {
      * the same value ({@code 123.41999816894531}).
      */
     private void assertSourceKeepsTheNumber() throws IOException {
-        BytesReference actual = client().prepareGet(INDEX, scenarioName).get().getSourceAsBytesRef();
-        String expected = switch (sourceMode) {
-            case STORED -> toJson(scenario.source(), scenario.contentType());
-            case SYNTHETIC_KEEP_ALL -> parsedValuesAsJson(scenario.source(), scenario.contentType());
-            case SYNTHETIC -> throw new AssertionError("synthetic source is not expected to keep the spelling");
-        };
-        assertThat(toJson(actual, XContentHelper.xContentType(actual)), equalTo(expected));
+        for (int i = 0; i < scenario.sources().size(); i++) {
+            BytesReference sent = scenario.sources().get(i);
+            BytesReference actual = client().prepareGet(INDEX, docId(i)).get().getSourceAsBytesRef();
+            String expected = switch (sourceMode) {
+                case STORED -> toJson(sent, scenario.contentType());
+                case SYNTHETIC_KEEP_ALL -> parsedValuesAsJson(sent, scenario.contentType());
+                case SYNTHETIC -> throw new AssertionError("synthetic source is not expected to keep the spelling");
+            };
+            assertThat(toJson(actual, XContentHelper.xContentType(actual)), equalTo(expected));
+        }
     }
 
     /** The keyword multi-field should be indexed from the token the client sent, so that is the term it should end up with. */

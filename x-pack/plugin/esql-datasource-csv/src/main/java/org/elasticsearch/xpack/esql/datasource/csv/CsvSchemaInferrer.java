@@ -10,12 +10,9 @@ package org.elasticsearch.xpack.esql.datasource.csv;
 import org.elasticsearch.common.time.DateFormatter;
 import org.elasticsearch.core.Booleans;
 import org.elasticsearch.core.Nullable;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.Nullability;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.DateUtils;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.DeclaredTypeCoercions;
 import org.elasticsearch.xpack.esql.datasources.spi.TemporalInference;
 import org.elasticsearch.xpack.esql.datasources.spi.TypeWidening;
@@ -116,7 +113,7 @@ public class CsvSchemaInferrer {
      *                          (see {@link #TYPE_CANDIDATES}), so an all-digit column stays numeric regardless.
      * @return list of attributes with inferred types
      */
-    static List<Attribute> inferSchema(String[] columnNames, List<String[]> sampleRows, @Nullable DateFormatter datetimeFormatter) {
+    static List<DatasetField> inferSchema(String[] columnNames, List<String[]> sampleRows, @Nullable DateFormatter datetimeFormatter) {
         return inferSchema(columnNames, sampleRows, datetimeFormatter, new boolean[columnNames.length], new ArrayList<>());
     }
 
@@ -124,7 +121,7 @@ public class CsvSchemaInferrer {
      * As above, reporting per column whether the sample held a timestamp the date_nanos rail cannot parse,
      * and reporting every within-sample widen worth surfacing to the user into {@code widenings}.
      */
-    static List<Attribute> inferSchema(
+    static List<DatasetField> inferSchema(
         String[] columnNames,
         List<String[]> sampleRows,
         @Nullable DateFormatter datetimeFormatter,
@@ -199,12 +196,12 @@ public class CsvSchemaInferrer {
             }
         }
 
-        List<Attribute> attributes = new ArrayList<>(numCols);
+        List<DatasetField> attributes = new ArrayList<>(numCols);
         for (int col = 0; col < numCols; col++) {
             String name = columnNames[col].trim();
             DataType type = seenValue[col] ? TYPE_CANDIDATES[candidateIdx[col]] : DataType.KEYWORD;
             type = demoteIfDialectCannotDecode(type, sawUndecodableTemporal[col]);
-            attributes.add(new ReferenceAttribute(Source.EMPTY, null, name, type, Nullability.TRUE, null, false));
+            attributes.add(DatasetField.value(name, type, true));
         }
         return attributes;
     }

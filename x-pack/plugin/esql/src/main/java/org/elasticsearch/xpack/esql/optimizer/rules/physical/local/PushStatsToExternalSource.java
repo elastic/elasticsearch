@@ -16,18 +16,26 @@ import org.elasticsearch.logging.Logger;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeMap;
+import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.FormatReaderRegistry;
+import org.elasticsearch.xpack.esql.datasources.ListingContinuation;
+import org.elasticsearch.xpack.esql.datasources.PagedStatsFoldSpec;
 import org.elasticsearch.xpack.esql.datasources.pushdown.PushdownLiteralConversion;
 import org.elasticsearch.xpack.esql.datasources.pushdown.PushdownPredicates;
 import org.elasticsearch.xpack.esql.datasources.spi.AggregatePushdownSupport;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.FilterPushdownSupport;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
+import org.elasticsearch.xpack.esql.datasources.spi.RangeAwareFormatReader;
+import org.elasticsearch.xpack.esql.datasources.spi.SplitStats;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.AggregateFunction;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.Count;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.Max;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.Min;
 import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
 import org.elasticsearch.xpack.esql.optimizer.LocalPhysicalOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.PhysicalOptimizerRules;
@@ -59,7 +67,9 @@ import java.util.Set;
  * Supports multi-split queries when per-split statistics are available in
  * {@link org.elasticsearch.xpack.esql.datasources.FileSplit#splitStats()}.
  * Statistics are merged across splits (sum row counts, min-of-mins, max-of-maxes).
- * Falls back to normal execution when any split lacks stats.
+ * Falls back to normal execution when a data-column split lacks stats. A partition MISS needs no
+ * stats. A partition MATCH with no stats is scanned on its own; siblings that have stats still fold.
+ * An empty or all-null matched column folds {@code MIN}/{@code MAX} as null.
  * <p>
  * Mixed MATCH + AMBIGUOUS splits in {@link AggregatorMode#INITIAL} keep the aggregate and scan
  * only AMBIGUOUS splits; MATCH stats become one extra INITIAL page into the existing gather sink
@@ -67,21 +77,34 @@ import java.util.Set;
  * and a non-exhausted listing continuation refuse this fold. A {@code LimitExec} between the
  * aggregate and the source already fails {@link ExternalSourceAggregatePushdown#extractExternalSource}.
  * <p>
+ * A filter subtree that only references partition columns is decided per split from
+ * {@link org.elasticsearch.xpack.esql.datasources.FileSplit#partitionValues()}: MISS drops the split,
+ * MATCH is treated as TRUE and the rest of the filter is classified as usual. A partition value of
+ * null ({@code __HIVE_DEFAULT_PARTITION__}) makes a comparison UNKNOWN, which WHERE drops, so that
+ * split is a MISS. A function of a partition column this matcher cannot decide leaves the split
+ * AMBIGUOUS and the query scans it. {@code MIN}/{@code MAX}/{@code COUNT} of a partition column stay
+ * unresolved here; {@link PartitionAggregateFold} runs first and takes the shapes it can answer.
+ * <p>
  * Substitution from metadata statistics is skipped when scan-only predicates remain after
- * {@link PushFiltersToSource}. The gate is {@code filterCondition == null} (no remaining
- * {@code FilterExec} to classify — typical of a pure {@link FilterPushdownSupport.Pushability#YES}
- * push), any pushed expression that is not explicitly
- * {@link FilterPushdownSupport.Pushability#RECHECK} (YES conjuncts are dropped from the remainder;
- * {@link FilterPushdownSupport.Pushability#NO} / an un-overridden SPI default gives no coverage
- * guarantee), or any pushed expression absent from {@code rewrite(filterCondition)}. When every
- * pushed expression is RECHECK, covered by the rewritten remainder, and a {@code FilterExec}
- * remains, this rule classifies that filter against split stats — including matching-type
- * comparisons and converted mixed date/numeric leaves (pushed rewritten, remainder original).
+ * {@link PushFiltersToSource}. The gate is opaque {@code pushedFilter} without
+ * {@code pushedExpressions}, any pushed expression that is {@link FilterPushdownSupport.Pushability#NO},
+ * or any {@link FilterPushdownSupport.Pushability#RECHECK} pushed expression absent from
+ * {@code rewrite(filterCondition)} (or when {@code filterCondition == null} with any
+ * {@code RECHECK} push). {@link FilterPushdownSupport.Pushability#YES} pushed expressions are
+ * dropped from {@code FilterExec} by {@link PushFiltersToSource}; when they are absent from
+ * {@code rewrite(filterCondition)}, this rule combines them with {@code filterCondition} via
+ * {@code AND} so {@link SplitFilterClassifier} classifies the full effective filter against split
+ * stats.
  * <p>
  * Note: MIN/MAX pushdown uses values from file metadata. Temporal columns (DATE/TIMESTAMP/INT96)
  * are decoded to ESQL's epoch-millisecond representation at stat-publication time by the format
  * reader (see {@code ParquetColumnDecoding#decodeTemporalStat}), so the pushed values already match
  * the scan path.
+ * <p>
+ * {@link PartitionAggregateFold} answers MIN/MAX/COUNT_DISTINCT of a partition column (with
+ * {@code COUNT(*)} next to them), and {@code COUNT(*) BY} partition columns, from the listing values
+ * and footer row counts. When nothing folds it still drops the MISS splits. That fold does not use
+ * column statistics, so it is not gated on {@code canPushAggregates}.
  */
 public class PushStatsToExternalSource extends PhysicalOptimizerRules.ParameterizedOptimizerRule<
     AggregateExec,
@@ -91,7 +114,7 @@ public class PushStatsToExternalSource extends PhysicalOptimizerRules.Parameteri
 
     @Override
     protected PhysicalPlan rule(AggregateExec aggregateExec, LocalPhysicalOptimizerContext ctx) {
-        ExternalSourceAggregatePushdown.ExternalSourceInfo info = ExternalSourceAggregatePushdown.extractExternalSource(
+        ExternalSourceAggregatePushdown.ExternalSourceInfo info = ExternalSourceAggregatePushdown.extractExternalSourceForStats(
             aggregateExec.child()
         );
         if (info == null) {
@@ -120,10 +143,6 @@ public class PushStatsToExternalSource extends PhysicalOptimizerRules.Parameteri
             return aggregateExec;
         }
 
-        if (aggregateExec.groupings().isEmpty() == false) {
-            return aggregateExec;
-        }
-
         // Footer COUNT is the whole split. A source LIMIT would make MATCH rowCount over-count.
         // LimitExec between STATS and the source already fails extractExternalSource (null above);
         // the live gate is a LIMIT pushed by PushLimitToExternalSource.
@@ -131,10 +150,16 @@ public class PushStatsToExternalSource extends PhysicalOptimizerRules.Parameteri
             return aggregateExec;
         }
 
-        // Stats describe the splits currently on the plan. A ListingContinuation means later pages
-        // exist, so folding now would answer COUNT/MIN/MAX from page 1 only.
-        if (externalExec.listingContinuation() != null) {
+        // Stats describe the splits currently on the plan. A dynamic split source means later pages
+        // arrive remotely from the coordinator broker, so folding on page 1 splits would under-count.
+        if (ctx.external().hasDynamicSplitSource()) {
             return aggregateExec;
+        }
+        // A ListingContinuation means later pages exist locally, so folding at plan time would answer
+        // COUNT/MIN/MAX from page 1 only. Instead, stamp eligibility for runtime footer-stats folding
+        // in ExternalSliceQueue when strictly unfiltered ungrouped COUNT/MIN/MAX qualifies.
+        if (externalExec.listingContinuation() != null) {
+            return stampPagedStatsFoldIfEligible(aggregateExec, externalExec, aliasReplacedBy, filterCondition, mode, formatReader);
         }
 
         // Per-aggregate WHERE (COUNT(*) WHERE x) is not the query FilterExec. MATCH of a covering
@@ -146,10 +171,31 @@ public class PushStatsToExternalSource extends PhysicalOptimizerRules.Parameteri
             }
         }
 
-        // Row counts describe whole splits before scan-time predicates. Bail unless every pushed
-        // expression is RECHECK and a FilterExec remains to classify; otherwise fold would ignore
-        // scan-only conjuncts.
-        if (hasScanOnlyPushedPredicates(externalExec, filterCondition, formatReader)) {
+        // Grouped stats fold only as a PartitionAggregateFold shape. Returning before the scan-only
+        // check keeps every other grouped query from logging once per data node.
+        if (aggregateExec.groupings().isEmpty() == false
+            && PartitionAggregateFold.owns(aggregateExec, externalExec, aliasReplacedBy) == false) {
+            return aggregateExec;
+        }
+
+        Expression resolvedFilter = filterCondition;
+        if (resolvedFilter != null && aliasReplacedBy.isEmpty() == false) {
+            resolvedFilter = resolvedFilter.transformDown(ReferenceAttribute.class, r -> aliasReplacedBy.resolve(r, r));
+        }
+
+        // Computed aliases have no footer statistics, even when they share a name with a source column.
+        // After resolving identity aliases, require every reference in FilterExec to belong to the source
+        // by attribute id. (Extra YES conjuncts from pushedExpressions already belong to the source and
+        // may have been pruned from externalExec.outputSet() when FilterExec was dropped.)
+        if (resolvedFilter != null && externalExec.outputSet().containsAll(resolvedFilter.references()) == false) {
+            return aggregateExec;
+        }
+
+        // Row counts describe whole splits before scan-time predicates. Bail unless every RECHECK
+        // pushed expression is covered by FilterExec (and no NO/opaque predicates exist). Extra YES
+        // conjuncts dropped from FilterExec are combined with FilterExec for classification.
+        List<Expression> extraYesPushed = resolveExtraYesPushedPredicates(externalExec, resolvedFilter, formatReader);
+        if (extraYesPushed == null) {
             logger.info(
                 () -> Strings.format(
                     "PushStatsToExternalSource: skipping stats substitution (source has scan-only pushed predicates)"
@@ -162,39 +208,54 @@ public class PushStatsToExternalSource extends PhysicalOptimizerRules.Parameteri
             return aggregateExec;
         }
 
-        Expression filterForClassification = filterCondition;
-        if (filterCondition != null && aliasReplacedBy.isEmpty() == false) {
-            filterForClassification = filterCondition.transformDown(ReferenceAttribute.class, r -> aliasReplacedBy.resolve(r, r));
+        Expression filterForClassification = resolvedFilter;
+        if (extraYesPushed.isEmpty() == false) {
+            List<Expression> parts = new ArrayList<>(1 + extraYesPushed.size());
+            if (resolvedFilter != null) {
+                parts.add(resolvedFilter);
+            }
+            parts.addAll(extraYesPushed);
+            filterForClassification = Predicates.combineAnd(parts);
         }
 
-        // Computed aliases have no footer statistics, even when they share a name with a source column.
-        // After resolving identity aliases, require every reference to belong to the source by attribute id.
-        if (filterForClassification != null && externalExec.outputSet().containsAll(filterForClassification.references()) == false) {
+        // A footer statistic never describes an engine-materialised column (MetadataAttribute or
+        // VirtualAttribute). The scan path evaluates those against VirtualColumnIterator.
+        if (filterForClassification != null && referencesVirtualColumn(filterForClassification)) {
             return aggregateExec;
         }
 
-        // SplitFilterClassifier reasons from file-level stats and treats columns physically absent from
-        // the file as "all null" (columnNullCount == rowCount). Partition columns live in the directory
-        // path, not the payload, so they are absent from every file's stats and would misclassify
-        // IS NULL / IS NOT NULL on a partition column as MATCH/MISS for every split. A footer statistic
-        // also never describes an engine-materialised column (MetadataAttribute or VirtualAttribute),
-        // so those conjuncts take the same bail. The scan path evaluates them against the
-        // VirtualColumnIterator's constant or per-row block.
+        // Partition MIN/MAX/COUNT_DISTINCT (with COUNT(*) next to them) and COUNT(*) BY read the listing
+        // values and footer row counts. This runs before the ungrouped footer fold, which safe-misses
+        // partition columns.
+        PhysicalPlan partitionFold = PartitionAggregateFold.tryFold(
+            aggregateExec,
+            externalExec,
+            filterForClassification,
+            implicitNullsForAbsentColumn,
+            aliasReplacedBy
+        );
+        if (partitionFold != null) {
+            return partitionFold;
+        }
+
+        if (aggregateExec.groupings().isEmpty() == false) {
+            return aggregateExec;
+        }
+
+        // Partition columns are not in the payload, but their value is constant per file and is classified
+        // from the split inside resolveFilteredStats -- feeding them to SplitFilterClassifier would treat
+        // an absent column as all-null.
         // Read the partition set from serialized sourceMetadata (not the coordinator-only fileList): on a data node
         // externalExec.fileList() is UNRESOLVED, so COUNT(partition_col) would otherwise fold to 0 there.
         Set<String> pathDerivedColumns = externalExec.partitionColumnNames();
-        if (filterForClassification != null
-            && (referencesAnyColumn(filterForClassification, pathDerivedColumns) || referencesVirtualColumn(filterForClassification))) {
-            return aggregateExec;
-        }
-
         ExternalSourceAggregatePushdown.FilteredStats filteredStats = null;
-        org.elasticsearch.xpack.esql.datasources.spi.SplitStats stats;
+        SplitStats stats;
         if (filterForClassification != null) {
             filteredStats = ExternalSourceAggregatePushdown.resolveFilteredStats(
                 externalExec,
                 filterForClassification,
-                implicitNullsForAbsentColumn
+                implicitNullsForAbsentColumn,
+                pathDerivedColumns
             );
             if (filteredStats == null) {
                 return aggregateExec;
@@ -207,23 +268,24 @@ public class PushStatsToExternalSource extends PhysicalOptimizerRules.Parameteri
             return aggregateExec;
         }
         boolean hybrid = filteredStats != null && filteredStats.mixed();
+        // Partition MISS splits are not in the ambiguous list. Drop them even when nothing folded:
+        // no MATCH page, or SINGLE mode which cannot take an INITIAL match page.
+        if (filteredStats != null && filteredStats.scanAmbiguousOnly()) {
+            return restrictSplits(aggregateExec, filteredStats.ambiguous());
+        }
         if (hybrid && mode != AggregatorMode.INITIAL) {
+            if (filteredStats.partitionScoped()) {
+                List<ExternalSplit> keep = new ArrayList<>(filteredStats.matchedSplits().size() + filteredStats.ambiguous().size());
+                keep.addAll(filteredStats.matchedSplits());
+                keep.addAll(filteredStats.ambiguous());
+                return restrictSplits(aggregateExec, keep);
+            }
             return aggregateExec;
         }
         List<? extends NamedExpression> aggregates = aggregateExec.aggregates();
-
-        // Resolve each aggregate's alias children back to the source columns once (identity for the direct
-        // ExternalSourceExec shape), so both the format type-gate below and the value loop see the true columns.
-        List<Expression> resolvedAggExprs = new ArrayList<>(aggregates.size());
-        for (NamedExpression agg : aggregates) {
-            if (agg instanceof Alias == false) {
-                return aggregateExec;
-            }
-            Expression aggExpr = ((Alias) agg).child();
-            if (aliasReplacedBy.isEmpty() == false) {
-                aggExpr = aggExpr.transformDown(ReferenceAttribute.class, r -> aliasReplacedBy.resolve(r, r));
-            }
-            resolvedAggExprs.add(aggExpr);
+        List<Expression> resolvedAggExprs = resolveAliasedAggregates(aggregates, aliasReplacedBy);
+        if (resolvedAggExprs == null) {
+            return aggregateExec;
         }
 
         // Consult the format's declared aggregate pushability before touching stats — each pushdown path (this
@@ -240,14 +302,21 @@ public class PushStatsToExternalSource extends PhysicalOptimizerRules.Parameteri
         List<Object> values = new ArrayList<>(aggregates.size());
         List<DataType> dataTypes = new ArrayList<>(aggregates.size());
 
+        AttributeSet sourceOutput = externalExec.outputSet();
         for (Expression aggExpr : resolvedAggExprs) {
+            // resolveFromStats looks columns up by name. A computed alias can reuse a source name
+            // (EVAL age = COALESCE(age, 0)); identity-alias resolution does not rewrite it.
+            if (referencesOutsideSource(aggExpr, sourceOutput)) {
+                return aggregateExec;
+            }
             Object value = ExternalSourceAggregatePushdown.resolveFromStats(
                 aggExpr,
                 stats,
                 implicitNullsForAbsentColumn,
                 pathDerivedColumns
             );
-            if (value == null) {
+            if (value == null
+                && ExternalSourceAggregatePushdown.noValuesExtremum(aggExpr, stats, pathDerivedColumns, sourceOutput) == false) {
                 return aggregateExec;
             }
             values.add(value);
@@ -278,63 +347,175 @@ public class PushStatsToExternalSource extends PhysicalOptimizerRules.Parameteri
         return new LocalSourceExec(aggregateExec.source(), outputAttrs, LocalSupplier.of(new Page(blocks)));
     }
 
-    /**
-     * {@code true} when footer stats must not answer the aggregate because the reader still applies
-     * predicates that {@code filterCondition} does not cover.
-     * <ul>
-     *   <li>No push → {@code false}.</li>
-     *   <li>Push with {@code filterCondition == null} (no remaining {@code FilterExec}) → {@code true}.</li>
-     *   <li>Opaque {@code pushedFilter} without {@code pushedExpressions} → {@code true}.</li>
-     *   <li>Any pushed expression is not {@link FilterPushdownSupport.Pushability#RECHECK} →
-     *       {@code true}. Require RECHECK explicitly: YES is dropped from the remainder;
-     *       {@link FilterPushdownSupport.Pushability#NO} or an un-overridden {@code canPush} default
-     *       gives no guarantee that {@code FilterExec} still holds the conjunct.</li>
-     *   <li>Any pushed expression is absent from {@code rewrite(filterCondition)} (after
-     *       {@link Predicates#splitAnd}) → {@code true}. Parquet/ORC keep RECHECK remainders as
-     *       originals while pushing rewritten forms; rewriting the remainder must recover each
-     *       pushed conjunct. Opaque {@code pushedFilter} is not inspected when expressions are
-     *       present — it is assumed to be the translation of that list.</li>
-     *   <li>Every pushed expression is RECHECK, covered by the rewritten remainder, and
-     *       {@code FilterExec} remains → {@code false}.</li>
-     * </ul>
-     */
-    static boolean hasScanOnlyPushedPredicates(ExternalSourceExec externalExec, Expression filterCondition, FormatReader formatReader) {
-        boolean hasPushedExpressions = externalExec.pushedExpressions().isEmpty() == false;
-        boolean hasPushedFilter = externalExec.pushedFilter() != null;
-        if (hasPushedExpressions == false && hasPushedFilter == false) {
-            return false;
-        }
-        if (filterCondition == null) {
-            return true;
-        }
-        if (hasPushedExpressions == false) {
-            // Opaque pushedFilter alone: cannot prove RECHECK coverage.
-            return true;
-        }
-        FilterPushdownSupport support = formatReader.filterPushdownSupport();
-        if (support == null) {
-            return true;
-        }
-        // Rewrite once: mixed originals in FilterExec become the column-typed forms stored in pushedExpressions.
-        List<Expression> coveredByFilter = Predicates.splitAnd(PushdownLiteralConversion.rewrite(filterCondition));
-        for (Expression pushed : externalExec.pushedExpressions()) {
-            // Require RECHECK explicitly. NO or an un-overridden default canPush gives no guarantee
-            // that FilterExec still holds the conjunct.
-            if (support.canPush(pushed) != FilterPushdownSupport.Pushability.RECHECK) {
-                return true;
+    private static List<Expression> resolveAliasedAggregates(
+        List<? extends NamedExpression> aggregates,
+        AttributeMap<Attribute> aliasReplacedBy
+    ) {
+        List<Expression> resolved = new ArrayList<>(aggregates.size());
+        for (NamedExpression agg : aggregates) {
+            if (agg instanceof Alias == false) {
+                return null;
             }
-            if (coveredByFilter.contains(pushed) == false) {
+            Expression aggExpr = ((Alias) agg).child();
+            if (aliasReplacedBy.isEmpty() == false) {
+                aggExpr = aggExpr.transformDown(ReferenceAttribute.class, r -> aliasReplacedBy.resolve(r, r));
+            }
+            resolved.add(aggExpr);
+        }
+        return resolved;
+    }
+
+    /**
+     * Stamps {@link PagedStatsFoldSpec} on {@link ListingContinuation} when an ungrouped unfiltered
+     * {@code COUNT}/{@code MIN}/{@code MAX} over a footer-capable paged continuation is eligible for
+     * runtime folding in {@code ExternalSliceQueue}.
+     */
+    private static PhysicalPlan stampPagedStatsFoldIfEligible(
+        AggregateExec aggregateExec,
+        ExternalSourceExec externalExec,
+        AttributeMap<Attribute> aliasReplacedBy,
+        Expression filterCondition,
+        AggregatorMode mode,
+        FormatReader formatReader
+    ) {
+        ListingContinuation continuation = externalExec.listingContinuation();
+        if (continuation == null
+            || continuation.pagedStatsFoldSpec() != null
+            || formatReader instanceof RangeAwareFormatReader == false
+            || mode != AggregatorMode.INITIAL
+            || filterCondition != null
+            || aggregateExec.groupings().isEmpty() == false
+            || externalExec.pushedExpressions().isEmpty() == false
+            || externalExec.pushedFilter() != null) {
+            return aggregateExec;
+        }
+        List<? extends NamedExpression> aggregates = aggregateExec.aggregates();
+        if (aggregates.isEmpty()) {
+            return aggregateExec;
+        }
+        List<Expression> resolvedAggExprs = resolveAliasedAggregates(aggregates, aliasReplacedBy);
+        if (resolvedAggExprs == null) {
+            return aggregateExec;
+        }
+        Set<String> pathDerivedColumns = externalExec.partitionColumnNames();
+        AttributeSet sourceOutput = externalExec.outputSet();
+        List<DataType> dataTypes = new ArrayList<>(resolvedAggExprs.size());
+        for (Expression aggExpr : resolvedAggExprs) {
+            if (aggExpr instanceof AggregateFunction af && af.hasFilter()) {
+                return aggregateExec;
+            }
+            boolean supportedKind = (aggExpr instanceof Count c && c.parameters().isEmpty())
+                || (aggExpr instanceof Min min && min.field() instanceof Attribute)
+                || (aggExpr instanceof Max max && max.field() instanceof Attribute);
+            if (supportedKind == false
+                || referencesOutsideSource(aggExpr, sourceOutput)
+                || referencesVirtualColumn(aggExpr)
+                || referencesAnyColumn(aggExpr, pathDerivedColumns)) {
+                return aggregateExec;
+            }
+            dataTypes.add(((AggregateFunction) aggExpr).dataType());
+        }
+        if (formatReader.aggregatePushdownSupport()
+            .canPushAggregates(resolvedAggExprs, List.of()) != AggregatePushdownSupport.Pushability.YES) {
+            return aggregateExec;
+        }
+        PagedStatsFoldSpec spec = new PagedStatsFoldSpec(
+            resolvedAggExprs,
+            dataTypes,
+            formatReader.aggregatePushdownSupport().appliesImplicitNullsForAbsentColumn(),
+            pathDerivedColumns,
+            sourceOutput
+        );
+        PhysicalPlan newChild = aggregateExec.child()
+            .transformUp(ExternalSourceExec.class, e -> e.withListingContinuation(continuation.withPagedStatsFoldSpec(spec)));
+        return aggregateExec.replaceChild(newChild);
+    }
+
+    private static boolean referencesAnyColumn(Expression expr, Set<String> columnNames) {
+        for (Attribute ref : expr.references()) {
+            if (columnNames.contains(ref.name())) {
                 return true;
             }
         }
         return false;
     }
 
-    private static boolean referencesAnyColumn(Expression expr, Set<String> columnNames) {
-        if (columnNames.isEmpty()) {
-            return false;
+    /** True when {@code expr} mentions an attribute that is not a column of the external source. */
+    private static boolean referencesOutsideSource(Expression expr, AttributeSet sourceOutput) {
+        for (Attribute attribute : expr.references()) {
+            if (sourceOutput.contains(attribute) == false) {
+                return true;
+            }
         }
-        return expr.references().stream().anyMatch(a -> columnNames.contains(a.name()));
+        return false;
+    }
+
+    /** Keep the aggregate and the filter; read only {@code splits}. */
+    static PhysicalPlan restrictSplits(AggregateExec aggregateExec, List<ExternalSplit> splits) {
+        PhysicalPlan newChild = aggregateExec.child().transformUp(ExternalSourceExec.class, e -> e.withSplits(splits));
+        return aggregateExec.replaceChild(newChild);
+    }
+
+    /**
+     * Resolves {@link FilterPushdownSupport.Pushability#YES} pushed expressions that were dropped
+     * from {@code FilterExec} and must be combined with {@code filterCondition} for split-stats
+     * classification, or returns {@code null} when footer stats must not answer the aggregate
+     * because the reader still applies scan-only predicates that cannot be classified safely.
+     * <ul>
+     *   <li>No push → empty list.</li>
+     *   <li>Opaque {@code pushedFilter} without {@code pushedExpressions} → {@code null}.</li>
+     *   <li>Any pushed expression with {@link FilterPushdownSupport.Pushability#NO} →
+     *       {@code null}.</li>
+     *   <li>Any {@link FilterPushdownSupport.Pushability#RECHECK} pushed expression absent from
+     *       {@code rewrite(filterCondition)} (including when {@code filterCondition == null}) →
+     *       {@code null}.</li>
+     *   <li>{@link FilterPushdownSupport.Pushability#YES} pushed expressions not already covered
+     *       by {@code rewrite(filterCondition)} (e.g. {@code castConjuncts} stay in
+     *       {@code FilterExec}) → returned to be AND-ed into the classification filter.</li>
+     * </ul>
+     */
+    static List<Expression> resolveExtraYesPushedPredicates(
+        ExternalSourceExec externalExec,
+        Expression filterCondition,
+        FormatReader formatReader
+    ) {
+        boolean hasPushedExpressions = externalExec.pushedExpressions().isEmpty() == false;
+        boolean hasPushedFilter = externalExec.pushedFilter() != null;
+        if (hasPushedExpressions == false && hasPushedFilter == false) {
+            return List.of();
+        }
+        if (hasPushedExpressions == false) {
+            // Opaque pushedFilter alone: cannot prove coverage.
+            return null;
+        }
+        FilterPushdownSupport baseSupport = formatReader.filterPushdownSupport();
+        FilterPushdownSupport support = baseSupport != null
+            ? baseSupport.withMultivaluedColumns(externalExec.multivaluedColumnNames())
+            : null;
+        if (support == null) {
+            return null;
+        }
+        // Rewrite once: mixed originals in FilterExec become the column-typed forms stored in pushedExpressions.
+        List<Expression> coveredByFilter = filterCondition == null
+            ? List.of()
+            : Predicates.splitAnd(PushdownLiteralConversion.rewrite(filterCondition));
+        List<Expression> extraYes = new ArrayList<>();
+        for (Expression pushed : externalExec.pushedExpressions()) {
+            FilterPushdownSupport.Pushability pushability = support.canPush(pushed);
+            if (pushability == FilterPushdownSupport.Pushability.RECHECK) {
+                if (coveredByFilter.contains(pushed) == false) {
+                    return null;
+                }
+            } else if (pushability == FilterPushdownSupport.Pushability.YES) {
+                if (coveredByFilter.contains(pushed) == false) {
+                    extraYes.add(pushed);
+                }
+            } else {
+                // NO or an un-overridden default canPush gives no coverage guarantee.
+                return null;
+            }
+        }
+        return extraYes;
     }
 
     private static boolean referencesVirtualColumn(Expression expr) {

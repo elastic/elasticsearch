@@ -336,7 +336,7 @@ public class StatelessSnapshotResiliencyTests extends SnapshotResiliencyTests {
             .build();
     }
 
-    static class StatelessNodes extends TestClusterNodes {
+    class StatelessNodes extends TestClusterNodes {
 
         StatelessNodes(
             int masterNodes,
@@ -406,6 +406,7 @@ public class StatelessSnapshotResiliencyTests extends SnapshotResiliencyTests {
         @Override
         protected Set<Setting<?>> clusterSettings() {
             final var res = new HashSet<>(ClusterSettings.BUILT_IN_CLUSTER_SETTINGS);
+            res.add(StatelessCommitCleaner.DELETED_INDEX_BLOB_DELETION_DELAY_SETTING);
             res.add(SearchCommitPrefetcherDynamicSettings.PREFETCH_COMMITS_UPON_NOTIFICATIONS_ENABLED_SETTING);
             res.add(SearchCommitPrefetcherDynamicSettings.PREFETCH_SEARCH_IDLE_TIME_SETTING);
             res.add(SearchCommitPrefetcherDynamicSettings.PREFETCH_METRICS_ENABLED_SETTING);
@@ -413,7 +414,9 @@ public class StatelessSnapshotResiliencyTests extends SnapshotResiliencyTests {
             res.add(SearchCommitPrefetcher.PREFETCH_NON_UPLOADED_COMMITS_SETTING);
             res.add(SearchCommitPrefetcher.PREFETCH_REQUEST_SIZE_LIMIT_INDEX_NODE_SETTING);
             res.add(SearchCommitPrefetcher.FORCE_PREFETCH_SETTING);
+            res.add(SearchCommitPrefetcherDynamicSettings.FORCE_PREFETCH_MERGE_BLOBS_SETTING);
             res.add(SharedBlobCacheWarmingService.PREWARMING_RANGE_MINIMIZATION_STEP);
+            res.add(SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_OPEN_ENGINE_DURING_WARMING_ENABLED_SETTING);
             res.add(SharedBlobCacheWarmingService.UPLOAD_PREWARM_MAX_SIZE_SETTING);
             res.add(SharedBlobCacheWarmingService.WARM_BYTE_RANGE_THROTTLE_RATIO_SETTING);
             res.add(SharedBlobCacheWarmingService.WARM_BYTE_RANGE_PER_FILE_CONCURRENCY_SETTING);
@@ -509,13 +512,9 @@ public class StatelessSnapshotResiliencyTests extends SnapshotResiliencyTests {
             }
 
             @Override
-            protected boolean maybeExecuteTransportRunnable(Runnable runnable) {
-                // Inline execution for search node fetching data from index node
-                if (runnable.toString().contains("[" + TransportGetVirtualBatchedCompoundCommitChunkAction.NAME + "[p]]")) {
-                    runnable.run();
-                    return true;
-                }
-                return false;
+            protected boolean shouldExecuteTransportRunnableInline(Runnable runnable) {
+                // Search→index VBCC chunk fetch can sit under a blocking wait; schedule on the DTQ would deadlock.
+                return runnable.toString().contains("[" + TransportGetVirtualBatchedCompoundCommitChunkAction.NAME + "[p]]");
             }
 
             @Override
@@ -623,7 +622,8 @@ public class StatelessSnapshotResiliencyTests extends SnapshotResiliencyTests {
                         searchService,
                         new PITRelocationService(),
                         new StatelessComponents(mock(TranslogReplicator.class), testStatelessPlugin.objectStoreService),
-                        new PitRelocationMetrics(MeterRegistry.NOOP)
+                        new PitRelocationMetrics(MeterRegistry.NOOP),
+                        testStatelessPlugin.cacheWarmingService
                     ),
                     TransportShardRefreshAction.TYPE,
                     new TransportShardRefreshAction(
@@ -678,7 +678,6 @@ public class StatelessSnapshotResiliencyTests extends SnapshotResiliencyTests {
                     EmptyClusterInfoService.INSTANCE,
                     snapshotsInfoService,
                     new StatelessShardRoutingRoleStrategy(),
-                    MeterRegistry.NOOP,
                     clusterSettings
                 );
                 allocationService.setExistingShardsAllocators(
@@ -922,6 +921,7 @@ public class StatelessSnapshotResiliencyTests extends SnapshotResiliencyTests {
                     StatelessCompoundCommit commit,
                     BlobStoreCacheDirectory directory,
                     boolean preWarmForIdLookup,
+                    BooleanSupplier recoveryCancelled,
                     ActionListener<Void> listener
                 ) {
                     listener.onResponse(null);
@@ -934,6 +934,7 @@ public class StatelessSnapshotResiliencyTests extends SnapshotResiliencyTests {
                     BlobStoreCacheDirectory directory,
                     WarmingRatioProvider warmingRatioProvider,
                     @Nullable Map<BccBlob, WarmTarget> endTargetsToWarm,
+                    BooleanSupplier recoveryCancelled,
                     ActionListener<Void> listener
                 ) {
                     listener.onResponse(null);
@@ -964,7 +965,7 @@ public class StatelessSnapshotResiliencyTests extends SnapshotResiliencyTests {
                 clusterService,
                 services.indicesService(),
                 client,
-                new StatelessCommitCleaner(consistencyService, threadPool, objectStoreService),
+                new StatelessCommitCleaner(consistencyService, threadPool, objectStoreService, clusterService.getClusterSettings()),
                 cacheService,
                 cacheWarmingService,
                 TelemetryProvider.NOOP
@@ -1253,7 +1254,7 @@ public class StatelessSnapshotResiliencyTests extends SnapshotResiliencyTests {
                         cacheWarmingService,
                         new RefreshManagerService.Noop(),
                         reshardIndexService,
-                        statelessCommitService.getCommitBCCResolverForShard(newConfig.getShardId()),
+                        statelessCommitService.getCommitBlobsDependenciesResolverForShard(newConfig.getShardId()),
                         DocumentParsingProvider.EMPTY_INSTANCE,
                         new IndexEngine.EngineMetrics(TranslogRecoveryMetrics.NOOP, MergeMetrics.NOOP, HollowShardsMetrics.NOOP),
                         new IndexEngineDynamicSettings(

@@ -250,7 +250,7 @@ public class MapperUtils {
         }
 
         if (p instanceof NestedExpand expand) {
-            return new NestedExpandExec(expand.source(), child, expand.path(), expand.expanded(), expand.paths());
+            return new NestedExpandExec(expand.source(), child, expand.path(), expand.expanded(), expand.paths(), null);
         }
 
         if (p instanceof Fetch fetch) {
@@ -469,7 +469,8 @@ public class MapperUtils {
     static PhysicalPlan mapHashJoinUnprojected(HashJoin hashJoin, PhysicalPlan left, LocalSourceExec right) {
         ReferenceAttribute marker = Mapper.newJoinMarker(hashJoin.source());
         List<Attribute> addedFields = new ArrayList<>(hashJoin.addedFields());
-        addedFields.add(marker);
+        // The lookup operator appends the match position before the column loaders append the build values.
+        addedFields.addFirst(marker);
         PhysicalPlan join = new HashJoinExec(
             hashJoin.source(),
             left,

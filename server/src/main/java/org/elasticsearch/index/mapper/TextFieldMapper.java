@@ -59,6 +59,7 @@ import org.apache.lucene.util.FixedBitSet;
 import org.apache.lucene.util.IOFunction;
 import org.apache.lucene.util.automaton.Automata;
 import org.apache.lucene.util.automaton.Automaton;
+import org.apache.lucene.util.automaton.CompiledAutomaton;
 import org.apache.lucene.util.automaton.Operations;
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.columnar.string.DictionaryPolicy;
@@ -807,16 +808,31 @@ public final class TextFieldMapper extends FieldMapper {
             if (getTextSearchInfo().hasPositions() == false) {
                 throw new IllegalArgumentException("Cannot create intervals over a field [" + name() + "] without indexed positions");
             }
-            if (term.length > maxChars) {
-                return Intervals.prefix(term);
+            // similar to how the prefix subfield is built, count characters (code points)
+            String prefix = term.utf8ToString();
+            int length = prefix.codePointCount(0, prefix.length());
+            int maxExpansions = IndexSearcher.getMaxClauseCount();
+            if (length > maxChars) {
+                return Intervals.prefix(term, maxExpansions);
             }
-            if (term.length >= minChars) {
+            if (length >= minChars) {
                 return Intervals.fixField(name(), Intervals.term(term));
             }
-            String wildcardTerm = term.utf8ToString() + "?".repeat(Math.max(0, minChars - term.length));
+            // escape wildcard characters to match the prefix literally
+            String escaped = prefix.replaceAll("[*?\\\\]", "\\\\$0");
+            // tokens of at least min_chars, by their min_chars long prefix in the prefix subfield
+            int missing = minChars - length;
+            String wildcardTerm = escaped + "?".repeat(missing);
+            IntervalsSource indexedPrefixes = Intervals.fixField(name(), Intervals.wildcard(new BytesRef(wildcardTerm), maxExpansions));
+            if (missing == 1) {
+                return Intervals.or(indexedPrefixes, Intervals.term(term));
+            }
+            // Match all shorter tokens in a single clause on the parent field.
+            Automaton suffix = Operations.repeat(Automata.makeAnyChar(), 0, missing - 1);
+            Automaton shortTokens = Operations.concatenate(List.of(Automata.makeString(prefix), suffix));
             return Intervals.or(
-                Intervals.fixField(name(), Intervals.wildcard(new BytesRef(wildcardTerm), IndexSearcher.getMaxClauseCount())),
-                Intervals.term(term)
+                indexedPrefixes,
+                Intervals.multiterm(new CompiledAutomaton(shortTokens, true, false), maxExpansions, prefix + "*")
             );
         }
 
@@ -1130,7 +1146,7 @@ public final class TextFieldMapper extends FieldMapper {
 
             List<BytesRef> bytesRefs = values.stream().map(this::indexedValueForSearch).toList();
             if (usesBinaryDocValues) {
-                return binaryQueries().terms(name(), bytesRefs);
+                return chargeTermsQuery(binaryQueries().terms(name(), bytesRefs), context);
             } else {
                 return SortedSetDocValuesField.newSlowSetQuery(name(), bytesRefs);
             }
@@ -1162,7 +1178,7 @@ public final class TextFieldMapper extends FieldMapper {
             }
             failIfNotIndexedNorDocValuesFallback(context);
             if (usesBinaryDocValues) {
-                return binaryQueries().prefix(name(), value, caseInsensitive);
+                return chargePrefixQuery(binaryQueries().prefix(name(), value, caseInsensitive), context);
             }
             if (caseInsensitive == false) {
                 return new PrefixQuery(new Term(name(), value), MultiTermQuery.DOC_VALUES_REWRITE);
@@ -2059,15 +2075,6 @@ public final class TextFieldMapper extends FieldMapper {
     @Override
     public boolean storesArrayValuesInOrder() {
         return fieldType().usesArrayOrderBinaryDocValues() || fieldType().usesColumnarPayload();
-    }
-
-    @Override
-    public void recordEmptyArrayInOrder(LuceneDocument doc) {
-        if (fieldType().usesColumnarPayload()) {
-            ColumnarBinaryDocValuesField.recordEmptyArray(doc, fieldType().name(), payloadTypeWhenValueless);
-        } else {
-            super.recordEmptyArrayInOrder(doc);
-        }
     }
 
     @Override

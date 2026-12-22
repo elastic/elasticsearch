@@ -27,7 +27,8 @@ import java.net.InetAddress;
  * Otherwise, it behaves just like the {@link InetAddressPoint} field.
  */
 class ESInetAddressPoint extends Field {
-    private static final FieldType TYPE;
+    /** The frozen points type, shared with the columnar batch path so both emit identical {@link FieldType}s. */
+    static final FieldType TYPE;
 
     static {
         TYPE = new FieldType();

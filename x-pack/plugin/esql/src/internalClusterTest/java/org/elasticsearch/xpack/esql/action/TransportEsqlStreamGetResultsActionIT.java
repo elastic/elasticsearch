@@ -45,6 +45,7 @@ import org.elasticsearch.test.ESIntegTestCase;
 import org.elasticsearch.xcontent.XContentParserConfiguration;
 import org.elasticsearch.xcontent.json.JsonXContent;
 import org.elasticsearch.xpack.core.esql.action.ColumnInfo;
+import org.elasticsearch.xpack.esql.plugin.TransportEsqlStreamGetResultsAction;
 import org.elasticsearch.xpack.esql.plugin.TransportReadStreamPagesAction;
 import org.elasticsearch.xpack.esql.streaming.GetStreamResultRequest;
 import org.elasticsearch.xpack.esql.streaming.StreamId;
@@ -74,6 +75,7 @@ import java.util.function.Supplier;
 import static org.elasticsearch.test.ESIntegTestCase.Scope.TEST;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.elasticsearch.xpack.core.ClientHelper.ESQL_ORIGIN;
+import static org.elasticsearch.xpack.esql.plugin.TransportReadStreamPagesActionRequestTests.DEFAULT_MAX_BATCH_ROWS;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.INDEX;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
@@ -96,9 +98,6 @@ import static org.hamcrest.Matchers.startsWith;
  *   <li>{@link #createStream}: a {@link SystemIndexStreamWriter} that the test drives.</li>
  * </ul>
  * The cluster has three data nodes, so that a stream can be read from a node that did not run it.
- * <p>
- * TODO (follow-up): {@code wait_timeout} is accepted but not honored, so a read never waits for rows. When it is honored, test rows
- *  that arrive and a stream that completes during a wait, and a client that disconnects while it waits.
  */
 @ESIntegTestCase.ClusterScope(scope = TEST, numDataNodes = 3, numClientNodes = 0)
 public class TransportEsqlStreamGetResultsActionIT extends AbstractEsqlIntegTestCase {
@@ -160,11 +159,11 @@ public class TransportEsqlStreamGetResultsActionIT extends AbstractEsqlIntegTest
         assertThat(empty.values(), equalTo(List.of()));
         assertThat(empty.last().get("complete"), equalTo(false));
         assertThat(empty.last().get("next_offset"), equalTo(0));
-        // Rows are stored while the stream is still running: they come back at once, even with a long wait_timeout. Nothing else
-        // would end this wait before the 60 seconds, so a GET that waits here is seen in the time it takes.
+        // Rows are stored while the stream is still running: they come back at once when they reach max_rows, even with a long
+        // wait_timeout. Nothing else would end this wait before the 60 seconds, so a GET that waits here is seen in the time it takes.
         writer.append(4).append(3);
         long start = System.nanoTime();
-        Read running = get("basic", "wait_timeout", "60s");
+        Read running = get("basic", "wait_timeout", "60s", "max_rows", "7");
         assertThat(TimeUnit.NANOSECONDS.toSeconds(System.nanoTime() - start), lessThan(30L));
         assertThat(running.values(), equalTo(range(0, 7)));
         assertThat(running.last().get("complete"), equalTo(false));
@@ -175,7 +174,7 @@ public class TransportEsqlStreamGetResultsActionIT extends AbstractEsqlIntegTest
         Read end = get("basic", "offset", "7");
         assertThat(end.values(), equalTo(range(7, 12)));
         assertThat(end.last().get("complete"), equalTo(true));
-        assertThat(end.last().get("next_offset"), equalTo(12));
+        assertThat(end.last(), not(hasKey("next_offset")));
         // the stored result can be read again, from any offset
         assertThat(get("basic").values(), equalTo(range(0, 12)));
         assertThat(get("basic", "offset", "5", "max_rows", "3").values(), equalTo(range(5, 8)));
@@ -198,7 +197,7 @@ public class TransportEsqlStreamGetResultsActionIT extends AbstractEsqlIntegTest
             assertThat(read.last().get("status"), equalTo(200));
             assertThat(read.last().get("is_partial"), equalTo(false));
             assertThat(read.last().get("complete"), equalTo(true));
-            assertThat(read.last().get("next_offset"), equalTo(docCount));
+            assertThat(read.last(), not(hasKey("next_offset")));
             assertThat(read.last(), not(hasKey("error")));
         }
     }
@@ -265,7 +264,7 @@ public class TransportEsqlStreamGetResultsActionIT extends AbstractEsqlIntegTest
         assertThat(statusOnly.values(), equalTo(List.of()));
         assertThat(statusOnly.first().get("stream_id"), equalTo(id("limits")));
         assertThat("status only: complete is about the stream, which has ended", statusOnly.last().get("complete"), equalTo(true));
-        assertThat(statusOnly.last().get("next_offset"), equalTo(0));
+        assertThat(statusOnly.last(), not(hasKey("next_offset")));
         assertThat(get("limits", "max_bytes", "0").values(), equalTo(List.of()));
         Read rowLimit = get("limits", "max_rows", "5");
         assertThat(rowLimit.values(), equalTo(range(0, 5)));
@@ -281,7 +280,7 @@ public class TransportEsqlStreamGetResultsActionIT extends AbstractEsqlIntegTest
         Read toTheEnd = get("limits", "offset", "7", "max_rows", "5");
         assertThat(toTheEnd.values(), equalTo(range(7, 12)));
         assertThat(toTheEnd.last().get("complete"), equalTo(true));
-        assertThat(toTheEnd.last().get("next_offset"), equalTo(12));
+        assertThat(toTheEnd.last(), not(hasKey("next_offset")));
     }
 
     /**
@@ -292,24 +291,104 @@ public class TransportEsqlStreamGetResultsActionIT extends AbstractEsqlIntegTest
         int batches = 3;
         Writer writer = createStream("large");
         for (int i = 0; i < batches; i++) {
-            writer.append(TransportReadStreamPagesAction.MAX_BATCH_ROWS);
+            writer.append(DEFAULT_MAX_BATCH_ROWS);
         }
         writer.complete();
         awaitStored();
-        long rows = (long) batches * TransportReadStreamPagesAction.MAX_BATCH_ROWS;
+        long rows = (long) batches * DEFAULT_MAX_BATCH_ROWS;
         PageReads.count.set(0);
 
         Read whole = get("large");
 
         assertThat(whole.values(), equalTo(range(0, rows)));
         assertThat(whole.last().get("complete"), equalTo(true));
-        assertThat(whole.last().get("next_offset"), equalTo((int) rows));
+        assertThat(whole.last(), not(hasKey("next_offset")));
         assertThat("one read of pages for each batch", PageReads.count.get(), equalTo(batches));
 
         assertThat(resume("large", () -> new String[] { "max_rows", Integer.toString(between(1, 700)) }), equalTo(range(0, rows)));
         // a few hundred rows after the first line, whatever page they are in
         int bytes = whole.firstLineBytes() + between(500, 3000);
         assertThat(resume("large", () -> new String[] { "max_bytes", bytes + "b" }), equalTo(range(0, rows)));
+    }
+
+    public void testBatchSettingsDecideTheNumberOfReads() throws Exception {
+        int pages = 6;
+        Writer writer = createStream("tuned");
+        for (int i = 0; i < pages; i++) {
+            writer.append(10);
+        }
+        writer.complete();
+        awaitStored();
+        String rowsKey = TransportEsqlStreamGetResultsAction.STREAM_MAX_BATCH_ROWS_SETTING.getKey();
+        String bytesKey = TransportEsqlStreamGetResultsAction.STREAM_MAX_BATCH_BYTES_SETTING.getKey();
+        try {
+            PageReads.count.set(0);
+            assertThat(get("tuned").values(), equalTo(range(0, pages * 10)));
+            assertThat("the defaults hold the result in one batch", PageReads.count.get(), equalTo(1));
+
+            updateClusterSettings(Settings.builder().put(rowsKey, 20));
+            PageReads.count.set(0);
+            assertThat(get("tuned").values(), equalTo(range(0, pages * 10)));
+            assertThat("two pages of 10 rows in a batch of 20 rows", PageReads.count.get(), equalTo(pages / 2));
+
+            // a page is larger than a byte, and the first page of a read is returned whatever its size
+            updateClusterSettings(Settings.builder().putNull(rowsKey).put(bytesKey, "1b"));
+            PageReads.count.set(0);
+            assertThat(get("tuned").values(), equalTo(range(0, pages * 10)));
+            assertThat("one page in a batch of one byte", PageReads.count.get(), equalTo(pages));
+
+            // the same holds for a row limit below the rows of a page
+            updateClusterSettings(Settings.builder().put(rowsKey, 1).putNull(bytesKey));
+            PageReads.count.set(0);
+            assertThat(get("tuned").values(), equalTo(range(0, pages * 10)));
+            assertThat("one page in a batch of one row", PageReads.count.get(), equalTo(pages));
+        } finally {
+            updateClusterSettings(Settings.builder().putNull(rowsKey).putNull(bytesKey));
+        }
+    }
+
+    public void testLimitsAndOffsetsWithSeveralPagesInABatch() throws Exception {
+        int pages = 6;
+        int rows = pages * 10;
+        Writer writer = createStream("batched");
+        for (int i = 0; i < pages; i++) {
+            writer.append(10);
+        }
+        writer.complete();
+        awaitStored();
+        String rowsKey = TransportEsqlStreamGetResultsAction.STREAM_MAX_BATCH_ROWS_SETTING.getKey();
+        updateClusterSettings(Settings.builder().put(rowsKey, 20));
+        try {
+            // the limit inside a page, at the end of the first page of a batch, and at the end of a batch
+            for (int limit : new int[] { 15, 10, 20, 35, 30, 40 }) {
+                PageReads.count.set(0);
+                Read limited = get("batched", "max_rows", Integer.toString(limit));
+                assertThat(limited.values(), equalTo(range(0, limit)));
+                assertThat("rows are left after " + limit, limited.last().get("complete"), equalTo(false));
+                assertThat(limited.last().get("next_offset"), equalTo(limit));
+                assertThat("no batch is read after the one that reaches " + limit, PageReads.count.get(), equalTo((limit + 19) / 20));
+            }
+            // a limit that is exactly the result ends at the end of the last batch: the response is complete
+            Read exact = get("batched", "max_rows", Integer.toString(rows));
+            assertThat(exact.values(), equalTo(range(0, rows)));
+            assertThat(exact.last().get("complete"), equalTo(true));
+            // the offset inside a page, at the start of the second page of a batch, and at the start of a batch
+            for (int offset : new int[] { 25, 30, 20, 59 }) {
+                Read fromOffset = get("batched", "offset", Integer.toString(offset));
+                assertThat(fromOffset.values(), equalTo(range(offset, rows)));
+                assertThat(fromOffset.last().get("complete"), equalTo(true));
+                assertThat(fromOffset.last(), not(hasKey("next_offset")));
+            }
+            Read middle = get("batched", "offset", "15", "max_rows", "30");
+            assertThat(middle.values(), equalTo(range(15, 45)));
+            assertThat(middle.last().get("complete"), equalTo(false));
+
+            assertThat(resume("batched", () -> new String[] { "max_rows", Integer.toString(between(1, 25)) }), equalTo(range(0, rows)));
+            int firstLine = exact.firstLineBytes();
+            assertThat(resume("batched", () -> new String[] { "max_bytes", (firstLine + between(1, 100)) + "b" }), equalTo(range(0, rows)));
+        } finally {
+            updateClusterSettings(Settings.builder().putNull(rowsKey));
+        }
     }
 
     // ---- a stream whose query failed
@@ -323,6 +402,34 @@ public class TransportEsqlStreamGetResultsActionIT extends AbstractEsqlIntegTest
         Read atTheEnd = get("failed", "offset", "4");
         assertThat(atTheEnd.values(), equalTo(List.of()));
         assertFailure(atTheEnd, 500, 4, "boom");
+    }
+
+    public void testAFailedStreamReadInSeveralBatches() throws Exception {
+        createStream("failed-batches").append(10).append(10).append(10).append(10).fail(new IllegalStateException("boom"));
+        String rowsKey = TransportEsqlStreamGetResultsAction.STREAM_MAX_BATCH_ROWS_SETTING.getKey();
+        updateClusterSettings(Settings.builder().put(rowsKey, 20));
+        try {
+            PageReads.count.set(0);
+            Read whole = get("failed-batches");
+            assertThat(whole.values(), equalTo(range(0, 40)));
+            assertFailure(whole, 500, 40, "boom");
+            assertThat(PageReads.count.get(), equalTo(2));
+
+            Read firstBatch = get("failed-batches", "max_rows", "20");
+            assertThat(firstBatch.values(), equalTo(range(0, 20)));
+            assertThat("rows are left, so the failure is not reported yet", firstBatch.last(), not(hasKey("error")));
+            assertThat(firstBatch.last().get("next_offset"), equalTo(20));
+
+            Read toTheLastRow = get("failed-batches", "max_rows", "40");
+            assertThat(toTheLastRow.values(), equalTo(range(0, 40)));
+            assertFailure(toTheLastRow, 500, 40, "boom");
+
+            Read secondBatch = get("failed-batches", "offset", "20");
+            assertThat(secondBatch.values(), equalTo(range(20, 40)));
+            assertFailure(secondBatch, 500, 40, "boom");
+        } finally {
+            updateClusterSettings(Settings.builder().putNull(rowsKey));
+        }
     }
 
     // ---- errors and streams that are not found
@@ -343,13 +450,13 @@ public class TransportEsqlStreamGetResultsActionIT extends AbstractEsqlIntegTest
         Read atTheEnd = get("errors", "offset", "3");
         assertThat(atTheEnd.values(), equalTo(List.of()));
         assertThat(atTheEnd.last().get("complete"), equalTo(true));
-        assertThat(atTheEnd.last().get("next_offset"), equalTo(3));
+        assertThat(atTheEnd.last(), not(hasKey("next_offset")));
         ResponseException beyond = assertBadRequest("offset [4] is beyond the end of the result [3]", "offset", "4");
         // an error of the read, not of the parameters: the body is the last line of a stream
         Read body = read(beyond.getResponse());
         assertThat(body.last().get("status"), equalTo(400));
         assertThat(body.last().get("complete"), equalTo(false));
-        assertThat(body.last().get("next_offset"), equalTo(4));
+        assertThat(body.last(), not(hasKey("next_offset")));
     }
 
     public void testAcceptHeaderMustAllowNdjson() throws Exception {
@@ -410,7 +517,7 @@ public class TransportEsqlStreamGetResultsActionIT extends AbstractEsqlIntegTest
         }
     }
 
-    public void testARequestWithoutAResultStreamListenerFailsAfterTheLookup() throws Exception {
+    public void testARequestWithoutAStreamListenerFailsAfterTheLookup() throws Exception {
         createStream("no-listener").append(2).complete();
         awaitStored();
         GetStreamResultRequest request = new GetStreamResultRequest(
@@ -426,7 +533,7 @@ public class TransportEsqlStreamGetResultsActionIT extends AbstractEsqlIntegTest
             () -> client().execute(EsqlStreamGetResultAction.INSTANCE, request).actionGet()
         );
 
-        assertThat(e.getMessage(), equalTo("[resultStreamListener] is required to read a stream"));
+        assertThat(e.getMessage(), equalTo("[streamListener] is required to read a stream"));
     }
 
     // ---- a client that goes away
@@ -455,15 +562,46 @@ public class TransportEsqlStreamGetResultsActionIT extends AbstractEsqlIntegTest
 
         request.cancel();
 
-        assertBusy(() -> assertThat("the GET ended without the pages of its read", getTasks(), empty()));
         // the client was told of the cancel: a response that never came would be a TimeoutException here
         ExecutionException e = expectThrows(ExecutionException.class, () -> response.get(30, TimeUnit.SECONDS));
         assertThat(e.getCause(), instanceOf(CancellationException.class));
+        assertBusy(() -> assertThat("the GET is cancelled", getTasks().getFirst().cancelled(), equalTo(true)));
+        assertThat("the GET waits for its read", getTasks(), hasSize(1));
 
-        // the read returns its pages after the GET ended
         PageReads.hold = false;
         PageReads.held.getAndSet(null).run();
+        assertBusy(() -> assertThat("the GET ended with its read", getTasks(), empty()));
         assertThat("no other page was read", PageReads.count.get(), equalTo(1));
+    }
+
+    public void testAClientThatDisconnectsWhileWaitingStopsTheWaitOnTheShard() throws Exception {
+        createStream("waiting");
+        awaitStored();
+        PlainActionFuture<Response> response = new PlainActionFuture<>();
+        Request get = new Request("GET", "/_query/stream/" + id("waiting"));
+        get.addParameter("wait_timeout", "5m");
+        Cancellable request = restClient(httpNode).performRequestAsync(get, new ResponseListener() {
+            @Override
+            public void onSuccess(Response r) {
+                response.onResponse(r);
+            }
+
+            @Override
+            public void onFailure(Exception e) {
+                response.onFailure(e);
+            }
+        });
+        assertBusy(() -> assertThat("the read waits on the shard", pageReadTasks(TransportReadStreamPagesAction.NAME + "[s]"), hasSize(1)));
+        assertThat("the GET is running", getTasks(), hasSize(1));
+
+        request.cancel();
+
+        assertBusy(() -> {
+            assertThat("the GET ended", getTasks(), empty());
+            assertThat("the wait on the shard ended", pageReadTasks(TransportReadStreamPagesAction.NAME + "*"), empty());
+        });
+        ExecutionException e = expectThrows(ExecutionException.class, () -> response.get(30, TimeUnit.SECONDS));
+        assertThat(e.getCause(), instanceOf(CancellationException.class));
     }
 
     // ---- helpers
@@ -529,13 +667,13 @@ public class TransportEsqlStreamGetResultsActionIT extends AbstractEsqlIntegTest
         }
 
         Writer complete() {
-            writer.markComplete(false, 5, rows);
+            writer.markComplete(false, 5);
             status = StreamMetadata.Status.COMPLETE;
             return this;
         }
 
         Writer fail(Exception e) {
-            writer.markFailed(false, 5, e);
+            writer.markFailed(5, e);
             status = StreamMetadata.Status.FAILED;
             return this;
         }
@@ -638,9 +776,13 @@ public class TransportEsqlStreamGetResultsActionIT extends AbstractEsqlIntegTest
             Read read = get(label, "offset", Long.toString(offset), limitParams[0], limitParams[1]);
             assertThat("every response makes progress", read.values(), not(empty()));
             all.addAll(read.values());
-            assertThat(read.last().get("next_offset"), equalTo((int) (offset + read.values().size())));
             offset += read.values().size();
             complete = (boolean) read.last().get("complete");
+            if (complete) {
+                assertThat(read.last(), not(hasKey("next_offset")));
+            } else {
+                assertThat(read.last().get("next_offset"), equalTo((int) offset));
+            }
         }
         return all;
     }
@@ -711,6 +853,10 @@ public class TransportEsqlStreamGetResultsActionIT extends AbstractEsqlIntegTest
 
     private List<TaskInfo> getTasks() {
         return clusterAdmin().prepareListTasks().setActions(EsqlStreamGetResultAction.NAME).get().getTasks();
+    }
+
+    private List<TaskInfo> pageReadTasks(String actions) {
+        return clusterAdmin().prepareListTasks().setActions(actions).get().getTasks();
     }
 
     /** Counts the reads of pages, and holds one before it is sent when the test asks for it. */

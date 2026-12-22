@@ -35,7 +35,6 @@ import org.elasticsearch.xpack.esql.datasources.S3FixtureUtils;
 import org.elasticsearch.xpack.esql.datasources.S3FixtureUtils.DataSourcesS3HttpFixture;
 import org.elasticsearch.xpack.esql.datasources.S3FixtureUtils.S3RequestLog;
 import org.junit.AfterClass;
-import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.ClassRule;
 import org.junit.rules.RuleChain;
@@ -599,8 +598,8 @@ public abstract class AbstractExternalSourceSpecTestCase extends EsqlSpecTestCas
      * Runs the deterministic guard before any concrete skip or csv-spec assumption can discard
      * the representative parameter carrying it.
      */
-    @Before
-    public void runBwcReaderProfileGuardBeforeSpec() throws Exception {
+    @Override
+    protected void beforeSkipCheck() throws Exception {
         runGuardReportingClusterHealth(this::maybeRunBwcReaderProfileGuard, this::ensureTestClustersAreOk);
     }
 
@@ -741,7 +740,7 @@ public abstract class AbstractExternalSourceSpecTestCase extends EsqlSpecTestCas
      * Compressed readers on nodes predating {@code external_compressed_reader_status}
      * are identified by the enclosing external-source operator's processed-split status.
      * <p>
-     * The guard is not a spec assertion, so it runs from {@link #runBwcReaderProfileGuardBeforeSpec()}
+     * The guard is not a spec assertion, so it runs from {@link #beforeSkipCheck()}
      * before concrete skip logic. The key is marked completed before
      * the guard body runs: a failure must be reported once, against one test, instead of being
      * retried and re-reported by every remaining parameter sharing the key.
@@ -1506,10 +1505,11 @@ public abstract class AbstractExternalSourceSpecTestCase extends EsqlSpecTestCas
         if (EsqlDataSourceMixedClusterTestSupport.isBwcTest()) {
             return;
         }
-        // Register only RERANK: external-basic.csv-spec uses test_reranker; full INFERENCE_CONFIGS includes task types
-        // not supported on these minimal clusters (e.g. SPARSE_EMBEDDING). Current-version test clusters load
-        // inference-service-test; BWC clusters omit it and capability-skip tests that require an endpoint.
-        CsvTestsDataLoader.createInferenceEndpoints(adminClient(), List.of("test_reranker"));
+        // The external specs use test_reranker (RERANK) and test_dense_inference (DENSE_VECTOR), so only those are
+        // created: the full INFERENCE_CONFIGS includes task types these minimal clusters do not support, such as
+        // SPARSE_EMBEDDING. Current-version test clusters load inference-service-test. BWC clusters do not, and skip
+        // tests that need an endpoint through their required capabilities.
+        CsvTestsDataLoader.createInferenceEndpoints(adminClient(), List.of("test_reranker", "test_dense_inference"));
     }
 
     @Override

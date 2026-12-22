@@ -1823,7 +1823,7 @@ public class StatelessSnapshotIT extends AbstractStatelessPluginIntegTestCase {
                 sharedBlobCacheWarmingService,
                 refreshManagerService,
                 reshardIndexService,
-                statelessCommitService.getCommitBCCResolverForShard(shardId),
+                statelessCommitService.getCommitBlobsDependenciesResolverForShard(shardId),
                 documentParsingProvider,
                 engineMetrics,
                 indexEngineDynamicSettings,

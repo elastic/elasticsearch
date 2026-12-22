@@ -12,6 +12,7 @@ package org.elasticsearch.indices;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xcontent.XContentParseException;
 import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xcontent.json.JsonXContent;
 
@@ -72,6 +73,30 @@ public class TermsLookupTests extends ESTestCase {
             assertEquals("id", tl.id());
             assertEquals("path", tl.path());
             assertEquals("routing", tl.routing());
+        }
+    }
+
+    public void testQueryNameInMessages() throws IOException {
+        // another query that reads its input from a document names itself in validation and parsing messages ...
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> new TermsLookup("index", null, "path", "other"));
+        assertEquals("[other] query lookup element requires specifying the id.", e.getMessage());
+        try (XContentParser parser = createParser(JsonXContent.jsonXContent, """
+            { "index" : "index", "id" : "id", "path" : "path", "foo" : "bar" }""")) {
+            XContentParseException pe = expectThrows(XContentParseException.class, () -> TermsLookup.parseTermsLookup(parser, "other"));
+            assertThat(pe.getMessage(), containsString("[other_lookup] unknown field [foo]"));
+        }
+        // ... while the terms query keeps its messages
+        e = expectThrows(IllegalArgumentException.class, () -> new TermsLookup("index", null, "path"));
+        assertEquals("[terms] query lookup element requires specifying the id.", e.getMessage());
+        try (XContentParser parser = createParser(JsonXContent.jsonXContent, """
+            { "index" : "index", "id" : "id", "path" : "path", "foo" : "bar" }""")) {
+            XContentParseException pe = expectThrows(XContentParseException.class, () -> TermsLookup.parseTermsLookup(parser));
+            assertThat(pe.getMessage(), containsString("[terms_lookup] unknown field [foo]"));
+        }
+        // the query name is not part of the lookup
+        try (XContentParser parser = createParser(JsonXContent.jsonXContent, """
+            { "index" : "index", "id" : "id", "path" : "path" }""")) {
+            assertEquals(new TermsLookup("index", "id", "path"), TermsLookup.parseTermsLookup(parser, "other"));
         }
     }
 

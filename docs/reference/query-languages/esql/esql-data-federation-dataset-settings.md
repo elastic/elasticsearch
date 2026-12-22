@@ -79,7 +79,9 @@ $$$partition-path$$$
     - **Conflicts with:** `partition_detection` set to `hive` or `none`
     - **Related:** `partition_detection`, `partition_spec`
 
-    Each placeholder labels one path segment. For example, `{year}/{month}` extracts `year` and `month` columns from a two-level path. The default `partition_detection` of `auto` reads Hive directory names first and uses the template for other paths. For placeholder syntax, refer to [define partition paths](esql-data-federation-patterns.md#define-partition-paths).
+    Each placeholder labels one path segment. For example, `{year}/{month}` extracts `year` and `month` columns from a two-level path. The default `partition_detection` of `auto` reads Hive directory names first and uses the template for other paths. For placeholder syntax, refer to [define partition paths](esql-data-federation-patterns.md#define-partition-paths). For ready-to-use examples, refer to [common partition path templates](esql-data-federation-patterns.md#common-partition-path-templates).
+
+    {applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` When `partition_detection` is `template`, a segment can also combine literal text and placeholders, such as `dt={year}-{month}-{day}`. For the rules and upgrade behavior, refer to [composite path segments](esql-data-federation-patterns.md#composite-path-segments).
 
 $$$partition-spec$$$
 
@@ -135,14 +137,15 @@ $$$partition-sample-size$$$
 
     The sample is the first paths in listing order, not a random selection. Raise the value when some partition values first appear later in the listing, so that those values get a column.
 
-    The sample applies only to a query that reads no rows, and only when the listing covers the whole dataset in the store's own order. In the following cases, every file is listed and the sample size has no effect:
+    The sample applies during initial resolution when the schema can be answered from a prefix of the listing (`first_file_wins` or a declared mapping) and the dataset uses the default file order. Filters still reach the expander and narrow which keys are kept, while the prefix bound still applies.
 
-    - The query reads rows.
-    - The query filters on a partition column or on `_file.*`.
+    In the following cases, the initial listing is unbounded and the sample size has no effect:
+
+    - The query requires dataset-wide statistics (such as an ungrouped `STATS`).
     - The dataset sets `file_sort_by` or `file_order` to a value other than the default.
     - The dataset uses `union_by_name` or `strict` schema resolution.
 
-    The sample size is not the kept-files cap. Queries that read rows are bounded by `esql.external.max_discovered_files`. Refer to [file discovery limits](esql-data-federation-querying.md#file-discovery-limits).
+    The sample size is not the kept-files cap. Full split discovery is bounded by `esql.external.max_discovered_files`. Refer to [file discovery limits](esql-data-federation-querying.md#file-discovery-limits).
 
 ### Schema resolution [schema-resolution-settings]
 
@@ -205,6 +208,9 @@ $$$error-mode$$$
 
     :::{dropdown} When `null_field` drops rows
     `null_field` keeps a row only when the failure can be attributed to a single value. This applies to every format, including Parquet. When a failure affects the row's structure, `null_field` drops the row, as `skip_row` does. For example, an NDJSON line that isn't valid JSON is dropped, and so is a CSV row that can't be split into fields, or one with more fields than the file's header width. When the dataset's columns were inferred from another file with fewer columns, a row with more fields than that file's header is dropped too.
+
+    {applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview`
+    An NDJSON line that isn't exactly one record is dropped too. Examples are a line with two objects or a record that continues onto the next line, such as a pretty-printed object.
 
     {applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview`
     A CSV row with *fewer* fields than the file's header width is dropped as well; earlier versions read its missing fields as `null` and reported nothing. Setting [`pad_short_rows`](#csv-pad-short-rows) keeps that reading, with a warning naming the row.
@@ -572,6 +578,8 @@ $$$ndjson-schema-sample-size$$$
 
     {applies_to}`stack: preview 9.6+` {applies_to}`serverless: preview` NDJSON inference skips malformed lines, including lines that repeat a key in the same object, for example `{"a":1,"a":2}`. A malformed line contributes no columns, even for fields it names before parsing fails, and doesn't count toward `schema_sample_size` or `schema_max_fields`. A column that appears only on malformed lines is absent from the schema. When the file is read, those lines are handled according to the dataset's [`error_mode`](#error-mode).
 
+    {applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` A line that isn't exactly one record is malformed too, for example a line with two objects or a record that continues onto the next line. Each line is sampled on its own, so the line after a malformed one is sampled as usual.
+
 ### Advanced NDJSON settings
 
 These settings tune parallel reading, date parsing, and schema size limits for NDJSON files.
@@ -581,7 +589,7 @@ $$$ndjson-segment-size$$$
 `segment_size`
 :   The unit that a file is divided into for parallel reading. The effective segment is a few bytes under the value you set, so that each segment buffer, including its JVM array header, fits within the configured size.
 
-    - **Default:** 4 MiB (`4mb`)
+    - **Default:** 1 MiB (`1mb`)
     - **Valid values:** A byte size of at least 64 KiB (`64kb`)
 
 $$$ndjson-datetime-format$$$

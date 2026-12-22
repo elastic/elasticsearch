@@ -108,7 +108,7 @@ The following table separates listing cost from the kept-file cap. Prefer a `key
 | `key=*` Hive path (`.../year=*/month=*/day=*/hour=*/*.parquet`) or a leading `**` | Matching folders when the walk completes. If the walk hits [`esql.external.max_directory_listings`](esql-data-federation-cluster-settings.md#esql-external-max-directory-listings), it can fall back to the prefix. Integer and boolean values match by type, so `6` and `06` are both kept. | Files kept after listing filters. |
 | Some `key=` segments, not leading (`data/*/month=*/...`) | Whole prefix. No folder walk. | Integer and boolean `==`/`IN` drop before the cap. |
 | Bare `*` (`vpc/*/*/*/*/*.parquet`) | Every object. Not a walk. | {applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` Integer and boolean `==`/`IN` drop before the cap. The same filter on `key=*` also skips folders. |
-| Fixed-depth template (`AWSLogs/{account}/vpcflowlogs/{region}/{yyyy}/{MM}/{dd}`) | Matching folders when [`partition_detection`](esql-data-federation-dataset-settings.md#partition-detection) is `template`. A numeric `{account}` stays `*` and still walks. | Files kept after listing filters. |
+| Fixed-depth template (`AWSLogs/{account}/vpcflowlogs/{region}/{year}/{month}/{day}`) | Matching folders when [`partition_detection`](esql-data-federation-dataset-settings.md#partition-detection) is `template`. A numeric `{account}` stays `*` and still walks. | Files kept after listing filters. |
 | `==`, `IN`, or a single range on a partition key | Matching folders on a walkable glob. | Files kept after listing filters. |
 | `==`, `IN`, or a range on `@timestamp` | Matching folders only when [`partition_spec`](esql-data-federation-partition-spec.md) binds `@timestamp` to the path. Without that spec, a file-column filter does not skip folders. | Files kept after listing filters. |
 | OR of `==`/`IN` on partition columns {applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` | Matching folders. | Files kept after listing filters. |
@@ -162,7 +162,7 @@ SET wildcards_match_datasets = true;
 FROM speedtest*
 ```
 
-You can also send it in the `_query` request body as `"settings": {"wildcards_match_datasets": true}`, or change the cluster-wide default with [`esql.query.settings.wildcards_match_datasets`](esql-data-federation-cluster-settings.md#query-defaults). A value set in the query overrides the request body, which overrides the cluster default.
+You can also send it in the `_query` request body as `"settings": {"wildcards_match_datasets": true}`, or change the cluster-wide default with [`esql.query.settings.wildcards_match_datasets`](/reference/elasticsearch/configuration-reference/esql-settings.md#esql-query-settings-wildcards-match-datasets). A value set in the query overrides the request body, which overrides the cluster default.
 :::
 
 :::{applies-item} stack: experimental =9.5
@@ -225,6 +225,35 @@ The following search functions are available for datasets:
 | [`KNN`](functions-operators/dense-vector-functions/knn.md) on a `dense_vector` column | {applies_to}`stack: preview 9.6+` {applies_to}`serverless: preview` |
 | `_score` for dataset rows | {applies_to}`stack: preview 9.6+` {applies_to}`serverless: preview` |
 
+## Work with values in CSV and TSV files [csv-tsv-values]
+
+CSV and TSV files store every value as text. Unless you [declare the schema](esql-data-federation-schema.md#declare-a-schema-explicitly), {{es}} infers each column's type from a sample of rows. This affects how you aggregate numbers and how you find missing values.
+
+### Convert numeric columns before you aggregate
+
+A column is inferred as a number only when every sampled value is a number, empty, or `null`. A single other value, such as `-` or `N/A`, makes the whole column `keyword`.
+
+{applies_to}`stack: ga 9.7+` {applies_to}`serverless: ga` To check a column's type, run [`DESCRIBE`](commands/describe.md) on the dataset.
+
+Numeric aggregations such as [`SUM`](functions-operators/aggregation-functions/sum.md) and [`AVG`](functions-operators/aggregation-functions/avg.md) don't accept `keyword`, so convert the column first, for example with [`TO_LONG`](functions-operators/type-conversion-functions/to_long.md):
+
+```esql
+FROM my_dataset
+| EVAL bytes = TO_LONG(bytes)
+| STATS total_bytes = SUM(bytes)
+```
+
+Values that can't be converted, such as `-`, become `null` and the response includes a warning. To get the right type in every query, [declare the column's type](esql-data-federation-schema.md#declare-a-schema-explicitly) and set [`null_value`](esql-data-federation-dataset-settings.md#csv-null-value) to the placeholder.
+
+### Match placeholders for missing values
+
+A placeholder for a missing value, such as `-` or `N/A`, reads as that text, so [`IS NULL`](functions-operators/operators.md#esql-is_null) doesn't match it. In a `keyword` column, the text `null` also reads as text. To read a placeholder as null, set the dataset's [`null_value`](esql-data-federation-dataset-settings.md#csv-null-value) setting to it. Otherwise, match the placeholder in the query:
+
+```esql
+FROM my_dataset
+| WHERE status IS NULL OR status == "-"
+```
+
 ## Limitations
 
 The limitations below include operations that require structures available only in an {{es}} index, such as the inverted index, doc values, or time series metadata, as well as unsupported data shapes. Unsupported operations fail with a clear error; representation limitations are described in the table.
@@ -237,7 +266,7 @@ The limitations below include operations that require structures available only 
 | `KNN` {applies_to}`stack: experimental =9.5` | `KNN` requires a vector field from an index mapping, which a dataset does not have. | `… cannot operate on [<field>], which is not a field from an index mapping (the source is a federated data source, not an index)` |
 | `KNN` {applies_to}`stack: preview 9.6+` {applies_to}`serverless: preview` | `KNN` performs an exact search over every row instead of an approximate search. Dataset columns don't map to `dense_vector`, so create one at query time with [`TO_DENSE_VECTOR`](/reference/query-languages/esql/functions-operators/type-conversion-functions/to_dense_vector.md) or with the [`DENSE_VECTOR`](commands/dense-vector.md) command. | |
 | More than 8 sources in one `FROM` {applies_to}`stack: experimental =9.5` | A `FROM` that includes datasets runs one execution branch per resolved source, up to a limit of 8 branches. Query fewer sources together. | |
-| More sources in one `FROM` than `max_branch_count_per_merge` allows | A `FROM` that includes datasets runs one execution branch per resolved source. Query fewer sources together.<br><br>- {applies_to}`serverless: preview` The limit is 8 and you can't change it.<br><br>- {applies_to}`stack: preview 9.6+` The limit is the `esql.query.max_branch_count_per_merge` cluster setting (default 8). You can raise it. | |
+| More sources in one `FROM` than `max_branch_count_per_merge` allows | A `FROM` that includes datasets runs one execution branch per resolved source. Query fewer sources together.<br><br>- {applies_to}`serverless: preview` The limit is 8 and you can't change it.<br><br>- {applies_to}`stack: preview 9.6+` The limit is the [`esql.query.max_branch_count_per_merge`](/reference/elasticsearch/configuration-reference/esql-settings.md#esql-query-max-branch-count-per-merge) cluster setting. You can raise it. | |
 | A column with conflicting types across sources | When you query a dataset together with other sources and the same column has types that cannot be reconciled, the query fails rather than returning mixed types. | `Column [<name>] has conflicting data types in subqueries` |
 | A file column whose name matches a requested `METADATA` name {applies_to}`stack: preview 9.6+` {applies_to}`serverless: preview` | The engine-generated value replaces the file column. Rename the file column in the dataset mapping to keep both. | A warning names the dropped column. |
 | Document-level security (DLS) and field-level security (FLS) | A dataset's `read` grant cannot carry document- or field-level security. Queries where DLS or FLS applies to a dataset are rejected during authorization. The same check covers [{{esql}} views](esql-views.md). | `Datasets with document or field level security restrictions are not supported. Remove DLS/FLS restrictions from the affected datasets in the role definition, or exclude them from the request.` |
@@ -295,7 +324,11 @@ New files not appearing in query results
 :   {{es}} caches file listings for each dataset. A file added to or removed from the bucket might not show up until the listing cache expires. Lower the listing cache TTL when new or removed files must be visible sooner. Refer to [caching settings](esql-data-federation-cluster-settings.md#caching).
 
 Columns with unexpected types or missing values
-:   When {{es}} infers a dataset's schema from its files, it might infer types differently than you expect. For example, a date column might appear as a keyword if the values do not match the default datetime format. To inspect the inferred field mappings, refer to [check field mappings](esql-data-federation-quickstart.md#check-field-mappings) in the quickstart. [Declare the schema explicitly](esql-data-federation-schema.md#declare-a-schema-explicitly) to control column types, or adjust the `datetime_format` setting for [CSV and TSV](esql-data-federation-dataset-settings.md#csv-datetime-format) or [NDJSON](esql-data-federation-dataset-settings.md#ndjson-datetime-format). If some rows have null values for a column that exists in other files, review [schema inference and resolution](esql-data-federation-schema.md).
+:   When {{es}} infers a dataset's schema from its files, it might infer types differently than you expect. For example, a date column might appear as a keyword if the values do not match the default datetime format. To inspect the inferred types, refer to [check field mappings](esql-data-federation-quickstart.md#check-field-mappings).
+
+    {applies_to}`stack: ga 9.7+` {applies_to}`serverless: ga` Run [`DESCRIBE`](commands/describe.md) on the dataset to list each column and its type.
+
+    [Declare the schema explicitly](esql-data-federation-schema.md#declare-a-schema-explicitly) to control column types, or adjust the `datetime_format` setting for [CSV and TSV](esql-data-federation-dataset-settings.md#csv-datetime-format) or [NDJSON](esql-data-federation-dataset-settings.md#ndjson-datetime-format). If some rows have null values for a column that exists in other files, review [schema inference and resolution](esql-data-federation-schema.md).
 
 Access denied or connection errors
 :   Credential and permission errors appear at query time, not when the data source or dataset is created. For each access denied message and the permission it needs, refer to [troubleshoot access errors](esql-data-federation-s3.md#s3-access-errors) for Amazon S3, and verify that the region is correct.

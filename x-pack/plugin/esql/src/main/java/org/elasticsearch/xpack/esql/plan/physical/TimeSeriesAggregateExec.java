@@ -16,10 +16,12 @@ import org.elasticsearch.compute.aggregation.AggregatorMode;
 import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
+import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.expression.function.grouping.Bucket;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesAggregate;
@@ -162,6 +164,17 @@ public class TimeSeriesAggregateExec extends AggregateExec {
 
     public Bucket timeBucket() {
         return timeBucket;
+    }
+
+    /**
+     * The {@code _tsid} grouping: a time-series aggregate groups by the time series first, and optionally by the time bucket.
+     */
+    public Attribute tsid() {
+        return groupings().stream()
+            .map(Expressions::attribute)
+            .filter(attribute -> attribute != null && attribute.dataType() == DataType.TSID_DATA_TYPE)
+            .findFirst()
+            .orElseThrow(() -> new IllegalStateException("time-series aggregate without _tsid grouping: " + groupings()));
     }
 
     @Override

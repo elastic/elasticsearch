@@ -98,7 +98,6 @@ public class EsqlFetchFailuresIT extends AbstractEsqlIntegTestCase {
 
     @Before
     public void checkTheFetchPhaseIsAvailable() {
-        assumeTrue("the fetch phase needs its feature flag", EsqlFlags.FETCH_PHASE_FEATURE_FLAG.isEnabled());
         assumeTrue("the fetch_phase pragma needs a snapshot build", canUseQueryPragmas());
         SimplePauseFieldPlugin.resetPlugin();
     }
@@ -127,6 +126,33 @@ public class EsqlFetchFailuresIT extends AbstractEsqlIntegTestCase {
         freeContextsBeforeTheirFetch(shardId -> shardId.getIndexName().equals(LOST));
         for (boolean allowPartialResults : new boolean[] { true, false }) {
             Exception e = expectThrows(Exception.class, () -> run(request(QUERY, allowPartialResults)).close());
+            Throwable cause = ExceptionsHelper.unwrapCause(e);
+            assertThat(cause, instanceOf(SearchContextMissingException.class));
+            assertThat(ExceptionsHelper.status(cause), equalTo(RestStatus.NOT_FOUND));
+        }
+    }
+
+    /**
+     * The fetch after the merge of a {@code FORK} reads the readers of the query's snapshot. One freed before the fetch fails
+     * the query the same way, whatever branch found the row.
+     */
+    public void testAMissingContextFailsAFork() {
+        assumeTrue("the fetch of a FORK reads the query snapshot", EsqlFlags.QUERY_SNAPSHOT_FEATURE_FLAG.isEnabled());
+        createIndices();
+        freeContextsBeforeTheirFetch(shardId -> shardId.getIndexName().equals(LOST));
+        String fork = "FROM "
+            + KEPT
+            + ","
+            + LOST
+            + " | FORK (WHERE ts % 2 == 0 | SORT ts DESC | LIMIT "
+            + LIMIT
+            + ") (WHERE ts % 2 == 1 | SORT ts DESC | LIMIT "
+            + LIMIT
+            + ") | SORT ts DESC | LIMIT "
+            + LIMIT
+            + " | KEEP ts, payload";
+        for (boolean allowPartialResults : new boolean[] { true, false }) {
+            Exception e = expectThrows(Exception.class, () -> run(request(fork, allowPartialResults)).close());
             Throwable cause = ExceptionsHelper.unwrapCause(e);
             assertThat(cause, instanceOf(SearchContextMissingException.class));
             assertThat(ExceptionsHelper.status(cause), equalTo(RestStatus.NOT_FOUND));

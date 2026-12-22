@@ -109,6 +109,30 @@ public class FieldNameUtilsTests extends ESTestCase {
         assertThat(nestedScope(query), is(true));
     }
 
+    public void testNestedExpandOfAnAliasAsksForTheAliasedCollection() {
+        assumeTrue("NESTED_EXPAND required", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
+        String query = "from test | eval o = items | nested_expand o | keep id";
+        assertFieldNames(query, Set.of("id", "id.*", "items", "items.*", "o", "o.*", "_index"));
+        assertThat(nestedScope(query), is(true));
+    }
+
+    public void testNestedPredicateOverAnAliasAsksForTheAliasedCollection() {
+        String query = "from test | eval o = items | where nested_any(o, o.price > 1) | keep id";
+        assertFieldNames(query, Set.of("id", "id.*", "items", "items.*", "o", "o.*", "o.price", "o.price.*", "_index"));
+        assertThat(nestedScope(query), is(true));
+    }
+
+    public void testNestedExpandOfARenamedCollectionAsksForTheCollection() {
+        assumeTrue("NESTED_EXPAND required", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
+        String query = "from test | rename items as i | nested_expand i | keep id";
+        assertFieldNames(query, Set.of("id", "id.*", "items", "items.*", "i", "i.*", "_index"));
+        assertThat(nestedScope(query), is(true));
+    }
+
+    public void testAliasWithoutANestedCommandDoesNotAskForTheNestedScope() {
+        assertThat(nestedScope("from test | eval o = items | keep id"), is(false));
+    }
+
     public void testAQueryWithoutNestedPredicatesIsNotNestedScoped() {
         assertThat(nestedScope("from test | where id > 1 | keep id"), is(false));
     }
@@ -2231,6 +2255,33 @@ public class FieldNameUtilsTests extends ESTestCase {
                 | DROP *e, client_ip""",
             Set.of("_index", "client_ip", "client_ip.*", "message", "message.*", "@timestamp", "@timestamp.*", "*e*", "*e", "*e.*"),
             Set.of("clientips_lookup", "message_types_lookup")
+        );
+    }
+
+    /**
+     * A FORK branch whose only reference is its own {@code METADATA} name still counts as referencing something, so the query does
+     * not ask for every field.
+     */
+    public void testForkBranchesReferencingOnlyMetadata() {
+        assertFieldNames("FROM employees METADATA _index | FORK (STATS c = COUNT(*)) (STATS d = COUNT(*))", INDEX_METADATA_FIELD);
+    }
+
+    /**
+     * A {@code METADATA} pattern or unknown name is not a reference: a FORK branch whose only "reference" it would be still asks
+     * for every field.
+     */
+    public void testForkBranchesReferencingOnlyMetadataPatternOrUnknownName() {
+        assertFieldNames("FROM employees METADATA _ind* | FORK (STATS c = COUNT(*)) (STATS d = COUNT(*))", ALL_FIELDS);
+        assertFieldNames("FROM employees METADATA _bogus | FORK (STATS c = COUNT(*)) (STATS d = COUNT(*))", ALL_FIELDS);
+    }
+
+    /**
+     * The same for subquery branches whose only {@code METADATA} names are a pattern and an unknown name.
+     */
+    public void testSubqueryBranchesReferencingOnlyMetadataPatternOrUnknownName() {
+        assertFieldNames(
+            "FROM (FROM employees METADATA _ind* | STATS c = COUNT(*)), (FROM employees METADATA _bogus | STATS d = COUNT(*))",
+            ALL_FIELDS
         );
     }
 

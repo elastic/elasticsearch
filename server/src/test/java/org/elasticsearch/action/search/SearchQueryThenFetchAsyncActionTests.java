@@ -48,6 +48,7 @@ import org.elasticsearch.common.util.PageCacheRecycler;
 import org.elasticsearch.common.util.concurrent.AtomicArray;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.common.util.concurrent.TaskLoadAttribution;
+import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.shard.ShardId;
@@ -76,6 +77,7 @@ import org.elasticsearch.search.internal.ShardSearchRequest;
 import org.elasticsearch.search.query.QuerySearchResult;
 import org.elasticsearch.search.scheduling.QueryScheduler;
 import org.elasticsearch.search.scheduling.SearchLoadMetrics;
+import org.elasticsearch.search.scheduling.SearchMemoryMetrics;
 import org.elasticsearch.search.sort.SortBuilders;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.TaskId;
@@ -86,6 +88,7 @@ import org.elasticsearch.test.InternalAggregationTestCase;
 import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.test.transport.MockTransportService;
 import org.elasticsearch.threadpool.TestThreadPool;
+import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.BytesTransportResponse;
 import org.elasticsearch.transport.CloseableConnection;
 import org.elasticsearch.transport.RequestHandlerRegistry;
@@ -169,7 +172,7 @@ public class SearchQueryThenFetchAsyncActionTests extends ESTestCase {
         // Collect birth refs to release after latch.await(), mirroring InboundHandler's
         // response.decRef() that runs after handleResponse returns.
         List<QuerySearchResult> resultsToRelease = Collections.synchronizedList(new ArrayList<>());
-        var transportService = mock(TransportService.class);
+        var transportService = mockTransportService();
         when(transportService.getLocalNode()).thenReturn(primaryNode);
         SearchTransportService searchTransportService = new SearchTransportService(transportService, null, null) {
             @Override
@@ -457,7 +460,7 @@ public class SearchQueryThenFetchAsyncActionTests extends ESTestCase {
         List<Runnable> forked = new ArrayList<>();
         List<ShardSearchContextId> freedContexts = new ArrayList<>();
         // Only getLocalNode is used, as the sends are overridden below; a real TransportService needs a transport and thread pool
-        var transportService = mock(TransportService.class);
+        var transportService = mockTransportService();
         when(transportService.getLocalNode()).thenReturn(node);
         SearchTransportService searchTransportService = new SearchTransportService(transportService, null, null) {
             @Override
@@ -620,7 +623,7 @@ public class SearchQueryThenFetchAsyncActionTests extends ESTestCase {
         AtomicReference<CircuitBreakingException> trip = new AtomicReference<>();
         List<QuerySearchResult> resultsToRelease = Collections.synchronizedList(new ArrayList<>());
         Map<Integer, Runnable> responses = new ConcurrentHashMap<>();
-        var transportService = mock(TransportService.class);
+        var transportService = mockTransportService();
         when(transportService.getLocalNode()).thenReturn(primaryNode);
         SearchTransportService searchTransportService = new SearchTransportService(transportService, null, null) {
             @Override
@@ -763,7 +766,7 @@ public class SearchQueryThenFetchAsyncActionTests extends ESTestCase {
         }
 
         Map<String, TransportResponseHandler<?>> batches = new ConcurrentHashMap<>();
-        var transportService = mock(TransportService.class);
+        var transportService = mockTransportService();
         when(transportService.getLocalNode()).thenReturn(coordinator);
         doAnswer(invocation -> {
             Transport.Connection connection = invocation.getArgument(0);
@@ -847,7 +850,7 @@ public class SearchQueryThenFetchAsyncActionTests extends ESTestCase {
         Map<Integer, Runnable> responses = new ConcurrentHashMap<>();
         List<ShardSearchContextId> freedContexts = Collections.synchronizedList(new ArrayList<>());
         List<QuerySearchResult> resultsToRelease = Collections.synchronizedList(new ArrayList<>());
-        var transportService = mock(TransportService.class);
+        var transportService = mockTransportService();
         when(transportService.getLocalNode()).thenReturn(DiscoveryNodeUtils.create("coordinator"));
         SearchTransportService searchTransportService = new SearchTransportService(transportService, null, null) {
             @Override
@@ -956,7 +959,7 @@ public class SearchQueryThenFetchAsyncActionTests extends ESTestCase {
 
         Map<Integer, Runnable> responses = new ConcurrentHashMap<>();
         AtomicReference<CircuitBreakingException> trip = new AtomicReference<>();
-        var transportService = mock(TransportService.class);
+        var transportService = mockTransportService();
         when(transportService.getLocalNode()).thenReturn(DiscoveryNodeUtils.create("coordinator"));
         SearchTransportService searchTransportService = new SearchTransportService(transportService, null, null) {
             @Override
@@ -1028,7 +1031,7 @@ public class SearchQueryThenFetchAsyncActionTests extends ESTestCase {
         List<Integer> sentShards = Collections.synchronizedList(new ArrayList<>());
         AtomicReference<Runnable> tripFirst = new AtomicReference<>();
         AtomicReference<CircuitBreakingException> trip = new AtomicReference<>();
-        var transportService = mock(TransportService.class);
+        var transportService = mockTransportService();
         when(transportService.getLocalNode()).thenReturn(DiscoveryNodeUtils.create("coordinator"));
         SearchTransportService searchTransportService = new SearchTransportService(transportService, null, null) {
             @Override
@@ -1091,7 +1094,7 @@ public class SearchQueryThenFetchAsyncActionTests extends ESTestCase {
 
         List<String> sentNodes = Collections.synchronizedList(new ArrayList<>());
         AtomicReference<CircuitBreakingException> trip = new AtomicReference<>();
-        var transportService = mock(TransportService.class);
+        var transportService = mockTransportService();
         when(transportService.getLocalNode()).thenReturn(coordinator);
         doAnswer(invocation -> {
             Transport.Connection connection = invocation.getArgument(0);
@@ -1158,7 +1161,7 @@ public class SearchQueryThenFetchAsyncActionTests extends ESTestCase {
         AtomicReference<CircuitBreakingException> trip = new AtomicReference<>();
         // Unused, as sendExecuteQuery is overridden below, but SearchTransportService needs one; a real one needs a
         // transport and thread pool
-        var transportService = mock(TransportService.class);
+        var transportService = mockTransportService();
         SearchTransportService searchTransportService = new SearchTransportService(transportService, null, null) {
             @Override
             public void sendExecuteQuery(
@@ -1238,7 +1241,7 @@ public class SearchQueryThenFetchAsyncActionTests extends ESTestCase {
         AtomicReference<CircuitBreakingException> trip = new AtomicReference<>();
         // Only getLocalNode and sendChildRequest are used, to capture each batch's handler; a real TransportService needs a transport
         // and thread pool
-        var transportService = mock(TransportService.class);
+        var transportService = mockTransportService();
         when(transportService.getLocalNode()).thenReturn(DiscoveryNodeUtils.create("coordinator"));
         doAnswer(invocation -> {
             failuresWhenSent.add(failures.size());
@@ -1315,7 +1318,7 @@ public class SearchQueryThenFetchAsyncActionTests extends ESTestCase {
         }
 
         AtomicReference<TransportResponseHandler<?>> batch = new AtomicReference<>();
-        var transportService = mock(TransportService.class);
+        var transportService = mockTransportService();
         when(transportService.getLocalNode()).thenReturn(DiscoveryNodeUtils.create("coordinator"));
         doAnswer(invocation -> {
             batch.set(invocation.getArgument(4));
@@ -1480,7 +1483,7 @@ public class SearchQueryThenFetchAsyncActionTests extends ESTestCase {
         // Collect birth refs to release after latch.await(), mirroring InboundHandler's
         // response.decRef() that runs after handleResponse returns.
         List<QuerySearchResult> resultsToRelease = Collections.synchronizedList(new ArrayList<>());
-        var transportService = mock(TransportService.class);
+        var transportService = mockTransportService();
         when(transportService.getLocalNode()).thenReturn(primaryNode);
         SearchTransportService searchTransportService = new SearchTransportService(transportService, null, null) {
             @Override
@@ -1844,7 +1847,12 @@ public class SearchQueryThenFetchAsyncActionTests extends ESTestCase {
         long reported = 0;
         var registry = new NamedWriteableRegistry(
             List.of(
-                new NamedWriteableRegistry.Entry(DirectoryMetrics.PluggableMetrics.class, SearchLoadMetrics.NAME, SearchLoadMetrics::new)
+                new NamedWriteableRegistry.Entry(DirectoryMetrics.PluggableMetrics.class, SearchLoadMetrics.NAME, SearchLoadMetrics::new),
+                new NamedWriteableRegistry.Entry(
+                    DirectoryMetrics.PluggableMetrics.class,
+                    SearchMemoryMetrics.NAME,
+                    SearchMemoryMetrics::new
+                )
             )
         );
         try (StreamInput in = new NamedWriteableAwareStreamInput(((BytesTransportResponse) channel.response).streamInput(), registry)) {
@@ -1981,7 +1989,12 @@ public class SearchQueryThenFetchAsyncActionTests extends ESTestCase {
             }
 
             @Override
-            public void executeQueryPhase(ShardSearchRequest req, CancellableTask task, ActionListener<SearchPhaseResult> listener) {
+            public void executeQueryPhase(
+                ShardSearchRequest req,
+                CancellableTask task,
+                ActionListener<SearchPhaseResult> listener,
+                Consumer<SearchLoadMetrics> failedLoad
+            ) {
                 QuerySearchResult result = new QuerySearchResult(
                     new ShardSearchContextId(UUIDs.randomBase64UUID(), 1),
                     new SearchShardTarget(transport.getLocalNode().getId(), req.shardId(), null),
@@ -2141,7 +2154,12 @@ public class SearchQueryThenFetchAsyncActionTests extends ESTestCase {
             }
 
             @Override
-            public void executeQueryPhase(ShardSearchRequest req, CancellableTask task, ActionListener<SearchPhaseResult> listener) {
+            public void executeQueryPhase(
+                ShardSearchRequest req,
+                CancellableTask task,
+                ActionListener<SearchPhaseResult> listener,
+                Consumer<SearchLoadMetrics> failedLoad
+            ) {
                 QuerySearchResult result = new QuerySearchResult(
                     new ShardSearchContextId(UUIDs.randomBase64UUID(), 1),
                     new SearchShardTarget(transport.getLocalNode().getId(), req.shardId(), null),
@@ -2235,4 +2253,14 @@ public class SearchQueryThenFetchAsyncActionTests extends ESTestCase {
         }
     }
 
+    /**
+     * A mocked transport service. Its thread pool is mocked too, as the search only reads response headers from its thread context.
+     */
+    private static TransportService mockTransportService() {
+        ThreadPool threadPool = mock(ThreadPool.class);
+        when(threadPool.getThreadContext()).thenReturn(new ThreadContext(Settings.EMPTY));
+        TransportService transportService = mock(TransportService.class);
+        when(transportService.getThreadPool()).thenReturn(threadPool);
+        return transportService;
+    }
 }

@@ -130,7 +130,7 @@ public class StatelessCommitNotificationsIT extends AbstractStatelessPluginInteg
                 sharedBlobCacheWarmingService,
                 refreshManagerService,
                 reshardIndexService,
-                statelessCommitService.getCommitBCCResolverForShard(engineConfig.getShardId()),
+                statelessCommitService.getCommitBlobsDependenciesResolverForShard(engineConfig.getShardId()),
                 documentParsingProvider,
                 engineMetrics,
                 indexEngineDynamicSettings,

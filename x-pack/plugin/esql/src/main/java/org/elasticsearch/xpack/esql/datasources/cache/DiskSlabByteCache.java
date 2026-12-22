@@ -36,6 +36,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Deque;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -52,6 +53,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongSupplier;
+import java.util.function.Predicate;
 import java.util.zip.CRC32C;
 
 /**
@@ -167,6 +169,9 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
     @FunctionalInterface
     public interface PublishAction {
         void publish(Runnable commit);
+
+        /** Called once if a queued task terminates before reaching {@link #publish(Runnable)}. */
+        default void onAborted() {}
     }
 
     /** Bounded sink passed to {@link StreamingWriter} producers. */
@@ -212,12 +217,20 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
             return slot.kind;
         }
 
+        boolean hasExpiry() {
+            return slot.hasExpiry;
+        }
+
         long expiresAtNanos() {
             return slot.expiresAtNanos;
         }
 
         int slabRefCountForTests() {
             return slab.refCount.get();
+        }
+
+        long ticket() {
+            return slot.ticket;
         }
 
         @Override
@@ -408,16 +421,24 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
         private final long offset;
         private final int length;
         private final int crc32c;
+        private final boolean hasExpiry;
         private final long expiresAtNanos;
+        private final long ticket;
         private final Kind kind;
         private volatile boolean hit;
 
-        private SlabSlot(int slabId, long offset, int length, int crc32c, long expiresAtNanos, Kind kind) {
+        private SlabSlot(int slabId, long offset, int length, int crc32c, boolean hasExpiry, long expiresAtNanos, Kind kind) {
+            this(slabId, offset, length, crc32c, hasExpiry, expiresAtNanos, 0L, kind);
+        }
+
+        private SlabSlot(int slabId, long offset, int length, int crc32c, boolean hasExpiry, long expiresAtNanos, long ticket, Kind kind) {
             this.slabId = slabId;
             this.offset = offset;
             this.length = length;
             this.crc32c = crc32c;
+            this.hasExpiry = hasExpiry;
             this.expiresAtNanos = expiresAtNanos;
+            this.ticket = ticket;
             this.kind = kind;
         }
     }
@@ -439,7 +460,9 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
         @Nullable
         private byte[] bytes;
         private final int encodedLength;
+        private final boolean hasExpiry;
         private final long expiresAtNanos;
+        private final long ticket;
         private final PendingWrite pendingWrite;
         private final long epoch;
         @Nullable
@@ -450,6 +473,7 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
         private StreamingWriter streamingProducer;
         private final boolean streaming;
         private final long estimatedProducerHeapBytes;
+        private boolean publishInvoked;
         private boolean released;
 
         private WriteTask(
@@ -457,7 +481,9 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
             Kind kind,
             @Nullable byte[] bytes,
             int encodedLength,
+            boolean hasExpiry,
             long expiresAtNanos,
+            long ticket,
             PendingWrite pendingWrite,
             long epoch,
             @Nullable PublishAction publishAction,
@@ -469,7 +495,9 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
             this.kind = kind;
             this.bytes = bytes;
             this.encodedLength = encodedLength;
+            this.hasExpiry = hasExpiry;
             this.expiresAtNanos = expiresAtNanos;
+            this.ticket = ticket;
             this.pendingWrite = pendingWrite;
             this.epoch = epoch;
             this.publishAction = publishAction;
@@ -1178,15 +1206,20 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
     }
 
     private boolean isExpired(SlabSlot slot) {
-        return slot.expiresAtNanos != 0L && (nanoClock.getAsLong() - slot.expiresAtNanos) >= 0L;
+        return isExpired(slot.hasExpiry, slot.expiresAtNanos);
     }
 
-    private long computeExpiresAt(long ttlNanos) {
-        if (ttlNanos <= 0L) {
-            return 0L;
-        }
-        long expires = nanoClock.getAsLong() + ttlNanos;
-        return expires == 0L ? 1L : expires;
+    private boolean isExpired(boolean hasExpiry, long expiresAtNanos) {
+        return hasExpiry && (nanoClock.getAsLong() - expiresAtNanos) >= 0L;
+    }
+
+    boolean isClosed() {
+        return closed.get();
+    }
+
+    /** Returns {@code true} only if {@code lease}'s exact slot is still live, unexpired, and indexed. */
+    boolean isLeaseCurrent(ReadLease lease) {
+        return lease != null && closed.get() == false && index.get(lease.key) == lease.slot && isExpired(lease.slot) == false;
     }
 
     /** Returns {@code true} if {@code key} is currently indexed, unexpired, and the cache is open. */
@@ -1270,7 +1303,7 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
             || closed.get()) {
             return;
         }
-        offerCopyAsync(key, Kind.METADATA, ByteBuffer.wrap(bytes), 0L, null, captureFooterInsertionCallback());
+        offerCopyAsync(key, Kind.METADATA, ByteBuffer.wrap(bytes), false, 0L, null, captureFooterInsertionCallback());
     }
 
     /**
@@ -1311,7 +1344,7 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
                 throw new NullPointerException("loader returned null for key [" + key + "]");
             }
             if (loaded.length > 0 && loaded.length <= metaRing.maxEntryBytes && closed.get() == false) {
-                offerCopyAsync(key, Kind.METADATA, ByteBuffer.wrap(loaded), 0L, null, captureFooterInsertionCallback());
+                offerCopyAsync(key, Kind.METADATA, ByteBuffer.wrap(loaded), false, 0L, null, captureFooterInsertionCallback());
             }
             created.complete(loaded);
             return loaded;
@@ -1382,6 +1415,33 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
             SlabSlot removed = index.remove(key);
             if (removed != null) {
                 liveIndexedBytes.addAndGet(-removed.length);
+            }
+        }
+    }
+
+    /**
+     * Linearizably invalidates every key matched by {@code keyPredicate} across both
+     * {@link #index} and in-flight writes without affecting other namespaces in the shared ring.
+     */
+    public void invalidateMatching(Predicate<Object> keyPredicate) {
+        if (keyPredicate == null) {
+            return;
+        }
+        synchronized (publishLock) {
+            for (Map.Entry<Object, List<PendingWrite>> entry : activeWrites.entrySet()) {
+                if (keyPredicate.test(entry.getKey())) {
+                    for (PendingWrite pw : entry.getValue()) {
+                        pw.cancelled = true;
+                    }
+                }
+            }
+            Iterator<Map.Entry<Object, SlabSlot>> it = index.entrySet().iterator();
+            while (it.hasNext()) {
+                Map.Entry<Object, SlabSlot> entry = it.next();
+                if (keyPredicate.test(entry.getKey())) {
+                    liveIndexedBytes.addAndGet(-entry.getValue().length);
+                    it.remove();
+                }
             }
         }
     }
@@ -1594,7 +1654,7 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
             doorkeeperRejects.incrementAndGet();
             return false;
         }
-        return offerCopyAsync(key, Kind.DATA, ByteBuffer.wrap(bytes), 0L, null, null);
+        return offerCopyAsync(key, Kind.DATA, ByteBuffer.wrap(bytes), false, 0L, null, null);
     }
 
     /**
@@ -1614,7 +1674,7 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
             doorkeeperRejects.incrementAndGet();
             return false;
         }
-        return offerCopyAsync(key, Kind.DATA, src, 0L, null, null);
+        return offerCopyAsync(key, Kind.DATA, src, false, 0L, null, null);
     }
 
     /** Enqueues a typed {@link Kind#METADATA} entry with optional monotonic TTL and publish fence. */
@@ -1628,7 +1688,9 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
         if (key == null || bytes == null || bytes.length == 0 || bytes.length > metaRing.maxEntryBytes || closed.get()) {
             return false;
         }
-        return offerCopyAsync(key, Kind.METADATA, ByteBuffer.wrap(bytes), computeExpiresAt(ttlNanos), publishAction, onCommittedInsert);
+        boolean hasExpiry = ttlNanos > 0L;
+        long expiresAtNanos = hasExpiry ? nanoClock.getAsLong() + ttlNanos : 0L;
+        return offerCopyAsync(key, Kind.METADATA, ByteBuffer.wrap(bytes), hasExpiry, expiresAtNanos, publishAction, onCommittedInsert);
     }
 
     /**
@@ -1643,6 +1705,28 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
         int exactLength,
         long estimatedProducerHeapBytes,
         long expiresAtNanos,
+        @Nullable PublishAction publishAction,
+        StreamingWriter producer
+    ) {
+        return offerStreamingAsync(
+            key,
+            exactLength,
+            estimatedProducerHeapBytes,
+            expiresAtNanos != 0L,
+            expiresAtNanos,
+            0L,
+            publishAction,
+            producer
+        );
+    }
+
+    boolean offerStreamingAsync(
+        Object key,
+        int exactLength,
+        long estimatedProducerHeapBytes,
+        boolean hasExpiry,
+        long expiresAtNanos,
+        long ticket,
         @Nullable PublishAction publishAction,
         StreamingWriter producer
     ) {
@@ -1678,7 +1762,9 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
                     Kind.METADATA,
                     null,
                     exactLength,
+                    hasExpiry,
                     expiresAtNanos,
+                    ticket,
                     pw,
                     requestedRetireEpoch.get(),
                     publishAction,
@@ -1710,6 +1796,7 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
         Object key,
         Kind kind,
         ByteBuffer src,
+        boolean hasExpiry,
         long expiresAtNanos,
         @Nullable PublishAction publishAction,
         @Nullable Runnable onCommittedInsert
@@ -1742,7 +1829,9 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
                     kind,
                     copy,
                     len,
+                    hasExpiry,
                     expiresAtNanos,
+                    0L,
                     pw,
                     requestedRetireEpoch.get(),
                     publishAction,
@@ -1810,6 +1899,7 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
         // still blocked on a subsequent task cannot retain more heap than the charged budget.
         boolean streaming = task.isStreaming();
         long heapBytes = task.estimatedProducerHeapBytes;
+        PublishAction abortedAction = task.publishInvoked ? null : task.publishAction;
         task.streamingProducer = null;
         task.publishAction = null;
         task.onCommittedInsert = null;
@@ -1817,6 +1907,13 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
         pendingWriteBytes.addAndGet(-task.encodedLength);
         if (streaming) {
             releaseStreamingBudget(heapBytes);
+        }
+        if (abortedAction != null) {
+            try {
+                abortedAction.onAborted();
+            } catch (RuntimeException e) {
+                logger.debug("disk cache publish abort callback failed for key [{}]", task.key, e);
+            }
         }
     }
 
@@ -1938,7 +2035,7 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
             if (closed.get()
                 || task.pendingWrite.cancelled
                 || task.epoch < requestedRetireEpoch.get()
-                || (task.expiresAtNanos != 0L && (nanoClock.getAsLong() - task.expiresAtNanos) >= 0L)) {
+                || isExpired(task.hasExpiry, task.expiresAtNanos)) {
                 releaseTaskResources(task);
                 continue;
             }
@@ -2039,6 +2136,7 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
                     preWritePos + relOffsets[i],
                     task.bytes.length,
                     crcs[i],
+                    task.hasExpiry,
                     task.expiresAtNanos,
                     task.kind
                 );
@@ -2080,7 +2178,7 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
         }
         target.writePos = preWritePos + len;
         target.committedBytes = target.writePos;
-        SlabSlot slot = new SlabSlot(target.id, preWritePos, len, crc, task.expiresAtNanos, task.kind);
+        SlabSlot slot = new SlabSlot(target.id, preWritePos, len, crc, task.hasExpiry, task.expiresAtNanos, task.kind);
         if (ensureGlobalEntryCapacity(ring, task.key, target)) {
             target.entries.add(new SlabEntry(task.key, slot));
             publishTaskSlot(task, slot);
@@ -2118,7 +2216,7 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
         }
         target.writePos = preWritePos + exactLen;
         target.committedBytes = target.writePos;
-        SlabSlot slot = new SlabSlot(target.id, preWritePos, exactLen, crc, task.expiresAtNanos, task.kind);
+        SlabSlot slot = new SlabSlot(target.id, preWritePos, exactLen, crc, task.hasExpiry, task.expiresAtNanos, task.ticket, task.kind);
         if (ensureGlobalEntryCapacity(ring, task.key, target)) {
             target.entries.add(new SlabEntry(task.key, slot));
             publishTaskSlot(task, slot);
@@ -2128,6 +2226,7 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
     }
 
     private void publishTaskSlot(WriteTask task, SlabSlot slot) {
+        task.publishInvoked = true;
         if (task.publishAction == null) {
             commitSlotUnderPublishLock(task, slot);
             return;
@@ -2150,7 +2249,11 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
             if (isExpired(slot)) {
                 return false;
             }
-            if (index.size() >= maxEntries && index.containsKey(task.key) == false) {
+            SlabSlot existing = index.get(task.key);
+            if (existing != null && task.ticket != 0L && existing.ticket > task.ticket) {
+                return false;
+            }
+            if (index.size() >= maxEntries && existing == null) {
                 drops.incrementAndGet();
                 return false;
             }
@@ -2340,7 +2443,16 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
                 dest.writePos = preWritePos + oldSlot.length;
                 dest.committedBytes = dest.writePos;
                 relocatedBytes += oldSlot.length;
-                SlabSlot newSlot = new SlabSlot(dest.id, preWritePos, oldSlot.length, oldSlot.crc32c, oldSlot.expiresAtNanos, oldSlot.kind);
+                SlabSlot newSlot = new SlabSlot(
+                    dest.id,
+                    preWritePos,
+                    oldSlot.length,
+                    oldSlot.crc32c,
+                    oldSlot.hasExpiry,
+                    oldSlot.expiresAtNanos,
+                    oldSlot.ticket,
+                    oldSlot.kind
+                );
                 if (replaceSlotExact(entry.key, oldSlot, newSlot)) {
                     dest.entries.add(new SlabEntry(entry.key, newSlot));
                     relocations.incrementAndGet();

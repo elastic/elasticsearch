@@ -185,4 +185,46 @@ final class DictionaryFileList implements FileList {
     public List<String> listingWarnings() {
         return listingWarnings;
     }
+
+    String basePath() {
+        return basePath;
+    }
+
+    int tokenCount() {
+        return tokens.length;
+    }
+
+    String tokenAt(int i) {
+        return tokens[i];
+    }
+
+    int pathTokenCount() {
+        return pathTokens.length;
+    }
+
+    short pathTokenAt(int i) {
+        return pathTokens[i];
+    }
+
+    int pathStartAt(int i) {
+        return pathStarts[i];
+    }
+
+    long sizeAt(int i) {
+        return sizes[i];
+    }
+
+    long mtimeAt(int i) {
+        return mtimesMillis[i];
+    }
+
+    @Nullable
+    ListingVersions versions() {
+        return versions;
+    }
+
+    @Nullable
+    String sharedExtension() {
+        return sharedExtension;
+    }
 }

@@ -1,7 +1,7 @@
 {
   "watcher.start": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-watcher-start",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-watcher-start",
       "description": "Start the watch service"
     },
     "stability": "stable",

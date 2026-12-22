@@ -437,6 +437,7 @@ public class MapperUtils {
                 sample.aggregates(),
                 sample.originalAggregates(),
                 sample.sampleProbability(),
+                sample.seed(),
                 aggMode,
                 intermediateAttributes,
                 AbstractPhysicalOperationProviders.intermediateAttributes(sample.originalAggregates(), sample.groupings()),

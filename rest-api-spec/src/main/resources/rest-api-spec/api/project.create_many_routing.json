@@ -1,7 +1,7 @@
 {
   "project.create_many_routing": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch#TODO",
+      "url": "https://www.elastic.co/docs/api/elasticsearch-serverless/operation/operation-project-create-many-routing",
       "description": "Create or update named project routing expressions"
     },
     "stability": "experimental",

@@ -31,6 +31,7 @@ import org.elasticsearch.index.query.TermQueryBuilder;
 import org.elasticsearch.inference.DecisionQuestions;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.core.enrich.EnrichPolicy;
+import org.elasticsearch.xpack.esql.analysis.ColumnDescription;
 import org.elasticsearch.xpack.esql.core.capabilities.UnresolvedException;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeMap;
@@ -536,6 +537,9 @@ public class EsqlNodeSubclassTests<T extends B, B extends Node<B>> extends NodeS
         } else if (argClass == Grok.Parser.class) {
             // Grok.Parser is a record / final, cannot be mocked
             return Grok.pattern(Source.EMPTY, randomGrokPattern());
+        } else if (argClass == ColumnDescription.class) {
+            // ColumnDescription is a record, cannot be mocked
+            return new ColumnDescription(null, null, randomAlphaOfLength(5), null, List.of(), null, null, List.of(), List.of(), null);
         } else if (argClass == IntoOptions.class) {
             return randomIntoOptions();
         } else if (argClass == FileList.class) {

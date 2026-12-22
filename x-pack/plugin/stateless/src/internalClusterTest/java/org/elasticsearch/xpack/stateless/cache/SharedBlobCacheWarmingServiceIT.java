@@ -90,6 +90,7 @@ import org.elasticsearch.xpack.stateless.action.NewCommitNotificationRequest;
 import org.elasticsearch.xpack.stateless.action.TransportGetVirtualBatchedCompoundCommitChunkAction;
 import org.elasticsearch.xpack.stateless.action.TransportNewCommitNotificationAction;
 import org.elasticsearch.xpack.stateless.cache.SearchRecoveryTimeout.TimeoutContext;
+import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService.AbstractWarmer.WarmSearchBlobByteRangeTask;
 import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService.Type;
 import org.elasticsearch.xpack.stateless.commits.BccBlob;
 import org.elasticsearch.xpack.stateless.commits.HollowShardsService;
@@ -97,6 +98,7 @@ import org.elasticsearch.xpack.stateless.commits.StatelessCommitService;
 import org.elasticsearch.xpack.stateless.engine.HollowIndexEngine;
 import org.elasticsearch.xpack.stateless.engine.IndexEngine;
 import org.elasticsearch.xpack.stateless.engine.SearchEngine;
+import org.elasticsearch.xpack.stateless.engine.SearchEngineTestUtils;
 import org.elasticsearch.xpack.stateless.lucene.BlobStoreCacheDirectory;
 import org.elasticsearch.xpack.stateless.lucene.BlobStoreCacheDirectoryMetrics;
 import org.elasticsearch.xpack.stateless.lucene.FileCacheKey;
@@ -1547,7 +1549,7 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
         safeAwait(warmCacheReturnedLatch);
         assertTrue(
             "expect at least one offline byte-range warming task to have been enqueued, got " + capturedTasks,
-            capturedTasks.stream().anyMatch(task -> task instanceof SharedBlobCacheWarmingService.AbstractWarmer.WarmBlobByteRangeTask)
+            capturedTasks.stream().anyMatch(task -> task instanceof WarmSearchBlobByteRangeTask)
         );
 
         final var shardId = new ShardId(resolveIndex(indexName), 0);
@@ -1695,12 +1697,20 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
             });
             assertThat(targetShard.state(), equalTo(IndexShardState.RECOVERING));
             assertFalse("searchReadyGate must still be closed before offline warming finishes", searchReady.isDone());
+            assertFalse(
+                "reshard warming must stay disabled during offline warming",
+                SearchEngineTestUtils.isReshardWarmingEnabled(targetEngine)
+            );
 
             // Release offline warming and verify cutover completes cleanly: normal search sees all docs and, for relocation,
             // the relocated PIT still sees only the original commit from before relocation.
             warmingServiceOnTargetNode.releaseSearchWarmingCompletion();
             ensureGreen(indexName);
             safeGet(searchReady);
+            assertTrue(
+                "reshard warming must be enabled once recovery completes",
+                SearchEngineTestUtils.isReshardWarmingEnabled(targetEngine)
+            );
             assertHitCount(
                 client(targetSearchNode).prepareSearch(indexName).setPreference("_local").setSize(0),
                 initialDocs + docsDuringWarming
@@ -1911,7 +1921,7 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
         safeAwait(warmCacheReturnedLatch);
         assertTrue(
             "expect at least one offline byte-range warming task to have been enqueued, got " + capturedTasks,
-            capturedTasks.stream().anyMatch(task -> task instanceof SharedBlobCacheWarmingService.AbstractWarmer.WarmBlobByteRangeTask)
+            capturedTasks.stream().anyMatch(task -> task instanceof WarmSearchBlobByteRangeTask)
         );
 
         final var searchShard = findSearchShard(indexName);

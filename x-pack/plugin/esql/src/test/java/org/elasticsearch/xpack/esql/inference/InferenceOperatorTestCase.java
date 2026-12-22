@@ -179,7 +179,7 @@ public abstract class InferenceOperatorTestCase<InferenceResultsType extends Inf
                         } else if (action instanceof RerankAction && request instanceof RerankAction.Request rerankRequest) {
                             inputs = rerankRequest.getRerankRequest().inputs().stream().map(InferenceString::value).toList();
                         } else if (action instanceof DecisionAction && request instanceof DecisionAction.Request decisionRequest) {
-                            inputs = List.of(decisionRequest.getDecisionRequest().input().value());
+                            inputs = List.of(decisionRequest.getDecisionRequest().input().value().value());
                         } else {
                             listener.onFailure(new UnsupportedOperationException("Unexpected action: " + action));
                             return;

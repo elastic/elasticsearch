@@ -20,7 +20,7 @@ import org.elasticsearch.core.Releasables;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.inference.DecisionQuestions;
 import org.elasticsearch.inference.DecisionRequest;
-import org.elasticsearch.inference.InferenceString;
+import org.elasticsearch.inference.InferenceStringGroup;
 import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentType;
@@ -86,7 +86,7 @@ class DecisionRequestIterator implements BulkInferenceRequestItemIterator {
         positionValueCounts.addValue(1);
         var request = new DecisionAction.Request(
             inferenceId,
-            new DecisionRequest(InferenceString.ofText(input), taskSettings),
+            new DecisionRequest(new InferenceStringGroup(input), taskSettings),
             new InferenceContext(ESQL_PRODUCT_USE_CASE),
             timeout
         );

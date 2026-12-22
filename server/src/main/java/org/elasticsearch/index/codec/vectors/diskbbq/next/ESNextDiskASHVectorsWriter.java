@@ -26,6 +26,7 @@ import org.apache.lucene.index.SortedDocValues;
 import org.apache.lucene.index.VectorEncoding;
 import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.search.TaskExecutor;
+import org.apache.lucene.store.DataAccessHint;
 import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.store.IndexOutput;
 import org.apache.lucene.util.IORunnable;
@@ -142,6 +143,12 @@ public class ESNextDiskASHVectorsWriter extends IVFVectorsWriter<FlatCentroidInd
         this.ashConfigResolver = ashConfigResolver;
         this.segmentBuildBreaker = segmentBuildBreaker;
         this.projectionRegistry = AshProjectionRegistry.of(state.segmentInfo.dir);
+    }
+
+    /** Posting lists read the raw vectors cluster by cluster. */
+    @Override
+    protected DataAccessHint postingsVectorsAccess() {
+        return DataAccessHint.RANDOM;
     }
 
     private IvfSegmentConfig.AshConfig ashConfig(FieldInfo fieldInfo) {

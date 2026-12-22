@@ -28,6 +28,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
 
@@ -70,7 +71,7 @@ public class DatafeedDelayedDataDetectorTests extends ESTestCase {
             WINDOW_MS,
             "job",
             clientRespondingWith(List.of(unchanged, withMissing, dataRemoved)),
-            (start, end) -> currentCounts,
+            (start, end) -> new BucketEventCounter.BucketEventCounts(currentCounts, true),
             () -> LATEST_FINALIZED_BUCKET_MS
         );
 
@@ -172,13 +173,91 @@ public class DatafeedDelayedDataDetectorTests extends ESTestCase {
         );
     }
 
+    public void testLowerReadShouldNotBeABaseForALaterRise() {
+        Bucket bucket = newBucket(LATEST_FINALIZED_BUCKET_MS - 2 * BUCKET_SPAN_MS, 3L);
+        long bucketEnd = bucket.getTimestamp().getTime() + BUCKET_SPAN_MS;
+        Map<Long, Long> counts = new HashMap<>(Map.of(bucket.getTimestamp().getTime(), 3L));
+        AtomicLong now = new AtomicLong(LATEST_FINALIZED_BUCKET_MS + BUCKET_SPAN_MS);
+        DatafeedDelayedDataDetector detector = detector(() -> List.of(bucket), counts, now);
+        detector.detectMissingData(LATEST_FINALIZED_BUCKET_MS);
+
+        counts.put(bucket.getTimestamp().getTime(), 7L);
+        now.set(LATEST_FINALIZED_BUCKET_MS + 3 * BUCKET_SPAN_MS);
+        long riseSeenAt = now.get();
+        detector.detectMissingData(LATEST_FINALIZED_BUCKET_MS);
+
+        counts.put(bucket.getTimestamp().getTime(), 5L);
+        now.set(LATEST_FINALIZED_BUCKET_MS + 5 * BUCKET_SPAN_MS);
+        detector.detectMissingData(LATEST_FINALIZED_BUCKET_MS);
+
+        counts.put(bucket.getTimestamp().getTime(), 7L);
+        now.set(LATEST_FINALIZED_BUCKET_MS + 7 * BUCKET_SPAN_MS);
+        assertThat(
+            detector.detectMissingData(LATEST_FINALIZED_BUCKET_MS),
+            equalTo(List.of(BucketWithMissingData.fromMissingAndBucket(4L, bucket, riseSeenAt - bucketEnd)))
+        );
+    }
+
+    public void testPartialReadShouldNotChangeTheHistory() {
+        Bucket bucket = newBucket(LATEST_FINALIZED_BUCKET_MS - 2 * BUCKET_SPAN_MS, 3L);
+        long bucketEnd = bucket.getTimestamp().getTime() + BUCKET_SPAN_MS;
+        Map<Long, Long> counts = new HashMap<>(Map.of(bucket.getTimestamp().getTime(), 3L));
+        AtomicLong now = new AtomicLong(LATEST_FINALIZED_BUCKET_MS + BUCKET_SPAN_MS);
+        AtomicBoolean complete = new AtomicBoolean(true);
+        DatafeedDelayedDataDetector detector = detector(() -> List.of(bucket), counts, now, complete);
+        detector.detectMissingData(LATEST_FINALIZED_BUCKET_MS);
+
+        counts.put(bucket.getTimestamp().getTime(), 7L);
+        complete.set(false);
+        now.set(LATEST_FINALIZED_BUCKET_MS + 3 * BUCKET_SPAN_MS);
+        assertThat(
+            detector.detectMissingData(LATEST_FINALIZED_BUCKET_MS),
+            equalTo(List.of(BucketWithMissingData.fromMissingAndBucket(4L, bucket)))
+        );
+
+        complete.set(true);
+        now.set(LATEST_FINALIZED_BUCKET_MS + 5 * BUCKET_SPAN_MS);
+        assertThat(
+            detector.detectMissingData(LATEST_FINALIZED_BUCKET_MS),
+            equalTo(List.of(BucketWithMissingData.fromMissingAndBucket(4L, bucket, now.get() - bucketEnd)))
+        );
+    }
+
+    public void testPartialFirstReadShouldNotBuildTheHistory() {
+        Bucket bucket = newBucket(LATEST_FINALIZED_BUCKET_MS - 2 * BUCKET_SPAN_MS, 3L);
+        Map<Long, Long> counts = new HashMap<>(Map.of(bucket.getTimestamp().getTime(), 7L));
+        AtomicLong now = new AtomicLong(LATEST_FINALIZED_BUCKET_MS + BUCKET_SPAN_MS);
+        AtomicBoolean complete = new AtomicBoolean(false);
+        List<Bucket> finalized = new ArrayList<>();
+        DatafeedDelayedDataDetector detector = detector(() -> List.copyOf(finalized), counts, now, complete);
+        detector.detectMissingData(LATEST_FINALIZED_BUCKET_MS);
+
+        // The first complete read builds the history, so a bucket that already misses data has no delay
+        finalized.add(bucket);
+        complete.set(true);
+        now.set(LATEST_FINALIZED_BUCKET_MS + 5 * BUCKET_SPAN_MS);
+        assertThat(
+            detector.detectMissingData(LATEST_FINALIZED_BUCKET_MS),
+            equalTo(List.of(BucketWithMissingData.fromMissingAndBucket(4L, bucket)))
+        );
+    }
+
     private DatafeedDelayedDataDetector detector(Supplier<List<Bucket>> finalizedBuckets, Map<Long, Long> counts, AtomicLong now) {
+        return detector(finalizedBuckets, counts, now, new AtomicBoolean(true));
+    }
+
+    private DatafeedDelayedDataDetector detector(
+        Supplier<List<Bucket>> finalizedBuckets,
+        Map<Long, Long> counts,
+        AtomicLong now,
+        AtomicBoolean complete
+    ) {
         return new DatafeedDelayedDataDetector(
             BUCKET_SPAN_MS,
             WINDOW_MS,
             "job",
             clientRespondingWith(finalizedBuckets),
-            (start, end) -> Map.copyOf(counts),
+            (start, end) -> new BucketEventCounter.BucketEventCounts(Map.copyOf(counts), complete.get()),
             now::get
         );
     }

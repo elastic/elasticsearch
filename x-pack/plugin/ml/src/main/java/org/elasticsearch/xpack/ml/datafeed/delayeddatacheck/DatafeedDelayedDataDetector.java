@@ -28,9 +28,10 @@ import static org.elasticsearch.xpack.core.ClientHelper.ML_ORIGIN;
  * Compares the job's finalized bucket event counts over a given window with the counts that a {@link BucketEventCounter}
  * reports for the datafeed source now, to determine if any data is missing.
  * <p>
- * The detector keeps, in memory only, the last count read for each bucket and the time of the read that last saw the count rise.
- * The first check after a start reads the whole window to build this history. A bucket that already misses data at that first
- * read has no rise time, because the rise could have happened at any time before.
+ * The detector keeps, in memory only, the highest count read for each bucket and the time of the read that last saw the count rise
+ * above it. The first complete check after a start builds this history. A bucket that already misses data at that first read has
+ * no rise time, because the rise could have happened at any time before. A read that is not complete does not change the history.
+ * A node move or restart loses the history, so one warning can repeat.
  */
 public class DatafeedDelayedDataDetector implements DelayedDataDetector {
 
@@ -46,11 +47,11 @@ public class DatafeedDelayedDataDetector implements DelayedDataDetector {
 
     /**
      * The read history of one bucket.
-     * @param lastCount the event count at the last read
-     * @param lastReadTimeMs the time of the last read
-     * @param riseTimeMs the time of the read that last saw the count rise, or {@code null} if no read saw a rise
+     * @param highestCount the highest event count of all complete reads. A lower read that recovers later is not a rise.
+     * @param lastReadTimeMs the time of the last complete read
+     * @param riseTimeMs the time of the read that last saw the count rise above the highest count, or {@code null} if no read saw a rise
      */
-    record BucketReadHistory(long lastCount, long lastReadTimeMs, Long riseTimeMs) {}
+    record BucketReadHistory(long highestCount, long lastReadTimeMs, Long riseTimeMs) {}
 
     DatafeedDelayedDataDetector(long bucketSpan, long window, String jobId, Client client, BucketEventCounter bucketEventCounter) {
         this(bucketSpan, window, jobId, client, bucketEventCounter, System::currentTimeMillis);
@@ -92,23 +93,27 @@ public class DatafeedDelayedDataDetector implements DelayedDataDetector {
         }
 
         List<Bucket> finalizedBuckets = checkBucketEvents(start, end);
-        Map<Long, Long> currentCounts = bucketEventCounter.currentBucketEventCounts(start, end);
+        BucketEventCounter.BucketEventCounts read = bucketEventCounter.countBucketEvents(start, end);
+        Map<Long, Long> currentCounts = read.counts();
         long readTimeMs = currentTimeMillis.getAsLong();
         history.keySet().removeIf(bucketStartMs -> bucketStartMs < start);
 
         List<BucketWithMissingData> missingData = new ArrayList<>();
         for (Bucket bucket : finalizedBuckets) {
             long missing = calculateMissing(currentCounts, bucket);
-            BucketReadHistory read = updateHistory(bucket, currentCounts, missing, readTimeMs);
+            BucketReadHistory bucketHistory = read.complete()
+                ? updateHistory(bucket, currentCounts, missing, readTimeMs)
+                : history.get(bucket.getEpoch() * 1000);
             // We only care about the situation when data is added to the indices
             // Older data could have been removed from the indices, and should not be considered "missing data"
             if (missing > 0) {
                 long bucketEndMs = bucket.getEpoch() * 1000 + bucketSpan;
-                Long observedDelayMs = read.riseTimeMs() == null ? null : read.riseTimeMs() - bucketEndMs;
+                Long riseTimeMs = bucketHistory == null ? null : bucketHistory.riseTimeMs();
+                Long observedDelayMs = riseTimeMs == null ? null : riseTimeMs - bucketEndMs;
                 missingData.add(BucketWithMissingData.fromMissingAndBucket(missing, bucket, observedDelayMs));
             }
         }
-        firstCheckDone = true;
+        firstCheckDone |= read.complete();
         return missingData;
     }
 
@@ -116,17 +121,18 @@ public class DatafeedDelayedDataDetector implements DelayedDataDetector {
         long bucketStartMs = bucket.getEpoch() * 1000;
         long count = currentCounts.getOrDefault(bucketStartMs, 0L);
         BucketReadHistory previous = history.get(bucketStartMs);
-        Long riseTimeMs;
+        BucketReadHistory updated;
         if (previous == null) {
             // The datafeed read this bucket with its finalized count. A bucket that is new since the last check and has more events
             // now got them before this read. At the first check the rise time is unknown.
-            riseTimeMs = firstCheckDone && missing > 0 ? readTimeMs : null;
+            updated = new BucketReadHistory(count, readTimeMs, firstCheckDone && missing > 0 ? readTimeMs : null);
+        } else if (count > previous.highestCount()) {
+            updated = new BucketReadHistory(count, readTimeMs, readTimeMs);
         } else {
-            riseTimeMs = count > previous.lastCount() ? Long.valueOf(readTimeMs) : previous.riseTimeMs();
+            updated = new BucketReadHistory(previous.highestCount(), readTimeMs, previous.riseTimeMs());
         }
-        BucketReadHistory read = new BucketReadHistory(count, readTimeMs, riseTimeMs);
-        history.put(bucketStartMs, read);
-        return read;
+        history.put(bucketStartMs, updated);
+        return updated;
     }
 
     @Override

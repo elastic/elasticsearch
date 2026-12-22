@@ -97,6 +97,7 @@ import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.nullValue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.same;
@@ -426,7 +427,8 @@ public class DatafeedJobTests extends ESTestCase {
         when(dataExtractorFactory.newExtractor(anyLong(), anyLong())).thenReturn(dataExtractor);
         datafeedJob.runRealtime();
 
-        String msg = "Datafeed has missed 10 documents due to ingest latency. "
+        String msg = "Datafeed has missed 10 documents due to ingest latency, "
+            + "latest bucket with missing data is [1970-01-01T00:00:02.000Z]. "
             + "Find the cause of the delay or increase query_delay (currently [1s]).";
         verify(auditor).warning(jobId, msg);
 
@@ -475,7 +477,8 @@ public class DatafeedJobTests extends ESTestCase {
         when(dataExtractorFactory.newExtractor(anyLong(), anyLong())).thenReturn(dataExtractor);
         datafeedJob.runRealtime();
 
-        msg = "Datafeed has missed 15 documents due to ingest latency. "
+        msg = "Datafeed has missed 15 documents due to ingest latency, "
+            + "latest bucket with missing data is [1970-01-01T00:00:06.000Z]. "
             + "Find the cause of the delay or increase query_delay (currently [1s]).";
 
         long annotationUpdateTime = currentTime;
@@ -520,7 +523,7 @@ public class DatafeedJobTests extends ESTestCase {
         verify(client, atMost(2)).index(any());
     }
 
-    public void testRealtimeRunShouldWarnAgainWhenTheRecommendedQueryDelayStepsUp() throws Exception {
+    public void testRealtimeRunShouldNotPrintTheRecommendedQueryDelayYet() throws Exception {
         flushJobResponse = new FlushJobAction.Response(true, Instant.ofEpochMilli(2000));
         when(flushJobFuture.actionGet()).thenReturn(flushJobResponse);
         when(client.execute(same(FlushJobAction.INSTANCE), flushJobRequests.capture())).thenReturn(flushJobFuture);
@@ -531,42 +534,17 @@ public class DatafeedJobTests extends ESTestCase {
         currentTime = DELAYED_DATA_FREQ_HALF;
         DatafeedJob datafeedJob = createDatafeedJob(100, 1000, 1000, -1, false, DELAYED_DATA_FREQ);
 
-        // The first three checks are written by the consecutive bucket throttle
-        for (int missing = 1; missing <= 3; missing++) {
-            runDelayedDataCheck(datafeedJob, bucket, missing, MINUTE_MS * 4);
+        // The consecutive bucket throttle writes the first three checks. A higher value does not write the fourth.
+        for (int missing = 1; missing <= 4; missing++) {
+            runDelayedDataCheck(datafeedJob, bucket, missing, MINUTE_MS * 4 * missing);
         }
-        // The fourth check is throttled, a value in the same step is not written
-        runDelayedDataCheck(datafeedJob, bucket, 4, MINUTE_MS * 5);
-        // The fifth check steps the value up from 5m to 10m, so it is written
-        runDelayedDataCheck(datafeedJob, bucket, 5, MINUTE_MS * 6);
-        // The sixth check drops the value, so it is not written
-        runDelayedDataCheck(datafeedJob, bucket, 6, MINUTE_MS * 2);
 
-        String expectedPrefix = "Datafeed has missed ";
         verify(auditor).warning(
             jobId,
-            expectedPrefix
-                + "3 documents due to ingest latency. "
-                + "Set query_delay to at least [5m] (currently [1s]) or find the cause of the delay."
+            "Datafeed has missed 3 documents due to ingest latency, latest bucket with missing data is [1970-01-01T00:00:02.000Z]. "
+                + "Find the cause of the delay or increase query_delay (currently [1s])."
         );
-        verify(auditor, never()).warning(
-            jobId,
-            expectedPrefix
-                + "4 documents due to ingest latency. "
-                + "Set query_delay to at least [5m] (currently [1s]) or find the cause of the delay."
-        );
-        verify(auditor).warning(
-            jobId,
-            expectedPrefix
-                + "5 documents due to ingest latency. "
-                + "Set query_delay to at least [10m] (currently [1s]) or find the cause of the delay."
-        );
-        verify(auditor, never()).warning(
-            jobId,
-            expectedPrefix
-                + "6 documents due to ingest latency. "
-                + "Set query_delay to at least [2m] (currently [1s]) or find the cause of the delay."
-        );
+        verify(auditor, times(3)).warning(eq(jobId), anyString());
     }
 
     private void runDelayedDataCheck(DatafeedJob datafeedJob, Bucket bucket, long missing, long observedDelayMs) throws Exception {

@@ -97,14 +97,28 @@ public class QueryDelayRecommender {
         return ((delayMs + DAY_MS - 1) / DAY_MS) * DAY_MS;
     }
 
-    public static String message(long missingDocumentCount, @Nullable Recommendation recommendation, long queryDelayMs) {
+    /**
+     * Returns the missing data message. Without a recommendation the message asks to find the cause of the delay.
+     */
+    public static String message(
+        long missingDocumentCount,
+        String latestBucketWithMissingData,
+        @Nullable Recommendation recommendation,
+        long queryDelayMs
+    ) {
         String currentQueryDelay = TimeValue.timeValueMillis(queryDelayMs).toString();
         if (recommendation == null) {
-            return Messages.getMessage(Messages.JOB_AUDIT_DATAFEED_MISSING_DATA_NO_RECOMMENDATION, missingDocumentCount, currentQueryDelay);
+            return Messages.getMessage(
+                Messages.JOB_AUDIT_DATAFEED_MISSING_DATA_NO_RECOMMENDATION,
+                missingDocumentCount,
+                latestBucketWithMissingData,
+                currentQueryDelay
+            );
         }
         String msg = Messages.getMessage(
             Messages.JOB_AUDIT_DATAFEED_MISSING_DATA,
             missingDocumentCount,
+            latestBucketWithMissingData,
             TimeValue.timeValueMillis(recommendation.queryDelayMs()).toString(),
             currentQueryDelay
         );

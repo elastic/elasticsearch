@@ -26,6 +26,7 @@ public class QueryDelayRecommenderTests extends ESTestCase {
     private static final long QUERY_DELAY_MS = TimeValue.timeValueSeconds(90).millis();
     private static final long WINDOW_MS = 2 * HOUR_MS;
     private static final long CHECK_INTERVAL_MS = 15 * MINUTE_MS;
+    private static final String LATEST_BUCKET = "2026-12-22T10:00:00.000Z";
 
     public void testSnapUpShouldRoundUpToTheNextStep() {
         assertThat(QueryDelayRecommender.snapUp(1), equalTo(MINUTE_MS));
@@ -79,24 +80,24 @@ public class QueryDelayRecommenderTests extends ESTestCase {
     }
 
     public void testMessageWithRecommendation() {
-        String message = QueryDelayRecommender.message(12, new Recommendation(15 * MINUTE_MS, false), QUERY_DELAY_MS);
+        String message = QueryDelayRecommender.message(12, LATEST_BUCKET, new Recommendation(15 * MINUTE_MS, false), QUERY_DELAY_MS);
 
         assertThat(
             message,
             equalTo(
-                "Datafeed has missed 12 documents due to ingest latency. "
+                "Datafeed has missed 12 documents due to ingest latency, latest bucket with missing data is [2026-12-22T10:00:00.000Z]. "
                     + "Set query_delay to at least [15m] (currently [1.5m]) or find the cause of the delay."
             )
         );
     }
 
     public void testMessageAtWindowLimitShouldAskToIncreaseCheckWindow() {
-        String message = QueryDelayRecommender.message(12, new Recommendation(WINDOW_MS, true), QUERY_DELAY_MS);
+        String message = QueryDelayRecommender.message(12, LATEST_BUCKET, new Recommendation(WINDOW_MS, true), QUERY_DELAY_MS);
 
         assertThat(
             message,
             equalTo(
-                "Datafeed has missed 12 documents due to ingest latency. "
+                "Datafeed has missed 12 documents due to ingest latency, latest bucket with missing data is [2026-12-22T10:00:00.000Z]. "
                     + "Set query_delay to at least [2h] (currently [1.5m]) or find the cause of the delay. "
                     + "Increase check_window to measure longer delays."
             )
@@ -104,12 +105,12 @@ public class QueryDelayRecommenderTests extends ESTestCase {
     }
 
     public void testMessageWithoutRecommendation() {
-        String message = QueryDelayRecommender.message(12, null, QUERY_DELAY_MS);
+        String message = QueryDelayRecommender.message(12, LATEST_BUCKET, null, QUERY_DELAY_MS);
 
         assertThat(
             message,
             equalTo(
-                "Datafeed has missed 12 documents due to ingest latency. "
+                "Datafeed has missed 12 documents due to ingest latency, latest bucket with missing data is [2026-12-22T10:00:00.000Z]. "
                     + "Find the cause of the delay or increase query_delay (currently [1.5m])."
             )
         );

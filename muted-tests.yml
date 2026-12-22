@@ -599,3 +599,8 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: testFirstPageReservationReleasedOnCancelBeforeInitialHandoff
   issue: https://github.com/elastic/elasticsearch/issues/171379
+- class: org.elasticsearch.xpack.esql.datasources.FileSplitProviderPagedListingTests
+  tasks:
+  - :x-pack:plugin:esql:test
+  method: testMultiPagePrefixReleasesPagerAfterFinalCachedSliceSoLiveTailFits
+  issue: https://github.com/elastic/elasticsearch/issues/171390

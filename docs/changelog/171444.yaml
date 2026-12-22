@@ -1,0 +1,6 @@
+area: Vector Search
+issues:
+ - 171077
+pr: 171444
+summary: Support filtered queries in `_knn_eval`
+type: enhancement

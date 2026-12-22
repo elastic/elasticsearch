@@ -236,3 +236,26 @@ setup:
 
   - length: { results: 1 }
   - length: { failures: 0 }
+
+---
+"A filter restricts an hnsw evaluation":
+  # 8 of the 12 documents match; a beam of 12 visits them all
+  - do:
+      knn_eval:
+        index: hnsw_plain
+        body:
+          field: emb
+          k: 5
+          query_source:
+            from: docs
+            size: 8
+            seed: 42
+          filter:
+            ids:
+              values: ["1", "2", "3", "4", "5", "6", "7", "8"]
+          knn_settings:
+            - num_candidates: 12
+
+  - length: { failures: 0 }
+  - match: { results.0.recall: 1.0 }
+  - match: { results.0.included_queries: 8 }

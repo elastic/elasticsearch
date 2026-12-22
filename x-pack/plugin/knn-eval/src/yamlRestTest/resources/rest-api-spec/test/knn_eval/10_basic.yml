@@ -1223,3 +1223,118 @@ teardown:
             visit_percentage: 100
           knn_settings:
             - visit_percentage: 101
+
+---
+"An exact baseline only scans documents matching the filter":
+  # the unfiltered exact baseline scans all 30 documents per query; the filter matches 10, so 10 queries scan 100
+  - do:
+      knn_eval:
+        index: knn_eval_test
+        body:
+          field: emb
+          k: 5
+          query_source:
+            from: docs
+            size: 10
+          allow_exact_baseline: true
+          filter:
+            ids:
+              values: ["1","2","3","4","5","6","7","8","9","10"]
+          baseline:
+            exact: true
+          knn_settings:
+            - visit_percentage: 100
+
+  - match: { baseline_vector_ops_kind: "full_precision_scan" }
+  - match: { baseline_vector_ops: 100 }
+  - match: { results.0.recall: 1.0 }
+  - length: { failures: 0 }
+
+---
+"An exact baseline with a filter on supplied query vectors":
+  # document 1 is the query: only the 26 documents with ids 5 to 30 are scanned, so its nearest neighbours are not in the scan
+  - do:
+      knn_eval:
+        index: knn_eval_test
+        body:
+          field: emb
+          k: 3
+          query_source:
+            from: vectors
+            vectors:
+              - id: q1
+                query_vector: [-0.5066, -0.5988, -0.7856, 0.2846, -0.2543, -0.982, -0.0682, 0.9076, 0.9207, -0.1837, 0.7398, 0.7174, -0.505, 0.5349, 0.4207, -0.4278, -0.8079, 0.432, 0.766, -0.8993, -0.4932, -0.6579, 0.6501, -0.4784, 0.9356, -0.7755, 0.6813, 0.6655, -0.476, 0.5317, -0.536, 0.9113, 0.5461, 0.1026, -0.2761, 0.6285, -0.3388, -0.7675, -0.6958, -0.5769, -0.436, -0.9055, -0.3174, 0.8529, -0.4445, -0.071, 0.4391, 0.7084, 0.105, 0.123, -0.0026, 0.137, -0.6446, -0.359, -0.1863, -0.6536, 0.6445, -0.632, 0.2302, 0.2349, -0.1278, -0.513, -0.7754, 0.2911]
+          allow_exact_baseline: true
+          filter:
+            ids:
+              values: ["5","6","7","8","9","10","11","12","13","14","15","16","17","18","19","20","21","22","23","24","25","26","27","28","29","30"]
+          baseline:
+            exact: true
+          knn_settings:
+            - visit_percentage: 100
+
+  - match: { baseline_vector_ops: 26 }
+  - match: { results.0.recall: 1.0 }
+
+---
+"An approximate evaluation with a filter":
+  - do:
+      knn_eval:
+        index: knn_eval_test
+        body:
+          field: emb
+          k: 5
+          query_source:
+            from: docs
+            size: 10
+            seed: 42
+          filter:
+            ids:
+              values: ["1","2","3","4","5","6","7","8","9","10"]
+          baseline:
+            visit_percentage: 100
+          knn_settings:
+            - visit_percentage: 100
+
+  - match: { results.0.recall: 1.0 }
+  - match: { results.0.included_queries: 10 }
+  - length: { failures: 0 }
+
+---
+"A filter matching no documents fails sampling":
+  - do:
+      catch: /returned no documents matching the \[filter\]/
+      knn_eval:
+        index: knn_eval_test
+        body:
+          field: emb
+          k: 5
+          query_source:
+            from: docs
+            size: 10
+          filter:
+            ids:
+              values: ["no-such-document"]
+          baseline:
+            visit_percentage: 100
+          knn_settings:
+            - visit_percentage: 100
+
+---
+"An unknown filter query is rejected":
+  - do:
+      catch: bad_request
+      knn_eval:
+        index: knn_eval_test
+        body:
+          field: emb
+          k: 5
+          query_source:
+            from: docs
+            size: 10
+          filter:
+            no_such_query: {}
+          baseline:
+            visit_percentage: 100
+          knn_settings:
+            - visit_percentage: 100

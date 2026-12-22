@@ -24,6 +24,7 @@ import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.action.EsqlResolveFieldsAction;
 import org.elasticsearch.xpack.esql.action.EsqlResolveFieldsRequest;
 import org.elasticsearch.xpack.esql.analysis.InSubqueryResolver;
+import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.session.EsqlSession.PreAnalysisResult;
 import org.elasticsearch.xpack.esql.view.IndexViewOrigins;
 import org.junit.After;
@@ -150,9 +151,9 @@ public class NestedScopeResolutionTests extends ESTestCase {
         assertThat(result.fieldNames(), not(equalTo(IndexResolver.ALL_FIELDS)));
     }
 
-    public void testQueryWithoutNestedExpandHasNoNestedScope() {
+    public void testQueryWithoutNestedExpandHasTheNestedScopeOfTheValueOfTheParent() {
         PreAnalysisResult result = resolveFieldNames("FROM ne | KEEP items.sku");
-        assertThat(result.nestedScope(), is(false));
+        assertThat(result.nestedScope(), is(DataType.NESTED.supportedVersion().supportedLocally()));
     }
 
     public void testRequestFilterThatRequiresAllFieldsKeepsNestedScope() {

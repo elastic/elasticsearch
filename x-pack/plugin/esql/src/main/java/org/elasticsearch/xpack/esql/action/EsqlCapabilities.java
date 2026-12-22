@@ -5297,6 +5297,12 @@ public class EsqlCapabilities {
         NESTED_COLLECTION_VALUE(NESTED_EXPAND.isEnabled()),
 
         /**
+         * Every query discovers the nested parents of the index it reads, not only one with {@code NESTED_EXPAND} or
+         * {@code NESTED_ANY}, so a plain {@code FROM} returns their values too.
+         */
+        NESTED_COLLECTION_VALUE_IN_EVERY_QUERY(NESTED_EXPAND.isEnabled()),
+
+        /**
          * A full-text function over a child of {@code NESTED_EXPAND} searches, and scores, the child documents with the mapping of the
          * field, as it does inside {@code NESTED_ANY}. Nodes without this reject it, so a mixed cluster must not run tests of the
          * new behavior.

@@ -114,8 +114,11 @@ public class NestedExpandRuntimeFieldIT extends AbstractEsqlIntegTestCase {
     public void testRuntimeFieldIsAColumnWithoutNestedExpandOrNestedAny() {
         createIndex("rt", RUNTIME_FROM_SOURCE, randomBoolean());
         assertRows("FROM rt | KEEP id, items.calc", List.of(List.of("a", List.of(3L, 4L))));
+        List<String> columns = EsqlCapabilities.Cap.NESTED_COLLECTION_VALUE_IN_EVERY_QUERY.isEnabled()
+            ? List.of("id", "items", "items.calc")
+            : List.of("id", "items.calc");
         try (var response = run("FROM rt")) {
-            assertThat(response.columns().stream().map(c -> c.name()).toList(), equalTo(List.of("id", "items.calc")));
+            assertThat(response.columns().stream().map(c -> c.name()).toList(), equalTo(columns));
         }
     }
 

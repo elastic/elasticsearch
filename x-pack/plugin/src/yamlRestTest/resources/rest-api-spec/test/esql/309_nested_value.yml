@@ -47,8 +47,8 @@ setup:
           - { "index": { "_index": "dns", "_id": "4" } }
           - { "id": "4" }
 
-# Only a query with NESTED_EXPAND or NESTED_ANY discovers the nested fields that the value of a nested parent is read from,
-# so each query that returns the value has a NESTED_ANY.
+# Before nested_collection_value_in_every_query, only a query with NESTED_EXPAND or NESTED_ANY discovers the nested fields that
+# the value of a nested parent is read from, so each query that returns the value has a NESTED_ANY.
 ---
 "Keeping the nested parent returns the nested objects of each row":
   - do:
@@ -69,6 +69,27 @@ setup:
   - match: { values.1: [ "2", null ] }
   - match: { values.2.1: [ { "name": "d.example", "ttl": 30, "type": "AAAA" } ] }
   - match: { values.3: [ "4", null ] }
+
+---
+"The nested parent is a column of every query that reads the index":
+  - requires:
+      test_runner_features: [capabilities]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [nested_collection_value_in_every_query]
+      reason: "a query without NESTED_EXPAND or NESTED_ANY discovers the nested parent"
+  - do:
+      esql.query:
+        body:
+          query: 'FROM dns | SORT id | LIMIT 1'
+
+  - match: { columns.0.name: answers }
+  - match: { columns.0.type: nested }
+  - match: { columns.1.name: id }
+  - length: { values.0.0: 2 }
+  - match: { values.0.0.1: { "name": [ "b.example", "c.example" ], "type": "CNAME" } }
 
 ---
 "A copy or a rename of the nested parent returns its nested objects":

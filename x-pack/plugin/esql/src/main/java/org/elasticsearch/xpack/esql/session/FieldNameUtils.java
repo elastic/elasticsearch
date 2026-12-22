@@ -21,6 +21,7 @@ import org.elasticsearch.xpack.esql.core.expression.UnresolvedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedPattern;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedStar;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedTimestamp;
+import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.Holder;
 import org.elasticsearch.xpack.esql.expression.UnresolvedNamePattern;
 import org.elasticsearch.xpack.esql.expression.function.UnresolvedFunction;
@@ -105,15 +106,28 @@ public class FieldNameUtils {
     }
 
     public static PreAnalysisResult resolveFieldNames(LogicalPlan parsed, boolean hasEnriches, boolean includePrefixFields) {
-        return addNestedExpand(parsed, collectFieldNames(parsed, hasEnriches, includePrefixFields));
+        return resolveFieldNames(parsed, hasEnriches, includePrefixFields, DataType.NESTED.supportedVersion().supportedLocally());
     }
 
     /**
-     * A {@code NESTED_EXPAND} needs the nested field's mapping, which field caps otherwise drops. The result's
-     * {@link PreAnalysisResult#nestedScope()} tells the resolution of the main source to keep those fields in a private schema
+     * @param discoverNestedParents whether a query without nested commands asks for the nested fields, so that a nested parent holds
+     *                              its value: only where every node reads the value, else the query finds the same fields as before
+     */
+    public static PreAnalysisResult resolveFieldNames(
+        LogicalPlan parsed,
+        boolean hasEnriches,
+        boolean includePrefixFields,
+        boolean discoverNestedParents
+    ) {
+        return addNestedExpand(parsed, collectFieldNames(parsed, hasEnriches, includePrefixFields), discoverNestedParents);
+    }
+
+    /**
+     * The value of a nested parent and a {@code NESTED_EXPAND} need the nested field's mapping, which field caps otherwise drops.
+     * The result's {@link PreAnalysisResult#nestedScope()} tells the resolution of the main source to keep those fields in a private schema
      * instead of turning them into ordinary columns.
      */
-    private static PreAnalysisResult addNestedExpand(LogicalPlan parsed, PreAnalysisResult result) {
+    private static PreAnalysisResult addNestedExpand(LogicalPlan parsed, PreAnalysisResult result, boolean discoverNestedParents) {
         Set<String> collections = new HashSet<>();
         parsed.forEachDown(NestedExpand.class, expand -> {
             if (expand.bound() == false && expand.target() != null) {
@@ -134,7 +148,11 @@ public class FieldNameUtils {
             });
         });
         if (collections.isEmpty()) {
-            return result;
+            if (discoverNestedParents == false) {
+                return result;
+            }
+            // The value of a nested parent is read from its nested objects, so a query that reads none still discovers them
+            return new PreAnalysisResult(result.fieldNames(), result.parentPaths(), true, result.wildcardJoinIndices());
         }
         if (result.fieldNames().contains(WILDCARD)) {
             return new PreAnalysisResult(result.fieldNames(), result.parentPaths(), true, result.wildcardJoinIndices());

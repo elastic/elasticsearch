@@ -114,6 +114,8 @@ import org.elasticsearch.xpack.esql.core.querydsl.QueryDslTimestampBoundsExtract
 import org.elasticsearch.xpack.esql.core.tree.Node;
 import org.elasticsearch.xpack.esql.core.tree.NodeStringMapper;
 import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.type.NestedEsField;
 import org.elasticsearch.xpack.esql.core.util.Holder;
 import org.elasticsearch.xpack.esql.datasources.DatasetClosedException;
 import org.elasticsearch.xpack.esql.datasources.DatasetResolver;
@@ -2465,9 +2467,15 @@ public class EsqlSession {
         // in case of ROW queries. ROW queries can still require inter-node communication (for ENRICH and LOOKUP JOIN execution) with
         // an older node in the same cluster; so assuming that all nodes are on the same version as this node will be wrong and may
         // cause bugs.
-        PreAnalysisResult result = resolveFieldNames(parsed, preAnalysis, unmappedResolution, viewSettings, requestFilter, configuration)
-            .withMinimumTransportVersion(localClusterMinimumVersion)
-            .withIndexViewOrigins(indexViewOrigins);
+        PreAnalysisResult result = resolveFieldNames(
+            parsed,
+            preAnalysis,
+            unmappedResolution,
+            viewSettings,
+            requestFilter,
+            configuration,
+            localClusterMinimumVersion
+        ).withMinimumTransportVersion(localClusterMinimumVersion).withIndexViewOrigins(indexViewOrigins);
         // PromQL / TBUCKET / TSTEP keep LEGACY rounding (timestampBounds). Listing uses RANGE_QUERY so folder hints are never
         // tighter than the row-filter rewrite (a time_zone range the translator drops does not narrow listing).
         TimestampBounds listingBounds = QueryDslTimestampBoundsExtractor.extractTimestampBounds(
@@ -2547,14 +2555,23 @@ public class EsqlSession {
         UnmappedResolution unmappedResolution,
         Map<String, ViewQuerySettings> viewSettings,
         @Nullable QueryBuilder requestFilter,
-        Configuration configuration
+        Configuration configuration,
+        TransportVersion localClusterMinimumVersion
     ) {
         // Parent prefixes let the verifier see flattened parents of a loaded subfield, and resolution the flattened fields that
         // hold a name as a key. A view that SETs a loading mode needs them even when the caller does not.
         boolean includePrefixFields = configuration.flattenedKeys()
             || unmappedResolution.loadsUnmappedFields()
             || viewSettings.values().stream().anyMatch(settings -> settings.unmappedFields().loadsUnmappedFields());
-        PreAnalysisResult result = FieldNameUtils.resolveFieldNames(parsed, preAnalysis.enriches().isEmpty() == false, includePrefixFields);
+        // An older node would show a discovered nested parent as an unsupported column that the query did not have before
+        boolean discoverNestedParents = DataType.NESTED.supportedVersion().supportedLocally()
+            && localClusterMinimumVersion.supports(NestedEsField.ESQL_NESTED_CONTAINER);
+        PreAnalysisResult result = FieldNameUtils.resolveFieldNames(
+            parsed,
+            preAnalysis.enriches().isEmpty() == false,
+            includePrefixFields,
+            discoverNestedParents
+        );
         boolean filterAppliesToViewOutput = ViewRequestFilterRewriter.appliesToViewOutputs(requestFilter)
             && parsed.anyMatch(p -> p instanceof BranchPlan vua && vua.viewBranchKeys().isEmpty() == false);
         if (filterAppliesToViewOutput == false || IndexResolver.ALL_FIELDS.equals(result.fieldNames())) {

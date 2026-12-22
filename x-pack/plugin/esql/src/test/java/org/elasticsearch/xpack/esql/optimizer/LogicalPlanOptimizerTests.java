@@ -12,6 +12,7 @@ import org.elasticsearch.Build;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.logging.LoggerMessageFormat;
 import org.elasticsearch.common.lucene.BytesRefs;
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.compute.aggregation.QuantileStates;
 import org.elasticsearch.compute.data.BooleanBlock;
 import org.elasticsearch.compute.data.IntBlock;
@@ -119,6 +120,7 @@ import org.elasticsearch.xpack.esql.index.EsIndex;
 import org.elasticsearch.xpack.esql.index.EsIndexGenerator;
 import org.elasticsearch.xpack.esql.index.IndexProperties;
 import org.elasticsearch.xpack.esql.index.IndexResolution;
+import org.elasticsearch.xpack.esql.inference.InferenceSettings;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.LiteralsOnTheRight;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.OptimizerRules;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.PruneRedundantOrderBy;
@@ -10086,7 +10088,7 @@ public class LogicalPlanOptimizerTests extends AbstractLogicalPlanOptimizerTests
         assertThat(knn.implicitK(), nullValue());
     }
 
-    public void testDecisionHasNoRowLimit() {
+    public void testDecisionIsBoundedByItsRowLimit() {
         assumeTrue("DECISION command required", EsqlCapabilities.Cap.DECISION_COMMAND.isEnabled());
         var query = """
             from types
@@ -10095,11 +10097,27 @@ public class LogicalPlanOptimizerTests extends AbstractLogicalPlanOptimizerTests
             | limit 5000
             """;
 
-        var optimized = planDecision(query);
-
-        var decision = as(optimized, Decision.class);
+        var decision = as(planDecision(query), Decision.class);
         var limit = as(decision.child(), Limit.class);
-        assertThat(limit.limit().fold(FoldContext.small()), equalTo(5000));
+        assertThat(
+            limit.limit().fold(FoldContext.small()),
+            equalTo(InferenceSettings.DECISION_ROW_LIMIT_SETTING.getDefault(Settings.EMPTY))
+        );
+        as(limit.child(), Filter.class);
+    }
+
+    public void testDecisionKeepsASmallerLimitAfterIt() {
+        assumeTrue("DECISION command required", EsqlCapabilities.Cap.DECISION_COMMAND.isEnabled());
+        var query = """
+            from types
+            | where keyword != "x"
+            | decision p = predicate("P?") on text with { "inference_id" : "decision-inference-id" }
+            | limit 5
+            """;
+
+        var decision = as(planDecision(query), Decision.class);
+        var limit = as(decision.child(), Limit.class);
+        assertThat(limit.limit().fold(FoldContext.small()), equalTo(5));
         as(limit.child(), Filter.class);
     }
 

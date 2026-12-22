@@ -2166,6 +2166,10 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
     @Override
     public PlanFactory visitDecisionCommand(EsqlBaseParser.DecisionCommandContext ctx) {
         Source source = source(ctx);
+
+        if (context.inferenceSettings().decisionEnabled() == false) {
+            throw new ParsingException(source, "DECISION command is disabled in settings.");
+        }
         Map<String, DecisionQuestion> questions = new LinkedHashMap<>();
         for (EsqlBaseParser.FieldContext field : ctx.decisions.field()) {
             if (field.qualifiedName() == null) {
@@ -2180,8 +2184,9 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
             }
         }
         List<Alias> inputFields = visitInputFields(ctx.inputFields);
+        Literal rowLimit = Literal.integer(source, context.inferenceSettings().decisionRowLimit());
         return p -> applyDecisionOptions(
-            new Decision(source, p, inputFields, new DecisionQuestions(questions)),
+            new Decision(source, p, rowLimit, inputFields, new DecisionQuestions(questions)),
             ctx.commandNamedParameters()
         );
     }

@@ -152,17 +152,21 @@ public class IntoAnalysisTests extends AnalyzerTestCase {
         assertWarnings("INTO dropped metadata column [_score] from the rows it writes");
     }
 
-    public void testSortBeforeDecisionIsUnbounded() {
+    public void testSortBeforeDecisionIsBoundedByItsRowLimit() {
         assumeTrue("DECISION command required", EsqlCapabilities.Cap.DECISION_COMMAND.isEnabled());
-        analyzer().addIndex("books", "mapping-books.json")
-            .addAnalysisTestsInferenceResolution()
-            .minimumTransportVersion(TransportVersion.current())
-            .error("""
-                FROM books
-                | SORT title
-                | DECISION p = PREDICATE("Is it about food?") ON title WITH { "inference_id" : "decision-inference-id" }
-                | INTO dst
-                """, containsString("INTO cannot be preceded by an unbounded SORT [SORT title]"));
+        String query = """
+            FROM books
+            | SORT title
+            | DECISION p = PREDICATE("Is it about food?") ON title WITH { "inference_id" : "decision-inference-id" }
+            | INTO dst
+            """;
+        as(
+            analyzer().addIndex("books", "mapping-books.json")
+                .addAnalysisTestsInferenceResolution()
+                .minimumTransportVersion(TransportVersion.current())
+                .query(query),
+            Into.class
+        );
     }
 
     public void testUnsupportedSourcesBelowDescribeAreRejected() {

@@ -89,21 +89,22 @@ public class Decision extends InferencePlan<Decision> implements TelemetryAware,
     private final List<Attribute> generatedAttributes;
     private volatile List<Attribute> lazyOutput;
 
-    public Decision(Source source, LogicalPlan child, List<Alias> inputFields, DecisionQuestions questions) {
-        this(source, child, Literal.NULL, inputFields, questions, false, generatedAttributesFor(source, questions, false), null);
+    public Decision(Source source, LogicalPlan child, Expression rowLimit, List<Alias> inputFields, DecisionQuestions questions) {
+        this(source, child, Literal.NULL, rowLimit, inputFields, questions, false, generatedAttributesFor(source, questions, false), null);
     }
 
     public Decision(
         Source source,
         LogicalPlan child,
         Expression inferenceId,
+        Expression rowLimit,
         List<Alias> inputFields,
         DecisionQuestions questions,
         boolean confidence,
         List<Attribute> generatedAttributes,
         TimeValue timeout
     ) {
-        super(source, child, inferenceId, Literal.NULL, timeout);
+        super(source, child, inferenceId, rowLimit, timeout);
         this.inputFields = inputFields;
         this.questions = questions;
         this.confidence = confidence;
@@ -114,14 +115,13 @@ public class Decision extends InferencePlan<Decision> implements TelemetryAware,
         Source source = Source.readFrom((PlanStreamInput) in);
         LogicalPlan child = in.readNamedWriteable(LogicalPlan.class);
         Expression inferenceId = in.readNamedWriteable(Expression.class);
-        // row limit written by InferencePlan#writeTo, unused
-        in.readNamedWriteable(Expression.class);
+        Expression rowLimit = in.readNamedWriteable(Expression.class);
         List<Alias> inputFields = in.readCollectionAsList(Alias::new);
         DecisionQuestions questions = new DecisionQuestions(in);
         boolean confidence = in.readBoolean();
         List<Attribute> generatedAttributes = in.readNamedWriteableCollectionAsList(Attribute.class);
         TimeValue timeout = in.readOptionalTimeValue();
-        return new Decision(source, child, inferenceId, inputFields, questions, confidence, generatedAttributes, timeout);
+        return new Decision(source, child, inferenceId, rowLimit, inputFields, questions, confidence, generatedAttributes, timeout);
     }
 
     @Override
@@ -216,14 +216,24 @@ public class Decision extends InferencePlan<Decision> implements TelemetryAware,
             String newName = newNames.get(i);
             renamed.add(newName.equals(attribute.name()) ? attribute : attribute.withName(newName).withId(new NameId()));
         }
-        return new Decision(source(), child(), inferenceId(), inputFields, questions, confidence, renamed, timeout());
+        return new Decision(source(), child(), inferenceId(), rowLimit(), inputFields, questions, confidence, renamed, timeout());
     }
 
     public Decision withInputFields(List<Alias> newInputFields) {
         if (inputFields.equals(newInputFields)) {
             return this;
         }
-        return new Decision(source(), child(), inferenceId(), newInputFields, questions, confidence, generatedAttributes, timeout());
+        return new Decision(
+            source(),
+            child(),
+            inferenceId(),
+            rowLimit(),
+            newInputFields,
+            questions,
+            confidence,
+            generatedAttributes,
+            timeout()
+        );
     }
 
     public Decision withConfidence(boolean newConfidence) {
@@ -234,6 +244,7 @@ public class Decision extends InferencePlan<Decision> implements TelemetryAware,
             source(),
             child(),
             inferenceId(),
+            rowLimit(),
             inputFields,
             questions,
             newConfidence,
@@ -247,7 +258,17 @@ public class Decision extends InferencePlan<Decision> implements TelemetryAware,
         if (inferenceId().equals(newInferenceId)) {
             return this;
         }
-        return new Decision(source(), child(), newInferenceId, inputFields, questions, confidence, generatedAttributes, timeout());
+        return new Decision(
+            source(),
+            child(),
+            newInferenceId,
+            rowLimit(),
+            inputFields,
+            questions,
+            confidence,
+            generatedAttributes,
+            timeout()
+        );
     }
 
     @Override
@@ -255,12 +276,32 @@ public class Decision extends InferencePlan<Decision> implements TelemetryAware,
         if (Objects.equals(timeout(), newTimeout)) {
             return this;
         }
-        return new Decision(source(), child(), inferenceId(), inputFields, questions, confidence, generatedAttributes, newTimeout);
+        return new Decision(
+            source(),
+            child(),
+            inferenceId(),
+            rowLimit(),
+            inputFields,
+            questions,
+            confidence,
+            generatedAttributes,
+            newTimeout
+        );
     }
 
     @Override
     public Decision replaceChild(LogicalPlan newChild) {
-        return new Decision(source(), newChild, inferenceId(), inputFields, questions, confidence, generatedAttributes, timeout());
+        return new Decision(
+            source(),
+            newChild,
+            inferenceId(),
+            rowLimit(),
+            inputFields,
+            questions,
+            confidence,
+            generatedAttributes,
+            timeout()
+        );
     }
 
     @Override
@@ -271,11 +312,6 @@ public class Decision extends InferencePlan<Decision> implements TelemetryAware,
     @Override
     public TaskType taskType() {
         return TaskType.DECISION;
-    }
-
-    @Override
-    public LogicalPlan surrogate() {
-        return this;
     }
 
     @Override
@@ -313,6 +349,7 @@ public class Decision extends InferencePlan<Decision> implements TelemetryAware,
             Decision::new,
             child(),
             inferenceId(),
+            rowLimit(),
             inputFields,
             questions,
             confidence,

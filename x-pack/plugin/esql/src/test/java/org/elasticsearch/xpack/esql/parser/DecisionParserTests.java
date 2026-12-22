@@ -7,12 +7,14 @@
 
 package org.elasticsearch.xpack.esql.parser;
 
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.inference.DecisionQuestion;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.inference.InferenceSettings;
 import org.elasticsearch.xpack.esql.plan.logical.inference.Decision;
 import org.junit.Before;
 
@@ -22,6 +24,7 @@ import java.util.Map;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.hamcrest.Matchers.contains;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.nullValue;
 
@@ -112,6 +115,24 @@ public class DecisionParserTests extends AbstractStatementParserTests {
         assertThat(decision.inputFields().stream().map(f -> f.name()).toList(), contains("a", "text"));
         assertThat(decision.confidence(), equalTo(false));
         assertThat(decision.timeout(), nullValue());
+    }
+
+    public void testRowLimitFromSettings() {
+        Settings settings = Settings.builder().put(InferenceSettings.DECISION_ROW_LIMIT_SETTING.getKey(), 7).build();
+        Decision decision = as(
+            processingCommand("DECISION p = PREDICATE(\"P?\") ON a WITH {\"inference_id\": \"d\"}", new QueryParams(), settings),
+            Decision.class
+        );
+        assertThat(decision.rowLimit(), equalTo(Literal.integer(decision.source(), 7)));
+    }
+
+    public void testDisabled() {
+        Settings settings = Settings.builder().put(InferenceSettings.DECISION_ENABLED_SETTING.getKey(), false).build();
+        ParsingException e = expectThrows(
+            ParsingException.class,
+            () -> processingCommand("DECISION p = PREDICATE(\"P?\") ON a WITH {\"inference_id\": \"d\"}", new QueryParams(), settings)
+        );
+        assertThat(e.getMessage(), containsString("DECISION command is disabled"));
     }
 
     public void testErrors() {

@@ -13,7 +13,7 @@ import org.elasticsearch.common.settings.Settings;
 import java.util.List;
 
 /**
- * Settings for inference features such as completion, rerank and dense_vector.
+ * Settings for inference features such as completion, rerank, decision and dense_vector.
  *
  * @param denseVectorBatchSizeExplicit whether {@link #DENSE_VECTOR_BATCH_SIZE_SETTING} was configured. A configured value is used
  *                                     as given; otherwise the batch size resolves per endpoint.
@@ -23,6 +23,8 @@ public record InferenceSettings(
     int completionRowLimit,
     boolean rerankEnabled,
     int rerankRowLimit,
+    boolean decisionEnabled,
+    int decisionRowLimit,
     boolean denseVectorEnabled,
     int denseVectorRowLimit,
     int denseVectorBatchSize,
@@ -54,6 +56,21 @@ public record InferenceSettings(
 
     public static final Setting<Integer> RERANK_ROW_LIMIT_SETTING = Setting.intSetting(
         "esql.command.rerank.limit",
+        1000,
+        1,
+        Setting.Property.Dynamic,
+        Setting.Property.NodeScope
+    );
+
+    public static final Setting<Boolean> DECISION_ENABLED_SETTING = Setting.boolSetting(
+        "esql.command.decision.enabled",
+        true,
+        Setting.Property.Dynamic,
+        Setting.Property.NodeScope
+    );
+
+    public static final Setting<Integer> DECISION_ROW_LIMIT_SETTING = Setting.intSetting(
+        "esql.command.decision.limit",
         1000,
         1,
         Setting.Property.Dynamic,
@@ -130,6 +147,8 @@ public record InferenceSettings(
             COMPLETION_ROW_LIMIT_SETTING,
             RERANK_ENABLED_SETTING,
             RERANK_ROW_LIMIT_SETTING,
+            DECISION_ENABLED_SETTING,
+            DECISION_ROW_LIMIT_SETTING,
             DENSE_VECTOR_ENABLED_SETTING,
             DENSE_VECTOR_ROW_LIMIT_SETTING,
             DENSE_VECTOR_BATCH_SIZE_SETTING,
@@ -143,6 +162,8 @@ public record InferenceSettings(
             COMPLETION_ROW_LIMIT_SETTING.get(settings),
             RERANK_ENABLED_SETTING.get(settings),
             RERANK_ROW_LIMIT_SETTING.get(settings),
+            DECISION_ENABLED_SETTING.get(settings),
+            DECISION_ROW_LIMIT_SETTING.get(settings),
             DENSE_VECTOR_ENABLED_SETTING.get(settings),
             DENSE_VECTOR_ROW_LIMIT_SETTING.get(settings),
             DENSE_VECTOR_BATCH_SIZE_SETTING.get(settings),

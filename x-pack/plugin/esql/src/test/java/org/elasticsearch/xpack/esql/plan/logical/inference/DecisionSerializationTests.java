@@ -31,6 +31,7 @@ public class DecisionSerializationTests extends AbstractLogicalPlanSerialization
             randomSource(),
             randomChild(0),
             Literal.keyword(Source.EMPTY, randomIdentifier()),
+            Literal.integer(Source.EMPTY, randomIntBetween(1, 1000)),
             randomList(1, 3, AliasTests::randomAlias),
             questions,
             confidence,
@@ -43,12 +44,13 @@ public class DecisionSerializationTests extends AbstractLogicalPlanSerialization
     protected Decision mutateInstance(Decision instance) throws IOException {
         LogicalPlan child = instance.child();
         Expression inferenceId = instance.inferenceId();
+        Expression rowLimit = instance.rowLimit();
         List<Alias> inputFields = instance.inputFields();
         DecisionQuestions questions = instance.questions();
         boolean confidence = instance.confidence();
         List<Attribute> generated = instance.generatedAttributes();
         TimeValue timeout = instance.timeout();
-        switch (between(0, 5)) {
+        switch (between(0, 6)) {
             case 0 -> child = randomValueOtherThan(child, () -> randomChild(0));
             case 1 -> inferenceId = randomValueOtherThan(inferenceId, () -> Literal.keyword(Source.EMPTY, randomIdentifier()));
             case 2 -> inputFields = randomValueOtherThan(inputFields, () -> randomList(1, 3, AliasTests::randomAlias));
@@ -61,8 +63,9 @@ public class DecisionSerializationTests extends AbstractLogicalPlanSerialization
                 generated = Decision.generatedAttributesFor(Source.EMPTY, questions, confidence);
             }
             case 5 -> timeout = randomValueOtherThan(timeout, DecisionSerializationTests::randomTimeout);
+            case 6 -> rowLimit = randomValueOtherThan(rowLimit, () -> Literal.integer(Source.EMPTY, randomIntBetween(1, 1000)));
         }
-        return new Decision(instance.source(), child, inferenceId, inputFields, questions, confidence, generated, timeout);
+        return new Decision(instance.source(), child, inferenceId, rowLimit, inputFields, questions, confidence, generated, timeout);
     }
 
     static TimeValue randomTimeout() {

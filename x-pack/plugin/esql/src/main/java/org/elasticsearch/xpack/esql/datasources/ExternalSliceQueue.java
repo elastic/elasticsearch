@@ -735,6 +735,17 @@ public final class ExternalSliceQueue {
      * listing is exhausted. A second caller while a load is in flight shares that listener.
      * Prefetch of page N+1 is a separate slot and is not this listener.
      */
+    /**
+     * Records a genuine consumer or broker park waiting on an in-flight continuation refill.
+     * Called strictly at actual park sites rather than inside {@link #refill(BooleanSupplier)} so
+     * low-water kicks and ready/synchronous prefetch hits never inflate {@code external_listing_empty_waits}.
+     */
+    public void recordEmptyWait() {
+        if (planningIo != null) {
+            planningIo.incRefillEmptyWaits();
+        }
+    }
+
     public SubscribableListener<Void> refill(BooleanSupplier isCancelled) {
         if (lock == null) {
             return SubscribableListener.nullSuccess();
@@ -1733,6 +1744,10 @@ public final class ExternalSliceQueue {
     }
 
     private void finishRemoteAppend(RemoteBatch batch, SubscribableListener<Void> listener) {
+        SplitThresholdSkip.SplitOrder order = this.splitOrder;
+        SplitThresholdSkip.RankedSplit[] sortedPage = order != null && batch.splits().isEmpty() == false
+            ? order.rankAndSort(batch.splits())
+            : null;
         final Exception storedFailure;
         synchronized (lock) {
             if (inFlight == listener) {
@@ -1743,9 +1758,24 @@ public final class ExternalSliceQueue {
                 if (batch.warnings().isEmpty() == false) {
                     pageWarnings.addAll(batch.warnings());
                 }
-                for (ExternalSplit split : batch.splits()) {
-                    pending.add(new QueuedSplit(split, null));
-                    discovered++;
+                SplitThresholdSkip.SplitOrder lockedOrder = this.splitOrder;
+                if (lockedOrder == null) {
+                    for (ExternalSplit split : batch.splits()) {
+                        pending.add(new QueuedSplit(split, null));
+                        discovered++;
+                    }
+                } else if (batch.splits().isEmpty() == false) {
+                    if (sortedPage == null || order != lockedOrder) {
+                        sortedPage = lockedOrder.rankAndSort(batch.splits());
+                    }
+                    discovered += sortedPage.length;
+                    if (rankedPending.isEmpty()) {
+                        for (SplitThresholdSkip.RankedSplit entry : sortedPage) {
+                            rankedPending.addLast(new RankedEntry(entry, null));
+                        }
+                    } else {
+                        mergeRankedPendingLocked(lockedOrder, sortedPage, null);
+                    }
                 }
                 if (batch.eof()) {
                     remoteExhausted = true;
@@ -2054,8 +2084,11 @@ public final class ExternalSliceQueue {
         List<ExternalSplit> queueSplits = classified.queueSplits();
         int pageResidentFiles = classified.residentFiles();
         residentFiles += pageResidentFiles;
-        if (planningIo != null && preCoalesce != null) {
-            planningIo.addRefillScanStats(result.filesScanned(), preCoalesce[0], preCoalesce[1]);
+        if (planningIo != null) {
+            planningIo.incRefillPages();
+            if (preCoalesce != null) {
+                planningIo.addRefillScanStats(result.filesScanned(), preCoalesce[0], preCoalesce[1]);
+            }
         }
         PageLease lease = new PageLease(queueSplits.size(), pageResidentFiles, result.planningReservation());
         Releasable emptyRefund = null;

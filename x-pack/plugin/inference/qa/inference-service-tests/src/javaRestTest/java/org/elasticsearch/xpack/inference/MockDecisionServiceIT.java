@@ -109,6 +109,62 @@ public class MockDecisionServiceIT extends InferenceBaseRestTest {
         assertThat(angerProbabilities.get(2).get(DecisionResults.Answer.VALUE), is(2));
     }
 
+    public void testMockService_MultiPartInput_AnswersEachQuestionOnce() throws IOException {
+        String inferenceEntityId = "test-mock-multi-part";
+        putModel(inferenceEntityId, mockDecisionServiceModelConfig(), TaskType.DECISION);
+
+        var image = Map.of("type", "image", "format", "base64", "value", "data:image/png;base64,abcd");
+        var input = Map.of(
+            "content",
+            List.of(Map.of("type", "text", "value", INPUT), image, Map.of("type", "text", "value", "Order 1234"))
+        );
+
+        // The parts are one input, not a batch: there is one answer per question
+        var inference = decisionInfer(inferenceEntityId, input);
+        assertThat(answers(inference).keySet(), is(Set.of("is_complaint", "team")));
+        assertEquals(inference, decisionInfer(inferenceEntityId, input));
+    }
+
+    public void testMockService_WithStringInContent_Fails() throws IOException {
+        String inferenceEntityId = "test-mock-string-in-content";
+        putModel(inferenceEntityId, mockDecisionServiceModelConfig(), TaskType.DECISION);
+
+        // A string is only accepted as the whole input. It must not be dropped when an object follows it
+        var input = Map.of("content", List.of(INPUT, Map.of("type", "text", "value", "Order 1234")));
+        var exception = expectThrows(ResponseException.class, () -> decisionInfer(inferenceEntityId, input));
+        assertThat(exception.getResponse().getStatusLine().getStatusCode(), is(400));
+        assertThat(exception.getMessage(), containsString("Expected an object with [type] and [value] but found [VALUE_STRING]"));
+    }
+
+    public void testMockService_SinglePartInput_IsTheSameInEveryForm() throws IOException {
+        String inferenceEntityId = "test-mock-single-part";
+        putModel(inferenceEntityId, mockDecisionServiceModelConfig(), TaskType.DECISION);
+
+        var contentObject = Map.of("type", "text", "value", INPUT);
+        var inference = decisionInfer(inferenceEntityId, INPUT);
+        assertEquals(inference, decisionInfer(inferenceEntityId, contentObject));
+        assertEquals(inference, decisionInfer(inferenceEntityId, Map.of("content", contentObject)));
+        assertEquals(inference, decisionInfer(inferenceEntityId, Map.of("content", List.of(contentObject))));
+    }
+
+    public void testMockService_WithArrayInput_Fails() throws IOException {
+        String inferenceEntityId = "test-mock-array-input";
+        putModel(inferenceEntityId, mockDecisionServiceModelConfig(), TaskType.DECISION);
+
+        // A top-level array is kept free for a batch of independent inputs
+        var exception = expectThrows(ResponseException.class, () -> decisionInfer(inferenceEntityId, List.of(INPUT, "Order 1234")));
+        assertThat(exception.getResponse().getStatusLine().getStatusCode(), is(400));
+    }
+
+    public void testMockService_WithEmptyContent_Fails() throws IOException {
+        String inferenceEntityId = "test-mock-empty-content";
+        putModel(inferenceEntityId, mockDecisionServiceModelConfig(), TaskType.DECISION);
+
+        var exception = expectThrows(ResponseException.class, () -> decisionInfer(inferenceEntityId, Map.of("content", List.of())));
+        assertThat(exception.getResponse().getStatusLine().getStatusCode(), is(400));
+        assertThat(exception.getMessage(), containsString("Field [input.content] cannot be an empty array"));
+    }
+
     public void testMockService_WithoutQuestions_Fails() throws IOException {
         String inferenceEntityId = "test-mock-no-questions";
         putModel(inferenceEntityId, """

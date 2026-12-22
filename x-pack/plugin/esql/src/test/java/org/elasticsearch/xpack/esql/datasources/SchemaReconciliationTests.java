@@ -14,7 +14,9 @@ import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.EnumSerializationTestUtils;
 import org.elasticsearch.test.TransportVersionUtils;
+import org.elasticsearch.xpack.esql.core.expression.DatasetNestedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
+import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
@@ -1921,6 +1923,20 @@ public class SchemaReconciliationTests extends ESTestCase {
             List.of(UNSUPPORTED_SUMMARY, "column [x]: a.parquet (list), b.parquet (list), c.parquet (list), +1 more; types [list, long]"),
             warnings
         );
+    }
+
+    /**
+     * A query plans with a list of structs that every file has as a nested column, and with a column that is a list of structs in
+     * one file and a value in another as an unsupported one.
+     */
+    public void testOnlyAListOfStructsInEveryFileIsANestedColumn() {
+        DatasetField list = listOfStructs("x", below("a", DataType.LONG));
+        DatasetField agreed = unionOf(List.of(list), List.of(listOfStructs("x", below("b", DataType.LONG)))).attributes().getFirst();
+        assertThat(DatasetNestedAttribute.column(Source.EMPTY, agreed, true).dataType(), equalTo(DataType.NESTED));
+
+        DatasetField mixed = unionOf(new ArrayList<>(), list, below("x", DataType.LONG)).attributes().getFirst();
+        assertThat(mixed, equalTo(DatasetField.value("x", DataType.UNSUPPORTED, true)));
+        assertThat(DatasetNestedAttribute.column(Source.EMPTY, mixed, true).dataType(), equalTo(DataType.UNSUPPORTED));
     }
 
     /** The merged column does not depend on the order the files come in. */

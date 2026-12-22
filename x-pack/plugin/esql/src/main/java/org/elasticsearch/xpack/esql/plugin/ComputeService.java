@@ -87,6 +87,7 @@ import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.useragent.api.UserAgentParserRegistry;
 import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo;
 import org.elasticsearch.xpack.esql.action.EsqlQueryAction;
+import org.elasticsearch.xpack.esql.action.EsqlQueryProfile;
 import org.elasticsearch.xpack.esql.action.EsqlQueryTask;
 import org.elasticsearch.xpack.esql.action.ExternalPlanningReservation;
 import org.elasticsearch.xpack.esql.action.QueryCpuCap;
@@ -121,6 +122,7 @@ import org.elasticsearch.xpack.esql.enrich.EnrichLookupService;
 import org.elasticsearch.xpack.esql.enrich.LookupFromIndexService;
 import org.elasticsearch.xpack.esql.fetch.FetchContextTracker;
 import org.elasticsearch.xpack.esql.fetch.FetchService;
+import org.elasticsearch.xpack.esql.fetch.QueryFetchContexts;
 import org.elasticsearch.xpack.esql.fetch.QueryFetchScope;
 import org.elasticsearch.xpack.esql.inference.InferenceService;
 import org.elasticsearch.xpack.esql.optimizer.LocalPhysicalOptimizerContext;
@@ -143,6 +145,7 @@ import org.elasticsearch.xpack.esql.plan.physical.ExchangeExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExchangeSinkExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExchangeSourceExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExternalSourceExec;
+import org.elasticsearch.xpack.esql.plan.physical.FetchExec;
 import org.elasticsearch.xpack.esql.plan.physical.FragmentExec;
 import org.elasticsearch.xpack.esql.plan.physical.LimitByExec;
 import org.elasticsearch.xpack.esql.plan.physical.LimitExec;
@@ -654,14 +657,9 @@ public class ComputeService {
                 DiscoveryNodes nodes = clusterService.state().nodes();
                 DiscoveryNode localNode = clusterService.localNode();
                 QueryPragmas pragmas = configuration.pragmas();
-                boolean allowSpeculativeLookAhead = multiNodePagedReducer(
-                    plan,
-                    pragmas,
-                    nodes,
-                    localNode,
-                    formatReaderRegistry,
-                    plannedFor
-                ) == false;
+                boolean multiNodePaged = multiNodePagedReducer(plan, pragmas, nodes, localNode, formatReaderRegistry, plannedFor);
+                boolean allowSpeculativeLookAhead = multiNodePaged == false;
+                boolean pagedListing = requestPagedListing(plan, pragmas, nodes, localNode, formatReaderRegistry, plannedFor);
                 SplitDiscoveryPhase.resolveExternalSplitsWithStatsAsync(
                     plan,
                     operatorFactoryRegistry.sourceFactories(),
@@ -673,7 +671,7 @@ public class ComputeService {
                     pragmas.taskConcurrency(clusterService.getSettings()),
                     plannedFor,
                     false,
-                    requestPagedListing(plan, pragmas, nodes, localNode, formatReaderRegistry, plannedFor),
+                    pagedListing,
                     ExternalDistributionStrategy.hasReducingOperator(plan),
                     allowSpeculativeLookAhead,
                     ioExecutor,
@@ -725,6 +723,14 @@ public class ComputeService {
      */
     private static void recordExternalScanStats(EsqlExecutionInfo execInfo, SplitDiscoveryPhase.Result result) {
         raiseDiscoveryWarnings(result);
+        if (execInfo != null && result.hasExternalScan()) {
+            execInfo.queryProfile()
+                .recordExternalListingMode(
+                    result.usedPagedListing()
+                        ? EsqlQueryProfile.ExternalListingMode.PAGED_LOCAL
+                        : EsqlQueryProfile.ExternalListingMode.EAGER
+                );
+        }
         if (execInfo != null && result.splitsScanned() > 0) {
             execInfo.queryProfile().addExternalScanStats(result.filesScanned(), result.splitsScanned(), result.bytesPlanned());
         }
@@ -917,9 +923,13 @@ public class ComputeService {
     /**
      * Whether {@code plan} should run via a coordinator-owned {@link ExternalSplitBroker} with
      * work-stealing multi-node pull workers. Restricted to {@code STATS} and {@code LIMIT BY}
-     * ({@code TopN}/{@code TopNBy} in the data-node subtree stay eager), single external source,
-     * no ES indices, no {@code writesInto}, adaptive/default distribution, and all participating
-     * nodes supporting {@link DynamicSplitSourceRef#ESQL_EXTERNAL_SPLIT_BROKER}.
+     * plans (preserving prior eligibility regardless of exchange placement), or {@code TopN} and
+     * {@code TopNBy} plans whose reduction runs in the data-node subtree below a collapsible
+     * {@link ExchangeExec}, single external source, no ES indices, no {@code writesInto},
+     * adaptive/default distribution, and all participating nodes supporting
+     * {@link DynamicSplitSourceRef#ESQL_EXTERNAL_SPLIT_BROKER} (plus
+     * {@link DynamicSplitSourceRef#ESQL_EXTERNAL_SPLIT_BROKER_RANKED_PULL} when {@code TopN} or
+     * {@code TopNBy} runs in the data-node subtree).
      */
     static boolean multiNodePagedReducer(
         PhysicalPlan plan,
@@ -945,23 +955,22 @@ public class ComputeService {
         }
         MultiNodePlanFacts facts = new MultiNodePlanFacts();
         collectMultiNodePlanFacts(plan, false, facts);
-        boolean hasTopNInDataNodeSubtree = facts.hasExchange ? facts.hasTopNUnderExchange : facts.hasTopNOutsideExchange;
-        return facts.hasEs == false && facts.externalSources == 1 && hasTopNInDataNodeSubtree == false && facts.hasStatsOrLimitBy;
+        if (facts.hasEs || facts.externalSources != 1 || (facts.hasStatsOrLimitBy == false && facts.hasTopNUnderExchange == false)) {
+            return false;
+        }
+        return facts.hasTopNUnderExchange == false || plannedFor.supports(DynamicSplitSourceRef.ESQL_EXTERNAL_SPLIT_BROKER_RANKED_PULL);
     }
 
     private static final class MultiNodePlanFacts {
-        boolean hasExchange;
         int externalSources;
         boolean hasEs;
         boolean hasStatsOrLimitBy;
         boolean hasTopNUnderExchange;
-        boolean hasTopNOutsideExchange;
     }
 
     private static void collectMultiNodePlanFacts(PhysicalPlan node, boolean underExchange, MultiNodePlanFacts facts) {
         boolean nextUnderExchange = underExchange;
         if (node instanceof ExchangeExec) {
-            facts.hasExchange = true;
             nextUnderExchange = true;
         } else if (node instanceof ExternalSourceExec) {
             facts.externalSources++;
@@ -969,12 +978,8 @@ public class ComputeService {
             facts.hasEs = true;
         } else if (node instanceof AggregateExec || node instanceof LimitByExec) {
             facts.hasStatsOrLimitBy = true;
-        } else if (node instanceof TopNExec || node instanceof TopNByExec) {
-            if (underExchange) {
-                facts.hasTopNUnderExchange = true;
-            } else {
-                facts.hasTopNOutsideExchange = true;
-            }
+        } else if (underExchange && (node instanceof TopNExec || node instanceof TopNByExec)) {
+            facts.hasTopNUnderExchange = true;
         } else if (node instanceof FragmentExec fragment) {
             final boolean inExchange = underExchange;
             fragment.fragment().forEachDown(LogicalPlan.class, logical -> {
@@ -984,12 +989,8 @@ public class ComputeService {
                     facts.hasEs = true;
                 } else if (logical instanceof Aggregate || logical instanceof LimitBy) {
                     facts.hasStatsOrLimitBy = true;
-                } else if (logical instanceof TopN || logical instanceof TopNBy) {
-                    if (inExchange) {
-                        facts.hasTopNUnderExchange = true;
-                    } else {
-                        facts.hasTopNOutsideExchange = true;
-                    }
+                } else if (inExchange && (logical instanceof TopN || logical instanceof TopNBy)) {
+                    facts.hasTopNUnderExchange = true;
                 }
             });
         }
@@ -2388,9 +2389,22 @@ public class ComputeService {
             return;
         }
         Map<String, OriginalIndices> clusterToOriginalIndices = getIndices(resolvedPlan, EsRelation::originalIndices);
-        // documents that leave the data nodes name the contexts they keep open for the fetch phase, which this execution
-        // frees once it no longer reads them, and at the latest once its computes ended
-        final FetchContextTracker fetchContexts = dataNodePlan.output().stream().anyMatch(EsQueryExec::isDocAttribute)
+        // documents that leave the data nodes name the readers the fetch phase reads again. Without a snapshot they're
+        // contexts the data nodes keep for this execution, which it frees once it no longer reads them, and at the latest
+        // once its computes ended. The readers of the query's snapshot stay open until the query ends.
+        final boolean sendsDocuments = dataNodePlan.output().stream().anyMatch(EsQueryExec::isDocAttribute);
+        final boolean readsSnapshot = execInfo != null && execInfo.querySnapshot() != null;
+        final boolean fetchesHere = coordinatorPlan.anyMatch(FetchExec.class::isInstance);
+        if (sendsDocuments && fetchesHere == false && readsSnapshot == false) {
+            // the fetch after the merge of a FORK reads the documents of its branches once they ended. Only the query's
+            // snapshot keeps their readers open that long, see PlanFetch.
+            var error = "documents leave the data nodes for a fetch after this execution, but the query reads no snapshot: "
+                + coordinatorPlan;
+            assert false : error;
+            listener.onFailure(new IllegalStateException(error));
+            return;
+        }
+        final FetchContextTracker fetchContexts = sendsDocuments && readsSnapshot == false
             ? new FetchContextTracker(searchTransportService, clusterService)
             : null;
         var localOriginalIndices = clusterToOriginalIndices.remove(LOCAL_CLUSTER);
@@ -2428,13 +2442,22 @@ public class ComputeService {
                     )
                 ) {
                     final FetchOperatorProvider fetchOperators;
-                    if (fetchContexts == null) {
+                    if (sendsDocuments == false) {
                         fetchOperators = FetchOperatorProvider.UNSUPPORTED;
-                    } else {
+                    } else if (fetchesHere) {
                         // the fetches of the query send their requests as children of its task, and count their drivers as its own
                         fetchOperators = fetchService.operatorProvider(
-                            new QueryFetchScope(rootTask, sessionId, configuration, localListener::acquireCompute, fetchContexts)
+                            new QueryFetchScope(
+                                rootTask,
+                                sessionId,
+                                configuration,
+                                localListener::acquireCompute,
+                                fetchContexts == null ? QueryFetchContexts.QUERY_SNAPSHOT : fetchContexts
+                            )
                         );
+                    } else {
+                        // a branch of a FORK, whose documents the fetch after the merge reads
+                        fetchOperators = FetchOperatorProvider.DETACHED_DOCUMENTS;
                     }
                     runCompute(
                         rootTask,
@@ -2478,7 +2501,7 @@ public class ComputeService {
                             localOriginalIndices,
                             exchangeSource,
                             fetchContexts,
-                            // the fetch phase reads its own reader contexts, see PlanFetch
+                            // the documents name either the contexts the data nodes keep or the readers of the snapshot
                             fetchContexts == null ? snapshotReaders(execInfo, LOCAL_CLUSTER) : null,
                             cancelQueryOnFailure,
                             // what the workers that succeeded did is lost with the failure of the query unless it is reported here
@@ -2616,6 +2639,9 @@ public class ComputeService {
                     externalSplitBrokerRegistry,
                     splitBrokerRef
                 );
+                if (execInfo != null) {
+                    execInfo.queryProfile().recordExternalListingMode(EsqlQueryProfile.ExternalListingMode.PAGED_BROKER);
+                }
                 splitSourceRef = brokerSetup.splitSourceRef();
                 Releasable rawFirstPage = brokerSetup.firstPageReservation();
                 if (rawFirstPage != null) {
@@ -3674,6 +3700,14 @@ public class ComputeService {
 
     String profileDescription(String qualifier, String label) {
         return qualifier == null ? label : qualifier + "." + label;
+    }
+
+    /**
+     * The fetch operators of a plan that {@link SubPlansExecutor} runs, like the root merge of a {@code FORK} that fetches
+     * the rows of its branches. The fetch service that builds them belongs to this class.
+     */
+    FetchOperatorProvider fetchOperators(QueryFetchScope scope) {
+        return fetchService.operatorProvider(scope);
     }
 
     /**

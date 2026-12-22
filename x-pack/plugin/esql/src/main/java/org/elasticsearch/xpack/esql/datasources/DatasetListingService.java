@@ -7,10 +7,12 @@
 
 package org.elasticsearch.xpack.esql.datasources;
 
+import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalSourceCacheService;
 import org.elasticsearch.xpack.esql.datasources.cache.ListingCacheKey;
 import org.elasticsearch.xpack.esql.datasources.glob.FolderRangePredicate;
@@ -28,6 +30,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.IntSupplier;
+import java.util.function.Predicate;
 
 /**
  * Lists a dataset's objects: the node's live listing caps, and the shared listing cache in front of them.
@@ -47,12 +50,17 @@ import java.util.function.IntSupplier;
  */
 public final class DatasetListingService {
 
+    /** Notification emitted when a live listing completes and populates the listing cache. */
+    public record RefreshedListing(ListingCacheKey listingKey, String path, Map<String, Object> config, FileList listing) {}
+
     @Nullable
     private final ExternalSourceCacheService cacheService;
     private final IntSupplier maxDiscoveredFiles;
     private final IntSupplier maxGlobExpansion;
     private final IntSupplier maxListedObjects;
     private final IntSupplier maxDirectoryListings;
+    @Nullable
+    private volatile Consumer<RefreshedListing> listingRefreshObserver;
 
     /**
      * @param cacheService the shared listing cache, or {@code null} to list live every time.
@@ -98,6 +106,11 @@ public final class DatasetListingService {
     @Nullable
     public ExternalSourceCacheService cacheService() {
         return cacheService;
+    }
+
+    /** Registers an optional observer notified whenever a complete live listing is computed. */
+    public void setListingRefreshObserver(@Nullable Consumer<RefreshedListing> observer) {
+        this.listingRefreshObserver = observer;
     }
 
     public int maxDiscoveredFiles() {
@@ -267,10 +280,16 @@ public final class DatasetListingService {
             usedListing,
             extents,
             listener,
-            null
+            null,
+            false
         );
     }
 
+    /**
+     * Variant of {@link #cachedListingAsync} allowing background warming callers to translate non-cancellation
+     * leader failures into {@link TaskCancelledException} so coalesced query followers transparently retry as
+     * leader under their own retry and budget policies.
+     */
     public void cachedListingAsync(
         String path,
         StoragePath storagePath,
@@ -286,7 +305,8 @@ public final class DatasetListingService {
         Consumer<ListingCacheKey> usedListing,
         ListingExtents extents,
         ActionListener<FileList> listener,
-        @Nullable FolderRangePredicate folderRange
+        @Nullable FolderRangePredicate folderRange,
+        boolean leaderFailureAsCancellation
     ) {
         ListingCacheKey listingKey = listingCacheKey(
             path,
@@ -298,26 +318,42 @@ public final class DatasetListingService {
             extents,
             folderRange
         );
+        ListingCacheKey canonicalKey = extents.boundsFileSet()
+            ? listingCacheKey(path, storagePath, storageIdentity, secretIdentity, hints, config, ListingExtents.UNBOUNDED, folderRange)
+            : listingKey;
         usedListing.accept(listingKey);
         long startGeneration = cacheService.captureListingGeneration(listingKey);
         // Set by whichever thread runs the compute and read by whichever completes the listing.
         AtomicBoolean computedHere = new AtomicBoolean();
         cacheService.getOrComputeListingAsync(listingKey, innerListener -> {
             computedHere.set(true);
-            expandAsync(
-                path,
-                provider,
-                hints,
-                config,
-                storagePath,
-                extents,
-                memory,
-                cancelled,
-                concurrency,
-                executor,
-                innerListener,
-                folderRange
-            );
+            ActionListener<FileList> expandListener = leaderFailureAsCancellation ? innerListener.delegateResponse((l, e) -> {
+                if (e instanceof TaskCancelledException || ExceptionsHelper.maybeError(e).isPresent()) {
+                    l.onFailure(e);
+                } else {
+                    TaskCancelledException aborted = new TaskCancelledException("listing warm aborted");
+                    aborted.initCause(e);
+                    l.onFailure(aborted);
+                }
+            }) : innerListener;
+            try {
+                expandAsync(
+                    path,
+                    provider,
+                    hints,
+                    config,
+                    storagePath,
+                    extents,
+                    memory,
+                    cancelled,
+                    concurrency,
+                    executor,
+                    expandListener,
+                    folderRange
+                );
+            } catch (Exception e) {
+                expandListener.onFailure(e);
+            }
         }, ActionListener.wrap(listing -> {
             // Same refusal as the synchronous path, and for the same reason - except that the bound is now part of
             // the key, so a bounded prefix is addressed as a prefix. What must never be served from the cache is a
@@ -339,24 +375,19 @@ public final class DatasetListingService {
                 return;
             }
             listener.onResponse(listing);
+            Consumer<RefreshedListing> observer = listingRefreshObserver;
+            if (observer != null && computedHere.get() && DatasetDiscovery.shared(listing).schemaListingIsComplete()) {
+                try {
+                    observer.accept(new RefreshedListing(canonicalKey, path, config, listing));
+                } catch (RuntimeException ignored) {
+                    // Best-effort warming observer must never break a live query.
+                }
+            }
             // After the query has its listing: a wait on a concurrent sync compute of the unbounded key
             // must not delay or fail this one. Truncated prefixes and inference-anchor leftovers are not
             // the glob; DatasetDiscovery.schemaListingIsComplete is that test.
-            if (extents.boundsFileSet() && DatasetDiscovery.shared(listing).schemaListingIsComplete()) {
-                cacheService.publishListingIfAbsent(
-                    listingCacheKey(
-                        path,
-                        storagePath,
-                        storageIdentity,
-                        secretIdentity,
-                        hints,
-                        config,
-                        ListingExtents.UNBOUNDED,
-                        folderRange
-                    ),
-                    listing,
-                    startGeneration
-                );
+            if (extents.boundsFileSet() && computedHere.get() && DatasetDiscovery.shared(listing).schemaListingIsComplete()) {
+                cacheService.publishListingIfAbsent(canonicalKey, listing, startGeneration);
             }
         }, listener::onFailure));
     }
@@ -380,6 +411,53 @@ public final class DatasetListingService {
             && cacheService.getListingIfPresent(
                 listingCacheKey(path, storagePath, storageIdentity, secretIdentity, hints, config, ListingExtents.UNBOUNDED, folderRange)
             ) != null;
+    }
+
+    /**
+     * Performs a single cache-only lookup for an unexpired {@link ListingExtents#UNBOUNDED} listing
+     * without issuing object-store I/O or blocking on in-flight loads. Evaluates {@code accept}
+     * before charging {@code memory}, refuses truncated entries, checks the discovered-files cap,
+     * and records {@code usedListing} only for an accepted hit. Returns {@code null} on miss,
+     * expiry, invalidation, concurrent replacement, or rejection.
+     */
+    @Nullable
+    FileList cachedUnboundedListingIfMatching(
+        String path,
+        StoragePath storagePath,
+        StorageProvider provider,
+        String storageIdentity,
+        String secretIdentity,
+        @Nullable List<PartitionFilterHintExtractor.PartitionFilterHint> hints,
+        Map<String, Object> config,
+        @Nullable FolderRangePredicate folderRange,
+        Predicate<FileList> accept,
+        PlanningMemory memory,
+        Consumer<ListingCacheKey> usedListing
+    ) {
+        if (isCacheable(provider) == false) {
+            return null;
+        }
+        ListingCacheKey listingKey = listingCacheKey(
+            path,
+            storagePath,
+            storageIdentity,
+            secretIdentity,
+            hints,
+            config,
+            ListingExtents.UNBOUNDED,
+            folderRange
+        );
+        FileList listing = cacheService.getListingIfMatching(
+            listingKey,
+            candidate -> candidate.isTruncated() == false && accept.test(candidate)
+        );
+        if (listing == null) {
+            return null;
+        }
+        GlobExpander.checkDiscoveredFilesLimit(listing.fileCount(), maxDiscoveredFiles.getAsInt());
+        memory.reserve(listing.fileCount() * FileList.LISTING_BYTES_PER_ENTRY);
+        usedListing.accept(listingKey);
+        return listing;
     }
 
     static ListingCacheKey listingCacheKey(

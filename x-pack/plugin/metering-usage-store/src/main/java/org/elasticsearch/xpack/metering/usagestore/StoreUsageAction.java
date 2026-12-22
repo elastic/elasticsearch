@@ -123,7 +123,17 @@ public class StoreUsageAction extends ActionType<ActionResponse.Empty> {
         public UsageRecord {
             Objects.requireNonNull(type, "type");
             Objects.requireNonNull(id, "id");
-            Objects.requireNonNull(timestamp, "usageTimestamp");
+            Objects.requireNonNull(timestamp, "timestamp");
+        }
+
+        /**
+         * Convenience constructor keeping the previous argument order, for producers built against it.
+         *
+         * @deprecated use the canonical {@link #UsageRecord(String, Instant, String, String, long)} instead
+         */
+        @Deprecated
+        public UsageRecord(String type, @Nullable String subType, String id, Instant timestamp, long quantity) {
+            this(id, timestamp, type, subType, quantity);
         }
 
         @Nullable

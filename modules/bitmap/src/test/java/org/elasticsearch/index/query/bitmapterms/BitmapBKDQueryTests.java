@@ -423,6 +423,40 @@ public class BitmapBKDQueryTests extends ESTestCase {
         }
     }
 
+    /** Long-only: the shard range comes from the points' min/max, and trimming to it must not change the hits. */
+    public void testShardTrimmedBitmapMatchesFullBitmap() throws IOException {
+        long shardBase = randomLongBetween(2, 1 << 20) << 32;
+        try (Directory dir = newDirectory(); RandomIndexWriter w = new RandomIndexWriter(random(), dir)) {
+            int numDocs = atLeast(300);
+            long[] indexed = new long[numDocs];
+            for (int i = 0; i < numDocs; i++) {
+                indexed[i] = shardBase + randomIntBetween(0, 2000) + (randomBoolean() ? 0 : 1L << 32);
+                Document doc = new Document();
+                doc.add(new LongPoint(FIELD, indexed[i]));
+                w.addDocument(doc);
+                if (rarely()) {
+                    w.flush();
+                }
+            }
+            long[] queried = new long[200];
+            for (int i = 0; i < queried.length; i++) {
+                queried[i] = randomBoolean() ? indexed[randomIntBetween(0, numDocs - 1)] : randomLongBetween(0, Long.MAX_VALUE);
+            }
+            byte[] bytes = LongBitmapTests.serializePortable(queried);
+            try (IndexReader reader = w.getReader()) {
+                IndexSearcher searcher = newSearcher(reader);
+                BitmapTermsQueryBuilder.HighRange range = BitmapTermsQueryBuilder.HighRange.ofPoints(reader, FIELD);
+                long max = Arrays.stream(indexed).max().orElseThrow();
+                assertThat(range, equalTo(new BitmapTermsQueryBuilder.HighRange((int) (shardBase >>> 32), (int) (max >>> 32))));
+                Query full = new BitmapBKDQuery(FIELD, LongBitmap.deserializePortable(bytes));
+                Query trimmed = new BitmapBKDQuery(FIELD, LongBitmap.deserializePortable(bytes, range.min(), range.max()));
+                List<Integer> hits = matchingDocs(searcher, full, numDocs);
+                assertThat(hits.isEmpty(), equalTo(false));
+                assertThat(matchingDocs(searcher, trimmed, numDocs), equalTo(hits));
+            }
+        }
+    }
+
     private static RandomIndexWriter sortedWriter(NumberType type, Directory dir) throws IOException {
         return sortedWriter(type, dir, null);
     }

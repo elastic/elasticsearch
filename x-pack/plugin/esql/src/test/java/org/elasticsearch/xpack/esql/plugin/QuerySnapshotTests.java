@@ -12,13 +12,16 @@ import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionRequest;
 import org.elasticsearch.action.ActionResponse;
 import org.elasticsearch.action.ActionType;
+import org.elasticsearch.action.search.ClosePointInTimeRequest;
 import org.elasticsearch.action.search.OpenPointInTimeRequest;
 import org.elasticsearch.action.search.OpenPointInTimeResponse;
 import org.elasticsearch.action.search.RenewPointInTimeRequest;
 import org.elasticsearch.action.search.RenewPointInTimeResponse;
 import org.elasticsearch.action.search.SearchContextId;
 import org.elasticsearch.action.search.SearchContextIdForNode;
+import org.elasticsearch.action.search.SearchPhaseExecutionException;
 import org.elasticsearch.action.search.SearchResponse;
+import org.elasticsearch.action.search.ShardSearchFailure;
 import org.elasticsearch.action.search.TransportClosePointInTimeAction;
 import org.elasticsearch.action.search.TransportOpenPointInTimeAction;
 import org.elasticsearch.action.search.TransportRenewPointInTimeAction;
@@ -53,6 +56,7 @@ import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.test.client.NoOpClient;
 import org.elasticsearch.transport.AbstractTransportRequest;
 import org.elasticsearch.transport.RemoteClusterAware;
+import org.elasticsearch.transport.RemoteTransportException;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.TestAnalyzer;
 import org.elasticsearch.xpack.esql.analysis.Analyzer;
@@ -74,6 +78,7 @@ import org.elasticsearch.xpack.esql.plugin.EsqlFlags.FetchPhaseMode;
 import org.elasticsearch.xpack.esql.querydsl.query.SingleValueQuery;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -82,16 +87,20 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.IntStream;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
+import static org.hamcrest.Matchers.sameInstance;
 
 /**
- * How a query's snapshot splits its readers by cluster, and how it is renewed and closed.
+ * How a query's snapshot splits its readers by cluster, and how it is opened, renewed and closed.
  */
 public class QuerySnapshotTests extends ESTestCase {
 
@@ -554,6 +563,296 @@ public class QuerySnapshotTests extends ESTestCase {
         QuerySnapshots.close(client, snapshot);
         tasks.runAllTasksInTimeOrder();
         assertThat(renewals.get(), equalTo(2));
+    }
+
+    /**
+     * Without partial results, an open that a remote cluster refuses for its keep-alive fails, and is opened again with the cap
+     * the refusal names. The first refusal cancels the other shards, which may hide a lower cap, so it opens again until no shard
+     * refuses. Renewals use the last keep-alive.
+     */
+    public void testOpensAgainWithinTheCapsOfRemoteClusters() {
+        DeterministicTaskQueue tasks = new DeterministicTaskQueue();
+        TimeValue first = TimeValue.timeValueSeconds(60);
+        OpenAnswersClient client = new OpenAnswersClient(
+            tasks,
+            openFailure(refusal(first, TimeValue.timeValueSeconds(30)), new TaskCancelledException("cancelled by the first refusal")),
+            openFailure(refusal(TimeValue.timeValueSeconds(30), TimeValue.timeValueSeconds(10))),
+            new OpenPointInTimeResponse(PointInTimeClient.PIT, 2, 2, 0, 0, SearchResponse.Clusters.EMPTY)
+        );
+        TaskManager taskManager = new TaskManager(Settings.EMPTY, tasks.getThreadPool(), Set.of());
+        CancellableTask task = (CancellableTask) taskManager.register("test", "test", new QueryRequest());
+        PlainActionFuture<QuerySnapshot> opened = new PlainActionFuture<>();
+        QuerySnapshots.open(
+            client,
+            new NamedWriteableRegistry(List.of()),
+            taskManager,
+            "node",
+            task,
+            new OpenPointInTimeRequest("idx", "cluster-a:idx", "cluster-b:idx").keepAlive(first),
+            opened
+        );
+        QuerySnapshot snapshot = opened.actionGet();
+
+        assertThat(client.openKeepAlives, equalTo(List.of(first, TimeValue.timeValueSeconds(30), TimeValue.timeValueSeconds(10))));
+        assertThat("a failed open holds no reader", client.closes, equalTo(List.of()));
+        assertThat(snapshot.pointInTimeId(), equalTo(PointInTimeClient.PIT));
+        tasks.runTasksUpToTimeInOrder(tasks.getCurrentTimeMillis() + 2_500);
+        assertThat(client.renewals.size(), equalTo(1));
+        assertThat(client.renewals.getFirst().keepAlive(), equalTo(TimeValue.timeValueSeconds(10)));
+        QuerySnapshots.close(client, snapshot);
+    }
+
+    /**
+     * With partial results, an open that a remote cluster refuses for its keep-alive succeeds without that cluster's readers.
+     * It is closed and opened again with the cap the refusal names, rather than read without the cluster.
+     */
+    public void testReopensWithPartialResultsWithinTheCapOfARemoteCluster() {
+        DeterministicTaskQueue tasks = new DeterministicTaskQueue();
+        TimeValue first = TimeValue.timeValueSeconds(60);
+        TimeValue cap = TimeValue.timeValueSeconds(30);
+        BytesReference withoutTheRemote = new BytesArray("without the remote");
+        SearchResponse.Cluster refused = skippedCluster(refusal(first, cap));
+        OpenAnswersClient client = new OpenAnswersClient(
+            tasks,
+            new OpenPointInTimeResponse(withoutTheRemote, 2, 1, 1, 0, new SearchResponse.Clusters(Map.of("cluster-a", refused))),
+            new OpenPointInTimeResponse(PointInTimeClient.PIT, 2, 2, 0, 0, SearchResponse.Clusters.EMPTY)
+        );
+        TaskManager taskManager = new TaskManager(Settings.EMPTY, tasks.getThreadPool(), Set.of());
+        CancellableTask task = (CancellableTask) taskManager.register("test", "test", new QueryRequest());
+        PlainActionFuture<QuerySnapshot> opened = new PlainActionFuture<>();
+        QuerySnapshots.open(
+            client,
+            new NamedWriteableRegistry(List.of()),
+            taskManager,
+            "node",
+            task,
+            new OpenPointInTimeRequest("idx", "cluster-a:idx").keepAlive(first).allowPartialSearchResults(true),
+            opened
+        );
+        QuerySnapshot snapshot = opened.actionGet();
+
+        assertThat(client.openKeepAlives, equalTo(List.of(first, cap)));
+        assertThat(client.closes, equalTo(List.of(withoutTheRemote)));
+        assertThat(snapshot.pointInTimeId(), equalTo(PointInTimeClient.PIT));
+        assertThat(snapshot.skippedClusters(), equalTo(Map.of()));
+        tasks.runTasksUpToTimeInOrder(tasks.getCurrentTimeMillis() + 7_500);
+        assertThat(client.renewals.size(), equalTo(1));
+        assertThat(client.renewals.getFirst().keepAlive(), equalTo(cap));
+        QuerySnapshots.close(client, snapshot);
+    }
+
+    /**
+     * A cap of this cluster below the lowest keep-alive fails the query before it opens anything.
+     */
+    public void testCapOfThisClusterBelowTheMinimumFails() {
+        TimeValue cap = TimeValue.timeValueMillis(between(0, 999));
+        OpenAnswersClient client = new OpenAnswersClient(new DeterministicTaskQueue());
+
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            open(client, new OpenPointInTimeRequest("idx").keepAlive(cap))::actionGet
+        );
+        assertThat(e.getMessage(), containsString("at least [1s], but [search.max_keep_alive] is [" + cap + "]"));
+        assertThat(client.openKeepAlives, empty());
+    }
+
+    /**
+     * Without partial results, a remote cluster that caps keep-alives below the lowest one fails the query after one open.
+     */
+    public void testCapOfARemoteClusterBelowTheMinimumFails() {
+        TimeValue first = TimeValue.timeValueSeconds(60);
+        TimeValue cap = TimeValue.timeValueMillis(between(0, 999));
+        IllegalArgumentException refusal = refusal(first, cap);
+        OpenAnswersClient client = new OpenAnswersClient(new DeterministicTaskQueue(), openFailure(refusal));
+
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            open(client, new OpenPointInTimeRequest("cluster-a:idx").keepAlive(first))::actionGet
+        );
+        assertThat(e.getMessage(), containsString("at least [1s], but [search.max_keep_alive] is [" + cap + "]"));
+        assertThat(e.getCause(), sameInstance(refusal));
+        assertThat(client.openKeepAlives, equalTo(List.of(first)));
+    }
+
+    /**
+     * With partial results, a remote cluster that caps keep-alives below the lowest one also fails the query, rather than being
+     * skipped. The point in time that opened without it is closed.
+     */
+    public void testCapOfARemoteClusterBelowTheMinimumFailsWithPartialResults() {
+        TimeValue first = TimeValue.timeValueSeconds(60);
+        TimeValue cap = TimeValue.timeValueMillis(between(0, 999));
+        BytesReference withoutTheRemote = new BytesArray("without the remote");
+        OpenAnswersClient client = new OpenAnswersClient(
+            new DeterministicTaskQueue(),
+            new OpenPointInTimeResponse(
+                withoutTheRemote,
+                2,
+                1,
+                1,
+                0,
+                new SearchResponse.Clusters(Map.of("cluster-a", skippedCluster(refusal(first, cap))))
+            )
+        );
+
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            open(client, new OpenPointInTimeRequest("idx", "cluster-a:idx").keepAlive(first).allowPartialSearchResults(true))::actionGet
+        );
+        assertThat(e.getMessage(), containsString("at least [1s], but [search.max_keep_alive] is [" + cap + "]"));
+        assertThat(client.openKeepAlives, equalTo(List.of(first)));
+        assertThat(client.closes, equalTo(List.of(withoutTheRemote)));
+    }
+
+    /**
+     * Opens the snapshot of a query whose task runs.
+     */
+    private static PlainActionFuture<QuerySnapshot> open(OpenAnswersClient client, OpenPointInTimeRequest request) {
+        TaskManager taskManager = new TaskManager(Settings.EMPTY, client.threadPool(), Set.of());
+        CancellableTask task = (CancellableTask) taskManager.register("test", "test", new QueryRequest());
+        PlainActionFuture<QuerySnapshot> opened = new PlainActionFuture<>();
+        QuerySnapshots.open(client, new NamedWriteableRegistry(List.of()), taskManager, "node", task, request, opened);
+        return opened;
+    }
+
+    /**
+     * An open that fails for another reason, or whose refusal names no lower cap, fails the query after one open.
+     */
+    public void testOtherOpenFailuresAreNotRetried() {
+        TimeValue keepAlive = TimeValue.timeValueSeconds(60);
+        for (Exception cause : List.of(
+            new IllegalArgumentException("unrelated"),
+            new IllegalStateException(refusal(keepAlive, TimeValue.timeValueSeconds(30)).getMessage()),
+            refusal(TimeValue.timeValueSeconds(90), keepAlive)
+        )) {
+            DeterministicTaskQueue tasks = new DeterministicTaskQueue();
+            SearchPhaseExecutionException failure = openFailure(cause);
+            OpenAnswersClient client = new OpenAnswersClient(tasks, failure);
+            TaskManager taskManager = new TaskManager(Settings.EMPTY, tasks.getThreadPool(), Set.of());
+            CancellableTask task = (CancellableTask) taskManager.register("test", "test", new QueryRequest());
+            PlainActionFuture<QuerySnapshot> opened = new PlainActionFuture<>();
+            QuerySnapshots.open(
+                client,
+                new NamedWriteableRegistry(List.of()),
+                taskManager,
+                "node",
+                task,
+                new OpenPointInTimeRequest("idx").keepAlive(keepAlive),
+                opened
+            );
+
+            assertThat(expectThrows(SearchPhaseExecutionException.class, opened::actionGet), sameInstance(failure));
+            assertThat(client.openKeepAlives, equalTo(List.of(keepAlive)));
+        }
+    }
+
+    /**
+     * The cap read from a refusal is never above the cap the shard holds, and at most a tenth of its unit below it, since
+     * {@link TimeValue#toString} truncates it to one decimal.
+     */
+    public void testCapOfARefusal() {
+        TimeValue keepAlive = TimeValue.timeValueSeconds(60);
+        assertThat(QuerySnapshots.refusedCap(refusal(keepAlive, TimeValue.timeValueSeconds(30))), equalTo(TimeValue.timeValueSeconds(30)));
+        assertThat(
+            QuerySnapshots.refusedCap(refusal(keepAlive, TimeValue.timeValueMillis(1500))),
+            equalTo(TimeValue.timeValueMillis(1500))
+        );
+        assertThat(QuerySnapshots.refusedCap(refusal(keepAlive, TimeValue.timeValueMillis(250))), equalTo(TimeValue.timeValueMillis(250)));
+        TimeValue cap = TimeValue.timeValueMillis(between(1, 59_999));
+        TimeValue read = QuerySnapshots.refusedCap(refusal(keepAlive, cap));
+        assertThat(read, lessThanOrEqualTo(cap));
+        assertThat(read.millis(), greaterThan(cap.millis() - 100));
+
+        RemoteTransportException fromARemote = new RemoteTransportException("remote", refusal(keepAlive, TimeValue.timeValueSeconds(10)));
+        assertThat(QuerySnapshots.refusedCap(fromARemote), equalTo(TimeValue.timeValueSeconds(10)));
+        assertThat(QuerySnapshots.refusedCap(new IllegalArgumentException("unrelated")), nullValue());
+        assertThat(QuerySnapshots.refusedCap(new IllegalArgumentException((String) null)), nullValue());
+    }
+
+    /**
+     * The refusal of a shard whose cluster caps keep-alives at {@code cap}, as {@link SearchService} words it. The cross-cluster
+     * snapshot IT checks the real one.
+     */
+    private static IllegalArgumentException refusal(TimeValue keepAlive, TimeValue cap) {
+        return new IllegalArgumentException(
+            "Keep alive for request ("
+                + keepAlive
+                + ") is too large. It must be less than ("
+                + cap
+                + "). This limit can be set by changing the ["
+                + SearchService.MAX_KEEPALIVE_SETTING.getKey()
+                + "] cluster level setting."
+        );
+    }
+
+    /**
+     * How an open with partial results reports {@code cluster-a} when its only shard fails.
+     */
+    private static SearchResponse.Cluster skippedCluster(Exception shardFailure) {
+        return new SearchResponse.Cluster(
+            "cluster-a",
+            "idx",
+            true,
+            SearchResponse.Cluster.Status.SKIPPED,
+            1,
+            0,
+            0,
+            1,
+            List.of(new ShardSearchFailure(shardFailure)),
+            TimeValue.ZERO,
+            false,
+            null
+        );
+    }
+
+    /**
+     * How an open without partial results fails when shards fail.
+     */
+    private static SearchPhaseExecutionException openFailure(Exception... shardFailures) {
+        return new SearchPhaseExecutionException(
+            "open_pit",
+            "Partial shards failure",
+            Arrays.stream(shardFailures).map(ShardSearchFailure::new).toList()
+        );
+    }
+
+    /**
+     * Answers each open with the next of its answers, a response or a failure, and records the keep-alive each open asks for.
+     * Records the renewals and closes it gets too. Every renewal succeeds.
+     */
+    private static final class OpenAnswersClient extends NoOpClient {
+        private final List<Object> answers;
+        private final List<TimeValue> openKeepAlives = new ArrayList<>();
+        private final List<RenewPointInTimeRequest> renewals = new ArrayList<>();
+        private final List<BytesReference> closes = new ArrayList<>();
+
+        OpenAnswersClient(DeterministicTaskQueue tasks, Object... answers) {
+            super(tasks.getThreadPool());
+            this.answers = List.of(answers);
+        }
+
+        @Override
+        @SuppressWarnings("unchecked")
+        protected <Request extends ActionRequest, Response extends ActionResponse> void doExecute(
+            ActionType<Response> action,
+            Request request,
+            ActionListener<Response> listener
+        ) {
+            if (action == TransportOpenPointInTimeAction.TYPE) {
+                Object answer = answers.get(openKeepAlives.size());
+                openKeepAlives.add(((OpenPointInTimeRequest) request).keepAlive());
+                if (answer instanceof Exception e) {
+                    listener.onFailure(e);
+                } else {
+                    listener.onResponse((Response) answer);
+                }
+            } else if (action == TransportRenewPointInTimeAction.TYPE) {
+                renewals.add((RenewPointInTimeRequest) request);
+                listener.onResponse((Response) new RenewPointInTimeResponse(0, 0));
+            } else {
+                assertThat(action, equalTo(TransportClosePointInTimeAction.TYPE));
+                closes.add(((ClosePointInTimeRequest) request).getId());
+            }
+        }
     }
 
     private static final class QueryRequest extends AbstractTransportRequest {

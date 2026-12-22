@@ -403,9 +403,10 @@ public class EqlCommandIT extends AbstractEsqlIntegTestCase {
             VerificationException.class,
             () -> run("EQL " + INDEX + " \"process where between(process.name) == \\\"x\\\"\"").close()
         );
-        assertThat(e.getMessage(), startsWith("line 1:1: EQL query failed: line 1:"));
-        assertThat(e.getMessage(), containsString(" of the EQL query: "));
-        assertThat(e.getMessage(), containsString("[between]"));
+        assertThat(
+            e.getMessage(),
+            equalTo("line 1:1: EQL query failed: line 1:15 of the EQL query: error building [between]: expects three or four arguments")
+        );
     }
 
     public void testSeveralEqlProblemsAreListedOnePerLine() {

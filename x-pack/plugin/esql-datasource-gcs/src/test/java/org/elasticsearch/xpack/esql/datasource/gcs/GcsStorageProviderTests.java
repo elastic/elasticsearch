@@ -309,9 +309,29 @@ public class GcsStorageProviderTests extends ESTestCase {
         // succeed rather than fail so working credentials aren't flagged as broken.
         // Mock needed: Storage is the Google Cloud client and would call the real service; the test only scripts the error it throws.
         Storage storage = mock(Storage.class);
-        when(storage.list(any(Storage.BucketListOption[].class))).thenThrow(new StorageException(403, "Forbidden"));
+        when(storage.list(any(Storage.BucketListOption[].class))).thenThrow(new StorageException(403, "Forbidden", "forbidden", null));
         GcsStorageProvider provider = new GcsStorageProvider(storage);
         provider.testConnection();
+    }
+
+    /** A 403 that is not a missing permission, such as a disabled account, is a real failure and must be reported. */
+    public void testTestConnection403WithOtherReasonPropagates() {
+        // Mock needed: Storage is the Google Cloud client and would call the real service; the test only scripts the error it throws.
+        Storage storage = mock(Storage.class);
+        when(storage.list(any(Storage.BucketListOption[].class))).thenThrow(
+            new StorageException(403, "Account disabled", "accountDisabled", null)
+        );
+        GcsStorageProvider provider = new GcsStorageProvider(storage);
+        StorageException ex = expectThrows(StorageException.class, provider::testConnection);
+        assertThat(ex.getMessage(), containsString("Account disabled"));
+    }
+
+    public void testTestConnection403WithoutReasonPropagates() {
+        // Mock needed: same as above.
+        Storage storage = mock(Storage.class);
+        when(storage.list(any(Storage.BucketListOption[].class))).thenThrow(new StorageException(403, "Forbidden"));
+        GcsStorageProvider provider = new GcsStorageProvider(storage);
+        expectThrows(StorageException.class, provider::testConnection);
     }
 
     public void testTestConnectionOtherFailurePropagatesMessage() {

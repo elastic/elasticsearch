@@ -1206,8 +1206,9 @@ public class S3StorageProvider implements StorageProvider {
 
     /**
      * Whether there is nothing the probe could verify: anonymous access, or an S3-compatible store. The latter is a custom
-     * {@code endpoint} on a host that is not an AWS host, with no {@code sts_endpoint} (such stores do not implement the Security
-     * Token Service). An explicit AWS endpoint, such as a regional or VPC one, is probed like the default endpoint.
+     * {@code endpoint} that is not an AWS S3 endpoint (see {@code S3EndpointCheck#isAwsS3Host}), with no {@code sts_endpoint}
+     * (such stores do not implement the Security Token Service). An explicit AWS endpoint, such as a regional or VPC one, is
+     * probed like the default endpoint.
      */
     static boolean shouldSkipConnectionTest(@Nullable S3Configuration config) {
         if (config == null) {
@@ -1222,71 +1223,22 @@ public class S3StorageProvider implements StorageProvider {
     }
 
     private static boolean isAwsEndpoint(String endpoint) {
-        return awsS3Host(endpoint) != null;
+        return S3EndpointCheck.isAwsS3Host(hostOf(endpoint));
     }
 
-    /**
-     * The lower-cased host of an AWS S3 endpoint (regional, dual-stack, FIPS, access point, virtual-hosted bucket or VPC
-     * endpoint), or {@code null} for any other endpoint. A host counts only when it is under {@code amazonaws.com} or
-     * {@code amazonaws.com.cn} <em>and</em> one of its labels is {@code s3} or starts with {@code s3-}: other hosts under
-     * those domains, such as EC2 and load balancer names, are customer-controlled and may front an S3-compatible store.
-     */
+    /** The AWS region named in an AWS S3 endpoint, such as {@code cn-north-1}, or {@code null} when there is none. */
     @Nullable
-    private static String awsS3Host(String endpoint) {
-        String host;
+    static String regionFromAwsEndpoint(@Nullable String endpoint) {
+        return endpoint == null ? null : S3EndpointCheck.awsS3Region(hostOf(endpoint));
+    }
+
+    @Nullable
+    private static String hostOf(String endpoint) {
         try {
-            host = URI.create(endpoint).getHost();
+            return URI.create(endpoint).getHost();
         } catch (IllegalArgumentException e) {
             return null;
         }
-        if (host == null) {
-            return null;
-        }
-        host = host.toLowerCase(Locale.ROOT);
-        if (host.endsWith(".amazonaws.com") == false && host.endsWith(".amazonaws.com.cn") == false) {
-            return null;
-        }
-        for (String label : host.split("\\.")) {
-            if (label.equals("s3") || label.startsWith("s3-")) {
-                return host;
-            }
-        }
-        return null;
-    }
-
-    private static final String AWS_REGION_REGEX = "(?:us-gov|us|eu|ap|sa|ca|me|af|il|mx|cn)-[a-z]+-\\d+";
-    private static final Pattern AWS_REGION_LABEL = Pattern.compile(AWS_REGION_REGEX);
-    private static final Pattern AWS_REGION_IN_S3_LABEL = Pattern.compile("(?:^|-)(" + AWS_REGION_REGEX + ")(?:$|-)");
-
-    /**
-     * The AWS region named in an AWS S3 endpoint host, such as {@code cn-north-1}, or {@code null} when there is none. Only the
-     * service part of the host is read, from the last {@code s3} or {@code s3-*} label onward: a bucket name in a
-     * virtual-hosted endpoint (such as {@code logs-cn-north-1.s3.us-east-1.amazonaws.com}) must not be taken for the region.
-     */
-    @Nullable
-    static String regionFromAwsEndpoint(@Nullable String endpoint) {
-        String host = endpoint == null ? null : awsS3Host(endpoint);
-        if (host == null) {
-            return null;
-        }
-        String[] labels = host.split("\\.");
-        int service = -1;
-        for (int i = 0; i < labels.length; i++) {
-            if (labels[i].equals("s3") || labels[i].startsWith("s3-")) {
-                service = i;
-            }
-        }
-        // Legacy "s3-us-west-2" and "s3-fips-us-gov-west-1" carry the region inside the service label itself.
-        var inService = AWS_REGION_IN_S3_LABEL.matcher(labels[service]);
-        if (inService.find()) {
-            return inService.group(1);
-        }
-        for (int i = service + 1; i < labels.length; i++) {
-            if (AWS_REGION_LABEL.matcher(labels[i]).matches()) {
-                return labels[i];
-            }
-        }
-        return null;
     }
 
     static StsClient buildStsClient(

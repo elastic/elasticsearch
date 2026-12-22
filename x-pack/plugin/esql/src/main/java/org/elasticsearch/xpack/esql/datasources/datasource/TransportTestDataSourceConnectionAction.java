@@ -59,7 +59,8 @@ import java.util.concurrent.atomic.AtomicInteger;
  * {@code DataSourceModule.testConnection}, which uses its own lookup chain
  * ({@code sourceFactories}, then {@code storageProviderRegistry}, then {@code testConnectionSchemes}).
  * If a per-node system property (e.g. a GCS plugin flag) causes the two to diverge, the node
- * reports an {@link IllegalArgumentException} message as a failure.
+ * reports its {@link IllegalArgumentException} message ("No factory registered for data source type [..]") as the failure,
+ * which is a 400 like any other node failure. The message holds only the type the caller sent, so it is not sanitized.
  * Aligning both registries behind a single source of truth is a follow-up.
  *
  * <p><b>Concurrency note.</b> Each node probe opens a storage client and blocks a GENERIC-pool

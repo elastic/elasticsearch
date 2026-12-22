@@ -305,6 +305,7 @@ public class S3StorageProviderFailureTests extends ESTestCase {
     public void testTestConnectionAwsEndpointIsProbed() {
         for (String endpoint : new String[] {
             "https://s3.eu-west-1.amazonaws.com",
+            "https://s3.eu-west-1.amazonaws.com.",
             "https://bucket.vpce-0123456789abcdef-abcdefgh.s3.eu-west-1.vpce.amazonaws.com",
             "https://s3.cn-north-1.amazonaws.com.cn",
             "https://S3.US-GOV-WEST-1.AMAZONAWS.COM" }) {
@@ -325,28 +326,38 @@ public class S3StorageProviderFailureTests extends ESTestCase {
         assertFalse(S3StorageProvider.shouldSkipConnectionTest(config));
     }
 
-    /** Hosts under amazonaws.com that are not S3 endpoints (EC2, load balancers) may front an S3-compatible store: not probed. */
+    /**
+     * Hosts under amazonaws.com that are not AWS S3 endpoints may front an S3-compatible store: not probed. That includes
+     * EC2 and load balancer names, even one whose name starts with {@code s3-}, and a bucket-prefixed host.
+     */
     public void testTestConnectionNonS3AwsHostIsSkipped() {
         for (String endpoint : new String[] {
             "http://ec2-198-51-100-1.compute-1.amazonaws.com:9000",
-            "https://my-lb-123.us-east-1.elb.amazonaws.com" }) {
+            "https://my-lb-123.us-east-1.elb.amazonaws.com",
+            "https://s3-minio-123.us-east-1.elb.amazonaws.com",
+            "https://logs-cn-north-1.s3.us-east-1.amazonaws.com" }) {
             assertTrue(endpoint, S3StorageProvider.shouldSkipConnectionTest(S3Configuration.fromFields("key", "secret", endpoint, null)));
         }
     }
 
     public void testRegionFromAwsEndpoint() {
         assertEquals("eu-west-1", S3StorageProvider.regionFromAwsEndpoint("https://s3.eu-west-1.amazonaws.com"));
+        assertEquals("eu-west-1", S3StorageProvider.regionFromAwsEndpoint("https://s3.eu-west-1.amazonaws.com."));
         assertEquals("cn-north-1", S3StorageProvider.regionFromAwsEndpoint("https://s3.cn-north-1.amazonaws.com.cn"));
         assertEquals("us-gov-west-1", S3StorageProvider.regionFromAwsEndpoint("https://s3.us-gov-west-1.amazonaws.com"));
-        assertEquals("us-gov-west-1", S3StorageProvider.regionFromAwsEndpoint("https://s3-fips.dualstack.us-gov-west-1.amazonaws.com"));
+        assertEquals("us-gov-west-1", S3StorageProvider.regionFromAwsEndpoint("https://S3.US-GOV-WEST-1.AMAZONAWS.COM"));
         assertEquals("eu-west-1", S3StorageProvider.regionFromAwsEndpoint("https://bucket.vpce-0123-abcd.s3.eu-west-1.vpce.amazonaws.com"));
         assertEquals("us-west-2", S3StorageProvider.regionFromAwsEndpoint("https://s3-us-west-2.amazonaws.com"));
-        // A region-shaped bucket name must not be taken for the endpoint's region.
-        assertEquals("us-east-1", S3StorageProvider.regionFromAwsEndpoint("https://logs-cn-north-1.s3.us-east-1.amazonaws.com"));
-        assertEquals("eu-west-1", S3StorageProvider.regionFromAwsEndpoint("https://logs-cn-north-1.s3-eu-west-1.amazonaws.com"));
-        assertNull("global endpoint names no region", S3StorageProvider.regionFromAwsEndpoint("https://logs-cn-north-1.s3.amazonaws.com"));
         assertNull("global endpoint names no region", S3StorageProvider.regionFromAwsEndpoint("https://s3.amazonaws.com"));
         assertNull("not an S3 host", S3StorageProvider.regionFromAwsEndpoint("http://ec2-198-51-100-1.compute-1.amazonaws.com:9000"));
+        assertNull(
+            "S3-prefixed load balancer",
+            S3StorageProvider.regionFromAwsEndpoint("https://s3-minio-123.us-east-1.elb.amazonaws.com")
+        );
+        assertNull(
+            "a region-shaped bucket name is not an endpoint",
+            S3StorageProvider.regionFromAwsEndpoint("https://logs-cn-north-1.s3.amazonaws.com")
+        );
         assertNull("not an AWS host", S3StorageProvider.regionFromAwsEndpoint("https://s3.eu-west-1.example.com"));
         assertNull(S3StorageProvider.regionFromAwsEndpoint(null));
     }

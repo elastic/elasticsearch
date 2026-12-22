@@ -72,6 +72,9 @@ import java.util.NoSuchElementException;
  * but avoids the byte[] allocation overhead of the default InputStream-based wrappers.
  */
 public class GcsStorageProvider implements StorageProvider {
+
+    /** Reason of a 403 that says the credentials lack a permission, as opposed to e.g. {@code accountDisabled}. */
+    private static final String FORBIDDEN_REASON = "forbidden";
     private volatile Storage storage;
     private final GcsConfiguration config;
     private final StorageIdentity storageIdentity;
@@ -177,9 +180,10 @@ public class GcsStorageProvider implements StorageProvider {
      * settings carry only credentials and project metadata — the bucket name lives in the
      * data source URI, not in {@link GcsConfiguration}.
      *
-     * <p>Anonymous access has no credentials to verify, and a 403 means the credentials were accepted but are scoped
-     * narrower than the probe (bucket-level IAM that denies the account-wide listing); both return normally.
-     * Any other failure propagates, and its message is shown to the caller.
+     * <p>Anonymous access has no credentials to verify, and a 403 with the {@code forbidden} reason means the credentials
+     * were accepted but are scoped narrower than the probe (bucket-level IAM that denies the account-wide listing); both
+     * return normally. Any other failure propagates, and its message is shown to the caller. That includes a 403 with another
+     * reason, such as {@code accountDisabled}, which is a problem with the account rather than a narrow scope.
      * Called from the factory's {@code testConnection} on a GENERIC thread — blocking I/O is expected.
      */
     public void testConnection() {
@@ -189,7 +193,7 @@ public class GcsStorageProvider implements StorageProvider {
         try {
             storage().list(Storage.BucketListOption.pageSize(1));
         } catch (StorageException e) {
-            if (e.getCode() == 403) {
+            if (e.getCode() == 403 && FORBIDDEN_REASON.equals(e.getReason())) {
                 return;
             }
             throw e;

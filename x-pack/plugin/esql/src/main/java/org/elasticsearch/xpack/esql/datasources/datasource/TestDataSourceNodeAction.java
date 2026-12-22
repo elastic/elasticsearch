@@ -74,8 +74,11 @@ public class TestDataSourceNodeAction {
 
     /**
      * Outcome of the probe on one node: {@code null} failure for success, otherwise the failure message.
-     * Wire format: byte 0 = success, byte 1 = failure followed by the message. Any other byte is rejected;
-     * in particular byte 2 (the former "untestable") is no longer produced and fails hard if an older node sends it.
+     * Wire format: byte 0 = success, byte 1 = failure followed by the message. Byte 2, the former "untestable" that an older
+     * node may still send, is read in full and reported as a failure
+     * ({@link TransportTestDataSourceConnectionAction#NODE_DID_NOT_RESPOND}): it must be consumed rather than rejected,
+     * because a read error makes the transport layer assert in tests before the failure handler runs. Any other byte is
+     * rejected.
      */
     static class NodeResponse extends ActionResponse {
 
@@ -91,6 +94,10 @@ public class TestDataSourceNodeAction {
             this.failure = switch (status) {
                 case 0 -> null;
                 case 1 -> in.readString();
+                case 2 -> {
+                    in.readOptionalString();
+                    yield TransportTestDataSourceConnectionAction.NODE_DID_NOT_RESPOND;
+                }
                 default -> throw new IOException("Unknown test connection status byte: " + status);
             };
         }

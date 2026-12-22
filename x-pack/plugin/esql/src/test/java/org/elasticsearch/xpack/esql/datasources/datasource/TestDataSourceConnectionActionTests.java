@@ -48,13 +48,27 @@ public class TestDataSourceConnectionActionTests extends ESTestCase {
         assertRoundTrip(new TestDataSourceNodeAction.NodeResponse("connection refused"));
     }
 
-    /** A pre-simplification node sends byte 2 for "untestable"; the coordinator must fail hard rather than guess. */
-    public void testNodeResponseRejectsFormerUntestableStatus() throws IOException {
+    /**
+     * A pre-simplification node sends byte 2 for "untestable". It is read in full, so the stream has no leftover bytes
+     * (the transport layer asserts on those), and reported as a failure rather than guessed to be a success.
+     */
+    public void testNodeResponseReadsFormerUntestableStatusAsFailure() throws IOException {
+        for (String reason : new String[] { null, "bucket-scoped credentials" }) {
+            BytesStreamOutput out = new BytesStreamOutput();
+            out.writeByte((byte) 2);
+            out.writeOptionalString(reason);
+            StreamInput in = out.bytes().streamInput();
+            TestDataSourceNodeAction.NodeResponse response = new TestDataSourceNodeAction.NodeResponse(in);
+            assertEquals(0, in.available());
+            assertEquals(TransportTestDataSourceConnectionAction.NODE_DID_NOT_RESPOND, response.failure);
+        }
+    }
+
+    public void testNodeResponseRejectsUnknownStatus() throws IOException {
         BytesStreamOutput out = new BytesStreamOutput();
-        out.writeByte((byte) 2);
-        out.writeOptionalString("bucket-scoped credentials");
+        out.writeByte((byte) 3);
         IOException e = expectThrows(IOException.class, () -> new TestDataSourceNodeAction.NodeResponse(out.bytes().streamInput()));
-        assertThat(e.getMessage(), containsString("Unknown test connection status byte: 2"));
+        assertThat(e.getMessage(), containsString("Unknown test connection status byte: 3"));
     }
 
     private static void assertRoundTrip(TestDataSourceNodeAction.NodeResponse original) throws IOException {

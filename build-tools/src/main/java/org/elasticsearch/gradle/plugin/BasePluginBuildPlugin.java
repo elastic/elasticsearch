@@ -109,13 +109,13 @@ public class BasePluginBuildPlugin implements Plugin<Project> {
         final var pluginMetadata = project.file("src/main/plugin-metadata");
 
         final var buildProperties = project.getTasks().register("pluginProperties", GeneratePluginPropertiesTask.class, task -> {
-            task.getPluginName().set(providerFactory.provider(extension::getName));
+            task.getPluginName().set(extension.getName());
             task.getPluginDescription().set(providerFactory.provider(extension::getDescription));
             task.getPluginVersion().set(providerFactory.provider(extension::getVersion));
             task.getElasticsearchVersion().set(Version.fromString(VersionProperties.getElasticsearch()).toString());
             var javaExtension = project.getExtensions().getByType(JavaPluginExtension.class);
             task.getJavaVersion().set(providerFactory.provider(() -> javaExtension.getTargetCompatibility().toString()));
-            task.getExtendedPlugins().set(providerFactory.provider(extension::getExtendedPlugins));
+            task.getExtendedPlugins().set(extension.getExtendedPlugins());
             task.getHasNativeController().set(providerFactory.provider(extension::isHasNativeController));
             task.getRequiresKeystore().set(providerFactory.provider(extension::isRequiresKeystore));
             task.getIsLicensed().set(providerFactory.provider(extension::isLicensed));
@@ -167,7 +167,7 @@ public class BasePluginBuildPlugin implements Plugin<Project> {
 
         var explodedBundle = project.getTasks().register(EXPLODED_BUNDLE_PLUGIN_TASK_NAME, Sync.class, sync -> {
             sync.with(bundleSpec);
-            sync.into(new File(project.getBuildDir(), "explodedBundle/" + extension.getName()));
+            sync.into(new File(project.getBuildDir(), "explodedBundle/" + extension.getName().get()));
         });
 
         // also make the exploded bundle available as a configuration (used when depending on this project)

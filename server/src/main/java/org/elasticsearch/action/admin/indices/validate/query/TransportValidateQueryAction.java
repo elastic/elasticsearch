@@ -122,7 +122,8 @@ public class TransportValidateQueryAction extends TransportBroadcastAction<
         final ActionListener<ValidateQueryResponse> responseListener = rewriteContext.holdLookupsUntilCompleted(listener);
         ActionListener<org.elasticsearch.index.query.QueryBuilder> rewriteListener = ActionListener.wrap(rewrittenQuery -> {
             request.query(rewrittenQuery);
-            super.doExecute(task, request, responseListener);
+            // Construction throws on cluster blocks; convert to listener failure.
+            ActionListener.run(responseListener, l -> super.doExecute(task, request, l));
         }, ex -> {
             if (ex instanceof IndexNotFoundException || ex instanceof IndexClosedException) {
                 responseListener.onFailure(ex);
@@ -265,6 +266,9 @@ public class TransportValidateQueryAction extends TransportBroadcastAction<
             request.sliceRouting()
         );
         try (SearchContext searchContext = searchService.createSearchContext(shardSearchLocalRequest, SearchService.NO_TIMEOUT)) {
+            if (request.rewrite() == false) {
+                searchContext.getSearchExecutionContext().setValidatingWithoutRewrite();
+            }
             ParsedQuery parsedQuery = searchContext.getSearchExecutionContext().toQuery(request.query());
             searchContext.parsedQuery(parsedQuery);
             searchContext.preProcess();

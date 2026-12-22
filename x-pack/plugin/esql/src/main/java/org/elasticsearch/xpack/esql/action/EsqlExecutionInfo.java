@@ -18,6 +18,7 @@ import org.elasticsearch.common.xcontent.ChunkedToXContentHelper;
 import org.elasticsearch.common.xcontent.ChunkedToXContentObject;
 import org.elasticsearch.compute.operator.DriverCompletionInfo;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.rest.action.RestActions;
 import org.elasticsearch.search.crossproject.ProjectRoutingRequestInfo;
@@ -28,6 +29,7 @@ import org.elasticsearch.xcontent.ParseField;
 import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xcontent.ToXContentFragment;
 import org.elasticsearch.xcontent.XContentBuilder;
+import org.elasticsearch.xpack.esql.plugin.QuerySnapshot;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -46,6 +48,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiFunction;
 import java.util.function.BooleanSupplier;
+import java.util.function.LongSupplier;
 import java.util.function.Predicate;
 import java.util.stream.Stream;
 
@@ -82,6 +85,9 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
     public static final TransportVersion EXECUTION_METADATA_VERSION = TransportVersion.fromName("esql_execution_metadata");
     public static final TransportVersion EXECUTION_CLUSTER_NAME_VERSION = TransportVersion.fromName("esql_cluster_name");
     public static final TransportVersion EXECUTION_PROFILE_FORMAT_VERSION = TransportVersion.fromName("esql_profile_format");
+    private static final TransportVersion ESQL_EXECUTION_INFO_EXTERNAL_SOURCE = TransportVersion.fromName(
+        "esql_execution_info_external_source"
+    );
     public static final TransportVersion EXECUTION_DROP_SKIP_UNAVAILABLE_VERSION = TransportVersion.fromName("esql_drop_skip_unavailable");
 
     public enum IncludeExecutionMetadata {
@@ -137,6 +143,8 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
 
     // Project routing telemetry — coordinator-only, not serialized
     private transient ProjectRoutingRequestInfo projectRoutingInfo;
+    // coordinator only, not serialized
+    private transient volatile QuerySnapshot querySnapshot;
     /**
      * Request-breaker reservation for external-datasource planning. Coordinator-only, like the other transient
      * fields on this class: {@link #writeTo} does not write it and {@link #EsqlExecutionInfo(StreamInput)} does
@@ -145,11 +153,25 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
     private transient ExternalPlanningReservation externalPlanning;
     private transient boolean hasLinkedProjects;
     /**
-     * Whether the analyzed plan contained an external relation. Runtime-only coordinator state: it is not serialized
-     * ({@link #writeTo} does not write it and {@link #EsqlExecutionInfo(StreamInput)} does not read it). Gates query
-     * metering independently of the scan counters, so an external-source query that ends up scanning nothing is still metered.
+     * Whether the analyzed plan contained an external relation. Gates query metering independently of the scan counters,
+     * so an external-source query that ends up scanning nothing is still metered. It is serialized so that a stored async
+     * response, which is read back on another node, still shows the cost of the query in its profile.
      */
-    private transient volatile boolean externalSource;
+    private volatile boolean externalSource;
+    // Whether the query writes with INTO. Only read where the query is stopped, on the coordinator, so it is not sent anywhere.
+    private volatile boolean writesInto;
+    /**
+     * The cap on the CPU time of the query in nanoseconds, or {@code -1} for none: {@code esql.external.max_query_cpu_time} as it was
+     * when the query started, so that the whole query is held to one value. Coordinator-only, not serialized.
+     */
+    private transient volatile long cpuCapNanos = -1;
+    /** The failure of the query if it exceeded the cap: the first one that is recorded stays. Coordinator-only, not serialized. */
+    private final transient AtomicReference<Exception> cpuCapFailure = new AtomicReference<>();
+    private final transient Object computeCpuLock = new Object();
+    /** The CPU of the phases of the query that are over and of the computes added with {@link #addFinishedComputeCpuNanos}. Guarded. */
+    private transient long overPhasesCpuNanos;
+    /** What the phases of the query that are running report so far, which {@link #cpuBaselineNanos} adds too. Guarded. */
+    private final transient List<LongSupplier> runningPhasesCpuNanos = new ArrayList<>();
     // The data source of each dataset the query resolved, for the query log. Coordinator-only, not serialized.
     private final transient Map<String, String> dataSourceByDataset = new ConcurrentHashMap<>();
     // What the computes that failed did: a failure carries no DriverCompletionInfo, unlike a compute that succeeds. Created when
@@ -204,6 +226,8 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
         this.queryProfile = in.getTransportVersion().supports(ESQL_QUERY_PLANNING_DURATION)
             ? EsqlQueryProfile.readFrom(in)
             : new EsqlQueryProfile();
+        // Read back on the node that serves a stored async response, where the cost of the query is rendered from it.
+        this.externalSource = in.getTransportVersion().supports(ESQL_EXECUTION_INFO_EXTERNAL_SOURCE) && in.readBoolean();
     }
 
     @Override
@@ -224,6 +248,9 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
         out.writeBoolean(isPartial);
         if (out.getTransportVersion().supports(ESQL_QUERY_PLANNING_DURATION)) {
             queryProfile.writeTo(out);
+        }
+        if (out.getTransportVersion().supports(ESQL_EXECUTION_INFO_EXTERNAL_SOURCE)) {
+            out.writeBoolean(externalSource);
         }
 
         assert inSubplan == false : "Should not be serializing execution info while in subplans";
@@ -291,9 +318,18 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
         this.externalPlanning = reservation;
     }
 
-    /** Marks that the analyzed plan contained an external relation. One-way: it is never cleared. Not serialized. */
+    /** Marks that the analyzed plan contained an external relation. One-way: it is never cleared. */
     public void markExternalSource() {
         this.externalSource = true;
+    }
+
+    public void markWritesInto() {
+        this.writesInto = true;
+    }
+
+    /** Whether the query writes with {@code INTO}, whose writes an async {@code STOP} ends without closing their exchange. */
+    public boolean writesInto() {
+        return writesInto;
     }
 
     /** @return whether the analyzed plan contained an external relation, whether or not anything was scanned */
@@ -351,6 +387,96 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
         return accumulator == null ? DriverCompletionInfo.EMPTY : accumulator.finish();
     }
 
+    /**
+     * The snapshot every execution of the query reads, or {@code null} if each reads the latest version of its indices.
+     */
+    @Nullable
+    public QuerySnapshot querySnapshot() {
+        return querySnapshot;
+    }
+
+    public void querySnapshot(QuerySnapshot querySnapshot) {
+        this.querySnapshot = querySnapshot;
+    }
+
+    /** Sets the cap on the CPU time of the query, in nanoseconds, or {@code -1} for none. Not serialized. */
+    public void cpuCapNanos(long nanos) {
+        this.cpuCapNanos = nanos;
+    }
+
+    /** @return the cap on the CPU time of the query in nanoseconds, or {@code -1} for none */
+    public long cpuCapNanos() {
+        return cpuCapNanos;
+    }
+
+    /**
+     * Records that the query exceeded the cap on its CPU time. The first failure recorded stays: it is the one the client gets, so
+     * that the error does not depend on which part of the query noticed first. Not serialized.
+     */
+    public void recordCpuCapExceeded(Exception failure) {
+        cpuCapFailure.compareAndSet(null, failure);
+    }
+
+    /** @return the failure that recorded that the query exceeded the cap on its CPU time, or {@code null} */
+    @Nullable
+    public Exception cpuCapFailure() {
+        return cpuCapFailure.get();
+    }
+
+    /**
+     * Starts counting a phase of the query, such as the main query or one sub-plan, in {@link #cpuBaselineNanos}. {@code cpuNanos}
+     * reads the CPU of the computes of the phase that have finished so far: the accumulator that every group and the coordinator's
+     * drivers report to. Closing the result adds what the phase used to the total of the phases that are over, so that the CPU of a
+     * phase stays in the query when the phase ends, and phases that overlap each count. The phase is moved from running to over
+     * under one lock, so no reader counts it twice.
+     */
+    public Releasable trackPhaseCpu(LongSupplier cpuNanos) {
+        synchronized (computeCpuLock) {
+            runningPhasesCpuNanos.add(cpuNanos);
+        }
+        return new Releasable() {
+            private boolean closed;
+
+            @Override
+            public void close() {
+                synchronized (computeCpuLock) {
+                    if (closed == false) {
+                        closed = true;
+                        runningPhasesCpuNanos.remove(cpuNanos);
+                        overPhasesCpuNanos += cpuNanos.getAsLong();
+                    }
+                }
+            }
+        };
+    }
+
+    /**
+     * Adds to the query the CPU of a compute that has finished and was not tracked as a phase with {@link #trackPhaseCpu}, such as
+     * the step that merges the results of sub-plans. The CPU added must not be in any tracked phase, nor in the drivers of a watcher
+     * that is still open, or it would be counted twice and a query under the cap could be cut.
+     */
+    public void addFinishedComputeCpuNanos(long cpuNanos) {
+        synchronized (computeCpuLock) {
+            overPhasesCpuNanos += cpuNanos;
+        }
+    }
+
+    /**
+     * The CPU of the query that a compute that is watched for the cap does not see in its own drivers: planning and split
+     * discovery, which are known on the coordinator, and the computes that have finished. It is a lower bound of what the query
+     * used so far. The finished computes are read first, as {@link QueryCpuCap.Watcher} requires.
+     */
+    public long cpuBaselineNanos() {
+        long finished;
+        synchronized (computeCpuLock) {
+            finished = overPhasesCpuNanos;
+            for (LongSupplier running : runningPhasesCpuNanos) {
+                finished += running.getAsLong();
+            }
+        }
+        return finished + queryProfile().planningCpuNanos() + queryProfile().splitDiscoveryCpuNanos();
+    }
+
     /** @return the reservation installed for this query, or {@code null} when planning has nothing to charge */
     @Nullable
     public ExternalPlanningReservation externalPlanning() {
@@ -368,6 +494,10 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
     public boolean shouldSkipOnFailure(String clusterAlias) {
         if (RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY.equals(clusterAlias)) {
             // local cluster is not skippable for now
+            return false;
+        }
+        if (writesInto) {
+            // INTO would write the rows of the other clusters, and leave a destination that silently lacks the rows of this one.
             return false;
         }
         return skipOnFailurePredicate.test(clusterAlias);
@@ -699,9 +829,8 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
 
     /**
      * Fires all registered stop hooks and returns {@code true} if at least one hook reported that it cut a
-     * live unit of work. Callers can use this to decide whether STOP truncated the query (and therefore
-     * the response should be flagged {@code is_partial=true}) or whether STOP merely raced with natural
-     * completion (in which case the response is honestly complete).
+     * live unit of work, in which case STOP truncated the query and the response is {@link #markPartial marked partial};
+     * otherwise STOP merely raced with natural completion (and the response is honestly complete).
      * <p>
      * No wrapping try/catch here: today's hooks are {@code Driver::runStopHooks} which delegates to
      * {@link org.elasticsearch.compute.operator.DriverContext#runStopHooks()}, and that already isolates
@@ -716,6 +845,9 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
         }
         if (anyCut) {
             stopCutLiveWork = true;
+            // marked here, as addStopHook does, not by the caller later: the cut driver may complete the query meanwhile.
+            // It still follows the cut, so the window is narrowed, not closed.
+            markPartial();
         }
         // Re-read after the loop: a concurrent {@link #addStopHook} can consume a one-shot
         // transition and set the sticky bit after the snapshot above.

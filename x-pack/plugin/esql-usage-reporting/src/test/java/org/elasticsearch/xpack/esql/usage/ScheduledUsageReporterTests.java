@@ -310,20 +310,32 @@ public class ScheduledUsageReporterTests extends ESTestCase {
         assertThat(builder.periods, contains(Duration.ofSeconds(100), Duration.ofMinutes(5), Duration.ofMinutes(15)));
     }
 
-    public void testDrainsAtTheSameInstantOrEarlierGetLaterDrainTimesAndDistinctIds() {
+    public void testDrainsLessThanASecondAfterThePreviousOneGetLaterDrainTimesAndDistinctIds() {
         ScheduledUsageReporter reporter = reporter(10);
 
         reporter.tick(at("2026-11-23T10:05:00Z"));
         reporter.tick(at("2026-11-23T10:05:00Z")); // the same instant
         reporter.tick(at("2026-11-23T10:04:00Z")); // the clock went back
+        reporter.tick(at("2026-11-23T10:05:02.999Z")); // later, but in the second of the previous drain
+        reporter.tick(at("2026-11-23T10:05:04Z")); // a whole second after the previous one: not moved
 
+        // The ids have the drain time to the second, so drain times are at least a second apart.
         assertThat(
             accumulator.drains,
-            contains(at("2026-11-23T10:05:00Z"), at("2026-11-23T10:05:00.001Z"), at("2026-11-23T10:05:00.002Z"))
+            contains(
+                at("2026-11-23T10:05:00Z"),
+                at("2026-11-23T10:05:01Z"),
+                at("2026-11-23T10:05:02Z"),
+                at("2026-11-23T10:05:03Z"),
+                at("2026-11-23T10:05:04Z")
+            )
         );
-        assertThat(publisher.batches.stream().flatMap(List::stream).distinct().count(), equalTo(3L));
-        assertThat(reporter.recordsSent(), equalTo(3L));
-        assertThat(builder.periods, contains(Duration.ofSeconds(100), Duration.ofMillis(1), Duration.ofMillis(1)));
+        assertThat(publisher.batches.stream().flatMap(List::stream).distinct().count(), equalTo(5L));
+        assertThat(reporter.recordsSent(), equalTo(5L));
+        assertThat(
+            builder.periods,
+            contains(Duration.ofSeconds(100), Duration.ofSeconds(1), Duration.ofSeconds(1), Duration.ofSeconds(1), Duration.ofSeconds(1))
+        );
     }
 
     /** A final flush just after midnight of the first of a month covers its own minute and is not stamped in the previous month. */
@@ -377,11 +389,11 @@ public class ScheduledUsageReporterTests extends ESTestCase {
 
     /** The reporter with the real accumulator, builder and bounded store, which are what the plugin wires. */
     private ScheduledUsageReporter realReporter(AtomicUsageAccumulator real, BoundedPendingStore bounded) {
-        return reporter(real, new HostedUsageRecordBuilder(), 10, "1s", bounded);
+        return reporter(real, new HostedUsageRecordBuilder(Duration.ofMinutes(5)), 10, "1s", bounded);
     }
 
-    /** A flush just after midnight of the first of a month covers its own minute: usage_timestamp is 00:00, not the previous month. */
-    public void testWithTheRealPiecesTheFinalDrainIsStampedInItsOwnWindow() {
+    /** A flush just after midnight of the first of a month: its record is stamped with its drain time, and says what window it covers. */
+    public void testWithTheRealPiecesTheFinalDrainIsStampedWithItsDrainTimeAndCarriesItsWindow() {
         clockLagMillis = clockLagFor("2026-11-30T23:55:00Z");
         AtomicUsageAccumulator real = new AtomicUsageAccumulator();
         BoundedPendingStore bounded = new BoundedPendingStore(10);
@@ -395,19 +407,24 @@ public class ScheduledUsageReporterTests extends ESTestCase {
 
         assertThat(publisher.published.size(), equalTo(2));
         UsageRecord tick = publisher.published.get(0);
-        assertThat(tick.id(), equalTo("es-node_es_esql_external_sources_cpu_2026-12-01T00:00:00.000Z"));
-        assertThat(tick.usageTimestamp(), equalTo(at("2026-11-30T23:55:00Z")));
+        assertThat(tick.id(), equalTo("es_esql_external_sources_cpu:node:deployment:2026-12-01T00:00:00Z"));
+        assertThat(tick.usageTimestamp(), equalTo(at("2026-12-01T00:00:00Z")));
         assertThat(tick.periodSeconds(), equalTo(300L));
+        assertThat(tick.metadata().get("period_start"), equalTo("2026-11-30T23:55:00.000Z"));
+        assertThat(tick.metadata().get("window_seconds"), equalTo("300"));
         assertThat(tick.quantityMillis(), equalTo(5L));
         UsageRecord last = publisher.published.get(1);
-        assertThat(last.id(), equalTo("es-node_es_esql_external_sources_cpu_2026-12-01T00:01:00.000Z"));
-        assertThat(last.usageTimestamp(), equalTo(at("2026-12-01T00:00:00Z")));
-        assertThat(last.periodSeconds(), equalTo(60L));
+        assertThat(last.id(), equalTo("es_esql_external_sources_cpu:node:deployment:2026-12-01T00:01:00Z"));
+        assertThat(last.usageTimestamp(), equalTo(at("2026-12-01T00:01:00Z")));
+        // the configured period, whatever the window; the real one is in the metadata
+        assertThat(last.periodSeconds(), equalTo(300L));
+        assertThat(last.metadata().get("period_start"), equalTo("2026-12-01T00:00:00.000Z"));
+        assertThat(last.metadata().get("window_seconds"), equalTo("60"));
         assertThat(last.quantityMillis(), equalTo(2L));
         assertThat(bounded.size(), equalTo(0));
     }
 
-    /** The final drain right after a tick gets the next millisecond, so the real ids differ and the store drops nothing. */
+    /** The final drain right after a tick gets the next second, so the real ids differ and the store drops nothing. */
     public void testWithTheRealPiecesAFinalDrainAtTheInstantOfATickKeepsBothRecords() {
         AtomicUsageAccumulator real = new AtomicUsageAccumulator();
         BoundedPendingStore bounded = new BoundedPendingStore(10);
@@ -430,8 +447,11 @@ public class ScheduledUsageReporterTests extends ESTestCase {
         assertThat(bounded.droppedCount(), equalTo(0L));
     }
 
-    /** Pins a known behaviour: a window under one second is sent with period_seconds 0 and its usage, which is not lost. */
-    public void testWithTheRealPiecesAWindowUnderOneSecondHasAPeriodOfZeroSeconds() {
+    /**
+     * A drain less than a second after the start is moved to a whole second, so its window is a second and its usage is not lost; the
+     * period_seconds is the configured one, as for every record.
+     */
+    public void testWithTheRealPiecesAWindowUnderOneSecondIsMovedToASecond() {
         AtomicUsageAccumulator real = new AtomicUsageAccumulator();
         BoundedPendingStore bounded = new BoundedPendingStore(10);
         ScheduledUsageReporter reporter = realReporter(real, bounded); // created at 10:03:20.000
@@ -440,9 +460,32 @@ public class ScheduledUsageReporterTests extends ESTestCase {
         reporter.tick(at("2026-11-23T10:03:20.500Z"));
 
         assertThat(publisher.published.size(), equalTo(1));
-        assertThat(publisher.published.get(0).periodSeconds(), equalTo(0L));
+        assertThat(publisher.published.get(0).periodSeconds(), equalTo(300L));
+        assertThat(publisher.published.get(0).metadata().get("window_seconds"), equalTo("1"));
         assertThat(publisher.published.get(0).quantityMillis(), equalTo(3L));
-        assertThat(publisher.published.get(0).usageTimestamp(), equalTo(at("2026-11-23T10:03:20Z")));
+        assertThat(publisher.published.get(0).usageTimestamp(), equalTo(at("2026-11-23T10:03:21Z")));
+    }
+
+    /** Two ticks in the same second would have the same id, the second would be taken for a retry and lost. */
+    public void testWithTheRealPiecesTwoDrainsInTheSameSecondKeepBothRecords() {
+        AtomicUsageAccumulator real = new AtomicUsageAccumulator();
+        BoundedPendingStore bounded = new BoundedPendingStore(10);
+        ScheduledUsageReporter reporter = realReporter(real, bounded);
+
+        real.record(Outcome.SUCCESS, Map.of(QueryMetricsListener.CPU_NANOS, 5_000_000L));
+        reporter.tick(at("2026-11-23T10:05:00.100Z"));
+        real.record(Outcome.SUCCESS, Map.of(QueryMetricsListener.CPU_NANOS, 3_000_000L));
+        reporter.tick(at("2026-11-23T10:05:00.900Z"));
+
+        assertThat(
+            publisher.published.stream().map(UsageRecord::id).toList(),
+            contains(
+                "es_esql_external_sources_cpu:node:deployment:2026-11-23T10:05:00Z",
+                "es_esql_external_sources_cpu:node:deployment:2026-11-23T10:05:01Z"
+            )
+        );
+        assertThat(publisher.published.stream().mapToLong(UsageRecord::quantityMillis).sum(), equalTo(8L));
+        assertThat(bounded.droppedCount(), equalTo(0L));
     }
 
     public void testTheFinalDrainDoesNotShareAnIdWithATickAtTheSameInstant() {
@@ -452,7 +495,7 @@ public class ScheduledUsageReporterTests extends ESTestCase {
 
         reporter.close();
 
-        assertThat(accumulator.drains, contains(at("2026-11-23T10:05:00Z"), at("2026-11-23T10:05:00.001Z")));
+        assertThat(accumulator.drains, contains(at("2026-11-23T10:05:00Z"), at("2026-11-23T10:05:01Z")));
         assertThat(publisher.batches.stream().flatMap(List::stream).distinct().count(), equalTo(2L));
         assertThat(reporter.recordsSent(), equalTo(2L));
     }
@@ -484,7 +527,8 @@ public class ScheduledUsageReporterTests extends ESTestCase {
 
     public void testTheBuilderDecidesWhetherASnapshotHasUsage() {
         ScheduledUsageReporter reporter = reporter(10);
-        // The components add up to zero, so the snapshot says it is empty, but a builder that ignores negative components has usage.
+        // A negative component counts as zero when the components are added, so this snapshot has 2 ms of usage: the reporter hands
+        // every drained snapshot to the builder, which alone decides whether it holds usage.
         accumulator.nextUsage = Map.of(Outcome.SUCCESS, new CpuComponents(-2_000_000, 0, 2_000_000, 0));
 
         reporter.tick(at("2026-11-23T10:05:00Z"));
@@ -1076,7 +1120,7 @@ public class ScheduledUsageReporterTests extends ESTestCase {
                     logger,
                     Level.ERROR,
                     "usage-reporting usage-lost: deployment=\"deployment\" type=\"es_esql_external_sources_cpu\" reason=\""
-                        + "shutdown_pending\" records=\"2\" quantity_ms=\"4\" window=\"2026-11-23T10:00:00Z/2026-11-23T10:05:00Z\" ids=\""
+                        + "shutdown_pending\" records=\"2\" quantity_ms=\"4\" window=\"2026-11-23T09:55:00Z/2026-11-23T10:00:00Z\" ids=\""
                         + String.join(",", ids)
                         + "\" detail=\"records are still pending after the final flush\""
                 )

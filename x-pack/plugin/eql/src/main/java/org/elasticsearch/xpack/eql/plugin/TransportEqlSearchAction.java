@@ -379,6 +379,7 @@ public final class TransportEqlSearchAction extends HandledTransportAction<EqlSe
                 request.takePreResolvedFieldCaps(),
                 request.ccsMinimizeRoundtrips(),
                 request.fetchSource(),
+                request.keepFetchCharge(),
                 request.externalPointInTime()
             );
             planExecutor.eql(cfg, request.query(), params, wrap(r -> {
@@ -412,8 +413,9 @@ public final class TransportEqlSearchAction extends HandledTransportAction<EqlSe
 
     static EqlSearchResponse createResponse(Results results, AsyncExecutionId id) {
         EqlSearchResponse.Hits hits = new EqlSearchResponse.Hits(results.events(), results.sequences(), results.totalHits());
+        EqlSearchResponse response;
         if (id != null) {
-            return new EqlSearchResponse(
+            response = new EqlSearchResponse(
                 hits,
                 results.tookTime().getMillis(),
                 results.timedOut(),
@@ -424,7 +426,7 @@ public final class TransportEqlSearchAction extends HandledTransportAction<EqlSe
                 results.clusterShards()
             );
         } else {
-            return new EqlSearchResponse(
+            response = new EqlSearchResponse(
                 hits,
                 results.tookTime().getMillis(),
                 results.timedOut(),
@@ -432,6 +434,8 @@ public final class TransportEqlSearchAction extends HandledTransportAction<EqlSe
                 results.clusterShards()
             );
         }
+        response.adoptFetchCharge(results.takeFetchCharge());
+        return response;
     }
 
     private static boolean requestIsAsync(EqlSearchRequest request) {

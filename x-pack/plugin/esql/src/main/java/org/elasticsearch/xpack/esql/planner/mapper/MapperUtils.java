@@ -422,6 +422,7 @@ public class MapperUtils {
                 sample.aggregates(),
                 sample.originalAggregates(),
                 sample.sampleProbability(),
+                sample.seed(),
                 aggMode,
                 intermediateAttributes,
                 AbstractPhysicalOperationProviders.intermediateAttributes(sample.originalAggregates(), sample.groupings()),
@@ -469,7 +470,8 @@ public class MapperUtils {
     static PhysicalPlan mapHashJoinUnprojected(HashJoin hashJoin, PhysicalPlan left, LocalSourceExec right) {
         ReferenceAttribute marker = Mapper.newJoinMarker(hashJoin.source());
         List<Attribute> addedFields = new ArrayList<>(hashJoin.addedFields());
-        addedFields.add(marker);
+        // The lookup operator appends the match position before the column loaders append the build values.
+        addedFields.addFirst(marker);
         PhysicalPlan join = new HashJoinExec(
             hashJoin.source(),
             left,

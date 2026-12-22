@@ -140,6 +140,7 @@ import org.elasticsearch.search.rank.feature.RankFeatureResult;
 import org.elasticsearch.search.rank.feature.RankFeatureShardPhase;
 import org.elasticsearch.search.rank.feature.RankFeatureShardRequest;
 import org.elasticsearch.search.rescore.RescorerBuilder;
+import org.elasticsearch.search.scheduling.FailedSearchLoadHeader;
 import org.elasticsearch.search.scheduling.QueryLoad;
 import org.elasticsearch.search.scheduling.QueryScheduler;
 import org.elasticsearch.search.scheduling.SearchLoadMetrics;
@@ -561,7 +562,12 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
         this.bigArrays = bigArrays;
         this.fetchPhase = fetchPhase;
         this.circuitBreaker = circuitBreakerService.getBreaker(CircuitBreaker.REQUEST);
-        this.queryScheduler = new QueryScheduler(System::nanoTime, circuitBreaker);
+        this.queryScheduler = new QueryScheduler(
+            System::nanoTime,
+            circuitBreaker,
+            (command, delay) -> threadPool.schedule(command, delay, threadPool.generic()),
+            taskId -> taskManager.getTask(taskId) != null
+        );
         // a query is tracked on this node at most until the tasks that run it here are removed
         this.closeQueryParts = queryScheduler.removedTaskListener();
         this.multiBucketConsumerService = new MultiBucketConsumerService(clusterService, settings, circuitBreaker);
@@ -913,6 +919,7 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
     protected void doStop() {
         taskManager.unregisterCancelledChildRequestListener(freeOnCancelledRequest);
         taskManager.unregisterRemovedTaskListener(closeQueryParts);
+        queryScheduler.close();
         for (final ReaderContext context : activeReaders.values()) {
             freeReaderContext(context.id(), "search service stopping");
         }
@@ -1066,6 +1073,19 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
     }
 
     public void executeQueryPhase(ShardSearchRequest request, CancellableTask task, ActionListener<SearchPhaseResult> listener) {
+        executeQueryPhase(request, task, listener, this::writeFailedLoad);
+    }
+
+    /**
+     * Runs the query phase of {@code request}. If it fails, the search load it was charged so far goes to {@code failedLoad}, on
+     * the thread that then fails {@code listener}, as the failure cannot carry it.
+     */
+    public void executeQueryPhase(
+        ShardSearchRequest request,
+        CancellableTask task,
+        ActionListener<SearchPhaseResult> listener,
+        Consumer<SearchLoadMetrics> failedLoad
+    ) {
         assert request.canReturnNullResponseIfMatchNoDocs() == false || request.numberOfShards() > 1
             : "empty responses require more than one shard";
         final IndexShard shard = getShard(request);
@@ -1101,7 +1121,7 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
                 }
                 // TODO: i think it makes sense to always do a canMatch here and
                 // return an empty response (not null response) in case canMatch is false?
-                executeQueryPhaseAsync(shard, orig, task, l);
+                executeQueryPhaseAsync(shard, orig, task, l, failedLoad);
             })
         );
     }
@@ -1110,7 +1130,8 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
         IndexShard shard,
         ShardSearchRequest request,
         CancellableTask task,
-        ActionListener<SearchPhaseResult> listener
+        ActionListener<SearchPhaseResult> listener,
+        Consumer<SearchLoadMetrics> failedLoad
     ) {
         // wrapFailureListener requires readerContext and markAsUsed, but those are created inside the supplier
         // lambda below. The ActionListener.wrap callbacks are constructed (before the supplier runs) and must
@@ -1123,7 +1144,10 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
             final Releasable markAsUsed = readerContext.markAsUsed(getKeepAlive(request));
             completionListenerRef.set(wrapFailureListener(listener, readerContext, markAsUsed));
             return executeQueryPhase(request, task, readerContext);
-        }, ActionListener.wrap(result -> completionListenerRef.get().onResponse(result), e -> completionListenerRef.get().onFailure(e)));
+        },
+            ActionListener.wrap(result -> completionListenerRef.get().onResponse(result), e -> completionListenerRef.get().onFailure(e)),
+            failedLoad
+        );
     }
 
     private <T extends RefCounted> void ensureAfterSeqNoRefreshed(
@@ -1133,12 +1157,23 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
         CheckedSupplier<T, Exception> executable,
         ActionListener<T> listener
     ) {
+        ensureAfterSeqNoRefreshed(shard, request, task, executable, listener, this::writeFailedLoad);
+    }
+
+    private <T extends RefCounted> void ensureAfterSeqNoRefreshed(
+        IndexShard shard,
+        ShardSearchRequest request,
+        Task task,
+        CheckedSupplier<T, Exception> executable,
+        ActionListener<T> listener,
+        Consumer<SearchLoadMetrics> failedLoad
+    ) {
         final long waitForCheckpoint = request.waitForCheckpoint();
         final Executor executor = getExecutor(shard);
         final AtomicBoolean isDone = new AtomicBoolean(false);
         try {
             if (waitForCheckpoint <= UNASSIGNED_SEQ_NO) {
-                runAsync(shard, task, executable, listener);
+                runAsync(shard, task, executable, listener, failedLoad);
                 // we successfully submitted the async task to the search pool so let's prewarm the shard
                 if (isExecutorQueuedBeyondPrewarmingFactor(executor, prewarmingMaxPoolFactorThreshold) == false) {
                     onlinePrewarmingService.prewarm(shard);
@@ -1208,7 +1243,7 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
                 private void searchReady() {
                     if (isDone.compareAndSet(false, true)) {
                         cancelTimeout();
-                        runAsync(shard, task, executable, listener);
+                        runAsync(shard, task, executable, listener, failedLoad);
                         // we successfully submitted the async task to the search pool so let's prewarm the shard
                         if (isExecutorQueuedBeyondPrewarmingFactor(executor, prewarmingMaxPoolFactorThreshold) == false) {
                             onlinePrewarmingService.prewarm(shard);
@@ -1291,12 +1326,54 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
         CheckedSupplier<T, Exception> executable,
         ActionListener<T> listener
     ) {
+        runAsync(shard, task, executable, listener, this::writeFailedLoad);
+    }
+
+    /**
+     * As {@link #runAsync(IndexShard, Task, CheckedSupplier, ActionListener)}, and if the phase fails, gives the load it was
+     * charged so far to {@code failedLoad} before failing {@code listener}.
+     */
+    private <T extends RefCounted> void runAsync(
+        IndexShard shard,
+        Task task,
+        CheckedSupplier<T, Exception> executable,
+        ActionListener<T> listener,
+        Consumer<SearchLoadMetrics> failedLoad
+    ) {
         QueryLoad load = new QueryLoad();
-        TaskLoadAttribution.Target searchLoad = load.charging(shard.shardSearchStats().searchLoadTarget());
+        QueryLoad.Charging searchLoad = load.charging(shard.shardSearchStats().searchLoadTarget());
+        listener = listener.delegateResponse((l, e) -> {
+            reportFailedLoad(load, searchLoad, failedLoad);
+            l.onFailure(e);
+        });
         shardExecutor(shard, task, load).execute(ActionRunnable.supplyAndDecRef(listener, () -> {
             TaskLoadAttribution.attribute(searchLoad);
             return executable.get();
         }));
+    }
+
+    /**
+     * Gives the load of a phase that failed to {@code failedLoad}, after charging the running task so far. The pool charges the
+     * rest of the task when it completes, after the failure is sent.
+     */
+    /**
+     * Sends the load of a phase that failed back with the failure, see {@link FailedSearchLoadHeader}.
+     */
+    private void writeFailedLoad(SearchLoadMetrics load) {
+        FailedSearchLoadHeader.write(threadPool.getThreadContext(), load);
+    }
+
+    private static void reportFailedLoad(QueryLoad load, QueryLoad.Charging searchLoad, Consumer<SearchLoadMetrics> failedLoad) {
+        try {
+            TaskLoadAttribution.chargeSoFar(searchLoad, System.nanoTime());
+            SearchLoadMetrics snapshot = load.snapshot();
+            if (snapshot.equals(SearchLoadMetrics.EMPTY) == false) {
+                failedLoad.accept(snapshot);
+            }
+        } catch (Exception e) {
+            assert false : e;
+            logger.debug("failed to report the load of a failed search phase", e);
+        }
     }
 
     /**
@@ -2500,6 +2577,7 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
 
     private static void checkKeepAliveLimit(long keepAlive, long maxKeepAlive) {
         if (keepAlive > maxKeepAlive) {
+            // QuerySnapshots in ES|QL parses this message to learn the cap. Keep them in sync.
             throw new IllegalArgumentException(
                 "Keep alive for request ("
                     + TimeValue.timeValueMillis(keepAlive)

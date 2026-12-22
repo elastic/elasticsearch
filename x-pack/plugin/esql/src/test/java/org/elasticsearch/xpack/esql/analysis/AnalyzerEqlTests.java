@@ -9,11 +9,14 @@ package org.elasticsearch.xpack.esql.analysis;
 
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
+import org.elasticsearch.xpack.esql.core.expression.UnresolvedMetadataAttributeExpression;
 import org.elasticsearch.xpack.esql.core.expression.UnsupportedAttribute;
+import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.InvalidMappedField;
@@ -22,9 +25,11 @@ import org.elasticsearch.xpack.esql.core.type.UnsupportedEsField;
 import org.elasticsearch.xpack.esql.index.EsIndex;
 import org.elasticsearch.xpack.esql.index.IndexProperties;
 import org.elasticsearch.xpack.esql.index.IndexResolution;
+import org.elasticsearch.xpack.esql.plan.IndexPattern;
 import org.elasticsearch.xpack.esql.plan.logical.Enrich;
 import org.elasticsearch.xpack.esql.plan.logical.EqlRelation;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.UnresolvedEqlRelation;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -82,7 +87,7 @@ public class AnalyzerEqlTests extends ESTestCase {
 
         assertThat(
             names(output),
-            contains("_sequence", "_sequence_stage", "join_keys", "@timestamp", "category", "ingested", "name", "pid")
+            contains("_sequence", "_sequence_stage", "_join_keys", "@timestamp", "category", "ingested", "name", "pid")
         );
         assertThat(types(output), contains(LONG, INTEGER, KEYWORD, DATETIME, KEYWORD, DATETIME, KEYWORD, LONG));
     }
@@ -94,7 +99,7 @@ public class AnalyzerEqlTests extends ESTestCase {
 
         assertThat(
             names(output),
-            contains("_sequence", "_sequence_stage", "join_keys", "@timestamp", "category", "ingested", "name", "pid")
+            contains("_sequence", "_sequence_stage", "_join_keys", "@timestamp", "category", "ingested", "name", "pid")
         );
         assertThat(types(output), contains(LONG, INTEGER, KEYWORD, DATETIME, KEYWORD, DATETIME, KEYWORD, LONG));
     }
@@ -110,16 +115,19 @@ public class AnalyzerEqlTests extends ESTestCase {
     public void testSampleJoinKeysColumnShadowsMappedFieldOfAnotherType() {
         assumeTrue("requires EQL command support", EsqlCapabilities.Cap.EQL_COMMAND.isEnabled());
 
-        IndexResolution resolution = indexWith("eql_shadow", Map.of("join_keys", field("join_keys", LONG), "name", field("name", KEYWORD)));
+        IndexResolution resolution = indexWith(
+            "eql_shadow",
+            Map.of("_join_keys", field("_join_keys", LONG), "name", field("name", KEYWORD))
+        );
         LogicalPlan analyzed = analyze(
             "eql_shadow",
             resolution,
-            "EQL eql_shadow \"sample by name [process where true] [network where true]\" | EVAL keys = join_keys | KEEP keys"
+            "EQL eql_shadow \"sample by name [process where true] [network where true]\" | EVAL keys = _join_keys | KEEP keys"
         );
 
         assertThat(types(eqlLeafOutput(analyzed)), contains(LONG, INTEGER, KEYWORD, KEYWORD));
         assertThat(types(analyzed.output()), contains(KEYWORD));
-        assertWarnings(shadowedWarning("1:1", "join_keys"));
+        assertWarnings(shadowedWarning("1:1", "_join_keys"));
     }
 
     public void testEveryShadowedFieldIsReported() {
@@ -132,8 +140,10 @@ public class AnalyzerEqlTests extends ESTestCase {
                 field("_sequence", KEYWORD),
                 "_sequence_stage",
                 field("_sequence_stage", KEYWORD),
+                "_join_keys",
+                field("_join_keys", KEYWORD),
                 "join_keys",
-                field("join_keys", KEYWORD),
+                field("join_keys", LONG),
                 "name",
                 field("name", KEYWORD)
             )
@@ -142,9 +152,13 @@ public class AnalyzerEqlTests extends ESTestCase {
             analyze("eql_shadow", resolution, "FROM (EQL eql_shadow \"sequence [a where true] [b where true]\") | KEEP _sequence, name")
         );
 
-        assertThat(names(output), contains("_sequence", "_sequence_stage", "join_keys", "name"));
-        assertThat(types(output), contains(LONG, INTEGER, KEYWORD, KEYWORD));
-        assertWarnings(shadowedWarning("1:7", "_sequence"), shadowedWarning("1:7", "_sequence_stage"), shadowedWarning("1:7", "join_keys"));
+        assertThat(names(output), contains("_sequence", "_sequence_stage", "_join_keys", "join_keys", "name"));
+        assertThat(types(output), contains(LONG, INTEGER, KEYWORD, LONG, KEYWORD));
+        assertWarnings(
+            shadowedWarning("1:7", "_join_keys"),
+            shadowedWarning("1:7", "_sequence"),
+            shadowedWarning("1:7", "_sequence_stage")
+        );
     }
 
     public void testMetadataColumnShadowsMappedFieldOfTheSameName() {
@@ -252,7 +266,7 @@ public class AnalyzerEqlTests extends ESTestCase {
         // Synthetics first, mapped fields in the middle, metadata last.
         assertThat(
             names(output),
-            contains("_sequence", "_sequence_stage", "join_keys", "@timestamp", "category", "ingested", "name", "pid", "_id")
+            contains("_sequence", "_sequence_stage", "_join_keys", "@timestamp", "category", "ingested", "name", "pid", "_id")
         );
         assertThat(output.get(8), instanceOf(MetadataAttribute.class));
     }
@@ -272,8 +286,9 @@ public class AnalyzerEqlTests extends ESTestCase {
         analyzer().addIndex(INDEX, "mapping-eql_test.json")
             .error(
                 "EQL eql_test \"process where true\" METADATA _score",
-                containsString(
-                    "metadata field [_score] is not supported by the EQL command; supported metadata fields are [_id, _index, _source]"
+                equalTo(
+                    "Found 1 problem\nline 1:1: metadata field [_score] is not supported by the EQL command; "
+                        + "supported metadata fields are [_id, _index, _source]"
                 )
             );
         analyzer().addIndex(INDEX, "mapping-eql_test.json")
@@ -300,9 +315,11 @@ public class AnalyzerEqlTests extends ESTestCase {
         analyzer().addIndex(INDEX, "mapping-eql_test.json")
             .error(
                 "EQL eql_test \"process where true\" METADATA _score, _bogus",
-                allOf(
-                    containsString("metadata field [_score] is not supported by the EQL command"),
-                    containsString("unknown metadata field [_bogus]")
+                equalTo(
+                    "Found 2 problems\nline 1:1: metadata field [_score] is not supported by the EQL command; "
+                        + "supported metadata fields are [_id, _index, _source]; "
+                        + "unknown metadata field [_bogus]; supported metadata fields are [_id, _index, _source]"
+                        + "\nline 1:52: Unresolved metadata pattern [_bogus]"
                 )
             );
     }
@@ -327,7 +344,33 @@ public class AnalyzerEqlTests extends ESTestCase {
 
         // Index resolution is validated before metadata, so the "Unknown index" message takes precedence.
         analyzer().addIndex("missing_index", IndexResolution.invalid("Unknown index [missing_index]"))
-            .error("EQL missing_index \"process where true\" METADATA _score", containsString("Unknown index [missing_index]"));
+            .error(
+                "EQL missing_index \"process where true\" METADATA _score",
+                equalTo("Found 1 problem\nline 1:1: Unknown index [missing_index]")
+            );
+    }
+
+    /**
+     * A relation that already carries the index's message still has its known {@code METADATA} names typed, so the missing index is
+     * reported alone.
+     */
+    public void testUnknownIndexAlreadyReportedTypesKnownMetadata() {
+        assumeTrue("requires EQL command support", EsqlCapabilities.Cap.EQL_COMMAND.isEnabled());
+
+        String message = "Unknown index [missing_index]";
+        UnresolvedEqlRelation relation = new UnresolvedEqlRelation(
+            Source.EMPTY,
+            new IndexPattern(Source.EMPTY, "missing_index"),
+            "process where true",
+            Map.of(),
+            EqlRelation.Mode.EVENT,
+            false,
+            List.of(new UnresolvedMetadataAttributeExpression(Source.EMPTY, MetadataAttribute.SCORE)),
+            message
+        );
+        var analyzer = analyzer().addIndex("missing_index", IndexResolution.invalid(message)).buildAnalyzer();
+        VerificationException e = expectThrows(VerificationException.class, () -> analyzer.analyze(relation));
+        assertThat(e.getMessage(), equalTo("Found 1 problem\nline -1:-1: " + message));
     }
 
     public void testEmptyMappingWithMetadataYieldsMetadataOnlySchema() {
@@ -405,7 +448,7 @@ public class AnalyzerEqlTests extends ESTestCase {
         // Order stays synthetics, mapped fields, then the unmapped column last.
         assertThat(
             names(output),
-            contains("_sequence", "_sequence_stage", "join_keys", "@timestamp", "category", "ingested", "name", "pid", "foo")
+            contains("_sequence", "_sequence_stage", "_join_keys", "@timestamp", "category", "ingested", "name", "pid", "foo")
         );
     }
 

@@ -63,6 +63,7 @@ import org.elasticsearch.escf.ColumnarPayloadColumn;
 import org.elasticsearch.escf.EscfColumn;
 import org.elasticsearch.escf.EscfColumnBuilder;
 import org.elasticsearch.escf.EscfColumnBuilder.CollisionPolicy;
+import org.elasticsearch.escf.EscfColumnCursor;
 import org.elasticsearch.escf.EscfColumnData;
 import org.elasticsearch.escf.EscfColumnKind;
 import org.elasticsearch.escf.EscfColumnTransforms;
@@ -93,6 +94,7 @@ import org.elasticsearch.index.mapper.blockloader.docvalues.fn.MvMaxBytesRefsFro
 import org.elasticsearch.index.mapper.blockloader.docvalues.fn.MvMaxBytesRefsFromOrdsBlockLoader;
 import org.elasticsearch.index.mapper.blockloader.docvalues.fn.MvMinBytesRefsFromBinaryBlockLoader;
 import org.elasticsearch.index.mapper.blockloader.docvalues.fn.MvMinBytesRefsFromOrdsBlockLoader;
+import org.elasticsearch.index.mapper.blockloader.docvalues.fn.PresenceFromBytesRefDocValuesBlockLoader;
 import org.elasticsearch.index.mapper.blockloader.docvalues.fn.Utf8CodePointsFromOrdsBlockLoader;
 import org.elasticsearch.index.query.AutomatonQueryWithDescription;
 import org.elasticsearch.index.query.SearchExecutionContext;
@@ -991,7 +993,7 @@ public final class KeywordFieldMapper extends FieldMapper {
             if (indexType.hasTerms()) {
                 return super.termsQuery(values, context);
             } else if (usesBinaryDocValues()) {
-                return binaryQueries().terms(name(), values.stream().map(this::indexedValueForSearch).toList());
+                return chargeTermsQuery(binaryQueries().terms(name(), values.stream().map(this::indexedValueForSearch).toList()), context);
             } else {
                 Collection<BytesRef> bytesRefs = values.stream().map(this::indexedValueForSearch).toList();
                 return SortedSetDocValuesField.newSlowSetQuery(name(), bytesRefs);
@@ -1074,7 +1076,10 @@ public final class KeywordFieldMapper extends FieldMapper {
             if (indexType.hasTerms()) {
                 return super.prefixQuery(value, method, caseInsensitive, context);
             } else if (usesBinaryDocValues()) {
-                return binaryQueries().prefix(name(), indexedValueForSearch(value).utf8ToString(), caseInsensitive);
+                return chargePrefixQuery(
+                    binaryQueries().prefix(name(), indexedValueForSearch(value).utf8ToString(), caseInsensitive),
+                    context
+                );
             } else {
                 if (caseInsensitive == false) {
                     Term prefix = new Term(name(), indexedValueForSearch(value));
@@ -1200,8 +1205,9 @@ public final class KeywordFieldMapper extends FieldMapper {
                         return new BytesRefsFromOrdsBlockLoader(name(), blContext.ordinalsByteSize(), preservesArrayOrder);
                     }
                 }
-                // Null for a sorted-set field, which only LENGTH can be here for; it resolves the sorted-set column first and never
-                // reaches the branch that reads this. The rest are either binary-only or take it inside a usesBinaryDocValues() arm.
+                // Null for a sorted-set field. LENGTH resolves the sorted-set column first and never reaches the branch that reads
+                // this, and IS_NOT_NULL takes null as sorted-set. The rest are either binary-only or take it inside a
+                // usesBinaryDocValues() arm.
                 BinaryDocValuesFormat binaryFormat = binaryFormat();
                 return switch (cfg.function()) {
                     // Only pushed down for binary doc values, so the framing is always known here - see supportsBlockLoaderFunction.
@@ -1222,6 +1228,8 @@ public final class KeywordFieldMapper extends FieldMapper {
                     case MV_MIN -> usesBinaryDocValues()
                         ? new MvMinBytesRefsFromBinaryBlockLoader(name(), binaryFormat)
                         : new MvMinBytesRefsFromOrdsBlockLoader(name(), blContext.ordinalsByteSize());
+                    // binaryFormat is null for sorted or sorted-set doc values, which the loader reads by ordinals.
+                    case IS_NOT_NULL -> new PresenceFromBytesRefDocValuesBlockLoader(name(), blContext.ordinalsByteSize(), binaryFormat);
                     default -> throw new UnsupportedOperationException("unknown fusion config [" + cfg.function() + "]");
                 };
             }
@@ -1259,7 +1267,7 @@ public final class KeywordFieldMapper extends FieldMapper {
                 return switch (config.function()) {
                     // Only push BYTE_LENGTH to load if using doc values
                     case BYTE_LENGTH -> usesBinaryDocValues();
-                    case LENGTH, MV_MAX, MV_MIN -> true;
+                    case LENGTH, MV_MAX, MV_MIN, IS_NOT_NULL -> true;
                     default -> false;
                 };
             }
@@ -1664,15 +1672,6 @@ public final class KeywordFieldMapper extends FieldMapper {
     }
 
     @Override
-    public void recordEmptyArrayInOrder(LuceneDocument doc) {
-        if (fieldType().diskFormat() == KeywordFieldType.DocValuesDiskFormat.BINARY_COLUMNAR_PAYLOAD) {
-            ColumnarBinaryDocValuesField.recordEmptyArray(doc, fieldType().name(), payloadTypeWhenValueless);
-        } else {
-            super.recordEmptyArrayInOrder(doc);
-        }
-    }
-
-    @Override
     public String getOffsetFieldName() {
         return offsetsFieldName;
     }
@@ -1892,6 +1891,8 @@ public final class KeywordFieldMapper extends FieldMapper {
             final FixedBitSet valuelessDocs = columnar && payloadTypeWhenValueless != null ? new FixedBitSet(docCount) : null;
             final boolean strictColumnar = indexSettings.getMode().isStrictColumnar();
             final boolean dropsNulls = ColumnarNullPolicy.dropsNulls(indexSettings);
+            // Follows the value cursor to each finished document, to tell whether its field was a bare null.
+            final EscfColumnCursor columnCursor = strictColumnar ? source.cursor() : null;
 
             while (true) {
                 final int nextDoc = cursor.nextDoc();
@@ -1907,7 +1908,8 @@ public final class KeywordFieldMapper extends FieldMapper {
                         // produced.
                         final boolean bareNull = strictColumnar
                             && hasNonNull == false
-                            && (source.isNull(currentDoc) || readsAsBareNull(source, currentDoc));
+                            && columnCursor.advanceTo(currentDoc)
+                            && (columnCursor.isNull() || readsAsBareNull(columnCursor));
                         if (columnar) {
                             if (bareNull == false) {
                                 // An all-null document is a payload like any other, which is why no companion count
@@ -2231,12 +2233,12 @@ public final class KeywordFieldMapper extends FieldMapper {
     }
 
     /**
-     * Whether the document's field is a single empty string that {@link FieldMapper#EMPTY_KEYWORD_STRING_AS_NULL_SETTING}
-     * reads as a null. Only a value given on its own is a bare null; one written inside the field's array keeps
-     * its place, as an explicit null there does.
+     * Whether the field of the document {@code columnCursor} is on is a single empty string that
+     * {@link FieldMapper#EMPTY_KEYWORD_STRING_AS_NULL_SETTING} reads as a null. Only a value given on its own is a bare null; one
+     * written inside the field's array keeps its place, as an explicit null there does.
      */
-    private boolean readsAsBareNull(EscfColumn source, int doc) {
-        return emptyStringAsNull && source.getTypeByte(doc) == SourceValueType.STRING && source.getStringValue(doc).bytes().length() == 0;
+    private boolean readsAsBareNull(EscfColumnCursor columnCursor) {
+        return emptyStringAsNull && columnCursor.typeByte() == SourceValueType.STRING && columnCursor.stringValue().bytes().length() == 0;
     }
 
     @Override

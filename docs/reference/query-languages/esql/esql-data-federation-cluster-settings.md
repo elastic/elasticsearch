@@ -1,6 +1,6 @@
 ---
 navigation_title: "Cluster settings"
-description: "Reference for ES|QL Data Federation cluster settings. Tune object limits, control request concurrency, and adjust file discovery and caching."
+description: "Reference for ES|QL Data Federation cluster settings. Tune object limits, cap query CPU time, control request concurrency, and adjust file discovery and caching."
 applies_to:
   stack: preview 9.6+, experimental =9.5
   serverless: unavailable
@@ -10,7 +10,7 @@ products:
 
 # Configure cluster settings for {{esql}} Data Federation
 
-Use these cluster settings to configure {{esql}} Data Federation, including its limits, concurrency, authentication, caching, and query defaults. For general guidance on how to apply cluster settings across deployment types, refer to [configure Elasticsearch](docs-content://deploy-manage/stack-settings.md).
+Use these cluster settings to configure {{esql}} Data Federation, including its limits, the CPU time of a query, concurrency, authentication, caching, and query defaults. For general guidance on how to apply cluster settings across deployment types, refer to [configure Elasticsearch](docs-content://deploy-manage/stack-settings.md).
 
 Each setting is labeled Static or Dynamic. You can update a dynamic setting on a running cluster. A static setting takes effect after a node restart.
 
@@ -99,6 +99,22 @@ $$$esql-external-admission-rescue-enabled$$$
     - **Default:** `true`
     - **Valid values:** `true`, `false`
 
+$$$esql-external-admission-data-node-enabled$$$
+
+`esql.external.admission.data_node.enabled` {applies_to}`stack: preview 9.7+`
+:   ([Dynamic](docs-content://deploy-manage/stack-settings.md#dynamic-cluster-setting)) Enables memory admission on data nodes for distributed external scans when `search.max_in_flight_query_memory` is configured. Before opening readers, the data node estimates reader memory and waits in FIFO order if node query memory would exceed the limit. Has no effect when `search.max_in_flight_query_memory` is unset (`-1`).
+
+    - **Default:** `false`
+    - **Valid values:** `true`, `false`
+
+$$$esql-external-admission-data-node-timeout$$$
+
+`esql.external.admission.data_node.timeout` {applies_to}`stack: preview 9.7+`
+:   ([Dynamic](docs-content://deploy-manage/stack-settings.md#dynamic-cluster-setting)) Maximum time a distributed external scan waits on a data node for memory admission before failing with an HTTP 429 error. Applies only when `esql.external.admission.data_node.enabled` is `true` and `search.max_in_flight_query_memory` is configured.
+
+    - **Default:** `60s`
+    - **Valid values:** A time value greater than or equal to `0` (`0s` fails immediately if admission cannot be granted right away)
+
 ## Glob and file-discovery limits
 
 These settings limit how many files and objects glob patterns can discover. Not all caps behave the same way when exceeded. Some abort the query, while others fall back to a slower discovery path.
@@ -164,6 +180,33 @@ $$$esql-external-schema-max-fields$$$
     - **Valid values:** `1` to `100000`
 
     The same limit applies to the number of columns a dataset declares with `mappings`, and to the width of the schema merged from all files under `schema_resolution: union_by_name`. With `dynamic: false`, a declared schema is held to the limit by its number of declared columns rather than by the width of the files it reads, since only the declared columns are read. Parquet files wider than 100,000 columns can still be refused, because the planner reads a footer at that limit to check the declared types. With `dynamic: true`, each file's inferred schema is held to the limit as well.
+
+## Query CPU limit
+
+This setting limits how much CPU time a single query over an external source can use.
+
+$$$esql-external-max-query-cpu-time$$$
+
+`esql.external.max_query_cpu_time` {applies_to}`stack: preview 9.7+`
+:   ([Dynamic](docs-content://deploy-manage/stack-settings.md#dynamic-cluster-setting)) Maximum CPU time of one query that reads an external source. The limit counts all the CPU time that the query is billed for, across every node: planning, split discovery, query execution, and reading data. A query that exceeds the limit is cancelled and isn't billed. The error names this setting and the limit. Enforcement is best effort, so a query can run past the limit before {{es}} notices.
+
+    - **Default:** `-1`
+    - **Valid values:** A time value, such as `120s`. `-1` and `0` mean no limit.
+
+$$$esql-external-max-query-cpu-time-enforcement$$$
+
+:::{dropdown} How the limit is enforced
+{{es}} enforces the limit from measured CPU time only, which is never more than the CPU time spent. A query that stays under the limit is never cancelled. {{es}} checks the limit in three places:
+
+- After planning. A query whose planning alone exceeds the limit fails before it reads anything.
+- On each data node, while it reads. The node uses the value of the setting on that node, and fails its part of the query when its own CPU time alone exceeds the limit.
+- On the coordinating node. It adds up planning, split discovery, its own CPU time, and the CPU time of the data nodes that have finished. A data node reports its CPU time only when it finishes or fails, so a query that spreads over many nodes, none of which exceeds the limit alone, is cancelled late.
+
+The CPU time of the sub-plans of a query, such as those of `INLINE STATS` or `FORK`, counts toward the limit once the sub-plan runs on the coordinating node or reads an external source, including sub-plans that have finished. Sub-plans that read indices on data nodes aren't added. The step that merges the results of the sub-plans is checked against the CPU time of those sub-plans plus its own, and once it has finished, its CPU time counts toward the limit for the steps that run after it.
+
+{{es}} checks CPU time once per second, so a query that runs for less than a second can complete without being checked. A query that runs on many threads can exceed the limit by the CPU time that all of those threads spend in that second. A node whose operating system doesn't provide thread CPU time measures nothing, so the limit doesn't apply on that node. For testing, the `status_interval` query pragma shortens the check interval. While a limit is set, a longer value is ignored.
+
+:::
 
 ## Authentication
 
@@ -281,6 +324,42 @@ $$$esql-external-cache-footer-coalesce$$$
     - **Default:** `true`
     - **Valid values:** `true`, `false`
 
+$$$esql-external-cache-disk-enabled$$$
+
+`esql.external.cache.disk.enabled` {applies_to}`stack: preview 9.7+`
+:   ([Static](docs-content://deploy-manage/stack-settings.md#static-cluster-setting)) Enables the node-local disk byte cache under `<data>/esql-cache` on the node's first data path. Requires a node restart and must be paired with a positive `esql.external.cache.disk.max_size`; setting this flag alone leaves the disk cache disabled.
+
+    - **Default:** `false`
+    - **Valid values:** `true`, `false`
+
+    When active, raw footer bytes are stored on disk instead of the JVM heap. The cache directory is ephemeral: existing slab files are wiped on startup and again on shutdown, so cached bytes don't persist across restarts. If the disk cache can't initialize, the node logs a warning and continues without it.
+
+$$$esql-external-cache-disk-max-size$$$
+
+`esql.external.cache.disk.max_size` {applies_to}`stack: preview 9.7+`
+:   ([Static](docs-content://deploy-manage/stack-settings.md#static-cluster-setting)) Maximum disk budget for the node-local disk byte cache under `<data>/esql-cache`. Set both this setting (to a positive value) and `esql.external.cache.disk.enabled: true` to activate the cache.
+
+    - **Default:** `0b` (disabled even when `esql.external.cache.disk.enabled` is `true`)
+    - **Valid values:** `0b` to `16tb`
+
+    At startup, the effective budget is capped by usable space above the required free-space headroom: the larger of `max(1 GiB, 10% of volume total)` and, when disk allocation thresholds are enabled, the node's low disk watermark (`cluster.routing.allocation.disk.watermark.low`, respecting `cluster.routing.allocation.disk.watermark.low.max_headroom`). If the resulting effective budget is below `32 MiB`, the disk cache stays disabled and the node logs a warning. At runtime, active slab writes, new slab allocations, and second-chance relocations re-check free space against that headroom and are skipped when space is tight (queries continue reading from remote storage).
+
+$$$esql-external-cache-disk-range-reads-enabled$$$
+
+`esql.external.cache.disk.range_reads.enabled` {applies_to}`stack: preview 9.7+`
+:   ([Static](docs-content://deploy-manage/stack-settings.md#static-cluster-setting)) Controls whether the node-local disk byte cache also stores immutable, versioned remote range reads alongside metadata and footers. Set to `false` to cache metadata and footers only.
+
+    - **Default:** `true`
+    - **Valid values:** `true`, `false`
+
+$$$esql-external-cache-disk-data-admission$$$
+
+`esql.external.cache.disk.data_admission` {applies_to}`stack: preview 9.7+`
+:   ([Static](docs-content://deploy-manage/stack-settings.md#static-cluster-setting)) Admission policy for caching data range reads in the node-local disk byte cache.
+
+    - **Default:** `second_touch`
+    - **Valid values:** `second_touch` (admits a range after a second access via a rotating 256 KiB Bloom doorkeeper), `always` (case-insensitive)
+
 :::{note}
 :applies_to: stack: preview 9.6+
 The `esql.source.cache.*` keys are accepted as deprecated fallbacks and emit a deprecation warning. You can set them in `elasticsearch.yml`, but you can't update them through the cluster settings API. Use the `esql.external.cache.*` keys for new configuration.
@@ -292,8 +371,4 @@ These settings supply the default for an {{esql}} query setting when a query doe
 
 $$$esql-query-settings-wildcards-match-datasets$$$
 
-`esql.query.settings.wildcards_match_datasets` {applies_to}`stack: preview 9.6+`
-:   ([Dynamic](docs-content://deploy-manage/stack-settings.md#dynamic-cluster-setting)) Whether a wildcard in `FROM` also matches registered datasets. When `false`, a wildcard resolves to indices, data streams, aliases, and views, and a dataset is reached by its exact name. A query overrides this in the `_query` request body or with `SET wildcards_match_datasets`. Refer to [query across datasets and indices](esql-data-federation-querying.md#query-across-datasets-and-indices).
-
-    - **Default:** `false`
-    - **Valid values:** `true`, `false`
+- [`esql.query.settings.wildcards_match_datasets`](/reference/elasticsearch/configuration-reference/esql-settings.md#esql-query-settings-wildcards-match-datasets) {applies_to}`stack: preview 9.6+`

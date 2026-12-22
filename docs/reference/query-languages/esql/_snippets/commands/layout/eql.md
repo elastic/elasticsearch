@@ -54,14 +54,14 @@ mapped fields to identify the match each row belongs to:
 | --- | --- | --- |
 | `_sequence` | `long` | Which match this event belongs to (`0`, `1`, …). |
 | `_sequence_stage` | `integer` | The stage index of this event within the match (`0`-based). |
-| `join_keys` | `keyword` | The join-key values shared by the match, one per `by` field (multivalued). A `null` [optional field](/reference/query-languages/eql/eql-syntax.md#eql-syntax-optional-fields) value is the string `null`. |
+| `_join_keys` | `keyword` | The join-key values shared by the match, one per `by` field (multivalued). A `null` [optional field](/reference/query-languages/eql/eql-syntax.md#eql-syntax-optional-fields) value is the string `null`. |
 
 A `null` join key is the string `null` because a multivalued column cannot hold a `null` entry. It therefore does
-not match `IS NULL`, and it cannot be told apart from a key whose actual value is the string `null`. `join_keys`
+not match `IS NULL`, and it cannot be told apart from a key whose actual value is the string `null`. `_join_keys`
 itself is `null` only when the query has no `by` fields.
 
 Use `STATS ... BY _sequence` to aggregate or reconstruct whole matches. In a `sequence` or `sample` query, a
-mapped field named `_sequence`, `_sequence_stage` or `join_keys` is shadowed by the synthetic column of the
+mapped field named `_sequence`, `_sequence_stage` or `_join_keys` is shadowed by the synthetic column of the
 same name, with a warning. To read the field, query the index with `FROM`. If the document stores it, you can also
 add `METADATA _source` and extract it with
 [`JSON_EXTRACT`](/reference/query-languages/esql/functions-operators/string-functions/json_extract.md); field
@@ -105,7 +105,9 @@ command as described above, the command uses the default size and the query retu
 ### Partial results
 
 The command honors the enclosing {{esql}} query's
-[`allow_partial_results`](/reference/query-languages/esql/esql-rest.md) setting. When partial results are not
+[`allow_partial_results`]({{es-apis}}operation/operation-esql-query) request parameter.
+When the query does not set it, [`esql.query.allow_partial_results`](/reference/elasticsearch/configuration-reference/esql-settings.md#esql-query-allow-partial-results) supplies the default.
+When partial results are not
 allowed, a shard failure fails the query. When they are allowed and a shard fails, an event or `sample` query
 returns the events or samples it could, and a `sequence` query follows the coordinating cluster's
 `xpack.eql.default_allow_partial_sequence_results` setting, also when the index pattern targets a remote cluster.
@@ -251,7 +253,7 @@ Inspect the events of each matched sequence, ordered by stage (the default size 
 
 ```esql
 EQL logs-endpoint "sequence by process.pid [process where true] [network where true]"
-| KEEP _sequence, _sequence_stage, join_keys, process.name
+| KEEP _sequence, _sequence_stage, _join_keys, process.name
 | SORT _sequence, _sequence_stage
 ```
 

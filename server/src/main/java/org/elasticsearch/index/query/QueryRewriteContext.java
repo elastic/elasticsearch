@@ -60,12 +60,14 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.BiConsumer;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 import static org.elasticsearch.search.SearchService.DEFAULT_ALLOW_PARTIAL_SEARCH_RESULTS;
@@ -94,6 +96,8 @@ public class QueryRewriteContext {
     // Added to from the responses of searches that run during the rewrite, which complete on arbitrary threads.
     private final List<SearchPhaseFailure> phaseFailures = new CopyOnWriteArrayList<>();
     protected final Map<QueryRewriteAsyncAction<?, ?>, List<Consumer<?>>> uniqueAsyncActions = new HashMap<>();
+    // Read and created from rewrites and from async actions, which complete on arbitrary threads.
+    private final Map<Class<?>, Object> sharedState = new ConcurrentHashMap<>();
     protected boolean allowUnmappedFields;
     protected boolean mapUnmappedFieldAsString;
     protected Predicate<String> allowedFields;
@@ -972,5 +976,17 @@ public class QueryRewriteContext {
         Consumer<T> consumer
     ) {
         uniqueAsyncActions.computeIfAbsent(action, k -> new ArrayList<>()).add(consumer);
+    }
+
+    /**
+     * Returns the state of the given type that every rewrite round using this context shares, creating it with {@code factory} the
+     * first time it is asked for.
+     * <p>
+     * Async actions are registered and run one rewrite round at a time, and parts of a request, such as a retriever and the
+     * aggregations, are rewritten in different rounds. A rewriteable that must limit what all its instances in a request do together,
+     * such as the memory the results of their async actions retain, keeps that limit here, where every round sees it.
+     */
+    public <T> T getOrCreateSharedState(Class<T> type, Supplier<T> factory) {
+        return type.cast(sharedState.computeIfAbsent(type, k -> factory.get()));
     }
 }

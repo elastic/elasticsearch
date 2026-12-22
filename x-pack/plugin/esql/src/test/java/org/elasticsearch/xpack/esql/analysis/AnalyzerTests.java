@@ -32,6 +32,7 @@ import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.VersionMode;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.analysis.rules.ResolveHighlightIndexKey;
+import org.elasticsearch.xpack.esql.approximation.ApproximationSettings;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.AnalyzedTextExpression;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
@@ -47,6 +48,7 @@ import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedAttribute;
+import org.elasticsearch.xpack.esql.core.expression.UnresolvedMetadataAttributeExpression;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedTimestamp;
 import org.elasticsearch.xpack.esql.core.expression.UnsupportedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.predicate.regex.RLikePatternList;
@@ -117,6 +119,9 @@ import org.elasticsearch.xpack.esql.index.IndexProperties;
 import org.elasticsearch.xpack.esql.index.IndexResolution;
 import org.elasticsearch.xpack.esql.parser.ParsingException;
 import org.elasticsearch.xpack.esql.parser.QueryParams;
+import org.elasticsearch.xpack.esql.plan.IndexPattern;
+import org.elasticsearch.xpack.esql.plan.QuerySettings;
+import org.elasticsearch.xpack.esql.plan.ResolvedSettings;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.Dedup;
 import org.elasticsearch.xpack.esql.plan.logical.Dissect;
@@ -150,7 +155,10 @@ import org.elasticsearch.xpack.esql.plan.logical.join.AntiJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.LookupJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.MarkJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.SemiJoin;
+import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 import org.elasticsearch.xpack.esql.session.Configuration;
+import org.elasticsearch.xpack.esql.session.ConfigurationBuilder;
+import org.elasticsearch.xpack.esql.session.ExemplarsSettings;
 import org.elasticsearch.xpack.esql.session.IndexResolver;
 import org.junit.After;
 
@@ -278,6 +286,72 @@ public class AnalyzerTests extends AnalyzerTestCase {
 
     public void testFailOnUnresolvedIndex() {
         analyzer().addIndex("idx", IndexResolution.invalid("Unknown index [idx]")).error("FROM idx", containsString("Unknown index [idx]"));
+    }
+
+    /**
+     * The analyzer types each known {@code METADATA} name: the relation's last columns, in the order written, of the registered type
+     * and with the name's own token as source.
+     */
+    public void testKnownMetadataNamesResolveInDeclaredOrder() {
+        LogicalPlan plan = analyzer().addDefaultIndex().query("FROM test METADATA _index, _id");
+        List<EsRelation> relations = plan.collect(EsRelation.class);
+        assertThat(relations, hasSize(1));
+        List<Attribute> output = relations.get(0).output();
+        List<Attribute> metadata = output.subList(output.size() - 2, output.size());
+        assertThat(metadata.stream().map(Attribute::name).toList(), contains(MetadataAttribute.INDEX, "_id"));
+        for (Attribute attribute : metadata) {
+            MetadataAttribute typed = as(attribute, MetadataAttribute.class);
+            MetadataAttribute registered = as(MetadataAttribute.create(Source.EMPTY, typed.name()), MetadataAttribute.class);
+            assertThat(typed.dataType(), equalTo(registered.dataType()));
+            assertThat(typed.searchable(), equalTo(registered.searchable()));
+            assertThat(typed.source().text(), equalTo(typed.name()));
+        }
+        assertThat(metadata.get(0).source().columnNumber(), equalTo(20));
+        assertThat(metadata.get(1).source().columnNumber(), equalTo(28));
+    }
+
+    /**
+     * A missing index reports only itself: a known {@code METADATA} name next to it adds no line of its own.
+     */
+    public void testUnresolvedIndexWithKnownMetadataReportsOnlyTheIndex() {
+        analyzer().addIndex("missing", IndexResolution.notFound("missing"))
+            .error("FROM missing METADATA _index", equalTo("Found 1 problem\nline 1:1: Unknown index [missing]"));
+    }
+
+    /**
+     * A known {@code METADATA} name that reaches the analyzer unresolved is typed there, so a missing index next to it still reports
+     * only itself.
+     */
+    public void testUnresolvedIndexTypesKnownMetadataName() {
+        UnresolvedRelation relation = new UnresolvedRelation(
+            Source.EMPTY,
+            new IndexPattern(Source.EMPTY, "missing"),
+            false,
+            List.of(new UnresolvedMetadataAttributeExpression(Source.EMPTY, MetadataAttribute.INDEX)),
+            IndexMode.STANDARD,
+            null,
+            "FROM"
+        );
+        var analyzer = analyzer().addIndex("missing", IndexResolution.notFound("missing")).buildAnalyzer();
+        VerificationException e = expectThrows(VerificationException.class, () -> analyzer.analyze(relation));
+        assertThat(e.getMessage(), equalTo("Found 1 problem\nline -1:-1: Unknown index [missing]"));
+    }
+
+    /**
+     * A missing index with an unknown and a pattern {@code METADATA} name next to a known one: the known name adds no line, each of
+     * the others adds one.
+     */
+    public void testUnresolvedIndexWithUnknownMetadataReportsEachUnknownName() {
+        analyzer().addIndex("missing", IndexResolution.notFound("missing"))
+            .error(
+                "FROM missing METADATA _index, _bogus",
+                equalTo("Found 2 problems\nline 1:1: Unknown index [missing]\nline 1:31: Unresolved metadata pattern [_bogus]")
+            );
+        analyzer().addIndex("missing", IndexResolution.notFound("missing"))
+            .error(
+                "FROM missing METADATA _ind*",
+                equalTo("Found 2 problems\nline 1:1: Unknown index [missing]\nline 1:23: Unresolved metadata pattern [_ind*]")
+            );
     }
 
     public void testIndexWithClusterResolution() {
@@ -1434,6 +1508,17 @@ public class AnalyzerTests extends AnalyzerTestCase {
         }
     }
 
+    public void testImplicitLimitOnDescribeWithApproximation() {
+        String query = "from test | stats c = count() | describe";
+        var analyzer = basic().configuration(
+            configuration(query).withSetting(QuerySettings.APPROXIMATION, new ApproximationSettings(10000, 0.9))
+        );
+        var limit = as(analyzer.query(query), Limit.class);
+        // c, its confidence interval and whether it is certified
+        assertThat(as(limit.limit(), Literal.class).value(), equalTo(3));
+        assertThat(as(limit.child(), LocalRelation.class).supplier().get().getPositionCount(), equalTo(3));
+    }
+
     public void testImplicitLimitAfterDescribeAddingRows() {
         for (String query : List.of("from test | describe | mv_expand unit", "from test | describe | stats c = count(*) by unit")) {
             var limit = as(basic().query(query), Limit.class);
@@ -1441,12 +1526,23 @@ public class AnalyzerTests extends AnalyzerTestCase {
         }
     }
 
-    public void testImplicitMaxLimitAfterDescribeAndLimit() {
+    /**
+     * The implicit limit of DESCRIBE goes above the user's LIMIT, which stays, also when streaming with no other implicit limit.
+     */
+    public void testImplicitLimitOnDescribeAndLimit() {
+        int columns = basic().query("from test | limit 0").output().size();
         for (int explicit : List.of(1, MAX_LIMIT + 1)) {
-            var limit = as(basic().query("from test | describe | sort name | limit " + explicit), Limit.class);
-            assertThat(as(limit.limit(), Literal.class).value(), equalTo(MAX_LIMIT));
-            limit = as(limit.child(), Limit.class);
-            assertThat(as(limit.limit(), Literal.class).value(), equalTo(explicit));
+            for (String query : List.of(
+                "from test | describe | limit " + explicit,
+                "from test | describe | sort name | limit " + explicit
+            )) {
+                for (TestAnalyzer analyzer : List.of(basic(), withUnlimitedResults(basic(), query))) {
+                    var limit = as(analyzer.query(query), Limit.class);
+                    assertThat(query, as(limit.limit(), Literal.class).value(), equalTo(columns));
+                    limit = as(limit.child(), Limit.class);
+                    assertThat(query, as(limit.limit(), Literal.class).value(), equalTo(explicit));
+                }
+            }
         }
     }
 
@@ -1470,6 +1566,23 @@ public class AnalyzerTests extends AnalyzerTestCase {
         var limit = as(withUnlimitedResults(basic(), query).query(query), Limit.class);
         assertThat(as(limit.limit(), Literal.class).value(), equalTo(MAX_LIMIT + 1));
         as(limit.child(), EsRelation.class);
+    }
+
+    /**
+     * With {@code SET exemplars} the analyzed metrics query is replaced by the exemplars query, so its SORT is never executed and the
+     * unbounded SORT check does not apply. Without exemplars the same query is still rejected.
+     */
+    public void testUnlimitedResultsWithExemplarsAcceptsAnUnboundedSort() {
+        String query = "TS test | STATS avg = AVG(network.bytes_in) BY host | SORT avg";
+        for (ExemplarsSettings settings : List.of(ExemplarsSettings.ENABLED, new ExemplarsSettings(true, 2, false))) {
+            Configuration configuration = new ConfigurationBuilder(configuration(query)).unlimitedResults(true)
+                .resolvedSettings(ResolvedSettings.EMPTY.withOverride(QuerySettings.EXEMPLARS, settings))
+                .build();
+            // query() fails the test if the analysis reports any verification failure
+            assertNotNull(tsdb().configuration(configuration).query(query));
+        }
+
+        withUnlimitedResults(tsdb(), query).error(query, containsString("without a LIMIT is not supported"));
     }
 
     public void testUnlimitedResultsRejectsAnUnboundedSort() {
@@ -6698,6 +6811,68 @@ public class AnalyzerTests extends AnalyzerTestCase {
             from test
             | inline stats MIN(salary) BY x = languages, x = x + 1
             """, containsString("Found 1 problem\n" + "line 2:50: Unknown column [x]"));
+    }
+
+    /**
+     * An {@code INLINE STATS} has each grouping with a name of its own a second time, in its aggregates. That copy is the grouping,
+     * so a name in it is a column of the input, also when the grouping has that name, and whatever the type of the grouping.
+     */
+    public void testInlineStatsGroupingWithTheNameOfAColumnItReads() {
+        for (String grouping : List.of(
+            "emp_no = emp_no + 1",
+            "first_name = LENGTH(first_name)",
+            "salary = emp_no > salary",
+            "first_name = CONCAT(first_name, last_name), last_name = CONCAT(last_name, first_name)",
+            "emp_no = emp_no + 1, emp_no = emp_no + 2"
+        )) {
+            String query = "FROM test | INLINE STATS c = COUNT(*), m = MAX(languages) BY " + grouping + " | SORT languages | KEEP c";
+            LogicalPlan plan = defaultMapping().query(query);
+            Aggregate aggregate = as(plan.collect(InlineStats.class).getFirst().child(), Aggregate.class);
+            List<? extends NamedExpression> copies = aggregate.aggregates().subList(2, aggregate.aggregates().size());
+            assertThat(query, copies, equalTo(aggregate.groupings()));
+            for (Expression g : aggregate.groupings()) {
+                for (Attribute read : g.references()) {
+                    assertThat(query, read, instanceOf(FieldAttribute.class));
+                }
+            }
+        }
+    }
+
+    /**
+     * The same in a branch: of a FORK, in a subquery and in the body of a view. Their outputs are aligned by name and type, which
+     * needs the grouping, and its copy in the aggregates, to be resolved.
+     */
+    public void testInlineStatsGroupingWithTheNameOfAColumnItReadsInBranches() {
+        String inlineStats = "INLINE STATS c = COUNT(*) BY first_name = LENGTH(first_name)";
+        for (String query : List.of(
+            "FROM test | FORK (WHERE emp_no > 10020 | " + inlineStats + ") (WHERE emp_no <= 10003 | " + inlineStats + ")",
+            "FROM test, (FROM test | " + inlineStats + " | RENAME first_name AS len) | KEEP emp_no, first_name, len, c",
+            "FROM v | SORT emp_no | KEEP emp_no, first_name, c"
+        )) {
+            LogicalPlan plan = defaultMapping().addView("v", "FROM test | " + inlineStats).query(query);
+            List<InlineStats> found = plan.collect(InlineStats.class);
+            assertThat(query, found.isEmpty(), is(false));
+            for (InlineStats inline : found) {
+                Aggregate aggregate = as(inline.child(), Aggregate.class);
+                assertThat(query, aggregate.aggregates().getLast(), equalTo(aggregate.groupings().getFirst()));
+                assertThat(query, aggregate.output().getLast().dataType(), equalTo(DataType.INTEGER));
+            }
+        }
+    }
+
+    /**
+     * A FORK branch whose grouping has another type than the column of its name, which the other branch outputs, fails for
+     * INLINE STATS like it does for STATS.
+     */
+    public void testForkBranchWithGroupingOfAnotherTypeThanTheColumnOfItsName() {
+        for (String command : List.of("STATS", "INLINE STATS")) {
+            defaultMapping().error(
+                "FROM test | FORK (WHERE emp_no > 10020 | "
+                    + command
+                    + " c = COUNT(*) BY first_name = LENGTH(first_name)) (WHERE emp_no <= 10003)",
+                containsString("Column [first_name] has conflicting data types in FORK branches: [KEYWORD] and [INTEGER]")
+            );
+        }
     }
 
     public void testInlineStatsStats() {

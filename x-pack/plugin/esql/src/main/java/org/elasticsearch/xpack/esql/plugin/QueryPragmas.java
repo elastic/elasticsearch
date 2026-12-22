@@ -82,6 +82,11 @@ public final class QueryPragmas implements Writeable {
 
     public static final Setting<Boolean> NODE_LEVEL_REDUCTION = Setting.boolSetting("node_level_reduction", true);
 
+    /**
+     * Read the keyword fields of grouped {@code LAST} aggregations from the winning documents only, instead of from every row.
+     */
+    public static final Setting<Boolean> OPTIMIZE_LAST_AGGREGATIONS = Setting.boolSetting("optimize_last_aggregations", true);
+
     public static final Setting<Boolean> TIME_SERIES_SINGLE_PASS = Setting.boolSetting("time_series_single_pass", true);
 
     public static final Setting<Boolean> TIME_SERIES_REDUCE_PER_INDEX = Setting.boolSetting("time_series_reduce_per_index", false);
@@ -145,16 +150,16 @@ public final class QueryPragmas implements Writeable {
 
     /**
      * Controls how external source queries are distributed across nodes.
-     * Valid values: "adaptive" (default), "coordinator_only", "round_robin".
+     * Valid values: "adaptive" (default), "adaptive_affinity", "coordinator_only", "round_robin", "weighted_round_robin".
      */
     public static final Setting<String> EXTERNAL_DISTRIBUTION = Setting.simpleString("external_distribution", "adaptive");
 
     /**
-     * Snapshot-only. When true, a reducing plan ({@code STATS}, {@code SORT}/{@code TopN},
-     * {@code LIMIT BY}) that is guaranteed to scan on the coordinator lists one page at a time
-     * instead of the whole glob. Default false; LIMIT-only paging does not need this.
+     * When true (default), a reducing plan ({@code STATS}, {@code SORT}/{@code TopN},
+     * {@code LIMIT BY}) that is eligible for paged listing lists one page at a time instead of
+     * the whole glob. Set to {@code false} to force eager full listing.
      */
-    public static final Setting<Boolean> EXTERNAL_PAGED_REDUCERS = Setting.boolSetting("external_paged_reducers", false);
+    public static final Setting<Boolean> EXTERNAL_PAGED_REDUCERS = Setting.boolSetting("external_paged_reducers", true);
 
     /**
      * Query-level override for the IN subquery hash join threshold.
@@ -295,8 +300,8 @@ public final class QueryPragmas implements Writeable {
     public static final Setting<Integer> MIN_DOCS_PER_SLICE = Setting.intSetting("min_docs_per_slice", -1, -1);
 
     /**
-     * Turns the fetch phase on or off for one query, whatever {@code esql.query.fetch_phase.enabled} says. A build
-     * without the fetch phase ignores it. Without the pragma the cluster setting decides.
+     * Turns the fetch phase on or off for one query, whatever {@code esql.query.fetch_phase.enabled} says. Without the
+     * pragma the cluster setting decides.
      */
     public static final Setting<Boolean> FETCH_PHASE = Setting.boolSetting("fetch_phase", false);
 
@@ -313,6 +318,7 @@ public final class QueryPragmas implements Writeable {
         MAX_CONCURRENT_SHARDS_PER_NODE,
         UNAVAILABLE_SHARD_RESOLUTION_ATTEMPTS,
         NODE_LEVEL_REDUCTION,
+        OPTIMIZE_LAST_AGGREGATIONS,
         FOLD_LIMIT,
         FIELD_EXTRACT_PREFERENCE,
         ROUNDTO_PUSHDOWN_THRESHOLD,
@@ -419,6 +425,17 @@ public final class QueryPragmas implements Writeable {
     }
 
     /**
+     * These pragmas with a status interval that is at most {@link Driver#DEFAULT_STATUS_INTERVAL}. The query CPU cap of an external
+     * source reads the CPU from that status, so a pragma must not be able to postpone its checks.
+     */
+    public QueryPragmas withStatusIntervalAtMostDefault() {
+        if (statusInterval().compareTo(Driver.DEFAULT_STATUS_INTERVAL) <= 0) {
+            return this;
+        }
+        return new QueryPragmas(Settings.builder().put(settings).put(STATUS_INTERVAL.getKey(), Driver.DEFAULT_STATUS_INTERVAL).build());
+    }
+
+    /**
      * Returns the maximum number of workers for enrich lookup. A higher number of workers reduces latency but increases cluster load.
      * Defaults to 1.
      */
@@ -455,6 +472,13 @@ public final class QueryPragmas implements Writeable {
      */
     public boolean nodeLevelReduction() {
         return NODE_LEVEL_REDUCTION.get(settings);
+    }
+
+    /**
+     * Whether grouped {@code LAST} aggregations read keyword fields from the winning documents only.
+     */
+    public boolean optimizeLastAggregations() {
+        return OPTIMIZE_LAST_AGGREGATIONS.get(settings);
     }
 
     /**
@@ -520,11 +544,11 @@ public final class QueryPragmas implements Writeable {
     }
 
     /**
-     * Whether coordinator-only reducing plans should page the listing. Snapshot-only;
-     * always false in a release build even if the setting is present.
+     * Whether eligible reducing plans should page the listing. Enabled by default; set
+     * {@code external_paged_reducers} to {@code false} to force eager full listing.
      */
     public boolean externalPagedReducers() {
-        return Build.current().isSnapshot() && EXTERNAL_PAGED_REDUCERS.get(settings);
+        return EXTERNAL_PAGED_REDUCERS.get(settings);
     }
 
     /**

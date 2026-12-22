@@ -116,6 +116,32 @@ final class WordMask {
     }
 
     /**
+     * Returns {@code true} if any bit in the half-open range {@code [from, to)} is set.
+     * Caller must ensure {@code 0 <= from <= to <= numBits}.
+     */
+    boolean hasAnySetBit(int from, int to) {
+        if (from >= to) {
+            return false;
+        }
+        int firstWord = from >>> 6;
+        int lastWord = (to - 1) >>> 6;
+        long firstMask = ~0L << from;
+        long lastMask = ~0L >>> -to;
+        if (firstWord == lastWord) {
+            return (words[firstWord] & firstMask & lastMask) != 0;
+        }
+        if ((words[firstWord] & firstMask) != 0) {
+            return true;
+        }
+        for (int i = firstWord + 1; i < lastWord; i++) {
+            if (words[i] != 0) {
+                return true;
+            }
+        }
+        return (words[lastWord] & lastMask) != 0;
+    }
+
+    /**
      * Resets the mask to the given size and sets all {@code numBits} bits to 1.
      * Trailing bits in the last word beyond {@code numBits} are left as 0.
      */

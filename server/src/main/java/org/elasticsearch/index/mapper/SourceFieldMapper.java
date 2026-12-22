@@ -449,6 +449,14 @@ public class SourceFieldMapper extends MetadataFieldMapper {
         return complete;
     }
 
+    /**
+     * Whether filtering the {@code _source} with the {@code includes} and {@code excludes} as it is indexed does not keep the order
+     * of its keys. A source is always filtered from its bytes at that point.
+     */
+    public boolean filterLosesKeyOrder() {
+        return sourceFilter != null && sourceFilter.canFilterBytes() == false;
+    }
+
     @Override
     public void preParse(DocumentParserContext context) throws IOException {
         DocumentSource sourceObject = context.sourceToParse().source();

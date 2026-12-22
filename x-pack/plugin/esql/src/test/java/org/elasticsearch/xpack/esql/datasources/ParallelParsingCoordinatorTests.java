@@ -1734,8 +1734,7 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
     /**
      * Files smaller than {@code 2 * minimumSegmentSize()} fall back to single-threaded reading;
      * the coordinator skips segment computation and forwards the original {@link StorageObject}
-     * directly. Verifies that NDJSON's bumped 4 MiB threshold (Stage 5) actually enforces the
-     * "no parallelism below ~8 MiB" contract documented on {@code minimumSegmentSize()}.
+     * directly.
      */
     public void testFallsBackToSingleThreadedReadWhenFileTooSmall() throws Exception {
         // 64 KiB minimum vs ~21 byte fixture: file is far below `2 * minSegmentSize`, must fall
@@ -3808,7 +3807,10 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
                 public void close() throws IOException {
                     if (closed.compareAndSet(false, true)) {
                         open.decrementAndGet();
-                        if (probeStreams.contains(this) == false) {
+                        // The failed leader unwinding its own stream is not an abort: flagging it would let a sibling
+                        // that has not yet reached read() fail with "aborted" and win the coordinator's first-error
+                        // race before the leader's failure is recorded.
+                        if (probeStreams.contains(this) == false && (failLeader && position == 0) == false) {
                             aborted.set(true);
                             abortCalls.incrementAndGet();
                             failLeaderNow.countDown();

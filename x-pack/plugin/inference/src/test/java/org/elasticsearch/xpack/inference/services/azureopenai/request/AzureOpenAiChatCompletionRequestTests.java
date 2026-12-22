@@ -30,7 +30,6 @@ import static org.hamcrest.Matchers.sameInstance;
 
 public class AzureOpenAiChatCompletionRequestTests extends ESTestCase {
     // Completion field names
-    private static final String N_FIELD_NAME = "n";
     private static final String STREAM_FIELD_NAME = "stream";
     private static final String MESSAGES_FIELD_NAME = "messages";
     private static final String ROLE_FIELD_NAME = "role";
@@ -90,11 +89,10 @@ public class AzureOpenAiChatCompletionRequestTests extends ESTestCase {
         var requestMap = entityAsMap(httpPost.getBodyText());
         assertThat(request.getURI().toString(), is(URL_DEFAULT_VALUE));
         assertThat(requestMap.get(STREAM_FIELD_NAME), is(true));
-        assertThat(requestMap.get(N_FIELD_NAME), is(1));
         assertThat(requestMap.get(MESSAGES_FIELD_NAME), is(List.of(Map.of(ROLE_FIELD_NAME, ROLE_VALUE, CONTENT_FIELD_NAME, input))));
         assertThat(requestMap.get(STREAM_OPTIONS_FIELD_NAME), is(Map.of(INCLUDE_USAGE_FIELD_NAME, true)));
         assertThat(requestMap.get(USER_FIELD_NAME), is(USER_VALUE));
-        assertThat(requestMap, aMapWithSize(5));
+        assertThat(requestMap, aMapWithSize(4));
         return httpPost;
     }
 
@@ -121,10 +119,9 @@ public class AzureOpenAiChatCompletionRequestTests extends ESTestCase {
         var requestMap = entityAsMap(httpPost.getBodyText());
         assertThat(request.getURI().toString(), is(URL_DEFAULT_VALUE));
         assertThat(requestMap.get(STREAM_FIELD_NAME), is(false));
-        assertThat(requestMap.get(N_FIELD_NAME), is(1));
         assertThat(requestMap.get(USER_FIELD_NAME), is(USER_VALUE));
         assertThat(requestMap.get(MESSAGES_FIELD_NAME), is(List.of(Map.of(ROLE_FIELD_NAME, ROLE_VALUE, CONTENT_FIELD_NAME, input))));
-        assertThat(requestMap, aMapWithSize(4));
+        assertThat(requestMap, aMapWithSize(3));
         return httpPost;
     }
 

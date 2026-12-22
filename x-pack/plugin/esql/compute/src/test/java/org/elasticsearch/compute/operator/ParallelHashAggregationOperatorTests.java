@@ -52,6 +52,8 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
 
@@ -976,53 +978,247 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
                     promoted instanceof ParallelHashAggregationOperator
                 );
                 if (cancelAfterPromote) {
+                    // Closes immediately after promotion, before promoted.finish() schedules any workers:
+                    // exercises origin-close ownership transfer and unscheduled-worker release, not concurrent cancellation.
                     Releasables.close(promoted);
                     promoted = null;
-                    continue;
-                }
-                promoted.finish();
-                Map<Integer, Set<String>> actual = new HashMap<>();
-                while (promoted.isFinished() == false) {
-                    Page out = promoted.getOutput();
-                    if (out == null) {
-                        if (promoted.isFinished()) {
-                            break;
-                        }
-                        try {
-                            Thread.sleep(1L);
-                        } catch (InterruptedException e) {
-                            Thread.currentThread().interrupt();
-                            throw new RuntimeException(e);
-                        }
-                        continue;
-                    }
-                    try (out) {
-                        IntBlock keyBlock = out.getBlock(0);
-                        Block valBlock = out.getBlock(1);
-                        for (int r = 0; r < out.getPositionCount(); r++) {
-                            int k = keyBlock.getInt(r);
-                            Object v = BlockUtils.toJavaObject(valBlock, r);
-                            Set<String> set = new HashSet<>();
-                            if (v instanceof List<?> list) {
-                                for (Object item : list) {
-                                    set.add(item instanceof BytesRef br ? br.utf8ToString() : item.toString());
-                                }
-                            } else if (v instanceof BytesRef br) {
-                                set.add(br.utf8ToString());
-                            } else if (v != null) {
-                                set.add(v.toString());
+                } else {
+                    promoted.finish();
+                    Map<Integer, Set<String>> actual = new HashMap<>();
+                    while (promoted.isFinished() == false) {
+                        Page out = promoted.getOutput();
+                        if (out == null) {
+                            if (promoted.isFinished()) {
+                                break;
                             }
-                            actual.put(k, set);
+                            try {
+                                Thread.sleep(1L);
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                                throw new RuntimeException(e);
+                            }
+                            continue;
+                        }
+                        try (out) {
+                            IntBlock keyBlock = out.getBlock(0);
+                            Block valBlock = out.getBlock(1);
+                            for (int r = 0; r < out.getPositionCount(); r++) {
+                                int k = keyBlock.getInt(r);
+                                Object v = BlockUtils.toJavaObject(valBlock, r);
+                                Set<String> set = new HashSet<>();
+                                if (v instanceof List<?> list) {
+                                    for (Object item : list) {
+                                        set.add(item instanceof BytesRef br ? br.utf8ToString() : item.toString());
+                                    }
+                                } else if (v instanceof BytesRef br) {
+                                    set.add(br.utf8ToString());
+                                } else if (v != null) {
+                                    set.add(v.toString());
+                                }
+                                actual.put(k, set);
+                            }
                         }
                     }
+                    assertEquals(expected, actual);
                 }
-                assertEquals(expected, actual);
             } finally {
                 if (promoted != null) {
                     Releasables.close(promoted);
                 }
             }
+            ctx.finish();
+            PlainActionFuture<Void> asyncActionsDone = new PlainActionFuture<>();
+            ctx.waitForAsyncActions(asyncActionsDone);
+            safeGet(asyncActionsDone);
             assertEquals("breaker bytes must return to 0 (cancel=" + cancelAfterPromote + ")", 0L, ctx.breaker().getUsed());
+        }
+    }
+
+    /**
+     * Regression for last-ref teardown order: when a sole deferred worker closes after parent
+     * {@link ParallelHashAggregationOperator#close()} has already dropped the parent partition ref,
+     * the worker must release its partition ref before removing its final async action.
+     */
+    public void testDeferredWorkerReleasesPartitionsBeforeAsyncActionRemoval() {
+        assumeTrue("partitioned block hashes are not supported on this platform", PartitionedBlockHash.supportPartitioning());
+        BlockFactory bf = blockFactory();
+        CountDownLatch workerParked = new CountDownLatch(1);
+        CountDownLatch releaseWorker = new CountDownLatch(1);
+        AtomicBoolean parkedOnce = new AtomicBoolean();
+        List<Long> bytesAtAsyncRemoval = Collections.synchronizedList(new ArrayList<>());
+        DriverContext ctx = new DriverContext(bf.bigArrays(), bf, null) {
+            @Override
+            public <T, E extends Exception> T meteredCpu(CheckedSupplier<T, E> work) throws E {
+                return super.meteredCpu(() -> {
+                    // Park only the first call (holding worker.lock before combine); onAfter() also calls meteredCpu.
+                    if (parkedOnce.compareAndSet(false, true)) {
+                        workerParked.countDown();
+                        safeAwait(releaseWorker);
+                    }
+                    return work.get();
+                });
+            }
+
+            @Override
+            public void removeAsyncAction() {
+                try {
+                    bytesAtAsyncRemoval.add(bf.breaker().getUsed());
+                } finally {
+                    super.removeAsyncAction();
+                }
+            }
+        };
+        driverContexts.add(ctx);
+        assertSame(bf.breaker(), ctx.breaker());
+        var parallelConfig = new HashAggregationOperator.ParallelConfig(threadPool.generic(), 1, 8, 1, Long.MAX_VALUE);
+        HashAggregationOperator op = newBytesRefHashAggregationOperator(ctx, parallelConfig);
+        Operator promoted = op;
+        PlainActionFuture<Void> asyncActionsDone = new PlainActionFuture<>();
+        try {
+            populateBytesRefInput(bf, op, 32, 256, null);
+            promoted = op.tryPromote(ctx);
+            assertTrue(
+                "expected promotion to ParallelHashAggregationOperator, got " + promoted,
+                promoted instanceof ParallelHashAggregationOperator
+            );
+            assertThat("expected retained partition state after promotion", bf.breaker().getUsed(), greaterThan(0L));
+            promoted.finish();
+            safeAwait(workerParked);
+            Releasables.close(promoted);
+            promoted = null;
+            assertThat("deferred worker must still hold retained partition bytes", bf.breaker().getUsed(), greaterThan(0L));
+            ctx.finish();
+            ctx.waitForAsyncActions(asyncActionsDone);
+            assertFalse("async actions must remain pending while deferred worker holds its lock", asyncActionsDone.isDone());
+        } finally {
+            releaseWorker.countDown();
+            if (promoted != null) {
+                Releasables.close(promoted);
+            }
+            ctx.finish();
+        }
+        safeGet(asyncActionsDone);
+        assertEquals("removeAsyncAction must fire exactly once", 1, bytesAtAsyncRemoval.size());
+        assertEquals(
+            "all breaker bytes must be released before final async completion signal",
+            0L,
+            bytesAtAsyncRemoval.getFirst().longValue()
+        );
+        assertEquals(0L, bf.breaker().getUsed());
+    }
+
+    /**
+     * Hardening regression: when closing the first of two unscheduled workers throws a RuntimeException
+     * after releasing its child block factory, the sibling worker and parent-owned partition state must
+     * still be closed once, both async actions must be removed, and the original exception must propagate.
+     */
+    public void testCloseAttemptsSiblingsAndOwnerWhenWorkerReleaseThrows() {
+        assumeTrue("partitioned block hashes are not supported on this platform", PartitionedBlockHash.supportPartitioning());
+        BlockFactory bf = blockFactory();
+        AtomicBoolean injectReleaseFailure = new AtomicBoolean();
+        AtomicInteger releaseCalls = new AtomicInteger();
+        DriverContext ctx = new DriverContext(bf.bigArrays(), bf, null) {
+            @Override
+            public void releaseChildBlockFactory(BlockFactory childFactory) {
+                super.releaseChildBlockFactory(childFactory);
+                if (injectReleaseFailure.get() && releaseCalls.incrementAndGet() == 1) {
+                    throw new RuntimeException("injected child release failure");
+                }
+            }
+        };
+        driverContexts.add(ctx);
+        assertSame(bf.breaker(), ctx.breaker());
+        var parallelConfig = new HashAggregationOperator.ParallelConfig(threadPool.generic(), 2, 8, 1, Long.MAX_VALUE);
+        HashAggregationOperator op = newBytesRefHashAggregationOperator(ctx, parallelConfig);
+        Operator promoted = op;
+        try {
+            populateBytesRefInput(bf, op, 32, 256, null);
+            promoted = op.tryPromote(ctx);
+            assertTrue(
+                "expected promotion to ParallelHashAggregationOperator, got " + promoted,
+                promoted instanceof ParallelHashAggregationOperator
+            );
+            assertThat("expected retained partition state after promotion", bf.breaker().getUsed(), greaterThan(0L));
+            // Do not call promoted.finish(): both workers stay unscheduled with no WorkerTask.onAfter() retry.
+            injectReleaseFailure.set(true);
+            Operator toClose = promoted;
+            promoted = null;
+            RuntimeException thrown = expectThrows(RuntimeException.class, () -> Releasables.close(toClose));
+            assertEquals("injected child release failure", thrown.getMessage());
+            assertEquals(0, thrown.getSuppressed().length);
+            assertEquals("both workers must attempt child block factory release once", 2, releaseCalls.get());
+        } finally {
+            injectReleaseFailure.set(false);
+            if (promoted != null) {
+                Releasables.close(promoted);
+            }
+            ctx.finish();
+        }
+        PlainActionFuture<Void> asyncActionsDone = new PlainActionFuture<>();
+        ctx.waitForAsyncActions(asyncActionsDone);
+        safeGet(asyncActionsDone);
+        assertEquals(0L, bf.breaker().getUsed());
+    }
+
+    private static HashAggregationOperator newBytesRefHashAggregationOperator(
+        DriverContext ctx,
+        HashAggregationOperator.ParallelConfig parallelConfig
+    ) {
+        List<GroupingAggregator.Factory> aggs = List.of(new GroupingAggregator.Factory() {
+            @Override
+            public GroupingAggregator apply(DriverContext dc) {
+                return new GroupingAggregator(
+                    new ValuesBytesRefAggregatorFunctionSupplier().groupingAggregator(dc, List.of(1)),
+                    AggregatorMode.FINAL
+                );
+            }
+
+            @Override
+            public String describe() {
+                return "values_bytes_final";
+            }
+        });
+        var groupSpecs = List.of(new BlockHash.GroupSpec(0, ElementType.INT));
+        Function<DriverContext, BlockHash> hashSupplier = dc -> BlockHash.build(groupSpecs, dc.blockFactory(), 128, false);
+        return new HashAggregationOperator(
+            AggregatorMode.FINAL,
+            aggs,
+            hashSupplier,
+            HashAggregationOperator.DEFAULT_PARTIAL_EMIT_KEYS_THRESHOLD,
+            HashAggregationOperator.DEFAULT_PARTIAL_EMIT_UNIQUENESS_THRESHOLD,
+            1024,
+            null,
+            ctx,
+            parallelConfig,
+            false
+        );
+    }
+
+    private static void populateBytesRefInput(
+        BlockFactory bf,
+        HashAggregationOperator op,
+        int numKeys,
+        int valuesPerKey,
+        Map<Integer, Set<String>> expected
+    ) {
+        try (
+            IntBlock.Builder keys = bf.newIntBlockBuilder(numKeys);
+            BytesRefBlock.Builder vals = bf.newBytesRefBlockBuilder(numKeys * valuesPerKey)
+        ) {
+            for (int k = 0; k < numKeys; k++) {
+                keys.appendInt(k);
+                vals.beginPositionEntry();
+                Set<String> set = expected == null ? null : expected.computeIfAbsent(k, ignored -> new HashSet<>());
+                for (int i = 0; i < valuesPerKey; i++) {
+                    String v = "g" + k + "-v" + i + "-payload";
+                    vals.appendBytesRef(new BytesRef(v));
+                    if (set != null) {
+                        set.add(v);
+                    }
+                }
+                vals.endPositionEntry();
+            }
+            op.addInput(new Page(keys.build(), vals.build()));
         }
     }
 

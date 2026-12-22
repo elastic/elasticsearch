@@ -85,6 +85,14 @@ public abstract class EscfColumnCursor {
         return row;
     }
 
+    /**
+     * Whether the cursor has no row left to visit: the column has no rows, or a move returned {@code false} because the cursor went
+     * past the last one.
+     */
+    public final boolean endReached() {
+        return column.docCount == 0 || row >= column.docCount;
+    }
+
     /** Moves to the next row, present or absent, and returns whether there is one. */
     public final boolean next() {
         return moveTo(row + 1);

@@ -38,6 +38,7 @@ import org.elasticsearch.index.store.LuceneFilesExtensions;
 import org.elasticsearch.index.store.NoHardLinksDirectory;
 import org.elasticsearch.index.store.PluggableDirectoryMetricsHolder;
 import org.elasticsearch.index.store.SelfAccountingIndexInput;
+import org.elasticsearch.index.store.Store;
 import org.elasticsearch.index.store.StoreMetrics;
 import org.elasticsearch.index.store.StoreMetricsIndexInput;
 import org.elasticsearch.logging.LogManager;
@@ -270,10 +271,11 @@ public class IndexDirectory extends ByteSizeDirectory implements NoHardLinksDire
                     if (preferLocal) {
                         return super.openInput(name, context);
                     }
-                    // Index inputs opened with READONCE IO context are expected to be read and closed within the same thread
+                    // Index inputs opened with `READONCE` context are expected to be read and closed within the same thread
                     // (see https://github.com/apache/lucene/pull/13535). This is not the case for ReopeningIndexInput that can be closed
-                    // by the uploading thread.
-                    var ctx = context == IOContext.READONCE ? IOContext.DEFAULT : context;
+                    // by the uploading thread. A plain `DEFAULT` context would mmap the file in a shared arena, whose `close` is
+                    // a handshake with every live JVM thread, but the `ReadOnceAnyThread` hint makes us read the file through NIO instead.
+                    var ctx = context == IOContext.READONCE ? IOContext.DEFAULT.withHints(Store.ReadOnceAnyThread.INSTANCE) : context;
                     return new ReopeningIndexInput(name, context, super.openInput(name, ctx), localFile);
                 } finally {
                     localFile.decRef();

@@ -370,6 +370,12 @@ public class FsDirectoryFactory implements IndexStorePlugin.DirectoryFactory {
                 return false;
             }
 
+            if (ioContext.hints().contains(Store.ReadOnceAnyThread.INSTANCE)) {
+                // returns `false` so that we do not use memory map (`MMapDirectory`) to open the input that is desperately inefficient,
+                // but use NIO (`NIOFSDirectory`) instead
+                return false;
+            }
+
             final LuceneFilesExtensions extension = LuceneFilesExtensions.fromExtension(getExtension(name));
             if (extension == null || extension.shouldMmap() == false || avoidDelegateForFdtTempFiles(name, extension)) {
                 // Other files are either less performance-sensitive (e.g. stored field index, norms metadata)

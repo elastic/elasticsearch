@@ -33,7 +33,7 @@ import java.util.Set;
  * field is a typed column. Mapped fields whose type ES|QL cannot yet extract surface as {@code unsupported}
  * (same UX as {@code FROM}). Sequence and sample queries (unnested to one row per event) prepend the
  * synthetics {@code _sequence} (long, which match), {@code _sequence_stage} (integer, stage index within the
- * match) and {@code join_keys} (multivalued keyword, from the response's matched keys). {@code STATS ... BY
+ * match) and {@code _join_keys} (multivalued keyword, from the response's matched keys). {@code STATS ... BY
  * _sequence} reconstructs a match. The result mode is a shallow parse of the query string; no per-stage
  * analysis is required.
  *
@@ -45,7 +45,7 @@ import java.util.Set;
  * {@code LOAD} adds a keyword column fetched from {@code _source} via the fields API. Field references inside the
  * EQL query string itself are the EQL engine's concern (its {@code ?field} optional syntax), not this mechanism.
  *
- * <p>In a sequence or sample query, a mapped field literally named {@code _sequence}/{@code _sequence_stage}/{@code join_keys} is shadowed
+ * <p>In a sequence or sample query, a mapped field literally named {@code _sequence}/{@code _sequence_stage}/{@code _join_keys} is shadowed
  * by the synthetic column of the same name: analysis drops it from the output, with a warning, so the output schema never carries two
  * columns of the same name. The same rule covers declared {@code METADATA} names in any mode, but only as a guard: field caps flags
  * {@code _index}, {@code _id} and {@code _source} as metadata even for a runtime field, and {@code IndexResolver} drops metadata fields.
@@ -67,7 +67,7 @@ public class EqlRelation extends LeafPlan implements ExecutesOn.Coordinator {
 
     public static final String SEQUENCE_COLUMN = "_sequence";
     public static final String SEQUENCE_STAGE_COLUMN = "_sequence_stage";
-    public static final String JOIN_KEYS_COLUMN = "join_keys";
+    public static final String JOIN_KEYS_COLUMN = "_join_keys";
 
     /**
      * The set of column types the converter can materialize from the EQL fields API. The analyzer ({@code ResolveEqlRelation}) gates
@@ -89,7 +89,7 @@ public class EqlRelation extends LeafPlan implements ExecutesOn.Coordinator {
 
     /**
      * The synthetic columns a sequence/sample result prepends, in schema order: {@code _sequence} (long, which
-     * match a row belongs to), {@code _sequence_stage} (integer, stage index) and {@code join_keys} (keyword,
+     * match a row belongs to), {@code _sequence_stage} (integer, stage index) and {@code _join_keys} (keyword,
      * the match's join keys). Empty for {@link Mode#EVENT}. This is the single definition of the synthetic
      * schema — {@code EqlPageConverter} dispatches on the same name constants, so the two cannot drift.
      */

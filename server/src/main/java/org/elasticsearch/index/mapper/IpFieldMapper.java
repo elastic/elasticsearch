@@ -40,6 +40,7 @@ import org.elasticsearch.core.Tuple;
 import org.elasticsearch.escf.EscfColumn;
 import org.elasticsearch.escf.EscfColumnBuilder;
 import org.elasticsearch.escf.EscfColumnBuilder.CollisionPolicy;
+import org.elasticsearch.escf.EscfColumnCursor;
 import org.elasticsearch.escf.EscfColumnData;
 import org.elasticsearch.escf.EscfColumnKind;
 import org.elasticsearch.escf.EscfColumnTransforms;
@@ -915,14 +916,6 @@ public class IpFieldMapper extends FieldMapper {
     }
 
     @Override
-    public void recordEmptyArrayInOrder(LuceneDocument doc) {
-        // Like a dropped null element, an empty array leaves nothing for the field; see ColumnarNullPolicy.
-        if (ColumnarNullPolicy.dropsNulls(indexSettings) == false) {
-            super.recordEmptyArrayInOrder(doc);
-        }
-    }
-
-    @Override
     protected String contentType() {
         return fieldType().typeName();
     }
@@ -1032,6 +1025,8 @@ public class IpFieldMapper extends FieldMapper {
             // True when the current doc has at least one non-null slot; gates binary dv blob emission.
             boolean hasNonNull = false;
             final boolean dropsNulls = ColumnarNullPolicy.dropsNulls(indexSettings);
+            // Follows the value cursor to each null, to tell a bare null from one inside the field's array.
+            final EscfColumnCursor columnCursor = columnar == false && dropsNulls == false ? source.cursor() : null;
 
             while (true) {
                 final int nextDoc = cursor.nextDoc();
@@ -1077,11 +1072,14 @@ public class IpFieldMapper extends FieldMapper {
                         if (points != null) {
                             points.setString(currentDoc, nullValueEncoded);
                         }
-                    } else if (columnar == false && dropsNulls == false && source.isNull(currentDoc) == false) {
-                        pos = appendSlot(payload, docBlob, pos, null);
-                        docSlotCount++;
-                        // hasNonNull stays false: null slots do not produce a binary dv blob.
-                    }
+                    } else if (columnar == false
+                        && dropsNulls == false
+                        && columnCursor.advanceTo(currentDoc)
+                        && columnCursor.isNull() == false) {
+                            pos = appendSlot(payload, docBlob, pos, null);
+                            docSlotCount++;
+                            // hasNonNull stays false: null slots do not produce a binary dv blob.
+                        }
                     continue;
                 }
 

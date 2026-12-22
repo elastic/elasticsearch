@@ -1,7 +1,7 @@
 {
   "security.get_user": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-security-get-user",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-security-get-user",
       "description": "Get users"
     },
     "stability": "stable",

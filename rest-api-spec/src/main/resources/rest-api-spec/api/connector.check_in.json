@@ -1,7 +1,7 @@
 {
   "connector.check_in": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-connector-check-in",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-connector-check-in",
       "description": "Check in a connector"
     },
     "stability": "experimental",

@@ -37,7 +37,7 @@ public class DependenciesReportPlugin implements Plugin<Project> {
 
     @Override
     public void apply(Project project) {
-        Configuration dependencyInfos = project.getConfigurations().create(DEPENDENCY_INFOS_CONFIGURATION, config -> {
+        var dependencyInfos = project.getConfigurations().create(DEPENDENCY_INFOS_CONFIGURATION, config -> {
             config.attributes(attributes -> {
                 attributes.attribute(Category.CATEGORY_ATTRIBUTE, project.getObjects().named(Category.class, Category.DOCUMENTATION));
                 attributes.attribute(
@@ -55,7 +55,7 @@ public class DependenciesReportPlugin implements Plugin<Project> {
         }
 
         // only csv artifacts: some projects expose directories under compatible attributes
-        ArtifactCollection artifacts = dependencyInfos.getIncoming().artifactView(view -> {
+        var artifacts = dependencyInfos.getIncoming().artifactView(view -> {
             view.setLenient(true);
             view.attributes(a -> a.attribute(ArtifactTypeDefinition.ARTIFACT_TYPE_ATTRIBUTE, "csv"));
         }).getArtifacts();
@@ -75,7 +75,7 @@ public class DependenciesReportPlugin implements Plugin<Project> {
     }
 
     private static String messageOf(Throwable failure) {
-        Throwable source = failure.getCause() != null ? failure.getCause() : failure;
+        var source = failure.getCause() != null ? failure.getCause() : failure;
         return String.valueOf(source.getMessage());
     }
 

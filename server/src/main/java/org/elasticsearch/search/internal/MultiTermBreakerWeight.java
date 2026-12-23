@@ -18,10 +18,12 @@ import org.apache.lucene.search.Explanation;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.Matches;
 import org.apache.lucene.search.MultiTermQuery;
+import org.apache.lucene.search.PrefixQuery;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.QueryVisitor;
 import org.apache.lucene.search.Scorer;
 import org.apache.lucene.search.ScorerSupplier;
+import org.apache.lucene.search.TermRangeQuery;
 import org.apache.lucene.search.Weight;
 import org.apache.lucene.util.automaton.ByteRunAutomaton;
 import org.elasticsearch.core.Nullable;
@@ -35,8 +37,8 @@ import java.util.function.Supplier;
  * execution RAM Lucene's shared multi-term constant-score rewrite (a {@code MultiTermQuery}, or the
  * package-private {@code MultiTermQueryConstantScoreWrapper}/{@code MultiTermQueryConstantScoreBlendedWrapper}
  * it rewrites into) allocates, sized via {@link TermsQueryCostEstimator#executionBytesForLeaf} and
- * released by {@link ContextIndexSearcher#searchLeaf}. Leaves that Lucene runs as a plain disjunction
- * instead of materialising a result set are not charged; see {@link #skipsDocIdSet}. For an
+ * released by {@link ContextIndexSearcher#searchLeaf}. Leaves that Lucene runs as a plain disjunction are not charged
+ * when that can be checked without scanning the term dictionary; see {@link #skipsDocIdSet}. For an
  * {@link org.apache.lucene.search.IndexOrDocValuesQuery} the charge applies only on the path Lucene routes
  * to the multi-term index branch (otherwise doc values run and allocate no result set). Charges go through
  * {@link ContextIndexSearcher#chargeLeaf} rather than a cached accounting reference, so this survives a
@@ -51,15 +53,27 @@ final class MultiTermBreakerWeight extends Weight {
 
     private final ContextIndexSearcher searcher;
     private final Weight in;
+    /**
+     * The query {@link #skipsDocIdSet} walks, or {@code null} when there is none to walk. It is null when the query matches no
+     * terms, or when the term count is unknown and the matches can be spread over the term dictionary, such as wildcard and regexp.
+     * Walking those could scan the whole dictionary right before Lucene does.
+     */
     @Nullable
-    private final MultiTermQuery multiTermQuery;
+    private final MultiTermQuery walkableQuery;
+    /**
+     * Whether the query reported no terms to a visitor, which a multi-term query does only when it matches none, such as an empty
+     * range compiled to an empty automaton.
+     */
+    private final boolean matchesNoTerms;
     private final boolean indexOrDocValues;
 
     MultiTermBreakerWeight(ContextIndexSearcher searcher, Weight in, Query costlyQuery, boolean indexOrDocValues) {
         super(in.getQuery());
         this.searcher = searcher;
         this.in = in;
-        this.multiTermQuery = unwrapMultiTermQuery(costlyQuery);
+        final MultiTermQuery query = unwrapMultiTermQuery(costlyQuery);
+        this.matchesNoTerms = query == null;
+        this.walkableQuery = query != null && (query.getTermsCount() >= 0 || hasAdjacentMatches(query)) ? query : null;
         this.indexOrDocValues = indexOrDocValues;
     }
 
@@ -102,26 +116,36 @@ final class MultiTermBreakerWeight extends Weight {
         searcher.chargeLeaf(context, charge, BREAKER_LABEL);
     }
 
+    /** Mirrors Lucene's check for running the leaf as a plain disjunction, repeating Lucene's term walk. */
     private boolean skipsDocIdSet(LeafReaderContext context) throws IOException {
-        if (multiTermQuery == null || multiTermQuery.getTermsCount() < 0) {
+        if (matchesNoTerms) {
+            return true;
+        }
+        if (walkableQuery == null) {
             return false;
         }
         final int threshold = Math.min(BOOLEAN_REWRITE_TERM_COUNT_THRESHOLD, IndexSearcher.getMaxClauseCount());
-        if (multiTermQuery.getTermsCount() <= threshold) {
+        final long termsCount = walkableQuery.getTermsCount();
+        if (termsCount >= 0 && termsCount <= threshold) {
             return true;
         }
-        final Terms terms = context.reader().terms(multiTermQuery.getField());
+        final Terms terms = context.reader().terms(walkableQuery.getField());
         if (terms == null) {
             return true;
         }
         final int fieldDocCount = terms.getDocCount();
-        final TermsEnum termsEnum = multiTermQuery.getTermsEnum(terms);
+        final TermsEnum termsEnum = walkableQuery.getTermsEnum(terms);
         for (int i = 0; i < threshold; i++) {
             if (termsEnum.next() == null || termsEnum.docFreq() == fieldDocCount) {
                 return true;
             }
         }
         return termsEnum.next() == null;
+    }
+
+    /** Whether a query's matching terms sit next to each other in the term dictionary, so walking them costs a seek plus a few terms. */
+    private static boolean hasAdjacentMatches(MultiTermQuery query) {
+        return query instanceof PrefixQuery || query instanceof TermRangeQuery;
     }
 
     @Nullable

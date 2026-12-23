@@ -219,6 +219,36 @@ public class ES818BinaryQuantizedVectorsFormatTests extends BaseFlatQuantizedKnn
         }
     }
 
+    /** Iterators from the same sparse quantized values must not share a position. */
+    public void testSparseQuantizedVectorIteratorsAreIndependent() throws IOException {
+        try (Directory dir = newDirectory(); IndexWriter w = new IndexWriter(dir, newIndexWriterConfig())) {
+            for (int i = 0; i < 100; i++) {
+                Document doc = new Document();
+                if (i % 3 == 0) {
+                    doc.add(new KnnFloatVectorField("field", randomVector(64), VectorSimilarityFunction.EUCLIDEAN));
+                }
+                w.addDocument(doc);
+            }
+            w.forceMerge(1);
+            try (IndexReader reader = DirectoryReader.open(w)) {
+                FloatVectorValues floatValues = getOnlyLeafReader(reader).getFloatVectorValues("field");
+                BinarizedByteVectorValues values = ((ES818BinaryQuantizedVectorsReader.BinarizedVectorValues) floatValues)
+                    .getQuantizedVectorValues();
+                KnnVectorValues.DocIndexIterator first = values.iterator();
+                first.nextDoc();
+                int firstDoc = first.nextDoc();
+
+                KnnVectorValues.DocIndexIterator second = values.iterator();
+                for (int ord = 0; ord < values.size(); ord++) {
+                    assertEquals(values.ordToDoc(ord), second.nextDoc());
+                    assertEquals(ord, second.index());
+                }
+                assertEquals(NO_MORE_DOCS, second.nextDoc());
+                assertEquals(firstDoc, first.docID());
+            }
+        }
+    }
+
     static void assertQuantizationResultEquals(
         OptimizedScalarQuantizer.QuantizationResult expected,
         OptimizedScalarQuantizer.QuantizationResult obj

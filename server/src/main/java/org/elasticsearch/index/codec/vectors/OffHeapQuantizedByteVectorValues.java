@@ -21,7 +21,6 @@
 package org.elasticsearch.index.codec.vectors;
 
 import org.apache.lucene.codecs.hnsw.FlatVectorsScorer;
-import org.apache.lucene.codecs.lucene90.IndexedDISI;
 import org.apache.lucene.codecs.lucene95.OrdToDocDISIReaderConfiguration;
 import org.apache.lucene.index.VectorSimilarityFunction;
 import org.apache.lucene.search.VectorScorer;
@@ -258,8 +257,7 @@ public abstract class OffHeapQuantizedByteVectorValues extends LegacyQuantizedBy
 
     private static class SparseOffHeapVectorValues extends OffHeapQuantizedByteVectorValues {
         private final DirectMonotonicReader ordToDoc;
-        private final IndexedDISI disi;
-        // dataIn was used to init a new IndexedDIS for #randomAccess()
+        // used to create a new IndexedDISI for each #iterator()
         private final IndexInput dataIn;
         private final OrdToDocDISIReaderConfiguration configuration;
 
@@ -278,12 +276,11 @@ public abstract class OffHeapQuantizedByteVectorValues extends LegacyQuantizedBy
             this.configuration = configuration;
             this.dataIn = dataIn;
             this.ordToDoc = configuration.getDirectMonotonicReader(dataIn);
-            this.disi = configuration.getIndexedDISI(dataIn);
         }
 
         @Override
         public DocIndexIterator iterator() {
-            return IndexedDISI.asDocIndexIterator(disi);
+            return VectorScoringUtils.newSparseIterator(configuration, dataIn);
         }
 
         @Override

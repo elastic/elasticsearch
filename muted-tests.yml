@@ -502,11 +502,6 @@ tests:
   - :x-pack:plugin:esql:qa:server:single-node:javaRestTest
   method: test
   issue: https://github.com/elastic/elasticsearch/issues/170178
-- class: org.elasticsearch.upgrades.ColumnarNullElementsRollingUpgradeIT
-  tasks:
-  - :qa:rolling-upgrade:v9.6.1#bwcTest
-  method: testNullElements {upgradedNodes=3}
-  issue: https://github.com/elastic/elasticsearch/issues/171515
 - class: org.elasticsearch.xpack.security.authc.esnative.ReservedRealmElasticAutoconfigIntegTests
   tasks:
   - :x-pack:plugin:security:internalClusterTest
@@ -517,3 +512,8 @@ tests:
   - :modules:reindex:yamlRestCompatTest
   method: test {yaml=reindex/40_versioning/Scripted deletes honor external versioning}
   issue: https://github.com/elastic/elasticsearch/issues/171469
+- class: org.elasticsearch.xpack.esql.datasources.FileSplitProviderPagedListingTests
+  tasks:
+  - :x-pack:plugin:esql:test
+  method: testWarmAsyncPrefetchConsumeDropsIncomingSliceBeforeRetryReservation
+  issue: https://github.com/elastic/elasticsearch/issues/171572

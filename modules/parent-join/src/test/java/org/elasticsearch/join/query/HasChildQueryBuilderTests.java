@@ -76,16 +76,14 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.IntStream;
 
 import static org.elasticsearch.join.query.JoinQueryBuilders.hasChildQuery;
 import static org.elasticsearch.xcontent.XContentFactory.jsonBuilder;
-import static org.hamcrest.CoreMatchers.both;
 import static org.hamcrest.CoreMatchers.containsString;
 import static org.hamcrest.CoreMatchers.equalTo;
 import static org.hamcrest.CoreMatchers.instanceOf;
 import static org.hamcrest.CoreMatchers.notNullValue;
-import static org.hamcrest.Matchers.greaterThanOrEqualTo;
-import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -428,6 +426,32 @@ public class HasChildQueryBuilderTests extends AbstractQueryTestCase<HasChildQue
         });
     }
 
+    public void testRewriteReleasesUnreachedBlocks() throws IOException {
+        // four blocks, of which the inner query reaches three, so the chunk charged on the third block also covers the fourth
+        int parents = 4 * 4096;
+        withParentsAndChildren(parents, searcher -> {
+            // join values sort as bytes, so a parent's block follows from its rank
+            List<String> byRank = IntStream.range(0, parents).mapToObj(p -> "p" + p).sorted().toList();
+            IdsQueryBuilder threeBlocks = new IdsQueryBuilder();
+            for (int rank : new int[] { 0, 4096, 8192 }) {
+                threeBlocks.addIds("c" + byRank.get(rank).substring(1));
+            }
+            ScoreMode scoreMode = randomValueOtherThan(ScoreMode.None, () -> randomFrom(ScoreMode.values()));
+            QueryBuilder query = hasChildQuery(CHILD_DOC, threeBlocks, scoreMode);
+            long chargedBytes = assertRewriteChargesJoin(searcher, query, HasChildQueryBuilder.BREAKER_LABEL, false);
+            // room for what the rewrite keeps charged, but not for the block charged ahead and released after
+            CircuitBreaker justKept = createCircuitBreakerService(chargedBytes + "b");
+            SearchExecutionContext justKeptContext = new SearchExecutionContext(createSearchExecutionContext(searcher), justKept);
+            CircuitBreakingException e = expectThrows(
+                CircuitBreakingException.class,
+                () -> searcher.rewrite(query.toQuery(justKeptContext))
+            );
+            assertThat(e.getMessage(), containsString("data for [" + HasChildQueryBuilder.BREAKER_LABEL + "]"));
+            justKeptContext.releaseQueryConstructionMemory();
+            assertThat(justKept.getUsed(), equalTo(0L));
+        });
+    }
+
     public void testRewriteDoesNotChargeSearchesOfInnerQueryRewrite() throws IOException {
         int parents = randomIntBetween(4097, 20_000);
         withParentsAndChildren(parents, searcher -> {
@@ -482,7 +506,8 @@ public class HasChildQueryBuilderTests extends AbstractQueryTestCase<HasChildQue
             scoreMode,
             context.getForField(context.getFieldType(joinField), MappedFieldType.FielddataOperation.SEARCH),
             context.getSearchSimilarity(),
-            bytes -> context.addCircuitBreakerMemory(bytes, HasChildQueryBuilder.BREAKER_LABEL)
+            context,
+            HasChildQueryBuilder.BREAKER_LABEL
         );
     }
 
@@ -526,7 +551,7 @@ public class HasChildQueryBuilderTests extends AbstractQueryTestCase<HasChildQue
         }
     }
 
-    static void assertRewriteChargesJoin(IndexSearcher searcher, QueryBuilder queryBuilder, String label, boolean exact)
+    static long assertRewriteChargesJoin(IndexSearcher searcher, QueryBuilder queryBuilder, String label, boolean peakIsKept)
         throws IOException {
         CircuitBreaker breaker = createCircuitBreakerService("100mb");
         SearchExecutionContext context = new SearchExecutionContext(createSearchExecutionContext(searcher), breaker);
@@ -535,16 +560,26 @@ public class HasChildQueryBuilderTests extends AbstractQueryTestCase<HasChildQue
         Query join = searcher.rewrite(query);
         long joinBytes = breaker.getUsed() - queryBytes;
         long kept = joinArrayBytes(join);
-        // exact when the inner query reaches one block or all of them, otherwise charged ahead in chunks, which stay within 2x since
-        // after the first block a chunk is never larger than the blocks charged before it
-        assertThat(joinBytes, exact ? equalTo(kept) : both(greaterThanOrEqualTo(kept)).and(lessThanOrEqualTo(2 * kept)));
+        // the blocks charged ahead that the join never reached are released once it is done collecting
+        assertThat(joinBytes, equalTo(kept));
         // as QueryRescorer#explain does for every hit
         assertSame(join, searcher.rewrite(query));
         assertThat(breaker.getUsed() - queryBytes, equalTo(joinBytes));
         context.releaseQueryConstructionMemory();
         assertThat(breaker.getUsed(), equalTo(0L));
 
-        // one byte less room trips the rewrite
+        // the peak is what the join keeps when the inner query reaches one block or every block. Otherwise the blocks charged ahead in
+        // chunks while the join collects stay within 2x, since after the first block a chunk is never larger than the blocks charged
+        // before it
+        long peakBytes = peakIsKept ? joinBytes : 2 * joinBytes;
+        CircuitBreaker roomy = createCircuitBreakerService((queryBytes + peakBytes) + "b");
+        SearchExecutionContext roomyContext = new SearchExecutionContext(createSearchExecutionContext(searcher), roomy);
+        searcher.rewrite(queryBuilder.toQuery(roomyContext));
+        assertThat(roomy.getUsed(), equalTo(queryBytes + joinBytes));
+        roomyContext.releaseQueryConstructionMemory();
+        assertThat(roomy.getUsed(), equalTo(0L));
+
+        // one byte less room than the join keeps trips the rewrite
         CircuitBreaker tight = createCircuitBreakerService((queryBytes + joinBytes - 1) + "b");
         SearchExecutionContext tightContext = new SearchExecutionContext(createSearchExecutionContext(searcher), tight);
         Query tightQuery = queryBuilder.toQuery(tightContext);
@@ -552,6 +587,7 @@ public class HasChildQueryBuilderTests extends AbstractQueryTestCase<HasChildQue
         assertThat(e.getMessage(), containsString("data for [" + label + "]"));
         tightContext.releaseQueryConstructionMemory();
         assertThat(tight.getUsed(), equalTo(0L));
+        return queryBytes + joinBytes;
     }
 
     private static long joinArrayBytes(Query join) {

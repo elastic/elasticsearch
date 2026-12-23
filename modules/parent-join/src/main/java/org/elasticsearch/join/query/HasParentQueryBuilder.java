@@ -198,7 +198,8 @@ public class HasParentQueryBuilder extends LeafQueryBuilder<HasParentQueryBuilde
             score ? ScoreMode.Max : ScoreMode.None,
             fieldData,
             context.getSearchSimilarity(),
-            bytes -> context.addCircuitBreakerMemory(bytes, BREAKER_LABEL)
+            context,
+            BREAKER_LABEL
         );
     }
 

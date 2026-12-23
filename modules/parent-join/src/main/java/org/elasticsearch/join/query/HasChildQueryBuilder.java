@@ -378,7 +378,8 @@ public class HasChildQueryBuilder extends LeafQueryBuilder<HasChildQueryBuilder>
             scoreMode,
             fieldData,
             context.getSearchSimilarity(),
-            bytes -> context.addCircuitBreakerMemory(bytes, BREAKER_LABEL)
+            context,
+            BREAKER_LABEL
         );
     }
 
@@ -408,13 +409,15 @@ public class HasChildQueryBuilder extends LeafQueryBuilder<HasChildQueryBuilder>
         private final ScoreMode scoreMode;
         private final SortedSetOrdinalsIndexFieldData fieldDataJoin;
         private final Similarity similarity;
-        private final LongConsumer chargeJoin;
+        private final SearchExecutionContext context;
+        private final String breakerLabel;
         // reused when rewritten again on the same reader, as QueryRescorer#explain does for every hit
         private Object joinReaderId;
         private Query join;
 
         /**
-         * @param chargeJoin charges the request breaker for the memory the join keeps until the request ends
+         * @param context the context whose request breaker is charged for the memory the join keeps until the request ends
+         * @param breakerLabel the label the join is charged under, and released under when it was charged ahead
          */
         LateParsingQuery(
             Query toQuery,
@@ -425,7 +428,8 @@ public class HasChildQueryBuilder extends LeafQueryBuilder<HasChildQueryBuilder>
             ScoreMode scoreMode,
             SortedSetOrdinalsIndexFieldData fieldData,
             Similarity similarity,
-            LongConsumer chargeJoin
+            SearchExecutionContext context,
+            String breakerLabel
         ) {
             this.toQuery = toQuery;
             this.innerQuery = innerQuery;
@@ -435,7 +439,8 @@ public class HasChildQueryBuilder extends LeafQueryBuilder<HasChildQueryBuilder>
             this.scoreMode = scoreMode;
             this.fieldDataJoin = fieldData;
             this.similarity = similarity;
-            this.chargeJoin = chargeJoin;
+            this.context = context;
+            this.breakerLabel = breakerLabel;
         }
 
         @Override
@@ -473,6 +478,10 @@ public class HasChildQueryBuilder extends LeafQueryBuilder<HasChildQueryBuilder>
                         minChildren,
                         maxChildren
                     );
+                    if (indexSearcher instanceof BlockChargingSearcher blockChargingSearcher) {
+                        // the join is done collecting, so it never allocates the blocks charged ahead that it did not reach
+                        context.releaseQueryConstructionMemory(blockChargingSearcher.unreachedChargedBytes(), breakerLabel);
+                    }
                 }
                 joinReaderId = readerId;
                 return join;
@@ -524,15 +533,23 @@ public class HasChildQueryBuilder extends LeafQueryBuilder<HasChildQueryBuilder>
             // TODO: these sizes match Lucene 10.5 and must follow its collector on an upgrade. testRewriteChargesJoinMemory checks them
             // exactly, so it fails when they no longer match.
             long blockPointers = arrayBytes(blocks, RamUsageEstimator.NUM_BYTES_OBJECT_REF);
-            chargeJoin.accept(
-                arrayBytes(LongBitSet.bits2words(valueCount), Long.BYTES) + (scores ? blockPointers : 0) + (counts ? blockPointers : 0)
+            context.addCircuitBreakerMemory(
+                arrayBytes(LongBitSet.bits2words(valueCount), Long.BYTES) + (scores ? blockPointers : 0) + (counts ? blockPointers : 0),
+                breakerLabel
             );
             long blockBytes = (scores ? arrayBytes(JOIN_BLOCK_SIZE, Float.BYTES) : 0) + (counts
                 ? arrayBytes(JOIN_BLOCK_SIZE, Integer.BYTES)
                 : 0);
             return blockBytes == 0
                 ? new IndexSearcher(reader)
-                : new BlockChargingSearcher(reader, joinField, ordinalMap, blocks, blockBytes, chargeJoin);
+                : new BlockChargingSearcher(
+                    reader,
+                    joinField,
+                    ordinalMap,
+                    blocks,
+                    blockBytes,
+                    bytes -> context.addCircuitBreakerMemory(bytes, breakerLabel)
+                );
         }
 
         private static long arrayBytes(long length, int elementBytes) {
@@ -591,9 +608,9 @@ public class HasChildQueryBuilder extends LeafQueryBuilder<HasChildQueryBuilder>
 
     /**
      * Runs the inner query of a join that keeps scores or counts, and charges a block of them before Lucene's collector can allocate it,
-     * which is when the collector first reaches a join value of the block. Until every block is charged, it reads the join value of each
+     * which is when the collector first reaches a join value of the block. Until every block is reached, it reads the join value of each
      * collected document as the collector does. Blocks are charged ahead in chunks that grow to {@link #MAX_CHUNK_BLOCKS}, to keep
-     * breaker calls few.
+     * breaker calls few, and those that the join never reaches are released once it is done collecting.
      */
     private static final class BlockChargingSearcher extends IndexSearcher {
         private static final int MAX_CHUNK_BLOCKS = 64;
@@ -605,8 +622,8 @@ public class HasChildQueryBuilder extends LeafQueryBuilder<HasChildQueryBuilder>
         private final LongConsumer charge;
         // not shared across threads, since the searcher has no executor and searches one leaf at a time
         private final FixedBitSet reachedBlocks;
+        private int reachedBlockCount;
         private int chargedBlocks;
-        private int unusedChargedBlocks;
 
         BlockChargingSearcher(
             IndexReader reader,
@@ -628,8 +645,8 @@ public class HasChildQueryBuilder extends LeafQueryBuilder<HasChildQueryBuilder>
         @Override
         protected void searchLeaf(LeafReaderContext ctx, int minDocId, int maxDocId, Weight weight, Collector collector)
             throws IOException {
-            if (chargedBlocks == blocks) {
-                // every block is charged, so there is nothing left to track
+            if (reachedBlockCount == blocks) {
+                // every block is reached and charged, so there is nothing left to track
                 super.searchLeaf(ctx, minDocId, maxDocId, weight, collector);
                 return;
             }
@@ -647,10 +664,10 @@ public class HasChildQueryBuilder extends LeafQueryBuilder<HasChildQueryBuilder>
 
                         @Override
                         public void collect(int doc) throws IOException {
-                            if (chargedBlocks < blocks && joinValues.advanceExact(doc)) {
+                            if (reachedBlockCount < blocks && joinValues.advanceExact(doc)) {
                                 int block = (int) (globalOrds.get(joinValues.ordValue()) / LateParsingQuery.JOIN_BLOCK_SIZE);
                                 if (reachedBlocks.getAndSet(block) == false) {
-                                    chargeBlock();
+                                    reachBlock();
                                 }
                             }
                             leafCollector.collect(doc);
@@ -670,14 +687,20 @@ public class HasChildQueryBuilder extends LeafQueryBuilder<HasChildQueryBuilder>
             });
         }
 
-        private void chargeBlock() {
-            if (unusedChargedBlocks == 0) {
+        private void reachBlock() {
+            if (reachedBlockCount == chargedBlocks) {
                 int chunk = Math.min(Math.clamp(chargedBlocks, 1, MAX_CHUNK_BLOCKS), blocks - chargedBlocks);
                 charge.accept(chunk * blockBytes);
                 chargedBlocks += chunk;
-                unusedChargedBlocks = chunk;
             }
-            unusedChargedBlocks--;
+            reachedBlockCount++;
+        }
+
+        /**
+         * The bytes charged ahead for blocks that no collected document has reached yet.
+         */
+        long unreachedChargedBytes() {
+            return (chargedBlocks - reachedBlockCount) * blockBytes;
         }
     }
 

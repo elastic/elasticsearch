@@ -337,12 +337,12 @@ public class EsqlStreamCancelIT extends AbstractPausableIntegTestCase {
     public void testDeleteEndpointStopsARunningStreamAndDeletesIt() throws Exception {
         RunningStream stream = startRunningStream(null);
         StreamId streamId = stream.streamId();
-        String otherNode = randomFrom(
-            Arrays.stream(internalCluster().getNodeNames())
-                .filter(name -> nodeId(name).equals(streamId.taskId().getNodeId()) == false)
-                .toList()
-        );
-        try (RestClient restClient = createRestClient(otherNode)) {
+        // Another node than the one of the stream task if there is one, so that the delete is forwarded. The cluster may have one node.
+        List<String> otherNodes = Arrays.stream(internalCluster().getNodeNames())
+            .filter(name -> nodeId(name).equals(streamId.taskId().getNodeId()) == false)
+            .toList();
+        String node = otherNodes.isEmpty() ? internalCluster().getNodeNames()[0] : randomFrom(otherNodes);
+        try (RestClient restClient = createRestClient(node)) {
             PlainActionFuture<Response> deleted = new PlainActionFuture<>();
             restClient.performRequestAsync(new Request("DELETE", "/_query/stream/" + streamId.encoded()), new ResponseListener() {
                 @Override

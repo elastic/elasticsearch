@@ -414,4 +414,71 @@ public class HyperLogLogPlusPlusTests extends ESTestCase {
         }
         assertThat(breaker.getUsed(), equalTo(0L));
     }
+
+    /**
+     * The bias correction is an inverse-distance weighted average over the 6 raw-estimate table rows nearest to the raw
+     * estimate. Each bias value must be weighted by the distance of its own raw-estimate row. This state (p=14, 399 registers
+     * at run length 2, the rest at 1) has a raw estimate of ~23925.33, whose 6 nearest rows are 45..50; 45 is not a multiple
+     * of 6, which is the case where weights and bias values used to be paired with the wrong rows.
+     */
+    public void testBiasCorrectionUsesNearestNeighbourWeights() {
+        assertBiasCorrection(
+            14,
+            399,
+            2,
+            1,
+            new double[] { 23020.5606, 23319.7394, 23620.4014, 23925.2728, 24226.9224, 24535.581 },
+            new double[] { 4588.5606, 4477.7394, 4369.4014, 4264.2728, 4155.9224, 4055.581 }
+        );
+    }
+
+    /**
+     * Same as {@link #testBiasCorrectionUsesNearestNeighbourWeights} but for a raw estimate (~81033.69) close to the end
+     * of the p=14 table, where the neighbour search runs off the end of the table and uses the last 6 rows (195..200).
+     */
+    public void testBiasCorrectionAtEndOfTable() {
+        assertBiasCorrection(
+            14,
+            13654,
+            3,
+            2,
+            new double[] { 79825.725, 80238.701, 80646.891, 81035.6436, 81460.0448, 81876.3884 },
+            new double[] {
+                -45.2749999999942,
+                -42.2989999999991,
+                -44.1089999999967,
+                -64.3564000000042,
+                -49.9551999999967,
+                -42.6116000000038 }
+        );
+    }
+
+    /**
+     * Sets the first {@code k} registers to {@code hiRunLen} and the others to {@code loRunLen} and checks the HLL estimate
+     * against {@code e - sum(w_i * bias_i) / sum(w_i)} with {@code w_i = 1 / |raw_i - e|} over the given 6 table rows.
+     */
+    private static void assertBiasCorrection(int p, int k, int hiRunLen, int loRunLen, double[] raw, double[] bias) {
+        final int m = 1 << p;
+        try (HyperLogLogPlusPlus counts = new HyperLogLogPlusPlus(p, BigArrays.NON_RECYCLING_INSTANCE, NoopCircuitBreaker.INSTANCE, 1)) {
+            counts.upgradeToHll(0);
+            double inverseSum = 0;
+            for (int register = 0; register < m; register++) {
+                final int runLen = register < k ? hiRunLen : loRunLen;
+                // index in the top p bits, then runLen - 1 zero bits followed by a one bit
+                final long hash = ((long) register << (64 - p)) | (1L << (64 - p - runLen));
+                assertEquals(runLen, AbstractHyperLogLog.runLen(hash, p));
+                counts.collect(0, hash);
+                inverseSum += 1. / (1L << runLen);
+            }
+            final double e = 0.7213 / (1 + 1.079 / m) * m * m / inverseSum;
+            double weightSum = 0;
+            double biasSum = 0;
+            for (int i = 0; i < raw.length; i++) {
+                final double w = 1.0 / Math.abs(raw[i] - e);
+                weightSum += w;
+                biasSum += w * bias[i];
+            }
+            assertEquals(Math.round(e - biasSum / weightSum), counts.cardinality(0));
+        }
+    }
 }

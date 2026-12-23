@@ -203,7 +203,7 @@ public final class MappedColumns {
 
             @Override
             public void skip(int count) {
-                final int to = Slicer.end(at, count, MappedColumns.this.count);
+                final int to = Slicer.checkedAdvance(at, count, MappedColumns.this.count);
                 for (Slicer<? extends LuceneColumn> columnSlicer : columnSlicers) {
                     columnSlicer.skip(count);
                 }
@@ -217,7 +217,7 @@ public final class MappedColumns {
             @Override
             public MappedColumns slice(int count) {
                 final int from = at;
-                final int to = Slicer.end(at, count, MappedColumns.this.count);
+                final int to = Slicer.checkedAdvance(at, count, MappedColumns.this.count);
                 final List<LuceneColumn> slicedColumns = new ArrayList<>(columnSlicers.size());
                 for (Slicer<? extends LuceneColumn> columnSlicer : columnSlicers) {
                     slicedColumns.add(columnSlicer.slice(count));

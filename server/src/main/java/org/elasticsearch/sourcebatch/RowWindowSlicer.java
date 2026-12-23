@@ -27,13 +27,13 @@ public abstract class RowWindowSlicer<T> implements Slicer<T> {
 
     @Override
     public final void skip(int count) {
-        at = Slicer.end(at, count, rowCount);
+        at = Slicer.checkedAdvance(at, count, rowCount);
     }
 
     @Override
     public final T slice(int count) {
         final int from = at;
-        at = Slicer.end(at, count, rowCount);
+        at = Slicer.checkedAdvance(at, count, rowCount);
         return doSlice(from, count);
     }
 

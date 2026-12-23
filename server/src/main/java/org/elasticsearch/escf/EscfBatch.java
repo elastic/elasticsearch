@@ -193,7 +193,7 @@ public final class EscfBatch implements SourceBatch {
         @Override
         public void skip(int count) {
             assertOpen();
-            at = Slicer.end(at, count, docCount);
+            at = Slicer.checkedAdvance(at, count, docCount);
             for (EscfColumnCursor column : rows) {
                 column.advanceTo(at);
             }
@@ -202,7 +202,7 @@ public final class EscfBatch implements SourceBatch {
         @Override
         public SourceBatch slice(int count) {
             assertOpen();
-            at = Slicer.end(at, count, docCount);
+            at = Slicer.checkedAdvance(at, count, docCount);
             final EscfColumn[] slicedColumns = new EscfColumn[columns.length];
             for (int c = 0; c < columns.length; c++) {
                 final EscfColumnCursor start = rows[c].copy();

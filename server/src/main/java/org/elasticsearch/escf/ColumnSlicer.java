@@ -31,7 +31,7 @@ abstract class ColumnSlicer<T> implements Slicer<T> {
 
     @Override
     public final void skip(int count) {
-        at = Slicer.end(at, count, column.docCount());
+        at = Slicer.checkedAdvance(at, count, column.docCount());
         rows.advanceTo(at);
     }
 

@@ -38,7 +38,7 @@ public interface Slicer<T> {
      * Checks that {@code count} more rows remain after the first {@code at} of {@code rowCount}, as {@link #skip} and {@link #slice}
      * require, and returns the row past them.
      */
-    static int end(int at, int count, int rowCount) {
+    static int checkedAdvance(int at, int count, int rowCount) {
         if (count < 0) {
             throw new IllegalArgumentException("cannot move a slicer back by [" + count + "] rows");
         }

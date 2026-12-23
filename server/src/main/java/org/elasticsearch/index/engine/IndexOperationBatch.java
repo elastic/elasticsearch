@@ -380,7 +380,7 @@ public final class IndexOperationBatch {
 
         @Override
         public void skip(int count) {
-            at = Slicer.end(at, count, docCount);
+            at = Slicer.checkedAdvance(at, count, docCount);
             if (source != null) {
                 source.skip(count);
             }
@@ -404,7 +404,7 @@ public final class IndexOperationBatch {
          */
         public IndexOperationBatch slice(int count, long subBatchStartTime) {
             final int from = at;
-            final int to = Slicer.end(from, count, docCount);
+            final int to = Slicer.checkedAdvance(from, count, docCount);
             if (count == 0) {
                 throw new IllegalArgumentException("empty slice at row [" + from + "]; a batch must contain at least one document");
             }

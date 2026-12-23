@@ -30,6 +30,7 @@ import java.util.List;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 /** Unit tests for {@link S3StorageProvider#listObjectsRangePage}. */
@@ -137,6 +138,21 @@ public class S3RangeListingTests extends ESTestCase {
             () -> page2Provider.listObjectsRangePage(DIR, "", true, "data/a", null, 10, "page2-tok")
         );
         assertFalse(page2Ex instanceof KeyRangeUnsupportedException);
+    }
+
+    public void testListObjectsRangePageReturnsEmptyWithoutListForEmptyOrReversedBounds() throws IOException {
+        S3Client client = mock(S3Client.class);
+        S3StorageProvider provider = S3StorageProvider.forTesting(client, null);
+
+        ListingPage equalBounds = provider.listObjectsRangePage(DIR, "p-", true, "data/p-1", "data/p-1", 10, null);
+        assertEquals(List.of(), equalBounds.entries());
+        assertNull(equalBounds.nextToken());
+
+        ListingPage reversedBounds = provider.listObjectsRangePage(DIR, "p-", true, "data/p-2", "data/p-1", 10, "tok-ignored");
+        assertEquals(List.of(), reversedBounds.entries());
+        assertNull(reversedBounds.nextToken());
+
+        verifyNoInteractions(client);
     }
 
     private static S3Object obj(String key) {

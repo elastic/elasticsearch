@@ -574,7 +574,10 @@ public class KeyRangeListingTests extends ESTestCase {
             3_000
         );
 
-        AtomicInteger rangePagesReturned = new AtomicInteger();
+        AtomicInteger probeCalls = new AtomicInteger();
+        AtomicLong warmReserved = new AtomicLong(-1L);
+        AtomicLong reservedAtFailure = new AtomicLong(-1L);
+        AtomicLong fallbackReserved = new AtomicLong();
         StorageProvider flakyRange = new DelegatingStorageProvider() {
             @Override
             protected StorageProvider delegate() {
@@ -591,8 +594,19 @@ public class KeyRangeListingTests extends ESTestCase {
                 int maxKeys,
                 @Nullable String token
             ) throws IOException {
-                if (token != null || rangePagesReturned.incrementAndGet() > 3) {
-                    throw new KeyRangeUnsupportedException("reject mid-fan-out");
+                if (maxKeys == 1) {
+                    probeCalls.incrementAndGet();
+                    return super.listObjectsRangePage(dir, namePrefix, recursive, startAfter, endInclusive, maxKeys, token);
+                }
+                long baseline = warmReserved.get();
+                if (baseline < 0L) {
+                    warmReserved.compareAndSet(-1L, fallbackReserved.get());
+                    return super.listObjectsRangePage(dir, namePrefix, recursive, startAfter, endInclusive, maxKeys, token);
+                }
+                long current = fallbackReserved.get();
+                if (current > baseline) {
+                    reservedAtFailure.compareAndSet(-1L, current);
+                    throw new KeyRangeUnsupportedException("reject mid-fan-out after drain reserved bytes");
                 }
                 return super.listObjectsRangePage(dir, namePrefix, recursive, startAfter, endInclusive, maxKeys, token);
             }
@@ -601,7 +615,6 @@ public class KeyRangeListingTests extends ESTestCase {
             public void close() {}
         };
 
-        AtomicLong fallbackReserved = new AtomicLong();
         CompletableFuture<FileList> future = new CompletableFuture<>();
         GlobExpander.expandAndCompactAsync(
             PATTERN,
@@ -623,6 +636,12 @@ public class KeyRangeListingTests extends ESTestCase {
             4
         );
         FileList parallelFallback = future.get(30, TimeUnit.SECONDS);
+        assertThat("expected maxKeys=1 probes to pass through before fan-out", probeCalls.get(), greaterThan(0));
+        assertThat(
+            "expected fan-out drain to reserve bytes before fallback triggered",
+            reservedAtFailure.get(),
+            greaterThan(warmReserved.get())
+        );
         assertEquals(serial.fileCount(), parallelFallback.fileCount());
         assertEquals(serialReserved.get(), fallbackReserved.get());
     }
@@ -838,6 +857,243 @@ public class KeyRangeListingTests extends ESTestCase {
                 assertThat("expected range calls at concurrency=" + concurrency, provider.rangeCalls(), greaterThan(0));
             }
         }
+    }
+
+    public void testProbesFollowEmptyPagesWithContinuationToken() throws Exception {
+        String pattern = "s3://bucket/mlhd/*";
+        StoragePath storagePath = StoragePath.of(pattern);
+        InMemoryRangeStorageProvider provider = new InMemoryRangeStorageProvider("s3", "bucket", 200);
+        for (int i = 0; i < 4_000; i++) {
+            provider.put(String.format(Locale.ROOT, "mlhd/%04x-%04x.parquet", i / 256, i), 32L);
+        }
+
+        FileList serial = GlobExpander.expandGlob(pattern, provider, List.of(), Map.of(), 1_000_000, 100, 1_000_000);
+
+        AtomicInteger pageCalls = new AtomicInteger();
+        AtomicInteger fanOutCalls = new AtomicInteger();
+        AtomicInteger probeSeq = new AtomicInteger();
+        Map<String, String> pendingProbeBounds = new ConcurrentHashMap<>();
+        Set<String> retriedBounds = ConcurrentHashMap.newKeySet();
+
+        StorageProvider emptyFirstProbe = new DelegatingStorageProvider() {
+            @Override
+            protected StorageProvider delegate() {
+                return provider;
+            }
+
+            @Override
+            public ListingPage listObjectsPage(StoragePath dir, String namePrefix, boolean recursive, @Nullable String token)
+                throws IOException {
+                pageCalls.incrementAndGet();
+                return super.listObjectsPage(dir, namePrefix, recursive, token);
+            }
+
+            @Override
+            public ListingPage listObjectsRangePage(
+                StoragePath dir,
+                String namePrefix,
+                boolean recursive,
+                String startAfter,
+                @Nullable String endInclusive,
+                int maxKeys,
+                @Nullable String token
+            ) throws IOException {
+                if (maxKeys == 1) {
+                    if (token == null) {
+                        String emptyToken = "empty-probe-" + probeSeq.incrementAndGet();
+                        pendingProbeBounds.put(emptyToken, startAfter);
+                        return new ListingPage(List.of(), emptyToken);
+                    }
+                    String expectedBound = pendingProbeBounds.remove(token);
+                    assertEquals("continuation token reused for wrong probe bound", expectedBound, startAfter);
+                    retriedBounds.add(startAfter);
+                    return super.listObjectsRangePage(dir, namePrefix, recursive, startAfter, endInclusive, maxKeys, null);
+                }
+                fanOutCalls.incrementAndGet();
+                return super.listObjectsRangePage(dir, namePrefix, recursive, startAfter, endInclusive, maxKeys, token);
+            }
+
+            @Override
+            public void close() {}
+        };
+
+        FileList parallel = runAsyncForPattern(pattern, storagePath, emptyFirstProbe, 4, 4, 1_000_000, 1_000_000, () -> false);
+        assertExactFileListParity(serial, parallel);
+        assertEquals("probes must follow empty pages without falling back to serial", 2, pageCalls.get());
+        assertThat("expected parallel range fan-out after probes", fanOutCalls.get(), greaterThan(0));
+        assertTrue(
+            "expected split-position probe round to retry empty page: " + retriedBounds,
+            retriedBounds.contains("mlhd/0002") && retriedBounds.stream().anyMatch(b -> b.length() < 9)
+        );
+        assertTrue(
+            "expected upper-anchor probe round to retry empty page: " + retriedBounds,
+            retriedBounds.stream().anyMatch(b -> b.length() == 9 && b.compareTo("mlhd/0002") > 0)
+        );
+    }
+
+    public void testProbeRepeatedContinuationTokenFallsBackToSerial() throws Exception {
+        String pattern = "s3://bucket/mlhd/*";
+        StoragePath storagePath = StoragePath.of(pattern);
+        InMemoryRangeStorageProvider provider = new InMemoryRangeStorageProvider("s3", "bucket", 200);
+        for (int i = 0; i < 1_000; i++) {
+            provider.put(String.format(Locale.ROOT, "mlhd/%04x-%04x.parquet", i / 256, i), 32L);
+        }
+
+        FileList serial = GlobExpander.expandGlob(pattern, provider, List.of(), Map.of(), 1_000_000, 100, 1_000_000);
+
+        AtomicInteger pageCalls = new AtomicInteger();
+        AtomicInteger repeatedProbeCalls = new AtomicInteger();
+        StorageProvider stuckProbe = new DelegatingStorageProvider() {
+            @Override
+            protected StorageProvider delegate() {
+                return provider;
+            }
+
+            @Override
+            public ListingPage listObjectsPage(StoragePath dir, String namePrefix, boolean recursive, @Nullable String token)
+                throws IOException {
+                pageCalls.incrementAndGet();
+                return super.listObjectsPage(dir, namePrefix, recursive, token);
+            }
+
+            @Override
+            public ListingPage listObjectsRangePage(
+                StoragePath dir,
+                String namePrefix,
+                boolean recursive,
+                String startAfter,
+                @Nullable String endInclusive,
+                int maxKeys,
+                @Nullable String token
+            ) throws IOException {
+                if (maxKeys == 1) {
+                    if (token != null) {
+                        repeatedProbeCalls.incrementAndGet();
+                    }
+                    return new ListingPage(List.of(), "stuck-probe-token");
+                }
+                return super.listObjectsRangePage(dir, namePrefix, recursive, startAfter, endInclusive, maxKeys, token);
+            }
+
+            @Override
+            public void close() {}
+        };
+
+        FileList fallback = runAsyncForPattern(pattern, storagePath, stuckProbe, 4, 4, 1_000_000, 1_000_000, () -> false);
+        assertExactFileListParity(serial, fallback);
+        assertThat("expected repeated probe token to be detected", repeatedProbeCalls.get(), greaterThan(0));
+        assertThat("expected fallback to serial pagination", pageCalls.get(), greaterThan(2));
+    }
+
+    public void testProbeCyclicContinuationTokensFallBackToSerial() throws Exception {
+        String pattern = "s3://bucket/mlhd/*";
+        StoragePath storagePath = StoragePath.of(pattern);
+        InMemoryRangeStorageProvider provider = new InMemoryRangeStorageProvider("s3", "bucket", 200);
+        for (int i = 0; i < 1_000; i++) {
+            provider.put(String.format(Locale.ROOT, "mlhd/%04x-%04x.parquet", i / 256, i), 32L);
+        }
+
+        FileList serial = GlobExpander.expandGlob(pattern, provider, List.of(), Map.of(), 1_000_000, 100, 1_000_000);
+
+        AtomicInteger pageCalls = new AtomicInteger();
+        AtomicInteger cycleCompletedCalls = new AtomicInteger();
+        StorageProvider cyclicProbe = new DelegatingStorageProvider() {
+            @Override
+            protected StorageProvider delegate() {
+                return provider;
+            }
+
+            @Override
+            public ListingPage listObjectsPage(StoragePath dir, String namePrefix, boolean recursive, @Nullable String token)
+                throws IOException {
+                pageCalls.incrementAndGet();
+                return super.listObjectsPage(dir, namePrefix, recursive, token);
+            }
+
+            @Override
+            public ListingPage listObjectsRangePage(
+                StoragePath dir,
+                String namePrefix,
+                boolean recursive,
+                String startAfter,
+                @Nullable String endInclusive,
+                int maxKeys,
+                @Nullable String token
+            ) throws IOException {
+                if (maxKeys == 1) {
+                    if ("probe-token-b".equals(token)) {
+                        cycleCompletedCalls.incrementAndGet();
+                    }
+                    String nextToken = "probe-token-a".equals(token) ? "probe-token-b" : "probe-token-a";
+                    return new ListingPage(List.of(), nextToken);
+                }
+                return super.listObjectsRangePage(dir, namePrefix, recursive, startAfter, endInclusive, maxKeys, token);
+            }
+
+            @Override
+            public void close() {}
+        };
+
+        FileList fallback = runAsyncForPattern(pattern, storagePath, cyclicProbe, 4, 4, 1_000_000, 1_000_000, () -> false);
+        assertExactFileListParity(serial, fallback);
+        assertThat("expected A->B->A probe token cycle to execute", cycleCompletedCalls.get(), greaterThan(0));
+        assertThat("expected fallback to serial pagination", pageCalls.get(), greaterThan(2));
+    }
+
+    public void testProbeEmptyPageLimitFallsBackToSerial() throws Exception {
+        String pattern = "s3://bucket/mlhd/*";
+        StoragePath storagePath = StoragePath.of(pattern);
+        InMemoryRangeStorageProvider provider = new InMemoryRangeStorageProvider("s3", "bucket", 200);
+        for (int i = 0; i < 1_000; i++) {
+            provider.put(String.format(Locale.ROOT, "mlhd/%04x-%04x.parquet", i / 256, i), 32L);
+        }
+
+        FileList serial = GlobExpander.expandGlob(pattern, provider, List.of(), Map.of(), 1_000_000, 100, 1_000_000);
+
+        AtomicInteger pageCalls = new AtomicInteger();
+        AtomicReference<String> cappedBound = new AtomicReference<>();
+        AtomicInteger cappedCalls = new AtomicInteger();
+        StorageProvider endlessEmptyProbe = new DelegatingStorageProvider() {
+            @Override
+            protected StorageProvider delegate() {
+                return provider;
+            }
+
+            @Override
+            public ListingPage listObjectsPage(StoragePath dir, String namePrefix, boolean recursive, @Nullable String token)
+                throws IOException {
+                pageCalls.incrementAndGet();
+                return super.listObjectsPage(dir, namePrefix, recursive, token);
+            }
+
+            @Override
+            public ListingPage listObjectsRangePage(
+                StoragePath dir,
+                String namePrefix,
+                boolean recursive,
+                String startAfter,
+                @Nullable String endInclusive,
+                int maxKeys,
+                @Nullable String token
+            ) throws IOException {
+                if (maxKeys == 1) {
+                    cappedBound.compareAndSet(null, startAfter);
+                    if (startAfter.equals(cappedBound.get())) {
+                        int call = cappedCalls.incrementAndGet();
+                        return new ListingPage(List.of(), "fresh-empty-token-" + call);
+                    }
+                }
+                return super.listObjectsRangePage(dir, namePrefix, recursive, startAfter, endInclusive, maxKeys, token);
+            }
+
+            @Override
+            public void close() {}
+        };
+
+        FileList fallback = runAsyncForPattern(pattern, storagePath, endlessEmptyProbe, 4, 4, 1_000_000, 1_000_000, () -> false);
+        assertExactFileListParity(serial, fallback);
+        assertEquals("expected exactly 64 range calls on capped probe bound", 64, cappedCalls.get());
+        assertThat("expected fallback to serial pagination", pageCalls.get(), greaterThan(2));
     }
 
     private static void assertExactFileListParity(FileList expected, FileList actual) {

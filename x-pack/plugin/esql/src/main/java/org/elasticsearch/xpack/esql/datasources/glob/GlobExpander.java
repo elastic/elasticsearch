@@ -63,6 +63,7 @@ import java.util.BitSet;
 import java.util.Collections;
 import java.util.Deque;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -5422,18 +5423,10 @@ public final class GlobExpander {
             String bound = KeyRangeSplitter.probeBoundAt(lastKey, j);
             Runnable probe = () -> {
                 try {
-                    if (failure.get() == null && isCancelled.getAsBoolean() == false) {
-                        StorageProvider.ListingPage page = provider.listObjectsRangePage(dir, namePrefix, recursive, bound, null, 1, null);
-                        if (page == null) {
-                            throw new KeyRangeUnsupportedException("Provider returned null for listObjectsRangePage");
-                        }
-                        if (page.entries().isEmpty() == false) {
-                            String witness = KeyRangeSplitter.rawKey(page.entries().get(0).path());
-                            hits[k] = witness;
-                            witnesses.add(witness);
-                        }
-                    } else {
-                        failure.compareAndSet(null, new TaskCancelledException("listing cancelled"));
+                    String witness = probeWitnessKey(provider, dir, namePrefix, recursive, bound, isCancelled, failure);
+                    if (witness != null) {
+                        hits[k] = witness;
+                        witnesses.add(witness);
                     }
                 } catch (Exception e) {
                     failure.compareAndSet(null, e);
@@ -5548,18 +5541,10 @@ public final class GlobExpander {
             String bound = prefixAtJ + anchorChars[k];
             Runnable probe = () -> {
                 try {
-                    if (failure.get() == null && isCancelled.getAsBoolean() == false) {
-                        StorageProvider.ListingPage page = provider.listObjectsRangePage(dir, namePrefix, recursive, bound, null, 1, null);
-                        if (page == null) {
-                            throw new KeyRangeUnsupportedException("Provider returned null for listObjectsRangePage");
-                        }
-                        if (page.entries().isEmpty() == false) {
-                            String witness = KeyRangeSplitter.rawKey(page.entries().get(0).path());
-                            hits[k] = witness;
-                            witnesses.add(witness);
-                        }
-                    } else {
-                        failure.compareAndSet(null, new TaskCancelledException("listing cancelled"));
+                    String witness = probeWitnessKey(provider, dir, namePrefix, recursive, bound, isCancelled, failure);
+                    if (witness != null) {
+                        hits[k] = witness;
+                        witnesses.add(witness);
                     }
                 } catch (Exception e) {
                     failure.compareAndSet(null, e);
@@ -5602,6 +5587,61 @@ public final class GlobExpander {
             }
             listener.onResponse(cMax);
         }, fanOutExecutor, e -> failure.compareAndSet(null, e));
+    }
+
+    /**
+     * Bounds consecutive empty continuation pages per {@code maxKeys=1} probe so a provider that
+     * emits unbounded fresh tokens falls back to serial instead of growing memory or looping.
+     */
+    private static final int MAX_EMPTY_PROBE_PAGES = 64;
+
+    /**
+     * Fetches the first key strictly after {@code bound} using {@code maxKeys=1}, following
+     * continuation tokens across empty pages (for example, GCS filtering out an object equal to
+     * its inclusive {@code startOffset}). Returns {@code null} when no key exists or aborted.
+     */
+    @Nullable
+    private static String probeWitnessKey(
+        StorageProvider provider,
+        StoragePath dir,
+        String namePrefix,
+        boolean recursive,
+        String bound,
+        BooleanSupplier isCancelled,
+        AtomicReference<Exception> failure
+    ) throws IOException {
+        String token = null;
+        Set<String> seenTokens = null;
+        int emptyPages = 0;
+        while (true) {
+            if (failure.get() != null || isCancelled.getAsBoolean()) {
+                failure.compareAndSet(null, new TaskCancelledException("listing cancelled"));
+                return null;
+            }
+            StorageProvider.ListingPage page = provider.listObjectsRangePage(dir, namePrefix, recursive, bound, null, 1, token);
+            if (page == null) {
+                throw new KeyRangeUnsupportedException("Provider returned null for listObjectsRangePage");
+            }
+            if (page.entries().isEmpty() == false) {
+                return KeyRangeSplitter.rawKey(page.entries().get(0).path());
+            }
+            String nextToken = page.nextToken();
+            if (nextToken == null || nextToken.isEmpty()) {
+                return null;
+            }
+            if (seenTokens == null) {
+                seenTokens = new HashSet<>();
+            }
+            if (seenTokens.add(nextToken) == false) {
+                throw new KeyRangeUnsupportedException("Provider repeated continuation token during key-range probe");
+            }
+            emptyPages++;
+            if (emptyPages >= MAX_EMPTY_PROBE_PAGES) {
+                throw new KeyRangeUnsupportedException("Exceeded empty-page limit during key-range probe");
+            }
+            token = nextToken;
+            PlanningCpuTracker.checkpointCurrentThread();
+        }
     }
 
     /** Sticky serial pagination fallback continuing strictly from {@code req.warmNextToken()}. */

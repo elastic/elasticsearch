@@ -398,6 +398,9 @@ public class GcsStorageProvider implements StorageProvider {
         @Nullable String token
     ) throws IOException {
         validateGcsScheme(dir);
+        if (endInclusive != null && Utf8KeyOrder.compare(endInclusive, startAfter) <= 0) {
+            return new ListingPage(List.of(), null);
+        }
         String bucket = dir.host();
         String objectPrefix = listingObjectPrefix(dir, namePrefix);
         String pathPrefix = bucketPathPrefix(dir.scheme(), bucket);

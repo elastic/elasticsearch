@@ -832,6 +832,26 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
                 )
             )
             .addIndex(
+                "ne_raw",
+                resolution(
+                    "ne_raw",
+                    index(
+                        "ne_raw_keyword",
+                        IndexMode.STANDARD,
+                        field("items", "nested"),
+                        field("items.sku", "keyword"),
+                        field("items.sku.raw", "keyword")
+                    ),
+                    index(
+                        "ne_raw_text",
+                        IndexMode.STANDARD,
+                        field("items", "nested"),
+                        field("items.sku", "keyword"),
+                        field("items.sku.raw", "text")
+                    )
+                )
+            )
+            .addIndex(
                 "ne_rt",
                 resolution(
                     "ne_rt",

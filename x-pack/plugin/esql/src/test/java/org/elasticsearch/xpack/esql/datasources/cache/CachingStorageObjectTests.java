@@ -435,6 +435,63 @@ public class CachingStorageObjectTests extends ESTestCase {
         }
     }
 
+    public void testSingleExactFitShortReadFailsOnceWithoutCachingOrLeak() throws Exception {
+        Path dir = createTempDir("caching-obj-short-fastpath");
+        int blockSize = 4096;
+        byte[] content = randomByteArrayOfLength(2 * blockSize);
+        StorageIdentity id = StorageIdentity.unique();
+        AtomicInteger openBuffers = new AtomicInteger();
+        AtomicInteger closeCalls = new AtomicInteger();
+        DirectBufferFactory trackingFactory = len -> {
+            openBuffers.incrementAndGet();
+            return new DirectReadBuffer(ByteBuffer.allocate(len), () -> {
+                closeCalls.incrementAndGet();
+                openBuffers.decrementAndGet();
+            });
+        };
+
+        try (DiskSlabByteCache cache = newBlockCache(dir, 16 * 1024, blockSize, DiskSlabByteCache.DataAdmission.ALWAYS)) {
+            StorageObject shortDelegate = new FakeStorageObject(id, "s3://bucket/short.parquet", content, "v1", content.length, 0L) {
+                @Override
+                public Releasable startReadBytesAsync(
+                    long position,
+                    long length,
+                    DirectBufferFactory factory,
+                    Executor executor,
+                    ActionListener<DirectReadBuffer> listener
+                ) {
+                    try {
+                        DirectReadBuffer buf = factory.allocateWritableWindow(Math.toIntExact(length));
+                        // Return a buffer shorter than requested (exact-fit fast path must reject it).
+                        buf.buffer().limit(Math.toIntExact(length) - 128);
+                        listener.onResponse(buf);
+                    } catch (IOException e) {
+                        listener.onFailure(e);
+                    }
+                    return () -> {};
+                }
+            };
+            CachingStorageObject cached = new CachingStorageObject(shortDelegate, cache, null, 4 * blockSize);
+            AtomicInteger listenerCalls = new AtomicInteger();
+            AtomicReference<Exception> failure = new AtomicReference<>();
+
+            cached.startReadBytesAsync(0, 2 * blockSize, trackingFactory, Runnable::run, ActionListener.wrap(buf -> {
+                buf.close();
+                listenerCalls.incrementAndGet();
+            }, e -> {
+                failure.set(e);
+                listenerCalls.incrementAndGet();
+            }));
+
+            cache.awaitPendingWritesForTests(5_000);
+            assertEquals(1, listenerCalls.get());
+            assertTrue("expected IOException for short read, got [" + failure.get() + "]", failure.get() instanceof IOException);
+            assertEquals(0L, cache.writes());
+            assertEquals(1, closeCalls.get());
+            assertEquals(0, openBuffers.get());
+        }
+    }
+
     public void testScatterGatherFailureAndCancellationReleaseAllBuffersAndCallListenerOnce() throws Exception {
         Path dir = createTempDir("caching-obj-sg-cancel");
         int blockSize = 4096;

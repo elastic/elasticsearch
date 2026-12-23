@@ -304,11 +304,26 @@ public final class CachingStorageObject implements StorageObject, ResumeBypassin
                 ActionListener<DirectReadBuffer> writeBackListener = new ActionListener<>() {
                     @Override
                     public void onResponse(DirectReadBuffer buf) {
-                        try {
-                            ByteBuffer bb = buf.buffer();
-                            if (bb.remaining() == run.fetchLength()) {
-                                offerRunBlocks(ctx, run, bb);
+                        ByteBuffer bb = buf.buffer();
+                        int remaining = bb.remaining();
+                        if (remaining != run.fetchLength()) {
+                            try {
+                                buf.close();
+                            } finally {
+                                listener.onFailure(
+                                    new IOException(
+                                        "short read from backing storage: expected ["
+                                            + run.fetchLength()
+                                            + "] bytes, got ["
+                                            + remaining
+                                            + "]"
+                                    )
+                                );
                             }
+                            return;
+                        }
+                        try {
+                            offerRunBlocks(ctx, run, bb);
                         } catch (RuntimeException e) {
                             logger.debug("disk cache offerBlockAsync failed for [{}]", ctx.canonicalUri, e);
                         }

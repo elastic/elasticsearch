@@ -1,0 +1,80 @@
+// Note:
+// The "test_decision" endpoint answers deterministically from the hash of the input and the question name.
+
+predicate choice and score on a single input
+required_capability: decision_command
+
+ROW ticket = "I was charged twice for my order"
+| DECISION
+    complaint = PREDICATE("Is the customer complaining?"),
+    team = CHOICE("Which team should handle this?", {"billing": "Charges and invoices", "shipping": null, "other": null}),
+    anger = SCORE("How angry is the customer?", ["calm", "annoyed", "furious"])
+  ON ticket
+  WITH { "inference_id" : "test_decision" }
+| EVAL anger = ROUND(anger, 2)
+;
+
+ticket:keyword                   | complaint:double | team:keyword | anger:double
+I was charged twice for my order | 0.09             | other        | 0.45
+;
+
+
+confidence columns
+required_capability: decision_command
+
+ROW ticket = "Thanks, all good"
+| DECISION
+    complaint = PREDICATE("Is the customer complaining?"),
+    team = CHOICE("Which team should handle this?", ["billing", "shipping", "other"])
+  ON ticket
+  WITH { "inference_id" : "test_decision", "confidence" : true }
+;
+
+ticket:keyword   | complaint:double | team:keyword | team_confidence:double
+Thanks, all good | 0.66             | shipping     | 0.7
+;
+
+
+several input fields are sent as a JSON object
+required_capability: decision_command
+
+ROW subject = "Refund", body = "Charged twice"
+| DECISION complaint = PREDICATE("Is the customer complaining?"), team = CHOICE("Which team?", ["billing", "shipping", "other"])
+  ON subject, body
+  WITH { "inference_id" : "test_decision" }
+;
+
+subject:keyword | body:keyword  | complaint:double | team:keyword
+Refund          | Charged twice | 0.17             | billing
+;
+
+
+null input gets null answers
+required_capability: decision_command
+
+ROW ticket = null::keyword
+| DECISION complaint = PREDICATE("Is the customer complaining?") ON ticket WITH { "inference_id" : "test_decision" }
+;
+
+ticket:keyword | complaint:double
+null           | null
+;
+
+
+decisions over an index and a filter on the answers
+required_capability: decision_command
+
+FROM employees
+| WHERE emp_no <= 10003
+| KEEP emp_no, first_name
+| DECISION senior = PREDICATE("Is this a senior engineer?"), team = CHOICE("Which team?", ["search", "platform"])
+  ON first_name
+  WITH { "inference_id" : "test_decision" }
+| WHERE senior > 0.9
+| SORT emp_no
+;
+
+emp_no:integer | first_name:keyword | senior:double | team:keyword
+10001          | Georgi             | 0.97          | search
+10002          | Bezalel            | 0.91          | search
+;

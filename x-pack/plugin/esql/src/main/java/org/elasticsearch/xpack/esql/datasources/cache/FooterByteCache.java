@@ -142,11 +142,14 @@ public class FooterByteCache {
         }
     }
 
+    @Nullable
     private final Cache<Key, byte[]> cache;
     private final long maxWeightBytes;
     private final long maxEntryBytes;
     private final TimeValue expireAfterAccess;
     private final TimeValue expireAfterWrite;
+    @Nullable
+    private final ExternalByteCache externalByteCache;
 
     /**
      * Creates a cache sized from node settings ({@link ExternalSourceCacheSettings#FOOTER_CACHE_SIZE},
@@ -155,26 +158,50 @@ public class FooterByteCache {
      * public while the sizing constructor stays package-private for tests.
      */
     public static FooterByteCache fromSettings(Settings settings) {
+        return fromSettings(settings, null);
+    }
+
+    /**
+     * Creates a cache sized from node settings, optionally delegating raw byte storage to an external
+     * {@link ExternalByteCache} (e.g., an SSD/disk cache). When {@code externalByteCache} is non-null,
+     * no JVM-heap raw byte cache is allocated and zero raw bytes are admitted to heap.
+     */
+    public static FooterByteCache fromSettings(Settings settings, @Nullable ExternalByteCache externalByteCache) {
         long maxBytes = ExternalSourceCacheSettings.FOOTER_CACHE_SIZE.get(settings).getBytes();
         // The budget is heap-relative, so on small heaps a fixed 2 MiB ceiling would let a single
         // entry evict most of the cache. Never admit an entry larger than a quarter of the budget.
         long maxEntryBytes = Math.max(1L, Math.min(DEFAULT_MAX_ENTRY_BYTES, maxBytes / 4));
-        return new FooterByteCache(maxBytes, maxEntryBytes, ExternalSourceCacheSettings.FOOTER_CACHE_TTL.get(settings));
+        return new FooterByteCache(maxBytes, maxEntryBytes, ExternalSourceCacheSettings.FOOTER_CACHE_TTL.get(settings), externalByteCache);
     }
 
     FooterByteCache(long maxBytes, long maxEntryBytes, TimeValue expireAfterAccess) {
+        this(maxBytes, maxEntryBytes, expireAfterAccess, null);
+    }
+
+    FooterByteCache(long maxBytes, long maxEntryBytes, TimeValue expireAfterAccess, @Nullable ExternalByteCache externalByteCache) {
+        this.externalByteCache = externalByteCache;
         this.maxWeightBytes = maxBytes;
         this.maxEntryBytes = maxEntryBytes;
         this.expireAfterAccess = expireAfterAccess;
         long accessNanos = expireAfterAccess.nanos();
         long capNanos = accessNanos <= Long.MAX_VALUE / WRITE_CAP_MULTIPLIER ? accessNanos * WRITE_CAP_MULTIPLIER : Long.MAX_VALUE;
         this.expireAfterWrite = TimeValue.timeValueNanos(capNanos);
-        this.cache = CacheBuilder.<Key, byte[]>builder()
-            .setMaximumWeight(maxBytes)
-            .setExpireAfterAccess(expireAfterAccess)
-            .setExpireAfterWrite(expireAfterWrite)
-            .weigher((key, value) -> value.length)
-            .build();
+        this.cache = externalByteCache != null
+            ? null
+            : CacheBuilder.<Key, byte[]>builder()
+                .setMaximumWeight(maxBytes)
+                .setExpireAfterAccess(expireAfterAccess)
+                .setExpireAfterWrite(expireAfterWrite)
+                .weigher((key, value) -> value.length)
+                .build();
+    }
+
+    /**
+     * Returns the single active raw-byte store: the bound {@link ExternalByteCache} when configured,
+     * or {@link ExternalByteCache#forHeap(FooterByteCache)} wrapping this heap cache.
+     */
+    public ExternalByteCache activeStore() {
+        return externalByteCache != null ? externalByteCache : ExternalByteCache.forHeap(this);
     }
 
     /**
@@ -191,19 +218,26 @@ public class FooterByteCache {
         return expireAfterWrite;
     }
 
-    /** Maximum byte budget this cache was built with. */
+    /** Maximum JVM heap byte budget this cache was built with ({@code 0} when delegated off-heap). */
     public long maxWeightBytes() {
+        if (externalByteCache != null) {
+            return externalByteCache.isHeapBacked() ? externalByteCache.maxWeightBytes() : 0L;
+        }
         return maxWeightBytes;
     }
 
-    /** Current retained byte weight of entries in this cache. */
+    /** Current retained JVM heap byte weight of entries in this cache ({@code 0} when delegated off-heap). */
     public long weightBytes() {
+        if (externalByteCache != null) {
+            return externalByteCache.isHeapBacked() ? externalByteCache.weightBytes() : 0L;
+        }
+        cache.pruneExpired();
         return cache.weight();
     }
 
-    /** Maximum byte size for a single cache entry. */
+    /** Maximum byte size for a single cache entry in the active raw-byte store. */
     public long maxEntryBytes() {
-        return maxEntryBytes;
+        return externalByteCache != null ? externalByteCache.maxEntryBytes() : maxEntryBytes;
     }
 
     /**
@@ -218,12 +252,24 @@ public class FooterByteCache {
      * it loses thundering-herd protection for <em>all</em> first loads: N concurrent callers
      * seeing {@code get(key) == null} would each invoke the loader independently.
      *
+     * <p>When an external {@link ExternalByteCache} is bound, the call is delegated directly without
+     * admitting raw bytes into JVM heap.
+     *
      * @throws ExecutionException if the loader throws an exception or returns null
      */
     public byte[] getOrLoad(Key key, CacheLoader<Key, byte[]> loader) throws ExecutionException {
-        byte[] result = cache.computeIfAbsent(key, loader);
-        if (result.length == 0 || result.length > maxEntryBytes) {
+        if (externalByteCache != null) {
+            return externalByteCache.getOrLoad(key, loader);
+        }
+        boolean[] loadedHere = new boolean[1];
+        byte[] result = cache.computeIfAbsent(key, k -> {
+            loadedHere[0] = true;
+            return loader.load(k);
+        });
+        if (result.length == 0 || result.length > maxEntryBytes || result.length > maxWeightBytes) {
             cache.invalidate(key);
+        } else if (loadedHere[0]) {
+            CacheInsertionObserver.recordFooterBytesInserted();
         }
         return result;
     }
@@ -233,6 +279,9 @@ public class FooterByteCache {
      * but may block briefly if another thread is currently loading the same key.
      */
     public byte[] get(Key key) {
+        if (externalByteCache != null) {
+            return externalByteCache.get(key);
+        }
         return cache.get(key);
     }
 
@@ -241,13 +290,38 @@ public class FooterByteCache {
      * a file. Entries larger than {@link #maxEntryBytes()} are silently skipped.
      */
     public void put(Key key, byte[] bytes) {
-        if (bytes.length > 0 && bytes.length <= maxEntryBytes) {
-            cache.put(key, bytes);
+        if (externalByteCache != null) {
+            if (bytes.length > 0 && bytes.length <= externalByteCache.maxEntryBytes() && externalByteCache.putWithResult(key, bytes)) {
+                CacheInsertionObserver.recordFooterBytesInserted();
+            }
+            return;
         }
+        if (putInternalWithResult(key, bytes)) {
+            CacheInsertionObserver.recordFooterBytesInserted();
+        }
+    }
+
+    boolean putInternalWithResult(Key key, byte[] bytes) {
+        if (externalByteCache != null) {
+            return bytes.length > 0 && bytes.length <= externalByteCache.maxEntryBytes() && externalByteCache.putWithResult(key, bytes);
+        }
+        if (bytes.length > 0 && bytes.length <= maxEntryBytes && bytes.length <= maxWeightBytes) {
+            Cache.PutResult result = cache.putWithResult(key, bytes);
+            return result.wasAbsent() && result.retained();
+        }
+        return false;
     }
 
     /** Removes all entries. Intended for test isolation. */
     public void invalidateAll() {
+        if (externalByteCache != null) {
+            externalByteCache.invalidateAll();
+            return;
+        }
         cache.invalidateAll();
+    }
+
+    int entryCountForTests() {
+        return cache != null ? cache.count() : 0;
     }
 }

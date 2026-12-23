@@ -805,17 +805,19 @@ public class TransportShardBulkAction extends TransportWriteAction<BulkShardRequ
         DocumentMapper documentMapper,
         IndexRequest request
     ) {
-        return documentMapper.parse(
-            sourceToParse(
-                request,
-                context.getBulkShardRequest().getBulkShardBatch(),
-                request.getDynamicTemplates(),
-                request.getDynamicTemplateParams(),
-                request.getIncludeSourceOnError(),
-                // documents are metered when they are indexed
-                XContentMeteringParserDecorator.NOOP
-            )
-        ).dynamicMappingsUpdate();
+        final SourceToParse source = sourceToParse(
+            request,
+            context.getBulkShardRequest().getBulkShardBatch(),
+            request.getDynamicTemplates(),
+            request.getDynamicTemplateParams(),
+            request.getIncludeSourceOnError(),
+            // documents are metered when they are indexed
+            XContentMeteringParserDecorator.NOOP
+        );
+        final CompressedXContent update = documentMapper.parse(source).dynamicMappingsUpdate();
+        // a document whose content type can't be detected is rejected when its turn comes, so its fields must not be mapped ahead of it
+        IndexShard.ensureSourceContentTypeIsDetectable(source.source());
+        return update;
     }
 
     private static Engine.Result exceptionToResult(Exception e, IndexShard primary, boolean isDelete, long version, String id) {
@@ -1167,7 +1169,7 @@ public class TransportShardBulkAction extends TransportWriteAction<BulkShardRequ
             assert shardBatch != null : "item refers to batch row [" + indexSource.rowIndex() + "] but the request has no batch";
             return new SourceToParse(
                 request.id(),
-                new RowSource(shardBatch.schemaTree(), shardBatch.getBatch().row(indexSource.rowIndex()), request.getContentType()),
+                new RowSource(shardBatch.schemaTree(), shardBatch.row(indexSource.rowIndex()), request.getContentType()),
                 request.routing(),
                 dynamicTemplates,
                 dynamicTemplateParams,

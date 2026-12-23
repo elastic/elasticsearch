@@ -11,6 +11,8 @@ import reactor.netty.resources.ConnectionProvider;
 
 import com.azure.core.credential.TokenCredential;
 import com.azure.core.http.netty.NettyAsyncHttpClientBuilder;
+import com.azure.core.http.rest.PagedIterable;
+import com.azure.core.http.rest.PagedResponse;
 import com.azure.identity.ClientAssertionCredentialBuilder;
 import com.azure.identity.ManagedIdentityCredentialBuilder;
 import com.azure.identity.WorkloadIdentityCredentialBuilder;
@@ -32,11 +34,13 @@ import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.Booleans;
 import org.elasticsearch.env.Environment;
+import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.workloadidentity.spi.WorkloadIdentityIssuerClient;
 import org.elasticsearch.workloadidentity.spi.WorkloadIdentityRegistry;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceSettings;
 import org.elasticsearch.xpack.esql.datasources.StorageEntry;
 import org.elasticsearch.xpack.esql.datasources.StorageIterator;
+import org.elasticsearch.xpack.esql.datasources.StorageRequestGate;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalPlanningIo;
 import org.elasticsearch.xpack.esql.datasources.spi.FileDataSourceConfiguration;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageChildren;
@@ -44,7 +48,6 @@ import org.elasticsearch.xpack.esql.datasources.spi.StorageIdentity;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageProvider;
-import org.elasticsearch.xpack.esql.datasources.spi.TestConnectionNotSupportedException;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -176,7 +179,7 @@ public final class AzureStorageProvider implements StorageProvider {
         // without it when neither account nor endpoint appears in the settings.
         //
         // auth=anonymous: the account endpoint is similarly path-derived. Additionally, anonymous is always
-        // untestable at the data-source level (testConnection() short-circuits before calling clients()),
+        // a no-op for testConnection() (it short-circuits before calling clients()),
         // so eager construction would throw ISE needlessly. Prior to this deferral, anonymous datasources
         // with no endpoint/account in settings threw at construction, breaking all queries through them.
         //
@@ -225,52 +228,34 @@ public final class AzureStorageProvider implements StorageProvider {
      * works with account-scoped read permissions. No container name is required.
      * Called from the factory's {@code testConnection} on a GENERIC thread — blocking I/O is expected.
      *
-     * <p>{@code auth=managed_identity} and {@code auth=federated_identity} without an account or endpoint
-     * in the data source settings are detected up front and reported as {@code untestable}: the account is
-     * only resolvable from the per-query {@code wasbs://account…} URI, which is unavailable at data-source
-     * registration time. Any other {@link IllegalStateException} from client construction (e.g. incomplete
-     * static credentials, workload-identity disabled on the node) propagates and is surfaced by
-     * {@code DataSourceModule} as {@code {status: "failure"}}.
-     *
-     * <p>A 403 from {@code Get Account Information} is treated as {@code untestable}: the principal
-     * may have {@code Storage Blob Data Reader} at the container scope rather than the account scope,
-     * which is a valid configuration for reading blobs but insufficient for this account-level probe.
-     * Reporting failure in that case would be a false negative.
+     * <p>Configurations with nothing to verify return normally: anonymous access, and
+     * {@code auth=managed_identity} / {@code auth=federated_identity} without an account or endpoint in the data source
+     * settings (the account is only resolvable from the per-query {@code wasbs://account…} URI). A 403 from
+     * {@code Get Account Information} with the {@code AuthorizationPermissionMismatch} error code also returns normally:
+     * the principal may have {@code Storage Blob Data Reader} at the container scope, which is valid for reading blobs
+     * but insufficient for this account-level probe.
+     * Any other failure (e.g. incomplete static credentials, workload identity disabled on the node, an authentication
+     * failure, a 403 without an Azure error code such as one from an egress proxy) propagates, and its message is shown
+     * to the caller.
      */
     public void testConnection() {
         if (config != null && config.isAnonymous()) {
-            throw new TestConnectionNotSupportedException(
-                "Azure anonymous access cannot be verified at the data source level",
-                "Anonymous access targets public containers; create a dataset to validate read access."
-            );
+            return;
         }
         if (config != null) {
             FileDataSourceConfiguration.AuthMode mode = config.resolveAuthMode();
-            // managed_identity and federated_identity derive the account from the dataset URI
-            // (wasbs://account.blob.core.windows.net/...). Without an account or endpoint in the
-            // settings there is nothing to probe; any other ISE (e.g. workload-identity disabled)
-            // propagates as failure so the operator sees the actionable error message.
             if ((mode == FileDataSourceConfiguration.AuthMode.MANAGED_IDENTITY
                 || mode == FileDataSourceConfiguration.AuthMode.FEDERATED_IDENTITY)
                 && Strings.hasText(config.account()) == false
                 && Strings.hasText(config.endpoint()) == false) {
-                throw new TestConnectionNotSupportedException(
-                    "auth="
-                        + mode.name().toLowerCase(Locale.ROOT)
-                        + " without account or endpoint cannot be verified at the data source level",
-                    "The account or endpoint could not be resolved from the data source settings alone; "
-                        + "create a dataset to validate access."
-                );
+                return;
             }
         }
         try {
             clients(null).sync().getAccountInfo();
         } catch (BlobStorageException e) {
             if (e.getStatusCode() == 403 && isContainerScoped403(e)) {
-                throw new TestConnectionNotSupportedException(
-                    "Azure returned 403 on Get Account Information; credentials may be container-scoped",
-                    "Container-scoped credentials cannot be verified at the data source level; create a dataset to validate access."
-                );
+                return;
             }
             throw e;
         }
@@ -281,12 +266,12 @@ public final class AzureStorageProvider implements StorageProvider {
      * (which are valid for the actual container but lack the account-wide listing privilege), and {@code false}
      * when the credentials are definitively wrong (e.g. {@link BlobErrorCode#AUTHENTICATION_FAILED}).
      * <p>
-     * A null error code is treated conservatively as container-scoped: the header may be absent on older
-     * API versions or on proxies that strip Azure-specific headers.
+     * A 403 without an error code is not container-scoped: it may come from a proxy that never reached Azure, so
+     * it is reported as a failure.
      */
     static boolean isContainerScoped403(BlobStorageException e) {
         BlobErrorCode errorCode = e.getErrorCode();
-        return errorCode == null || errorCode == BlobErrorCode.AUTHORIZATION_PERMISSION_MISMATCH;
+        return errorCode == BlobErrorCode.AUTHORIZATION_PERMISSION_MISMATCH;
     }
 
     /**
@@ -635,12 +620,13 @@ public final class AzureStorageProvider implements StorageProvider {
         ListBlobsOptions options = new ListBlobsOptions().setPrefix(parsed.blobName);
 
         try {
-            ExternalPlanningIo.addMetadataGet(0);
             return collectChildren(
                 containerClient.listBlobsByHierarchy("/", options, null),
                 blobPathPrefix(prefix, parsed.container),
                 limit
             );
+        } catch (TaskCancelledException e) {
+            throw e;
         } catch (Exception e) {
             throw new IOException("Failed to list children in the configured path" + credentialHint(), e);
         }
@@ -654,22 +640,59 @@ public final class AzureStorageProvider implements StorageProvider {
     static StorageChildren collectChildren(Iterable<BlobItem> items, String pathPrefix, int limit) {
         List<StorageEntry> files = new ArrayList<>();
         List<StoragePath> directories = new ArrayList<>();
+        if (items instanceof PagedIterable<BlobItem> paged) {
+            Iterator<PagedResponse<BlobItem>> pages = paged.iterableByPage().iterator();
+            while (true) {
+                PagedResponse<BlobItem> page;
+                try (StorageRequestGate.PhysicalRequest ignored = StorageRequestGate.enterPhysicalRequest()) {
+                    if (pages.hasNext() == false) {
+                        break;
+                    }
+                    ExternalPlanningIo.addMetadataGet(0);
+                    page = pages.next();
+                }
+                for (BlobItem item : page.getElements()) {
+                    if (appendChild(item, pathPrefix, limit, files, directories) == false) {
+                        return null;
+                    }
+                }
+                String token = page.getContinuationToken();
+                if (token == null || token.isEmpty()) {
+                    break;
+                }
+            }
+            return new StorageChildren(files, directories);
+        }
+        ExternalPlanningIo.addMetadataGet(0);
         for (BlobItem item : items) {
-            if (files.size() + directories.size() >= limit) {
+            if (appendChild(item, pathPrefix, limit, files, directories) == false) {
                 return null; // too wide to buffer; the caller falls back to listObjects, which pages lazily
-            }
-            String name = item.getName();
-            if (name == null) {
-                continue;
-            }
-            if (Boolean.TRUE.equals(item.isPrefix())) {
-                String dirName = name.endsWith(StoragePath.PATH_SEPARATOR) ? name.substring(0, name.length() - 1) : name;
-                directories.add(StoragePath.of(pathPrefix + dirName));
-            } else if (name.endsWith(StoragePath.PATH_SEPARATOR) == false) {
-                files.add(toStorageEntry(item, pathPrefix));
             }
         }
         return new StorageChildren(files, directories);
+    }
+
+    private static boolean appendChild(
+        BlobItem item,
+        String pathPrefix,
+        int limit,
+        List<StorageEntry> files,
+        List<StoragePath> directories
+    ) {
+        if (files.size() + directories.size() >= limit) {
+            return false; // too wide to buffer; the caller falls back to listObjects, which pages lazily
+        }
+        String name = item.getName();
+        if (name == null) {
+            return true;
+        }
+        if (Boolean.TRUE.equals(item.isPrefix())) {
+            String dirName = name.endsWith(StoragePath.PATH_SEPARATOR) ? name.substring(0, name.length() - 1) : name;
+            directories.add(StoragePath.of(pathPrefix + dirName));
+        } else if (name.endsWith(StoragePath.PATH_SEPARATOR) == false) {
+            files.add(toStorageEntry(item, pathPrefix));
+        }
+        return true;
     }
 
     /**
@@ -882,8 +905,10 @@ public final class AzureStorageProvider implements StorageProvider {
         private final StoragePath basePath;
         private final String container;
 
+        private Iterator<PagedResponse<BlobItem>> pages;
         private Iterator<BlobItem> iterator;
         private BlobItem current;
+        private boolean initialized;
 
         AzureStorageIterator(Iterable<BlobItem> blobItems, StoragePath basePath, String container) {
             this.blobItems = blobItems;
@@ -892,27 +917,62 @@ public final class AzureStorageProvider implements StorageProvider {
         }
 
         @Override
+        public boolean hasPendingLazyRequest() {
+            if (initialized == false) {
+                return true;
+            }
+            if (current != null) {
+                return false;
+            }
+            return pages != null && (iterator == null || iterator.hasNext() == false);
+        }
+
+        @Override
         public boolean hasNext() {
             try {
-                if (iterator == null) {
-                    ExternalPlanningIo.addMetadataGet(0);
-                    iterator = blobItems.iterator();
+                if (initialized == false) {
+                    if (blobItems instanceof PagedIterable<BlobItem> paged) {
+                        pages = paged.iterableByPage().iterator();
+                    } else {
+                        ExternalPlanningIo.addMetadataGet(0);
+                        iterator = blobItems.iterator();
+                    }
+                    initialized = true;
                 }
                 if (current != null) {
                     return true;
                 }
-                while (iterator.hasNext()) {
-                    BlobItem item = iterator.next();
-                    if (Boolean.TRUE.equals(item.isPrefix())) {
-                        continue;
+                while (true) {
+                    while (iterator != null && iterator.hasNext()) {
+                        BlobItem item = iterator.next();
+                        if (Boolean.TRUE.equals(item.isPrefix())) {
+                            continue;
+                        }
+                        String name = item.getName();
+                        if (name != null && name.endsWith(StoragePath.PATH_SEPARATOR) == false) {
+                            current = item;
+                            return true;
+                        }
                     }
-                    String name = item.getName();
-                    if (name != null && name.endsWith(StoragePath.PATH_SEPARATOR) == false) {
-                        current = item;
-                        return true;
+                    if (pages == null) {
+                        return false;
+                    }
+                    try (StorageRequestGate.PhysicalRequest ignored = StorageRequestGate.enterPhysicalRequest()) {
+                        if (pages.hasNext() == false) {
+                            pages = null;
+                            return false;
+                        }
+                        ExternalPlanningIo.addMetadataGet(0);
+                        PagedResponse<BlobItem> page = pages.next();
+                        iterator = page.getElements().iterator();
+                        String token = page.getContinuationToken();
+                        if (token == null || token.isEmpty()) {
+                            pages = null;
+                        }
                     }
                 }
-                return false;
+            } catch (TaskCancelledException e) {
+                throw e;
             } catch (Exception e) {
                 String msg = (e instanceof BlobStorageException bse && bse.getStatusCode() == 403)
                     ? "Access denied listing blobs in the configured container. "

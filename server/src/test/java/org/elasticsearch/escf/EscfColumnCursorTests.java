@@ -109,6 +109,7 @@ public class EscfColumnCursorTests extends ESTestCase {
         try (EscfBatch batch = encodeRandomDocs()) {
             for (EscfColumn column : columnsToCheck(batch)) {
                 final EscfColumnCursor cursor = column.cursor();
+                assertEquals(column.docCount() == 0, cursor.endReached());
                 int expected = -1;
                 while (true) {
                     final boolean onRow;
@@ -135,6 +136,7 @@ public class EscfColumnCursorTests extends ESTestCase {
                     expected = Math.min(expected, column.docCount());
                     assertEquals(expected, cursor.row());
                     assertEquals(expected < column.docCount(), onRow);
+                    assertEquals(onRow == false, cursor.endReached());
                     if (onRow == false) {
                         break;
                     }
@@ -771,7 +773,7 @@ public class EscfColumnCursorTests extends ESTestCase {
 
             @Override
             public BytesRef binaryValue() {
-                return cursor.binaryValue(new BytesRef());
+                return cursor.binaryValue(new BytesRef(), randomBoolean());
             }
 
             @Override

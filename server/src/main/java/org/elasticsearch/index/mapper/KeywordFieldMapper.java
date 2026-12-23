@@ -66,6 +66,7 @@ import org.elasticsearch.escf.ColumnarPayloadColumn;
 import org.elasticsearch.escf.EscfColumn;
 import org.elasticsearch.escf.EscfColumnBuilder;
 import org.elasticsearch.escf.EscfColumnBuilder.CollisionPolicy;
+import org.elasticsearch.escf.EscfColumnCursor;
 import org.elasticsearch.escf.EscfColumnData;
 import org.elasticsearch.escf.EscfColumnKind;
 import org.elasticsearch.escf.EscfColumnTransforms;
@@ -1706,15 +1707,6 @@ public final class KeywordFieldMapper extends FieldMapper {
     }
 
     @Override
-    public void recordEmptyArrayInOrder(LuceneDocument doc) {
-        if (fieldType().diskFormat() == KeywordFieldType.DocValuesDiskFormat.BINARY_COLUMNAR_PAYLOAD) {
-            ColumnarBinaryDocValuesField.recordEmptyArray(doc, fieldType().name(), payloadTypeWhenValueless);
-        } else {
-            super.recordEmptyArrayInOrder(doc);
-        }
-    }
-
-    @Override
     public String getOffsetFieldName() {
         return offsetsFieldName;
     }
@@ -2018,6 +2010,8 @@ public final class KeywordFieldMapper extends FieldMapper {
             final FixedBitSet valuelessDocs = columnar && payloadTypeWhenValueless != null ? new FixedBitSet(docCount) : null;
             final boolean strictColumnar = indexSettings.getMode().isStrictColumnar();
             final boolean dropsNulls = ColumnarNullPolicy.dropsNulls(indexSettings);
+            // Follows the value cursor to each finished document, to tell whether its field was a bare null.
+            final EscfColumnCursor columnCursor = strictColumnar ? source.cursor() : null;
 
             while (true) {
                 final int nextDoc = cursor.nextDoc();
@@ -2033,7 +2027,8 @@ public final class KeywordFieldMapper extends FieldMapper {
                         // produced.
                         final boolean bareNull = strictColumnar
                             && hasNonNull == false
-                            && (source.isNull(currentDoc) || readsAsBareNull(source, currentDoc));
+                            && columnCursor.advanceTo(currentDoc)
+                            && (columnCursor.isNull() || readsAsBareNull(columnCursor));
                         if (columnar) {
                             if (bareNull == false) {
                                 // An all-null document is a payload like any other, which is why no companion count
@@ -2357,12 +2352,12 @@ public final class KeywordFieldMapper extends FieldMapper {
     }
 
     /**
-     * Whether the document's field is a single empty string that {@link FieldMapper#EMPTY_KEYWORD_STRING_AS_NULL_SETTING}
-     * reads as a null. Only a value given on its own is a bare null; one written inside the field's array keeps
-     * its place, as an explicit null there does.
+     * Whether the field of the document {@code columnCursor} is on is a single empty string that
+     * {@link FieldMapper#EMPTY_KEYWORD_STRING_AS_NULL_SETTING} reads as a null. Only a value given on its own is a bare null; one
+     * written inside the field's array keeps its place, as an explicit null there does.
      */
-    private boolean readsAsBareNull(EscfColumn source, int doc) {
-        return emptyStringAsNull && source.getTypeByte(doc) == SourceValueType.STRING && source.getStringValue(doc).bytes().length() == 0;
+    private boolean readsAsBareNull(EscfColumnCursor columnCursor) {
+        return emptyStringAsNull && columnCursor.typeByte() == SourceValueType.STRING && columnCursor.stringValue().bytes().length() == 0;
     }
 
     @Override

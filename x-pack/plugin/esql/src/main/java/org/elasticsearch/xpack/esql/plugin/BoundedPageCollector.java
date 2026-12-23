@@ -7,10 +7,9 @@
 
 package org.elasticsearch.xpack.esql.plugin;
 
-import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.core.Nullable;
-import org.elasticsearch.xpack.esql.planner.PlannerSettings;
+import org.elasticsearch.xpack.esql.session.SubPlanResultLimit;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -28,18 +27,16 @@ import java.util.function.Consumer;
  * here exactly when it would fail there, only earlier.
  */
 final class BoundedPageCollector implements Consumer<Page> {
-    static final String TOO_LARGE_MESSAGE_PREFIX = "sub-plan execution results too large";
-
     private final List<Page> pages = Collections.synchronizedList(new ArrayList<>());
     private final AtomicLong collectedBytes = new AtomicLong();
     @Nullable
-    private final ByteSizeValue maxSize;
+    private final SubPlanResultLimit resultLimit;
 
     /**
-     * @param maxSize the limit on the collected pages, or {@code null} to collect without a limit
+     * @param resultLimit the limit on the collected pages, or {@code null} to collect without a limit
      */
-    BoundedPageCollector(@Nullable ByteSizeValue maxSize) {
-        this.maxSize = maxSize;
+    BoundedPageCollector(@Nullable SubPlanResultLimit resultLimit) {
+        this.resultLimit = resultLimit;
     }
 
     /**
@@ -53,21 +50,12 @@ final class BoundedPageCollector implements Consumer<Page> {
     @Override
     public void accept(Page page) {
         pages.add(page);
-        if (maxSize == null) {
+        if (resultLimit == null) {
             return;
         }
         long total = collectedBytes.addAndGet(page.ramBytesUsedByBlocks());
-        if (total > maxSize.getBytes()) {
-            throw new IllegalArgumentException(
-                TOO_LARGE_MESSAGE_PREFIX
-                    + " [at least "
-                    + ByteSizeValue.ofBytes(total)
-                    + "] > "
-                    + maxSize
-                    + ", the limit set by ["
-                    + PlannerSettings.INTERMEDIATE_LOCAL_RELATION_MAX_SIZE.getKey()
-                    + "]"
-            );
+        if (total > resultLimit.maxSize().getBytes()) {
+            throw new IllegalArgumentException(resultLimit.exceededMessage(total, true));
         }
     }
 }

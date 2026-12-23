@@ -11,20 +11,26 @@ import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.common.cache.Cache;
 import org.elasticsearch.common.cache.CacheBuilder;
 import org.elasticsearch.common.cache.CacheLoader;
+import org.elasticsearch.common.cache.RemovalNotification;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.concurrent.KeyedLock;
+import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
+import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.xpack.esql.action.PlanningCpuTracker;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.BudgetedStorageProvider;
 import org.elasticsearch.xpack.esql.datasources.ColumnStatTypeSupport;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.StorageEntry;
+import org.elasticsearch.xpack.esql.datasources.StorageRetryCancellation;
 import org.elasticsearch.xpack.esql.datasources.cache.SourceStatsContribution.Provenance;
+import org.elasticsearch.xpack.esql.datasources.glob.CompactListingCodec;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalFailures;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
@@ -32,6 +38,8 @@ import org.elasticsearch.xpack.esql.datasources.spi.SourceStatistics;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 
 import java.io.Closeable;
+import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
@@ -45,14 +53,19 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.IntSupplier;
 import java.util.function.LongFunction;
 import java.util.function.LongSupplier;
+import java.util.function.Predicate;
+import java.util.function.Supplier;
 
 /**
  * Coordinator-only, in-memory cache service for external source metadata. Maintains five independent caches, one per kind of fact:
@@ -110,6 +123,25 @@ public class ExternalSourceCacheService implements Closeable {
     private final InFlightCache<ListingCacheKey, ListingCacheEntry> listingInFlightCache;
     /** Strictly monotonic prefix-chain ids ({@code > 0}); never reset on clear or disable. */
     private final AtomicLong nextPrefixChainId = new AtomicLong();
+    /** Strictly monotonic listing spill tickets ({@code > 0}); never reset on clear or disable. */
+    private final AtomicLong nextSpillTicket = new AtomicLong();
+    /** Per-partition maps of in-flight fresh SSD spill tickets; guarded strictly by the partition monitor. */
+    @SuppressWarnings("unchecked")
+    private final Map<ListingCacheKey, Long>[] pendingDiskTickets = (Map<ListingCacheKey, Long>[]) new HashMap<
+        ?,
+        ?>[InFlightCache.NUM_PARTITIONS];
+    private static final long DEFAULT_LISTING_DECODE_BUDGET_BYTES = 64L * 1024L * 1024L;
+    @Nullable
+    private volatile DiskSlabByteCache diskByteCache;
+    @Nullable
+    private volatile ThreadContext threadContext;
+    private volatile IntSupplier maxDiscoveredFilesForDecode = () -> Integer.MAX_VALUE;
+    private volatile CompactListingCodec.DecodeBudget listingDecodeBudget = new CompactListingCodec.DecodeBudget(
+        DEFAULT_LISTING_DECODE_BUDGET_BYTES
+    );
+    @Nullable
+    private volatile Runnable beforeSsdDecodeHandoffForTests;
+    private final LongAdder listingSpillsQueuedForTests = new LongAdder();
     private final long maxTotalBytes;
 
     /**
@@ -198,14 +230,23 @@ public class ExternalSourceCacheService implements Closeable {
     private final LongAdder statsAggregateIncomplete = new LongAdder();
     private final LongAdder schemaFanOutRefused = new LongAdder();
     private final LongSupplier clockNanos;
+    private final boolean expireCompleteListingsOnClock;
     private final long listingTtlNanos;
+    @Nullable
+    private volatile Consumer<Boolean> enabledChangeObserver;
 
     public ExternalSourceCacheService(Settings settings) {
-        this(settings, System::nanoTime);
+        this(settings, System::nanoTime, false);
     }
 
     ExternalSourceCacheService(Settings settings, LongSupplier clockNanos) {
+        this(settings, clockNanos, false);
+    }
+
+    /** Creates a cache service driven by the supplied nanosecond clock (intended for deterministic tests). */
+    public ExternalSourceCacheService(Settings settings, LongSupplier clockNanos, boolean expireCompleteListingsOnClock) {
         this.clockNanos = Objects.requireNonNull(clockNanos);
+        this.expireCompleteListingsOnClock = expireCompleteListingsOnClock;
         ByteSizeValue totalBudget = ExternalSourceCacheSettings.CACHE_SIZE.get(settings);
         this.maxTotalBytes = totalBudget.getBytes();
         this.enabled = ExternalSourceCacheSettings.CACHE_ENABLED.get(settings);
@@ -271,17 +312,32 @@ public class ExternalSourceCacheService implements Closeable {
             .setExpireAfterWrite(listingTtl)
             .build();
 
-        this.listingStore = WeightedStore.of("listing_cache", listingBudget, ListingCacheEntry::estimatedBytes, listingTtl);
+        this.listingStore = WeightedStore.of(
+            "listing_cache",
+            listingBudget,
+            ListingCacheEntry::estimatedBytes,
+            listingTtl,
+            this::onListingHeapRemoved
+        );
         this.prefixListingMaxEntryBytes = WeightedStore.perEntryCeiling(listingBudget / 4);
+        for (int i = 0; i < pendingDiskTickets.length; i++) {
+            pendingDiskTickets[i] = new HashMap<>();
+        }
         this.listingInFlightCache = new InFlightCache<>(
             listingStore,
             k -> listingPartitionOf(datasetId(k)),
-            PlanningCpuTracker::inheritMeteredCpu,
-            key -> {},
+            this::inheritFollowerContext,
+            (key, admitted) -> {
+                if (admitted) {
+                    CacheInsertionObserver.recordListingInserted();
+                }
+            },
             () -> enabled,
             v -> v instanceof CompleteListingEntry complete && isListingExpired(complete) == false,
             this::isCacheEntryExpired
         );
+        this.listingInFlightCache.setAdmissionStrategy(this::admitListing);
+        this.listingInFlightCache.setOnInvalidate(this::onListingInvalidate);
 
         logger.info(
             "External source cache initialized: total=[{}], schema=[{}], schemaMaxEntry=[{}], statistics=[{}], "
@@ -300,6 +356,61 @@ public class ExternalSourceCacheService implements Closeable {
             FILE_METADATA_CACHE_MAX_ENTRIES,
             listingTtl
         );
+    }
+
+    private <T> ActionListener<T> inheritFollowerContext(ActionListener<T> listener) {
+        return inheritFollowerContext(
+            listener,
+            captureThreadContext(),
+            StorageRetryCancellation.captureContext(),
+            CacheInsertionObserver.current()
+        );
+    }
+
+    private static <T> ActionListener<T> inheritFollowerContext(
+        ActionListener<T> listener,
+        @Nullable Supplier<ThreadContext.StoredContext> storedContext,
+        StorageRetryCancellation.ContextSnapshot callerContext,
+        @Nullable CacheInsertionObserver callerObserver
+    ) {
+        ActionListener<T> wrapped = BudgetedStorageProvider.inheritGate(PlanningCpuTracker.inheritMeteredCpu(listener));
+        return new ActionListener<>() {
+            @Override
+            public void onResponse(T response) {
+                runWithOriginContext(storedContext, callerContext, callerObserver, () -> wrapped.onResponse(response));
+            }
+
+            @Override
+            public void onFailure(Exception e) {
+                runWithOriginContext(storedContext, callerContext, callerObserver, () -> wrapped.onFailure(e));
+            }
+        };
+    }
+
+    @Nullable
+    private Supplier<ThreadContext.StoredContext> captureThreadContext() {
+        ThreadContext current = this.threadContext;
+        return current == null ? null : current.newRestorableContext(false);
+    }
+
+    private static void runWithOriginContext(
+        @Nullable Supplier<ThreadContext.StoredContext> storedContext,
+        StorageRetryCancellation.ContextSnapshot callerContext,
+        @Nullable CacheInsertionObserver callerObserver,
+        Runnable action
+    ) {
+        if (storedContext == null) {
+            try (Releasable ignoredObserver = CacheInsertionObserver.activate(callerObserver)) {
+                callerContext.run(action);
+            }
+            return;
+        }
+        try (
+            ThreadContext.StoredContext ignored = storedContext.get();
+            Releasable ignoredObserver = CacheInsertionObserver.activate(callerObserver)
+        ) {
+            callerContext.run(action);
+        }
     }
 
     /**
@@ -439,7 +550,15 @@ public class ExternalSourceCacheService implements Closeable {
      * ceiling; correct-or-miss (re-scan) is required instead.
      */
     private void putSchemaIfWithinCeiling(SchemaCacheKey key, SchemaCacheEntry entry) {
-        schemaStore.putIfWithinCeiling(key, entry);
+        Cache.PutResult result = schemaStore.putIfWithinCeilingWithResult(key, entry);
+        if (result.wasAbsent() && result.retained()) {
+            CacheInsertionObserver.recordSchemaInserted();
+        }
+    }
+
+    /** Test-only: registers a callback fired right after a follower attaches to an in-flight listing load. */
+    public void setOnListingWaiterSubscribedForTests(@Nullable Consumer<ListingCacheKey> hook) {
+        listingInFlightCache.setOnAsyncWaiterSubscribedForTests(hook);
     }
 
     /**
@@ -610,6 +729,65 @@ public class ExternalSourceCacheService implements Closeable {
     }
 
     /**
+     * Attaches an optional borrowed {@link DiskSlabByteCache} backing SSD spill and fallback reads for
+     * complete file listings. Passing {@code null} leaves baseline heap-only behavior unchanged.
+     * Ownership stays with the caller ({@code DataSourceModule}); this service never closes it.
+     */
+    public void attachDiskByteCache(@Nullable DiskSlabByteCache diskByteCache) {
+        attachDiskByteCache(diskByteCache, () -> Integer.MAX_VALUE);
+    }
+
+    /**
+     * Attaches an optional borrowed {@link DiskSlabByteCache} and the live {@code maxDiscoveredFiles}
+     * cap enforced before allocating decoded listing arrays.
+     */
+    public void attachDiskByteCache(@Nullable DiskSlabByteCache diskByteCache, IntSupplier maxDiscoveredFiles) {
+        attachDiskByteCache(diskByteCache, maxDiscoveredFiles, null);
+    }
+
+    /**
+     * Attaches an optional borrowed {@link DiskSlabByteCache}, the live {@code maxDiscoveredFiles}
+     * cap enforced before allocating decoded listing arrays, and the node {@link ThreadContext}
+     * captured and restored around async SSD fallback origin initiation and listener completions.
+     */
+    public void attachDiskByteCache(
+        @Nullable DiskSlabByteCache diskByteCache,
+        IntSupplier maxDiscoveredFiles,
+        @Nullable ThreadContext threadContext
+    ) {
+        this.diskByteCache = diskByteCache;
+        this.maxDiscoveredFilesForDecode = Objects.requireNonNull(maxDiscoveredFiles, "maxDiscoveredFiles");
+        this.threadContext = threadContext;
+    }
+
+    // Visible for testing
+    void setListingDecodeBudgetForTests(CompactListingCodec.DecodeBudget budget) {
+        this.listingDecodeBudget = Objects.requireNonNull(budget);
+    }
+
+    // Visible for testing
+    void setBeforeSsdDecodeHandoffForTests(@Nullable Runnable hook) {
+        this.beforeSsdDecodeHandoffForTests = hook;
+    }
+
+    // Visible for testing
+    static Object listingDiskKeyForTests(ListingCacheKey key) {
+        return new ListingDiskKey(key);
+    }
+
+    // Visible for testing
+    long listingSpillsQueuedForTests() {
+        return listingSpillsQueuedForTests.sum();
+    }
+
+    private boolean isDiskSpillActive() {
+        return enabled && diskByteCache != null;
+    }
+
+    /** Namespaces listing spill entries so shared-ring invalidation never touches footer/range keys. */
+    record ListingDiskKey(ListingCacheKey key) {}
+
+    /**
      * Returns a cached file listing or stores the provided one. The loader is only invoked
      * on a cache miss. When the cache is disabled, the loader is called directly (bypassing the cache).
      */
@@ -622,7 +800,7 @@ public class ExternalSourceCacheService implements Closeable {
         if (enabled == false) {
             return loader.load(key);
         }
-        return ((CompleteListingEntry) listingInFlightCache.getOrLoadSync(key, k -> new OrdinaryListingEntry(loader.load(k)), cancelled))
+        return ((CompleteListingEntry) listingInFlightCache.getOrLoadSync(key, k -> loadListingSync(k, loader, cancelled), cancelled))
             .fileList();
     }
 
@@ -641,9 +819,385 @@ public class ExternalSourceCacheService implements Closeable {
         }
         listingInFlightCache.getOrLoad(
             key,
-            c -> compute.accept(c.map(OrdinaryListingEntry::new)),
+            c -> loadListingAsync(key, compute, c),
             listener.safeMap(e -> ((CompleteListingEntry) e).fileList())
         );
+    }
+
+    private CompleteListingEntry loadListingSync(
+        ListingCacheKey key,
+        CacheLoader<ListingCacheKey, FileList> loader,
+        BooleanSupplier cancelled
+    ) throws Exception {
+        DiskSlabByteCache cache = this.diskByteCache;
+        if (cache != null && enabled) {
+            long capturedGen = listingInFlightCache.captureGeneration(key);
+            DiskSlabByteCache.ReadLease lease = cache.tryAcquireMetadataRead(new ListingDiskKey(key));
+            if (lease != null) {
+                if (cancelled.getAsBoolean()) {
+                    lease.close();
+                    throw new TaskCancelledException("Listing cancelled");
+                }
+                ExpiringListingEntry hit = decodeLease(cache, lease, maxDiscoveredFilesForDecode.getAsInt(), cancelled);
+                if (hit != null) {
+                    Runnable hook = beforeSsdDecodeHandoffForTests;
+                    if (hook != null) {
+                        hook.run();
+                    }
+                    if (cancelled.getAsBoolean()) {
+                        throw new TaskCancelledException("Listing cancelled");
+                    }
+                    if (isSsdHitStillValid(cache, lease, key, capturedGen, hit)) {
+                        return hit;
+                    }
+                }
+            }
+        }
+        return newCompleteListingEntry(loader.load(key));
+    }
+
+    private void loadListingAsync(
+        ListingCacheKey key,
+        Consumer<ActionListener<FileList>> compute,
+        ActionListener<ListingCacheEntry> innerListener
+    ) {
+        DiskSlabByteCache cache = this.diskByteCache;
+        if (cache == null || enabled == false) {
+            compute.accept(innerListener.map(this::newCompleteListingEntry));
+            return;
+        }
+        long capturedGen = listingInFlightCache.captureGeneration(key);
+        DiskSlabByteCache.ReadLease lease = cache.tryAcquireMetadataRead(new ListingDiskKey(key));
+        if (lease == null) {
+            compute.accept(innerListener.map(this::newCompleteListingEntry));
+            return;
+        }
+        BooleanSupplier cancelled = StorageRetryCancellation.current();
+        StorageRetryCancellation.ContextSnapshot callerContext = StorageRetryCancellation.captureContext();
+        CacheInsertionObserver callerObserver = CacheInsertionObserver.current();
+        Supplier<ThreadContext.StoredContext> storedContext = captureThreadContext();
+        ActionListener<ListingCacheEntry> wrapped = inheritFollowerContext(innerListener, storedContext, callerContext, callerObserver);
+        AtomicBoolean finished = new AtomicBoolean();
+        DiskSlabByteCache.ReadTask readTask = new DiskSlabByteCache.ReadTask() {
+            @Override
+            public void run() {
+                if (finished.compareAndSet(false, true) == false) {
+                    return;
+                }
+                if (cache.isClosed()) {
+                    lease.close();
+                    wrapped.onFailure(new IOException("disk cache closed"));
+                    return;
+                }
+                runWithOriginContext(storedContext, callerContext, callerObserver, () -> {
+                    ExpiringListingEntry hit;
+                    try {
+                        hit = decodeLease(cache, lease, maxDiscoveredFilesForDecode.getAsInt(), cancelled);
+                    } catch (TaskCancelledException e) {
+                        wrapped.onFailure(e);
+                        return;
+                    } catch (Throwable t) {
+                        logger.debug("unexpected error decoding spilled listing for key [{}]", key, t);
+                        hit = null;
+                    }
+                    if (hit != null) {
+                        Runnable hook = beforeSsdDecodeHandoffForTests;
+                        if (hook != null) {
+                            hook.run();
+                        }
+                        if (cancelled != null && cancelled.getAsBoolean()) {
+                            wrapped.onFailure(new TaskCancelledException("Listing cancelled"));
+                            return;
+                        }
+                        if (isSsdHitStillValid(cache, lease, key, capturedGen, hit)) {
+                            wrapped.onResponse(hit);
+                            return;
+                        }
+                    }
+                    try {
+                        compute.accept(wrapped.map(ExternalSourceCacheService.this::newCompleteListingEntry));
+                    } catch (Throwable t) {
+                        wrapped.onFailure(t instanceof Exception ex ? ex : new RuntimeException(t));
+                    }
+                });
+            }
+
+            @Override
+            public void abort() {
+                if (finished.compareAndSet(false, true)) {
+                    lease.close();
+                    wrapped.onFailure(new IOException("disk cache closed"));
+                }
+            }
+        };
+        try {
+            cache.submitRead(readTask);
+        } catch (RejectedExecutionException e) {
+            if (cache.isClosed()) {
+                readTask.abort();
+            } else if (finished.compareAndSet(false, true)) {
+                lease.close();
+                runWithOriginContext(
+                    storedContext,
+                    callerContext,
+                    callerObserver,
+                    () -> compute.accept(wrapped.map(this::newCompleteListingEntry))
+                );
+            }
+        }
+    }
+
+    private boolean isSsdHitStillValid(
+        DiskSlabByteCache cache,
+        DiskSlabByteCache.ReadLease lease,
+        ListingCacheKey key,
+        long capturedGen,
+        ExpiringListingEntry hit
+    ) {
+        return enabled
+            && diskByteCache == cache
+            && isListingExpired(hit) == false
+            && cache.isLeaseCurrent(lease)
+            && listingInFlightCache.captureGeneration(key) == capturedGen;
+    }
+
+    @Nullable
+    private ExpiringListingEntry decodeLease(
+        DiskSlabByteCache cache,
+        DiskSlabByteCache.ReadLease lease,
+        int maxFiles,
+        @Nullable BooleanSupplier cancelled
+    ) {
+        try (DiskSlabByteCache.VerifiedChunkReader reader = cache.openChunkReader(lease)) {
+            boolean hasExpiry = lease.hasExpiry();
+            long expiresAt = lease.expiresAtNanos();
+            long ticket = lease.ticket();
+            if (hasExpiry && clockNanos.getAsLong() - expiresAt >= 0L) {
+                return null;
+            }
+            CompactListingCodec.ByteSource source = (dst, off, len) -> {
+                if (cancelled != null && cancelled.getAsBoolean()) {
+                    throw new TaskCancelledException("Listing cancelled");
+                }
+                return reader.read(ByteBuffer.wrap(dst, off, len));
+            };
+            FileList decoded = CompactListingCodec.readFrom(source, reader.totalLength(), maxFiles, listingDecodeBudget);
+            if (reader.verifyExactEofAndCrc() == false) {
+                return null;
+            }
+            if (hasExpiry && clockNanos.getAsLong() - expiresAt >= 0L) {
+                return null;
+            }
+            if (cancelled != null && cancelled.getAsBoolean()) {
+                throw new TaskCancelledException("Listing cancelled");
+            }
+            return new ExpiringListingEntry(decoded, expiresAt, hasExpiry, ticket, true, reader.totalLength());
+        } catch (TaskCancelledException e) {
+            throw e;
+        } catch (IOException | RuntimeException e) {
+            logger.debug("failed to decode spilled listing from disk slab; treating as cache miss", e);
+            return null;
+        }
+    }
+
+    private CompleteListingEntry newCompleteListingEntry(FileList fileList) {
+        boolean spillActive = isDiskSpillActive();
+        if ((expireCompleteListingsOnClock || spillActive) && listingTtlNanos > 0L) {
+            int encodedLength = spillActive ? CompactListingCodec.computeEncodedLength(fileList) : -1;
+            return new ExpiringListingEntry(
+                fileList,
+                clockNanos.getAsLong() + listingTtlNanos,
+                true,
+                nextSpillTicket.incrementAndGet(),
+                false,
+                encodedLength
+            );
+        }
+        return new OrdinaryListingEntry(fileList);
+    }
+
+    private boolean isServableListing(ListingCacheEntry entry) {
+        return entry instanceof CompleteListingEntry complete && isListingExpired(complete) == false;
+    }
+
+    private boolean admitListing(ListingCacheKey key, ListingCacheEntry value, @Nullable ListingCacheEntry existing, long partitionGen) {
+        if ((value instanceof CompleteListingEntry) == false) {
+            Cache.PutResult putResult = listingStore.putWithResult(key, value);
+            boolean admitted = putResult.retained()
+                && (putResult.wasAbsent() || (existing != null && isServableListing(existing) == false));
+            if (admitted) {
+                CacheInsertionObserver.recordListingInserted();
+            }
+            return true;
+        }
+        CompleteListingEntry complete = (CompleteListingEntry) value;
+        if (isListingExpired(complete)) {
+            return false;
+        }
+        DiskSlabByteCache cache = this.diskByteCache;
+        if (cache == null || enabled == false) {
+            Cache.PutResult putResult = listingStore.putWithResult(key, complete);
+            boolean admitted = putResult.retained()
+                && (putResult.wasAbsent() || (existing != null && isServableListing(existing) == false));
+            if (admitted) {
+                CacheInsertionObserver.recordListingInserted();
+            }
+            return true;
+        }
+        ExpiringListingEntry expiring;
+        if (complete instanceof ExpiringListingEntry e) {
+            expiring = e;
+        } else {
+            boolean hasExpiry = listingTtlNanos > 0L;
+            long deadline = hasExpiry ? clockNanos.getAsLong() + listingTtlNanos : 0L;
+            expiring = new ExpiringListingEntry(complete.fileList(), deadline, hasExpiry, nextSpillTicket.incrementAndGet(), false, -1);
+        }
+        if (expiring.fromSsd()) {
+            if (expiring.estimatedBytes() <= listingStore.maxEntryBytes()) {
+                expiring.markAdmitted(partitionGen);
+                Cache.PutResult putResult = listingStore.putWithResult(key, expiring);
+                boolean admitted = putResult.retained()
+                    && (putResult.wasAbsent() || (existing != null && isServableListing(existing) == false));
+                if (admitted) {
+                    CacheInsertionObserver.recordListingInserted();
+                }
+                return putResult.retained();
+            }
+            // Oversize SSD hit: serve without rewriting the same slot or evicting heap.
+            return true;
+        }
+        ExpiringListingEntry stamped = expiring.ticket() > 0L
+            ? expiring
+            : new ExpiringListingEntry(
+                expiring.fileList(),
+                expiring.expiresAtNanos(),
+                expiring.hasExpiry(),
+                nextSpillTicket.incrementAndGet(),
+                false,
+                expiring.encodedLength()
+            );
+        int p = listingInFlightCache.partitionIndexOf(key);
+        cache.invalidate(new ListingDiskKey(key));
+        pendingDiskTickets[p].remove(key);
+        stamped.markAdmitted(partitionGen);
+        if (stamped.estimatedBytes() <= listingStore.maxEntryBytes()) {
+            Cache.PutResult putResult = listingStore.putWithResult(key, stamped);
+            boolean admitted = putResult.retained()
+                && (putResult.wasAbsent() || (existing != null && isServableListing(existing) == false));
+            if (admitted) {
+                CacheInsertionObserver.recordListingInserted();
+            }
+            return putResult.retained();
+        }
+        boolean queued = tryEnqueueSpill(cache, key, stamped, partitionGen, true);
+        if (queued) {
+            listingStore.invalidate(key);
+        }
+        return queued;
+    }
+
+    private void onListingHeapRemoved(RemovalNotification<ListingCacheKey, ListingCacheEntry> notification) {
+        if (notification.getRemovalReason() != RemovalNotification.RemovalReason.EVICTED) {
+            return;
+        }
+        if ((notification.getValue() instanceof ExpiringListingEntry) == false) {
+            return;
+        }
+        ExpiringListingEntry entry = (ExpiringListingEntry) notification.getValue();
+        long admittedGen = entry.admittedPartitionGeneration();
+        if (entry.ticket() <= 0L || admittedGen < 0L || enabled == false || isListingExpired(entry)) {
+            return;
+        }
+        DiskSlabByteCache cache = this.diskByteCache;
+        if (cache == null) {
+            return;
+        }
+        ListingCacheKey key = notification.getKey();
+        if (entry.fromSsd() && cache.hasLiveSlotWithTicketAtLeast(new ListingDiskKey(key), entry.ticket())) {
+            return;
+        }
+        tryEnqueueSpill(cache, key, entry, admittedGen, false);
+    }
+
+    private boolean tryEnqueueSpill(
+        DiskSlabByteCache cache,
+        ListingCacheKey key,
+        ExpiringListingEntry entry,
+        long capturedGen,
+        boolean freshPublish
+    ) {
+        if (isListingExpired(entry)) {
+            return false;
+        }
+        int exactLen = entry.encodedLength();
+        if (exactLen <= 0 || exactLen > cache.metaMaxEntryBytes()) {
+            return false;
+        }
+        ListingDiskKey diskKey = new ListingDiskKey(key);
+        int p = listingInFlightCache.partitionIndexOf(key);
+        long ticket = entry.ticket();
+        boolean hasExpiry = entry.hasExpiry();
+        long expiresAt = entry.expiresAtNanos();
+        DiskSlabByteCache.PublishAction publishAction = new DiskSlabByteCache.PublishAction() {
+            @Override
+            public void publish(Runnable commit) {
+                listingInFlightCache.runInPartition(key, () -> {
+                    try {
+                        if (enabled == false || diskByteCache != cache || isListingExpired(entry)) {
+                            return;
+                        }
+                        listingInFlightCache.runInPartitionIfGeneration(key, capturedGen, () -> {
+                            ListingCacheEntry cur = listingStore.cache().getIfCompleted(key);
+                            if (cur instanceof ExpiringListingEntry curExp && curExp.ticket() > ticket) {
+                                return false;
+                            }
+                            Long pending = pendingDiskTickets[p].get(key);
+                            if (pending != null && pending > ticket) {
+                                return false;
+                            }
+                            commit.run();
+                            return true;
+                        });
+                    } finally {
+                        if (freshPublish) {
+                            pendingDiskTickets[p].remove(key, ticket);
+                        }
+                    }
+                });
+            }
+
+            @Override
+            public void onAborted() {
+                if (freshPublish) {
+                    listingInFlightCache.runInPartition(key, () -> pendingDiskTickets[p].remove(key, ticket));
+                }
+            }
+        };
+        boolean queued = cache.offerStreamingAsync(
+            diskKey,
+            exactLen,
+            entry.producerHeapBytes(),
+            hasExpiry,
+            expiresAt,
+            ticket,
+            publishAction,
+            sink -> CompactListingCodec.writeTo(entry.fileList(), sink::write)
+        );
+        if (queued) {
+            listingSpillsQueuedForTests.increment();
+            if (freshPublish) {
+                pendingDiskTickets[p].put(key, ticket);
+            }
+        }
+        return queued;
+    }
+
+    private void onListingInvalidate(Predicate<ListingCacheKey> partMatch, int partition) {
+        pendingDiskTickets[partition].keySet().removeIf(partMatch);
+        DiskSlabByteCache cache = this.diskByteCache;
+        if (cache != null) {
+            cache.invalidateMatching(k -> k instanceof ListingDiskKey lk && partMatch.test(lk.key()));
+        }
     }
 
     public long captureListingGeneration(ListingCacheKey key) {
@@ -662,7 +1216,7 @@ public class ExternalSourceCacheService implements Closeable {
      */
     public void publishListingIfAbsent(ListingCacheKey key, FileList listing, long expectedGeneration) {
         if (enabled) {
-            listingInFlightCache.offerIfIdle(key, new OrdinaryListingEntry(listing), expectedGeneration);
+            listingInFlightCache.offerIfIdle(key, newCompleteListingEntry(listing), expectedGeneration);
         }
     }
 
@@ -686,12 +1240,17 @@ public class ExternalSourceCacheService implements Closeable {
             || withinListingAdmissionCaps(entries.size(), listedSoFar, maxDiscoveredFiles, maxListedObjects) == false) {
             return false;
         }
-        CompleteListingEntry entry = new OrdinaryListingEntry(compactor.apply(entries));
-        return entry.estimatedBytes() <= listingStore.maxEntryBytes() && listingInFlightCache.offerIfIdle(key, entry, expectedGeneration);
+        CompleteListingEntry entry = newCompleteListingEntry(compactor.apply(entries));
+        if (isDiskSpillActive() == false && entry.estimatedBytes() > listingStore.maxEntryBytes()) {
+            return false;
+        }
+        return listingInFlightCache.offerIfIdle(key, entry, expectedGeneration);
     }
 
-    /** Returns {@code key}'s cached listing if completed and unexpired, or {@code null} without stats or waiting on its sampled future;
-     * a concurrent {@code Cache.put} replacing a sync load in the same segment still holds that segment's write lock. */
+    /**
+     * Returns {@code key}'s cached listing if completed and unexpired, or {@code null} without stats or waiting on its sampled future;
+     * a concurrent {@code Cache.put} replacing a sync load in the same segment still holds that segment's write lock.
+     */
     @Nullable
     public FileList getListingIfPresent(ListingCacheKey key) {
         if (enabled == false) {
@@ -702,8 +1261,33 @@ public class ExternalSourceCacheService implements Closeable {
             : null;
     }
 
+    /**
+     * Returns {@code key}'s completed, unexpired listing if present and accepted by {@code accept},
+     * touching LRU and recording a cache hit only when the exact validated entry is still resident.
+     * Returns {@code null} on miss, expiry, rejection, concurrent replacement/invalidation, or
+     * disabled cache without waiting on in-flight loads.
+     */
+    @Nullable
+    public FileList getListingIfMatching(ListingCacheKey key, Predicate<FileList> accept) {
+        if (enabled == false) {
+            return null;
+        }
+        if (listingStore.cache().getIfCompleted(key) instanceof CompleteListingEntry entry && isListingExpired(entry) == false) {
+            FileList fileList = entry.fileList();
+            if (accept.test(fileList)
+                && isListingExpired(entry) == false
+                && listingStore.get(key) == entry
+                && isListingExpired(entry) == false) {
+                return fileList;
+            }
+        }
+        return null;
+    }
+
     private boolean isListingExpired(CompleteListingEntry entry) {
-        return entry instanceof ExpiringListingEntry expiring && clockNanos.getAsLong() - expiring.expiresAtNanos() >= 0L;
+        return entry instanceof ExpiringListingEntry expiring
+            && expiring.hasExpiry()
+            && clockNanos.getAsLong() - expiring.expiresAtNanos() >= 0L;
     }
 
     private boolean isCacheEntryExpired(ListingCacheEntry entry) {
@@ -735,9 +1319,72 @@ public class ExternalSourceCacheService implements Closeable {
         }
     }
 
-    record ExpiringListingEntry(FileList fileList, long expiresAtNanos) implements CompleteListingEntry {
-        ExpiringListingEntry {
-            Objects.requireNonNull(fileList, "null listing");
+    static final class ExpiringListingEntry implements CompleteListingEntry {
+        private final FileList fileList;
+        private final long expiresAtNanos;
+        private final boolean hasExpiry;
+        private final long ticket;
+        private final boolean fromSsd;
+        private final int encodedLength;
+        private volatile long admittedPartitionGeneration = -1L;
+
+        ExpiringListingEntry(FileList fileList, long expiresAtNanos) {
+            this(fileList, expiresAtNanos, true, 0L, false, -1);
+        }
+
+        ExpiringListingEntry(FileList fileList, long expiresAtNanos, boolean hasExpiry, long ticket, boolean fromSsd, int encodedLength) {
+            this.fileList = Objects.requireNonNull(fileList, "null listing");
+            this.expiresAtNanos = expiresAtNanos;
+            this.hasExpiry = hasExpiry;
+            this.ticket = ticket;
+            this.fromSsd = fromSsd;
+            this.encodedLength = encodedLength;
+        }
+
+        @Override
+        public FileList fileList() {
+            return fileList;
+        }
+
+        long expiresAtNanos() {
+            return expiresAtNanos;
+        }
+
+        boolean hasExpiry() {
+            return hasExpiry;
+        }
+
+        long ticket() {
+            return ticket;
+        }
+
+        boolean fromSsd() {
+            return fromSsd;
+        }
+
+        int encodedLength() {
+            return encodedLength;
+        }
+
+        long producerHeapBytes() {
+            long base = saturatingAdd(LISTING_ENTRY_SHALLOW_BYTES, fileList.planningBytes());
+            return saturatingAdd(base, fileList.listingWarningBytes());
+        }
+
+        private static long saturatingAdd(long a, long b) {
+            long sum = a + b;
+            if (((a ^ sum) & (b ^ sum)) < 0L) {
+                return Long.MAX_VALUE;
+            }
+            return sum;
+        }
+
+        long admittedPartitionGeneration() {
+            return admittedPartitionGeneration;
+        }
+
+        void markAdmitted(long partitionGeneration) {
+            this.admittedPartitionGeneration = partitionGeneration;
         }
 
         @Override
@@ -941,13 +1588,46 @@ public class ExternalSourceCacheService implements Closeable {
         List<StorageEntry> combined = new ArrayList<>(totalKept);
         combined.addAll(snapshot.entries());
         combined.addAll(tailEntries);
-        CompleteListingEntry deadlineEntry = new ExpiringListingEntry(compactor.apply(combined), snapshot.expiresAtNanos());
-        if (deadlineEntry.estimatedBytes() > listingStore.maxEntryBytes()) {
+        FileList compacted = compactor.apply(combined);
+        int encodedLength = isDiskSpillActive() ? CompactListingCodec.computeEncodedLength(compacted) : -1;
+        ExpiringListingEntry deadlineEntry = new ExpiringListingEntry(
+            compacted,
+            snapshot.expiresAtNanos(),
+            true,
+            nextSpillTicket.incrementAndGet(),
+            false,
+            encodedLength
+        );
+        if (deadlineEntry.estimatedBytes() <= listingStore.maxEntryBytes()) {
+            return listingInFlightCache.runIfNoFlightWithGeneration(key, gen -> {
+                if (listingStore.cache().getIfCompleted(key) == snapshot && hasPromotionTtlRemaining(snapshot)) {
+                    deadlineEntry.markAdmitted(gen);
+                    DiskSlabByteCache cache = this.diskByteCache;
+                    if (cache != null) {
+                        int p = listingInFlightCache.partitionIndexOf(key);
+                        cache.invalidate(new ListingDiskKey(key));
+                        pendingDiskTickets[p].remove(key);
+                    }
+                    listingStore.put(key, deadlineEntry);
+                    return true;
+                }
+                return false;
+            });
+        }
+        if (isDiskSpillActive() == false) {
             return false;
         }
-        return listingInFlightCache.runIfNoFlight(key, () -> {
-            if (listingStore.cache().getIfCompleted(key) == snapshot && hasPromotionTtlRemaining(snapshot)) {
-                listingStore.put(key, deadlineEntry);
+        return listingInFlightCache.runIfNoFlightWithGeneration(key, gen -> {
+            if (listingStore.cache().getIfCompleted(key) != snapshot || hasPromotionTtlRemaining(snapshot) == false) {
+                return false;
+            }
+            DiskSlabByteCache cache = this.diskByteCache;
+            if (cache == null || enabled == false) {
+                return false;
+            }
+            deadlineEntry.markAdmitted(gen);
+            if (tryEnqueueSpill(cache, key, deadlineEntry, gen, true)) {
+                listingStore.invalidate(key);
                 return true;
             }
             return false;
@@ -962,10 +1642,10 @@ public class ExternalSourceCacheService implements Closeable {
     }
 
     private boolean withinListingAdmissionCaps(int totalKept, long listedSoFar, int maxDiscoveredFiles, int maxListedObjects) {
-        return totalKept > 0
-            && totalKept <= maxDiscoveredFiles
-            && listedSoFar <= maxListedObjects
-            && PrefixListingEntry.estimateBytes(totalKept) <= listingStore.maxEntryBytes();
+        if (totalKept <= 0 || totalKept > maxDiscoveredFiles || listedSoFar > maxListedObjects) {
+            return false;
+        }
+        return isDiskSpillActive() || PrefixListingEntry.estimateBytes(totalKept) <= listingStore.maxEntryBytes();
     }
 
     /**
@@ -2393,14 +3073,27 @@ public class ExternalSourceCacheService implements Closeable {
         statisticsStore.putIfWithinCeiling(key, new StatisticsRecord(merged));
     }
 
+    public void setEnabledChangeObserver(@Nullable Consumer<Boolean> observer) {
+        this.enabledChangeObserver = observer;
+    }
+
     public void setEnabled(boolean enabled) {
+        boolean changed = false;
         if (enabled == false && this.enabled) {
             this.enabled = false;
             clearAll();
             logger.info("External source cache disabled and cleared");
+            changed = true;
         } else if (enabled && this.enabled == false) {
             this.enabled = true;
             logger.info("External source cache re-enabled");
+            changed = true;
+        }
+        if (changed) {
+            Consumer<Boolean> observer = enabledChangeObserver;
+            if (observer != null) {
+                observer.accept(enabled);
+            }
         }
     }
 

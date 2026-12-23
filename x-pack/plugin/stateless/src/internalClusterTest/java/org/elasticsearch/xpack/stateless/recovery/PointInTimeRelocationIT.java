@@ -1294,6 +1294,7 @@ public class PointInTimeRelocationIT extends AbstractStatelessPluginIntegTestCas
             assertEquals(1L, searchServiceA.getActivePITContexts());
             assertEquals(0L, searchServiceB.getActivePITContexts());
         });
+        assertResponse(prepareSearch().setPointInTime(new PointInTimeBuilder(pitId)), resp -> assertHitCount(resp, numDocs));
 
         logger.info("--> relocating the search shard from [{}] to [{}] again", searchNodeA, searchNodeB);
         updateIndexSettings(Settings.builder().put("index.routing.allocation.exclude._name", searchNodeA), indexName);

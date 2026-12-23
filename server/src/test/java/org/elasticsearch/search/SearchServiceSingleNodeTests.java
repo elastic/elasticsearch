@@ -4233,7 +4233,7 @@ public class SearchServiceSingleNodeTests extends ESSingleNodeTestCase {
     /// reference, so the shard lock is never released.
     public void testRelocatedPitContextBackToOriginNodeCanBeFreed() {
         final var searchService = getInstanceFromNode(SearchService.class);
-        final var indexService = createIndex("index");
+        final var indexService = createIndex("index", Settings.builder().put("index.refresh_interval", -1).build());
         final var shard = indexService.getShard(0);
 
         // The PIT is opened on this node, its id has this node's session id.

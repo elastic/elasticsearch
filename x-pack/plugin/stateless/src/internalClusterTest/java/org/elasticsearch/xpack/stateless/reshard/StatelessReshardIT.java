@@ -124,6 +124,7 @@ import org.elasticsearch.telemetry.TestTelemetryPlugin;
 import org.elasticsearch.test.InternalTestCluster;
 import org.elasticsearch.test.MockLog;
 import org.elasticsearch.test.disruption.BlockMasterServiceOnMaster;
+import org.elasticsearch.test.disruption.NetworkDisruption;
 import org.elasticsearch.test.disruption.ServiceDisruptionScheme;
 import org.elasticsearch.test.junit.annotations.TestLogging;
 import org.elasticsearch.test.transport.MockTransportService;
@@ -147,7 +148,10 @@ import org.elasticsearch.xpack.stateless.action.TransportNewCommitNotificationAc
 import org.elasticsearch.xpack.stateless.cache.DefaultWarmingRatioProviderFactory;
 import org.elasticsearch.xpack.stateless.cache.SearchCommitPrefetcher;
 import org.elasticsearch.xpack.stateless.cache.SearchCommitPrefetcherDynamicSettings;
+import org.elasticsearch.xpack.stateless.cache.SearchRecoveryMetricAttributes;
 import org.elasticsearch.xpack.stateless.cache.SearchRecoveryTimeoutCalculationService;
+import org.elasticsearch.xpack.stateless.cache.SearchRecoveryWaitOutcome;
+import org.elasticsearch.xpack.stateless.cache.SearchRecoveryWarmingWaitService;
 import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService;
 import org.elasticsearch.xpack.stateless.commits.BccBlob;
 import org.elasticsearch.xpack.stateless.commits.StatelessCommitService;
@@ -5878,7 +5882,7 @@ public class StatelessReshardIT extends AbstractStatelessPluginIntegTestCase {
 
     // Tests that the stale split (based on target shard primary term gets cancelled even after the copy phase).
     public void testCancellationOfSplitRightBeforeHandoff() throws Exception {
-        startMasterOnlyNode();
+        String masterNode = startMasterOnlyNode();
         String indexNode1 = startIndexNode(
             Settings.builder().put(ObjectStoreService.TYPE_SETTING.getKey(), ObjectStoreService.ObjectStoreType.MOCK).build()
         );
@@ -5891,12 +5895,10 @@ public class StatelessReshardIT extends AbstractStatelessPluginIntegTestCase {
             indexSettings(1, 1).put(ShardsLimitAllocationDecider.INDEX_TOTAL_SHARDS_PER_NODE_SETTING.getKey(), 1).build()
         );
         ensureGreen(indexName);
-        Index index = resolveIndex(indexName);
 
         int numDocs = 100;
         indexDocs(indexName, numDocs);
-        refresh(indexName);
-        assertHitCount(prepareSearch(indexName), numDocs);
+        // Note that we don't refresh so that we know we need to flush and we can block the flush below.
 
         // Disable rebalancing so that the source shard doesn't move until we want it to.
         updateClusterSettings(Settings.builder().put(EnableAllocationDecider.CLUSTER_ROUTING_REBALANCE_ENABLE_SETTING.getKey(), "none"));
@@ -5920,7 +5922,7 @@ public class StatelessReshardIT extends AbstractStatelessPluginIntegTestCase {
             }
         });
 
-        // Node for the target shard.
+        // Initial node for the target shard.
         String indexNode2 = startIndexNode();
         ensureStableCluster(5);
 
@@ -5928,26 +5930,36 @@ public class StatelessReshardIT extends AbstractStatelessPluginIntegTestCase {
 
         safeAwait(handoffFirstFlushEntered);
 
-        // Fail the target shard node, on recovery it will perform START_SPLIT again and that should cancel the previous split attempt.
-        internalCluster().restartNode(indexNode2);
-        ensureStableCluster(5);
+        // Reallocate the target shard with a new primary term.
+        // On recovery, it will perform START_SPLIT again and that should cancel the previous split attempt.
+        String indexNode3 = startIndexNode();
+        ensureStableCluster(6);
 
         // We need to wait until we actually see the new split happen to exercise the code path we are interested in.
         var newStartSplit = new CountDownLatch(1);
-        MockTransportService.getInstance(indexNode2).addSendBehavior((connection, requestId, action, request, options) -> {
+        MockTransportService.getInstance(indexNode3).addSendBehavior((connection, requestId, action, request, options) -> {
             if (action.equals(TransportReshardSplitAction.START_SPLIT_ACTION_NAME)) {
                 newStartSplit.countDown();
             }
             connection.sendRequest(requestId, action, request, options);
         });
 
-        safeAwait(newStartSplit);
+        var disruption = new NetworkDisruption(new NetworkDisruption.TwoPartitions(masterNode, indexNode2), NetworkDisruption.DISCONNECT);
+        disruption.applyToCluster(internalCluster());
+        disruption.startDisrupting();
+        try {
+            // Wait to observe the isolation.
+            awaitClusterState(masterNode, cs -> cs.nodes().getNodes().values().stream().noneMatch(n -> n.getName().equals(indexNode2)));
 
-        handoffFirstFlushBlocked.countDown();
+            safeAwait(newStartSplit);
 
-        waitForReshardCompletion(indexName);
-        ensureGreen(indexName);
-        assertHitCount(prepareSearch(indexName), numDocs);
+            handoffFirstFlushBlocked.countDown();
+
+            awaitClusterState(masterNode, (state) -> state.projectState().metadata().index(indexName).getReshardingMetadata() == null);
+        } finally {
+            disruption.stopDisrupting();
+            NetworkDisruption.ensureFullyConnectedCluster(internalCluster());
+        }
     }
 
     @Override
@@ -6401,13 +6413,11 @@ public class StatelessReshardIT extends AbstractStatelessPluginIntegTestCase {
         telemetry.collect();
         // The WARMING_COMPLETE outcome is only recorded when recovery blocks until warming finishes. Without the fix, the reshard target
         // search shard uses skip() (fire-and-forget), which records NO_WAIT instead.
-        boolean hasWarmingComplete = telemetry.getDoubleHistogramMeasurement(
-            SharedBlobCacheWarmingService.SEARCH_RECOVERY_WAIT_DURATION_METRIC
-        )
+        boolean hasWarmingComplete = telemetry.getDoubleHistogramMeasurement(SearchRecoveryWarmingWaitService.DURATION_METRIC)
             .stream()
             .anyMatch(
-                m -> SharedBlobCacheWarmingService.SearchRecoveryWaitOutcome.WARMING_COMPLETE.name()
-                    .equals(m.attributes().get(SharedBlobCacheWarmingService.SEARCH_RECOVERY_WAIT_OUTCOME_ATTRIBUTE_KEY))
+                m -> SearchRecoveryWaitOutcome.WARMING_COMPLETE.name()
+                    .equals(m.attributes().get(SearchRecoveryMetricAttributes.OUTCOME_ATTRIBUTE_KEY))
             );
         assertThat("reshard target search shard recovery should have blocked until warming completed", hasWarmingComplete, is(true));
 

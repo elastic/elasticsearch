@@ -79,6 +79,7 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.escf.ColumnarPayloadColumn;
 import org.elasticsearch.escf.EscfColumn;
 import org.elasticsearch.escf.EscfColumnBuilder;
+import org.elasticsearch.escf.EscfColumnCursor;
 import org.elasticsearch.escf.EscfColumnData;
 import org.elasticsearch.escf.EscfColumnKind;
 import org.elasticsearch.escf.EscfColumnTransforms;
@@ -1146,7 +1147,7 @@ public final class TextFieldMapper extends FieldMapper {
 
             List<BytesRef> bytesRefs = values.stream().map(this::indexedValueForSearch).toList();
             if (usesBinaryDocValues) {
-                return binaryQueries().terms(name(), bytesRefs);
+                return chargeTermsQuery(binaryQueries().terms(name(), bytesRefs), context);
             } else {
                 return SortedSetDocValuesField.newSlowSetQuery(name(), bytesRefs);
             }
@@ -1178,7 +1179,7 @@ public final class TextFieldMapper extends FieldMapper {
             }
             failIfNotIndexedNorDocValuesFallback(context);
             if (usesBinaryDocValues) {
-                return binaryQueries().prefix(name(), value, caseInsensitive);
+                return chargePrefixQuery(binaryQueries().prefix(name(), value, caseInsensitive), context);
             }
             if (caseInsensitive == false) {
                 return new PrefixQuery(new Term(name(), value), MultiTermQuery.DOC_VALUES_REWRITE);
@@ -2078,15 +2079,6 @@ public final class TextFieldMapper extends FieldMapper {
     }
 
     @Override
-    public void recordEmptyArrayInOrder(LuceneDocument doc) {
-        if (fieldType().usesColumnarPayload()) {
-            ColumnarBinaryDocValuesField.recordEmptyArray(doc, fieldType().name(), payloadTypeWhenValueless);
-        } else {
-            super.recordEmptyArrayInOrder(doc);
-        }
-    }
-
-    @Override
     public StringColumnOptions columnarStringOptions() {
         // Text values are long and mostly all different, so surveying for a dictionary reads the column only to
         // conclude that nothing repeats often enough to name.
@@ -2193,6 +2185,8 @@ public final class TextFieldMapper extends FieldMapper {
             final FixedBitSet valuelessDocs = columnar && payloadTypeWhenValueless != null ? new FixedBitSet(docCount) : null;
             final boolean strictColumnar = indexSettings.getMode().isStrictColumnar();
             final boolean dropsNulls = ColumnarNullPolicy.dropsNulls(indexSettings);
+            // Follows the value cursor to each finished document, to tell whether its field was a bare null.
+            final EscfColumnCursor columnCursor = strictColumnar ? source.cursor() : null;
 
             while (true) {
                 final int nextDoc = cursor.nextDoc();
@@ -2200,7 +2194,10 @@ public final class TextFieldMapper extends FieldMapper {
                     if (binaryDvs != null && docSlotCount > 0) {
                         // A bare null is the field being absent, matching the row path, and whichever layout is writing: the
                         // document keeps no slot for it. Only a null written inside the field's own array keeps its place.
-                        final boolean bareNull = strictColumnar && hasNonNull == false && source.isNull(currentDoc);
+                        final boolean bareNull = strictColumnar
+                            && hasNonNull == false
+                            && columnCursor.advanceTo(currentDoc)
+                            && columnCursor.isNull();
                         if (columnar) {
                             if (bareNull == false) {
                                 // An all-null document is a payload like any other, which is why no companion count

@@ -732,15 +732,30 @@ public class S3DataSourceValidatorTests extends AbstractDataSourceValidatorTests
             "{year}/{month}",
             validator.validateDataset(Map.of(), "s3://b/p", Map.of("partition_path", "{year}/{month}")).get("partition_path")
         );
+        assertEquals(
+            "dt={year}-{month}-{day}",
+            validator.validateDataset(
+                Map.of(),
+                "s3://b/p",
+                Map.of("partition_detection", "template", "partition_path", "dt={year}-{month}-{day}")
+            ).get("partition_path")
+        );
     }
 
     public void testValidateDatasetRejectsPlaceholderlessPartitionPath() {
         ValidationException e = expectThrows(
             ValidationException.class,
-            () -> validator.validateDataset(Map.of(), "s3://b/p", Map.of("partition_path", "year={year}"))
+            () -> validator.validateDataset(Map.of(), "s3://b/p", Map.of("partition_path", "year/month"))
         );
         assertThat(e.getMessage(), containsString("partition_path"));
-        assertThat(e.getMessage(), containsString("{name}"));
+        assertThat(e.getMessage(), containsString("names no columns"));
+
+        ValidationException autoComposite = expectThrows(
+            ValidationException.class,
+            () -> validator.validateDataset(Map.of(), "s3://b/p", Map.of("partition_path", "year={year}"))
+        );
+        assertThat(autoComposite.getMessage(), containsString("partition_path"));
+        assertThat(autoComposite.getMessage(), containsString("template"));
     }
 
     public void testValidateDatasetRejectsGlobShapedPartitionPath() {

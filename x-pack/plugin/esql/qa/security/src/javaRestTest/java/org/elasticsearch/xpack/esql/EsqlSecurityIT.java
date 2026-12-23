@@ -32,6 +32,7 @@ import org.elasticsearch.xcontent.json.JsonXContent;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.datasources.EsqlDataSourcesCapabilities;
 import org.elasticsearch.xpack.esql.datasources.Federation;
+import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.ClassRule;
@@ -1045,6 +1046,45 @@ public class EsqlSecurityIT extends ESRestTestCase {
         assertThat(respMap.get("values"), equalTo(List.of(List.of(10.0))));
     }
 
+    /**
+     * Both executions of an INLINE STATS read the snapshot under the user's document level security.
+     */
+    public void testDocumentLevelSecurityWithInlineStats() throws Exception {
+        Response resp = runESQLCommand("user3", "from index | inline stats total = sum(value) | stats rows = count(*), total = max(total)");
+        assertOK(resp);
+        assertThat(entityAsMap(resp).get("values"), equalTo(List.of(List.of(1, 10.0))));
+    }
+
+    /**
+     * Both executions of an INLINE STATS read the snapshot under the user's field level security.
+     */
+    public void testFieldLevelSecurityWithInlineStats() throws Exception {
+        Response resp = runESQLCommand("fls_user", "from index | inline stats m = max(value) | sort value | limit 1");
+        assertOK(resp);
+        Map<String, Object> respMap = entityAsMap(resp);
+        @SuppressWarnings("unchecked")
+        List<String> columns = ((List<Map<String, Object>>) respMap.get("columns")).stream().map(c -> (String) c.get("name")).toList();
+        assertThat(columns, hasItem("m"));
+        assertThat(columns, not(hasItem("org")));
+    }
+
+    /**
+     * A user with privileges on an alias only can't open a point in time on its index, so a query that needs a snapshot fails.
+     * Without the snapshot, it reads through the alias.
+     */
+    public void testAliasOnlyPrivilegesWithInlineStats() throws Exception {
+        String query = "from first-alias | inline stats total = sum(value) | stats rows = count(*), total = max(total)";
+        if (EsqlFlags.QUERY_SNAPSHOT_FEATURE_FLAG.isEnabled()) {
+            ResponseException e = expectThrows(ResponseException.class, () -> runESQLCommand("alias_user1", query));
+            assertThat(e.getResponse().getStatusLine().getStatusCode(), equalTo(HttpStatus.SC_FORBIDDEN));
+            assertThat(e.getMessage(), containsString("indices:data/read/open_point_in_time"));
+        } else {
+            Response resp = runESQLCommand("alias_user1", query);
+            assertOK(resp);
+            assertThat(entityAsMap(resp).get("values"), equalTo(List.of(List.of(1, 31.0))));
+        }
+    }
+
     public void testDocumentLevelSecurityFromStar() throws Exception {
         Response resp = runESQLCommand("user3", "from in*x | stats sum=sum(value)");
         assertOK(resp);
@@ -1067,12 +1107,12 @@ public class EsqlSecurityIT extends ESRestTestCase {
         );
         createIndex("eql-events", Settings.EMPTY, """
             "properties":{"@timestamp":{"type":"date"},"event":{"properties":{"category":{"type":"keyword"}}},\
-            "message":{"type":"keyword"}}
+            "message":{"type":"keyword"},"host":{"type":"keyword"}}
             """);
         for (String doc : List.of("""
-            {"@timestamp":"2024-01-01T00:00:01Z","event":{"category":"process"},"message":"a"}""", """
-            {"@timestamp":"2024-01-01T00:00:02Z","event":{"category":"process"},"message":"b"}""", """
-            {"@timestamp":"2024-01-01T00:00:03Z","event":{"category":"network"},"message":"c"}""")) {
+            {"@timestamp":"2024-01-01T00:00:01Z","event":{"category":"process"},"message":"a","host":"h1"}""", """
+            {"@timestamp":"2024-01-01T00:00:02Z","event":{"category":"process"},"message":"b","host":"h1"}""", """
+            {"@timestamp":"2024-01-01T00:00:03Z","event":{"category":"network"},"message":"c","host":"h1"}""")) {
             Request indexDoc = new Request("POST", "/eql-events/_doc");
             indexDoc.setJsonEntity(doc);
             assertOK(client().performRequest(indexDoc));
@@ -1091,6 +1131,30 @@ public class EsqlSecurityIT extends ESRestTestCase {
         Response network = runESQLCommand("eql_dls_user", "EQL eql-events \"network where true\" WITH {\"size\": 100} | KEEP message");
         assertOK(network);
         assertThat(entityAsMap(network).get("values"), equalTo(List.of()));
+
+        for (String mode : List.of("sample", "sequence")) {
+            String acrossCategories = "EQL eql-events \""
+                + mode
+                + " by host [process where true] [network where true]\" WITH {\"size\": 100}"
+                + " | KEEP _sequence_stage, event.category | SORT _sequence_stage";
+            Response admin = runESQLCommand("test-admin", acrossCategories);
+            assertOK(admin);
+            assertThat(mode, entityAsMap(admin).get("values"), equalTo(List.of(List.of(0, "process"), List.of(1, "network"))));
+
+            Response hidden = runESQLCommand("eql_dls_user", acrossCategories);
+            assertOK(hidden);
+            assertThat(mode, entityAsMap(hidden).get("values"), equalTo(List.of()));
+
+            Response visible = runESQLCommand(
+                "eql_dls_user",
+                "EQL eql-events \""
+                    + mode
+                    + " by host [process where true] [process where true]\" WITH {\"size\": 100} | KEEP message"
+                    + " | SORT message"
+            );
+            assertOK(visible);
+            assertThat(mode, entityAsMap(visible).get("values"), equalTo(List.of(List.of("a"), List.of("b"))));
+        }
 
         // user2 has no privilege on eql-events: the EQL command is denied at resolution exactly like FROM.
         ResponseException denied = expectThrows(

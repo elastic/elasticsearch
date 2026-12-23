@@ -7003,7 +7003,8 @@ public class InternalEngineTests extends EngineTestCase {
                                     true,
                                     randomBoolean(),
                                     randomBoolean(),
-                                    randomLongBetween(1, ByteSizeValue.ofMb(32).getBytes())
+                                    randomLongBetween(1, ByteSizeValue.ofMb(32).getBytes()),
+                                    RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes()
                                 )
                             ) {}
                         } else {
@@ -8271,7 +8272,16 @@ public class InternalEngineTests extends EngineTestCase {
         ) {
             IllegalStateException exc = expectThrows(
                 IllegalStateException.class,
-                () -> engine.newChangesSnapshot("test", 0, 1000, true, true, true, randomLongBetween(1, ByteSizeValue.ofMb(32).getBytes()))
+                () -> engine.newChangesSnapshot(
+                    "test",
+                    0,
+                    1000,
+                    true,
+                    true,
+                    true,
+                    randomLongBetween(1, ByteSizeValue.ofMb(32).getBytes()),
+                    RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes()
+                )
             );
             assertThat(exc.getMessage(), containsString("unavailable"));
         }

@@ -97,6 +97,51 @@ public class PlainBlockWindowTests extends ColumnarStringTestCase {
         );
     }
 
+    /**
+     * An entry of the skip region that spans windows starts its first window: no value of that window is in the entry
+     * before. Both kinds are checked: separators for ascending values, filters otherwise.
+     */
+    public void testSkipEntriesThatSpanWindowsStartOne() throws IOException {
+        blockWindowSize = 1 << between(2, 8);
+        final boolean ascending = randomBoolean();
+        final BytesRef[][] docSlots = new BytesRef[between(2, 60) * blockWindowSize][];
+        long numValues = 0;
+        for (int start = 0; start < docSlots.length; start += blockWindowSize) {
+            // Empty, sparse, half full or dense; the first window holds values so the column has some.
+            final int every = start == 0 ? 1 : randomFrom(0, between(blockWindowSize / 4 + 1, blockWindowSize), between(1, 4), 1);
+            final int length = between(1, 60);
+            for (int doc = start; every > 0 && doc < start + blockWindowSize; doc += every) {
+                final String value = ascending
+                    ? String.format(Locale.ROOT, "v-%08d", doc) + "x".repeat(length)
+                    : randomAlphaOfLength(length);
+                docSlots[doc] = new BytesRef[] { new BytesRef(value) };
+                numValues++;
+            }
+        }
+        final long slots = numValues;
+        final StringColumnOptions.Sizes sizes = PlainStringColumnSkipperTests.sizes(128, between(64, 2048), NO_VALUE_CAP);
+        withColumnAndSkipIndex(docSlots, PlainStringColumnSkipperTests.plain(true, sizes), (metadata, reader, skip) -> {
+            final StringColumnMetadata.Plain.Skipper skipper = ((StringColumnMetadata.Plain) metadata).skipper();
+            if (skipper == null) {
+                return; // a single chunk, so no entries
+            }
+            final PlainSkipKind.Reader entries = PlainSkipKind.forId(skipper.kind()).newReader(skipper, slots, skip);
+            for (int entry = 0; entry < entries.entryCount(); entry++) {
+                final int firstDoc = entries.firstDoc(entry);
+                final int end = entry + 1 < entries.entryCount() ? entries.firstDoc(entry + 1) : docSlots.length;
+                int lastDoc = firstDoc;
+                for (int doc = firstDoc; doc < end; doc++) {
+                    lastDoc = docSlots[doc] == null ? lastDoc : doc;
+                }
+                if (lastDoc / blockWindowSize != firstDoc / blockWindowSize) {
+                    for (int doc = firstDoc / blockWindowSize * blockWindowSize; doc < firstDoc; doc++) {
+                        assertNull("entry " + entry + " spans windows but doc " + doc + " of its first is before it", docSlots[doc]);
+                    }
+                }
+            }
+        });
+    }
+
     /** The entries of the skip region, one per chunk, of a plain column written with chunks of {@code chunkBytes}. */
     private List<PlainSkipFixture.Parsed> chunks(BytesRef[][] docSlots, int chunkBytes) throws IOException {
         final StringColumnOptions.Sizes sizes = PlainStringColumnSkipperTests.sizes(128, chunkBytes, NO_VALUE_CAP);

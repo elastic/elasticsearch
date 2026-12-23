@@ -22,10 +22,10 @@ import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.escf.EscfColumn;
 import org.elasticsearch.escf.EscfColumnBuilder;
+import org.elasticsearch.escf.EscfColumnCursor;
 import org.elasticsearch.escf.EscfColumnData;
 import org.elasticsearch.escf.EscfColumnKind;
 import org.elasticsearch.escf.LuceneBinaryColumn;
-import org.elasticsearch.escf.PresentDocIterator;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.fielddata.FieldDataContext;
 import org.elasticsearch.index.fielddata.FormattedDocValues;
@@ -477,9 +477,9 @@ public class HistogramFieldMapper extends FieldMapper {
      */
     @Override
     protected void doMapColumnBatch(BatchMappingContext ctx, EscfColumn column) {
-        final PresentDocIterator presentDocs = column.presentDocs();
-        for (int row = presentDocs.nextDoc(); row != DocIdSetIterator.NO_MORE_DOCS; row = presentDocs.nextDoc()) {
-            if (column.isNull(row) == false) {
+        final EscfColumnCursor cursor = column.cursor();
+        while (cursor.nextPresent()) {
+            if (cursor.isNull() == false) {
                 throw unsupported("at own path uses an unsupported value form for columnar batch indexing");
             }
         }

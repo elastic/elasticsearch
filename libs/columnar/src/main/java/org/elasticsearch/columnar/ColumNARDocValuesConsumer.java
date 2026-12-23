@@ -49,6 +49,7 @@ import org.elasticsearch.columnar.string.SummaryMerger;
 import org.elasticsearch.columnar.string.SummaryPolicy;
 import org.elasticsearch.columnar.string.Vocabulary;
 import org.elasticsearch.columnar.substrate.BlockBytesCodec;
+import org.elasticsearch.columnar.substrate.BlockWindows;
 import org.elasticsearch.columnar.substrate.BytesSink;
 import org.elasticsearch.columnar.substrate.ColumnOutputs;
 import org.elasticsearch.columnar.substrate.ColumnarCodecUtil;
@@ -136,10 +137,17 @@ final class ColumNARDocValuesConsumer extends DocValuesConsumer {
     }
 
     private StringColumnOptions stringOptions(FieldInfo field, ColumnarFieldType type) {
-        final StringColumnOptions options = stringSelector.select(field.name, type);
-        return options.enablePlainSkipIndex() && writeVersion.onOrAfter(FormatVersion.VERSION_SKIP_INDEX_PLAIN) == false
-            ? options.withPlainSkipIndex(false)
-            : options;
+        StringColumnOptions options = stringSelector.select(field.name, type);
+        if (options.enablePlainSkipIndex() && writeVersion.onOrAfter(FormatVersion.VERSION_SKIP_INDEX_PLAIN) == false) {
+            options = options.withPlainSkipIndex(false);
+        }
+        if (options.chunkRangesEnabled() && writeVersion.onOrAfter(FormatVersion.VERSION_PLAIN_CHUNK_RANGES) == false) {
+            options = options.withChunkRanges(false);
+        }
+        if (options.membershipBitsPerValue() > 0 && writeVersion.onOrAfter(FormatVersion.VERSION_MEMBERSHIP_FILTER) == false) {
+            options = options.withMembershipFilter(0);
+        }
+        return options;
     }
 
     private static IndexOutput createOutput(SegmentWriteState state, String extension, String codec, FormatVersion writeVersion)
@@ -716,6 +724,7 @@ final class ColumNARDocValuesConsumer extends DocValuesConsumer {
             pipeline,
             BlockBytesCodec.forId(BlockBytesCodec.IDENTITY_ID),
             SkipIndexCodec.forId(SkipIndexCodec.MULTI_LEVEL_ID),
+            BlockWindows.of(blockWindowSize),
             outputs,
             skipIndex
         );

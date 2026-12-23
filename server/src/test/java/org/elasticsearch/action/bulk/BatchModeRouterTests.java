@@ -35,8 +35,9 @@ import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.sourcebatch.LeafSink;
+import org.elasticsearch.sourcebatch.Slicer;
 import org.elasticsearch.sourcebatch.SourceBatch;
-import org.elasticsearch.sourcebatch.SourceRow;
+import org.elasticsearch.sourcebatch.SourceRowCursor;
 import org.elasticsearch.sourcebatch.SourceSchema;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xcontent.XContentBuilder;
@@ -484,6 +485,30 @@ public class BatchModeRouterTests extends ESTestCase {
         assertThat(BatchRouterSet.create(new BulkRequest(), true, recycler), nullValue());
     }
 
+    /**
+     * A bulk with pre-built batches is rejected when {@code batchIndexingSupported} is false, which {@link BulkOperation} passes for it
+     * only when a node of the cluster is too old to receive a batch. The bulk keeps the batches, for its caller to release.
+     */
+    public void testCreateRejectsPreBuiltBatchesWhenNotSupported() throws IOException {
+        int numDocs = randomIntBetween(1, 20);
+        EscfBatch batch = buildBatch(numDocs);
+        BulkRequest bulkRequest = buildBulkRequest("myindex", batch, numDocs);
+        try {
+            var e = expectThrows(IllegalStateException.class, () -> BatchRouterSet.create(bulkRequest, false, recycler));
+            assertThat(e.getMessage(), containsString("too old to receive them"));
+            assertTrue("the bulk still holds the batch", bulkRequest.hasPreBuiltBatches());
+        } finally {
+            bulkRequest.releasePreBuiltBatches();
+        }
+    }
+
+    /** Items that are not yet batches are left as they are when batch indexing is not supported. */
+    public void testCreateReturnsNullForXContentItemsWhenNotSupported() {
+        BulkRequest bulkRequest = new BulkRequest();
+        bulkRequest.add(new IndexRequest("myindex").id("1").source("{\"field\":1}", XContentType.JSON));
+        assertThat(BatchRouterSet.create(bulkRequest, false, recycler), nullValue());
+    }
+
     public void testCreateReturnsNullWhenEmptyBatchMap() {
         BulkRequest request = new BulkRequest();
         request.setPreBuiltBatches(Map.of());
@@ -517,12 +542,12 @@ public class BatchModeRouterTests extends ESTestCase {
         }
 
         @Override
-        public SourceRow row(int docIndex) {
+        public SourceRowCursor rowCursor() {
             throw new UnsupportedOperationException();
         }
 
         @Override
-        public SourceBatch slice(int from, int to) {
+        public Slicer<SourceBatch> slicer() {
             throw new UnsupportedOperationException();
         }
 

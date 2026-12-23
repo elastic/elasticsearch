@@ -26,18 +26,22 @@ import org.apache.lucene.search.ConstantScoreQuery;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.LRUQueryCache;
 import org.apache.lucene.search.MultiTermQuery;
+import org.apache.lucene.search.PrefixQuery;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.QueryCachingPolicy;
+import org.apache.lucene.search.RegexpQuery;
 import org.apache.lucene.search.ScoreMode;
 import org.apache.lucene.search.ScorerSupplier;
 import org.apache.lucene.search.TermInSetQuery;
 import org.apache.lucene.search.TermQuery;
 import org.apache.lucene.search.TermRangeQuery;
 import org.apache.lucene.search.Weight;
+import org.apache.lucene.search.WildcardQuery;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
+import org.elasticsearch.common.lucene.search.CaseInsensitivePrefixQuery;
 import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.lucene.search.cost.TermsQueryCostEstimator;
@@ -135,7 +139,12 @@ public class MultiTermBreakerWeightTests extends ESTestCase {
     }
 
     private static Query termRangeQuery() {
-        return new TermRangeQuery(FIELD, new BytesRef(term(0)), new BytesRef(term(NUM_TERMS - 1)), true, true);
+        return termRangeQuery(NUM_TERMS);
+    }
+
+    /** A range over the first {@code numTerms} indexed terms. */
+    private static Query termRangeQuery(int numTerms) {
+        return new TermRangeQuery(FIELD, new BytesRef(term(0)), new BytesRef(term(numTerms - 1)), true, true);
     }
 
     public void testTermInSetQueryChargesAndReleasesAcrossSearch() throws IOException {
@@ -216,6 +225,42 @@ public class MultiTermBreakerWeightTests extends ESTestCase {
         assertThat("the query must match documents so its scorer actually runs", hits, greaterThan(0));
         assertThat("profiling must not hide the query Lucene runs as a plain disjunction", breaker.peak(), equalTo(0L));
         assertThat(breaker.getUsed(), equalTo(0L));
+    }
+
+    /** A prefix query does not know its term count up front, so the skip decision walks the leaf's matching terms. */
+    public void testPrefixQueryChargedOnlyWhenMatchingManyTerms() throws IOException {
+        // term-0000 .. term-0009: 10 terms
+        assertNeverCharges(new PrefixQuery(new Term(FIELD, "term-000")));
+        // term-0000 .. term-0099: 100 terms
+        assertChargesThenReleases(new PrefixQuery(new Term(FIELD, "term-00")));
+    }
+
+    public void testTermRangeChargedOnlyAboveBooleanRewriteThreshold() throws IOException {
+        assertNeverCharges(termRangeQuery(BOOLEAN_REWRITE_TERM_COUNT_THRESHOLD));
+        assertChargesThenReleases(termRangeQuery(BOOLEAN_REWRITE_TERM_COUNT_THRESHOLD + 1));
+    }
+
+    public void testEmptyTermRangeChargesNothing() throws IOException {
+        // Equal bounds with an exclusive lower bound compile to Lucene's NONE automaton.
+        BytesRef bound = new BytesRef(term(0));
+        Query query = new TermRangeQuery(FIELD, bound, bound, false, true);
+        TrackingCircuitBreaker breaker = new TrackingCircuitBreaker(-1L);
+        assertThat(runSearch(query, breaker), equalTo(0));
+        assertThat("an empty range builds no doc-id set", breaker.peak(), equalTo(0L));
+        assertThat(breaker.getUsed(), equalTo(0L));
+    }
+
+    /**
+     * Queries whose matches can be spread over the term dictionary are not walked, even when they match few terms, since the walk
+     * could scan the whole dictionary right before Lucene does.
+     */
+    public void testNonAdjacentMatchQueriesChargedEvenWhenMatchingFewTerms() throws IOException {
+        // a leading wildcard matching a single term
+        assertChargesThenReleases(new WildcardQuery(new Term(FIELD, "*-0007")));
+        // term-0010 .. term-0019: 10 terms
+        assertChargesThenReleases(new RegexpQuery(new Term(FIELD, "term-001[0-9]")));
+        // matches term-0000 .. term-0009 here, but its case variants (TERM-000...) sort apart from them, so it is not walked
+        assertChargesThenReleases(new CaseInsensitivePrefixQuery(new Term(FIELD, "term-000")));
     }
 
     public void testTermMatchingEveryDocChargesNothing() throws IOException {

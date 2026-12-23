@@ -20,9 +20,25 @@ REPO=elastic/elasticsearch
 SUITES=(check bwc bc-upgrade)
 CHANGED_PATHS=(.ci/test-parts)
 
+# like vault_with_retry in .buildkite/hooks/pre-command, which is not exported to step scripts
+vault_with_retry() {
+  local attempt delays=(1 5 10)
+  for attempt in 0 1 2 3; do
+    if vault "$@"; then
+      return 0
+    fi
+    if [[ $attempt -lt 3 ]]; then
+      echo "Vault command failed (attempt $((attempt + 1))/4), retrying in ${delays[$attempt]}s..." >&2
+      sleep "${delays[$attempt]}"
+    fi
+  done
+  echo "Vault command failed after 4 attempts" >&2
+  return 1
+}
+
 if [[ -z "${CI_STATS_URL:-}" || -z "${CI_STATS_API_KEY:-}" ]]; then
-  CI_STATS_URL=$(vault read -field=url secret/ci/elastic-elasticsearch/ci-stats)
-  CI_STATS_API_KEY=$(vault read -field=api_key secret/ci/elastic-elasticsearch/ci-stats)
+  CI_STATS_URL=$(vault_with_retry read -field=url secret/ci/elastic-elasticsearch/ci-stats)
+  CI_STATS_API_KEY=$(vault_with_retry read -field=api_key secret/ci/elastic-elasticsearch/ci-stats)
   export CI_STATS_URL CI_STATS_API_KEY
 fi
 
@@ -72,10 +88,18 @@ echo "--- Check"
 (cd .buildkite && pnpm exec vitest run scripts/ci-parts/ scripts/ci-parts.test.ts)
 gradle checkPart1 --dry-run -DisCI
 
-if [[ -z "$(git status --porcelain -- "${CHANGED_PATHS[@]}")" ]]; then
+# every export rewrites the data window and the estimates; only a moved project or a new part count is a change
+ASSIGNMENTS=()
+for suite in "${SUITES[@]}"; do
+  ASSIGNMENTS+=(".ci/test-parts/$suite.json")
+done
+MOVED=$(node .buildkite/scripts/ci-parts/changed.ts "${ASSIGNMENTS[@]}")
+if [[ -z "$MOVED" ]]; then
+  git checkout -- "${CHANGED_PATHS[@]}"
   echo "Nothing changed."
   exit 0
 fi
+echo "Assignments changed: $MOVED"
 if [[ "$DRY_RUN" == "true" ]]; then
   echo "DRY_RUN: would force-push $PR_BRANCH and open or update a pull request against $BASE_BRANCH"
   exit 0

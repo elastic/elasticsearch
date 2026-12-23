@@ -645,6 +645,8 @@ spec:
       repository: elastic/elasticsearch
       pipeline_file: .buildkite/pipelines/ci-parts-refresh.yml
       default_branch: main
+      # it reads the CI stats secret and pushes, so only main may run it, even when queued by hand
+      branch_configuration: main
       teams:
         elasticsearch-team: {}
         everyone:

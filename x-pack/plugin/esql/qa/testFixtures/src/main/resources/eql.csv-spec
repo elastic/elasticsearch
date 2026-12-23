@@ -2136,3 +2136,17 @@ warningRegex:Column name \[_sequence\] starts with \[_\], which is reserved for 
 rows:long | low:long | stages:long
 4         | 10       | 2
 ;
+
+matchOnAComputedColumnAfterEql
+required_capability: eql_command
+required_capability: fn_match_runtime_filter
+
+EQL endgame-140 "process where true" WITH {"size": 1000}
+| EVAL name = TO_TEXT(process_name)
+| WHERE MATCH(name, "cmd.exe")
+| STATS events = COUNT(*)
+;
+
+events:long
+3
+;

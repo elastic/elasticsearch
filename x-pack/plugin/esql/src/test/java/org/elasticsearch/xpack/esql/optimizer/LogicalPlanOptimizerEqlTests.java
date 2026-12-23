@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.optimizer;
 
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.analysis.Analyzer;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
@@ -23,6 +24,7 @@ import static org.elasticsearch.xpack.esql.EsqlTestUtils.optimizer;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.withDefaultLimitWarning;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsInAnyOrder;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
@@ -171,6 +173,22 @@ public class LogicalPlanOptimizerEqlTests extends ESTestCase {
             relations.stream().map(LogicalPlanOptimizerEqlTests::outputNames).toList(),
             containsInAnyOrder(List.of("pid"), List.of(Analyzer.NO_FIELDS.getFirst().name()))
         );
+    }
+
+    public void testMatchPushedIntoTheEqlBranchOfAUnionFails() {
+        assumeTrue("requires EQL command support", EsqlCapabilities.Cap.EQL_COMMAND.isEnabled());
+        VerificationException e = expectThrows(
+            VerificationException.class,
+            () -> optimizer().addIndex("eql_test", "mapping-eql_test.json")
+                .coordinatorPlan("FROM eql_test, (EQL eql_test \"process where true\") | WHERE MATCH(name, \"cmd\")")
+        );
+        assertThat(e.getMessage(), containsString("[MATCH] function cannot be used after EQL eql_test \"process where true\""));
+    }
+
+    public void testMatchOnTheOuterIndexBesideAnEqlInSubqueryIsAllowed() {
+        assumeTrue("requires EQL command support", EsqlCapabilities.Cap.EQL_COMMAND.isEnabled());
+        optimizer().addIndex("eql_test", "mapping-eql_test.json")
+            .coordinatorPlan("FROM eql_test | WHERE pid IN (EQL eql_test \"process where true\" | KEEP pid) AND MATCH(name, \"cmd\")");
     }
 
     private static List<EqlRelation> relations(String query) {

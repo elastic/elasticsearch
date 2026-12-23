@@ -60,6 +60,7 @@ import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.ChangePoint;
 import org.elasticsearch.xpack.esql.plan.logical.Dedup;
 import org.elasticsearch.xpack.esql.plan.logical.Enrich;
+import org.elasticsearch.xpack.esql.plan.logical.EqlRelation;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.ExecutesOn;
 import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
@@ -429,7 +430,9 @@ public abstract class FullTextFunction extends Function
             && (lp instanceof TopN == false)
             // these return a row per metric or time series, built from the documents
             && (lp instanceof MetricsInfo == false)
-            && (lp instanceof TsInfo == false);
+            && (lp instanceof TsInfo == false)
+            // the rows of an EQL source are built on the coordinator from the EQL response
+            && (lp instanceof EqlRelation == false);
     }
 
     /**
@@ -445,12 +448,15 @@ public abstract class FullTextFunction extends Function
     }
 
     private static void checkScoreFunction(LogicalPlan plan, Failures failures, Score scoreFunction) {
+        boolean searchesAnIndex = scoreFunction.anyMatch(e -> e instanceof FullTextFunction ftf && ftf.isRuntimeSearch() == false);
         checkCommandsBeforeExpression(
             plan,
             plan,
             scoreFunction.canonical(),
             Score.class,
-            lp -> (lp instanceof Limit == false) && (lp instanceof Aggregate == false),
+            lp -> (lp instanceof Limit == false)
+                && (lp instanceof Aggregate == false)
+                && (searchesAnIndex == false || lp instanceof EqlRelation == false),
             m -> "[" + m.functionName() + "] function",
             failures
         );

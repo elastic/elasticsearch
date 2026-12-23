@@ -20,6 +20,7 @@ import org.elasticsearch.client.internal.FilterClient;
 import org.elasticsearch.cluster.project.ProjectResolver;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.UUIDs;
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.tasks.Task;
@@ -28,6 +29,7 @@ import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.tasks.TaskManager;
 import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.xpack.core.async.AsyncExecutionId;
+import org.elasticsearch.xpack.core.security.SecurityContext;
 import org.elasticsearch.xpack.esql.action.AbstractEsqlIntegTestCase;
 import org.elasticsearch.xpack.esql.action.ColumnInfoImpl;
 import org.elasticsearch.xpack.esql.action.EsqlStreamQueryAction;
@@ -217,7 +219,12 @@ public class CancelStreamTaskServiceIT extends AbstractEsqlIntegTestCase {
     }
 
     private CancelStreamTaskService service(Client client) {
-        return new CancelStreamTaskService(taskManager, client, internalCluster().getInstance(ProjectResolver.class));
+        // Security is off in these tests: the stream tasks have no owner, so every caller may cancel them.
+        StreamSearchSecurity security = new StreamSearchSecurity(
+            new SecurityContext(Settings.EMPTY, nodeClient.threadPool().getThreadContext()),
+            nodeClient
+        );
+        return new CancelStreamTaskService(security, taskManager, client, internalCluster().getInstance(ProjectResolver.class));
     }
 
     private StreamMetadata stored(StreamMetadata stream) throws IOException {

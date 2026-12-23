@@ -32,6 +32,7 @@ import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.project.AbstractProjectResolver;
 import org.elasticsearch.cluster.project.ProjectResolver;
 import org.elasticsearch.cluster.service.ClusterService;
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.Nullable;
@@ -45,6 +46,7 @@ import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.tasks.TaskManager;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.TransportService;
+import org.elasticsearch.xpack.core.security.SecurityContext;
 import org.elasticsearch.xpack.esql.action.AbstractEsqlIntegTestCase;
 import org.elasticsearch.xpack.esql.action.ColumnInfoImpl;
 import org.elasticsearch.xpack.esql.action.EsqlStreamQueryAction;
@@ -436,7 +438,7 @@ public class DeleteStreamResultsServiceIT extends AbstractEsqlIntegTestCase {
     private DeleteStreamResultsService service(Client client, TimeValue writerTimeout) {
         ProjectResolver projectResolver = internalCluster().getInstance(ProjectResolver.class, nodeName);
         return new DeleteStreamResultsService(
-            new CancelStreamTaskService(taskManager, client, projectResolver),
+            new CancelStreamTaskService(securityOff(), taskManager, client, projectResolver),
             client,
             threadPool,
             writerTimeout
@@ -500,7 +502,16 @@ public class DeleteStreamResultsServiceIT extends AbstractEsqlIntegTestCase {
             }
         };
         Client client = new FilterClient(nodeClient.settings(), threadPool, projectResolver, nodeClient) {};
-        return new DeleteStreamResultsService(new CancelStreamTaskService(taskManager, client, projectResolver), client, threadPool);
+        return new DeleteStreamResultsService(
+            new CancelStreamTaskService(securityOff(), taskManager, client, projectResolver),
+            client,
+            threadPool
+        );
+    }
+
+    /** Security is off in these tests: the stream tasks have no owner, so every caller may cancel them. */
+    private StreamSearchSecurity securityOff() {
+        return new StreamSearchSecurity(new SecurityContext(Settings.EMPTY, threadPool.getThreadContext()), client(nodeName));
     }
 
     // ---- helpers: stream tasks and their writers ----

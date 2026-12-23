@@ -40,12 +40,14 @@ import org.elasticsearch.test.transport.MockTransportService;
 import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.json.JsonXContent;
+import org.elasticsearch.xpack.core.security.SecurityContext;
 import org.elasticsearch.xpack.esql.EsqlStreamTestUtils;
 import org.elasticsearch.xpack.esql.EsqlStreamTestUtils.StreamOutcome;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 import org.elasticsearch.xpack.esql.streaming.CancelStreamTaskService;
 import org.elasticsearch.xpack.esql.streaming.StreamId;
 import org.elasticsearch.xpack.esql.streaming.StreamMetadata;
+import org.elasticsearch.xpack.esql.streaming.StreamSearchSecurity;
 import org.elasticsearch.xpack.esql.streaming.SystemIndexStreamReader;
 import org.junit.After;
 import org.junit.Before;
@@ -413,7 +415,13 @@ public class EsqlStreamCancelIT extends AbstractPausableIntegTestCase {
     }
 
     private boolean cancelWithService(RunningStream stream) throws Exception {
+        // Security is off in this test: the stream tasks have no owner, so every caller may cancel them.
+        StreamSearchSecurity security = new StreamSearchSecurity(
+            new SecurityContext(Settings.EMPTY, client().threadPool().getThreadContext()),
+            client()
+        );
         CancelStreamTaskService service = new CancelStreamTaskService(
+            security,
             taskManagerOf(stream.streamId()),
             client(),
             internalCluster().getInstance(ProjectResolver.class)

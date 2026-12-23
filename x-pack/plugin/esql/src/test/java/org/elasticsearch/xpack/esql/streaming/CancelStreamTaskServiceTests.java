@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.streaming;
 
+import org.elasticsearch.ResourceNotFoundException;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionRequest;
@@ -40,6 +41,11 @@ import org.elasticsearch.test.transport.MockTransportService;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.core.async.AsyncExecutionId;
+import org.elasticsearch.xpack.core.security.SecurityContext;
+import org.elasticsearch.xpack.core.security.action.user.HasPrivilegesAction;
+import org.elasticsearch.xpack.core.security.action.user.HasPrivilegesResponse;
+import org.elasticsearch.xpack.core.security.authc.Authentication;
+import org.elasticsearch.xpack.core.security.user.User;
 import org.elasticsearch.xpack.esql.action.ColumnInfoImpl;
 import org.elasticsearch.xpack.esql.action.EsqlStreamQueryAction;
 import org.elasticsearch.xpack.esql.action.EsqlStreamQueryRequestTask;
@@ -55,6 +61,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 
 import static org.elasticsearch.index.seqno.SequenceNumbers.UNASSIGNED_PRIMARY_TERM;
 import static org.elasticsearch.index.seqno.SequenceNumbers.UNASSIGNED_SEQ_NO;
@@ -75,6 +82,8 @@ public class CancelStreamTaskServiceTests extends ESTestCase {
     private MockTransportService transportService;
     private TaskManager taskManager;
     private CancelStreamTaskService service;
+    /** Whether the caller has the {@code cancel_task} privilege; true by default. */
+    private volatile boolean cancelTaskPrivilege = true;
     /** The project each read of the stream index was made in, as the request carries it. */
     private final List<String> readInProjects = new CopyOnWriteArrayList<>();
     /** The metadata the stream index holds for every stream id, or null for none. */
@@ -99,6 +108,7 @@ public class CancelStreamTaskServiceTests extends ESTestCase {
         transportService.start();
         transportService.acceptIncomingRequests();
         service = new CancelStreamTaskService(
+            security(),
             taskManager,
             storeClient(TestProjectResolvers.DEFAULT_PROJECT_ONLY),
             TestProjectResolvers.DEFAULT_PROJECT_ONLY
@@ -139,6 +149,44 @@ public class CancelStreamTaskServiceTests extends ESTestCase {
         CancellableTask other = registerTask("indices:data/read/search", true, null);
         assertThat(cancel(StreamId.newStreamId(new TaskId(NODE_ID, other.getId()))), is(false));
         assertThat(other.isCancelled(), is(false));
+    }
+
+    // ---- the caller ----
+
+    public void testNoStreamTaskRunningAndTheCallerOwnsTheStoredStream() throws Exception {
+        cancelTaskPrivilege = false;
+        Authentication owner = realmAuthentication("owner");
+        storedStream = storedStreamOf(owner);
+        assertThat(runAs(owner, () -> cancelAsCurrentUser(StreamId.decode(storedStream.streamId()))), is(false));
+    }
+
+    public void testNoStreamTaskRunningAndTheCallerIsNotTheOwnerOfTheStoredStream() throws Exception {
+        storedStream = storedStreamOf(realmAuthentication("owner"));
+        assertNotFoundAs(realmAuthentication("other"), StreamId.decode(storedStream.streamId()));
+    }
+
+    public void testNoStreamTaskRunningAndNothingStoredIsNotFoundWithoutThePrivilege() {
+        assertNotFoundAs(realmAuthentication("user"), unknownStreamId());
+    }
+
+    public void testTheOwnerCancelsTheStreamTask() throws Exception {
+        cancelTaskPrivilege = false;
+        Authentication owner = realmAuthentication("owner");
+        EsqlStreamQueryRequestTask task = registerStreamTask(headers(owner), true);
+        assertThat(runAs(owner, () -> cancelAsCurrentUser(task.streamId())), is(true));
+        assertThat(task.isCancelled(), is(true));
+    }
+
+    public void testAnotherCallerDoesNotCancelTheStreamTask() throws Exception {
+        EsqlStreamQueryRequestTask task = registerStreamTask(headers(realmAuthentication("owner")), true);
+        assertNotFoundAs(realmAuthentication("other"), task.streamId());
+        assertThat(task.isCancelled(), is(false));
+    }
+
+    public void testTaskThatHasNotStartedItsActionIsNotCancelledWithoutThePrivilege() {
+        EsqlStreamQueryRequestTask task = registerStreamTask(null, true);
+        assertNotFoundAs(realmAuthentication("user"), task.streamId());
+        assertThat(task.isCancelled(), is(false));
     }
 
     // ---- cancelling the stream task ----
@@ -283,10 +331,75 @@ public class CancelStreamTaskServiceTests extends ESTestCase {
         };
     }
 
+    /** Cancels as a user with the {@code cancel_task} privilege, who may cancel every stream. */
     private boolean cancel(StreamId streamId) {
+        cancelTaskPrivilege = true;
+        return runAs(realmAuthentication("admin"), () -> cancelAsCurrentUser(streamId));
+    }
+
+    private boolean cancelAsCurrentUser(StreamId streamId) {
         PlainActionFuture<Boolean> result = new PlainActionFuture<>();
         service.cancel(streamId, result);
         return result.actionGet();
+    }
+
+    /** The privilege lookup is a request to the security plugin, which is not loaded in unit tests: a stub client answers it. */
+    private StreamSearchSecurity security() {
+        return new StreamSearchSecurity(new SecurityContext(Settings.EMPTY, threadPool.getThreadContext()), new NoOpClient(threadPool) {
+            @Override
+            @SuppressWarnings("unchecked") // the response type of HasPrivilegesAction is HasPrivilegesResponse
+            protected <Request extends ActionRequest, Response extends ActionResponse> void doExecute(
+                ActionType<Response> action,
+                Request request,
+                ActionListener<Response> listener
+            ) {
+                assertThat(action, equalTo(HasPrivilegesAction.INSTANCE));
+                listener.onResponse((Response) new HasPrivilegesResponse("user", cancelTaskPrivilege, Map.of(), List.of(), Map.of()));
+            }
+        });
+    }
+
+    private static Authentication realmAuthentication(String username) {
+        return Authentication.newRealmAuthentication(new User(username, "role"), new Authentication.RealmRef("realm", "file", "node"));
+    }
+
+    private static Map<String, String> headers(Authentication authentication) throws IOException {
+        ThreadContext context = new ThreadContext(Settings.EMPTY);
+        authentication.writeToContext(context);
+        return context.getHeaders();
+    }
+
+    private <T> T runAs(Authentication authentication, Supplier<T> body) {
+        ThreadContext threadContext = threadPool.getThreadContext();
+        try (ThreadContext.StoredContext ignored = threadContext.stashContext()) {
+            authentication.writeToContext(threadContext);
+            return body.get();
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    private static StreamMetadata storedStreamOf(Authentication owner) throws IOException {
+        StreamId streamId = unknownStreamId();
+        return StreamMetadata.started(
+            streamId.encoded(),
+            streamId.taskId(),
+            Instant.now().plusSeconds(3600),
+            ZoneOffset.UTC,
+            List.of(new ColumnInfoImpl("a", "integer", null)),
+            headers(owner),
+            List.of()
+        );
+    }
+
+    private void assertNotFoundAs(Authentication caller, StreamId streamId) {
+        cancelTaskPrivilege = false;
+        runAs(caller, () -> {
+            PlainActionFuture<Boolean> result = new PlainActionFuture<>();
+            service.cancel(streamId, result);
+            expectThrows(ResourceNotFoundException.class, equalTo(streamId.encoded()), result::actionGet);
+            return null;
+        });
     }
 
     private static StreamId unknownStreamId() {
@@ -394,11 +507,17 @@ public class CancelStreamTaskServiceTests extends ESTestCase {
     private boolean cancelInProject(@Nullable String project, StreamId streamId) {
         ThreadContext threadContext = threadPool.getThreadContext();
         ProjectResolver resolver = projectOfTheRequestHeader(threadContext);
-        CancelStreamTaskService multiProject = new CancelStreamTaskService(taskManager, storeClient(resolver), resolver);
+        CancelStreamTaskService multiProject = new CancelStreamTaskService(security(), taskManager, storeClient(resolver), resolver);
         PlainActionFuture<Boolean> result = new PlainActionFuture<>();
         try (ThreadContext.StoredContext ignored = threadContext.stashContext()) {
             if (project != null) {
                 threadContext.putHeader(Task.X_ELASTIC_PROJECT_ID_HTTP_HEADER, project);
+            }
+            cancelTaskPrivilege = true;
+            try {
+                realmAuthentication("admin").writeToContext(threadContext);
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
             }
             multiProject.cancel(streamId, result);
         }

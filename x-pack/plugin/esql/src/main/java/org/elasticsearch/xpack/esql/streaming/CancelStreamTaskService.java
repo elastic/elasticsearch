@@ -24,6 +24,7 @@ import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskManager;
 import org.elasticsearch.xpack.esql.action.EsqlStreamQueryRequestTask;
 
+import java.util.Map;
 import java.util.Objects;
 import java.util.function.Supplier;
 
@@ -32,6 +33,9 @@ import static org.elasticsearch.xpack.core.ClientHelper.ESQL_ORIGIN;
 /**
  * Cancels the stream task of a stream that is still running on this node, the first step of deleting a stream. The stream task is the
  * task of {@code POST /_query/stream}: it runs the query and stores its results into {@code .esql-stream-results}.
+ * <p>
+ * Only a user with the {@code cancel_task} privilege or the owner of the stream (the user who sent the POST) may cancel it, as in the
+ * async delete. Anyone else gets a {@link ResourceNotFoundException}, whether or not the stream exists.
  * <p>
  * The task is found by the whole stream id, only in the project of the request (the task manager serves every project of the node), and
  * is cancelled only if the stored status of the stream is {@code RUNNING}. A stream whose metadata is not indexed yet counts as running:
@@ -42,11 +46,6 @@ import static org.elasticsearch.xpack.core.ClientHelper.ESQL_ORIGIN;
  * write fails.
  * <p>
  * This service does not wait for the writer. {@link DeleteStreamResultsService} does, before it deletes the stream.
- * <p>
- * TODO: the caller is not checked yet. As in the async delete, only a user with the {@code cancel_task} privilege or the owner of the
- *  stream may cancel it. The owner is the user who sent the POST: it is read from the origin headers of the stream task, or from the stored
- *  metadata when no stream task is running here. Any other caller must get a {@link org.elasticsearch.ResourceNotFoundException}, whether
- *  or not the stream exists. Until then this service must not be reachable from a REST or transport action.
  */
 public class CancelStreamTaskService {
 
@@ -54,18 +53,21 @@ public class CancelStreamTaskService {
 
     private static final String CANCEL_REASON = "cancelled by user";
 
+    private final StreamSearchSecurity security;
     private final TaskManager taskManager;
     private final SystemIndexStreamReader reader;
     private final ThreadContext threadContext;
     private final ProjectResolver projectResolver;
 
     /**
+     * @param security        checks the caller
      * @param taskManager     finds and cancels the stream task. A stream of another node has no task here
      * @param client          the stored metadata is read with it, with the ESQL origin. It is not scoped to a project: the context of the
      *                        request carries the project already, and the resolver refuses to enter a project twice
      * @param projectResolver gives the project of the request, to compare it with the project of the stream task
      */
-    public CancelStreamTaskService(TaskManager taskManager, Client client, ProjectResolver projectResolver) {
+    public CancelStreamTaskService(StreamSearchSecurity security, TaskManager taskManager, Client client, ProjectResolver projectResolver) {
+        this.security = Objects.requireNonNull(security);
         this.taskManager = Objects.requireNonNull(taskManager);
         this.reader = new SystemIndexStreamReader(new OriginSettingClient(client, ESQL_ORIGIN));
         this.threadContext = client.threadPool().getThreadContext();
@@ -77,6 +79,9 @@ public class CancelStreamTaskService {
      * with the task manager. A task that something else has already cancelled, such as the tasks API or the closed connection of the
      * POST, is waited for too: it may not have stopped yet.
      * <p>
+     * A caller that is neither the owner nor has the {@code cancel_task} privilege gets a {@link ResourceNotFoundException}. With no stream
+     * task here, the owner is read from the stored metadata, and a failure to read it gives the same not found.
+     * <p>
      * The listener gets {@code false} when nothing was cancelled: the stream has no stream task on this node in the project of the
      * request (it ended, or its node has left the cluster or restarted), it has a final status already, or its task ended on its own
      * before the cancel reached it.
@@ -87,12 +92,52 @@ public class CancelStreamTaskService {
      * cancelled.
      */
     public void cancel(StreamId streamId, ActionListener<Boolean> listener) {
-        final EsqlStreamQueryRequestTask task = findStreamTask(streamId);
-        if (task == null) {
+        final String id = streamId.encoded();
+        security.currentUserHasCancelTaskPrivilege(hasCancelTaskPrivilege -> {
+            final EsqlStreamQueryRequestTask task = findStreamTask(streamId);
+            if (task == null) {
+                if (hasCancelTaskPrivilege) {
+                    listener.onResponse(false);
+                } else {
+                    checkStoredStreamOwner(id, listener);
+                }
+                return;
+            }
+            if (hasCancelTaskPrivilege == false) {
+                final boolean isOwner;
+                try {
+                    // A task that has no origin headers yet has not started its action: nobody was given its id, so nobody owns it.
+                    Map<String, String> originHeaders = task.originHeaders();
+                    isOwner = originHeaders != null && security.currentUserHasAccessToStreamWithHeaders(originHeaders);
+                } catch (Exception e) {
+                    // The authentication of the task could not be read.
+                    logger.warn(() -> Strings.format("failed to check the access to the stream task of stream [%s]", id), e);
+                    listener.onFailure(e);
+                    return;
+                }
+                if (isOwner == false) {
+                    listener.onFailure(new ResourceNotFoundException(id));
+                    return;
+                }
+            }
+            cancel(task, listener);
+        });
+    }
+
+    private void checkStoredStreamOwner(String id, ActionListener<Boolean> listener) {
+        reader.getStreamMetadata(id, ActionListener.wrap(stored -> {
+            security.getStreamForDeleteAndCheckAuthentication(id, stored);
             listener.onResponse(false);
-            return;
-        }
-        cancel(task, listener);
+        }, e -> {
+            if (e instanceof ResourceNotFoundException) {
+                listener.onFailure(e);
+                return;
+            }
+            // This caller is not known to own the stream, so a failure that only an existing stream has (its document cannot be parsed)
+            // must not tell it apart from an unknown one. The async delete does the same for every failure of this read.
+            logger.warn(() -> Strings.format("failed to check the owner of the stored stream [%s]", id), e);
+            listener.onFailure(new ResourceNotFoundException(id));
+        }));
     }
 
     void cancel(EsqlStreamQueryRequestTask task, ActionListener<Boolean> listener) {

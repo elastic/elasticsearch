@@ -9,11 +9,16 @@ package org.elasticsearch.xpack.esql.datasources;
 
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
+import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.datasources.cache.CachingStorageObject;
+import org.elasticsearch.xpack.esql.datasources.cache.DiskSlabByteCache;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectBufferFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectReadBuffer;
 import org.elasticsearch.xpack.esql.datasources.spi.RowGroupIo;
+import org.elasticsearch.xpack.esql.datasources.spi.StorageIdentity;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObjectMetrics;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
@@ -24,10 +29,13 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.time.Instant;
+import java.util.Arrays;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 public class RangeStorageObjectTests extends ESTestCase {
@@ -486,5 +494,91 @@ public class RangeStorageObjectTests extends ESTestCase {
         public StoragePath path() {
             return path;
         }
+    }
+
+    public void testCachingStorageObjectOverNonAlignedRangeViewUsesRangeKeyPath() throws Exception {
+        int blockSize = 1024 * 1024;
+        byte[] full = randomByteArrayOfLength(3 * blockSize);
+        StorageIdentity id = StorageIdentity.unique();
+        AtomicInteger streamReads = new AtomicInteger();
+        StorageObject backing = new InMemoryStorageObject(full, StoragePath.of("s3://bucket/rso-view.parquet")) {
+            @Override
+            public StorageIdentity storageIdentity() {
+                return id;
+            }
+
+            @Override
+            @Nullable
+            public String version() {
+                return "v1";
+            }
+
+            @Override
+            public InputStream newStream(long position, long length) {
+                streamReads.incrementAndGet();
+                return super.newStream(position, length);
+            }
+        };
+        // Non-aligned sub-file view spanning mid block 0 into mid block 2 (> B so it would align-expand if not gated).
+        long viewStart = 300_000L;
+        long viewLen = 2L * blockSize + 100_000L;
+        RangeStorageObject rangeView = new RangeStorageObject(backing, viewStart, viewLen);
+
+        Path dir = createTempDir("rso-block-cache");
+        try (
+            DiskSlabByteCache cache = DiskSlabByteCache.openFromDataPath(
+                dir,
+                null,
+                32L * 1024L * 1024L,
+                true,
+                DiskSlabByteCache.DataAdmission.ALWAYS,
+                blockSize,
+                Settings.EMPTY,
+                null
+            )
+        ) {
+            assertNotNull(cache);
+            CachingStorageObject cached = new CachingStorageObject(rangeView, cache);
+
+            byte[] expected = Arrays.copyOfRange(full, (int) viewStart, (int) (viewStart + viewLen));
+            byte[] first = readAllAsync(cached, 0L, (int) viewLen);
+            assertArrayEquals(expected, first);
+            assertEquals(1, streamReads.get());
+            assertBusy(() -> assertEquals(1L, cache.writes()), 5, TimeUnit.SECONDS);
+
+            DiskSlabByteCache.BlockStats statsAfterCold = cache.blockStats();
+            assertEquals(0L, statsAfterCold.blockMisses());
+            assertEquals(1L, statsAfterCold.rangeFallbackMisses());
+            assertEquals(0L, statsAfterCold.alignExpandExtraBytes());
+
+            byte[] second = readAllAsync(cached, 0L, (int) viewLen);
+            assertArrayEquals(expected, second);
+            assertEquals(1, streamReads.get());
+            assertEquals(1L, cache.blockStats().rangeFallbackHits());
+        }
+    }
+
+    private static byte[] readAllAsync(StorageObject obj, long position, int length) throws Exception {
+        CountDownLatch latch = new CountDownLatch(1);
+        AtomicReference<byte[]> out = new AtomicReference<>();
+        AtomicReference<Exception> err = new AtomicReference<>();
+        obj.readBytesAsync(position, length, FACTORY, Runnable::run, ActionListener.wrap(buf -> {
+            try {
+                byte[] bytes = new byte[buf.buffer().remaining()];
+                buf.buffer().get(bytes);
+                out.set(bytes);
+            } finally {
+                buf.close();
+                latch.countDown();
+            }
+        }, e -> {
+            err.set(e);
+            latch.countDown();
+        }));
+        assertTrue("async read timed out", latch.await(5, TimeUnit.SECONDS));
+        if (err.get() != null) {
+            throw err.get();
+        }
+        return out.get();
     }
 }

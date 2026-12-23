@@ -494,9 +494,6 @@ public final class DataSourceModule implements Closeable {
             ExternalSourceCacheSettings.DISK_CACHE_DATA_ADMISSION.get(effectiveSettings)
         );
         int diskCacheBlockSize = Math.toIntExact(ExternalSourceCacheSettings.DISK_CACHE_BLOCK_SIZE.get(effectiveSettings).getBytes());
-        int diskCacheMaxCachedHoleSize = Math.toIntExact(
-            ExternalSourceCacheSettings.DISK_CACHE_MAX_CACHED_HOLE_SIZE.get(effectiveSettings).getBytes()
-        );
         DiskSlabByteCache createdDiskCache = null;
         if (diskCacheEnabled && diskCacheMaxSize > 0 && diskCacheDir != null) {
             try {
@@ -507,21 +504,19 @@ public final class DataSourceModule implements Closeable {
                     diskCacheRangeReads,
                     diskCacheAdmission,
                     diskCacheBlockSize,
-                    diskCacheMaxCachedHoleSize,
                     effectiveSettings,
                     clusterSettings
                 );
                 if (createdDiskCache != null) {
                     logger.info(
                         "ES|QL disk byte cache enabled at [{}] (max_size=[{}], effective_max=[{}], range_reads=[{}], admission=[{}],"
-                            + " block_size=[{}], max_cached_hole_size=[{}])",
+                            + " block_size=[{}])",
                         diskCacheDir,
                         diskCacheMaxSize,
                         createdDiskCache.maxWeightBytes(),
                         diskCacheRangeReads,
                         diskCacheAdmission,
-                        diskCacheBlockSize,
-                        diskCacheMaxCachedHoleSize
+                        diskCacheBlockSize
                     );
                 }
             } catch (IOException e) {

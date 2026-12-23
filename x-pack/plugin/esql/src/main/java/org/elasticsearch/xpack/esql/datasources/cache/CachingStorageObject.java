@@ -217,6 +217,10 @@ public final class CachingStorageObject implements StorageObject, ResumeBypassin
         if (ctx == null) {
             return delegate.startReadBytesAsync(position, length, factory, executor, listener, barge);
         }
+        // Only block-cache whole-file views; RangeStorageObject sub-views stay on the exact RangeKey path.
+        if (ctx.viewStart != 0L || ctx.viewEnd != ctx.fileLength) {
+            return handleRangeFallback(ctx, position, length, factory, executor, listener, barge);
+        }
         int blockSize = cache.blockSizeBytes();
         long firstBlock = ctx.absOffset / blockSize;
         long lastBlock = (ctx.absOffset + ctx.length - 1L) / blockSize;
@@ -230,10 +234,7 @@ public final class CachingStorageObject implements StorageObject, ResumeBypassin
             ctx.absOffset,
             ctx.length,
             ctx.fileLength,
-            ctx.viewStart,
-            ctx.viewEnd,
             blockSize,
-            cache.maxCachedHoleBytes(),
             maxMissGetBytes,
             blockPresent
         );
@@ -295,7 +296,7 @@ public final class CachingStorageObject implements StorageObject, ResumeBypassin
         ActionListener<DirectReadBuffer> listener,
         boolean barge
     ) {
-        cache.recordBlockMiss(plan.alignExpandExtraBytes(), plan.bridgedHoleBytes());
+        cache.recordBlockMiss(plan.alignExpandExtraBytes());
         // Zero-copy fast path for a single exact-fit aligned miss run.
         if (plan.missRuns().size() == 1) {
             BlockReadPlanner.MissRun run = plan.missRuns().get(0);
@@ -340,7 +341,7 @@ public final class CachingStorageObject implements StorageObject, ResumeBypassin
         ActionListener<DirectReadBuffer> listener,
         boolean barge
     ) {
-        cache.recordBlockPartialHit(plan.alignExpandExtraBytes(), plan.bridgedHoleBytes());
+        cache.recordBlockPartialHit(plan.alignExpandExtraBytes());
         return executeScatterGather(ctx, plan.hitBlocks(), plan.missRuns(), factory, executor, listener, barge);
     }
 
@@ -648,6 +649,24 @@ public final class CachingStorageObject implements StorageObject, ResumeBypassin
             remainingOps.incrementAndGet();
         }
 
+        private void releaseTargetRef() {
+            if (targetRefs.decrementAndGet() == 0 && handedOff.get() == false) {
+                target.close();
+            }
+        }
+
+        private boolean tryRetainTargetRef() {
+            while (true) {
+                int current = targetRefs.get();
+                if (current <= 0) {
+                    return false;
+                }
+                if (targetRefs.compareAndSet(current, current + 1)) {
+                    return true;
+                }
+            }
+        }
+
         private void completeOp(@Nullable Exception failure) {
             boolean shouldFail = false;
             if (failure != null) {
@@ -675,9 +694,7 @@ public final class CachingStorageObject implements StorageObject, ResumeBypassin
                 if (decremented == false) {
                     remainingOps.decrementAndGet();
                 }
-                if (targetRefs.decrementAndGet() == 0 && handedOff.get() == false) {
-                    target.close();
-                }
+                releaseTargetRef();
             }
         }
 
@@ -768,12 +785,14 @@ public final class CachingStorageObject implements StorageObject, ResumeBypassin
         }
 
         private void startBlockFallback(BlockReadPlanner.HitBlock hb) {
+            boolean expand = hb.sliceLength() == hb.expectedBlockLength() || hb.sliceLength() >= cache.blockSizeBytes() / 2;
+            long sliceAbsStart = hb.blockFileOffset() + hb.sliceOffset();
             long alignedEnd = Math.min(ctx.fileLength, hb.blockFileOffset() + hb.expectedBlockLength());
-            long fetchStart = Math.max(hb.blockFileOffset(), ctx.viewStart);
-            long fetchEnd = Math.min(alignedEnd, ctx.viewEnd);
+            long fetchStart = expand ? hb.blockFileOffset() : sliceAbsStart;
+            long fetchEnd = expand ? alignedEnd : sliceAbsStart + hb.sliceLength();
             int fetchLen = Math.toIntExact(fetchEnd - fetchStart);
-            int overlapOffset = Math.toIntExact((hb.blockFileOffset() + hb.sliceOffset()) - fetchStart);
-            List<BlockReadPlanner.BlockSlice> toCache = (fetchStart == hb.blockFileOffset() && fetchEnd == alignedEnd)
+            int overlapOffset = Math.toIntExact(sliceAbsStart - fetchStart);
+            List<BlockReadPlanner.BlockSlice> toCache = expand
                 ? List.of(new BlockReadPlanner.BlockSlice(hb.blockIndex(), 0, hb.expectedBlockLength()))
                 : List.of();
             BlockReadPlanner.MissRun run = new BlockReadPlanner.MissRun(
@@ -787,8 +806,25 @@ public final class CachingStorageObject implements StorageObject, ResumeBypassin
             startMissRun(run);
         }
 
+        private DirectBufferFactory missBufferFactory(BlockReadPlanner.MissRun run) {
+            // Read interior miss runs directly into disjoint slices of a heap target (zero extra allocation or copy).
+            // Skip for direct buffers because DirectReadBuffer.close() may poison direct memory under debug tracking.
+            if (run.isInterior() == false || targetBase.isDirect() || targetBase.hasArray() == false) {
+                return factory;
+            }
+            return requestedLen -> {
+                if (requestedLen == run.fetchLength() && isAborted() == false && tryRetainTargetRef()) {
+                    ByteBuffer slice = targetBase.duplicate();
+                    slice.position(run.targetOffset()).limit(run.targetOffset() + run.fetchLength());
+                    return new DirectReadBuffer(slice.slice(), this::releaseTargetRef);
+                }
+                return factory.allocate(requestedLen);
+            };
+        }
+
         private void startMissRun(BlockReadPlanner.MissRun run) {
             beginOp();
+            DirectBufferFactory runFactory = missBufferFactory(run);
             AtomicBoolean finished = new AtomicBoolean();
             ActionListener<DirectReadBuffer> missListener = new ActionListener<>() {
                 @Override
@@ -805,13 +841,19 @@ public final class CachingStorageObject implements StorageObject, ResumeBypassin
                                 "short read from backing storage: expected [" + run.fetchLength() + "] bytes, got [" + bb.remaining() + "]"
                             );
                         } else if (isAborted() == false) {
-                            int startPos = bb.position();
-                            ByteBuffer src = bb.duplicate();
-                            src.position(startPos + run.bufferOverlapOffset())
-                                .limit(startPos + run.bufferOverlapOffset() + run.overlapLength());
-                            ByteBuffer dst = targetBase.duplicate();
-                            dst.position(run.targetOffset()).limit(run.targetOffset() + run.overlapLength());
-                            dst.put(src);
+                            boolean backedByTarget = run.isInterior()
+                                && bb.hasArray()
+                                && targetBase.hasArray()
+                                && bb.array() == targetBase.array();
+                            if (backedByTarget == false) {
+                                int startPos = bb.position();
+                                ByteBuffer src = bb.duplicate();
+                                src.position(startPos + run.bufferOverlapOffset())
+                                    .limit(startPos + run.bufferOverlapOffset() + run.overlapLength());
+                                ByteBuffer dst = targetBase.duplicate();
+                                dst.position(run.targetOffset()).limit(run.targetOffset() + run.overlapLength());
+                                dst.put(src);
+                            }
                             try {
                                 offerRunBlocks(ctx, run, bb);
                             } catch (RuntimeException e) {
@@ -844,7 +886,7 @@ public final class CachingStorageObject implements StorageObject, ResumeBypassin
                 Releasable handle = delegate.startReadBytesAsync(
                     run.fetchAbsOffset() - ctx.viewStart,
                     run.fetchLength(),
-                    factory,
+                    runFactory,
                     executor,
                     missListener,
                     barge

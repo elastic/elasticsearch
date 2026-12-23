@@ -1264,39 +1264,23 @@ public class DiskSlabByteCacheTests extends ESTestCase {
         assertEquals("always", ExternalSourceCacheSettings.DISK_CACHE_DATA_ADMISSION.get(s));
     }
 
-    public void testBlockAndHoleSettingsValidation() {
+    public void testBlockSizeSettingValidation() {
         assertEquals(2L * 1024L * 1024L, ExternalSourceCacheSettings.DISK_CACHE_BLOCK_SIZE.get(Settings.EMPTY).getBytes());
-        assertEquals(1024L * 1024L, ExternalSourceCacheSettings.DISK_CACHE_MAX_CACHED_HOLE_SIZE.get(Settings.EMPTY).getBytes());
 
-        for (String valid : List.of("1mb", "2mb", "4mb", "8mb")) {
-            Settings s = Settings.builder()
-                .put(ExternalSourceCacheSettings.DISK_CACHE_BLOCK_SIZE.getKey(), valid)
-                .put(ExternalSourceCacheSettings.DISK_CACHE_MAX_CACHED_HOLE_SIZE.getKey(), "0b")
-                .build();
+        for (String valid : List.of("1mb", "2mb", "4mb")) {
+            Settings s = Settings.builder().put(ExternalSourceCacheSettings.DISK_CACHE_BLOCK_SIZE.getKey(), valid).build();
             assertEquals(valid, ExternalSourceCacheSettings.DISK_CACHE_BLOCK_SIZE.get(s).getStringRep());
         }
-        for (String invalid : List.of("512kb", "3mb", "16mb", "0b")) {
+        for (String invalid : List.of("512kb", "3mb", "8mb", "16mb", "0b")) {
             Settings s = Settings.builder().put(ExternalSourceCacheSettings.DISK_CACHE_BLOCK_SIZE.getKey(), invalid).build();
             assertThrows(IllegalArgumentException.class, () -> ExternalSourceCacheSettings.DISK_CACHE_BLOCK_SIZE.get(s));
         }
 
-        // Cross-setting validation: hole must be strictly < block_size.
+        // Setting must be registered in ExternalSourceCacheSettings.settings().
         Setting<?>[] settingsArray = ExternalSourceCacheSettings.settings().toArray(Setting<?>[]::new);
-        SettingsModule validModule = new SettingsModule(
-            Settings.builder()
-                .put(ExternalSourceCacheSettings.DISK_CACHE_BLOCK_SIZE.getKey(), "2mb")
-                .put(ExternalSourceCacheSettings.DISK_CACHE_MAX_CACHED_HOLE_SIZE.getKey(), "1mb")
-                .build(),
-            settingsArray
-        );
-        assertNotNull(validModule);
-        assertThrows(
-            IllegalArgumentException.class,
-            () -> new SettingsModule(
-                Settings.builder()
-                    .put(ExternalSourceCacheSettings.DISK_CACHE_BLOCK_SIZE.getKey(), "1mb")
-                    .put(ExternalSourceCacheSettings.DISK_CACHE_MAX_CACHED_HOLE_SIZE.getKey(), "1mb")
-                    .build(),
+        assertNotNull(
+            new SettingsModule(
+                Settings.builder().put(ExternalSourceCacheSettings.DISK_CACHE_BLOCK_SIZE.getKey(), "4mb").build(),
                 settingsArray
             )
         );
@@ -1333,8 +1317,7 @@ public class DiskSlabByteCacheTests extends ESTestCase {
                     StandardOpenOption.WRITE
                 ),
                 null,
-                blockSize,
-                1024
+                blockSize
             )
         ) {
             // Wrong length rejected before enqueueing.
@@ -1342,6 +1325,8 @@ public class DiskSlabByteCacheTests extends ESTestCase {
             assertFalse(cache.offerBlockAsync(block1, ByteBuffer.wrap(new byte[blockSize])));
 
             assertTrue(cache.offerBlockAsync(block0, ByteBuffer.wrap(data0)));
+            // Immediate re-offer before writer drains must be deduped via activeWrites or live index.
+            assertFalse(cache.offerBlockAsync(block0, ByteBuffer.wrap(data0)));
             assertTrue(cache.offerBlockAsync(block1, ByteBuffer.wrap(data1)));
             cache.awaitPendingWritesForTests(5_000);
             assertEquals(0L, cache.pendingWriteBytes());

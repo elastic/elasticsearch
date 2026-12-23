@@ -11,7 +11,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Pure, lock-free planner decomposing a file-absolute read {@code [absOffset, absOffset + length)}
+ * Pure, lock-free planner decomposing a whole-file read {@code [absOffset, absOffset + length)}
  * into block-aligned cache hits, coalesced remote miss runs, and small-read exact-range fallbacks.
  *
  * <p>Policy:
@@ -19,12 +19,12 @@ import java.util.List;
  *   <li>All blocks covering the read are probed first so small reads still benefit from hits.</li>
  *   <li>Full miss with {@code length < blockSize / 2} routes to {@link Mode#RANGE_FALLBACK} for
  *       zero cold-miss read amplification.</li>
- *   <li>Full miss with {@code length >= blockSize / 2} align-expands to block boundaries (clamped
- *       to {@code [viewStart, viewEnd)} for range views).</li>
- *   <li>Partial hits trim cached head/tail blocks, coalesce contiguous missing runs up to
- *       {@code maxMissGetBytes}, and bridge interior cached holes only when the hole byte length
- *       is {@code <= maxCachedHoleBytes} and the merged span stays {@code <= maxMissGetBytes}.
- *       Bridged cached blocks and view-clipped blocks are never added to {@code blocksToCache}.</li>
+ *   <li>An edge block is expanded to its block boundary only when the request covers the entire
+ *       block or at least {@code blockSize / 2} bytes of it; otherwise the exact overlap slice is
+ *       fetched without caching that block. Consequently, a partial hit with
+ *       {@code length < blockSize / 2} always fetches only the exact missing bytes with zero
+ *       amplification and no block offer.</li>
+ *   <li>Contiguous missing-block runs are coalesced up to {@code maxMissGetBytes}.</li>
  * </ul>
  */
 final class BlockReadPlanner {
@@ -41,7 +41,7 @@ final class BlockReadPlanner {
     /** A cached block overlapping the requested read. */
     record HitBlock(long blockIndex, long blockFileOffset, int expectedBlockLength, int sliceOffset, int sliceLength, int targetOffset) {}
 
-    /** A complete, unclipped, missing block slice inside a fetched {@link MissRun} to offer to cache. */
+    /** A complete missing block slice inside a fetched {@link MissRun} to offer to cache. */
     record BlockSlice(long blockIndex, int bufferOffset, int length) {}
 
     /** A single contiguous backing-store GET covering one or more missing blocks. */
@@ -52,9 +52,14 @@ final class BlockReadPlanner {
         int targetOffset,
         int overlapLength,
         List<BlockSlice> blocksToCache
-    ) {}
+    ) {
+        /** True when this run fits entirely inside the requested read range (no head/tail expansion). */
+        boolean isInterior() {
+            return bufferOverlapOffset == 0 && overlapLength == fetchLength;
+        }
+    }
 
-    /** Immutable execution plan for a single cacheable read. */
+    /** Immutable execution plan for a single cacheable whole-file read. */
     record Plan(
         Mode mode,
         long absOffset,
@@ -63,8 +68,7 @@ final class BlockReadPlanner {
         long lastBlock,
         List<HitBlock> hitBlocks,
         List<MissRun> missRuns,
-        long alignExpandExtraBytes,
-        long bridgedHoleBytes
+        long alignExpandExtraBytes
     ) {}
 
     /** Exact expected byte length of {@code blockIndex} (short final block at EOF). */
@@ -90,28 +94,13 @@ final class BlockReadPlanner {
         return (rawMaxMissGetBytes / blockSize) * blockSize;
     }
 
-    static Plan plan(
-        long absOffset,
-        int length,
-        long fileLength,
-        long viewStart,
-        long viewEnd,
-        int blockSize,
-        int maxCachedHoleBytes,
-        int maxMissGetBytes,
-        boolean[] blockPresent
-    ) {
+    static Plan plan(long absOffset, int length, long fileLength, int blockSize, int maxMissGetBytes, boolean[] blockPresent) {
         if (absOffset < 0L || length <= 0 || fileLength <= 0L) {
             throw new IllegalArgumentException("invalid read bounds: offset=" + absOffset + " len=" + length + " fileLength=" + fileLength);
         }
         long reqEnd = Math.addExact(absOffset, (long) length);
         if (reqEnd > fileLength) {
             throw new IllegalArgumentException("read [" + absOffset + ", " + reqEnd + ") exceeds fileLength [" + fileLength + "]");
-        }
-        if (absOffset < viewStart || reqEnd > viewEnd) {
-            throw new IllegalArgumentException(
-                "read [" + absOffset + ", " + reqEnd + ") outside view [" + viewStart + ", " + viewEnd + ")"
-            );
         }
         long firstBlock = absOffset / blockSize;
         long lastBlock = (reqEnd - 1L) / blockSize;
@@ -131,11 +120,11 @@ final class BlockReadPlanner {
 
         if (hitCount == blockCount) {
             List<HitBlock> hits = buildHitBlocks(absOffset, reqEnd, fileLength, blockSize, firstBlock, lastBlock, blockPresent);
-            return new Plan(Mode.FULL_HIT, absOffset, length, firstBlock, lastBlock, hits, List.of(), 0L, 0L);
+            return new Plan(Mode.FULL_HIT, absOffset, length, firstBlock, lastBlock, hits, List.of(), 0L);
         }
 
         if (hitCount == 0 && length < blockSize / 2) {
-            return new Plan(Mode.RANGE_FALLBACK, absOffset, length, firstBlock, lastBlock, List.of(), List.of(), 0L, 0L);
+            return new Plan(Mode.RANGE_FALLBACK, absOffset, length, firstBlock, lastBlock, List.of(), List.of(), 0L);
         }
 
         List<HitBlock> hits = hitCount == 0
@@ -143,7 +132,7 @@ final class BlockReadPlanner {
             : buildHitBlocks(absOffset, reqEnd, fileLength, blockSize, firstBlock, lastBlock, blockPresent);
 
         // Collect contiguous missing-block runs (automatically trims cached head and tail).
-        List<BlockRun> rawRuns = new ArrayList<>();
+        List<BlockRun> runs = new ArrayList<>();
         int idx = 0;
         while (idx < blockCount) {
             if (blockPresent[idx]) {
@@ -154,48 +143,26 @@ final class BlockReadPlanner {
             while (idx < blockCount && blockPresent[idx] == false) {
                 idx++;
             }
-            rawRuns.add(new BlockRun(firstBlock + runStart, firstBlock + idx - 1L));
+            runs.add(new BlockRun(firstBlock + runStart, firstBlock + idx - 1L));
         }
 
-        // Merge adjacent missing runs across small cached holes when within maxCachedHoleBytes and maxMissGetBytes.
+        // Split contiguous missing runs at effectiveMaxGet along block boundaries.
         long effectiveMaxGet = Math.max((long) blockSize, maxMissGetBytes);
-        long bridgedHoleBytes = 0L;
-        List<BlockRun> mergedRuns = new ArrayList<>(rawRuns.size());
-        BlockRun current = rawRuns.get(0);
-        for (int i = 1; i < rawRuns.size(); i++) {
-            BlockRun next = rawRuns.get(i);
-            long holeBytes = 0L;
-            for (long b = current.endBlock + 1L; b < next.startBlock; b++) {
-                holeBytes += expectedBlockLength(b, fileLength, blockSize);
-            }
-            long mergedFetchStart = clampedStart(current.startBlock, blockSize, viewStart);
-            long mergedFetchEnd = clampedEnd(next.endBlock, fileLength, blockSize, viewEnd);
-            if (holeBytes <= maxCachedHoleBytes && (mergedFetchEnd - mergedFetchStart) <= effectiveMaxGet) {
-                current = new BlockRun(current.startBlock, next.endBlock);
-                bridgedHoleBytes += holeBytes;
-            } else {
-                mergedRuns.add(current);
-                current = next;
-            }
-        }
-        mergedRuns.add(current);
-
-        // Split merged runs at effectiveMaxGet along block boundaries.
         List<MissRun> missRuns = new ArrayList<>();
         long alignExpandExtraBytes = 0L;
-        for (BlockRun run : mergedRuns) {
+        for (BlockRun run : runs) {
             long chunkStart = run.startBlock;
             while (chunkStart <= run.endBlock) {
-                long fetchStart = clampedStart(chunkStart, blockSize, viewStart);
+                long fetchStart = runFetchStart(chunkStart, absOffset, reqEnd, fileLength, blockSize);
                 long chunkEnd = chunkStart;
                 while (chunkEnd < run.endBlock) {
-                    long candidateEnd = clampedEnd(chunkEnd + 1L, fileLength, blockSize, viewEnd);
+                    long candidateEnd = runFetchEnd(chunkEnd + 1L, absOffset, reqEnd, fileLength, blockSize);
                     if (candidateEnd - fetchStart > effectiveMaxGet) {
                         break;
                     }
                     chunkEnd++;
                 }
-                long fetchEnd = clampedEnd(chunkEnd, fileLength, blockSize, viewEnd);
+                long fetchEnd = runFetchEnd(chunkEnd, absOffset, reqEnd, fileLength, blockSize);
                 int fetchLen = Math.toIntExact(fetchEnd - fetchStart);
 
                 long overlapStart = Math.max(fetchStart, absOffset);
@@ -210,15 +177,11 @@ final class BlockReadPlanner {
 
                 List<BlockSlice> toCache = new ArrayList<>();
                 for (long b = chunkStart; b <= chunkEnd; b++) {
-                    if (blockPresent[Math.toIntExact(b - firstBlock)]) {
-                        // Never re-enqueue bridged interior cached blocks.
-                        continue;
-                    }
                     long bStartOffset = b * (long) blockSize;
                     int bLen = expectedBlockLength(b, fileLength, blockSize);
                     long bEndOffset = bStartOffset + bLen;
                     if (bStartOffset < fetchStart || bEndOffset > fetchEnd) {
-                        // Clipped by a RangeStorageObject view: do not cache a truncated block.
+                        // Unexpanded partial edge block: do not cache a truncated slice.
                         continue;
                     }
                     toCache.add(new BlockSlice(b, Math.toIntExact(bStartOffset - fetchStart), bLen));
@@ -230,17 +193,7 @@ final class BlockReadPlanner {
         }
 
         Mode mode = hitCount == 0 ? Mode.ALIGN_EXPAND_MISS : Mode.PARTIAL_HIT;
-        return new Plan(
-            mode,
-            absOffset,
-            length,
-            firstBlock,
-            lastBlock,
-            hits,
-            List.copyOf(missRuns),
-            alignExpandExtraBytes,
-            bridgedHoleBytes
-        );
+        return new Plan(mode, absOffset, length, firstBlock, lastBlock, hits, List.copyOf(missRuns), alignExpandExtraBytes);
     }
 
     private static List<HitBlock> buildHitBlocks(
@@ -270,13 +223,36 @@ final class BlockReadPlanner {
         return List.copyOf(hits);
     }
 
-    private static long clampedStart(long blockIndex, int blockSize, long viewStart) {
-        return Math.max(blockIndex * (long) blockSize, viewStart);
+    /**
+     * Computes the fetch start for {@code blockIndex}. Expands to the block boundary only when the
+     * request covers the entire block or at least {@code blockSize / 2} bytes of it (bounding
+     * edge read amplification to {@code <= 2x} and keeping small partial-hit misses exact).
+     */
+    private static long runFetchStart(long blockIndex, long absOffset, long reqEnd, long fileLength, int blockSize) {
+        long bStart = blockIndex * (long) blockSize;
+        int bLen = expectedBlockLength(blockIndex, fileLength, blockSize);
+        long bEnd = bStart + bLen;
+        long overlapStart = Math.max(absOffset, bStart);
+        long overlapEnd = Math.min(reqEnd, bEnd);
+        long overlapLen = overlapEnd - overlapStart;
+        if (overlapLen == bLen || overlapLen >= blockSize / 2) {
+            return bStart;
+        }
+        return overlapStart;
     }
 
-    private static long clampedEnd(long blockIndex, long fileLength, int blockSize, long viewEnd) {
-        long alignedEnd = Math.min(fileLength, (blockIndex + 1L) * (long) blockSize);
-        return Math.min(alignedEnd, viewEnd);
+    /** Computes the fetch end for {@code blockIndex} using the same {@code >= blockSize / 2} edge gate. */
+    private static long runFetchEnd(long blockIndex, long absOffset, long reqEnd, long fileLength, int blockSize) {
+        long bStart = blockIndex * (long) blockSize;
+        int bLen = expectedBlockLength(blockIndex, fileLength, blockSize);
+        long bEnd = bStart + bLen;
+        long overlapStart = Math.max(absOffset, bStart);
+        long overlapEnd = Math.min(reqEnd, bEnd);
+        long overlapLen = overlapEnd - overlapStart;
+        if (overlapLen == bLen || overlapLen >= blockSize / 2) {
+            return bEnd;
+        }
+        return overlapEnd;
     }
 
     private record BlockRun(long startBlock, long endBlock) {}

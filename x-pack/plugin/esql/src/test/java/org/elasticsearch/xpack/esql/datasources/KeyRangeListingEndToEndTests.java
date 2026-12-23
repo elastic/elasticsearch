@@ -859,7 +859,6 @@ public class KeyRangeListingEndToEndTests extends ESTestCase {
      * serial result parity.
      */
     public void testBoundedHiveUnpagedRangeCapableNeverFansOutFolderSlots() throws Exception {
-        // Split string to avoid triggering checkstyle's EmptyJavadoc regex on "/**/" inside a literal.
         String hivePattern = "s3://bucket/hive/" + "**" + "/*.txt.zst";
         StoragePath hiveRoot = StoragePath.of(hivePattern).patternPrefix();
         StoragePath hiveA = StoragePath.of("s3://bucket/hive/a");

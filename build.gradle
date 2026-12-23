@@ -18,6 +18,7 @@ import org.elasticsearch.gradle.VersionProperties
 import org.elasticsearch.gradle.internal.BwcVersions
 import org.elasticsearch.gradle.internal.ProjectDirectoriesService
 import org.elasticsearch.gradle.internal.ResolveAllDependencies
+import org.elasticsearch.gradle.internal.RuntimeJdkProvisionPlugin
 import org.elasticsearch.gradle.internal.checks.ValidateBuildGradleScriptsTask
 import org.elasticsearch.gradle.internal.info.DevelopmentBranchesValueSource
 import org.elasticsearch.gradle.util.GradleUtils
@@ -43,7 +44,6 @@ plugins {
   id 'elasticsearch.global-build-info'
   id 'elasticsearch.build-complete'
   id 'elasticsearch.build-scan'
-  id 'elasticsearch.runtime-jdk-provision'
   id 'elasticsearch.ide'
   id 'elasticsearch.local-distribution'
   id 'elasticsearch.fips'
@@ -57,6 +57,9 @@ plugins {
   id 'com.gradleup.nmcp.aggregation'
   id 'elasticsearch.dra-maven-aggregation'
 }
+
+// Not a registered plugin id: it is applied to all other projects by ElasticsearchBasePlugin
+apply plugin: RuntimeJdkProvisionPlugin
 
 version = VersionProperties.elasticsearch
 

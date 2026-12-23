@@ -839,7 +839,7 @@ public final class StringColumnWriter {
             sizes.valuesPerBlock(),
             outputs
         );
-        // A chunk closes only between blocks, so the values of a block go to the filters once the block is written.
+        // The chunk of a block is known once the block is written, so its values go to the filters then.
         final EscapeBlock block = new EscapeBlock(sizes.valuesPerBlock());
         try (IndexInput staged = directory.openInput(name, IOContext.READONCE)) {
             final BytesRef value = new BytesRef();

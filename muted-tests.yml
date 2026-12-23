@@ -467,11 +467,6 @@ tests:
   - :x-pack:plugin:otel-data:javaRestTest
   method: testKillSwitchBypassesBatchIndexing
   issue: https://github.com/elastic/elasticsearch/issues/170310
-- class: org.elasticsearch.xpack.ccr.CcrTimeSeriesDataStreamsIT
-  tasks:
-  - :x-pack:plugin:ccr:internalClusterTest
-  method: testCrossClusterReplicationForTSDBWithSyntheticId
-  issue: https://github.com/elastic/elasticsearch/issues/170503
 - class: org.elasticsearch.upgrades.UpgradeXpackClusterClientYamlTestSuiteIT
   tasks:
   - :x-pack:qa:rolling-upgrade:v9.7.0#yamlBwcTest
@@ -532,3 +527,8 @@ tests:
   - :x-pack:plugin:security:internalClusterTest
   method: testAutoconfigSucceedsAfterPromotionFailure
   issue: https://github.com/elastic/elasticsearch/issues/171538
+- class: org.elasticsearch.index.reindex.ReindexClientYamlTestSuiteIT
+  tasks:
+  - :modules:reindex:yamlRestCompatTest
+  method: test {yaml=reindex/40_versioning/Scripted deletes honor external versioning}
+  issue: https://github.com/elastic/elasticsearch/issues/171469

@@ -12,7 +12,6 @@ package org.elasticsearch.gradle.internal;
 import org.elasticsearch.gradle.OS;
 import org.elasticsearch.gradle.VersionProperties;
 import org.elasticsearch.gradle.internal.info.BuildParameterExtension;
-import org.elasticsearch.gradle.testclusters.TestClustersPlugin;
 import org.gradle.api.Plugin;
 import org.gradle.api.Project;
 import org.gradle.api.provider.Provider;
@@ -25,7 +24,7 @@ import org.gradle.jvm.toolchain.JvmVendorSpec;
 import static org.elasticsearch.gradle.internal.util.ParamsUtils.loadBuildParams;
 
 /**
- * Configures the JVM used to run tests and test clusters of a single project: the explicit runtime java home
+ * Configures the JVM used to run tests of a single project: the explicit runtime java home
  * if one is set, otherwise the bundled JDK resolved through Java toolchains. Applied per project (no cross-project access).
  */
 public class RuntimeJdkProvisionPlugin implements Plugin<Project> {
@@ -39,17 +38,6 @@ public class RuntimeJdkProvisionPlugin implements Plugin<Project> {
             } else {
                 test.getJavaLauncher().set(bundledJdkLauncher(project));
             }
-        });
-        project.getPlugins().withId("elasticsearch.testclusters", p -> {
-            TestClustersPlugin testClustersPlugin = (TestClustersPlugin) p;
-            project.getPlugins().withId("elasticsearch.internal-testclusters", internal -> {
-                if (loadBuildParams(project).get().getIsRuntimeJavaHomeSet() == false) {
-                    // If no runtime java home is set, use the bundled JDK for test clusters.
-                    testClustersPlugin.setRuntimeJava(
-                        bundledJdkLauncher(project).map(l -> l.getMetadata().getInstallationPath().getAsFile())
-                    );
-                }
-            });
         });
     }
 

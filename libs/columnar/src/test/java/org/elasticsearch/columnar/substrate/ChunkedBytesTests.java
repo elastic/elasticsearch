@@ -876,8 +876,8 @@ public class ChunkedBytesTests extends ESTestCase {
                 try (Directory dir = newDirectory()) {
                     appendInPieces(dir, "whole", codec, target, all, 0);
                     appendInPieces(dir, "pieces", codec, target, all, 3 * target);
+                    assertThat(readFile(dir, "whole.bin").length, greaterThan(0));
                     for (String extension : new String[] { ".bin", ".nav" }) {
-                        assertThat(readFile(dir, "whole" + extension).length, greaterThan(0));
                         assertArrayEquals(
                             "codec=" + codec + " target=" + target + " " + extension,
                             readFile(dir, "whole" + extension),

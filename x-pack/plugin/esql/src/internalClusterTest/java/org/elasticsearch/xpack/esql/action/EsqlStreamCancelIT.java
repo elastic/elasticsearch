@@ -91,7 +91,7 @@ import static org.hamcrest.Matchers.nullValue;
  * Cancels the stream task of a {@code POST /_query/stream} that stores its results while the task is still running, and checks what
  * happens to the writer of the stored stream. {@link #testDeleteEndpointStopsARunningStreamAndDeletesIt} deletes such a stream with
  * {@code DELETE /_query/stream/{id}} over HTTP; the delete of streams that are stored is tested in
- * {@code TransportEsqlStreamGetResultsActionIT}.
+ * {@code TransportEsqlStreamDeleteActionIT}.
  * <p>
  * The {@code testTaskManagerCancel*} tests cancel the task with the task manager and not with {@code CancelStreamTaskService}, the
  * {@code testServiceCancel*} tests cancel with the service. Neither writes the status of the stream: a {@code CANCELED} status in the

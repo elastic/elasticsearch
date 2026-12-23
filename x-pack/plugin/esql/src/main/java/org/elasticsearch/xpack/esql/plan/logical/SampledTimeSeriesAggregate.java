@@ -20,9 +20,11 @@ import java.util.List;
 import java.util.Objects;
 
 /**
- * {@link TimeSeriesAggregate}, whose input is sampled by sampling whole time series with the probability and the seed of
- * the {@link SampledAggregate} after it (see {@code TSID_HASH}), which aggregates the time series, and corrects its
- * results for this sampling. The value of each sampled time series stays exact.
+ * {@link TimeSeriesAggregate}, whose input is sampled: whole time series are sampled with the probability and the seed of
+ * the {@link SampledAggregate} after it (see {@code TSID_HASH}), and the points of the sampled time series with the
+ * {@code sampleProbability} (see {@code SAMPLE}). It corrects its results for sampling the points, and
+ * the {@link SampledAggregate}, which aggregates the time series, corrects its results for sampling the time series.
+ * Without sampling points (a {@code sampleProbability} of 1), the value of each sampled time series stays exact.
  * <p>
  * It's used to approximate a time-series query ({@code TS ... | STATS ...}).
  */
@@ -33,7 +35,7 @@ public class SampledTimeSeriesAggregate extends TimeSeriesAggregate {
         SampledTimeSeriesAggregate::new
     );
 
-    // The probability and seed aren't used yet (always 1.0 and 0).
+    // The seed isn't used yet (always 0).
     private final Expression sampleProbability;
     private final long seed;
 
@@ -55,7 +57,8 @@ public class SampledTimeSeriesAggregate extends TimeSeriesAggregate {
     }
 
     /**
-     * Returns the given time-series aggregate, with its input sampled by whole time series.
+     * Returns the given time-series aggregate, with its input sampled by whole time series, and by points of the sampled
+     * time series.
      */
     public static SampledTimeSeriesAggregate of(TimeSeriesAggregate aggregate, Expression sampleProbability, long seed) {
         return new SampledTimeSeriesAggregate(

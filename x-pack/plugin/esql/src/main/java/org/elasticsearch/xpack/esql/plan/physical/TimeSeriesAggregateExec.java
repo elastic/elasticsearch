@@ -149,6 +149,20 @@ public class TimeSeriesAggregateExec extends AggregateExec {
     }
 
     @Override
+    public TimeSeriesAggregateExec withIntermediateAttributes(List<Attribute> newIntermediateAttributes) {
+        return new TimeSeriesAggregateExec(
+            source(),
+            child(),
+            groupings(),
+            aggregates(),
+            getMode(),
+            newIntermediateAttributes,
+            estimatedRowSize(),
+            timeBucket
+        );
+    }
+
+    @Override
     protected AggregateExec withEstimatedSize(int estimatedRowSize) {
         return new TimeSeriesAggregateExec(
             source(),

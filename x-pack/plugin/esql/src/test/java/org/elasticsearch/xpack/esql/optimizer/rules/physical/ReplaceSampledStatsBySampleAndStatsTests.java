@@ -238,14 +238,15 @@ public class ReplaceSampledStatsBySampleAndStatsTests extends ESTestCase {
             null,
             fieldAttribute("@timestamp", DataType.DATETIME),
             TimeSeriesAggregate.Origin.TS_COMMAND,
-            probability,
+            NO_POINT_SAMPLING,
             randomLong(),
             false
         );
         SampledTimeSeriesAggregateExec timeSeriesAggregate = sampledTimeSeriesAggregateExec(
             new ExchangeExec(Source.EMPTY, new FragmentExec(fragmentAggregate)),
             tsid,
-            probability,
+            List.of(tsid),
+            NO_POINT_SAMPLING,
             randomLong()
         );
         Alias count = countApproximateAlias(Literal.keyword(Source.EMPTY, "*"));
@@ -260,7 +261,8 @@ public class ReplaceSampledStatsBySampleAndStatsTests extends ESTestCase {
 
         PhysicalPlan result = applyRule(sampledAgg);
 
-        // The sampled time-series aggregates are replaced by regular ones.
+        // The coordinator part is replaced by a regular time-series aggregate. The data node part stays sampled: it
+        // samples the points of the time series itself, when it's planned locally.
         assertThat(result.anyMatch(SampledTimeSeriesAggregateExec.class::isInstance), is(false));
         TimeSeriesAggregateExec timeSeriesAggregateResult = result.collect(TimeSeriesAggregateExec.class).getFirst();
         assertThat(
@@ -268,7 +270,7 @@ public class ReplaceSampledStatsBySampleAndStatsTests extends ESTestCase {
             equalTo(timeSeriesAggregate.withoutSampling().replaceChild(timeSeriesAggregateResult.child()))
         );
         FragmentExec fragment = result.collect(FragmentExec.class).getFirst();
-        assertThat(fragment.fragment().getClass(), equalTo(TimeSeriesAggregate.class));
+        assertThat(fragment.fragment().getClass(), equalTo(SampledTimeSeriesAggregate.class));
 
         // Whole time series are sampled at the source, instead of rows.
         assertThat(result.anyMatch(SampleExec.class::isInstance), is(false));
@@ -293,7 +295,8 @@ public class ReplaceSampledStatsBySampleAndStatsTests extends ESTestCase {
         SampledTimeSeriesAggregateExec timeSeriesAggregate = sampledTimeSeriesAggregateExec(
             new EvalExec(Source.EMPTY, source, List.of()),
             tsid,
-            probability,
+            List.of(tsid),
+            NO_POINT_SAMPLING,
             randomLong()
         );
         Alias count = countApproximateAlias(Literal.keyword(Source.EMPTY, "*"));
@@ -315,6 +318,8 @@ public class ReplaceSampledStatsBySampleAndStatsTests extends ESTestCase {
         assertTimeSeriesSample(sampleFilter.condition(), tsid, probability, seed);
         assertCorrectedWith(result, probability);
     }
+
+    private static final Expression NO_POINT_SAMPLING = Literal.fromDouble(Source.EMPTY, 1.0);
 
     private static MetadataAttribute tsid() {
         return new MetadataAttribute(Source.EMPTY, MetadataAttribute.TSID_FIELD, DataType.TSID_DATA_TYPE, false);
@@ -345,6 +350,7 @@ public class ReplaceSampledStatsBySampleAndStatsTests extends ESTestCase {
     private static SampledTimeSeriesAggregateExec sampledTimeSeriesAggregateExec(
         PhysicalPlan child,
         MetadataAttribute tsid,
+        List<? extends NamedExpression> aggregates,
         Expression probability,
         long seed
     ) {
@@ -352,7 +358,7 @@ public class ReplaceSampledStatsBySampleAndStatsTests extends ESTestCase {
             Source.EMPTY,
             child,
             List.of(tsid),
-            List.of(tsid),
+            aggregates,
             AggregatorMode.FINAL,
             List.of(),
             null,

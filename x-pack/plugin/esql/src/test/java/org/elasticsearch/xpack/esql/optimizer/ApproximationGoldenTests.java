@@ -45,6 +45,11 @@ public class ApproximationGoldenTests extends GoldenTestCase {
      */
     private static final double SAMPLE_PROBABILITY = 0.0123456789;
 
+    /**
+     * Fixed sample probability of the sampled time-series aggregates, with which the points of the time series are sampled.
+     */
+    private static final double TIME_SERIES_SAMPLE_PROBABILITY = 0.0987654321;
+
     protected List<String> filteredWarnings() {
         List<String> warnings = new ArrayList<>(super.filteredWarnings());
         warnings.add("approximation not supported");
@@ -173,6 +178,59 @@ public class ApproximationGoldenTests extends GoldenTestCase {
             .singleConcreteIndex()
             .sampleProbability(SAMPLE_PROBABILITY)
             .timeseriesSampleProbability(1.0)
+            .run();
+    }
+
+    /**
+     * Like {@link #testTimeSeries}, with the points of the sampled time series sampled too. The data nodes sample them
+     * with {@code SAMPLE} at the source, and correct the intermediate state of the time-series aggregate for that. The
+     * aggregate after it only corrects for the sampling of time series.
+     */
+    public void testTimeSeriesSamplesPoints() {
+        assumeTrue("needs approximation of time series", EsqlCapabilities.Cap.APPROXIMATION_TIME_SERIES.isEnabled());
+        builder("""
+            SET approximation={"rows": 10000};
+            TS many_series
+              | STATS c = SUM(COUNT_OVER_TIME(value)) BY group
+            """).stages(STAGES)
+            .since(ESQL_APPROXIMATION_TIME_SERIES)
+            .sampleProbability(SAMPLE_PROBABILITY)
+            .timeseriesSampleProbability(TIME_SERIES_SAMPLE_PROBABILITY)
+            .run();
+    }
+
+    /**
+     * Like {@link #testTimeSeriesSamplesPoints}, with a sample probability of 1.0: all time series are kept, without a
+     * filter on them, and only their points are sampled.
+     */
+    public void testTimeSeriesSamplesOnlyPoints() {
+        assumeTrue("needs approximation of time series", EsqlCapabilities.Cap.APPROXIMATION_TIME_SERIES.isEnabled());
+        builder("""
+            SET approximation={"rows": 10000};
+            TS many_series
+              | STATS c = SUM(COUNT_OVER_TIME(value)) BY group
+            """).stages(STAGES)
+            .since(ESQL_APPROXIMATION_TIME_SERIES)
+            .sampleProbability(1.0)
+            .timeseriesSampleProbability(TIME_SERIES_SAMPLE_PROBABILITY)
+            .run();
+    }
+
+    /**
+     * The COUNT and the integer SUM of AVG_OVER_TIME are computed in double precision in the time-series aggregate, so
+     * that they can be corrected for sampling the points of the time series without rounding. The division of
+     * AVG_OVER_TIME uses those not rounded values.
+     */
+    public void testTimeSeriesAvgOverTimeOfInteger() {
+        assumeTrue("needs approximation of time series", EsqlCapabilities.Cap.APPROXIMATION_TIME_SERIES.isEnabled());
+        builder("""
+            SET approximation={"rows": 10000};
+            TS k8s
+              | STATS a = AVG(AVG_OVER_TIME(network.eth0.tx)) BY cluster
+            """).stages(STAGES)
+            .since(ESQL_APPROXIMATION_TIME_SERIES)
+            .sampleProbability(SAMPLE_PROBABILITY)
+            .timeseriesSampleProbability(TIME_SERIES_SAMPLE_PROBABILITY)
             .run();
     }
 

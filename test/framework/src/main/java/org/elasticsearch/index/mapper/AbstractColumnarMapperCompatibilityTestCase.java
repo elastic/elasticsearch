@@ -743,7 +743,6 @@ public abstract class AbstractColumnarMapperCompatibilityTestCase extends Mapper
                 escfBatch,
                 new TestShardContext(mapperService, indexSettings),
                 0,
-                items.length,
                 resolution,
                 Engine.Operation.Origin.PRIMARY,
                 new BytesRefRecycler(new MockPageCacheRecycler(Settings.EMPTY)),

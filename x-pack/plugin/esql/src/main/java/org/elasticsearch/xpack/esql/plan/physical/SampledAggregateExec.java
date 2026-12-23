@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.plan.physical;
 
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
@@ -27,6 +28,8 @@ import java.util.Objects;
  * <li> sampled with the {@code sampleProbability} for fast execution; or
  * <li> replaced by an exact aggregate if the {@code originalAggregates} can be pushed down to Lucene.
  * </ul>
+ * In a time-series query, its input rows are time series, which are sampled whole with the {@code seed}, so that all
+ * nodes sample the same time series.
  */
 public class SampledAggregateExec extends AggregateExec {
     public static final NamedWriteableRegistry.Entry ENTRY = new NamedWriteableRegistry.Entry(
@@ -35,8 +38,11 @@ public class SampledAggregateExec extends AggregateExec {
         SampledAggregateExec::new
     );
 
+    private static final TransportVersion ESQL_APPROXIMATION_TIME_SERIES_2 = TransportVersion.fromName("esql_approximation_time_series_2");
+
     private final List<? extends NamedExpression> originalAggregates;
     private final Expression sampleProbability;
+    private final long seed;
     private final List<Attribute> originalIntermediateAttributes;
 
     public SampledAggregateExec(
@@ -46,6 +52,7 @@ public class SampledAggregateExec extends AggregateExec {
         List<? extends NamedExpression> aggregates,
         List<? extends NamedExpression> originalAggregates,
         Expression sampleProbability,
+        long seed,
         AggregatorMode mode,
         List<Attribute> intermediateAttributes,
         List<Attribute> originalIntermediateAttributes,
@@ -54,6 +61,7 @@ public class SampledAggregateExec extends AggregateExec {
         super(source, child, groupings, aggregates, mode, intermediateAttributes, estimatedRowSize);
         this.originalAggregates = originalAggregates;
         this.sampleProbability = sampleProbability;
+        this.seed = seed;
         this.originalIntermediateAttributes = originalIntermediateAttributes;
     }
 
@@ -61,6 +69,7 @@ public class SampledAggregateExec extends AggregateExec {
         super(in);
         this.originalAggregates = in.readNamedWriteableCollectionAsList(NamedExpression.class);
         this.sampleProbability = in.readNamedWriteable(Expression.class);
+        this.seed = in.getTransportVersion().supports(ESQL_APPROXIMATION_TIME_SERIES_2) ? in.readLong() : 0L;
         this.originalIntermediateAttributes = in.readNamedWriteableCollectionAsList(Attribute.class);
     }
 
@@ -69,6 +78,9 @@ public class SampledAggregateExec extends AggregateExec {
         super.writeTo(out);
         out.writeNamedWriteableCollection(originalAggregates);
         out.writeNamedWriteable(sampleProbability);
+        if (out.getTransportVersion().supports(ESQL_APPROXIMATION_TIME_SERIES_2)) {
+            out.writeLong(seed);
+        }
         out.writeNamedWriteableCollection(originalIntermediateAttributes);
     }
 
@@ -87,6 +99,7 @@ public class SampledAggregateExec extends AggregateExec {
             aggregates(),
             originalAggregates,
             sampleProbability,
+            seed,
             getMode(),
             intermediateAttributes(),
             originalIntermediateAttributes,
@@ -103,6 +116,7 @@ public class SampledAggregateExec extends AggregateExec {
             aggregates(),
             originalAggregates,
             sampleProbability,
+            seed,
             getMode(),
             intermediateAttributes(),
             originalIntermediateAttributes,
@@ -124,6 +138,7 @@ public class SampledAggregateExec extends AggregateExec {
             aggregates(),
             originalAggregates,
             sampleProbability,
+            seed,
             newMode,
             intermediateAttributes(),
             originalIntermediateAttributes,
@@ -140,6 +155,7 @@ public class SampledAggregateExec extends AggregateExec {
             aggregates(),
             originalAggregates,
             sampleProbability,
+            seed,
             getMode(),
             intermediateAttributes(),
             originalIntermediateAttributes,
@@ -153,6 +169,10 @@ public class SampledAggregateExec extends AggregateExec {
 
     public Expression sampleProbability() {
         return sampleProbability;
+    }
+
+    public long seed() {
+        return seed;
     }
 
     public List<Attribute> originalIntermediateAttributes() {
@@ -171,11 +191,12 @@ public class SampledAggregateExec extends AggregateExec {
         return super.equals(other)
             && Objects.equals(originalAggregates, other.originalAggregates)
             && Objects.equals(sampleProbability, other.sampleProbability)
+            && seed == other.seed
             && Objects.equals(originalIntermediateAttributes, other.originalIntermediateAttributes);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(super.hashCode(), originalAggregates, sampleProbability, originalIntermediateAttributes);
+        return Objects.hash(super.hashCode(), originalAggregates, sampleProbability, seed, originalIntermediateAttributes);
     }
 }

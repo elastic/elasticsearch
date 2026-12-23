@@ -49,9 +49,6 @@ tests:
 #  - class: "org.elasticsearch.xpack.esql.**"
 #    method: "test {union_types.MultiIndexIpStringStatsInline *}"
 #    issue: "https://github.com/elastic/elasticsearch/..."
-- class: org.elasticsearch.xpack.stateless.objectstore.AzureMultiProjectObjectStoreIT
-  method: testObjectStoreSeparation
-  issue: https://github.com/elastic/elasticsearch-serverless/issues/6311
 - class: org.elasticsearch.xpack.stateless.cache.SearchCommitPrefetcherIT
   tasks:
   - :x-pack:plugin:stateless:internalClusterTest
@@ -176,18 +173,6 @@ tests:
 - class: org.elasticsearch.upgrades.MlMappingsUpgradeIT
   method: testMappingsUpgrade {upgradedNodes=3}
   issue: https://github.com/elastic/elasticsearch/issues/159043
-- class: org.elasticsearch.xpack.esql.qa.multi_node.GenerativeIT
-  tasks:
-  - :x-pack:plugin:esql:qa:server:multi-node:generativeTests
-  - :x-pack:plugin:esql:qa:server:multi-node:javaRestTest
-  method: test {feature:BASELINE}
-  issue: https://github.com/elastic/elasticsearch/issues/158881
-- class: org.elasticsearch.xpack.esql.qa.single_node.GenerativeIT
-  tasks:
-  - :x-pack:plugin:esql:qa:server:single-node:generativeTests
-  - :x-pack:plugin:esql:qa:server:single-node:javaRestTest
-  method: test {feature:BASELINE}
-  issue: https://github.com/elastic/elasticsearch/issues/158881
 - class: org.elasticsearch.upgrades.MLModelDeploymentsUpgradeIT
   method: testTrainedModelDeployment {upgradedNodes=2}
   issue: https://github.com/elastic/elasticsearch/issues/159947
@@ -304,11 +289,6 @@ tests:
   - :x-pack:plugin:stateless:internalClusterTest
   method: testShardFilesNotDeletedOnStateNotRecoveredDedicatedMaster
   issue: https://github.com/elastic/elasticsearch/issues/164248
-- class: org.elasticsearch.xpack.esql.heap_attack.HeapAttackSubqueryIT
-  tasks:
-  - :test:external-modules:test-esql-heap-attack:javaRestTest
-  method: testGiantTextFieldInSubqueryIntermediateResultsWithSort
-  issue: https://github.com/elastic/elasticsearch/issues/164383
 - class: org.elasticsearch.xpack.esql.qa.mixed.MixedClusterEsqlCurrentCoordinatorSpecK8sTimeseriesIncreaseIT
   tasks:
   - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.6.0#csvSpecTestsCurrentCoordinator
@@ -329,12 +309,6 @@ tests:
   - :x-pack:plugin:sql:qa:server:single-node:javaRestTest
   method: testNestedFieldsHierarchy
   issue: https://github.com/elastic/elasticsearch/issues/165099
-- class: org.elasticsearch.xpack.esql.qa.mixed.EsqlClientYamlIT
-  tasks:
-  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.6.0#yamlRestTest
-  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.6.1#yamlRestTest
-  method: test {yaml=esql/40_tsdb/PromQL time range params as range selector duration}
-  issue: https://github.com/elastic/elasticsearch/issues/165214
 - class: org.elasticsearch.xpack.esql.action.ComputeExecutorIT
   tasks:
   - :x-pack:plugin:esql:internalClusterTest
@@ -371,11 +345,6 @@ tests:
   - :modules:repository-gcs:test
   method: testResumableWrite
   issue: https://github.com/elastic/elasticsearch/issues/156513
-- class: org.elasticsearch.datastreams.TSDBPassthroughIndexingIT
-  tasks:
-  - :modules:data-streams:internalClusterTest
-  method: testIndexingGettingAndSearching
-  issue: https://github.com/elastic/elasticsearch/issues/167611
 - class: org.elasticsearch.xpack.stateless.commits.UploadQueueControllerServiceIT
   tasks:
   - :x-pack:plugin:stateless:internalClusterTest
@@ -405,11 +374,6 @@ tests:
   - :modules:data-streams:internalClusterTest
   method: testDataStreamAndBackingIndicesAreRenamedUsingRegex
   issue: https://github.com/elastic/elasticsearch/issues/168546
-- class: org.elasticsearch.xpack.downsample.ILMDownsampleDisruptionIT
-  tasks:
-  - :x-pack:plugin:downsample:internalClusterTest
-  method: testILMDownsampleMasterFailover
-  issue: https://github.com/elastic/elasticsearch/issues/168697
 - class: org.elasticsearch.xpack.stateless.StatelessRealTimeGetIT
   tasks:
   - :x-pack:plugin:stateless:internalClusterTest
@@ -422,6 +386,7 @@ tests:
   issue: https://github.com/elastic/elasticsearch/issues/168818
 - class: org.elasticsearch.backwards.MixedClusterClientYamlTestSuiteIT
   tasks:
+  - :qa:mixed-cluster:v9.5.10#yamlRestTest
   - :qa:mixed-cluster:v9.5.8#yamlRestTest
   - :qa:mixed-cluster:v9.5.9#yamlRestTest
   - :qa:mixed-cluster:v9.6.0#yamlRestTest
@@ -456,11 +421,6 @@ tests:
   - :x-pack:plugin:yamlRestTest
   method: test {yaml=esql/281_unmapped_load_subqueries_views/load warns when a view's output null-fills a field the view would have loaded}
   issue: https://github.com/elastic/elasticsearch/issues/169200
-- class: org.elasticsearch.xpack.esql.action.IntoIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: testRefreshFalseLeavesRowsInvisibleUntilRefreshed
-  issue: https://github.com/elastic/elasticsearch/issues/169324
 - class: org.elasticsearch.index.codec.vectors.ES814HnswScalarQuantizedVectorsFormatTests
   tasks:
   - :server:test
@@ -516,10 +476,9 @@ tests:
 - class: org.elasticsearch.index.mapper.coveringarray.SourceRoundTripCoveringArrayTests
   method: "testSourceRoundTrip {*source_mode=synthetic,type=text,*subobject_dynamic=true,*field.on_failure=ignore,*index.on_failure=fail*}"
   issue: https://github.com/elastic/elasticsearch/issues/167980
-# No issue on the entry below: the batch path for long fields stored as ColumNAR columns is tracked separately.
 - class: org.elasticsearch.index.mapper.coveringarray.BatchPathParityCoveringArrayTests
   method: "testBatchPathParitySingle {*type=long,*index.binary_numeric_doc_values=true*}"
-  issue: ""
+  issue: https://github.com/elastic/elasticsearch/issues/170939
 - class: org.elasticsearch.xpack.slm.SnapshotLifecycleRestIT
   tasks:
   - :x-pack:plugin:slm:javaRestTest
@@ -530,11 +489,6 @@ tests:
   - :x-pack:plugin:otel-data:javaRestTest
   method: testKillSwitchBypassesBatchIndexing
   issue: https://github.com/elastic/elasticsearch/issues/170310
-- class: org.elasticsearch.xpack.stateless.StatelessHollowIndexShardsIT
-  tasks:
-  - :x-pack:plugin:stateless:internalClusterTest
-  method: testStressWithRelocationFailures
-  issue: https://github.com/elastic/elasticsearch/issues/170470
 - class: org.elasticsearch.xpack.ccr.CcrTimeSeriesDataStreamsIT
   tasks:
   - :x-pack:plugin:ccr:internalClusterTest
@@ -580,43 +534,28 @@ tests:
   - :server:test
   method: testDuel
   issue: https://github.com/elastic/elasticsearch/issues/170981
-- class: org.elasticsearch.backwards.MixedClusterClientYamlTestSuiteIT
-  tasks:
-  - :qa:mixed-cluster:v9.6.1#yamlRestTest
-  method: test {yaml=search.vectors/280_vectordb_columnar_index_mode/Create vectordb_columnar index with dynamic text and vector fields}
-  issue: https://github.com/elastic/elasticsearch/issues/171045
 - class: org.elasticsearch.reindex.management.ReindexListRelocationIT
   tasks:
   - :modules:reindex-management:internalClusterTest
   method: testListReindexShowsOriginalIdentityAfterRelocation
   issue: https://github.com/elastic/elasticsearch/issues/171199
-- class: org.elasticsearch.xpack.esql.CsvFillNullIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: test {csv-spec:exemplars.exemplarsWithTimeseries}
-  issue: https://github.com/elastic/elasticsearch/issues/171245
 - class: org.elasticsearch.search.basic.SearchWithRandomIOExceptionsIT
   tasks:
   - :server:internalClusterTest
   method: testRandomDirectoryIOExceptions
   issue: https://github.com/elastic/elasticsearch/issues/171247
-- class: org.elasticsearch.xpack.esql.CsvFillNullIT
+- class: org.elasticsearch.xpack.esql.datasources.FileSplitProviderPagedListingTests
   tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: test {csv-spec:exemplars.dimensionFilter}
-  issue: https://github.com/elastic/elasticsearch/issues/171259
-- class: org.elasticsearch.xpack.esql.CsvFillNullIT
+  - :x-pack:plugin:esql:test
+  method: testMultiPagePrefixReleasesPagerAfterFinalCachedSliceSoLiveTailFits
+  issue: https://github.com/elastic/elasticsearch/issues/171390
+- class: org.elasticsearch.xpack.esql.qa.single_node.CrossIndexModeGenerativeIT
   tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: test {csv-spec:exemplars.dimensionFilterOnUnmappedField}
-  issue: https://github.com/elastic/elasticsearch/issues/171242
-- class: org.elasticsearch.xpack.esql.CsvFillNullIT
+  - :x-pack:plugin:esql:qa:server:single-node:javaRestTest
+  method: test
+  issue: https://github.com/elastic/elasticsearch/issues/170178
+- class: org.elasticsearch.upgrades.ColumnarNullElementsRollingUpgradeIT
   tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: test {csv-spec:exemplars.exemplarsWithoutExemplarDataStream}
-  issue: https://github.com/elastic/elasticsearch/issues/171265
-- class: org.elasticsearch.xpack.esql.CsvFillNullIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: test {csv-spec:exemplars.metricNotNullCheckOnOtherMetricSelectsNothing}
-  issue: https://github.com/elastic/elasticsearch/issues/171267
+  - :qa:rolling-upgrade:v9.6.1#bwcTest
+  method: testNullElements {upgradedNodes=3}
+  issue: https://github.com/elastic/elasticsearch/issues/171515

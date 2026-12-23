@@ -520,6 +520,26 @@ emp_no:integer | language_name:keyword | c:long
 10002          | null                  | null
 ;
 
+// The grouping reads first_name but returns an integer: the join must match the integer, not the keyword column.
+leftOuterJoinOnTypeChangingInlineStatsGrouping
+required_capability: join_on_subquery
+required_capability: inline_stats_fix_grouping_named_like_a_column_it_reads
+
+ROW first_name = 7
+| LEFT OUTER JOIN (
+    FROM employees
+    | WHERE emp_no <= 10005
+    | INLINE STATS c = COUNT(*) BY first_name = LENGTH(first_name)
+  ) ON first_name
+| KEEP emp_no, c
+| SORT emp_no
+;
+
+emp_no:integer | c:long
+10002          | 2
+10005          | 2
+;
+
 leftOuterJoinSubqueryWithInSubqueryInSubquery
 required_capability: join_on_subquery
 required_capability: where_in_subquery_without_view

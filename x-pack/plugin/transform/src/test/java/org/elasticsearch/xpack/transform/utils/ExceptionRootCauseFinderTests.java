@@ -11,6 +11,7 @@ import org.elasticsearch.ElasticsearchSecurityException;
 import org.elasticsearch.ResourceNotFoundException;
 import org.elasticsearch.action.DocWriteRequest.OpType;
 import org.elasticsearch.action.bulk.BulkItemResponse;
+import org.elasticsearch.action.search.SearchContextMissingNodesException;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
@@ -32,6 +33,7 @@ import org.elasticsearch.xcontent.XContentLocation;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 import java.util.stream.Collectors;
@@ -94,6 +96,12 @@ public class ExceptionRootCauseFinderTests extends ESTestCase {
         assertFalse(
             ExceptionRootCauseFinder.isExceptionIrrecoverable(
                 new SearchContextMissingException(new ShardSearchContextId("session-id", 123, null))
+            )
+        );
+        // A PIT that references nodes that left the cluster (e.g. during a rolling restart) can be retried without the PIT.
+        assertFalse(
+            ExceptionRootCauseFinder.isExceptionIrrecoverable(
+                new SearchContextMissingNodesException(SearchContextMissingNodesException.ContextType.PIT, Set.of("node-1"))
             )
         );
         assertFalse(

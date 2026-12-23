@@ -81,8 +81,9 @@ public class TransportNodesUsageAction extends TransportNodesAction<
     @Override
     protected NodeUsage nodeOperation(NodeUsageRequest request, Task task) {
         Map<String, Long> restUsage = request.restActions ? restUsageService.getRestUsageStats() : null;
+        Map<String, Object> restCallerUsage = request.restActions ? restUsageService.getRestCallerUsageHolder().snapshot() : null;
         Map<String, Object> aggsUsage = request.aggregations ? aggregationUsageService.getUsageStats() : null;
-        return new NodeUsage(clusterService.localNode(), System.currentTimeMillis(), sinceTime, restUsage, aggsUsage);
+        return new NodeUsage(clusterService.localNode(), System.currentTimeMillis(), sinceTime, restUsage, restCallerUsage, aggsUsage);
     }
 
     public static class NodeUsageRequest extends AbstractTransportRequest {

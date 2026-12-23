@@ -40,6 +40,11 @@ public class RestEsqlQueryAction extends BaseRestHandler {
     }
 
     @Override
+    public boolean tracksCallers() {
+        return true;
+    }
+
+    @Override
     public List<Route> routes() {
         return List.of(new Route(POST, "/_query"));
     }

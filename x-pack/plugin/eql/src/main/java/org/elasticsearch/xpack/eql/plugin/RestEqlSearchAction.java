@@ -145,6 +145,11 @@ public class RestEqlSearchAction extends BaseRestHandler {
     }
 
     @Override
+    public boolean tracksCallers() {
+        return true;
+    }
+
+    @Override
     public Set<String> supportedCapabilities() {
         return EqlCapabilities.CAPABILITIES;
     }

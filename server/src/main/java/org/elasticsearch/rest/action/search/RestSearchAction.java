@@ -91,6 +91,11 @@ public class RestSearchAction extends BaseRestHandler {
     }
 
     @Override
+    public boolean tracksCallers() {
+        return true;
+    }
+
+    @Override
     public List<Route> routes() {
         return List.of(
             new Route(GET, "/_search"),

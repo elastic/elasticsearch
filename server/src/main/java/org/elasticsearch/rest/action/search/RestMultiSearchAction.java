@@ -84,6 +84,11 @@ public class RestMultiSearchAction extends BaseRestHandler {
     }
 
     @Override
+    public boolean tracksCallers() {
+        return true;
+    }
+
+    @Override
     public RestChannelConsumer prepareRequest(final RestRequest request, final NodeClient client) throws IOException {
         if (client.threadPool() != null && client.threadPool().getThreadContext() != null) {
             client.threadPool().getThreadContext().setErrorTraceTransportHeader(request);

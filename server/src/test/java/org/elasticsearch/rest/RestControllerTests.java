@@ -253,6 +253,118 @@ public class RestControllerTests extends ESTestCase {
         );
     }
 
+    public void testCallersOfHandlerThatTracksThemAreCountedByOriginAndClient() {
+        registerCallerTrackingHandler("/tracked", RestStatus.OK, true);
+        dispatchTo("/tracked", RestStatus.OK, Map.of("X-elastic-product-origin", List.of("kibana"), "User-Agent", List.of("Kibana/9.7.0")));
+        dispatchTo("/tracked", RestStatus.OK, Map.of("User-Agent", List.of("Grafana/13.3.2 (linux; amd64)")));
+        dispatchTo("/tracked", RestStatus.OK, Map.of("User-Agent", List.of("curl/8.7.1")));
+
+        assertThat(
+            usageService.getRestCallerUsageHolder().snapshot(),
+            equalTo(
+                Map.of(
+                    "tracked_handler",
+                    Map.of(
+                        "rest_origins",
+                        Map.of("kibana", Map.of("total", 1L, "failed", 0L), "no_origin", Map.of("total", 2L, "failed", 0L)),
+                        "direct_clients",
+                        Map.of("grafana", Map.of("total", 1L, "failed", 0L), "curl", Map.of("total", 1L, "failed", 0L))
+                    )
+                )
+            )
+        );
+    }
+
+    public void testResponsesWithErrorStatusCountAsFailedCallers() {
+        registerCallerTrackingHandler("/failing", RestStatus.BAD_REQUEST, true);
+        dispatchTo("/failing", RestStatus.BAD_REQUEST, Map.of("User-Agent", List.of("elasticsearch-py/9.5.0")));
+
+        assertThat(
+            usageService.getRestCallerUsageHolder().snapshot(),
+            equalTo(
+                Map.of(
+                    "tracked_handler",
+                    Map.of(
+                        "rest_origins",
+                        Map.of("no_origin", Map.of("total", 1L, "failed", 1L)),
+                        "direct_clients",
+                        Map.of("python", Map.of("total", 1L, "failed", 1L))
+                    )
+                )
+            )
+        );
+    }
+
+    public void testHandlerThatThrowsCountsAsFailedCaller() {
+        restController.registerHandler(new Route(GET, "/throwing"), new RestHandler() {
+            @Override
+            public void handleRequest(RestRequest request, RestChannel channel, NodeClient client) {
+                throw new IllegalArgumentException("bad request");
+            }
+
+            @Override
+            public String getName() {
+                return "tracked_handler";
+            }
+
+            @Override
+            public boolean tracksCallers() {
+                return true;
+            }
+        });
+        dispatchTo("/throwing", RestStatus.BAD_REQUEST, Map.of("User-Agent", List.of("curl/8.7.1")));
+
+        assertThat(
+            usageService.getRestCallerUsageHolder().snapshot(),
+            equalTo(
+                Map.of(
+                    "tracked_handler",
+                    Map.of(
+                        "rest_origins",
+                        Map.of("no_origin", Map.of("total", 1L, "failed", 1L)),
+                        "direct_clients",
+                        Map.of("curl", Map.of("total", 1L, "failed", 1L))
+                    )
+                )
+            )
+        );
+    }
+
+    public void testCallersOfHandlerThatDoesNotTrackThemAreNotCounted() {
+        registerCallerTrackingHandler("/untracked", RestStatus.OK, false);
+        dispatchTo("/untracked", RestStatus.OK, Map.of("User-Agent", List.of("curl/8.7.1")));
+
+        assertThat(usageService.getRestCallerUsageHolder().snapshot().isEmpty(), is(true));
+    }
+
+    private void registerCallerTrackingHandler(String path, RestStatus status, boolean tracksCallers) {
+        restController.registerHandler(new Route(GET, path), new RestHandler() {
+            @Override
+            public void handleRequest(RestRequest request, RestChannel channel, NodeClient client) {
+                channel.sendResponse(new RestResponse(status, RestResponse.TEXT_CONTENT_TYPE, BytesArray.EMPTY));
+            }
+
+            @Override
+            public String getName() {
+                return "tracked_handler";
+            }
+
+            @Override
+            public boolean tracksCallers() {
+                return tracksCallers;
+            }
+        });
+    }
+
+    private void dispatchTo(String path, RestStatus expectedStatus, Map<String, List<String>> headers) {
+        RestRequest request = new FakeRestRequest.Builder(xContentRegistry()).withPath(path).withHeaders(headers).build();
+        AssertingChannel channel = new AssertingChannel(request, true, expectedStatus);
+        ThreadContext threadContext = client.threadPool().getThreadContext();
+        try (ThreadContext.StoredContext ignored = threadContext.stashContext()) {
+            restController.dispatchRequest(request, channel, threadContext);
+        }
+    }
+
     public void testDispatchWithoutANamedHandlerEmitsMetricWithNoName() {
         final ThreadContext threadContext = client.threadPool().getThreadContext();
         final RestController restController = new RestController(null, null, circuitBreakerService, usageService, telemetryProvider);

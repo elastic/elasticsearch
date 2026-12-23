@@ -10,6 +10,8 @@
 package org.elasticsearch.transport.netty4;
 
 import io.netty.buffer.ByteBuf;
+import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelInboundHandler;
 import io.netty.channel.embedded.EmbeddedChannel;
 
 import org.elasticsearch.TransportVersion;
@@ -20,6 +22,7 @@ import org.elasticsearch.common.network.NetworkService;
 import org.elasticsearch.common.network.ThreadWatchdog;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.PageCacheRecycler;
+import org.elasticsearch.core.CheckedRunnable;
 import org.elasticsearch.indices.breaker.NoneCircuitBreakerService;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.threadpool.TestThreadPool;
@@ -34,6 +37,7 @@ import org.junit.After;
 import org.junit.Before;
 
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.hamcrest.Matchers.equalTo;
@@ -45,8 +49,8 @@ import static org.hamcrest.Matchers.equalTo;
  */
 public class Netty4InboundBufferOwnershipTests extends ESTestCase {
 
-    /** An empty transport message (a ping), which the inbound pipeline consumes and releases completely. */
-    private static final byte[] PING = new byte[] { 'E', 'S', 0, 0, 0, 0 };
+    /** A transport ping, which is encoded as a message length of -1 and which the inbound pipeline consumes and releases completely. */
+    private static final byte[] PING = new byte[] { 'E', 'S', -1, -1, -1, -1 };
 
     private ThreadPool threadPool;
     private Netty4Transport transport;
@@ -71,9 +75,18 @@ public class Netty4InboundBufferOwnershipTests extends ESTestCase {
         terminate(threadPool);
     }
 
-    /** Control: with a default thread context the pipeline consumes the ping and the buffer is released. */
-    public void testBufferIsReleasedWithDefaultThreadContext() throws Exception {
-        assertThat("buffer was not released", receivePing(false), equalTo(0));
+    /** Control: with a default thread context the pipeline receives the ping and the buffer is released. */
+    public void testPingIsReceivedAndBufferReleased() throws Exception {
+        runOnTransportThread(() -> {
+            final var pings = new AtomicInteger();
+            final EmbeddedChannel channel = newChannel(pings);
+            final ByteBuf buffer = ping();
+            channel.writeInbound(buffer);
+            assertThat("ping was not received", pings.get(), equalTo(1));
+            assertTrue("channel was closed", channel.isOpen());
+            assertThat("buffer was not released", buffer.refCnt(), equalTo(0));
+            channel.finishAndReleaseAll();
+        });
     }
 
     /**
@@ -81,20 +94,31 @@ public class Netty4InboundBufferOwnershipTests extends ESTestCase {
      * still be released, otherwise it is only found much later when Netty's leak detector reports it.
      */
     public void testBufferIsReleasedWhenAssertionFails() throws Exception {
-        assertThat("buffer was leaked when the handler's assertion failed", receivePing(true), equalTo(0));
+        runOnTransportThread(() -> {
+            threadPool.getThreadContext().putHeader("leak-test-header", "left over from an earlier task");
+            final var pings = new AtomicInteger();
+            final EmbeddedChannel channel = newChannel(pings);
+            final ByteBuf buffer = ping();
+            final ChannelHandlerContext context = channel.pipeline().firstContext();
+            expectThrows(AssertionError.class, () -> ((ChannelInboundHandler) context.handler()).channelRead(context, buffer));
+            assertThat("ping should not have been processed", pings.get(), equalTo(0));
+            assertThat("buffer was leaked when the handler's assertion failed", buffer.refCnt(), equalTo(0));
+            channel.finishAndReleaseAll();
+        });
     }
 
-    /** Returns the reference count of the received buffer after the handler has seen it. */
-    private int receivePing(boolean dirtyThreadContext) throws Exception {
-        final var refCount = new AtomicReference<Integer>();
+    private static ByteBuf ping() {
+        final ByteBuf buffer = NettyAllocator.getAllocator().heapBuffer(PING.length);
+        buffer.writeBytes(PING);
+        return buffer;
+    }
+
+    /** Runs the task on a thread with a transport thread name, because the handler only accepts reads on a transport thread. */
+    private void runOnTransportThread(CheckedRunnable<Exception> task) throws Exception {
         final var failure = new AtomicReference<Throwable>();
-        // the handler only accepts reads on a transport thread, so the read has to happen on a thread with a transport thread name
         final Thread thread = new Thread(() -> {
             try {
-                if (dirtyThreadContext) {
-                    threadPool.getThreadContext().putHeader("leak-test-header", "left over from an earlier task");
-                }
-                refCount.set(readPing());
+                task.run();
             } catch (Throwable t) {
                 failure.set(t);
             }
@@ -104,10 +128,9 @@ public class Netty4InboundBufferOwnershipTests extends ESTestCase {
         if (failure.get() != null) {
             throw new AssertionError("unexpected failure", failure.get());
         }
-        return refCount.get();
     }
 
-    private int readPing() {
+    private EmbeddedChannel newChannel(AtomicInteger pings) {
         final EmbeddedChannel channel = new EmbeddedChannel();
         channel.config().setAllocator(NettyAllocator.getAllocator());
         channel.attr(Netty4Transport.CHANNEL_KEY).set(new Netty4TcpChannel(channel, true, "default", false, channel.newSucceededFuture()));
@@ -121,24 +144,14 @@ public class Netty4InboundBufferOwnershipTests extends ESTestCase {
                 id -> TransportResponseHandler.empty(TransportResponseHandler.TRANSPORT_WORKER, ActionListener.noop()),
                 true
             ),
-            (c, message) -> message.close()
+            (c, message) -> {
+                assertTrue("expected a ping", message.isPing());
+                pings.incrementAndGet();
+                message.close();
+            }
         );
         channel.pipeline()
             .addLast(new Netty4MessageInboundHandler(transport, pipeline, new ThreadWatchdog().getActivityTrackerForCurrentThread()));
-
-        final ByteBuf buffer = NettyAllocator.getAllocator().heapBuffer(PING.length);
-        buffer.writeBytes(PING);
-        try {
-            channel.writeInbound(buffer);
-        } catch (RuntimeException e) {
-            // exceptions that the handler lets escape are recorded by the channel and are not what this test is about
-        }
-        final int refCount = buffer.refCnt();
-        // do not leave an unreleased buffer behind for Netty's leak detector to report in a later test
-        if (refCount > 0) {
-            buffer.release(refCount);
-        }
-        channel.finishAndReleaseAll();
-        return refCount;
+        return channel;
     }
 }

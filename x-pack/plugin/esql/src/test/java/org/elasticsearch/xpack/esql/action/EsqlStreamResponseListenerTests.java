@@ -83,6 +83,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
@@ -1150,9 +1151,16 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
      */
     private static class ClosableHttpChannel extends FakeRestRequest.FakeHttpChannel {
         private volatile boolean open = true;
+        private final AtomicInteger closeListeners = new AtomicInteger();
 
         ClosableHttpChannel() {
             super(null);
+        }
+
+        @Override
+        public void addCloseListener(ActionListener<Void> listener) {
+            closeListeners.incrementAndGet();
+            super.addCloseListener(listener);
         }
 
         @Override
@@ -1943,18 +1951,48 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
         assertTrue(s.publisher().isClosed());
     }
 
+    public void testReleasedStoredStreamsLeaveNoCloseCallbacksOnAReusedChannel() throws IOException {
+        RestRequest request = requestWithClosableChannel();
+        ClosableHttpChannel httpChannel = (ClosableHttpChannel) request.getHttpChannel();
+        int streams = between(2, 10);
+        List<Subscribed> released = new ArrayList<>();
+        for (int i = 0; i < streams; i++) {
+            Subscribed s = subscribeWithWriter(StreamOptions.Store.ALL, StreamOptions.NO_LIMIT, request);
+            sendFirstPage(s, buildLargePage(3, 1));
+            s.response().close();
+            released.add(s);
+        }
+        Subscribed active = subscribeWithWriter(StreamOptions.Store.ALL, StreamOptions.NO_LIMIT, request);
+        assertThat(HttpChannelCloseCallbacks.callbackCount(httpChannel), equalTo(1));
+        assertThat(httpChannel.closeListeners.get(), equalTo(1));
+
+        httpChannel.close();
+
+        assertFalse(HttpChannelCloseCallbacks.isTracked(httpChannel));
+        assertTrue(active.publisher().isClosed());
+        assertThat(active.publisher().failure(), instanceOf(TaskCancelledException.class));
+        active.response().close();
+        for (Subscribed s : released) {
+            assertFalse(s.publisher().isClosed());
+        }
+    }
+
     private Subscribed subscribeWithWriter() {
         return subscribeWithWriter(randomFrom(StreamOptions.Store.ALL, StreamOptions.Store.OVERFLOW), StreamOptions.NO_LIMIT);
     }
 
     private Subscribed subscribeWithWriter(StreamOptions.Store store, long maxRows) {
+        return subscribeWithWriter(store, maxRows, requestWithClosableChannel());
+    }
+
+    private Subscribed subscribeWithWriter(StreamOptions.Store store, long maxRows, RestRequest request) {
         if (threadPool == null) {
             threadPool = new TestThreadPool(getTestName());
         }
         StreamOptions options = new StreamOptions(store, maxRows, StreamOptions.NO_LIMIT);
         PageStreamPublisher publisher = new PageStreamPublisher();
         PageStreamPublisher.Producer producer = publisher.registerProducer();
-        FakeRestChannel channel = new FakeRestChannel(requestWithClosableChannel(), true);
+        FakeRestChannel channel = new FakeRestChannel(request, true);
         NoOpNodeClient client = new NoOpNodeClient(threadPool) {
             @Override
             public <Request extends ActionRequest, Response extends ActionResponse> void doExecute(

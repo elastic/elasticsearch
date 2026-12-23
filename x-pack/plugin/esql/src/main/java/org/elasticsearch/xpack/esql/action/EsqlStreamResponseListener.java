@@ -28,6 +28,8 @@ import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.DriverCompletionInfo;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.Releasable;
+import org.elasticsearch.core.Releasables;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.http.HttpChannel;
 import org.elasticsearch.logging.LogManager;
@@ -205,7 +207,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
     private volatile StreamFooter preStartFooter;
     private volatile String streamId;
     private volatile boolean streamIdEncoded;
-    private final AtomicReference<Runnable> onChannelClose = new AtomicReference<>();
+    private volatile Releasable channelCloseRegistration;
     private final AtomicLong rowsSeen = new AtomicLong();
     private volatile long currentOffset;
     private volatile Supplier<ThreadContext.StoredContext> contextRestorer;
@@ -473,14 +475,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
         }
         subscribed = true;
         if (writer != null) {
-            onChannelClose.set(this::failUnlessStoring);
-            AtomicReference<Runnable> onClose = onChannelClose;
-            channel.request().getHttpChannel().addCloseListener(ActionListener.running(() -> {
-                Runnable action = onClose.getAndSet(null);
-                if (action != null) {
-                    action.run();
-                }
-            }));
+            channelCloseRegistration = HttpChannelCloseCallbacks.register(httpChannel, this::failUnlessStoring);
         }
         requestNextPage();
     }
@@ -529,7 +524,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
     }
 
     private void release() {
-        onChannelClose.set(null);
+        Releasables.close(channelCloseRegistration);
         releasedMillis.compareAndSet(-1, (nanoTime.getAsLong() - startNanos) / 1_000_000L);
         if (deferredSendState.compareAndSet(SendState.IN_PROGRESS, SendState.RELEASED_IN_PROGRESS) == false) {
             recordMetrics();

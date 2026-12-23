@@ -118,10 +118,15 @@ public final class Page implements Writeable, Releasable {
         int blockPositions = in.readVInt();
         Block[] blocks = new Block[blockPositions];
         BlockStreamInput blockStreamInput = (BlockStreamInput) in;
+        BatchMetadata batchMetadata = null;
         boolean success = false;
         try {
             for (int blockIndex = 0; blockIndex < blockPositions; blockIndex++) {
                 blocks[blockIndex] = Block.readTypedBlock(blockStreamInput);
+            }
+            // Read optional batch metadata at the end (added in BATCH_METADATA_VERSION)
+            if (in.getTransportVersion().supports(BATCH_METADATA_VERSION)) {
+                batchMetadata = in.readOptional(BatchMetadata::readFrom);
             }
             success = true;
         } finally {
@@ -131,8 +136,7 @@ public final class Page implements Writeable, Releasable {
         }
         this.positionCount = positionCount;
         this.blocks = blocks;
-        // Read optional batch metadata at the end (added in BATCH_METADATA_VERSION)
-        this.batchMetadata = in.getTransportVersion().supports(BATCH_METADATA_VERSION) ? in.readOptional(BatchMetadata::readFrom) : null;
+        this.batchMetadata = batchMetadata;
     }
 
     @Override

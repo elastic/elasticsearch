@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.optimizer.rules.logical;
 
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.Rounding;
+import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.capabilities.ConfigurationAware;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
@@ -17,6 +18,7 @@ import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
+import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.expression.Foldables;
@@ -26,6 +28,7 @@ import org.elasticsearch.xpack.esql.expression.function.aggregate.Sparkline;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.ToPartial;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Top;
 import org.elasticsearch.xpack.esql.expression.function.grouping.Bucket;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nulls.Coalesce;
 import org.elasticsearch.xpack.esql.optimizer.LogicalOptimizerContext;
 import org.elasticsearch.xpack.esql.parser.ParserUtils;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
@@ -56,6 +59,9 @@ import static org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter.dateTimeTo
  *     STATS s = MIN(errorCount),
  *           $$count = TO_PARTIAL(COUNT(*))
  *     BY host, $$timestamp = BUCKET(@timestamp, 10, "2024-01-01", "2024-02-01")
+ *
+ *     -- Only for aggregates that can be null: keeps the values aligned with the keys
+ *     EVAL s = COALESCE(s, 0)
  *
  *     -- Phase 2: gather sorted (key, value) arrays per outer group
  *     STATS s          = TOP(s, 100, "asc", $$timestamp),
@@ -237,9 +243,26 @@ public class ReplaceSparklineAggregate extends OptimizerRules.ParameterizedOptim
         Attribute dateBucketAttribute = firstPhase.dateBucketAttribute();
         Literal limit = new Literal(source, SPARKLINE_BUCKET_LIMIT, DataType.INTEGER);
         Literal order = new Literal(source, new BytesRef("asc"), DataType.KEYWORD);
+        // TOP drops a null value but the keys keep its bucket, which shifts the values after it.
+        // Replace null with zero, the value of a bucket without data.
+        List<Attribute> sparklineValueAttributes = new ArrayList<>();
+        List<Alias> nonNullValueAliases = new ArrayList<>();
+        for (Alias sparklineValueAlias : firstPhase.sparklineValueAliases()) {
+            Attribute sparklineValueAttribute = sparklineValueAlias.toAttribute();
+            if (sparklineValueAlias.child().nullable() != Nullability.FALSE) {
+                Literal zero = zero(source, sparklineValueAttribute.dataType());
+                Coalesce nonNullValue = new Coalesce(source, sparklineValueAttribute, List.of(zero));
+                Alias nonNullValueAlias = new Alias(source, sparklineValueAttribute.name(), nonNullValue);
+                nonNullValueAliases.add(nonNullValueAlias);
+                sparklineValueAttribute = nonNullValueAlias.toAttribute();
+            }
+            sparklineValueAttributes.add(sparklineValueAttribute);
+        }
+        LogicalPlan child = nonNullValueAliases.isEmpty() ? firstPhase.plan() : new Eval(source, firstPhase.plan(), nonNullValueAliases);
+
         List<Alias> topValuesAliases = new ArrayList<>();
-        for (int i = 0; i < firstPhase.sparklineValueAliases().size(); i++) {
-            Attribute sparklineValueAttribute = firstPhase.sparklineValueAliases().get(i).toAttribute();
+        for (int i = 0; i < sparklineValueAttributes.size(); i++) {
+            Attribute sparklineValueAttribute = sparklineValueAttributes.get(i);
             Top topValuesAggregate = new Top(source, dateBucketAttribute, limit, order, sparklineValueAttribute);
             Alias topValuesAlias = new Alias(
                 source,
@@ -276,8 +299,17 @@ public class ReplaceSparklineAggregate extends OptimizerRules.ParameterizedOptim
             new ArrayList<>(secondPhaseGroupingAttributes),
             new ArrayList<>(secondPhaseAggregates)
         );
-        Aggregate aggregate = new Aggregate(plan.source(), firstPhase.plan(), secondPhaseStats.groupings(), secondPhaseStats.aggregates());
+        Aggregate aggregate = new Aggregate(plan.source(), child, secondPhaseStats.groupings(), secondPhaseStats.aggregates());
         return new SecondPhaseAggregateData(aggregate, topValuesAliases, topKeysAlias, fromPartialAliases);
+    }
+
+    private static Literal zero(Source source, DataType dataType) {
+        return switch (dataType) {
+            case INTEGER -> new Literal(source, 0, dataType);
+            case LONG -> new Literal(source, 0L, dataType);
+            case DOUBLE -> new Literal(source, 0.0, dataType);
+            default -> throw new EsqlIllegalArgumentException("unsupported SPARKLINE value type [{}]", dataType);
+        };
     }
 
     // Builds the SparklineGenerateEmptyBuckets plan that fills in zero values for the sparkline graph

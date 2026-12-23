@@ -20,6 +20,8 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.set.Sets;
 import org.elasticsearch.compute.aggregation.AggregatorMode;
+import org.elasticsearch.compute.data.BlockUtils;
+import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.lucene.EmptyIndexedByShardId;
 import org.elasticsearch.compute.operator.exchange.ExchangeSinkHandler;
 import org.elasticsearch.compute.operator.exchange.ExchangeSourceHandler;
@@ -4223,6 +4225,39 @@ public class PhysicalPlanOptimizerTests extends ESTestCase {
         var exchange = asRemoteExchange(aggregate.child());
         var localSourceExec = as(exchange.child(), LocalSourceExec.class);
         assertThat(Expressions.names(localSourceExec.output()), contains("languages", "$$m$min", "$$m$seen"));
+    }
+
+    public void testUngroupedAggToLocalRelationOnDataNodeHasEmptyState() {
+        var plan = physicalPlan("""
+            from test
+            | where first_name is not null
+            | stats p = present(salary), mx = max(salary > 0), cd = count_distinct(salary > 0), c = count(salary), m = min(salary)
+            """);
+
+        var stats = new EsqlTestUtils.TestSearchStats() {
+            @Override
+            public boolean exists(FieldAttribute.FieldName field) {
+                return "salary".equals(field.string());
+            }
+        };
+        var optimized = optimizedPlan(plan, stats);
+
+        var limit = as(optimized, LimitExec.class);
+        var aggregate = as(limit.child(), AggregateExec.class);
+        var exchange = asRemoteExchange(aggregate.child());
+        var localSourceExec = as(exchange.child(), LocalSourceExec.class);
+        assertThat(
+            Expressions.names(localSourceExec.output()),
+            contains("$$p$present", "$$mx$max", "$$mx$seen", "$$cd$fbit", "$$cd$tbit", "$$c$count", "$$c$seen", "$$m$min", "$$m$seen")
+        );
+        Page page = localSourceExec.supplier().get();
+        assertThat(page.getPositionCount(), equalTo(1));
+        List<Object> values = new ArrayList<>();
+        for (int b = 0; b < page.getBlockCount(); b++) {
+            values.add(BlockUtils.toJavaObject(page.getBlock(b), 0));
+        }
+        // Only COUNT has state. A non-null boolean state would make PRESENT, MAX and COUNT_DISTINCT see a "true" value.
+        assertThat(values, equalTo(Arrays.asList(null, null, null, null, null, 0L, true, null, null)));
     }
 
     /**

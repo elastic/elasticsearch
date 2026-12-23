@@ -39,18 +39,24 @@ public class LocalPropagateEmptyRelation extends PropagateEmptyRelation {
         List<Block> blocks
     ) {
         List<Attribute> output = AbstractPhysicalOperationProviders.intermediateAttributes(List.of(agg), List.of());
+        // The zero count, or null for the other aggs: the final agg skips null intermediate state.
+        Object count;
+        if (aggFunc instanceof Count c && (c.foldable() == false || c.fold(foldCtx) != null)) {
+            count = 0L;
+        } else if (aggFunc instanceof CountApproximate c && (c.foldable() == false || c.fold(foldCtx) != null)) {
+            count = 0.0;
+        } else {
+            count = null;
+        }
         for (Attribute o : output) {
             DataType dataType = o.dataType();
-            // boolean right now is used for the internal #seen so always return true
             Object value;
-            if (dataType == DataType.BOOLEAN) {
+            if (count != null && dataType == DataType.BOOLEAN) {
+                // the internal #seen of the count
                 value = true;
-            } else if (aggFunc instanceof Count count && (count.foldable() == false || count.fold(foldCtx) != null)) {
-                value = 0L;
-            } else if (aggFunc instanceof CountApproximate count && (count.foldable() == false || count.fold(foldCtx) != null)) {
-                value = 0.0;
             } else {
-                value = null;
+                // Boolean state is not always #seen, e.g. PRESENT or MAX(boolean), so it must stay null.
+                value = count;
             }
             var wrapper = BlockUtils.wrapperFor(blockFactory, PlannerUtils.toElementType(dataType), 1);
             wrapper.accept(value);

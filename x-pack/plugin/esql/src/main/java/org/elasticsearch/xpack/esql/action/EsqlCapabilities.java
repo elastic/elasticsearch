@@ -5591,6 +5591,12 @@ public class EsqlCapabilities {
         */
         NESTED_SEARCHES_CHILD_OF_COLUMN_TYPE(NESTED_EXPAND.isEnabled()),
 
+        /**
+         * A shard whose plan folds to an empty relation no longer reports a {@code true} boolean aggregation state.
+         * That state made e.g. {@code PRESENT}, {@code MAX(boolean)} and {@code COUNT_DISTINCT(boolean)} return wrong results.
+         */
+        FIX_BOOLEAN_AGG_STATE_ON_EMPTY_LOCAL_RELATION,
+
         // Last capability should still have a comma for fewer merge conflicts when adding new ones :)
         // This comment prevents the semicolon from being on the previous capability when Spotless formats the file.
         ;

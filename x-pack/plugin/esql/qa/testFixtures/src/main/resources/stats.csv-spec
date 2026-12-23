@@ -5249,3 +5249,16 @@ ROW d = [-0.0, 0.0, 1.0, 1.0]
 u:integer | c:long
 3         | 1
 ;
+
+// The [employees] shard has no [type] field, so its plan folds to an empty relation.
+aggsOverShardPlanFoldedToEmptyRelation
+required_capability: fix_boolean_agg_state_on_empty_local_relation
+FROM employees, message_types METADATA _index
+| WHERE _index == "employees" AND type IS NOT NULL
+| STATS p = PRESENT(emp_no), a = ABSENT(emp_no), mx = MAX(still_hired), mn = MIN(still_hired),
+        cd = COUNT_DISTINCT(still_hired), v = VALUES(still_hired), c = COUNT(emp_no)
+;
+
+p:boolean | a:boolean | mx:boolean | mn:boolean | cd:long | v:boolean | c:long
+false     | true      | null       | null       | 0       | null      | 0
+;

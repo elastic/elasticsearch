@@ -11,7 +11,6 @@ import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.mapper.IdFieldMapper;
-import org.elasticsearch.transport.RemoteClusterAware;
 import org.elasticsearch.xpack.esql.capabilities.PostAnalysisPlanVerificationAware;
 import org.elasticsearch.xpack.esql.capabilities.PostAnalysisVerificationAware;
 import org.elasticsearch.xpack.esql.capabilities.TelemetryAware;
@@ -45,7 +44,8 @@ import static org.elasticsearch.xpack.esql.common.Failure.fail;
  * It is a {@link PipelineBreaker} so the mapper ends the data-node fragment at the write and
  * wraps it in a coordinator-side MERGE_STATS node. {@link #output()} is the one-row {@link IntoStats}
  * result returned to the caller. {@link #options()} are the {@code WITH} options, applied by every node that writes or merges.
- * Below a FORK or a subquery the merge runs on the coordinator, so the write does too.
+ * Below a FORK or a subquery the merge runs on the coordinator, so the write does too, as it does for a query that
+ * {@link #readsRemoteCluster reads a remote cluster}.
  */
 public class Into extends UnaryPlan
     implements
@@ -53,7 +53,7 @@ public class Into extends UnaryPlan
         PipelineBreaker,
         PostAnalysisPlanVerificationAware,
         PostAnalysisVerificationAware {
-    public static final String UNSUPPORTED_SOURCE = "INTO currently only supports ROW, SHOW or local FROM or TS as a source";
+    public static final String UNSUPPORTED_SOURCE = "INTO currently only supports ROW, SHOW, FROM or TS as a source";
     public static final String UNBOUNDED_SORT = "INTO cannot be preceded by an unbounded SORT [{}], since indices are not sorted: "
         + "add a LIMIT after the SORT, or remove the SORT";
 
@@ -62,13 +62,6 @@ public class Into extends UnaryPlan
 
     /** {@code NULL} is an all-null {@code _id} column, which leaves every id to the destination. */
     private static final Set<DataType> ID_TYPES = Set.of(DataType.KEYWORD, DataType.TEXT, DataType.NULL);
-
-    /**
-     * Remote sources are rejected because the write runs in the data-node fragment, which would execute on the remote cluster's nodes
-     * and write there. Supporting them needs a coordinator-side write for data that exists only on the remote cluster, so INTO accepts
-     * local sources only until every path for reading from a remote cluster supports that.
-     */
-    private static final Set<String> LOCAL_ONLY = Set.of(RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY);
 
     private final String destination;
     private final IntoOptions options;
@@ -171,9 +164,18 @@ public class Into extends UnaryPlan
         return leaf instanceof Row || leaf instanceof ShowInfo
         // Analysis generates it, for example when a PROMQL expression is constant, so it is not a source the user named.
             || leaf instanceof LocalRelation
-            || (leaf instanceof EsRelation relation && LOCAL_ONLY.containsAll(relation.originalIndices().keySet()))
+            || leaf instanceof EsRelation
             // A dataset. Its fragment runs on nodes of this cluster, which write to the destination as they do for an index.
             || leaf instanceof ExternalRelation;
+    }
+
+    /**
+     * Whether the plan reads an index of another cluster. The destination is in this cluster, and a write that runs in the data-node
+     * fragment would run on the nodes of the remote cluster and write there. So such a query writes on the coordinator, which
+     * receives the rows of every cluster.
+     */
+    public static boolean readsRemoteCluster(LogicalPlan plan) {
+        return plan.anyMatch(p -> p instanceof EsRelation relation && relation.hasRemoteIndices());
     }
 
     @Override

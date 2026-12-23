@@ -60,7 +60,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
      * The attributes that the {@code NESTED_ANY} calls of {@code plan} read from the nested objects: the fields of their bodies that
      * are no columns of the input of {@code plan}, as {@link #scope} binds them, and casts of them.
      */
-    public static Set<NameId> childReads(LogicalPlan plan) {
+    public static Set<NameId> nestedFieldReads(LogicalPlan plan) {
         AttributeSet input = plan.inputSet();
         Set<NameId> reads = new HashSet<>();
         plan.forEachExpression(NestedAny.class, nested -> nested.body().forEachDown(FieldAttribute.class, field -> {

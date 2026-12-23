@@ -39,6 +39,12 @@ interface PipelineStep {
 // (.buildkite/scripts/pull-request/pipeline.ts) and have to opt out here.
 const NO_AUTO_RETRY: PipelineStep["retry"] = { automatic: false };
 
+// Turning off automatic retry does not cover a manual retry: `.buildkite/hooks/pre-command` runs smart retry
+// on every retried job, reusing the original seed and skipping the tasks and tests that already passed.
+// Smart retry narrows a retry down to what failed, which is the opposite of what these steps are for, so
+// every gradle step here sets this and a retry re-runs everything with a new seed.
+const SMART_RETRY_DISABLED_ENV: Record<string, string> = { SMART_RETRY_DISABLED: "true" };
+
 // Headroom between our inner `timeout` and Buildkite's outer `timeout_in_minutes`, which the agent
 // enforces by SIGKILLing the step. Ours must win so the wrapper can still annotate and exit 0; if the
 // agent fires first the step ends up in state "timed_out".
@@ -139,6 +145,7 @@ const ORCHESTRATE_SCRIPT = ".buildkite/scripts/flakiness-detection/runners/orche
  */
 function orchestrationEnv(): Record<string, string> {
   return {
+    ...SMART_RETRY_DISABLED_ENV,
     FLAKINESS_REFS_ARTIFACT,
     FLAKINESS_PLAN_ARTIFACT,
     FLAKINESS_TARGETS_DIR,
@@ -256,7 +263,7 @@ export function toBuildkitePipeline(
       timeout_in_minutes: cfg.timeoutInMinutes,
       agents: { ...cfg.agents },
       artifact_paths: [TEST_RESULTS_ARTIFACTS, FLAKINESS_STATUS_ARTIFACTS],
-      env,
+      env: { ...SMART_RETRY_DISABLED_ENV, ...env },
       retry: NO_AUTO_RETRY,
     };
     if (batches.length > 1) {

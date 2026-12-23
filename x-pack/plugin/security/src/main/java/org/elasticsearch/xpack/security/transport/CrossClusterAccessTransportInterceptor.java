@@ -36,6 +36,7 @@ import org.elasticsearch.xpack.core.XPackSettings;
 import org.elasticsearch.xpack.core.security.SecurityContext;
 import org.elasticsearch.xpack.core.security.authc.Authentication;
 import org.elasticsearch.xpack.core.security.authc.CrossClusterAccessSubjectInfo;
+import org.elasticsearch.xpack.core.security.authz.RoleDescriptorsIntersection;
 import org.elasticsearch.xpack.core.security.user.InternalUser;
 import org.elasticsearch.xpack.core.security.user.SystemUser;
 import org.elasticsearch.xpack.core.security.user.User;
@@ -257,11 +258,9 @@ public class CrossClusterAccessTransportInterceptor implements RemoteClusterTran
                     );
                 } else {
                     assert false == action.startsWith("internal:") : "internal action must be sent with system user";
-                    authzService.getRoleDescriptorsIntersectionForRemoteCluster(
-                        remoteClusterAlias,
-                        connection.getTransportVersion(),
-                        authentication.getEffectiveSubject(),
-                        ActionListener.wrap(roleDescriptorsIntersection -> {
+                    ActionListener.run(
+                        // the send happens after this method returns, so hold the request until then
+                        ActionListener.withRef(ActionListener.<RoleDescriptorsIntersection>wrap(roleDescriptorsIntersection -> {
                             logger.trace(
                                 () -> format(
                                     "Subject [%s] has role descriptors intersection [%s] for action [%s] towards remote cluster [%s]",
@@ -295,6 +294,13 @@ public class CrossClusterAccessTransportInterceptor implements RemoteClusterTran
                            // uses a context preserving listener internally, and `sendWithCrossClusterAccessHeaders` uses a context restore
                            // handler
                             e -> handler.handleException(new SendRequestTransportException(connection.getNode(), action, e))
+                        ), request),
+                        // fails the listener, and so releases the request, if the lookup throws
+                        listener -> authzService.getRoleDescriptorsIntersectionForRemoteCluster(
+                            remoteClusterAlias,
+                            connection.getTransportVersion(),
+                            authentication.getEffectiveSubject(),
+                            listener
                         )
                     );
                 }

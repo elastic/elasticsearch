@@ -928,6 +928,9 @@ public class TransportService extends AbstractLifecycleComponent
      * Alternatively, {@link TransportRequestOptions#circuitBreaker()} charges the serialized bytes of {@code request} to a breaker
      * until they have been fully sent, and fails the request if the breaker trips.
      * <p>
+     * This method holds a reference to {@code request} until it returns, and fails {@code handler} if {@code request} is already released.
+     * An interceptor or connection that sends the request after this method returns must take its own reference.
+     * <p>
      * This method also retains a reference to {@code handler} until it is complete. Usually that means we received a response from the
      * remote node, but it could also be that the request timed out, or that the remote disconnected, or that there was some kind of failure
      * when sending the request or receiving the response. Callers must ensure that {@code handler} does not unnecessarily retain excessive
@@ -944,6 +947,28 @@ public class TransportService extends AbstractLifecycleComponent
      * @param <T>        the type of the transport response
      */
     public final <T extends TransportResponse> void sendRequest(
+        final Transport.Connection connection,
+        final String action,
+        final TransportRequest request,
+        final TransportRequestOptions options,
+        final TransportResponseHandler<T> handler
+    ) {
+        // The handler can complete before the request is serialized, for instance on node stop, and the owner may then release it.
+        if (request.tryIncRef() == false) {
+            handleSendRequestException(
+                handler,
+                new SendRequestTransportException(connection.getNode(), action, new IllegalStateException("request already released"))
+            );
+            return;
+        }
+        try {
+            doSendRequest(connection, action, request, options, handler);
+        } finally {
+            request.decRef();
+        }
+    }
+
+    private <T extends TransportResponse> void doSendRequest(
         final Transport.Connection connection,
         final String action,
         final TransportRequest request,

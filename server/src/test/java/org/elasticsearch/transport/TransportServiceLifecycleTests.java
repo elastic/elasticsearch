@@ -19,6 +19,7 @@ import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.node.DiscoveryNodeUtils;
 import org.elasticsearch.common.io.stream.StreamInput;
+import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.DeterministicTaskQueue;
@@ -26,6 +27,7 @@ import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.core.Tuple;
 import org.elasticsearch.node.NodeClosedException;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.transport.MockTransportService;
@@ -45,6 +47,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static java.util.Collections.emptyMap;
 import static java.util.Collections.emptySet;
@@ -126,6 +129,146 @@ public class TransportServiceLifecycleTests extends ESTestCase {
             for (final var thread : threads) {
                 thread.join();
             }
+        }
+    }
+
+    /**
+     * Stopping the node fails the response handler of a local request whose handler has not responded yet. The request must stay
+     * referenced until the handler responds, since the handler may still read it.
+     */
+    public void testLocalRequestHeldUntilHandlerRespondsAfterStop() throws Exception {
+        try (var node = new TestNode("node")) {
+            final var heldChannel = new PlainActionFuture<TransportChannel>();
+            final var action = TestNode.ACTION_NAME_PREFIX + "held";
+            node.transportService.registerRequestHandler(
+                action,
+                node.randomExecutor(),
+                RefCountedTestRequest::new,
+                (request, channel, task) -> heldChannel.onResponse(channel)
+            );
+
+            final var request = new RefCountedTestRequest();
+            final var responseFuture = new PlainActionFuture<ActionResponse.Empty>();
+            node.transportService.sendRequest(node.transportService.getLocalNode(), action, request, emptyResponseHandler(responseFuture));
+            request.decRef(); // the sender is done with it
+            final var channel = safeGet(heldChannel);
+            // a forked dispatch drops its own reference after the handler returns
+            assertBusy(() -> assertThat(request.refCount(), equalTo(1)));
+
+            node.transportService.stop();
+            getSendRequestException(responseFuture, NodeClosedException.class);
+            assertThat(request.refCount(), equalTo(1));
+
+            channel.sendResponse(ActionResponse.Empty.INSTANCE);
+            assertFalse(request.hasReferences());
+        }
+    }
+
+    /**
+     * The inbound handler releases a remote request when the handler returns. The request must stay referenced until the handler
+     * responds.
+     */
+    public void testRemoteRequestHeldUntilHandlerResponds() throws Exception {
+        try (var nodeA = new TestNode("node-A"); var nodeB = new TestNode("node-B")) {
+            final var received = new PlainActionFuture<Tuple<CountingRequest, TransportChannel>>();
+            final var action = TestNode.ACTION_NAME_PREFIX + "held";
+            nodeA.transportService.registerRequestHandler(
+                action,
+                nodeA.randomExecutor(),
+                CountingRequest::new,
+                (request, channel, task) -> received.onResponse(Tuple.tuple(request, channel))
+            );
+
+            AbstractSimpleTransportTestCase.connectToNode(nodeB.transportService, nodeA.transportService.getLocalNode());
+
+            final var responseFuture = new PlainActionFuture<ActionResponse.Empty>();
+            final var sent = new RefCountedTestRequest();
+            nodeB.transportService.sendRequest(nodeA.transportService.getLocalNode(), action, sent, emptyResponseHandler(responseFuture));
+            sent.decRef();
+
+            final var request = safeGet(received).v1();
+            // wait for the inbound handler's release, which comes after the handler returns
+            assertBusy(() -> assertThat(request.releases.get(), equalTo(1)));
+            assertTrue(request.hasReferences());
+
+            safeGet(received).v2().sendResponse(ActionResponse.Empty.INSTANCE);
+            assertFalse(request.hasReferences());
+            safeGet(responseFuture);
+        }
+    }
+
+    /**
+     * The owner releases the request while it is being serialized. Serialization must still see it referenced.
+     */
+    public void testRequestHeldWhileSerializing() throws Exception {
+        try (var nodeA = new TestNode("node-A"); var nodeB = new TestNode("node-B")) {
+            AbstractSimpleTransportTestCase.connectToNode(nodeB.transportService, nodeA.transportService.getLocalNode());
+
+            final var referencedWhileWriting = new AtomicBoolean();
+            final var request = new RefCountedTestRequest() {
+                @Override
+                public void writeTo(StreamOutput out) throws IOException {
+                    // the owner lets go while the bytes are being written
+                    decRef();
+                    referencedWhileWriting.set(hasReferences());
+                    super.writeTo(out);
+                }
+            };
+            final var responseFuture = new PlainActionFuture<ActionResponse.Empty>();
+            nodeB.transportService.sendRequest(
+                nodeA.transportService.getLocalNode(),
+                TestNode.randomActionName(random()),
+                request,
+                emptyResponseHandler(responseFuture)
+            );
+            assertTrue(referencedWhileWriting.get());
+            assertFalse(request.hasReferences());
+            try {
+                responseFuture.get(10, TimeUnit.SECONDS);
+            } catch (ExecutionException e) {
+                // the handler answers with a response or a simulated failure
+            }
+        }
+    }
+
+    public void testSendReleasedRequestFailsHandler() {
+        try (var node = new TestNode("node")) {
+            final var request = new RefCountedTestRequest();
+            request.decRef();
+            final var responseFuture = new PlainActionFuture<ActionResponse.Empty>();
+            node.transportService.sendRequest(
+                node.transportService.getLocalNode(),
+                TestNode.randomActionName(random()),
+                request,
+                new ActionListenerResponseHandler<>(responseFuture, unusedReader(), EsExecutors.DIRECT_EXECUTOR_SERVICE)
+            );
+            assertThat(
+                getSendRequestException(responseFuture, IllegalStateException.class).getMessage(),
+                equalTo("request already released")
+            );
+        }
+    }
+
+    private static ActionListenerResponseHandler<ActionResponse.Empty> emptyResponseHandler(
+        PlainActionFuture<ActionResponse.Empty> future
+    ) {
+        return new ActionListenerResponseHandler<>(future, in -> ActionResponse.Empty.INSTANCE, EsExecutors.DIRECT_EXECUTOR_SERVICE);
+    }
+
+    /**
+     * Counts its releases, so a test can wait for one it cannot otherwise observe.
+     */
+    private static class CountingRequest extends RefCountedTestRequest {
+        final AtomicInteger releases = new AtomicInteger();
+
+        CountingRequest(StreamInput in) throws IOException {
+            super(in);
+        }
+
+        @Override
+        public boolean decRef() {
+            releases.incrementAndGet();
+            return super.decRef();
         }
     }
 

@@ -25,7 +25,6 @@ import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.expression.UnsupportedAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
-import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
 import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
 import org.elasticsearch.xpack.esql.index.IndexResolution;
 import org.elasticsearch.xpack.esql.optimizer.rules.PlanConsistencyChecker;
@@ -117,11 +116,8 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
     public void testOutputHasNoNestedScope() {
         LogicalPlan plan = nestedAnalyzer().statement("FROM ne | NESTED_EXPAND items");
         assertThat(names(plan.output()), hasItems("id", "items.qty", "items.sku"));
-        assertThat(names(plan.output()), everyItem(not(startsWith(NestedScopeField.PREFIX))));
-        plan.forEachDown(
-            EsRelation.class,
-            relation -> assertThat(names(relation.output()), everyItem(not(startsWith(NestedScopeField.PREFIX))))
-        );
+        assertThat(names(plan.output()), everyItem(not(startsWith("$$"))));
+        plan.forEachDown(EsRelation.class, relation -> assertThat(names(relation.output()), everyItem(not(startsWith("$$")))));
     }
 
     public void testConflictingChildIsAmbiguousLikeAnOrdinaryColumn() {
@@ -649,14 +645,14 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
     }
 
     /** Each child's path comes from the first index, so another index nesting it elsewhere would read nulls there. */
-    public void testIndicesDisagreeOnTheNestedPath() {
-        nestedAnalyzer().error(
-            "FROM ne_conflict | NESTED_EXPAND items",
-            equalTo(
-                "1:34: NESTED_EXPAND cannot read [items.sub]: its nested path is [items.sub] in [ne_conflict_nested] "
-                    + "but [items] in [ne_conflict_object]"
-            )
-        );
+    /**
+     * An object is no type, so where one index nests {@code items.sub} and another maps it as an object, it is a nested object of
+     * {@code items}, and the fields of the object are fields of the nested objects of {@code items}, as at the top level.
+     */
+    public void testAnObjectWhereAnotherIndexNestsIsExpandedAsFieldsOfTheCollection() {
+        NestedExpand expand = expand(nestedAnalyzer().query("FROM ne_conflict | NESTED_EXPAND items"));
+        assertThat(expand.paths(), hasItem("sub.v"));
+        assertThat(expand.paths(), not(hasItem("sub")));
     }
 
     public void testRuntimeFieldNamedUnderTheCollectionIsNotExpanded() {
@@ -721,7 +717,7 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
             nestedAnalyzer().error(
                 query,
                 containsString(
-                    "NESTED_EXPAND cannot read [items.calc]: it is a runtime field in some indices and a field of nested [items] in others"
+                    "NESTED_EXPAND cannot read [items.calc]: it is a field of the parent documents in some indices and a field of nested [items] in others"
                 )
             );
         }
@@ -1112,7 +1108,7 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
      * column a branch lacks with nulls, so a nested scope column left in the union's output is checked for separately.
      */
     static void assertConsistentOnceAligned(LogicalPlan plan) {
-        plan.forEachDown(node -> assertThat(names(node.output()), everyItem(not(startsWith(NestedScopeField.PREFIX)))));
+        plan.forEachDown(node -> assertThat(names(node.output()), everyItem(not(startsWith("$$")))));
         assertConsistent(plan.transformUp(MergePlan.class, MergeBranchAlignment::alignBranches));
     }
 

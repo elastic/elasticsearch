@@ -17,7 +17,6 @@ import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
-import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
 import org.elasticsearch.xpack.esql.core.type.TextEsField;
 import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.Match;
@@ -85,11 +84,8 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
     public void testOutputHasNoNestedScope() {
         LogicalPlan plan = nestedAnalyzer().statement("FROM ne | WHERE NESTED_ANY(items.sku == \"a\")");
         assertThat(names(plan.output()), hasItems("id"));
-        assertThat(names(plan.output()), everyItem(not(startsWith(NestedScopeField.PREFIX))));
-        plan.forEachDown(
-            EsRelation.class,
-            relation -> assertThat(names(relation.output()), everyItem(not(startsWith(NestedScopeField.PREFIX))))
-        );
+        assertThat(names(plan.output()), everyItem(not(startsWith("$$"))));
+        plan.forEachDown(EsRelation.class, relation -> assertThat(names(relation.output()), everyItem(not(startsWith("$$")))));
     }
 
     public void testDropBeforePredicateIsConsistent() {
@@ -644,7 +640,10 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
             "FROM ne_rt_cast | WHERE NESTED_ANY(TO_LONG(items.calc) == 1) | KEEP id",
             "FROM ne_rt_cast | WHERE NESTED_ANY(TO_STRING(items.calc) == \"1\") | KEEP id"
         )) {
-            nestedAnalyzer().error(query, containsString("NESTED_ANY cannot read [items.calc]: it is a runtime field in some indices"));
+            nestedAnalyzer().error(
+                query,
+                containsString("NESTED_ANY cannot read [items.calc]: it is a field of the parent documents in some indices")
+            );
         }
     }
 
@@ -657,7 +656,7 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
             nestedAnalyzer().error(
                 query,
                 containsString(
-                    "NESTED_ANY cannot read [items.calc]: it is a runtime field in some indices; "
+                    "NESTED_ANY cannot read [items.calc]: it is a field of the parent documents in some indices; "
                         + "exclude those indices to read the nested field"
                 )
             );
@@ -674,7 +673,7 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
     public void testTwoNamesThatAreRuntimeFieldsInSomeIndicesAreRejected() {
         nestedAnalyzer().error(
             "FROM ne_rt_cross | WHERE NESTED_ANY(items.a == 1 AND items.b == 2) | KEEP id",
-            containsString("NESTED_ANY cannot read [items.a]: it is a runtime field in some indices")
+            containsString("NESTED_ANY cannot read [items.a]: it is a field of the parent documents in some indices")
         );
     }
 
@@ -716,7 +715,7 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
     public void testAMemberThatIsARuntimeFieldInSomeIndicesIsRejectedWhateverTheColumnsAreCalled() {
         nestedAnalyzer().error(
             "FROM ne_rt_mix | EVAL items.calc = 1 | WHERE NESTED_ANY(items.calc == 1)",
-            containsString("NESTED_ANY cannot read [items.calc]: it is a runtime field in some indices")
+            containsString("NESTED_ANY cannot read [items.calc]: it is a field of the parent documents in some indices")
         );
     }
 
@@ -730,7 +729,7 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
     public void testRuntimeFieldOfTheMainIndexIsRejectedNextToAnInSubquery() {
         nestedAnalyzer().error(
             "FROM ne_rt_qty_mix | WHERE id IN (FROM ne | KEEP id) | WHERE NESTED_ANY(items.qty > 0)",
-            containsString("NESTED_ANY cannot read [items.qty]: it is a runtime field in some indices")
+            containsString("NESTED_ANY cannot read [items.qty]: it is a field of the parent documents in some indices")
         );
     }
 

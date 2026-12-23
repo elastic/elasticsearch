@@ -387,17 +387,31 @@ setup:
           query: 'FROM ne_empty | NESTED_EXPAND items | KEEP id | SORT id | LIMIT 10'
 
 ---
-"A nested field hidden by NESTED_EXPAND does not block a cast of the ordinary field":
+"A name that is nested in some indices and a value in others is a type conflict":
+  - requires:
+      test_runner_features: [capabilities]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [nested_type_conflicts]
+      reason: "the nested type takes part in type conflicts"
   - do:
-      allowed_warnings_regex:
-        - "No limit defined, adding default limit of \\[.*\\]"
+      catch: '/Cannot use field \[x\] due to ambiguities being mapped as \[3\] incompatible types: \[keyword\] in \[ne_kw\], \[long\] in \[ne_long\], \[nested\] in \[ne_nested_x\]/'
       esql.query:
         body:
-          query: 'FROM ne_long, ne_kw, ne_nested_x | NESTED_EXPAND items | EVAL v = x::long | KEEP v, x* | STATS min = MIN(v), max = MAX(v), rows = COUNT(*)'
-  - match: { values.0: [7, 8, 3] }
+          query: 'FROM ne_long, ne_kw, ne_nested_x | NESTED_EXPAND items | EVAL v = x::long | KEEP v'
 
 ---
-"NESTED_EXPAND fails on a child that another index nests under a different collection":
+"An object where another index nests is expanded as fields of the collection":
+  - requires:
+      test_runner_features: [capabilities, allowed_warnings_regex]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [nested_type_conflicts]
+      reason: "an object where another index nests is no conflict"
   - do:
       indices.create:
         index: ne_scope_object
@@ -426,10 +440,28 @@ setup:
                       v:
                         type: keyword
   - do:
-      catch: '/NESTED_EXPAND cannot read \[items\.sub(\.v)?\]: its nested path is/'
+      bulk:
+        refresh: true
+        body:
+          - { "index": { "_index": "ne_scope_object", "_id": "a" } }
+          - { "items": [ { "sub": { "v": "o" } } ] }
+          - { "index": { "_index": "ne_scope_nested", "_id": "b" } }
+          - { "items": [ { "sub": [ { "v": "n" } ] } ] }
+  # In ne_scope_nested, items.sub.v is under another nested object, so no field of the nested objects of items
+  - do:
+      allowed_warnings_regex:
+        - "No limit defined, adding default limit of \\[.*\\]"
       esql.query:
         body:
-          query: 'FROM ne_scope_object, ne_scope_nested | NESTED_EXPAND items | KEEP items.sub.v'
+          query: 'FROM ne_scope_object, ne_scope_nested | NESTED_EXPAND items | KEEP items.sub.v | SORT items.sub.v'
+  - length: { values: 2 }
+  - match: { values.0: ["o"] }
+  - match: { values.1: [null] }
+  - do:
+      catch: '/NESTED_ANY cannot read \[items\.sub\.v\]: its nested path is/'
+      esql.query:
+        body:
+          query: 'FROM ne_scope_object, ne_scope_nested | WHERE NESTED_ANY(items.sub.v == "o")'
 
 ---
 "A source-only runtime field under a nested name reads the parent's synthetic source":
@@ -1948,7 +1980,7 @@ setup:
   - match: { columns.1.type: unsupported }
   - match: { values: [["k", null], ["k", null], ["rl", null], ["rl", null]] }
   - do:
-      catch: '/NESTED_EXPAND cannot read \[items.v\]: it is a runtime field in some indices and a field of nested \[items\] in others/'
+      catch: '/NESTED_EXPAND cannot read \[items.v\]: it is (a runtime field|a field of the parent documents) in some indices and a field of nested \[items\] in others/'
       esql.query:
         body:
           query: 'FROM ne_mix_runtime_long, ne_mix_keyword | NESTED_EXPAND items | EVAL s = TO_STRING(items.v) | KEEP id, s'
@@ -2429,30 +2461,25 @@ setup:
   - match: { columns.3.name: "items.sku" }
 
 ---
-"A name that is nested in only some indices is a value of the others and cannot be expanded":
+"A name that is nested in only some indices cannot be expanded":
   - requires:
-      test_runner_features: [capabilities, allowed_warnings_regex]
+      test_runner_features: [capabilities]
       capabilities:
         - method: POST
           path: /_query
           parameters: []
-          capabilities: [nested_collection_column]
-      reason: "a nested collection column is not known to older nodes"
+          capabilities: [nested_type_conflicts]
+      reason: "the nested type takes part in type conflicts"
   - do:
-      allowed_warnings_regex:
-        - "No limit defined, adding default limit of \\[.*\\]"
-      esql.query:
-        body:
-          query: 'FROM ne_long, ne_nested_x | NESTED_EXPAND items | EVAL v = x::long | KEEP v | SORT v'
-  - length: { values: 2 }
-  - match: { values.0: [7] }
-  - match: { values.1: [null] }
-  - do:
-      # an older coordinating node names the two mappings instead
-      catch: '/NESTED_EXPAND (requires a mapped nested field, not \[x\]|cannot read \[x\]: \[x\] is \[nested\] in)/'
+      catch: '/Cannot use field \[x\] due to ambiguities being mapped as \[2\] incompatible types: \[long\] in \[ne_long\], \[nested\] in \[ne_nested_x\]/'
       esql.query:
         body:
           query: 'FROM ne_long, ne_nested_x | NESTED_EXPAND x'
+  - do:
+      catch: '/Cannot use field \[x\] due to ambiguities being mapped as \[2\] incompatible types: \[long\] in \[ne_long\], \[nested\] in \[ne_nested_x\]/'
+      esql.query:
+        body:
+          query: 'FROM ne_long, ne_nested_x | WHERE NESTED_ANY(x, x.y == "z")'
 
 ---
 "A copy of a nested collection column is not a value":

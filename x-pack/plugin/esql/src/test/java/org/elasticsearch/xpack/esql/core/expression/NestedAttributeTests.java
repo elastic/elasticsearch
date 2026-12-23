@@ -292,14 +292,15 @@ public class NestedAttributeTests extends ESTestCase {
         );
         NestedEsField field = nested(Map.of("qty", value("qty", DataType.LONG), "parts", parts));
         IndexNestedAttribute items = attribute(field);
-        assertThat(items.childFields().keySet(), contains("parts", "qty"));
+        // The properties of the inner nested object are fields of the outer ones, as another index maps them
+        assertThat(items.childFields().keySet(), contains("parts", "parts.stray", "qty"));
         assertSame(parts, items.childField("parts"));
         assertThat(field.childType("parts"), equalTo(DataType.NESTED));
         assertNull(items.childField("parts.id"));
-        assertNull(items.childField("parts.stray"));
+        assertThat(field.childType("parts.stray"), equalTo(DataType.LONG));
 
         SortedMap<String, Attribute> children = items.children(Source.EMPTY);
-        assertThat(children.keySet(), contains("parts", "qty"));
+        assertThat(children.keySet(), contains("parts", "parts.stray", "qty"));
         Attribute child = children.get("parts");
         assertThat(child.getClass(), equalTo(IndexNestedAttribute.class));
         IndexNestedAttribute inner = (IndexNestedAttribute) child;

@@ -24,7 +24,6 @@ import org.elasticsearch.xpack.esql.core.expression.IndexNestedAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.NestedEsField;
-import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
 import org.elasticsearch.xpack.esql.index.EsIndex;
 import org.elasticsearch.xpack.esql.index.IndexResolution;
@@ -193,7 +192,7 @@ public class AnalyzerNestedParentColumnTests extends AnalyzerTestCase {
             List<String> leaked = new ArrayList<>();
             nestedAnalyzer().statement(query).forEachDown(plan -> {
                 if (plan instanceof EsRelation == false) {
-                    plan.output().stream().map(Attribute::name).filter(n -> n.startsWith(NestedScopeField.PREFIX)).forEach(leaked::add);
+                    plan.output().stream().map(Attribute::name).filter(n -> n.startsWith("$$")).forEach(leaked::add);
                 }
             });
             assertThat(query, leaked, is(empty()));
@@ -458,15 +457,37 @@ public class AnalyzerNestedParentColumnTests extends AnalyzerTestCase {
         );
     }
 
-    public void testANameThatIsNestedInSomeIndicesIsTheValueOfTheOthers() {
+    private static final String X_CONFLICT = "Cannot use field [x] due to ambiguities being mapped as [3] incompatible types: "
+        + "[keyword] in [ne_clash_kw], [long] in [ne_clash_long], [nested] in [ne_clash_nested]";
+
+    /** The nested type is a type like any other: a name that is nested in one index and a value in others is a type conflict. */
+    public void testANameThatIsNestedInSomeIndicesIsATypeConflict() {
         for (String mode : List.of("", "SET unmapped_fields=\"nullify\"; ", "SET unmapped_fields=\"load\"; ")) {
-            LogicalPlan plan = nestedAnalyzer().statement(mode + "FROM ne_clash | NESTED_EXPAND items | EVAL v = x::long | KEEP v");
-            assertThat(mode, plan.output().get(0).dataType(), equalTo(DataType.LONG));
+            nestedAnalyzer().statementError(
+                mode + "FROM ne_clash | NESTED_EXPAND items | EVAL v = x::long | KEEP v",
+                containsString(X_CONFLICT)
+            );
         }
     }
 
-    public void testExpandingANameThatIsNestedInSomeIndicesOnlyFails() {
-        nestedAnalyzer().error("FROM ne_clash | NESTED_EXPAND x", containsString("NESTED_EXPAND requires a mapped nested field, not [x]"));
+    public void testExpandingANameThatIsNestedInSomeIndicesOnlyFailsWithTheConflict() {
+        nestedAnalyzer().error("FROM ne_clash | NESTED_EXPAND x", containsString(X_CONFLICT));
+        nestedAnalyzer().error("FROM ne_clash | WHERE NESTED_ANY(x, x.y == \"a\")", containsString(X_CONFLICT));
+    }
+
+    /** An object is no type, so a name that is nested in one index and an object in another is the collection. */
+    public void testANameThatIsNestedInOneIndexAndAnObjectInAnotherIsTheCollection() {
+        TestAnalyzer analyzer = nestedAnalyzer().addIndex(
+            "ne_object_clash",
+            resolution(
+                "ne_object_clash",
+                index("ne_oc_nested", IndexMode.STANDARD, field("items", "nested"), field("items.sku", "keyword")),
+                index("ne_oc_object", IndexMode.STANDARD, field("items", "object"), field("items.qty", "long"))
+            )
+        );
+        assertThat(onlyExpand(analyzer.statement("FROM ne_object_clash | NESTED_EXPAND items")).paths(), equalTo(List.of("sku")));
+        LogicalPlan plan = analyzer.statement("FROM ne_object_clash | NESTED_EXPAND items | KEEP items.sku, items.qty");
+        assertThat(types(plan), equalTo(List.of(DataType.KEYWORD, DataType.LONG)));
     }
 
     public void testANameThatIsNestedInAllTheIndicesThatMapItIsTheNestedColumn() {

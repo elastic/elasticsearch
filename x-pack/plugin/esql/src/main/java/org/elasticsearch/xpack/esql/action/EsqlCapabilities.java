@@ -5302,6 +5302,14 @@ public class EsqlCapabilities {
         NESTED_RUNTIME_FIELDS(NESTED_EXPAND.isEnabled()),
 
         /**
+         * The nested type is a type like any other in a query that uses {@code NESTED_EXPAND} or {@code NESTED_ANY}: a name that is
+         * nested in some indices and a value in others is a type conflict, and one that is nested in some and an object in others is
+         * the collection, with the fields of the object as fields of the parent documents. The fields of the nested objects are
+         * resolved as those of an index are.
+         */
+        NESTED_TYPE_CONFLICTS(NESTED_EXPAND.isEnabled()),
+
+        /**
          * A runtime field named under a nested path is a column of the parent documents, rather than hidden with the nested object's
          * children.
          */

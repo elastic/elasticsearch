@@ -57,18 +57,25 @@ import java.util.SortedMap;
  */
 public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalPlan, AnalyzerContext> {
     /**
-     * The attributes that the {@code NESTED_ANY} calls of {@code plan} read from the nested objects: the fields of their bodies that
-     * are no columns of the input of {@code plan}, as {@link #scope} binds them, and casts of them.
+     * The attributes that the {@code NESTED_ANY} calls of {@code plan} read from the nested objects, see {@link #isNestedFieldRead}.
      */
     public static Set<NameId> nestedFieldReads(LogicalPlan plan) {
         AttributeSet input = plan.inputSet();
         Set<NameId> reads = new HashSet<>();
         plan.forEachExpression(NestedAny.class, nested -> nested.body().forEachDown(FieldAttribute.class, field -> {
-            if (input.contains(field) == false) {
+            if (isNestedFieldRead(field, input)) {
                 reads.add(field.id());
             }
         }));
         return reads;
+    }
+
+    /**
+     * Whether {@code field}, in a {@code NESTED_ANY} body, reads a field of the nested objects: it is no column of the input,
+     * {@code columns}, so {@link #scope} bound it to one, or it is a cast of one.
+     */
+    private static boolean isNestedFieldRead(FieldAttribute field, AttributeSet columns) {
+        return columns.contains(field) == false;
     }
 
     /**
@@ -403,7 +410,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
      */
     @Nullable
     private static Read readOf(FieldAttribute field, Schema schema) {
-        if (schema.columns().contains(field)) {
+        if (isNestedFieldRead(field, schema.columns()) == false) {
             return null;
         }
         String name = field.fieldName().string();

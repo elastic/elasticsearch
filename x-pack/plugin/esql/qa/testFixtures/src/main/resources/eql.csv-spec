@@ -2136,3 +2136,155 @@ warningRegex:Column name \[_sequence\] starts with \[_\], which is reserved for 
 rows:long | low:long | stages:long
 4         | 10       | 2
 ;
+
+docsEventQueryCount
+required_capability: eql_command
+
+// tag::docsEventQueryCount[]
+EQL endgame-140 """process where process_name == "svchost.exe" """ WITH {"size": 1000}
+| STATS count = COUNT(*)
+// end::docsEventQueryCount[]
+;
+
+// tag::docsEventQueryCount-result[]
+count:long
+14
+// end::docsEventQueryCount-result[]
+;
+
+docsEventQueryColumns
+required_capability: eql_command
+
+// tag::docsEventQueryColumns[]
+EQL endgame-140 """process where process_name == "cmd.exe" """ WITH {"size": 100, "tiebreaker_field": "serial_event_id"}
+| KEEP @timestamp, serial_event_id, process_name, user_name
+| SORT serial_event_id
+// end::docsEventQueryColumns[]
+;
+
+// tag::docsEventQueryColumns-result[]
+@timestamp:datetime      | serial_event_id:long | process_name:keyword | user_name:keyword
+2017-09-06T15:03:39.000Z | 39                   | cmd.exe              | vagrant
+2017-09-26T22:10:29.420Z | 53                   | cmd.exe              | vagrant
+2017-09-26T22:11:04.723Z | 94                   | cmd.exe              | vagrant
+// end::docsEventQueryColumns-result[]
+;
+
+docsSequenceCount
+required_capability: eql_command
+
+// tag::docsSequenceCount[]
+EQL endgame-140 "sequence by unique_pid [process where true] [file where true]" WITH {"size": 1000, "tiebreaker_field": "serial_event_id"}
+| STATS events = COUNT(*), matches = COUNT_DISTINCT(_sequence)
+// end::docsSequenceCount[]
+;
+
+// tag::docsSequenceCount-result[]
+events:long | matches:long
+6           | 3
+// end::docsSequenceCount-result[]
+;
+
+docsSequenceStages
+required_capability: eql_command
+required_capability: eql_command_underscore_join_keys
+
+// tag::docsSequenceStages[]
+EQL endgame-140 "sequence by unique_pid [process where opcode == 1] [network where true]" WITH {"size": 10, "tiebreaker_field": "serial_event_id"}
+| KEEP _sequence, _sequence_stage, _join_keys, unique_pid, event_type, process_name
+| SORT _sequence, _sequence_stage
+// end::docsSequenceStages[]
+;
+
+// tag::docsSequenceStages-result[]
+_sequence:long | _sequence_stage:integer | _join_keys:keyword | unique_pid:long      | event_type:keyword | process_name:keyword
+0              | 0                       | 75273              | 75273                | process            | MSBuild.exe
+0              | 1                       | 75273              | 75273                | network            | MSBuild.exe
+// end::docsSequenceStages-result[]
+;
+
+docsMetadata
+required_capability: eql_command
+required_capability: eql_command_metadata
+
+// tag::docsMetadata[]
+EQL endgame-140 """process where process_name == "cmd.exe" """ METADATA _index, _id WITH {"size": 100, "tiebreaker_field": "serial_event_id"}
+| KEEP _index, _id, serial_event_id, process_name
+| SORT serial_event_id
+// end::docsMetadata[]
+;
+
+// tag::docsMetadata-result[]
+_index:keyword | _id:keyword | serial_event_id:long | process_name:keyword
+endgame-140    | 39          | 39                   | cmd.exe
+endgame-140    | 53          | 53                   | cmd.exe
+endgame-140    | 94          | 94                   | cmd.exe
+// end::docsMetadata-result[]
+;
+
+docsInSubquery
+required_capability: eql_command
+required_capability: where_in_subquery_without_view
+required_capability: eql_in_subquery
+
+// tag::docsInSubquery[]
+FROM endgame-140
+| WHERE unique_pid IN (EQL endgame-140 "sequence by unique_pid [process where true] [network where true]" WITH {"size": 100, "tiebreaker_field": "serial_event_id"} | KEEP unique_pid)
+| STATS events = COUNT(*) BY event_type
+| SORT event_type
+// end::docsInSubquery[]
+;
+
+// tag::docsInSubquery-result[]
+events:long | event_type:keyword
+1           | network
+2           | process
+// end::docsInSubquery-result[]
+;
+
+docsFork
+required_capability: eql_command
+required_capability: fork_v9
+
+// tag::docsFork[]
+EQL endgame-140 "process where true" WITH {"size": 1000}
+| FORK (WHERE user_name == "SYSTEM" | STATS events = COUNT(*)) (WHERE user_name == "vagrant" | STATS events = COUNT(*))
+| KEEP _fork, events
+| SORT _fork
+// end::docsFork[]
+;
+
+// tag::docsFork-result[]
+_fork:keyword | events:long
+fork1         | 27
+fork2         | 36
+// end::docsFork-result[]
+;
+
+letBindingOverAnEqlSource
+required_capability: eql_command
+required_capability: eql_in_subquery
+required_capability: named_subquery_let
+
+LET processes = (EQL endgame-140 "process where true" WITH {"size": 1000} | KEEP serial_event_id)\;
+FROM processes
+| STATS events = COUNT(*)
+;
+
+events:long
+74
+;
+
+matchOnAComputedColumnAfterEql
+required_capability: eql_command
+required_capability: fn_match_runtime_filter
+
+EQL endgame-140 "process where true" WITH {"size": 1000}
+| EVAL name = TO_TEXT(process_name)
+| WHERE MATCH(name, "cmd.exe")
+| STATS events = COUNT(*)
+;
+
+events:long
+3
+;

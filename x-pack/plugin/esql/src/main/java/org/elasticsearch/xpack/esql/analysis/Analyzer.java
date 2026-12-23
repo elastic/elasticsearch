@@ -236,6 +236,7 @@ import org.elasticsearch.xpack.esql.plan.logical.ViewShadowRelation;
 import org.elasticsearch.xpack.esql.plan.logical.fuse.Fuse;
 import org.elasticsearch.xpack.esql.plan.logical.fuse.FuseScoreEval;
 import org.elasticsearch.xpack.esql.plan.logical.inference.Completion;
+import org.elasticsearch.xpack.esql.plan.logical.inference.Decision;
 import org.elasticsearch.xpack.esql.plan.logical.inference.DenseVector;
 import org.elasticsearch.xpack.esql.plan.logical.inference.InferencePlan;
 import org.elasticsearch.xpack.esql.plan.logical.inference.Rerank;
@@ -2040,6 +2041,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 case FillNull f -> resolveFillNull(f, context);
                 case Fuse fuse -> resolveFuse(fuse, childrenOutput);
                 case Rerank r -> resolveRerank(r, childrenOutput, context, readChildren);
+                case Decision d -> resolveDecision(d, childrenOutput, context, readChildren);
                 case Row row -> resolveRow(row);
                 case MMR mmr -> resolveMMR(mmr, childrenOutput);
                 case DenseVector e -> resolveDenseVector(e, childrenOutput);
@@ -3358,6 +3360,27 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 case MergePlan mergePlan when mergeCanSurface != null -> mergeCanSurface.test(mergePlan);
                 case null, default -> false;
             };
+        }
+
+        /** The inputs are sent as text, so a non-string one is converted to a string. */
+        private LogicalPlan resolveDecision(
+            Decision decision,
+            List<Attribute> childrenOutput,
+            AnalyzerContext context,
+            boolean readChildren
+        ) {
+            List<Alias> newFields = new ArrayList<>(decision.inputFields().size());
+            for (Alias field : decision.inputFields()) {
+                Alias resolved = (Alias) field.transformUp(
+                    UnresolvedAttribute.class,
+                    ua -> orChildRead(resolveAttribute(ua, childrenOutput), ua, childrenOutput, readChildren)
+                );
+                if (resolved.resolved() && DataType.isString(resolved.dataType()) == false) {
+                    resolved = resolved.replaceChild(new ToString(resolved.child().source(), resolved.child(), context.configuration()));
+                }
+                newFields.add(resolved);
+            }
+            return decision.withInputFields(newFields);
         }
 
         private LogicalPlan resolveRerank(Rerank rerank, List<Attribute> childrenOutput, AnalyzerContext context, boolean readChildren) {

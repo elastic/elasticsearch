@@ -26,6 +26,7 @@ import org.elasticsearch.index.translog.Translog;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.plugins.internal.DocumentParsingProvider;
+import org.elasticsearch.sourcebatch.Slicer;
 import org.elasticsearch.sourcebatch.SourceBatch;
 
 import java.io.IOException;
@@ -138,15 +139,15 @@ public final class ShardBatchIndexer {
             return;
         }
 
+        final Slicer<SourceBatch> chunks = batch.slicer();
         for (int chunkStart = 0; chunkStart < items.length; chunkStart += BATCH_CHUNK_SIZE) {
-            final int chunkEnd = Math.min(chunkStart + BATCH_CHUNK_SIZE, items.length);
+            final int chunkSize = Math.min(BATCH_CHUNK_SIZE, items.length - chunkStart);
             try (
                 EngineBatch engineBatch = ShardBatchMapper.mapColumnBatch(
                     items,
-                    batch,
+                    chunks.slice(chunkSize),
                     primary,
                     chunkStart,
-                    chunkEnd,
                     resolution,
                     Engine.Operation.Origin.PRIMARY,
                     recycler,
@@ -204,35 +205,36 @@ public final class ShardBatchIndexer {
         Translog.Location location = null;
         int processedItems = 0;
 
+        // A run that ends before its chunk also ends the batch, so every run starts where the one before it was cut.
+        final Slicer<SourceBatch> runs = batch.slicer();
         for (int chunkStart = 0; chunkStart < items.length; chunkStart += BATCH_CHUNK_SIZE) {
-            final int chunkEnd = Math.min(chunkStart + BATCH_CHUNK_SIZE, items.length);
+            final int chunkSize = Math.min(BATCH_CHUNK_SIZE, items.length - chunkStart);
 
-            // Find the end of the contiguous valid run within this chunk. A failed or NOOP primary
+            // Find the size of the contiguous valid run within this chunk. A failed or NOOP primary
             // response ends the run; the remainder falls back to sequential processing.
             // A batch is written as a single contiguous IndexOperationBatch.TranslogRecord, so a primary
             // no-op in the middle of a chunk ends the batch here (rather than being skipped).
             // TODO: This will be resolved in a follow-up to allow the engine level batch execution
             // to handle mixed index and no-op operations.
-            int validEnd = chunkStart;
-            while (validEnd < chunkEnd) {
-                final BulkItemResponse response = items[validEnd].getPrimaryResponse();
+            int leadingValidCount = 0;
+            while (leadingValidCount < chunkSize) {
+                final BulkItemResponse response = items[chunkStart + leadingValidCount].getPrimaryResponse();
                 if (response.isFailed()) {
                     break;
                 }
                 if (response.getResponse().getResult() == DocWriteResponse.Result.NOOP) {
                     break;
                 }
-                validEnd++;
+                leadingValidCount++;
             }
 
-            if (validEnd > chunkStart) {
+            if (leadingValidCount > 0) {
                 try (
                     EngineBatch engineBatch = ShardBatchMapper.mapColumnBatch(
                         items,
-                        batch,
+                        runs.slice(leadingValidCount),
                         replica,
                         chunkStart,
-                        validEnd,
                         resolution,
                         Engine.Operation.Origin.REPLICA,
                         recycler,
@@ -255,12 +257,10 @@ public final class ShardBatchIndexer {
                 }
             }
 
-            if (validEnd < chunkEnd) {
-                processedItems = validEnd;
+            processedItems = chunkStart + leadingValidCount;
+            if (leadingValidCount < chunkSize) {
                 break;
             }
-
-            processedItems = chunkEnd;
         }
 
         return new ReplicaBatchResult(processedItems, location);

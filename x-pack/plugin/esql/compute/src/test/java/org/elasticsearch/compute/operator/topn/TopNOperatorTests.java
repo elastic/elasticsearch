@@ -76,6 +76,9 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -3760,5 +3763,186 @@ public class TopNOperatorTests extends OperatorTestCase {
 
     private long randomJumboPageBytes() {
         return rarely() ? between(1, 100) : ByteSizeValue.ofKb(between(1, 1000)).getBytes();
+    }
+
+    /**
+     * Guardrail: on strictly improving monotonic input (DESC over an ascending stream), each driver
+     * must pass at most {@code topCount} surviving uncontributed keys per merge to
+     * {@link SharedGlobalTopK#mergeKeys}, never O(rows).
+     */
+    public void testGlobalMergeKeyVolumeIsBoundedByTopCount() {
+        int topCount = 10;
+        int pagesPerDriver = 200;
+        int rowsPerPage = 1000;
+        List<ElementType> elementTypes = List.of(LONG);
+        List<TopNEncoder> encoders = List.of(DEFAULT_SORTABLE);
+        List<TopNOperator.SortOrder> sortOrders = List.of(new TopNOperator.SortOrder(0, false, false));
+
+        for (int batchPages : new int[] { 1, 5 }) {
+            CircuitBreaker breaker = nonBreakingBigArrays().breakerService().getBreaker("request");
+            BlockFactory blockFactory = blockFactory();
+            SharedMinCompetitive.Supplier minCompSupplier = new SharedMinCompetitive.Supplier(
+                breaker,
+                keyConfigs(elementTypes, encoders, sortOrders)
+            );
+            SharedGlobalTopK.Supplier globalSupplier = new SharedGlobalTopK.Supplier(breaker, topCount, minCompSupplier);
+            TopNOperator.GlobalTopKMergeConfig mergeConfig = new TopNOperator.GlobalTopKMergeConfig(globalSupplier, batchPages, 20_000);
+            TopNOperator.TopNOperatorFactory factory = new TopNOperator.TopNOperatorFactory(
+                topCount,
+                elementTypes,
+                encoders,
+                sortOrders,
+                pageSize,
+                Long.MAX_VALUE,
+                InputOrdering.NOT_SORTED,
+                minCompSupplier,
+                mergeConfig,
+                null
+            );
+
+            try (
+                SharedMinCompetitive minComp = minCompSupplier.get();
+                SharedGlobalTopK globalTopK = globalSupplier.get();
+                TopNOperator d1 = factory.get(driverContext());
+                TopNOperator d2 = factory.get(driverContext())
+            ) {
+                long seq = 0;
+                for (int p = 0; p < pagesPerDriver; p++) {
+                    d1.addInput(ascendingPage(blockFactory, seq, rowsPerPage));
+                    seq += rowsPerPage;
+                    d2.addInput(ascendingPage(blockFactory, seq, rowsPerPage));
+                    seq += rowsPerPage;
+                }
+                d1.finish();
+                d2.finish();
+                long maxAllowed = 2L * pagesPerDriver * topCount;
+                assertTrue(
+                    "batchPages=" + batchPages + " mergedKeyCount=" + globalTopK.mergedKeyCount() + " must be <= " + maxAllowed,
+                    globalTopK.mergedKeyCount() <= maxAllowed
+                );
+                assertNotNull(minComp.rawBound());
+                // Drain outputs to avoid leaking rows.
+                collectLongResults(d1);
+                collectLongResults(d2);
+            }
+        }
+    }
+
+    /**
+     * Guardrail: lock wait and merge time in {@code maybeMergeGlobalTopK()} must be attributed to
+     * {@code receiveNanos}, and the final flush in {@code finish()} must be attributed to
+     * {@code emitNanos}.
+     */
+    public void testGlobalMergeTimeAttributedToReceiveAndEmitNanos() throws Exception {
+        int limit = 3;
+        List<ElementType> elementTypes = List.of(LONG);
+        List<TopNEncoder> encoders = List.of(DEFAULT_SORTABLE);
+        List<TopNOperator.SortOrder> sortOrders = List.of(new TopNOperator.SortOrder(0, false, false));
+
+        CircuitBreaker breaker = nonBreakingBigArrays().breakerService().getBreaker("request");
+        BlockFactory blockFactory = blockFactory();
+        SharedMinCompetitive.Supplier minCompSupplier = new SharedMinCompetitive.Supplier(
+            breaker,
+            keyConfigs(elementTypes, encoders, sortOrders)
+        );
+        SharedGlobalTopK.Supplier globalSupplier = new SharedGlobalTopK.Supplier(breaker, limit, minCompSupplier);
+
+        // 1. batchPages=1: merge runs during addInput -> time must appear in receiveNanos.
+        TopNOperator.GlobalTopKMergeConfig perPageConfig = new TopNOperator.GlobalTopKMergeConfig(globalSupplier, 1, 20_000);
+        try (
+            SharedGlobalTopK globalTopK = globalSupplier.get();
+            TopNOperator op = new TopNOperator.TopNOperatorFactory(
+                limit,
+                elementTypes,
+                encoders,
+                sortOrders,
+                pageSize,
+                Long.MAX_VALUE,
+                InputOrdering.NOT_SORTED,
+                minCompSupplier,
+                perPageConfig,
+                null
+            ).get(driverContext())
+        ) {
+            Page page = longPage(blockFactory, 1L, 2L, 3L);
+            holdLockAndRun(globalTopK.lockForTesting(), 120L, () -> op.addInput(page));
+            TopNOperatorStatus status = (TopNOperatorStatus) op.status();
+            assertTrue(
+                "receiveNanos must include globalTopK merge lock wait (>=100ms), got " + status.receiveNanos(),
+                status.receiveNanos() >= 100_000_000L
+            );
+            op.finish();
+            collectLongResults(op);
+        }
+
+        // 2. batchPages=10: merge is deferred to finish() -> time must appear in emitNanos.
+        TopNOperator.GlobalTopKMergeConfig deferredConfig = new TopNOperator.GlobalTopKMergeConfig(globalSupplier, 10, 20_000);
+        try (
+            SharedGlobalTopK globalTopK = globalSupplier.get();
+            TopNOperator op = new TopNOperator.TopNOperatorFactory(
+                limit,
+                elementTypes,
+                encoders,
+                sortOrders,
+                pageSize,
+                Long.MAX_VALUE,
+                InputOrdering.NOT_SORTED,
+                minCompSupplier,
+                deferredConfig,
+                null
+            ).get(driverContext())
+        ) {
+            op.addInput(longPage(blockFactory, 10L, 20L, 30L));
+            holdLockAndRun(globalTopK.lockForTesting(), 120L, op::finish);
+            TopNOperatorStatus status = (TopNOperatorStatus) op.status();
+            assertTrue(
+                "emitNanos must include finish() globalTopK flush lock wait (>=100ms), got " + status.emitNanos(),
+                status.emitNanos() >= 100_000_000L
+            );
+            collectLongResults(op);
+        }
+    }
+
+    private static void holdLockAndRun(Object lock, long holdMillis, Runnable action) throws Exception {
+        Thread main = Thread.currentThread();
+        CountDownLatch locked = new CountDownLatch(1);
+        AtomicBoolean observedBlocked = new AtomicBoolean();
+        AtomicBoolean actionDone = new AtomicBoolean();
+        Thread holder = new Thread(() -> {
+            synchronized (lock) {
+                locked.countDown();
+                long waitDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                while (actionDone.get() == false && System.nanoTime() < waitDeadline) {
+                    if (main.getState() == Thread.State.BLOCKED) {
+                        observedBlocked.set(true);
+                        try {
+                            Thread.sleep(holdMillis);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                        break;
+                    }
+                    Thread.onSpinWait();
+                }
+            }
+        }, "global-topk-lock-holder");
+        holder.start();
+        try {
+            assertTrue("lock holder did not acquire lock", locked.await(5, TimeUnit.SECONDS));
+            action.run();
+        } finally {
+            actionDone.set(true);
+            holder.join(5_000);
+        }
+        assertTrue("action did not block on globalTopK lock", observedBlocked.get());
+    }
+
+    private static Page ascendingPage(BlockFactory blockFactory, long start, int count) {
+        try (LongBlock.Builder builder = blockFactory.newLongBlockBuilder(count)) {
+            for (int i = 0; i < count; i++) {
+                builder.appendLong(start + i);
+            }
+            return new Page(builder.build());
+        }
     }
 }

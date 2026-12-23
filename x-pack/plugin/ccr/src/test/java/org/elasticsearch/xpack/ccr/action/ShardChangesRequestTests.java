@@ -7,8 +7,11 @@
 package org.elasticsearch.xpack.ccr.action;
 
 import org.elasticsearch.common.io.stream.Writeable;
+import org.elasticsearch.common.unit.ByteSizeValue;
+import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.test.AbstractWireSerializingTestCase;
+import org.elasticsearch.test.ESTestCase;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.nullValue;
@@ -25,7 +28,29 @@ public class ShardChangesRequestTests extends AbstractWireSerializingTestCase<Sh
 
     @Override
     protected ShardChangesAction.Request mutateInstance(ShardChangesAction.Request instance) {
-        return null;// TODO implement https://github.com/elastic/elasticsearch/issues/25929
+        ShardId shardId = instance.getShard();
+        String expectedHistoryUUID = instance.getExpectedHistoryUUID();
+        long fromSeqNo = instance.getFromSeqNo();
+        int maxOperationCount = instance.getMaxOperationCount();
+        TimeValue pollTimeout = instance.getPollTimeout();
+        ByteSizeValue maxBatchSize = instance.getMaxBatchSize();
+
+        switch (between(0, 5)) {
+            case 0 -> shardId = new ShardId(shardId.getIndex(), shardId.id() + 1);
+            case 1 -> expectedHistoryUUID = randomValueOtherThan(expectedHistoryUUID, () -> randomAlphaOfLength(4));
+            case 2 -> fromSeqNo = randomValueOtherThan(fromSeqNo, ESTestCase::randomNonNegativeLong);
+            case 3 -> maxOperationCount = randomValueOtherThan(maxOperationCount, () -> randomIntBetween(0, Integer.MAX_VALUE));
+            case 4 -> pollTimeout = randomValueOtherThan(pollTimeout, () -> TimeValue.timeValueMillis(randomIntBetween(1, 60_000)));
+            case 5 -> maxBatchSize = randomValueOtherThan(maxBatchSize, () -> ByteSizeValue.ofBytes(randomLongBetween(1, 1024 * 1024)));
+            default -> throw new AssertionError("Illegal randomisation branch");
+        }
+
+        ShardChangesAction.Request mutated = new ShardChangesAction.Request(shardId, expectedHistoryUUID);
+        mutated.setFromSeqNo(fromSeqNo);
+        mutated.setMaxOperationCount(maxOperationCount);
+        mutated.setPollTimeout(pollTimeout);
+        mutated.setMaxBatchSize(maxBatchSize);
+        return mutated;
     }
 
     @Override

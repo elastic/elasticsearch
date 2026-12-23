@@ -150,7 +150,7 @@ public final class QueryPragmas implements Writeable {
 
     /**
      * Controls how external source queries are distributed across nodes.
-     * Valid values: "adaptive" (default), "coordinator_only", "round_robin".
+     * Valid values: "adaptive" (default), "adaptive_affinity", "coordinator_only", "round_robin", "weighted_round_robin".
      */
     public static final Setting<String> EXTERNAL_DISTRIBUTION = Setting.simpleString("external_distribution", "adaptive");
 

@@ -4143,6 +4143,9 @@ public class EsqlCapabilities {
          */
         DEDUP_COMMAND,
 
+        /** Support for the {@code DECISION} command. */
+        DECISION_COMMAND(Build.current().isSnapshot()),
+
         /**
          * Support for VALUES with date_range type.
          */
@@ -5590,6 +5593,12 @@ public class EsqlCapabilities {
         * differently, so a mixed cluster must not run tests of the new behavior.
         */
         NESTED_SEARCHES_CHILD_OF_COLUMN_TYPE(NESTED_EXPAND.isEnabled()),
+
+        /**
+         * {@code TS} {@code STATS} with two groupings of the same name, such as {@code BY pod = TO_UPPER(pod), pod}, keeps the last
+         * one with a shadow warning, like a regular {@code STATS}. It used to fail with "optimized incorrectly".
+         */
+        FIX_TS_STATS_DUPLICATE_GROUPING_NAMES,
 
         /** Arithmetic comparison rewrites skip typed nulls and list literals. */
         FIX_ARITHMETIC_COMPARISON_LITERALS,

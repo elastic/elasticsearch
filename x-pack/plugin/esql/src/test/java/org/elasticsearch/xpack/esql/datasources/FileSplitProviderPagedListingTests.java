@@ -20,6 +20,7 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.LimitedBreaker;
+import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
@@ -47,6 +48,8 @@ import org.elasticsearch.xpack.esql.datasources.cache.ExternalSourceCacheService
 import org.elasticsearch.xpack.esql.datasources.cache.ListingCacheKey;
 import org.elasticsearch.xpack.esql.datasources.glob.DiscoveredFilesLimitException;
 import org.elasticsearch.xpack.esql.datasources.glob.ExclusionConfig;
+import org.elasticsearch.xpack.esql.datasources.glob.FileLists;
+import org.elasticsearch.xpack.esql.datasources.glob.FolderRangePredicate;
 import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
 import org.elasticsearch.xpack.esql.datasources.glob.ListedObjectsLimitException;
 import org.elasticsearch.xpack.esql.datasources.glob.ListingExtents;
@@ -4310,7 +4313,11 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
                         wiredPaths.add(((FileSplit) s).path().toString());
                         continue;
                     }
-                    if (wiredQueue.needsRefill() == false) {
+                    ExternalSliceQueue.ListingState state = wiredQueue.listingState();
+                    if (state.remaining() > 0) {
+                        continue;
+                    }
+                    if (state.needsRefill() == false) {
                         break;
                     }
                     PlainActionFuture<Void> refill = new PlainActionFuture<>();
@@ -4357,7 +4364,11 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
                         reducingPaths.add(((FileSplit) s).path().toString());
                         continue;
                     }
-                    if (reducingQueue.needsRefill() == false) {
+                    ExternalSliceQueue.ListingState state = reducingQueue.listingState();
+                    if (state.remaining() > 0) {
+                        continue;
+                    }
+                    if (state.needsRefill() == false) {
                         break;
                     }
                     PlainActionFuture<Void> refill = new PlainActionFuture<>();
@@ -4372,6 +4383,182 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
             assertEquals(files.stream().map(e -> e.path().toString()).toList(), reducingPaths);
         } finally {
             terminate(io);
+        }
+    }
+
+    public void testMultiPagePrefixAtomicListingStateSurvivesMidPollAppend() throws Exception {
+        int cachedPage2Count = 200;
+        int prefixCount = FileSplitProvider.SYNTHETIC_PAGE_SIZE + cachedPage2Count;
+        int liveCount = 900;
+        List<StorageEntry> files = csvFiles(prefixCount + liveCount);
+        files.sort(Comparator.comparing(e -> e.path().toString()));
+        ListingWalkHarness harness = new ListingWalkHarness(files, liveCount);
+        Settings largeCacheSettings = Settings.builder()
+            .put("esql.external.cache.enabled", true)
+            .put("esql.external.cache.size", "32mb")
+            .put("esql.external.cache.listing.ttl", "5m")
+            .build();
+        ExecutorService io = Executors.newFixedThreadPool(2);
+        CountDownLatch cachedPage2Started = new CountDownLatch(1);
+        CountDownLatch allowCachedPage2Append = new CountDownLatch(1);
+        CountDownLatch cachedPage2Appended = new CountDownLatch(1);
+        AtomicInteger gatedRefillSplitCount = new AtomicInteger();
+        AtomicReference<Exception> gatedRefillFailure = new AtomicReference<>();
+        try (
+            ExternalSourceCacheService cache = new ExternalSourceCacheService(largeCacheSettings);
+            StorageProviderRegistry reg = registry(harness)
+        ) {
+            try {
+                FileSourceFactory factory = wiredFactory(reg, cache, largeCacheSettings);
+                FileSplitProvider fsp = (FileSplitProvider) factory.splitProvider();
+                ListingCacheKey key = defaultPrefixKey();
+                long gen = cache.captureListingGeneration(key);
+                assertTrue(
+                    cache.publishPrefixListingIfLonger(
+                        key,
+                        files.subList(0, prefixCount),
+                        Integer.toString(prefixCount),
+                        prefixCount,
+                        gen
+                    ) > 0
+                );
+                long snapshotBytes = cache.getPrefixListingIfPresent(key).estimatedBytes();
+                long livePageBytes = (long) liveCount * (FileList.LISTING_BYTES_PER_ENTRY + Phase2Reservation.SHELL_BYTES);
+                long capBytes = snapshotBytes + 100L * (FileList.LISTING_BYTES_PER_ENTRY + Phase2Reservation.SHELL_BYTES);
+                assertTrue("cap must fit a live tail page alone", livePageBytes <= capBytes);
+                assertTrue("cap must reject live tail page while snapshot stays pinned", snapshotBytes + livePageBytes > capBytes);
+
+                AtomicLong held = new AtomicLong();
+                SplitDiscoveryContext ctx = reducingPagedContext(PATTERN).withLive(
+                    () -> false,
+                    cappedPageMemory(() -> capBytes, held, new AtomicInteger())
+                );
+                SplitDiscoveryResult r1 = fsp.discoverSplits(ctx);
+                assertEquals(0, harness.listObjectPages());
+                assertNotNull(r1.resume());
+                ExternalSliceQueue queue = new ExternalSliceQueue(
+                    r1.splits(),
+                    new ListingContinuation(ctx, r1.resume(), null, r1.planningReservation()),
+                    1,
+                    0
+                );
+                AtomicInteger refillCalls = new AtomicInteger();
+                queue.setRefill((cont, cancelled, listener) -> {
+                    boolean gateThisAppend = refillCalls.incrementAndGet() == 1;
+                    fsp.listListingPageAsync(
+                        cont.refillContext(cancelled, cont.seed().listingMemory()),
+                        FileSplitProvider.CUMULATIVE_DISCOVERED_CAP,
+                        io,
+                        null,
+                        null,
+                        ActionListener.wrap(listed -> {
+                            try {
+                                io.execute(() -> {
+                                    SplitDiscoveryResult planned;
+                                    try {
+                                        planned = fsp.planListedPage(cont.refillContext(cancelled, cont.seed().listingMemory()), listed);
+                                    } catch (Exception e) {
+                                        Releasables.close(listed.listingReservation());
+                                        if (gateThisAppend) {
+                                            gatedRefillFailure.compareAndSet(null, e);
+                                            cachedPage2Started.countDown();
+                                            cachedPage2Appended.countDown();
+                                        }
+                                        listener.onFailure(e);
+                                        return;
+                                    }
+                                    if (gateThisAppend) {
+                                        gatedRefillSplitCount.set(planned.splits().size());
+                                        cachedPage2Started.countDown();
+                                        try {
+                                            if (allowCachedPage2Append.await(10, TimeUnit.SECONDS) == false) {
+                                                IllegalStateException timeout = new IllegalStateException(
+                                                    "gate to release cached refill append never opened"
+                                                );
+                                                Releasables.close(planned.planningReservation());
+                                                gatedRefillFailure.compareAndSet(null, timeout);
+                                                listener.onFailure(timeout);
+                                                return;
+                                            }
+                                            listener.onResponse(planned);
+                                        } catch (InterruptedException e) {
+                                            Thread.currentThread().interrupt();
+                                            Releasables.close(planned.planningReservation());
+                                            gatedRefillFailure.compareAndSet(null, e);
+                                            listener.onFailure(e);
+                                        } finally {
+                                            cachedPage2Appended.countDown();
+                                        }
+                                    } else {
+                                        listener.onResponse(planned);
+                                    }
+                                });
+                            } catch (Exception submitEx) {
+                                Releasables.close(listed.listingReservation());
+                                if (gateThisAppend) {
+                                    gatedRefillFailure.compareAndSet(null, submitEx);
+                                    cachedPage2Started.countDown();
+                                    cachedPage2Appended.countDown();
+                                }
+                                listener.onFailure(submitEx);
+                            }
+                        }, e -> {
+                            if (gateThisAppend) {
+                                gatedRefillFailure.compareAndSet(null, e);
+                                cachedPage2Started.countDown();
+                                cachedPage2Appended.countDown();
+                            }
+                            listener.onFailure(e);
+                        })
+                    );
+                });
+                List<String> paths = new ArrayList<>();
+                boolean verifiedMidPollAppend = false;
+                try {
+                    while (true) {
+                        ExternalSplit s = queue.nextSplit();
+                        if (s != null) {
+                            paths.add(((FileSplit) s).path().toString());
+                            continue;
+                        }
+                        if (verifiedMidPollAppend == false) {
+                            // Force the first cached refill append strictly between nextSplit() == null and the EOF check.
+                            assertTrue("low-water refill for cached slice never started", cachedPage2Started.await(10, TimeUnit.SECONDS));
+                            allowCachedPage2Append.countDown();
+                            assertTrue("cached slice append never delivered", cachedPage2Appended.await(10, TimeUnit.SECONDS));
+                            assertNull("gated cached refill must succeed before EOF check", gatedRefillFailure.get());
+                            int appendedCount = gatedRefillSplitCount.get();
+                            assertTrue("gated cached refill must append splits", appendedCount > 0);
+                            assertEquals("gated refill must stay cached with 0 live LISTs", 0, harness.listObjectPages());
+                            assertFalse("separate needsRefill() must be false while splits sit in pending", queue.needsRefill());
+                            ExternalSliceQueue.ListingState midState = queue.listingState();
+                            assertEquals("gated cached splits must sit in pending", appendedCount, midState.remaining());
+                            assertFalse(midState.needsRefill());
+                            verifiedMidPollAppend = true;
+                        }
+                        ExternalSliceQueue.ListingState state = queue.listingState();
+                        if (state.remaining() > 0) {
+                            continue;
+                        }
+                        if (state.needsRefill() == false) {
+                            break;
+                        }
+                        PlainActionFuture<Void> refill = new PlainActionFuture<>();
+                        queue.refill(() -> false).addListener(refill);
+                        refill.actionGet(10, TimeUnit.SECONDS);
+                    }
+                } finally {
+                    allowCachedPage2Append.countDown();
+                    queue.close();
+                }
+                assertTrue("mid-poll append boundary must have been exercised", verifiedMidPollAppend);
+                assertEquals("must issue exactly 1 live tail LIST after cached prefix", 1, harness.listObjectPages());
+                assertEquals(0L, held.get());
+                assertEquals(files.stream().map(e -> e.path().toString()).toList(), paths);
+            } finally {
+                allowCachedPage2Append.countDown();
+                terminate(io);
+            }
         }
     }
 
@@ -10964,6 +11151,718 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
             List.of(kept, partRejected),
             walkFiltered.validationEntries()
         );
+    }
+
+    /**
+     * Deterministic reproduction of the Phase-1 post-callback alias race: the bounded async listener
+     * delivers the tagged complete listing and parks before {@code cachedListingAsync} calls
+     * {@code publishListingIfAbsent}. Phase 2 (non-reducing {@code LIMIT 3}) must reuse the handed
+     * list with zero live {@code listObjectsPage} calls and zero writes back to the shared cache.
+     * Release/join stays inside the resource scope so cache and registry remain open until the
+     * parked producer settles.
+     */
+    public void testHandedCompleteListingReusesWithoutCanonicalAliasOrWriteBack() throws Exception {
+        List<StorageEntry> files = csvFiles(9);
+        ListingWalkHarness harness = new ListingWalkHarness(files, 20);
+        AtomicInteger pageTwoCalls = new AtomicInteger();
+        harness.setOnListObjectsPageExit(prefix -> pageTwoCalls.incrementAndGet());
+        ExecutorService producerExec = Executors.newSingleThreadExecutor();
+        ExecutorService io = Executors.newFixedThreadPool(2);
+        CountDownLatch releaseProducer = new CountDownLatch(1);
+        PlainActionFuture<FileList> deliveredFuture = new PlainActionFuture<>();
+        AtomicReference<Throwable> producerError = new AtomicReference<>();
+        try (
+            ExternalSourceCacheService cache = new ExternalSourceCacheService(CACHE_SETTINGS);
+            StorageProviderRegistry reg = registry(harness)
+        ) {
+            try {
+                DatasetListingService ls = new DatasetListingService(CACHE_SETTINGS, cache, null, null, null);
+                ListingCacheKey canonicalKey = DatasetListingService.listingCacheKey(
+                    PATTERN,
+                    StoragePath.of(PATTERN),
+                    "",
+                    "",
+                    null,
+                    FFW,
+                    ListingExtents.UNBOUNDED,
+                    null
+                );
+                long genBefore = cache.captureListingGeneration(canonicalKey);
+
+                producerExec.execute(
+                    () -> ls.cachedListingAsync(
+                        PATTERN,
+                        StoragePath.of(PATTERN),
+                        harness,
+                        "",
+                        "",
+                        null,
+                        FFW,
+                        bytes -> {},
+                        () -> false,
+                        2,
+                        EsExecutors.DIRECT_EXECUTOR_SERVICE,
+                        k -> {},
+                        new ListingExtents(100),
+                        ActionListener.wrap(listing -> {
+                            deliveredFuture.onResponse(listing);
+                            try {
+                                if (releaseProducer.await(10, TimeUnit.SECONDS) == false) {
+                                    producerError.compareAndSet(null, new IllegalStateException("timed out waiting for releaseProducer"));
+                                }
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                                producerError.compareAndSet(null, e);
+                            }
+                        }, deliveredFuture::onFailure),
+                        null,
+                        false
+                    )
+                );
+
+                FileList delivered = deliveredFuture.actionGet(10, TimeUnit.SECONDS);
+                assertEquals(new FileList.CanonicalListingProvenance(canonicalKey, genBefore), delivered.canonicalListingProvenance());
+                assertNull("canonical alias must still be absent while listener is parked", cache.getListingIfPresent(canonicalKey));
+                assertEquals("Phase 1 must cost exactly 1 eager LIST page", 1, harness.listObjectPages());
+
+                FileSplitProvider fsp = cachedProvider(reg, ls);
+                SplitDiscoveryContext handedCtx = new SplitDiscoveryContext(
+                    metadata(),
+                    delivered,
+                    Map.of(),
+                    FFW,
+                    PartitionMetadata.EMPTY,
+                    List.of(),
+                    ExternalSchema.EMPTY,
+                    null,
+                    SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
+                    () -> false,
+                    DeclaredReadSpec.NONE,
+                    Set.of(),
+                    null,
+                    3,
+                    null,
+                    1
+                ).withPagedListing(true);
+
+                SplitDiscoveryResult result = discoverAsync(fsp, handedCtx, io);
+                try {
+                    assertEquals(9, result.splits().size());
+                    assertEquals("Phase 2 must issue 0 live listObjectsPage calls", 0, pageTwoCalls.get());
+                    assertEquals("total LIST pages across Phase 1 + Phase 2 must be 1", 1, harness.listObjectPages());
+                    assertNull("handed shortcut must not write canonical alias", cache.getListingIfPresent(canonicalKey));
+                    assertNull("handed shortcut must not write prefix entry", cache.getPrefixListingIfPresent(canonicalKey));
+                } finally {
+                    closeDiscoveryResult(result);
+                }
+            } finally {
+                releaseProducer.countDown();
+                producerExec.shutdown();
+                try {
+                    if (producerExec.awaitTermination(10, TimeUnit.SECONDS) == false) {
+                        producerError.compareAndSet(null, new IllegalStateException("timed out waiting for producer exit"));
+                    }
+                } finally {
+                    try {
+                        if (producerExec.isTerminated() == false) {
+                            terminate(producerExec);
+                        }
+                    } finally {
+                        terminate(io);
+                    }
+                }
+            }
+            assertNull("parked producer gate failed: " + producerError.get(), producerError.get());
+        }
+    }
+
+    /**
+     * Isolated negative controls for the Phase-1 handed-listing shortcut. Clears shared cache before
+     * every case so live EOF promotion from an earlier case cannot mask the next rejection.
+     */
+    public void testHandedCompleteListingRejectsInvalidationCollisionMismatchAndSubset() throws Exception {
+        List<StorageEntry> files = csvFiles(5);
+        ListingWalkHarness harness = new ListingWalkHarness(files, 10);
+        AtomicInteger pageTwoCalls = new AtomicInteger();
+        harness.setOnListObjectsPageExit(prefix -> pageTwoCalls.incrementAndGet());
+        ExecutorService io = Executors.newFixedThreadPool(2);
+        try (
+            ExternalSourceCacheService cache = new ExternalSourceCacheService(CACHE_SETTINGS);
+            StorageProviderRegistry regA = identityReg(harness, "id-a", "secret-a");
+            StorageProviderRegistry regB = identityReg(harness, "id-a", "secret-b");
+            StorageProviderRegistry regOtherStore = identityReg(harness, "id-b", "secret-a")
+        ) {
+            try {
+                DatasetListingService ls = new DatasetListingService(CACHE_SETTINGS, cache, null, null, null);
+                FileSplitProvider fspA = cachedProvider(regA, ls);
+                FileSplitProvider fspB = cachedProvider(regB, ls);
+                FileSplitProvider fspOtherStore = cachedProvider(regOtherStore, ls);
+                ListingCacheKey keyA = DatasetListingService.listingCacheKey(
+                    PATTERN,
+                    StoragePath.of(PATTERN),
+                    "id-a",
+                    "secret-a",
+                    null,
+                    FFW,
+                    ListingExtents.UNBOUNDED,
+                    null
+                );
+                FileList rawComplete = GlobExpander.fileListOf(files, PATTERN);
+
+                // Baseline: matching key and current generation reuses with 0 live pages.
+                clearAndAssertAbsent(cache, keyA);
+                long gen0 = cache.captureListingGeneration(keyA);
+                FileList tagged0 = FileList.withCanonicalListingProvenance(
+                    rawComplete,
+                    new FileList.CanonicalListingProvenance(keyA, gen0)
+                );
+                SplitDiscoveryResult ok = discoverAsync(fspA, handedPagedCtx(tagged0, FFW), io);
+                closeDiscoveryResult(ok);
+                assertEquals(0, pageTwoCalls.get());
+
+                // Invalidation between Phase 1 and Phase 2 rejects stale generation.
+                clearAndAssertAbsent(cache, keyA);
+                long genInv = cache.captureListingGeneration(keyA);
+                FileList taggedInv = FileList.withCanonicalListingProvenance(
+                    rawComplete,
+                    new FileList.CanonicalListingProvenance(keyA, genInv)
+                );
+                cache.invalidateListingsAt(StoragePath.of(PATTERN), "id-a");
+                assertNull(cache.getListingIfPresent(keyA));
+                SplitDiscoveryResult afterInvalidation = discoverAsync(fspA, handedPagedCtx(taggedInv, FFW), io);
+                closeDiscoveryResult(afterInvalidation);
+                assertEquals(1, pageTwoCalls.get());
+
+                // Unrelated dataset invalidation in same partition is a safe false negative (keyA stays absent).
+                clearAndAssertAbsent(cache, keyA);
+                long gen1 = cache.captureListingGeneration(keyA);
+                FileList tagged1 = FileList.withCanonicalListingProvenance(
+                    rawComplete,
+                    new FileList.CanonicalListingProvenance(keyA, gen1)
+                );
+                String patternB = null;
+                for (int i = 0; i < 10_000; i++) {
+                    String cand = "s3://bucket/unrelated-" + i + "/*.csv";
+                    long before = cache.captureListingGeneration(keyA);
+                    cache.invalidateListingsAt(StoragePath.of(cand), "id-a");
+                    if (cache.captureListingGeneration(keyA) != before) {
+                        patternB = cand;
+                        break;
+                    }
+                }
+                assertNotNull(patternB);
+                assertNull(cache.getListingIfPresent(keyA));
+                assertNotEquals(gen1, cache.captureListingGeneration(keyA));
+                SplitDiscoveryResult afterCollision = discoverAsync(fspA, handedPagedCtx(tagged1, FFW), io);
+                closeDiscoveryResult(afterCollision);
+                assertEquals(2, pageTwoCalls.get());
+
+                // Narrowed-source provenance (identity-changing _file.name hint on flat glob) must not satisfy an unnarrowed scan.
+                clearAndAssertAbsent(cache, keyA);
+                List<PartitionFilterHintExtractor.PartitionFilterHint> hints = List.of(
+                    new PartitionFilterHintExtractor.PartitionFilterHint(
+                        FileMetadataColumns.NAME,
+                        PartitionFilterHintExtractor.Operator.EQUALS,
+                        List.of("part-0.csv")
+                    )
+                );
+                ListingCacheKey hintedKey = DatasetListingService.listingCacheKey(
+                    PATTERN,
+                    StoragePath.of(PATTERN),
+                    "id-a",
+                    "secret-a",
+                    hints,
+                    FFW,
+                    ListingExtents.UNBOUNDED,
+                    null
+                );
+                assertNotEquals("file metadata hint must change canonical listing key", keyA, hintedKey);
+                FileList taggedHinted = FileList.withCanonicalListingProvenance(
+                    rawComplete,
+                    new FileList.CanonicalListingProvenance(hintedKey, cache.captureListingGeneration(hintedKey))
+                );
+                SplitDiscoveryResult afterHintMismatch = discoverAsync(fspA, handedPagedCtx(taggedHinted, FFW), io);
+                try {
+                    assertEquals(files.size(), afterHintMismatch.splits().size());
+                } finally {
+                    closeDiscoveryResult(afterHintMismatch);
+                }
+                assertEquals(3, pageTwoCalls.get());
+
+                // Folder-range provenance mismatch must not satisfy a scan without that folder-range predicate.
+                clearAndAssertAbsent(cache, keyA);
+                FolderRangePredicate folderRange = new FolderRangePredicate() {
+                    @Override
+                    public boolean mayContain(Map<String, String> boundKeyValues) {
+                        return true;
+                    }
+
+                    @Override
+                    public String identity() {
+                        return "year>=2025";
+                    }
+
+                    @Override
+                    public List<String> bindKeys() {
+                        return List.of("year");
+                    }
+                };
+                ListingCacheKey folderRangeKey = DatasetListingService.listingCacheKey(
+                    PATTERN,
+                    StoragePath.of(PATTERN),
+                    "id-a",
+                    "secret-a",
+                    null,
+                    FFW,
+                    ListingExtents.UNBOUNDED,
+                    folderRange
+                );
+                assertNotEquals("folder-range predicate must change canonical listing key", keyA, folderRangeKey);
+                FileList taggedFolderRange = FileList.withCanonicalListingProvenance(
+                    rawComplete,
+                    new FileList.CanonicalListingProvenance(folderRangeKey, cache.captureListingGeneration(folderRangeKey))
+                );
+                SplitDiscoveryResult afterFolderRangeMismatch = discoverAsync(fspA, handedPagedCtx(taggedFolderRange, FFW), io);
+                try {
+                    assertEquals(files.size(), afterFolderRangeMismatch.splits().size());
+                } finally {
+                    closeDiscoveryResult(afterFolderRangeMismatch);
+                }
+                assertEquals(4, pageTwoCalls.get());
+
+                // Secret identity mismatch rejects reuse.
+                clearAndAssertAbsent(cache, keyA);
+                long gen2 = cache.captureListingGeneration(keyA);
+                FileList tagged2 = FileList.withCanonicalListingProvenance(
+                    rawComplete,
+                    new FileList.CanonicalListingProvenance(keyA, gen2)
+                );
+                SplitDiscoveryResult afterMismatch = discoverAsync(fspB, handedPagedCtx(tagged2, FFW), io);
+                closeDiscoveryResult(afterMismatch);
+                assertEquals(5, pageTwoCalls.get());
+
+                // Storage identity mismatch rejects reuse.
+                clearAndAssertAbsent(cache, keyA);
+                long gen3 = cache.captureListingGeneration(keyA);
+                FileList tagged3 = FileList.withCanonicalListingProvenance(
+                    rawComplete,
+                    new FileList.CanonicalListingProvenance(keyA, gen3)
+                );
+                SplitDiscoveryResult afterStoreMismatch = discoverAsync(fspOtherStore, handedPagedCtx(tagged3, FFW), io);
+                closeDiscoveryResult(afterStoreMismatch);
+                assertEquals(6, pageTwoCalls.get());
+
+                // Config drift (different file_exclusions) rejects reuse.
+                clearAndAssertAbsent(cache, keyA);
+                long genCfg = cache.captureListingGeneration(keyA);
+                FileList taggedCfg = FileList.withCanonicalListingProvenance(
+                    rawComplete,
+                    new FileList.CanonicalListingProvenance(keyA, genCfg)
+                );
+                Map<String, Object> exclCfg = Map.of("schema_resolution", "first_file_wins", "file_exclusions", List.of("*.tmp"));
+                SplitDiscoveryResult afterConfigMismatch = discoverAsync(fspA, handedPagedCtx(taggedCfg, exclCfg), io);
+                closeDiscoveryResult(afterConfigMismatch);
+                assertEquals(7, pageTwoCalls.get());
+
+                // Real FileLists.subset derived from a tagged parent must drop provenance and reject reuse.
+                clearAndAssertAbsent(cache, keyA);
+                FileList taggedParent = FileList.withCanonicalListingProvenance(
+                    rawComplete,
+                    new FileList.CanonicalListingProvenance(keyA, cache.captureListingGeneration(keyA))
+                );
+                FileList prunedSubset = FileLists.subset(taggedParent, new int[] { 0, 1 });
+                assertNull(prunedSubset.canonicalListingProvenance());
+                SplitDiscoveryResult afterSubset = discoverAsync(fspA, handedPagedCtx(prunedSubset, FFW), io);
+                closeDiscoveryResult(afterSubset);
+                assertEquals(8, pageTwoCalls.get());
+
+                // Untracked complete list carries null provenance and rejects reuse.
+                clearAndAssertAbsent(cache, keyA);
+                assertNull(rawComplete.canonicalListingProvenance());
+                SplitDiscoveryResult afterUntracked = discoverAsync(fspA, handedPagedCtx(rawComplete, FFW), io);
+                closeDiscoveryResult(afterUntracked);
+                assertEquals(9, pageTwoCalls.get());
+
+                // Live-store added-file control: after invalidation, Phase 2 observes the newly added file.
+                clearAndAssertAbsent(cache, keyA);
+                List<StorageEntry> expandedFiles = new ArrayList<>(files);
+                expandedFiles.add(entry("s3://bucket/logs/part-new.csv"));
+                ListingWalkHarness expandedHarness = new ListingWalkHarness(expandedFiles, 10);
+                try (StorageProviderRegistry expandedReg = identityReg(expandedHarness, "id-a", "secret-a")) {
+                    FileSplitProvider expandedFsp = cachedProvider(expandedReg, ls);
+                    long gen4 = cache.captureListingGeneration(keyA);
+                    FileList tagged4 = FileList.withCanonicalListingProvenance(
+                        rawComplete,
+                        new FileList.CanonicalListingProvenance(keyA, gen4)
+                    );
+                    cache.invalidateListingsAt(StoragePath.of(PATTERN), "id-a");
+                    SplitDiscoveryResult freshRes = discoverAsync(expandedFsp, handedPagedCtx(tagged4, FFW), io);
+                    try {
+                        assertEquals(1, expandedHarness.listObjectPages());
+                        assertEquals(6, freshRes.splits().size());
+                        assertTrue(freshRes.splits().stream().anyMatch(s -> "part-new.csv".equals(((FileSplit) s).path().objectName())));
+                    } finally {
+                        closeDiscoveryResult(freshRes);
+                    }
+                }
+            } finally {
+                terminate(io);
+            }
+        }
+    }
+
+    /**
+     * Handed-complete reuse must match alias-present splits, order, lengths, partition values,
+     * warnings, {@code usedPagedListing}, and positive-then-zero breaker accounting when both contexts
+     * carry the same Phase-1 complete list (differing only in provenance).
+     */
+    public void testHandedCompleteListingMatchesAliasPresentEquivalence() throws Exception {
+        Map<String, DataType> pTypes = new java.util.LinkedHashMap<>();
+        pTypes.put("year", DataType.INTEGER);
+        List<DatasetField> schema = List.of(DatasetField.value("year", DataType.INTEGER, true));
+        List<StorageEntry> files = List.of(
+            entry("s3://bucket/logs/year=2025/part-0.csv"),
+            entry("s3://bucket/logs/year=2025/part-1.csv"),
+            entry("s3://bucket/logs/year=2026/part-2.csv"),
+            entry("s3://bucket/logs/year=2026/part-3.csv")
+        );
+        String pat = "s3://bucket/logs/year=*/*.csv";
+        PartitionMetadata pm = HivePartitionDetector.INSTANCE.detect(files, WarningSinks.FAILING);
+        ListingWalkHarness harness = new ListingWalkHarness(files, 10);
+        ExecutorService io = Executors.newFixedThreadPool(2);
+        try (
+            ExternalSourceCacheService aliasCache = new ExternalSourceCacheService(CACHE_SETTINGS);
+            ExternalSourceCacheService handedCache = new ExternalSourceCacheService(CACHE_SETTINGS);
+            StorageProviderRegistry reg = registry(harness)
+        ) {
+            try {
+                ListingCacheKey key = publishWarm(aliasCache, pat, "", "", files, pm);
+                FileList untagged = GlobExpander.compact(GlobExpander.fileListOf(files, pat, pm), "s3://bucket/logs/");
+                FileList tagged = FileList.withCanonicalListingProvenance(
+                    untagged,
+                    new FileList.CanonicalListingProvenance(key, handedCache.captureListingGeneration(key))
+                );
+                SourceMetadata meta = new SimpleSourceMetadata(schema, "csv", pat);
+                AtomicLong aliasHeld = new AtomicLong();
+                AtomicLong handedHeld = new AtomicLong();
+                SplitDiscoveryContext aliasCtx = new SplitDiscoveryContext(
+                    meta,
+                    untagged,
+                    Map.of(),
+                    FFW,
+                    new PartitionMetadata(pTypes, Map.of()),
+                    List.of(),
+                    new ExternalSchema(schema)
+                ).withPagedListing(true).withLive(() -> false, cappedPageMemory(() -> Long.MAX_VALUE, aliasHeld, new AtomicInteger()));
+                SplitDiscoveryContext handedCtx = new SplitDiscoveryContext(
+                    meta,
+                    tagged,
+                    Map.of(),
+                    FFW,
+                    new PartitionMetadata(pTypes, Map.of()),
+                    List.of(),
+                    new ExternalSchema(schema)
+                ).withPagedListing(true).withLive(() -> false, cappedPageMemory(() -> Long.MAX_VALUE, handedHeld, new AtomicInteger()));
+
+                final boolean aliasUsedPaged;
+                final List<String> aliasWarnings;
+                final List<StoragePath> aliasPaths;
+                final List<Long> aliasLengths;
+                final List<Map<String, Object>> aliasPartitions;
+                SplitDiscoveryResult aliasRes = discoverAsync(
+                    cachedProvider(reg, new DatasetListingService(CACHE_SETTINGS, aliasCache, null, null, null)),
+                    aliasCtx,
+                    io
+                );
+                try {
+                    assertTrue("alias path must charge memory", aliasHeld.get() > 0L);
+                    aliasUsedPaged = aliasRes.usedPagedListing();
+                    aliasWarnings = aliasRes.warnings();
+                    aliasPaths = aliasRes.splits().stream().map(s -> ((FileSplit) s).path()).toList();
+                    aliasLengths = aliasRes.splits().stream().map(s -> ((FileSplit) s).length()).toList();
+                    aliasPartitions = aliasRes.splits().stream().map(s -> ((FileSplit) s).partitionValues()).toList();
+                } finally {
+                    closeDiscoveryResult(aliasRes);
+                }
+                assertEquals(0L, aliasHeld.get());
+
+                SplitDiscoveryResult handedRes = discoverAsync(
+                    cachedProvider(reg, new DatasetListingService(CACHE_SETTINGS, handedCache, null, null, null)),
+                    handedCtx,
+                    io
+                );
+                try {
+                    assertEquals(0, harness.listObjectPages());
+                    assertTrue("handed path must charge memory", handedHeld.get() > 0L);
+                    assertEquals(aliasUsedPaged, handedRes.usedPagedListing());
+                    assertEquals(aliasWarnings, handedRes.warnings());
+                    assertEquals(aliasPaths, handedRes.splits().stream().map(s -> ((FileSplit) s).path()).toList());
+                    assertEquals(aliasLengths, handedRes.splits().stream().map(s -> ((FileSplit) s).length()).toList());
+                    assertEquals(aliasPartitions, handedRes.splits().stream().map(s -> ((FileSplit) s).partitionValues()).toList());
+                    assertNull(handedCache.getListingIfPresent(key));
+                } finally {
+                    closeDiscoveryResult(handedRes);
+                }
+                assertEquals(0L, handedHeld.get());
+            } finally {
+                terminate(io);
+            }
+        }
+    }
+
+    /**
+     * Covers priority (complete cache > handed complete > cached prefix), multi-slice handed drain
+     * with zero cache write-back, early close, async cancellation, and breaker-tripped fallback.
+     */
+    public void testHandedCompleteListingPriorityMultiSliceCancelAndBreakerFallback() throws Exception {
+        List<StorageEntry> files = csvFiles(FileSplitProvider.SYNTHETIC_PAGE_SIZE + 5);
+        ListingWalkHarness harness = new ListingWalkHarness(files, 10);
+        AtomicInteger pageTwoCalls = new AtomicInteger();
+        harness.setOnListObjectsPageExit(prefix -> pageTwoCalls.incrementAndGet());
+        ExecutorService io = Executors.newFixedThreadPool(2);
+        try (
+            ExternalSourceCacheService cache = new ExternalSourceCacheService(CACHE_SETTINGS);
+            StorageProviderRegistry reg = registry(harness)
+        ) {
+            try {
+                DatasetListingService ls = new DatasetListingService(CACHE_SETTINGS, cache, null, null, null);
+                FileSplitProvider fsp = cachedProvider(reg, ls);
+                ListingCacheKey key = DatasetListingService.listingCacheKey(
+                    PATTERN,
+                    StoragePath.of(PATTERN),
+                    "",
+                    "",
+                    null,
+                    FFW,
+                    ListingExtents.UNBOUNDED,
+                    null
+                );
+                FileList complete = GlobExpander.compact(GlobExpander.fileListOf(files, PATTERN), "s3://bucket/logs/");
+                long gen = cache.captureListingGeneration(key);
+                FileList tagged = FileList.withCanonicalListingProvenance(complete, new FileList.CanonicalListingProvenance(key, gen));
+
+                // Priority 1: valid complete cache (5 entries) wins over handed tagged list (2 entries).
+                List<StorageEntry> five = csvFiles(5);
+                publishWarm(cache, PATTERN, "", "", five, null);
+                FileList twoTagged = FileList.withCanonicalListingProvenance(
+                    GlobExpander.compact(GlobExpander.fileListOf(csvFiles(2), PATTERN), "s3://bucket/logs/"),
+                    new FileList.CanonicalListingProvenance(key, cache.captureListingGeneration(key))
+                );
+                SplitDiscoveryResult cacheWon = discoverAsync(fsp, handedPagedCtx(twoTagged, FFW), io);
+                try {
+                    assertEquals(5, cacheWon.splits().size());
+                    assertEquals(0, pageTwoCalls.get());
+                } finally {
+                    closeDiscoveryResult(cacheWon);
+                }
+
+                // Priority 2: eligible handed complete (5 entries) wins over cached durable prefix (2 entries).
+                clearAndAssertAbsent(cache, key);
+                long pfxGen = cache.captureListingGeneration(key);
+                assertTrue(cache.publishPrefixListingIfLonger(key, csvFiles(2), "tok-1", 2L, pfxGen) >= 0L);
+                assertNotNull(cache.getPrefixListingIfPresent(key));
+                FileList fiveTagged = FileList.withCanonicalListingProvenance(
+                    GlobExpander.compact(GlobExpander.fileListOf(five, PATTERN), "s3://bucket/logs/"),
+                    new FileList.CanonicalListingProvenance(key, pfxGen)
+                );
+                SplitDiscoveryResult handedWon = discoverAsync(fsp, handedPagedCtx(fiveTagged, FFW), io);
+                try {
+                    assertEquals(5, handedWon.splits().size());
+                    assertNull("handed complete must skip prefix tail", handedWon.resume());
+                    assertEquals(0, pageTwoCalls.get());
+                } finally {
+                    closeDiscoveryResult(handedWon);
+                }
+
+                // Multi-slice handed full drain with zero write-back and zero leaked bytes.
+                clearAndAssertAbsent(cache, key);
+                FileList freshTagged = FileList.withCanonicalListingProvenance(
+                    complete,
+                    new FileList.CanonicalListingProvenance(key, cache.captureListingGeneration(key))
+                );
+                AtomicLong drainHeld = new AtomicLong();
+                SplitDiscoveryContext drainCtx = handedPagedCtx(freshTagged, FFW).withLive(
+                    () -> false,
+                    cappedPageMemory(() -> Long.MAX_VALUE, drainHeld, new AtomicInteger())
+                );
+                int totalSplits = 0;
+                ListingResume resume = null;
+                try {
+                    do {
+                        SplitDiscoveryResult slice = discoverAsync(fsp, resume == null ? drainCtx : drainCtx.withResume(resume), io);
+                        try {
+                            totalSplits += slice.splits().size();
+                            resume = slice.resume();
+                        } finally {
+                            Releasables.close(slice.planningReservation());
+                        }
+                    } while (resume != null);
+                } finally {
+                    if (resume != null) {
+                        Releasables.close(resume.fanOut());
+                    }
+                }
+                assertEquals(files.size(), totalSplits);
+                assertEquals(0, pageTwoCalls.get());
+                assertEquals(0L, drainHeld.get());
+                assertNull(cache.getListingIfPresent(key));
+                assertNull(cache.getPrefixListingIfPresent(key));
+
+                // Multi-slice early close releases all leased bytes.
+                AtomicLong earlyHeld = new AtomicLong();
+                SplitDiscoveryContext earlyCtx = handedPagedCtx(freshTagged, FFW).withLive(
+                    () -> false,
+                    cappedPageMemory(() -> Long.MAX_VALUE, earlyHeld, new AtomicInteger())
+                );
+                SplitDiscoveryResult page1 = discoverAsync(fsp, earlyCtx, io);
+                try {
+                    assertNotNull(page1.resume());
+                } finally {
+                    closeDiscoveryResult(page1);
+                }
+                assertEquals(0L, earlyHeld.get());
+
+                // Async cancellation armed on the first successful reservePage exercises real pager.close() cleanup.
+                clearAndAssertAbsent(cache, key);
+                AtomicLong cancelHeld = new AtomicLong();
+                AtomicLong cancelPeak = new AtomicLong();
+                AtomicBoolean cancelFlag = new AtomicBoolean();
+                AtomicBoolean cancelArmed = new AtomicBoolean();
+                FileList cancelTagged = FileList.withCanonicalListingProvenance(
+                    complete,
+                    new FileList.CanonicalListingProvenance(key, cache.captureListingGeneration(key))
+                );
+                PlanningMemory cancelBase = cappedPageMemory(() -> Long.MAX_VALUE, cancelHeld, new AtomicInteger());
+                PlanningMemory cancelOnReserve = new PlanningMemory() {
+                    @Override
+                    public void reserve(long bytes) {
+                        cancelBase.reserve(bytes);
+                    }
+
+                    @Override
+                    public Releasable reservePage(long bytes) {
+                        Releasable lease = cancelBase.reservePage(bytes);
+                        cancelPeak.accumulateAndGet(cancelHeld.get(), Math::max);
+                        if (cancelArmed.compareAndSet(false, true)) {
+                            cancelFlag.set(true);
+                        }
+                        return lease;
+                    }
+                };
+                SplitDiscoveryContext cancelCtx = handedPagedCtx(cancelTagged, FFW).withLive(cancelFlag::get, cancelOnReserve);
+                expectThrows(TaskCancelledException.class, () -> discoverAsync(fsp, cancelCtx, io));
+                assertTrue("cancel must arm after snapshot lease acquired", cancelPeak.get() >= complete.planningBytes());
+                assertEquals(0L, cancelHeld.get());
+
+                // Breaker-tripped fallback on snapshotBytes falls back cleanly to live listObjectsPage.
+                clearAndAssertAbsent(cache, key);
+                FileList tightTagged = FileList.withCanonicalListingProvenance(
+                    complete,
+                    new FileList.CanonicalListingProvenance(key, cache.captureListingGeneration(key))
+                );
+                AtomicLong tightHeld = new AtomicLong();
+                AtomicLong tightPeak = new AtomicLong();
+                int pagesBeforeFallback = pageTwoCalls.get();
+                long cap = Math.max(1L, complete.planningBytes() - 1);
+                PlanningMemory tightBase = cappedPageMemory(() -> cap, tightHeld, new AtomicInteger());
+                PlanningMemory tightMemory = new PlanningMemory() {
+                    @Override
+                    public void reserve(long bytes) {
+                        tightBase.reserve(bytes);
+                    }
+
+                    @Override
+                    public Releasable reservePage(long bytes) {
+                        Releasable lease = tightBase.reservePage(bytes);
+                        tightPeak.accumulateAndGet(tightHeld.get(), Math::max);
+                        return lease;
+                    }
+                };
+                SplitDiscoveryContext tightCtx = handedPagedCtx(tightTagged, FFW).withLive(() -> false, tightMemory);
+                SplitDiscoveryResult liveFallback = discoverAsync(fsp, tightCtx, io);
+                try {
+                    assertTrue("tight breaker must fall back to live paging", pageTwoCalls.get() > pagesBeforeFallback);
+                    assertTrue("peak held bytes must stay within cap", tightPeak.get() <= cap);
+                } finally {
+                    closeDiscoveryResult(liveFallback);
+                }
+                assertEquals(0L, tightHeld.get());
+            } finally {
+                terminate(io);
+            }
+        }
+    }
+
+    /**
+     * When a handed complete listing references an object that disappeared, {@code RELIST_EAGER}
+     * invalidates and retries once against the live store without looping.
+     */
+    public void testHandedCompleteListingStaleObjectRelistsOnce() throws Exception {
+        long fileBytes = 2L * 1024 * 1024;
+        List<StorageEntry> staleEntries = List.of(
+            new StorageEntry(StoragePath.of("s3://bucket/logs/a.csv"), fileBytes, Instant.EPOCH),
+            new StorageEntry(StoragePath.of("s3://bucket/logs/b.csv"), fileBytes, Instant.EPOCH)
+        );
+        List<StorageEntry> liveEntries = List.of(
+            new StorageEntry(StoragePath.of("s3://bucket/logs/a.csv"), fileBytes, Instant.EPOCH),
+            new StorageEntry(StoragePath.of("s3://bucket/logs/c.csv"), fileBytes, Instant.EPOCH)
+        );
+        ListingWalkHarness harness = new ListingWalkHarness(liveEntries, 10);
+        harness.setOnNewStream(path -> {
+            if ("b.csv".equals(path.objectName())) {
+                throw new ExternalClientException(ExternalClientException.Condition.OBJECT_NOT_FOUND, path, "", "");
+            }
+            return new ByteArrayInputStream("id,v\n1,ok\n".getBytes(StandardCharsets.UTF_8));
+        });
+        ExecutorService io = Executors.newFixedThreadPool(2);
+        try (
+            ExternalSourceCacheService cache = new ExternalSourceCacheService(CACHE_SETTINGS);
+            StorageProviderRegistry reg = registry(harness)
+        ) {
+            try {
+                DatasetListingService ls = new DatasetListingService(CACHE_SETTINGS, cache, null, null, null);
+                Map<String, Object> cfg = Map.of("schema_resolution", "first_file_wins", "mode", "plain");
+                ListingCacheKey key = DatasetListingService.listingCacheKey(
+                    PATTERN,
+                    StoragePath.of(PATTERN),
+                    "",
+                    "",
+                    null,
+                    cfg,
+                    ListingExtents.UNBOUNDED,
+                    null
+                );
+                FileList staleTagged = FileList.withCanonicalListingProvenance(
+                    GlobExpander.fileListOf(staleEntries, PATTERN),
+                    new FileList.CanonicalListingProvenance(key, cache.captureListingGeneration(key))
+                );
+                FileSplitProvider fsp = warmProvider(reg, ls, csvFormats(), 512L * 1024);
+                SplitDiscoveryResult result = discoverAsync(fsp, handedPagedCtx(staleTagged, cfg), io);
+                try {
+                    assertEquals("stale handed shortcut must relist live store once", 1, harness.listObjectsRequests());
+                    List<String> names = result.splits().stream().map(s -> ((FileSplit) s).path().objectName()).distinct().toList();
+                    assertEquals(List.of("a.csv", "c.csv"), names);
+                } finally {
+                    closeDiscoveryResult(result);
+                }
+            } finally {
+                terminate(io);
+            }
+        }
+    }
+
+    private static SplitDiscoveryContext handedPagedCtx(FileList fileList, Map<String, Object> config) {
+        return new SplitDiscoveryContext(metadata(), fileList, config, PartitionMetadata.EMPTY, List.of()).withPagedListing(true);
+    }
+
+    private static void clearAndAssertAbsent(ExternalSourceCacheService cache, ListingCacheKey key) {
+        cache.clearAll();
+        assertNull(cache.getListingIfPresent(key));
+        assertNull(cache.getPrefixListingIfPresent(key));
+    }
+
+    private static void closeDiscoveryResult(SplitDiscoveryResult result) {
+        Releasables.close(result.resume() == null ? null : result.resume().fanOut(), result.planningReservation());
     }
 
     public void testNonDurableContinuationMultiPageAndTokenRejection() throws Exception {

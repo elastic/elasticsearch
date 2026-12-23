@@ -204,8 +204,9 @@ final class EscfArrayColumn extends EscfColumn {
             }
             return;
         }
-        PresentDocIterator present = presentDocs();
-        for (int d = present.nextDoc(); d != DocIdSetIterator.NO_MORE_DOCS; d = present.nextDoc()) {
+        final EscfColumnCursor rows = cursor();
+        while (rows.nextPresent()) {
+            final int d = rows.row();
             sizes[d] += elementsSizeInBytes(childKind, offs[base + d], offs[base + d + 1]);
         }
     }
@@ -221,8 +222,9 @@ final class EscfArrayColumn extends EscfColumn {
             }
             return;
         }
-        PresentDocIterator present = presentDocs();
-        for (int d = present.nextDoc(); d != DocIdSetIterator.NO_MORE_DOCS; d = present.nextDoc()) {
+        final EscfColumnCursor rows = cursor();
+        while (rows.nextPresent()) {
+            final int d = rows.row();
             sizes[d] += meteredElements(childKind, offs[base + d], offs[base + d + 1], model);
         }
     }

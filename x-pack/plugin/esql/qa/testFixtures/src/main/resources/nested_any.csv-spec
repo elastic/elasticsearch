@@ -642,6 +642,67 @@ a
 d
 ;
 
+matchOnATextChildThroughARenamedCollection
+required_capability: fn_nested_any_full_text
+required_capability: nested_collection_reference
+
+FROM nested_notes
+| RENAME items AS i
+| WHERE NESTED_ANY(i, MATCH(i.note, "hello"))
+| KEEP id
+| SORT id
+;
+
+id:keyword
+a
+b
+;
+
+matchPhraseOnATextChildThroughACopiedCollection
+required_capability: fn_nested_any_full_text
+required_capability: nested_collection_reference
+
+FROM nested_notes
+| EVAL i = items
+| WHERE NESTED_ANY(i, MATCH_PHRASE(i.note, "hello world"))
+| KEEP id
+| SORT id
+;
+
+id:keyword
+a
+;
+
+matchOperatorOnATextChildThroughARenamedCollection
+required_capability: fn_nested_any_full_text
+required_capability: nested_collection_reference
+
+FROM nested_notes
+| RENAME items AS i
+| WHERE NESTED_ANY(i, i.note : "hello" AND i.tag == "x1")
+| KEEP id
+| SORT id
+;
+
+id:keyword
+a
+;
+
+comparisonThroughACollectionCopiedUnderTheNameOfAField
+required_capability: nested_collection_reference
+
+FROM nested_notes
+| EVAL rank = items
+| WHERE NESTED_ANY(rank, rank.tag == "x1" AND rank.qty > 0)
+| KEEP id
+| SORT id
+;
+
+id:keyword
+a
+d
+;
+
 notMatchOnAChildKeepsTheParentsWithAnotherChild
 required_capability: fn_nested_any_full_text
 
@@ -849,4 +910,201 @@ FROM nested_orders
 id:keyword
 1
 3
+;
+
+anyAfterKeepingTheAlias
+required_capability: fn_nested_any
+required_capability: nested_collection_column
+required_capability: nested_collection_reference
+
+FROM nested_orders
+| EVAL o = items
+| KEEP id, o
+| WHERE NESTED_ANY(o, o.qty > 1)
+| KEEP id
+| SORT id
+;
+
+id:keyword
+1
+3
+;
+
+anyReadsACollectionAliasTheSameEvalDefinesBefore
+required_capability: fn_nested_any
+required_capability: nested_collection_column
+required_capability: nested_collection_reference
+
+FROM nested_orders
+| EVAL o = items, hit = NESTED_ANY(o, o.qty > 1)
+| KEEP id, hit
+| SORT id
+;
+
+id:keyword | hit:boolean
+1          | true
+2          | false
+3          | true
+;
+
+anyReadsACollectionRestoredToItsMappedName
+required_capability: fn_nested_any
+required_capability: nested_collection_column
+required_capability: nested_collection_reference
+
+FROM nested_orders
+| RENAME items AS saved
+| EVAL items = saved, hit = NESTED_ANY(items.qty > 1)
+| KEEP id, hit
+| SORT id
+;
+
+id:keyword | hit:boolean
+1          | true
+2          | false
+3          | true
+;
+
+anyReadsTheExactAliasOfTheSameEvalNotTheOneThatIsAPrefixOfIt
+required_capability: fn_nested_any
+required_capability: nested_collection_column
+required_capability: nested_collection_reference
+
+FROM nested_orders
+| EVAL a = items, a.b = events, hit = NESTED_ANY(a.b, true)
+| KEEP id, hit
+| SORT id
+;
+
+id:keyword | hit:boolean
+1          | true
+2          | false
+3          | true
+;
+
+anyReadsTheMemberOfTheCollectionAndTheOrdinaryColumnOfTheParentNameKeepsItsValue
+required_capability: fn_nested_any
+required_capability: nested_collection_column
+required_capability: nested_collection_reference
+
+FROM nested_orders
+| EVAL items.qty = 100
+| WHERE NESTED_ANY(items, items.sku == "b" AND items.qty > 1)
+| KEEP id, items.qty
+;
+
+id:keyword | items.qty:integer
+1          | 100
+;
+
+anyReadsTheMemberOfTheCollectionNotAnOrdinaryColumnOfTheParentName
+required_capability: fn_nested_any
+required_capability: nested_collection_column
+required_capability: nested_collection_reference
+
+FROM nested_orders
+| EVAL items.qty = 100
+| WHERE NESTED_ANY(items, items.sku == "a" AND items.qty > 1)
+| KEEP id
+;
+
+id:keyword
+;
+
+anyReadsTheMemberOfTheNamedCollectionAndTheOrdinaryColumnKeepsItsValue
+required_capability: fn_nested_any
+required_capability: nested_collection_column
+required_capability: nested_collection_reference
+
+FROM nested_orders
+| EVAL o = items
+| EVAL o.qty = 100
+| WHERE NESTED_ANY(o, o.sku == "b" AND o.qty > 1)
+| KEEP id, o.qty
+;
+
+id:keyword | o.qty:integer
+1          | 100
+;
+
+anyReadsTheMemberOfTheNamedCollectionNotAnOrdinaryColumnOfTheAliasName
+required_capability: fn_nested_any
+required_capability: nested_collection_column
+required_capability: nested_collection_reference
+
+FROM nested_orders
+| EVAL o = items
+| EVAL o.qty = 100
+| WHERE NESTED_ANY(o, o.sku == "a" AND o.qty > 1)
+| KEEP id
+;
+
+id:keyword
+;
+
+anyThroughARename
+required_capability: fn_nested_any
+required_capability: nested_collection_column
+required_capability: nested_collection_reference
+
+FROM nested_orders
+| RENAME items AS i
+| WHERE NESTED_ANY(i, i.qty > 1)
+| KEEP id
+| SORT id
+;
+
+id:keyword
+1
+3
+;
+
+anyThroughAnAlias
+required_capability: fn_nested_any
+required_capability: nested_collection_column
+required_capability: nested_collection_reference
+
+FROM nested_orders
+| EVAL o = items
+| WHERE NESTED_ANY(o, o.qty > 1)
+| KEEP id
+| SORT id
+;
+
+id:keyword
+1
+3
+;
+
+anyWithoutACollectionArgumentReadsTheMemberNotTheOrdinaryColumn
+required_capability: fn_nested_any
+required_capability: nested_collection_column
+required_capability: nested_collection_reference
+
+FROM nested_orders
+| EVAL items.qty = 100
+| WHERE NESTED_ANY(items.sku == "a" AND items.qty > 1)
+| KEEP id
+;
+
+id:keyword
+;
+
+evalOfAnyReadsTheMemberOfTheNamedCollectionNotAnOrdinaryColumn
+required_capability: fn_nested_any
+required_capability: nested_collection_column
+required_capability: nested_collection_reference
+
+FROM nested_orders
+| EVAL o = items
+| EVAL o.qty = 100
+| EVAL a = NESTED_ANY(o, o.sku == "a" AND o.qty > 1), b = NESTED_ANY(o, o.sku == "b" AND o.qty > 1)
+| KEEP id, a, b
+| SORT id
+;
+
+id:keyword | a:boolean | b:boolean
+1          | false     | true
+2          | false     | false
+3          | false     | false
 ;

@@ -4310,7 +4310,11 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
                         wiredPaths.add(((FileSplit) s).path().toString());
                         continue;
                     }
-                    if (wiredQueue.needsRefill() == false) {
+                    ExternalSliceQueue.ListingState state = wiredQueue.listingState();
+                    if (state.remaining() > 0) {
+                        continue;
+                    }
+                    if (state.needsRefill() == false) {
                         break;
                     }
                     PlainActionFuture<Void> refill = new PlainActionFuture<>();
@@ -4357,7 +4361,11 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
                         reducingPaths.add(((FileSplit) s).path().toString());
                         continue;
                     }
-                    if (reducingQueue.needsRefill() == false) {
+                    ExternalSliceQueue.ListingState state = reducingQueue.listingState();
+                    if (state.remaining() > 0) {
+                        continue;
+                    }
+                    if (state.needsRefill() == false) {
                         break;
                     }
                     PlainActionFuture<Void> refill = new PlainActionFuture<>();
@@ -4372,6 +4380,182 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
             assertEquals(files.stream().map(e -> e.path().toString()).toList(), reducingPaths);
         } finally {
             terminate(io);
+        }
+    }
+
+    public void testMultiPagePrefixAtomicListingStateSurvivesMidPollAppend() throws Exception {
+        int cachedPage2Count = 200;
+        int prefixCount = FileSplitProvider.SYNTHETIC_PAGE_SIZE + cachedPage2Count;
+        int liveCount = 900;
+        List<StorageEntry> files = csvFiles(prefixCount + liveCount);
+        files.sort(Comparator.comparing(e -> e.path().toString()));
+        ListingWalkHarness harness = new ListingWalkHarness(files, liveCount);
+        Settings largeCacheSettings = Settings.builder()
+            .put("esql.external.cache.enabled", true)
+            .put("esql.external.cache.size", "32mb")
+            .put("esql.external.cache.listing.ttl", "5m")
+            .build();
+        ExecutorService io = Executors.newFixedThreadPool(2);
+        CountDownLatch cachedPage2Started = new CountDownLatch(1);
+        CountDownLatch allowCachedPage2Append = new CountDownLatch(1);
+        CountDownLatch cachedPage2Appended = new CountDownLatch(1);
+        AtomicInteger gatedRefillSplitCount = new AtomicInteger();
+        AtomicReference<Exception> gatedRefillFailure = new AtomicReference<>();
+        try (
+            ExternalSourceCacheService cache = new ExternalSourceCacheService(largeCacheSettings);
+            StorageProviderRegistry reg = registry(harness)
+        ) {
+            try {
+                FileSourceFactory factory = wiredFactory(reg, cache, largeCacheSettings);
+                FileSplitProvider fsp = (FileSplitProvider) factory.splitProvider();
+                ListingCacheKey key = defaultPrefixKey();
+                long gen = cache.captureListingGeneration(key);
+                assertTrue(
+                    cache.publishPrefixListingIfLonger(
+                        key,
+                        files.subList(0, prefixCount),
+                        Integer.toString(prefixCount),
+                        prefixCount,
+                        gen
+                    ) > 0
+                );
+                long snapshotBytes = cache.getPrefixListingIfPresent(key).estimatedBytes();
+                long livePageBytes = (long) liveCount * (FileList.LISTING_BYTES_PER_ENTRY + Phase2Reservation.SHELL_BYTES);
+                long capBytes = snapshotBytes + 100L * (FileList.LISTING_BYTES_PER_ENTRY + Phase2Reservation.SHELL_BYTES);
+                assertTrue("cap must fit a live tail page alone", livePageBytes <= capBytes);
+                assertTrue("cap must reject live tail page while snapshot stays pinned", snapshotBytes + livePageBytes > capBytes);
+
+                AtomicLong held = new AtomicLong();
+                SplitDiscoveryContext ctx = reducingPagedContext(PATTERN).withLive(
+                    () -> false,
+                    cappedPageMemory(() -> capBytes, held, new AtomicInteger())
+                );
+                SplitDiscoveryResult r1 = fsp.discoverSplits(ctx);
+                assertEquals(0, harness.listObjectPages());
+                assertNotNull(r1.resume());
+                ExternalSliceQueue queue = new ExternalSliceQueue(
+                    r1.splits(),
+                    new ListingContinuation(ctx, r1.resume(), null, r1.planningReservation()),
+                    1,
+                    0
+                );
+                AtomicInteger refillCalls = new AtomicInteger();
+                queue.setRefill((cont, cancelled, listener) -> {
+                    boolean gateThisAppend = refillCalls.incrementAndGet() == 1;
+                    fsp.listListingPageAsync(
+                        cont.refillContext(cancelled, cont.seed().listingMemory()),
+                        FileSplitProvider.CUMULATIVE_DISCOVERED_CAP,
+                        io,
+                        null,
+                        null,
+                        ActionListener.wrap(listed -> {
+                            try {
+                                io.execute(() -> {
+                                    SplitDiscoveryResult planned;
+                                    try {
+                                        planned = fsp.planListedPage(cont.refillContext(cancelled, cont.seed().listingMemory()), listed);
+                                    } catch (Exception e) {
+                                        Releasables.close(listed.listingReservation());
+                                        if (gateThisAppend) {
+                                            gatedRefillFailure.compareAndSet(null, e);
+                                            cachedPage2Started.countDown();
+                                            cachedPage2Appended.countDown();
+                                        }
+                                        listener.onFailure(e);
+                                        return;
+                                    }
+                                    if (gateThisAppend) {
+                                        gatedRefillSplitCount.set(planned.splits().size());
+                                        cachedPage2Started.countDown();
+                                        try {
+                                            if (allowCachedPage2Append.await(10, TimeUnit.SECONDS) == false) {
+                                                IllegalStateException timeout = new IllegalStateException(
+                                                    "gate to release cached refill append never opened"
+                                                );
+                                                Releasables.close(planned.planningReservation());
+                                                gatedRefillFailure.compareAndSet(null, timeout);
+                                                listener.onFailure(timeout);
+                                                return;
+                                            }
+                                            listener.onResponse(planned);
+                                        } catch (InterruptedException e) {
+                                            Thread.currentThread().interrupt();
+                                            Releasables.close(planned.planningReservation());
+                                            gatedRefillFailure.compareAndSet(null, e);
+                                            listener.onFailure(e);
+                                        } finally {
+                                            cachedPage2Appended.countDown();
+                                        }
+                                    } else {
+                                        listener.onResponse(planned);
+                                    }
+                                });
+                            } catch (Exception submitEx) {
+                                Releasables.close(listed.listingReservation());
+                                if (gateThisAppend) {
+                                    gatedRefillFailure.compareAndSet(null, submitEx);
+                                    cachedPage2Started.countDown();
+                                    cachedPage2Appended.countDown();
+                                }
+                                listener.onFailure(submitEx);
+                            }
+                        }, e -> {
+                            if (gateThisAppend) {
+                                gatedRefillFailure.compareAndSet(null, e);
+                                cachedPage2Started.countDown();
+                                cachedPage2Appended.countDown();
+                            }
+                            listener.onFailure(e);
+                        })
+                    );
+                });
+                List<String> paths = new ArrayList<>();
+                boolean verifiedMidPollAppend = false;
+                try {
+                    while (true) {
+                        ExternalSplit s = queue.nextSplit();
+                        if (s != null) {
+                            paths.add(((FileSplit) s).path().toString());
+                            continue;
+                        }
+                        if (verifiedMidPollAppend == false) {
+                            // Force the first cached refill append strictly between nextSplit() == null and the EOF check.
+                            assertTrue("low-water refill for cached slice never started", cachedPage2Started.await(10, TimeUnit.SECONDS));
+                            allowCachedPage2Append.countDown();
+                            assertTrue("cached slice append never delivered", cachedPage2Appended.await(10, TimeUnit.SECONDS));
+                            assertNull("gated cached refill must succeed before EOF check", gatedRefillFailure.get());
+                            int appendedCount = gatedRefillSplitCount.get();
+                            assertTrue("gated cached refill must append splits", appendedCount > 0);
+                            assertEquals("gated refill must stay cached with 0 live LISTs", 0, harness.listObjectPages());
+                            assertFalse("separate needsRefill() must be false while splits sit in pending", queue.needsRefill());
+                            ExternalSliceQueue.ListingState midState = queue.listingState();
+                            assertEquals("gated cached splits must sit in pending", appendedCount, midState.remaining());
+                            assertFalse(midState.needsRefill());
+                            verifiedMidPollAppend = true;
+                        }
+                        ExternalSliceQueue.ListingState state = queue.listingState();
+                        if (state.remaining() > 0) {
+                            continue;
+                        }
+                        if (state.needsRefill() == false) {
+                            break;
+                        }
+                        PlainActionFuture<Void> refill = new PlainActionFuture<>();
+                        queue.refill(() -> false).addListener(refill);
+                        refill.actionGet(10, TimeUnit.SECONDS);
+                    }
+                } finally {
+                    allowCachedPage2Append.countDown();
+                    queue.close();
+                }
+                assertTrue("mid-poll append boundary must have been exercised", verifiedMidPollAppend);
+                assertEquals("must issue exactly 1 live tail LIST after cached prefix", 1, harness.listObjectPages());
+                assertEquals(0L, held.get());
+                assertEquals(files.stream().map(e -> e.path().toString()).toList(), paths);
+            } finally {
+                allowCachedPage2Append.countDown();
+                terminate(io);
+            }
         }
     }
 
@@ -10964,5 +11148,25 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
             List.of(kept, partRejected),
             walkFiltered.validationEntries()
         );
+    }
+
+    public void testNonDurableContinuationMultiPageAndTokenRejection() throws Exception {
+        // Exercises the generic non-durable continuation contract (supportsDurableContinuation=false):
+        // multi-page walk covers every entry without prefix caching, and a canned continuation-token
+        // rejection propagates cleanly on page 2. Real GCS provider coverage lives in GcsStorageProviderTests.
+        withFaultEnv(env -> {
+            env.harness().setSupportsDurableContinuation(false);
+            ListingCacheKey key = defaultPrefixKey();
+
+            assertWalksAllUnique(env.fsp(), env.ctx(), 6);
+            assertEquals(3, env.harness().listObjectPages());
+            assertNull(env.cache().getPrefixListingIfPresent(key));
+
+            SplitDiscoveryResult p1 = env.fsp().discoverSplits(env.ctx());
+            assertNotNull(p1.resume());
+            env.nextIo().set(invalidToken("Provider rejected continuation token"));
+            expectThrows(RuntimeException.class, () -> env.fsp().discoverSplits(env.ctx().withResume(p1.resume())));
+            assertNull(env.cache().getPrefixListingIfPresent(key));
+        });
     }
 }

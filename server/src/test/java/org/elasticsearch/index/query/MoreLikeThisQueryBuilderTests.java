@@ -19,6 +19,7 @@ import org.apache.lucene.search.BooleanClause;
 import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.Query;
 import org.elasticsearch.ElasticsearchException;
+import org.elasticsearch.ElasticsearchParseException;
 import org.elasticsearch.action.termvectors.MultiTermVectorsItemResponse;
 import org.elasticsearch.action.termvectors.MultiTermVectorsRequest;
 import org.elasticsearch.action.termvectors.MultiTermVectorsResponse;
@@ -393,6 +394,15 @@ public class MoreLikeThisQueryBuilderTests extends AbstractQueryTestCase<MoreLik
         XContentParser parser = createParser(JsonXContent.jsonXContent, json);
         Item newItem = Item.parse(parser, new Item());
         assertEquals(expectedItem, newItem);
+    }
+
+    public void testItemWithNullPerFieldAnalyzerIsRejected() throws IOException {
+        String json = """
+            {"_index": "index", "_id": "1", "per_field_analyzer": {"field": null}}""";
+        try (XContentParser parser = createParser(JsonXContent.jsonXContent, json)) {
+            ElasticsearchParseException e = expectThrows(ElasticsearchParseException.class, () -> Item.parse(parser, new Item()));
+            assertThat(e.getMessage(), containsString("expecting the analyzer at [field] to be a String, but found [null] instead"));
+        }
     }
 
     public void testNonExistingAnalyzer() throws IOException {

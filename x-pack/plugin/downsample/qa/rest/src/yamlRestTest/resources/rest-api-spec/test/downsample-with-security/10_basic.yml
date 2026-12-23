@@ -432,7 +432,6 @@ setup:
 ---
 "Downsample is rejected when the user has more privileges on the target than on the source":
   - requires:
-      cluster_features: ["downsample.target_index_checks"]
       test_runner_features: [ headers ]
       reason: "the privileges on the target index are checked against those on the source index"
 
@@ -497,7 +496,6 @@ setup:
 ---
 "Downsample is rejected when the target is the name of a system index":
   - requires:
-      cluster_features: ["downsample.target_index_checks"]
       test_runner_features: [ headers, allowed_warnings_regex ]
       reason: "the names of system indices are rejected as the target index"
 
@@ -525,7 +523,6 @@ setup:
 ---
 "Downsample a backing index is allowed when the user has the same privileges on the data stream and on the target":
   - requires:
-      cluster_features: ["downsample.target_index_checks"]
       test_runner_features: [ headers, allowed_warnings_regex ]
       reason: "the privileges on the source backing index are inherited from its data stream"
 

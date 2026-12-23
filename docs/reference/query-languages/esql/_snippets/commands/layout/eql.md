@@ -37,10 +37,15 @@ mapped event field becomes a typed column. The command reads `keyword`, `text`, 
 type, such as `date_nanos`, `unsigned_long`, a counter metric or a spatial type, is an `unsupported` column, `null`
 in every row, even where `FROM` can read it. So is a field whose types in the target indices {{esql}} treats as
 different, such as `long` and `keyword`, or `date` and `date_nanos`. A field that an event does not contain is
-`null` in that row.
+`null` in that row. A multivalued field is a multivalued column, without `null` elements, as with `FROM`.
+
+The EQL query is always evaluated in UTC, as `_eql/search` evaluates it.
+[`SET time_zone`](/reference/query-languages/esql/directives/set.md) applies only to the {{esql}} commands after
+the `EQL` command.
 
 The EQL search runs with the privileges of the user who runs the query, so it needs the same `read` privilege
-on the target indices as an [EQL search](/reference/query-languages/eql.md). The rows follow the order of the EQL
+on the target indices as an [EQL search](/reference/query-languages/eql.md). Document- and field-level security
+apply to the EQL search, including to `METADATA _source`. The rows follow the order of the EQL
 response; to rely on an order, add a [`SORT`](/reference/query-languages/esql/commands/sort.md).
 
 For **event queries**, the command returns one row per matching event.
@@ -235,6 +240,19 @@ number that is not a whole number in the option's range is rejected when the que
 `max_samples_per_key`
 :   For `sample` queries, the maximum number of samples returned per set of join-key values. Defaults to `1`.
     Must be at least `1`.
+
+The other `_eql/search` parameters have no `WITH` option, because the {{esql}} query decides them:
+
+| `_eql/search` parameter | With the `EQL` command |
+| --- | --- |
+| `filter` | The {{esql}} request `filter` (see [Limitations](#limitations)). |
+| `fields` | The columns the rest of the query uses. |
+| `runtime_mappings` | Not supported. Compute derived columns after the command with `EVAL`. |
+| `allow_partial_search_results` | The {{esql}} `allow_partial_results` setting (see [Partial results](#partial-results)). |
+| `project_routing` | The {{esql}} query's project routing (see [Cross-project search](#cross-project-search)). |
+| `wait_for_completion_timeout`, `keep_alive`, `keep_on_completion` | The {{esql}} [async query](/reference/query-languages/esql/esql-rest.md#esql-rest-async-query) parameters. |
+| `allow_no_indices`, `expand_wildcards`, `ignore_unavailable` | The index options {{esql}} resolves the pattern with, the same as `FROM`. |
+| `ccs_minimize_roundtrips` | Always `false`, so the response can report each cluster's status under `_clusters`. |
 
 ## Composition
 

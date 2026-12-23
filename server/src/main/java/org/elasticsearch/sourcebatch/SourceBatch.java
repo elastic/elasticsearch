@@ -20,7 +20,7 @@ import org.elasticsearch.plugins.internal.MeteringModel;
  * <p>Rows are read front to back through a {@link #rowCursor()}.
  *
  * <p>Batches are {@link Releasable}; callers that own the batch must close it exactly once when done.
- * Slices produced by {@link #slice(int, int)} do not own the underlying buffers and their
+ * Slices produced by a {@link #slicer()} do not own the underlying buffers and their
  * {@link #close()} is a no-op.
  */
 public interface SourceBatch extends Releasable, Accountable {
@@ -68,13 +68,11 @@ public interface SourceBatch extends Releasable, Accountable {
     }
 
     /**
-     * Returns a view of this batch covering rows {@code [from, to)}.
+     * Returns a {@link Slicer} that cuts consecutive windows off this batch, front to back.
      *
-     * <p>The returned batch does not own the underlying buffers; closing it is a no-op.
-     *
-     * @throws IndexOutOfBoundsException if the range is invalid.
+     * <p>The windows do not own the underlying buffers; closing one is a no-op.
      */
-    SourceBatch slice(int from, int to);
+    Slicer<SourceBatch> slicer();
 
     /**
      * Estimates the bytes this batch contributes to the Lucene indexing buffer.

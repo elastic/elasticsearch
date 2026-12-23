@@ -1,0 +1,22 @@
+# Builds Elasticsearch tarballs on demand for ES Perf benchmarking and publishes them to the
+# ES Perf bucket. Triggered by ES Perf pipelines at the commit to build. See
+# .buildkite/scripts/perf-artifacts/README.md for the trigger contract.
+env:
+  PERF_ARTIFACTS_BUCKET: es-perf-es-build-eu-west-1
+  PERF_ARTIFACTS_REGION: eu-west-1
+  # Vault AWS secrets engine role with write access to the elasticsearch/ prefix of the bucket.
+  # TODO: set once provisioned (https://github.com/elastic/elasticsearch-team/issues/5993).
+  PERF_ARTIFACTS_VAULT_AWS_PATH: ""
+steps:
+  - label: ":pipeline: Resolve perf artifacts"
+    command: .buildkite/scripts/perf-artifacts/generate-steps.sh
+    retry:
+      automatic:
+        # Infra failures (GitHub/ml-cpp lookups); see .buildkite/scripts/perf-artifacts/common.sh
+        - exit_status: 10
+          limit: 2
+    agents:
+      provider: gcp
+      image: family/elasticsearch-ubuntu-2404
+      machineType: n4-standard-2
+      diskType: hyperdisk-balanced

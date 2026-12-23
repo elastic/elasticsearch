@@ -81,16 +81,13 @@ interface PlainSkipKind {
         /** Whether the values taken so far are in ascending order. */
         boolean ascending();
 
-        /** Appends the region to {@code skipIndex} and returns where it went, or null if there is no region. */
-        StringColumnMetadata.Plain.Skipper finish(IndexOutput skipIndex) throws IOException;
-
         /**
-         * Like {@link #finish(IndexOutput)}, for a caller that knows once every slot has arrived whether a search can bisect
-         * the column, so that its order serves it. A kind that records a region either way ignores it.
+         * Appends the region to {@code skipIndex} and returns where it went, or null if there is no region.
+         *
+         * @param searchBisects whether a search can bisect the column, so that its order serves it; the caller knows once
+         *                      every slot has arrived. A kind that records a region either way ignores it.
          */
-        default StringColumnMetadata.Plain.Skipper finish(IndexOutput skipIndex, boolean searchBisects) throws IOException {
-            return finish(skipIndex);
-        }
+        StringColumnMetadata.Plain.Skipper finish(IndexOutput skipIndex, boolean searchBisects) throws IOException;
     }
 
     /** Reads a region. An instance follows one query and is not shared. */

@@ -192,7 +192,7 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
         Summary summary
     ) implements StringColumnMetadata {
 
-        /** Most regions a column holds: one of each kind, so a count above it is corrupt. */
+        /** Most regions a column holds: headroom over the three plain kinds, so a count above it is corrupt. */
         static final int MAX_SKIPPERS = 4;
 
         static final Skipper[] NO_SKIPPERS = new Skipper[0];

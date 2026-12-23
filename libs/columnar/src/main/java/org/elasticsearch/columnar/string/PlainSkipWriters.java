@@ -61,6 +61,7 @@ final class PlainSkipWriters implements Closeable {
 
     /** Whether the values taken so far are in ascending order. */
     boolean ascending() {
+        // Every writer takes the same slots and tracks the same order, so the first answers for all. open() makes one at least.
         return writers[0].ascending();
     }
 

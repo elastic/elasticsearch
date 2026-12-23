@@ -667,7 +667,9 @@ public final class StringColumnWriter {
                 ? BloomSkip.forWritingEscapes(membershipBitsPerValue).newWriter(directory, context, data.getName(), escapes)
                 : null;
             escapeStream = replayEscapes(directory, escapeTempName, escapes, chunkCodec, sizes, windows, outputs, escapeFilters);
-            final StringColumnMetadata.Plain.Skipper escapeFilterRegion = escapeFilters == null ? null : escapeFilters.finish(skipIndex);
+            final StringColumnMetadata.Plain.Skipper escapeFilterRegion = escapeFilters == null
+                ? null
+                : escapeFilters.finish(skipIndex, true);
             escapeRanks = escapes == 0 ? MonotonicWriter.Table.NONE : ranks.finish();
             return StringColumnMetadata.dictionary(
                 iterator,

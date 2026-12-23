@@ -105,11 +105,6 @@ final class ChunkRangeWriter implements PlainSkipKind.Writer {
         return order.ascending();
     }
 
-    @Override
-    public StringColumnMetadata.Plain.Skipper finish(IndexOutput skipIndex) throws IOException {
-        return finish(skipIndex, true);
-    }
-
     /**
      * Appends the region to {@code skipIndex}, or returns null where the column needs none. A column that a search can
      * bisect is served by its order, so it gets no region. One that ascends but cannot be bisected, because a document

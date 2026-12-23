@@ -131,6 +131,10 @@ public class GeoShapeIndexer implements ShapeIndexer {
 
         @Override
         public Void visit(Point point) {
+            if (point.isEmpty()) {
+                // Point.EMPTY holds placeholder coordinates of (0, 0), which must not be indexed
+                return null;
+            }
             addFields(LatLonShape.createIndexableFields(name, point.getY(), point.getX()));
             return null;
         }

@@ -22,17 +22,20 @@ import java.util.function.Supplier;
  * @param completionInfo acquires a listener for the drivers of one fetch request. The query adds them to its own
  *                       counters and profile.
  * @param fetchContexts  the reader contexts the fetch of this execution reads, and who frees them
+ * @param failures       the remote clusters the query goes on without when a fetch from them fails
  */
 public record QueryFetchScope(
     CancellableTask rootTask,
     String sessionId,
     Configuration configuration,
     Supplier<ActionListener<DriverCompletionInfo>> completionInfo,
-    QueryFetchContexts fetchContexts
+    QueryFetchContexts fetchContexts,
+    FetchFailures failures
 ) {
     public QueryFetchScope {
         Objects.requireNonNull(rootTask, "rootTask");
         Objects.requireNonNull(completionInfo, "completionInfo");
         Objects.requireNonNull(fetchContexts, "fetchContexts");
+        Objects.requireNonNull(failures, "failures");
     }
 }

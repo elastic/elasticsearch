@@ -159,6 +159,13 @@ public final class QueryFetchClient {
     }
 
     /**
+     * The remote clusters the query goes on without, because a fetch from them failed.
+     */
+    FetchFailures failures() {
+        return scope.failures();
+    }
+
+    /**
      * Whether each request asks its node to free the contexts it reads for the last time.
      */
     boolean freeAfterFetch() {

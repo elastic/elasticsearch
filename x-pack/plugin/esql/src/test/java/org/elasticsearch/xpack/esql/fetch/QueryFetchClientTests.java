@@ -411,7 +411,14 @@ public class QueryFetchClientTests extends ComputeTestCase {
                 (node, target, request, parentTask, listener) -> listener.onResponse(response),
                 threadContext,
                 nodes(NO_REMOTE_CLUSTER),
-                new QueryFetchScope(rootTask, "query-session", EsqlTestUtils.TEST_CFG, drivers, QueryFetchContexts.QUERY_SNAPSHOT),
+                new QueryFetchScope(
+                    rootTask,
+                    "query-session",
+                    EsqlTestUtils.TEST_CFG,
+                    drivers,
+                    QueryFetchContexts.QUERY_SNAPSHOT,
+                    FetchFailures.of(null)
+                ),
                 Map.of("", indices("logs-*"))
             );
             assertFalse(client.freeAfterFetch());
@@ -456,7 +463,7 @@ public class QueryFetchClientTests extends ComputeTestCase {
             sender,
             threadContext,
             nodes(remoteNodes),
-            new QueryFetchScope(rootTask, "query-session", EsqlTestUtils.TEST_CFG, drivers, tracker),
+            new QueryFetchScope(rootTask, "query-session", EsqlTestUtils.TEST_CFG, drivers, tracker, FetchFailures.of(null)),
             indicesByCluster
         );
     }

@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.action;
 
 import org.elasticsearch.ElasticsearchException;
+import org.elasticsearch.ElasticsearchSecurityException;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.admin.cluster.remote.RemoteInfoRequest;
 import org.elasticsearch.action.admin.cluster.remote.TransportRemoteInfoAction;
@@ -19,8 +20,10 @@ import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.compute.operator.DriverProfile;
 import org.elasticsearch.compute.operator.OperatorStatus;
+import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.search.SearchService;
 import org.elasticsearch.test.transport.MockTransportService;
+import org.elasticsearch.transport.ConnectTransportException;
 import org.elasticsearch.transport.RemoteConnectionInfo;
 import org.elasticsearch.transport.TransportActionProxy;
 import org.elasticsearch.transport.TransportRequest;
@@ -33,16 +36,20 @@ import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 import org.junit.After;
 import org.junit.Before;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.not;
 
 /**
  * The fetch phase over remote clusters. The query opens its snapshot on every cluster it reads, the coordinator of the
@@ -66,7 +73,7 @@ public class CrossClusterFetchPhaseIT extends AbstractCrossClusterTestCase {
 
     @Override
     protected Map<String, Boolean> skipUnavailableForRemoteClusters() {
-        return Map.of(REMOTE_CLUSTER_1, false, REMOTE_CLUSTER_2, false);
+        return Map.of(REMOTE_CLUSTER_1, false, REMOTE_CLUSTER_2, true);
     }
 
     @Before
@@ -88,7 +95,8 @@ public class CrossClusterFetchPhaseIT extends AbstractCrossClusterTestCase {
             client.admin()
                 .indices()
                 .prepareCreate(INDEX)
-                .setSettings(indexSettings(between(1, 4), 0))
+                // a shard that moves leaves its reader of the snapshot behind, which fails the query
+                .setSettings(indexSettings(between(1, 4), 0).put("index.routing.rebalance.enable", "none"))
                 .setMapping("ts", "type=long", "a", "type=keyword", "t", "type=text")
         );
         BulkRequestBuilder bulk = client.prepareBulk().setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE);
@@ -111,7 +119,7 @@ public class CrossClusterFetchPhaseIT extends AbstractCrossClusterTestCase {
                 }
             });
             // a test that was skipped created no index
-            assertAcked(client(cluster).admin().indices().prepareDelete(INDEX).setIndicesOptions(IndicesOptions.lenientExpandOpen()));
+            assertAcked(client(cluster).admin().indices().prepareDelete(INDEX + "*").setIndicesOptions(IndicesOptions.lenientExpandOpen()));
         }
     }
 
@@ -190,14 +198,12 @@ public class CrossClusterFetchPhaseIT extends AbstractCrossClusterTestCase {
     }
 
     /**
-     * In proxy mode the coordinator knows one address of the remote cluster. The node behind it holds no documents here, and
-     * forwards every fetch to the data nodes.
+     * In proxy mode the coordinator knows one address of the remote cluster, and no node by its id. The node behind that address
+     * forwards every fetch, also the ones it serves itself.
      */
     public void testAGatewayForwardsTheFetches() throws Exception {
-        String gateway = cluster(REMOTE_CLUSTER_1).startCoordinatingOnlyNode(Settings.EMPTY);
-        TransportService service = cluster(REMOTE_CLUSTER_1).getInstance(TransportService.class, gateway);
-        countFetches(REMOTE_CLUSTER_1, service);
-        connectThroughProxy(REMOTE_CLUSTER_1, service.boundAddress().publishAddress().toString());
+        TransportService gateway = cluster(REMOTE_CLUSTER_1).getInstance(TransportService.class);
+        connectThroughProxy(REMOTE_CLUSTER_1, gateway.boundAddress().publishAddress().toString());
 
         assertSameRowsAsTheEagerQuery(LOCAL_AND_REMOTE + " | SORT ts DESC | LIMIT 12 | KEEP ts, a, t", 12);
 
@@ -241,17 +247,148 @@ public class CrossClusterFetchPhaseIT extends AbstractCrossClusterTestCase {
     }
 
     /**
-     * A fetch that a remote cluster refuses fails the query, like one that the local cluster refuses.
+     * A fetch that fails on a cluster the query needs fails the query, also when it allows partial results.
      */
-    public void testAFailedRemoteFetchFailsTheQuery() {
-        for (TransportService service : cluster(REMOTE_CLUSTER_1).getInstances(TransportService.class)) {
-            ((MockTransportService) service).<TransportRequest>addRequestHandlingBehavior(
-                FetchService.FETCH_ACTION_NAME,
-                (handler, request, channel, task) -> channel.sendResponse(new ElasticsearchException("fetch refused"))
+    public void testAFailedFetchOfAClusterTheQueryNeedsFailsIt() {
+        refuseFetches(REMOTE_CLUSTER_1, new ElasticsearchException("fetch refused"));
+        Exception e = expectThrows(
+            Exception.class,
+            () -> run(LOCAL_AND_REMOTE + " | SORT ts DESC | LIMIT 12 | KEEP ts, a", true, randomBoolean()).close()
+        );
+        assertThat(ExceptionsHelper.stackTrace(e), containsString("fetch refused"));
+    }
+
+    /**
+     * A fetch that fails on a cluster the query may skip drops the rows of that cluster. The others come back in the order of
+     * the sort, and the response reports the cluster as skipped.
+     */
+    public void testAFailedFetchOfASkippableClusterDropsItsRows() {
+        String cut = randomFrom(
+            " | SORT ts DESC | LIMIT 12 | KEEP ts, a, t",
+            " | FORK (WHERE ts % 2 == 0 | SORT ts DESC | LIMIT 8) (WHERE ts % 5 == 0 | SORT ts DESC | LIMIT 8)"
+                + " | SORT ts DESC, _fork | LIMIT 12 | KEEP ts, a, _fork, t"
+        );
+        assertOnlyTheRowsOfTheSkippedClusterAreMissing("FROM " + INDEX + "," + REMOTE_CLUSTER_2 + ":" + INDEX + cut, () -> {
+            if (randomBoolean()) {
+                refuseFetches(REMOTE_CLUSTER_2, new ElasticsearchException("fetch refused"));
+            } else {
+                loseTheConnectionOnFetch(REMOTE_CLUSTER_2);
+            }
+        });
+    }
+
+    /**
+     * One node that fails is enough: the rows of the other nodes of its cluster go too, so the result never holds a part of a
+     * skipped cluster.
+     */
+    public void testOneFailedNodeDropsTheRowsOfItsWholeCluster() throws Exception {
+        String extra = cluster(REMOTE_CLUSTER_2).startDataOnlyNode();
+        try {
+            TransportService extraService = cluster(REMOTE_CLUSTER_2).getInstance(TransportService.class, extra);
+            countFetches(REMOTE_CLUSTER_2, extraService);
+            assertAcked(
+                client(REMOTE_CLUSTER_2).admin()
+                    .indices()
+                    .prepareCreate(INDEX + "_extra")
+                    .setSettings(indexSettings(1, 0).put("index.routing.allocation.require._name", extra))
+                    .setMapping("ts", "type=long", "a", "type=keyword", "t", "type=text")
+            );
+            client(REMOTE_CLUSTER_2).prepareIndex(INDEX + "_extra")
+                .setSource("ts", 1_000, "a", prefix(REMOTE_CLUSTER_2) + "extra", "t", "text")
+                .setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE)
+                .get();
+            String query = "FROM " + INDEX + "," + REMOTE_CLUSTER_2 + ":" + INDEX + "* | SORT ts DESC | LIMIT 12 | KEEP ts, a, t";
+            assertOnlyTheRowsOfTheSkippedClusterAreMissing(
+                query,
+                () -> refuseFetches(List.of(extraService), new ElasticsearchException("fetch refused"))
+            );
+            assertThat("another node of the cluster answered", served.get(REMOTE_CLUSTER_2).get(), greaterThan(0));
+        } finally {
+            // the clusters serve every test of the class
+            client(REMOTE_CLUSTER_2).admin().indices().prepareDelete(INDEX + "_extra").get();
+            cluster(REMOTE_CLUSTER_2).stopNode(extra);
+        }
+    }
+
+    /**
+     * A query of the skipped cluster alone returns no rows, like one whose only cluster was unavailable from the start.
+     */
+    public void testAQueryOfASkippedClusterAloneReturnsNoRows() {
+        refuseFetches(REMOTE_CLUSTER_2, new ElasticsearchException("fetch refused"));
+        try (
+            EsqlQueryResponse response = run("FROM " + REMOTE_CLUSTER_2 + ":" + INDEX + " | SORT ts | LIMIT 5 | KEEP ts, a", true, false)
+        ) {
+            assertThat(EsqlTestUtils.getValuesList(response), empty());
+            assertSkipped(response, "fetch refused");
+        }
+    }
+
+    /**
+     * A user who may no longer read the documents learns it, whether the cluster may be skipped or not.
+     */
+    public void testADeniedFetchFailsTheQuery() {
+        refuseFetches(REMOTE_CLUSTER_2, new ElasticsearchSecurityException("fetch denied", RestStatus.FORBIDDEN));
+        String query = "FROM " + INDEX + "," + REMOTE_CLUSTER_2 + ":" + INDEX + " | SORT ts DESC | LIMIT 12 | KEEP ts, a";
+        Exception e = expectThrows(Exception.class, () -> run(query, true, randomBoolean()).close());
+        assertThat(ExceptionsHelper.stackTrace(e), containsString("fetch denied"));
+    }
+
+    private void assertOnlyTheRowsOfTheSkippedClusterAreMissing(String query, Runnable breakTheFetch) {
+        List<List<Object>> every = assertSameRowsAsTheEagerQuery(query);
+        assertThat(rowsOf(every, REMOTE_CLUSTER_2), greaterThan(0));
+        served.get(REMOTE_CLUSTER_2).set(0);
+        breakTheFetch.run();
+        try (EsqlQueryResponse response = run(query, true, randomBoolean())) {
+            List<List<Object>> kept = every.stream().filter(row -> ((String) row.get(1)).startsWith(prefix(LOCAL_CLUSTER))).toList();
+            assertThat(kept, not(empty()));
+            // first why the cluster was skipped: one that was skipped before the fetch leaves other rows
+            assertSkipped(response, "fetch refused");
+            assertThat(EsqlTestUtils.getValuesList(response), equalTo(kept));
+            assertThat(
+                response.getExecutionInfo().getCluster(LOCAL_CLUSTER).getStatus(),
+                equalTo(EsqlExecutionInfo.Cluster.Status.SUCCESSFUL)
             );
         }
-        Exception e = expectThrows(Exception.class, () -> run(LOCAL_AND_REMOTE + " | SORT ts DESC | LIMIT 12 | KEEP ts, a", true).close());
-        assertThat(ExceptionsHelper.stackTrace(e), containsString("fetch refused"));
+    }
+
+    private void assertSkipped(EsqlQueryResponse response, String failure) {
+        assertTrue(response.isPartial());
+        EsqlExecutionInfo.Cluster skipped = response.getExecutionInfo().getCluster(REMOTE_CLUSTER_2);
+        assertClusterInfoSkipped(skipped);
+        assertThat(skipped.getFailures(), hasSize(1));
+        assertThat(skipped.getFailures().getFirst().getCause().getMessage(), containsString(failure));
+    }
+
+    private void refuseFetches(String cluster, Exception failure) {
+        List<TransportService> services = new ArrayList<>();
+        cluster(cluster).getInstances(TransportService.class).forEach(services::add);
+        refuseFetches(services, failure);
+    }
+
+    /**
+     * Every node of the local cluster loses its connection to {@code cluster} when it sends a fetch, directly or to a gateway.
+     */
+    private void loseTheConnectionOnFetch(String cluster) {
+        Set<String> fetches = Set.of(FetchService.FETCH_ACTION_NAME, TransportActionProxy.getProxyAction(FetchService.FETCH_ACTION_NAME));
+        for (TransportService local : cluster(LOCAL_CLUSTER).getInstances(TransportService.class)) {
+            for (TransportService remote : cluster(cluster).getInstances(TransportService.class)) {
+                ((MockTransportService) local).addSendBehavior(remote, (connection, requestId, action, request, options) -> {
+                    if (fetches.contains(action)) {
+                        throw new ConnectTransportException(connection.getNode(), "fetch refused, the cluster went away");
+                    }
+                    connection.sendRequest(requestId, action, request, options);
+                });
+            }
+        }
+    }
+
+    private static void refuseFetches(List<TransportService> services, Exception failure) {
+        for (TransportService service : services) {
+            ((MockTransportService) service).<TransportRequest>addRequestHandlingBehavior(
+                FetchService.FETCH_ACTION_NAME,
+                (handler, request, channel, task) -> channel.sendResponse(failure)
+            );
+        }
     }
 
     private List<List<Object>> assertSameRowsAsTheEagerQuery(String query, long winners) {
@@ -274,8 +411,10 @@ public class CrossClusterFetchPhaseIT extends AbstractCrossClusterTestCase {
         try (EsqlQueryResponse response = run(query, true)) {
             assertThat(fetchedDocuments(response), greaterThan(0L));
             for (String cluster : response.getExecutionInfo().clusterAliases()) {
+                EsqlExecutionInfo.Cluster info = response.getExecutionInfo().getCluster(cluster);
                 assertThat(
-                    response.getExecutionInfo().getCluster(cluster).getStatus(),
+                    "[" + cluster + "] failed with " + info.getFailures(),
+                    info.getStatus(),
                     equalTo(EsqlExecutionInfo.Cluster.Status.SUCCESSFUL)
                 );
             }
@@ -286,11 +425,15 @@ public class CrossClusterFetchPhaseIT extends AbstractCrossClusterTestCase {
     }
 
     private EsqlQueryResponse run(String query, boolean fetchPhase) {
+        return run(query, fetchPhase, false);
+    }
+
+    private EsqlQueryResponse run(String query, boolean fetchPhase, boolean allowPartialResults) {
         EsqlQueryRequest request = EsqlQueryRequest.syncEsqlQueryRequest(query)
             .acceptedPragmaRisks(true)
             .pragmas(new QueryPragmas(Settings.builder().put(QueryPragmas.FETCH_PHASE.getKey(), fetchPhase).build()))
             .profile(true)
-            .allowPartialResults(false);
+            .allowPartialResults(allowPartialResults);
         request.includeCCSMetadata(true);
         return runQuery(request);
     }

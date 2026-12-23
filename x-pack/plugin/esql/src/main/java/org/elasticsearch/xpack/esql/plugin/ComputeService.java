@@ -121,6 +121,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.enrich.EnrichLookupService;
 import org.elasticsearch.xpack.esql.enrich.LookupFromIndexService;
 import org.elasticsearch.xpack.esql.fetch.FetchContextTracker;
+import org.elasticsearch.xpack.esql.fetch.FetchFailures;
 import org.elasticsearch.xpack.esql.fetch.FetchService;
 import org.elasticsearch.xpack.esql.fetch.QueryFetchContexts;
 import org.elasticsearch.xpack.esql.fetch.QueryFetchScope;
@@ -2407,6 +2408,7 @@ public class ComputeService {
         final FetchContextTracker fetchContexts = sendsDocuments && readsSnapshot == false
             ? new FetchContextTracker(searchTransportService, clusterService)
             : null;
+        final FetchFailures fetchFailures = FetchFailures.of(execInfo);
         var localOriginalIndices = clusterToOriginalIndices.remove(LOCAL_CLUSTER);
         var localConcreteIndices = clusterToConcreteIndices.remove(LOCAL_CLUSTER);
         /*
@@ -2422,6 +2424,7 @@ public class ComputeService {
             // A non-null sink means this executePlan is one FORK / UNION ALL / FROM-subquery branch. Skip the query-wide all-targets check
             // and markEndQuery; the root merge listener runs both after every branch has reported.
             if (exchangeSinkSupplier == null) {
+                fetchFailures.applyTo(execInfo);
                 failIfAllShardsFailedUnlessStreamed(execInfo, collectedPages, streamPublisher, completionInfo);
                 execInfo.markEndQuery();
             }
@@ -2452,7 +2455,8 @@ public class ComputeService {
                                 sessionId,
                                 configuration,
                                 localListener::acquireCompute,
-                                fetchContexts == null ? QueryFetchContexts.QUERY_SNAPSHOT : fetchContexts
+                                fetchContexts == null ? QueryFetchContexts.QUERY_SNAPSHOT : fetchContexts,
+                                fetchFailures
                             )
                         );
                     } else {

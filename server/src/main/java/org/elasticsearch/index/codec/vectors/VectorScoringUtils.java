@@ -9,15 +9,19 @@
 
 package org.elasticsearch.index.codec.vectors;
 
+import org.apache.lucene.codecs.lucene90.IndexedDISI;
+import org.apache.lucene.codecs.lucene95.OrdToDocDISIReaderConfiguration;
 import org.apache.lucene.index.KnnVectorValues;
 import org.apache.lucene.search.AcceptDocs;
 import org.apache.lucene.search.DocAndFloatFeatureBuffer;
 import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.search.KnnCollector;
 import org.apache.lucene.search.VectorScorer;
+import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.util.hnsw.RandomVectorScorer;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 
 /**
  * Utility methods for vector scoring and collection.
@@ -75,6 +79,21 @@ public final class VectorScoringUtils {
                 return Bulk.fromRandomScorerSparse(scorer, iterator, matchingDocs);
             }
         };
+    }
+
+    /**
+     * Returns a new iterator over the documents that have a vector, for sparse fields. {@link IndexedDISI} only moves forward, so
+     * {@link KnnVectorValues#iterator()} must not share one between calls.
+     *
+     * @param configuration describes where the field's {@link IndexedDISI} is stored
+     * @param dataIn        the input holding it; its position is not changed
+     */
+    public static KnnVectorValues.DocIndexIterator newSparseIterator(OrdToDocDISIReaderConfiguration configuration, IndexInput dataIn) {
+        try {
+            return IndexedDISI.asDocIndexIterator(configuration.getIndexedDISI(dataIn));
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
     }
 
     /**

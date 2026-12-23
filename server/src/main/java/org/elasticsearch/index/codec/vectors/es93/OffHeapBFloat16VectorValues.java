@@ -20,7 +20,6 @@
 package org.elasticsearch.index.codec.vectors.es93;
 
 import org.apache.lucene.codecs.hnsw.FlatVectorsScorer;
-import org.apache.lucene.codecs.lucene90.IndexedDISI;
 import org.apache.lucene.codecs.lucene95.HasIndexSlice;
 import org.apache.lucene.codecs.lucene95.OrdToDocDISIReaderConfiguration;
 import org.apache.lucene.index.VectorEncoding;
@@ -34,7 +33,6 @@ import org.elasticsearch.index.codec.vectors.BFloat16;
 import org.elasticsearch.index.codec.vectors.VectorScoringUtils;
 
 import java.io.IOException;
-import java.io.UncheckedIOException;
 
 public abstract class OffHeapBFloat16VectorValues extends BFloat16VectorValues implements HasIndexSlice {
 
@@ -249,11 +247,7 @@ public abstract class OffHeapBFloat16VectorValues extends BFloat16VectorValues i
 
         @Override
         public DocIndexIterator iterator() {
-            try {
-                return IndexedDISI.asDocIndexIterator(configuration.getIndexedDISI(dataIn));
-            } catch (IOException e) {
-                throw new UncheckedIOException(e);
-            }
+            return VectorScoringUtils.newSparseIterator(configuration, dataIn);
         }
 
         @Override

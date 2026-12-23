@@ -20,7 +20,6 @@
 package org.elasticsearch.index.codec.vectors.es816;
 
 import org.apache.lucene.codecs.hnsw.FlatVectorsScorer;
-import org.apache.lucene.codecs.lucene90.IndexedDISI;
 import org.apache.lucene.codecs.lucene95.OrdToDocDISIReaderConfiguration;
 import org.apache.lucene.index.VectorSimilarityFunction;
 import org.apache.lucene.search.VectorScorer;
@@ -32,7 +31,6 @@ import org.elasticsearch.index.codec.vectors.BQVectorUtils;
 import org.elasticsearch.index.codec.vectors.VectorScoringUtils;
 
 import java.io.IOException;
-import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 
 import static org.apache.lucene.index.VectorSimilarityFunction.EUCLIDEAN;
@@ -303,7 +301,7 @@ abstract class OffHeapBinarizedVectorValues extends BinarizedByteVectorValues {
     /** Sparse off-heap binarized vector values */
     private static class SparseOffHeapVectorValues extends OffHeapBinarizedVectorValues {
         private final DirectMonotonicReader ordToDoc;
-        // dataIn was used to init a new IndexedDIS for #randomAccess()
+        // used to create a new IndexedDISI for each #iterator()
         private final IndexInput dataIn;
         private final OrdToDocDISIReaderConfiguration configuration;
 
@@ -366,11 +364,7 @@ abstract class OffHeapBinarizedVectorValues extends BinarizedByteVectorValues {
 
         @Override
         public DocIndexIterator iterator() {
-            try {
-                return IndexedDISI.asDocIndexIterator(configuration.getIndexedDISI(dataIn));
-            } catch (IOException e) {
-                throw new UncheckedIOException(e);
-            }
+            return VectorScoringUtils.newSparseIterator(configuration, dataIn);
         }
 
         @Override

@@ -17,7 +17,10 @@ import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.type.FunctionEsField;
 import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
 import org.elasticsearch.xpack.esql.expression.function.blockloader.BlockLoaderExpression;
+import org.elasticsearch.xpack.esql.expression.function.blockloader.EvaluatedOnDataNodes;
+import org.elasticsearch.xpack.esql.expression.function.scalar.conditional.Case;
 import org.elasticsearch.xpack.esql.expression.function.scalar.math.RoundTo;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nulls.Coalesce;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
 import org.elasticsearch.xpack.esql.optimizer.LocalPhysicalOptimizerContext;
 import org.elasticsearch.xpack.esql.plan.physical.AggregateExec;
@@ -32,6 +35,7 @@ import org.elasticsearch.xpack.esql.plan.physical.RegexExtractExec;
 import org.elasticsearch.xpack.esql.rule.ParameterizedRule;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
@@ -211,8 +215,19 @@ public class PushExpressionsToFieldLoad extends ParameterizedRule<PhysicalPlan, 
         }
 
         private PhysicalPlan transformPotentialInvocation(PhysicalPlan plan) {
+            Set<Expression> lazy = Collections.newSetFromMap(new IdentityHashMap<>());
+            boolean markedCall = plan.expressions().stream().anyMatch(e -> e.anyMatch(x -> x instanceof EvaluatedOnDataNodes));
+            if (markedCall && context.configuration().pragmas().evaluateOnDataNodes()) {
+                plan.forEachExpression(Expression.class, e -> {
+                    if (e instanceof Case || e instanceof Coalesce) {
+                        // only the first condition or argument is evaluated for every row
+                        e.children().stream().skip(1).forEach(child -> child.forEachDown(lazy::add));
+                    }
+                });
+            }
             PhysicalPlan transformedPlan = plan.transformExpressionsOnly(Expression.class, e -> {
-                if (e instanceof BlockLoaderExpression ble) {
+                // a loader evaluates the call for every row, so a lazy child would lose its guard
+                if (e instanceof BlockLoaderExpression ble && (e instanceof EvaluatedOnDataNodes == false || lazy.contains(e) == false)) {
                     return transformExpression(plan, e, ble);
                 }
                 return e;

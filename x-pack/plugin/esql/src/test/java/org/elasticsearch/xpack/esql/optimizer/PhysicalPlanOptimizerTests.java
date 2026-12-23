@@ -10424,7 +10424,8 @@ public class PhysicalPlanOptimizerTests extends ESTestCase {
         as(first.child(), ExchangeExec.class);
     }
 
-    public void testVectorFunctionsNotPushedInCoordinator() {
+    /** A vector function after a cut runs in the fragment of the data nodes, so the coordinator receives its result. */
+    public void testVectorFunctionsAfterACutRunOnTheDataNodes() {
         String query = """
             from test_all
             | sort long
@@ -10433,29 +10434,27 @@ public class PhysicalPlanOptimizerTests extends ESTestCase {
             | keep s
             """;
 
-        PhysicalPlan plan = physicalPlan(query, testAllMapping);
+        // the local TopN of the fragment is not serialized
+        PhysicalPlan plan = physicalPlan(query, testAllMapping, false);
         PhysicalPlan optimized = testData.physicalOptimizer().optimize(plan);
 
-        // ProjectExec[[s{r}#6]]
         var project = as(optimized, ProjectExec.class);
         assertThat(Expressions.names(project.projections()), contains("s"));
 
-        // Eval uses DotProduct for calculating the value, not pushed down as a field extraction
-        var eval = as(project.child(), EvalExec.class);
-        assertThat(eval.fields(), hasSize(1));
-        var alias = eval.fields().get(0);
-        assertThat(alias.name(), equalTo("s"));
-        assertThat(alias.child(), instanceOf(DotProduct.class));
-
-        var topN = as(eval.child(), TopNExec.class);
-        // ExchangeExec has dense_vector instead of pushed down field extraction
+        var topN = as(project.child(), TopNExec.class);
+        // the exchange carries the score and the sort key, not the vector
         var exchange = asRemoteExchange(topN.child());
-        assertThat(Expressions.names(exchange.output()), containsInAnyOrder("dense_vector", "long"));
+        assertThat(Expressions.names(exchange.output()), containsInAnyOrder("s", "long"));
 
         var fragment = as(exchange.child(), FragmentExec.class);
-        var fragmentPlan = fragment.fragment();
-        var fragmentProject = as(fragmentPlan, Project.class);
-        assertThat(Expressions.names(fragmentProject.projections()), containsInAnyOrder("dense_vector", "long"));
+        var fragmentProject = as(fragment.fragment(), Project.class);
+        var fragmentTopN = as(fragmentProject.child(), TopN.class);
+        var fragmentEval = as(fragmentTopN.child(), Eval.class);
+        assertThat(fragmentEval.fields(), hasSize(1));
+        assertThat(fragmentEval.fields().get(0).name(), equalTo("s"));
+        assertThat(fragmentEval.fields().get(0).child(), instanceOf(DotProduct.class));
+        var localTopN = as(fragmentEval.child(), TopN.class);
+        assertTrue(localTopN.local());
     }
 
     private void assertLookupJoinFieldNames(String query, TestDataSource data, List<Set<String>> expectedFieldNames) {

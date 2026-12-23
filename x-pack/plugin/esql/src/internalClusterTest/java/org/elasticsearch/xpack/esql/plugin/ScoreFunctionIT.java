@@ -159,7 +159,8 @@ public class ScoreFunctionIT extends AbstractEsqlIntegTestCase {
         try (var resp = run(query)) {
             assertColumnNames(resp.columns(), List.of("id", "first_score"));
             assertColumnTypes(resp.columns(), List.of("integer", "double"));
-            assertValues(resp.values(), List.of(List.of(1, 1.4274532496929169), List.of(6, 1.1248724162578583)));
+            // id > 1 is false for the row with id 1, so the conjunction does not add the score of the searches in it
+            assertValues(resp.values(), List.of(List.of(1, 0.0), List.of(6, 1.1248724162578583)));
         }
     }
 

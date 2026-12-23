@@ -17,7 +17,8 @@ composed_of:
   - logs-otel@mappings
   - semconv-resource-to-ecs@mappings
   # Put dataset defaults before @custom so users can override them.
-  # Replay shares the client session sort.
+  # Replay shares the client session mappings and sort.
+  - otel-client-session@mappings
   - otel-client-session@settings
   - logs-rum.replay.otel@mappings
   - logs-rum.replay.otel@settings

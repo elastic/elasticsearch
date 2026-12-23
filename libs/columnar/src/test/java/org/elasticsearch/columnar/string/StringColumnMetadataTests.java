@@ -471,6 +471,37 @@ public class StringColumnMetadataTests extends ColumnarStringTestCase {
         });
     }
 
+    public void testAnUnknownKindInTheListIsCorrupt() throws IOException {
+        final BytesRef[] docValues = uniqueValues(between(50, 400));
+        withColumn(singleValued(docValues), NO_SUMMARY, (column, reader) -> {
+            final byte unknown = randomFrom((byte) 5, (byte) 127, (byte) -1);
+            final byte[] current = written(
+                plainOf(column).withSkippers(new StringColumnMetadata.Plain.Skipper(unknown, 0, 1, 1)),
+                FormatVersion.CURRENT
+            );
+            final CorruptIndexException e = expectThrows(
+                CorruptIndexException.class,
+                () -> StringColumnMetadata.readFrom(new ByteArrayDataInput(current), docValues.length, FormatVersion.CURRENT)
+            );
+            assertThat(e.getMessage(), containsString("unknown plain skip kind [" + unknown + "]"));
+        });
+    }
+
+    public void testADictionaryOnlyKindInTheListIsCorrupt() throws IOException {
+        final BytesRef[] docValues = uniqueValues(between(50, 400));
+        withColumn(singleValued(docValues), NO_SUMMARY, (column, reader) -> {
+            final byte[] current = written(
+                plainOf(column).withSkippers(new StringColumnMetadata.Plain.Skipper(BloomSkip.ESCAPES_ID, 0, 1, 1)),
+                FormatVersion.CURRENT
+            );
+            final CorruptIndexException e = expectThrows(
+                CorruptIndexException.class,
+                () -> StringColumnMetadata.readFrom(new ByteArrayDataInput(current), docValues.length, FormatVersion.CURRENT)
+            );
+            assertThat(e.getMessage(), containsString("dictionary only skip kind [" + BloomSkip.ESCAPES_ID + "]"));
+        });
+    }
+
     public void testATooLargeRegionCountIsCorrupt() throws IOException {
         final BytesRef[] docValues = uniqueValues(between(50, 400));
         withColumn(singleValued(docValues), NO_SUMMARY, (column, reader) -> {

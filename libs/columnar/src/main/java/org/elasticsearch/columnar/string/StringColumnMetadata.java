@@ -270,6 +270,9 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
                 final Skipper[] skippers = new Skipper[count];
                 for (int i = 0; i < count; i++) {
                     final Skipper skipper = Skipper.readFrom(in, numValues);
+                    if (skipper.kind() == BloomSkip.ESCAPES_ID) {
+                        throw new CorruptIndexException("plain column has the dictionary only skip kind [" + skipper.kind() + "]", in);
+                    }
                     for (int read = 0; read < i; read++) {
                         if (skippers[read].kind() == skipper.kind()) {
                             throw new CorruptIndexException("plain skip kind [" + skipper.kind() + "] recorded twice", in);

@@ -1796,7 +1796,7 @@ public class TimeSeriesIT extends AbstractEsqlIntegTestCase {
         assertRowsAnyOrder(promqlQuery(index, expression) + " | KEEP result", List.of(List.of(1.5), List.of(1.25)));
     }
 
-    /** A numeric label read back from a matched vector as text still matches the same label held by another operand as a number. */
+    /** A numeric label read back from a matched vector still matches the same label held by another operand as a number. */
     public void testPromqlMatchingNumericLabelAcrossNestedJoins() {
         assumeTrue(
             "PromQL time series metadata functions are required",
@@ -1866,6 +1866,72 @@ public class TimeSeriesIT extends AbstractEsqlIntegTestCase {
         refresh(index);
         String query = promqlQuery(index, "tx * on(cluster) group_left(host) info") + " | KEEP result, _timeseries";
         assertRowsAnyOrder(query, List.of(List.of(6.0, "{\"host\":{\"name\":\"p\"}}")));
+    }
+
+    /**
+     * The labels of a matched vector keep the types of their dimensions, whether the many side holds them or {@code group_left}
+     * copies them: they compute as those types, and {@code or} unites them with the same labels an aggregate groups by.
+     */
+    public void testPromqlMatchedLabelsKeepTheirTypes() {
+        assumeTrue(
+            "PromQL time series metadata functions are required",
+            EsqlCapabilities.Cap.PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled()
+        );
+        String index = "promql-matched-labels-keep-their-types";
+        createPromqlMatchingIndex(
+            index,
+            "shard",
+            "type=long,time_series_dimension=true",
+            "ok",
+            "type=boolean,time_series_dimension=true",
+            "addr",
+            "type=ip,time_series_dimension=true",
+            "info",
+            "type=double,time_series_metric=gauge"
+        );
+        indexPromqlSample(index, "cluster", "prod", "tx", 3.0);
+        indexPromqlSample(index, "cluster", "prod", "shard", 1, "ok", true, "addr", "10.0.0.1", "info", 2.0, "rx", 2.0);
+        refresh(index);
+        String typed = " | WHERE ok AND CIDR_MATCH(addr, \"10.0.0.0/8\") | EVAL next = shard + 1 | KEEP result, next";
+        for (String expression : List.of(
+            "tx * on(cluster) group_right sum by (cluster, shard, ok, addr) (rx)",
+            "tx * on(cluster) group_left(shard, ok, addr) info"
+        )) {
+            assertRowsAnyOrder(promqlQuery(index, expression) + typed, List.of(List.of(6.0, 2L)));
+        }
+        String aggregate = "sum by (cluster, shard, ok, addr) (rx)";
+        String matched = "(tx * on(cluster) group_right " + aggregate + ")";
+        assertRowsAnyOrder(promqlQuery(index, aggregate + " or " + matched) + typed, List.of(List.of(2.0, 2L)));
+        assertRowsAnyOrder(promqlQuery(index, matched + " or " + aggregate) + typed, List.of(List.of(6.0, 2L)));
+    }
+
+    /** {@code topk without} ranks the series with the same labels together, whatever types the indices map the labels with. */
+    public void testPromqlTopkWithoutAcrossLabelTypes() {
+        assumeTrue(
+            "PromQL time series metadata functions are required",
+            EsqlCapabilities.Cap.PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled()
+        );
+        String numeric = "promql-topk-label-types-long";
+        createPromqlMatchingIndex(
+            numeric,
+            "shard",
+            "type=long,time_series_dimension=true",
+            "kind",
+            "type=keyword,time_series_dimension=true"
+        );
+        String text = "promql-topk-label-types-keyword";
+        createPromqlMatchingIndex(
+            text,
+            "shard",
+            "type=keyword,time_series_dimension=true",
+            "kind",
+            "type=keyword,time_series_dimension=true"
+        );
+        indexPromqlSample(numeric, "cluster", "prod", "shard", 1, "kind", "a", "tx", 3.0);
+        indexPromqlSample(text, "cluster", "prod", "shard", "1", "kind", "b", "tx", 5.0);
+        refresh(numeric, text);
+        String query = promqlQuery("promql-topk-label-types-*", "topk without (kind) (1, tx)") + " | KEEP result";
+        assertRowsAnyOrder(query, List.of(List.of(5.0)));
     }
 
     private void createPromqlMatchingIndex(String index, String... dimensions) {

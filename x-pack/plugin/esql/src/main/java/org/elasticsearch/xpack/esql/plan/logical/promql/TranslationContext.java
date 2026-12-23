@@ -75,6 +75,7 @@ import org.elasticsearch.xpack.esql.plan.logical.promql.operator.VectorMatch;
 import org.elasticsearch.xpack.esql.plan.logical.promql.selector.LabelMatcher;
 import org.elasticsearch.xpack.esql.plan.logical.promql.selector.LiteralSelector;
 import org.elasticsearch.xpack.esql.session.Configuration;
+import org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter;
 
 import java.time.Instant;
 import java.util.ArrayList;
@@ -129,6 +130,16 @@ public record TranslationContext(
      * within a signature. A key is not time series metadata: it stands beside the one it derives from until the node is done.
      */
     public static final String SIGNATURE = RESERVED + "sig";
+
+    /** The dimension types a label read out of time series metadata is cast back to, from the text of the value the source holds. */
+    private static final Set<DataType> TYPED_LABELS = Set.of(
+        DataType.BOOLEAN,
+        DataType.DOUBLE,
+        DataType.INTEGER,
+        DataType.IP,
+        DataType.LONG,
+        DataType.UNSIGNED_LONG
+    );
 
     /** The command exposes every label of the result series: the full open label space. */
     public TranslationContext(PromqlCommand cmd, AnalyzerContext analyzer) {
@@ -507,9 +518,8 @@ public record TranslationContext(
 
     /**
      * The label set a series of a union has, its key to dedup by. A branch outputs a label either as a column or in its time series
-     * metadata, and a union fills the column with null where a branch keeps the label in the metadata. A label read back from a
-     * column is text where the source may hold another type. So every label {@code column} that has a value is written over the
-     * metadata, and the label set compares the values as text.
+     * metadata, and a union fills the column with null where a branch keeps the label in the metadata. So every label {@code column}
+     * that has a value is written over the metadata, as text, the form the label set compares values in.
      */
     private Expression unionSignature(Attribute metadata, List<Expression> columns) {
         Source source = cmd.source();
@@ -529,11 +539,69 @@ public record TranslationContext(
     }
 
     /**
-     * The value of a label {@code column} as PromQL compares it, a string. A label read from the time series metadata is text
-     * where a column of the source may hold another type.
+     * The value of a label {@code column} as PromQL compares it, a string. Columns may hold one label with different types: text
+     * where a relabel wrote it, and the mapped type where the source holds it.
      */
     public Expression labelText(Attribute column) {
         return DataType.isString(column.dataType()) ? column : new ToString(column.source(), column, configuration());
+    }
+
+    /**
+     * The value of a label {@code column} as time series metadata holds it: of its own type where a JSON value keeps the type, as the
+     * source does, and otherwise as text, as the source holds an {@code ip}.
+     */
+    public Expression metadataValue(Attribute column) {
+        return TimeSeriesMetadataSet.VALUE_TYPES.contains(column.dataType()) ? column : labelText(column);
+    }
+
+    /**
+     * The value of {@code label} in {@code metadata}, of the type the queried indices map the label with, so a label column read out
+     * of time series metadata has the type a column grouped by the dimension has. A label of no single such type reads as text.
+     */
+    public Expression labelValue(Expression metadata, String label) {
+        Source source = metadata.source();
+        Expression text = new TimeSeriesMetadataPath(source, metadata, Literal.keyword(source, labelName(label)), roots);
+        DataType type = labelType(labelName(label));
+        Expression typed = type == DataType.KEYWORD ? null : EsqlDataTypeConverter.castFromKeyword(type, text, configuration());
+        return typed == null ? text : typed;
+    }
+
+    /**
+     * The type of the label {@code name} where every dimension holding it has the same one of the {@link #TYPED_LABELS} types,
+     * and otherwise keyword. A label the query derives is keyword too: a relabel, {@code count_values} or {@code absent} writes a
+     * value that need not read as the type the indices map the label with.
+     */
+    private DataType labelType(String name) {
+        if (derivedLabels().contains(name)) {
+            return DataType.KEYWORD;
+        }
+        DataType type = null;
+        for (Attribute attribute : cmd.child().output()) {
+            if (attribute instanceof FieldAttribute dimension
+                && dimension.isDimension()
+                && labelName(dimension.fieldName().string()).equals(name)) {
+                if (type != null && type != dimension.dataType()) {
+                    return DataType.KEYWORD;
+                }
+                type = dimension.dataType();
+            }
+        }
+        return type != null && TYPED_LABELS.contains(type) ? type : DataType.KEYWORD;
+    }
+
+    /** The names of the labels the query writes values of its own to. */
+    private Set<String> derivedLabels() {
+        var derived = new HashSet<String>();
+        cmd.promqlPlan().forEachDown(node -> {
+            if (node instanceof MetadataManipulationFunction relabel) {
+                derived.add(labelName(relabel.destination().name()));
+            } else if (node instanceof CountValuesAggregate countValues) {
+                derived.add(labelName(countValues.valueLabel().name()));
+            } else if (node instanceof AbsentFunction absent) {
+                absent.output().forEach(label -> derived.add(labelName(label.name())));
+            }
+        });
+        return derived;
     }
 
     /**
@@ -774,14 +842,22 @@ public record TranslationContext(
     }
 
     /**
-     * The packing of every label of {@code table} but {@code skip} as a key to group by, beside the table's time series metadata:
-     * a node ranking within the key still outputs every label of the rows it keeps. With the time series metadata functions a key
-     * the table does not carry is derived from its one time series metadata column under a name of its own, where {@link #packing}
-     * defines it in place of the time series metadata.
+     * The key of every label of {@code table} but {@code skip} to group by, beside the table's time series metadata: a node ranking
+     * within the key still outputs every label of the rows it keeps. It is the table's packing of those labels, or with the time
+     * series metadata functions their {@link #labelSet} in the table's one time series metadata column, under a name of its own, so
+     * series with the same labels share it whatever paths and types their time series metadata holds the labels at. It is null when
+     * the table lacks the labels.
      */
     public NamedExpression signature(IntermediateResult table, Set<String> skip) {
-        NamedExpression packing = packing(table, skip);
-        return packing instanceof Alias derived ? new Alias(derived.source(), SIGNATURE, derived.child()) : packing;
+        if (enableTsMetaFunctions() == false) {
+            return packed(table, skip);
+        }
+        Set<String> finest = table.schema().finestSkip();
+        Attribute metadata = finest == null ? null : packed(table, finest);
+        if (metadata == null || skip.containsAll(finest) == false) {
+            return null;
+        }
+        return new Alias(cmd.source(), SIGNATURE, labelSet(metadata, skip.stream().filter(label -> finest.contains(label) == false), true));
     }
 
     /**
@@ -821,7 +897,7 @@ public record TranslationContext(
         Expression metadata = finest == null ? Literal.keyword(source, "{}") : packed(table, finest);
         for (String label : table.schema().labels()) {
             Attribute column = table.label(label);
-            Expression value = column == null ? new Literal(source, null, DataType.KEYWORD) : labelText(column);
+            Expression value = column == null ? new Literal(source, null, DataType.KEYWORD) : metadataValue(column);
             metadata = new TimeSeriesMetadataSet(
                 source,
                 metadata,
@@ -904,9 +980,7 @@ public record TranslationContext(
             columns.add(new Alias(source, packingName(finest), unset(metadata, finest.stream())));
         }
         for (String label : wanted.labels()) {
-            columns.add(
-                new Alias(source, label, new TimeSeriesMetadataPath(source, metadata, Literal.keyword(source, labelName(label)), roots))
-            );
+            columns.add(new Alias(source, label, labelValue(metadata, label)));
         }
         LogicalPlan evaluated = new Eval(source, plan, columns);
         var output = new ArrayList<NamedExpression>(evaluated.output());

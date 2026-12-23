@@ -25,7 +25,6 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToDouble;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nulls.Coalesce;
 import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.TimeSeriesMetadataFilter;
-import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.TimeSeriesMetadataPath;
 import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.TimeSeriesMetadataSet;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.TemporaryNameGenerator;
@@ -543,9 +542,9 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         Alias buildSignature = signature(context, buildMetadata);
         var buildColumns = new ArrayList<Alias>(List.of(buildSignature));
         List<Attribute> added = new ArrayList<>(List.of(build.valueColumn()));
-        Map<String, Expression> includes = new HashMap<>();
+        Map<String, Attribute> includes = new HashMap<>();
         for (String included : match.groupingLabels()) {
-            Alias column = new Alias(cmd.source(), included, includeValue(context, buildMetadata, included));
+            Alias column = new Alias(cmd.source(), included, context.labelValue(buildMetadata, included));
             buildColumns.add(column);
             added.add(column.toAttribute());
             includes.put(included, column.toAttribute());
@@ -661,8 +660,8 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
     /**
      * The labels the match compares, the join key. Prometheus leaves the metadata labels {@code __name__}, {@code __type__} and
      * {@code __unit__} out of a signature unless {@code on} lists them.
-     * It is a label set: the sides may hold a label at different paths or with different types, as a column written back as text,
-     * and Prometheus compares label values as strings.
+     * It is a label set: the sides may hold a label at different paths or with different types, and Prometheus compares label
+     * values as strings.
      */
     private Alias signature(TranslationContext context, Attribute metadata) {
         Collection<String> labels = match.filterLabels();
@@ -675,15 +674,8 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         return new Alias(context.cmd().source(), TranslationContext.SIGNATURE, context.labelSet(metadata, labels.stream(), exclude));
     }
 
-    /** The value the one side holds for a label a {@code group_x} copies. */
-    private static Expression includeValue(TranslationContext context, Expression oneMetadata, String included) {
-        Source source = oneMetadata.source();
-        Literal label = Literal.keyword(source, context.labelName(included));
-        return new TimeSeriesMetadataPath(source, oneMetadata, label, context.roots());
-    }
-
     /** Prometheus' {@code resultMetric}, the many side's labels narrowed by a one-to-one match with {@code group_x} labels copied in. */
-    private Expression resultTimeSeriesMetadata(TranslationContext context, Expression many, Map<String, Expression> includes) {
+    private Expression resultTimeSeriesMetadata(TranslationContext context, Expression many, Map<String, Attribute> includes) {
         Expression metadata = many;
         if (dropMetricName) {
             metadata = filterLabels(context, metadata, List.of(LabelMatcher.NAME), true);
@@ -697,7 +689,7 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
                 source,
                 metadata,
                 Literal.keyword(source, context.labelName(included)),
-                includes.get(included),
+                context.metadataValue(includes.get(included)),
                 context.labelPath(included),
                 context.roots()
             );
@@ -918,7 +910,7 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
             if (attribute == null) {
                 key.add(TranslationContext.emitNullExpression(TranslationContext.mapToRef(name)));
             } else if (context.enableTsMetaFunctions() && DataType.isString(attribute.dataType()) == false) {
-                // An operand matched on its time series metadata holds its labels as text, so a key label compares as text.
+                // The other operand may hold the label as text, as a relabel writes it, so a key label compares as text.
                 String keyName = TemporaryNameGenerator.locallyUniqueTemporaryName(attribute.name());
                 key.add(new Alias(attribute.source(), keyName, context.labelText(attribute)));
             } else {

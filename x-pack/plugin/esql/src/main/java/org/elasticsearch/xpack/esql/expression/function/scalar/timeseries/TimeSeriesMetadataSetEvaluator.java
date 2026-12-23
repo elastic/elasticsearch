@@ -10,13 +10,18 @@ package org.elasticsearch.xpack.esql.expression.function.scalar.timeseries;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.RamUsageEstimator;
 import org.elasticsearch.compute.data.Block;
+import org.elasticsearch.compute.data.BooleanBlock;
 import org.elasticsearch.compute.data.BytesRefBlock;
+import org.elasticsearch.compute.data.DoubleBlock;
+import org.elasticsearch.compute.data.IntBlock;
+import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.expression.ExpressionEvaluator;
 import org.elasticsearch.compute.operator.BreakingBytesRefBuilder;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentParser;
+import org.elasticsearch.xpack.esql.core.util.NumericUtils;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -34,6 +39,7 @@ final class TimeSeriesMetadataSetEvaluator extends AbstractTimeSeriesMetadataFun
     private final String key;
     private final List<String> path;
     private final ExpressionEvaluator value;
+    private final boolean unsignedLong;
     private final Set<String> roots;
 
     TimeSeriesMetadataSetEvaluator(
@@ -42,6 +48,7 @@ final class TimeSeriesMetadataSetEvaluator extends AbstractTimeSeriesMetadataFun
         String key,
         List<String> path,
         ExpressionEvaluator value,
+        boolean unsignedLong,
         Set<String> roots
     ) {
         super(driverContext, metadata, value);
@@ -49,6 +56,7 @@ final class TimeSeriesMetadataSetEvaluator extends AbstractTimeSeriesMetadataFun
         this.key = key;
         this.path = path;
         this.value = value;
+        this.unsignedLong = unsignedLong;
         this.roots = roots;
     }
 
@@ -60,7 +68,7 @@ final class TimeSeriesMetadataSetEvaluator extends AbstractTimeSeriesMetadataFun
         BytesRefBlock.Builder result,
         BreakingBytesRefBuilder scratch
     ) throws IOException {
-        List<String> values = written((BytesRefBlock) arguments[0], position);
+        List<Object> values = written(arguments[0], position);
         scratch.clear();
         try (XContentBuilder builder = jsonBuilder(scratch)) {
             builder.startObject();
@@ -83,7 +91,7 @@ final class TimeSeriesMetadataSetEvaluator extends AbstractTimeSeriesMetadataFun
      * out wherever a field holds it and writing it at its path. {@code depth} is the number of path keys leading to this
      * object, or -1 when the object is off the path or there is no value to write, so an object at the path is no conflict.
      */
-    private void copy(XContentParser parser, String prefix, String label, int depth, MetadataWriter writer, List<String> values)
+    private void copy(XContentParser parser, String prefix, String label, int depth, MetadataWriter writer, List<Object> values)
         throws IOException {
         boolean write = depth >= 0 && values.isEmpty() == false;
         while (parser.nextToken() == XContentParser.Token.FIELD_NAME) {
@@ -115,7 +123,7 @@ final class TimeSeriesMetadataSetEvaluator extends AbstractTimeSeriesMetadataFun
     }
 
     /** Writes the key at the rest of its path, from {@code depth} on. */
-    private void write(MetadataWriter writer, int depth, List<String> values) throws IOException {
+    private void write(MetadataWriter writer, int depth, List<Object> values) throws IOException {
         for (int i = depth; i < path.size() - 1; i++) {
             writer.startObject(path.get(i));
         }
@@ -125,18 +133,30 @@ final class TimeSeriesMetadataSetEvaluator extends AbstractTimeSeriesMetadataFun
         }
     }
 
-    /** The non-empty values at {@code position}: PromQL reads an empty value as an absent key, so an empty or missing value writes none. */
-    private static List<String> written(BytesRefBlock values, int position) {
+    /**
+     * The values at {@code position}, each a string or the value of its type. PromQL reads an empty value as an absent key, so an
+     * empty or missing string writes none.
+     */
+    private List<Object> written(Block values, int position) {
         if (values.isNull(position)) {
             return List.of();
         }
         BytesRef scratch = new BytesRef();
         int first = values.getFirstValueIndex(position);
-        var written = new ArrayList<String>(values.getValueCount(position));
+        var written = new ArrayList<>(values.getValueCount(position));
         for (int i = first; i < first + values.getValueCount(position); i++) {
-            BytesRef value = values.getBytesRef(i, scratch);
-            if (value.length > 0) {
-                written.add(value.utf8ToString());
+            switch (values) {
+                case BytesRefBlock strings -> {
+                    BytesRef value = strings.getBytesRef(i, scratch);
+                    if (value.length > 0) {
+                        written.add(value.utf8ToString());
+                    }
+                }
+                case BooleanBlock booleans -> written.add(booleans.getBoolean(i));
+                case DoubleBlock doubles -> written.add(doubles.getDouble(i));
+                case IntBlock ints -> written.add(ints.getInt(i));
+                case LongBlock longs -> written.add(unsignedLong ? NumericUtils.unsignedLongAsNumber(longs.getLong(i)) : longs.getLong(i));
+                default -> throw new IllegalArgumentException("unsupported value block [" + values + "]");
             }
         }
         return written;
@@ -165,11 +185,12 @@ final class TimeSeriesMetadataSetEvaluator extends AbstractTimeSeriesMetadataFun
         String key,
         List<String> path,
         ExpressionEvaluator.Factory value,
+        boolean unsignedLong,
         Set<String> roots
     ) implements ExpressionEvaluator.Factory {
         @Override
         public ExpressionEvaluator get(DriverContext context) {
-            return new TimeSeriesMetadataSetEvaluator(context, metadata.get(context), key, path, value.get(context), roots);
+            return new TimeSeriesMetadataSetEvaluator(context, metadata.get(context), key, path, value.get(context), unsignedLong, roots);
         }
 
         @Override

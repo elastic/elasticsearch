@@ -201,7 +201,8 @@ public abstract class AbstractTimeSeriesMetadataFunction extends EsqlScalarFunct
      * synthetic source writes it: objects nest as the mapping does and keys are sorted in every object. A key is named by its
      * field path, see {@link #find}. Every function streams over the container: a read stops at its key, and a rewrite copies
      * the fields it keeps in their order, writing a set key at its sorted position, so it writes metadata in the
-     * same form: two series with the same labels and values get equal bytes, whichever functions produced them.
+     * form the source does. Equal label sets may still differ in bytes, as their series may hold a label at another path
+     * or with another type: the label set form of {@link TimeSeriesMetadataFilter} is the one to compare them by.
      * A walk carries the label name prefix of the object it is in, see {@link #labelPrefix}, so it names a field without
      * cutting its path apart.
      * <p>
@@ -491,14 +492,14 @@ public abstract class AbstractTimeSeriesMetadataFunction extends EsqlScalarFunct
                 return builder.field(name);
             }
 
-            /** Writes the field {@code name}: one value as a string, several as an array. */
-            void field(String name, List<String> values) throws IOException {
+            /** Writes the field {@code name}: one value as the JSON value of its type, several as an array. */
+            void field(String name, List<?> values) throws IOException {
                 field(name);
                 if (values.size() == 1) {
                     builder.value(values.getFirst());
                 } else {
                     builder.startArray();
-                    for (String value : values) {
+                    for (Object value : values) {
                         builder.value(value);
                     }
                     builder.endArray();

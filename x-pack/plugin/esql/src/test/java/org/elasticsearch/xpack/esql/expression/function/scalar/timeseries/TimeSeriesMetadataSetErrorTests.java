@@ -44,7 +44,7 @@ public class TimeSeriesMetadataSetErrorTests extends ErrorsForCasesWithoutExampl
     @Override
     protected Matcher<String> expectedTypeErrorMatcher(List<Set<DataType>> validPerPosition, List<DataType> signature) {
         return signature.getFirst() == DataType.KEYWORD
-            ? typeErrorMessage(signature, 2, "string")
+            ? typeErrorMessage(signature, 2, "boolean, double, integer, long, string or unsigned_long")
             : typeErrorMessage(signature, 0, "_timeseries");
     }
 }

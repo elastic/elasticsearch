@@ -12,6 +12,7 @@ import org.apache.http.util.EntityUtils;
 import org.elasticsearch.client.Request;
 import org.elasticsearch.client.Response;
 import org.elasticsearch.client.ResponseException;
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.test.rest.ObjectPath;
 import org.elasticsearch.xpack.prometheus.proto.RemoteWrite;
 
@@ -547,6 +548,25 @@ public class PrometheusQueryRangeRestIT extends AbstractPrometheusRestIT {
         wipeDefaultStream();
         ingestTestDataUsingRemoteWriteAndBulk(QUERY_END);
         assertBinopRangeAggGroups();
+    }
+
+    public void testRangeMemoryLimitIdentifiesVectorMatch() throws Exception {
+        ingestTestDataUsingRemoteWrite(QUERY_END);
+        String setting = "esql.intermediate_local_relation_max_size";
+        String expression = "sum by (host) (tx) / on (host) sum by (host) (rx)";
+        updateClusterSettings(Settings.builder().put(setting, "1b").build());
+        try {
+            ResponseException e = expectThrows(ResponseException.class, () -> executeBinopRangeQuery(expression));
+            assertThat(e.getResponse().getStatusLine().getStatusCode(), equalTo(400));
+            ObjectPath error = ObjectPath.createFromResponse(e.getResponse());
+            assertThat(error.evaluate("errorType"), equalTo("bad_data"));
+            assertThat(
+                error.evaluate("error"),
+                containsString("line 1:1: The intermediate results for [" + expression + "] do not fit in memory.")
+            );
+        } finally {
+            updateClusterSettings(Settings.builder().putNull(setting).build());
+        }
     }
 
     public void testRangeExplicitOnMatchesRetainedMetricNames() throws Exception {

@@ -1303,4 +1303,58 @@ public class ColumnChunkPrefetcherTests extends ESTestCase {
             }
         };
     }
+
+    public void testExactColumnPathSeparatesLiteralFromNestedCollision() {
+        ColumnPath literalPath = ColumnPath.get("a.b");
+        ColumnPath nestedPath = ColumnPath.get("a", "b");
+        BlockMetaData block = new BlockMetaData();
+        block.setRowCount(100);
+        block.addColumn(
+            ColumnChunkMetaData.get(
+                literalPath,
+                PrimitiveType.PrimitiveTypeName.INT64,
+                CompressionCodecName.UNCOMPRESSED,
+                Set.of(Encoding.PLAIN),
+                org.apache.parquet.column.statistics.Statistics.createStats(
+                    Types.required(PrimitiveType.PrimitiveTypeName.INT64).named("a.b")
+                ),
+                100L,
+                0L,
+                100,
+                64L,
+                128L
+            )
+        );
+        block.addColumn(
+            ColumnChunkMetaData.get(
+                nestedPath,
+                PrimitiveType.PrimitiveTypeName.INT64,
+                CompressionCodecName.UNCOMPRESSED,
+                Set.of(Encoding.PLAIN),
+                org.apache.parquet.column.statistics.Statistics.createStats(
+                    Types.required(PrimitiveType.PrimitiveTypeName.INT64).named("b")
+                ),
+                5000L,
+                0L,
+                100,
+                512L,
+                1024L
+            )
+        );
+
+        List<CoalescedRangeReader.ByteRange> exactRanges = ColumnChunkPrefetcher.computeColumnChunkRangesForPaths(
+            block,
+            Set.of(literalPath)
+        );
+        assertEquals(List.of(new CoalescedRangeReader.ByteRange(100L, 64L)), exactRanges);
+
+        List<CoalescedRangeReader.ByteRange> legacyRanges = ColumnChunkPrefetcher.computeColumnChunkRanges(block, Set.of("a.b"));
+        assertEquals(2, legacyRanges.size());
+
+        long exactDecode = ParquetDecodeWorkingSet.estimateBytesForPaths(block, Set.of(literalPath));
+        long nestedDecode = ParquetDecodeWorkingSet.estimateBytesForPaths(block, Set.of(nestedPath));
+        long legacyDecode = ParquetDecodeWorkingSet.estimateBytes(block, Set.of("a.b"));
+        assertEquals(exactDecode + nestedDecode, legacyDecode);
+        assertTrue(exactDecode < legacyDecode);
+    }
 }

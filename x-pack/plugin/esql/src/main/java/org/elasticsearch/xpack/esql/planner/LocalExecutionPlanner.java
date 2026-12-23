@@ -81,7 +81,6 @@ import org.elasticsearch.compute.operator.SinkOperator.SinkOperatorFactory;
 import org.elasticsearch.compute.operator.SourceOperator;
 import org.elasticsearch.compute.operator.SourceOperator.SourceOperatorFactory;
 import org.elasticsearch.compute.operator.SparklineGenerateEmptyBucketsOperator;
-import org.elasticsearch.compute.operator.StreamingPageOperator;
 import org.elasticsearch.compute.operator.StringExtractOperator;
 import org.elasticsearch.compute.operator.TimeSeriesCollapseOperator;
 import org.elasticsearch.compute.operator.TsInfoOperator;
@@ -285,6 +284,7 @@ import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 import org.elasticsearch.xpack.esql.score.ScoreMapper;
 import org.elasticsearch.xpack.esql.session.Configuration;
 import org.elasticsearch.xpack.esql.session.EsqlCCSUtils;
+import org.elasticsearch.xpack.esql.streaming.StreamingPageOperator;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -1370,7 +1370,7 @@ public class LocalExecutionPlanner {
             SharedMinCompetitive.Supplier minCompetitive = tryBuildExternalMinCompetitive(topNExec, source, topNExec.minCompetitive());
             TopNOperator.GlobalTopKMergeConfig globalTopKMerge = null;
             if (minCompetitive != null) {
-                if (common.limit > 1) {
+                if (common.limit > 1 && context.plannerSettings().minCompetitiveGlobalMergeEnabled()) {
                     SharedGlobalTopK.Supplier globalTopK = new SharedGlobalTopK.Supplier(
                         blockFactory.breaker(),
                         common.limit,
@@ -1384,7 +1384,9 @@ public class LocalExecutionPlanner {
                 }
             } else if (luceneMinCompetitivePilot != null) {
                 minCompetitive = luceneMinCompetitivePilot.supplier();
-                if (luceneMinCompetitivePilot.globalTopK() != null && common.limit > 1) {
+                if (luceneMinCompetitivePilot.globalTopK() != null
+                    && common.limit > 1
+                    && context.plannerSettings().minCompetitiveGlobalMergeEnabled()) {
                     globalTopKMerge = new TopNOperator.GlobalTopKMergeConfig(
                         luceneMinCompetitivePilot.globalTopK(),
                         context.plannerSettings().minCompetitiveGlobalMergeBatchPages(),

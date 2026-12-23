@@ -40,7 +40,7 @@ import java.util.concurrent.atomic.AtomicReferenceArray;
  * Publishes each search node's reported CPU and thread budget, and how large a share of that
  * capacity each search copy on the node is using.
  * <p>
- * A search node with either no search copies or that has not reported its capacity is left out.
+ * A search node with no search copies or one that has not reported its capacity are left out.
  */
 public class SearchLoadUtilizationMetrics {
 
@@ -188,7 +188,7 @@ public class SearchLoadUtilizationMetrics {
         } catch (ArrayIndexOutOfBoundsException e) {
             final String message = "Failed to record search copy shares for node " + node.getName() + " (" + e.getMessage() + ")";
             assert false : message;
-            logger.error(message, e);
+            logger.warn(message, e);
             return;
         }
 

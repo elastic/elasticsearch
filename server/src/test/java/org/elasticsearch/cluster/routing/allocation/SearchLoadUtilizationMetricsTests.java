@@ -256,7 +256,7 @@ public class SearchLoadUtilizationMetricsTests extends ESTestCase {
         }
     }
 
-    public void testSecondLookOfSameClusterStateUpdateRecordsNothing() {
+    public void testSecondCollectionWithoutNewClusterInfoRecordsNothing() {
         final Reading reading = oneMeasuredCopy();
         publish(reading.state(), reading.info());
         assertThat(measurements(SearchLoadUtilizationMetrics.CPU_UTILIZATION_METRIC_NAME), hasSize(1));

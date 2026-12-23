@@ -1,0 +1,6 @@
+area: ES|QL
+issues:
+ - 138603
+pr: 169659
+summary: Use the request locale in `DATE_PARSE` when no locale option is given
+type: bug

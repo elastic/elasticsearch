@@ -117,6 +117,8 @@ public class EsqlSecurityIT extends ESRestTestCase {
         // Pinned so the data source and dataset authorization tests do not depend on the default, which is off on a
         // stateless release build.
         .setting(Federation.FEDERATION_ENABLED.getKey(), "true")
+        // a reader that isn't renewed goes away within a test
+        .setting("search.keep_alive_interval", "100ms")
         .rolesFile(Resource.fromClasspath("roles.yml"))
         .user("test-admin", "x-pack-test-password", "test-admin", true)
         .user("user1", "x-pack-test-password", "user1", false)
@@ -1069,19 +1071,78 @@ public class EsqlSecurityIT extends ESRestTestCase {
     }
 
     /**
-     * A user with privileges on an alias only can't open a point in time on its index, so a query that needs a snapshot fails.
-     * Without the snapshot, it reads through the alias.
+     * A user with privileges on an alias only can't name the index behind it. The snapshot of the query opens on the alias, also
+     * when a wildcard matched it, and keeps its filter.
      */
     public void testAliasOnlyPrivilegesWithInlineStats() throws Exception {
-        String query = "from first-alias | inline stats total = sum(value) | stats rows = count(*), total = max(total)";
-        if (EsqlFlags.QUERY_SNAPSHOT_FEATURE_FLAG.isEnabled()) {
-            ResponseException e = expectThrows(ResponseException.class, () -> runESQLCommand("alias_user1", query));
-            assertThat(e.getResponse().getStatusLine().getStatusCode(), equalTo(HttpStatus.SC_FORBIDDEN));
-            assertThat(e.getMessage(), containsString("indices:data/read/open_point_in_time"));
-        } else {
-            Response resp = runESQLCommand("alias_user1", query);
+        for (String from : List.of("first-alias", "first-*", "first-*,index-*", "*,-lookup-*,-second-*")) {
+            Response resp = runESQLCommand(
+                "alias_user1",
+                "from " + from + " | where value is not null | inline stats total = sum(value) | stats rows = count(*), total = max(total)"
+            );
             assertOK(resp);
-            assertThat(entityAsMap(resp).get("values"), equalTo(List.of(List.of(1, 31.0))));
+            assertThat("from " + from, entityAsMap(resp).get("values"), equalTo(List.of(List.of(1, 31.0))));
+        }
+    }
+
+    /**
+     * The alias points to a data stream, and its role filters the documents.
+     */
+    public void testAliasOnlyPrivilegesOnADataStreamWithInlineStats() throws Exception {
+        createDataStream();
+        String inlineStats = " | INLINE STATS c = COUNT(*) | STATS rows = COUNT(*), c = MAX(c)";
+        for (String from : List.of("alias-foo", "alias-*")) {
+            Response resp = runESQLCommand("logs_foo_after_2021_alias", "FROM " + from + inlineStats);
+            assertThat(from, entityAsMap(resp).get("values"), equalTo(List.of(List.of(1, 1))));
+        }
+        for (String from : List.of("logs-foo", "logs-*")) {
+            Response resp = runESQLCommand("logs_foo_all", "FROM " + from + inlineStats);
+            assertThat(from, entityAsMap(resp).get("values"), equalTo(List.of(List.of(2, 2))));
+        }
+    }
+
+    /**
+     * The branches and the fetch of a {@code FORK} read the snapshot through the alias.
+     */
+    public void testAliasOnlyPrivilegesWithAForkThatFetches() throws Exception {
+        assumeTrue("the fetch of a FORK reads the query snapshot", EsqlFlags.QUERY_SNAPSHOT_FEATURE_FLAG.isEnabled());
+        assumeTrue("the fetch_phase pragma needs a snapshot build", Build.current().isSnapshot());
+        EsqlResult fetched = assertFetchPhaseMatchesEager("alias_user1", """
+            FROM first-*
+            | FORK (WHERE value > 0 | SORT value DESC | LIMIT 5) (WHERE value > 1 | SORT value DESC | LIMIT 5)
+            | SORT value DESC, _fork
+            | LIMIT 5
+            | KEEP value, org, _fork""");
+        assertThat(fetched.values("org"), equalTo(List.of("sales", "sales")));
+    }
+
+    /**
+     * The query reads its index again three keep-alives after it opened its snapshot. The renewals keep the readers open until
+     * then, though the user can't name the index they renew.
+     */
+    public void testAliasOnlyPrivilegesRenewTheSnapshot() throws Exception {
+        assumeTrue("needs the query snapshot", EsqlFlags.QUERY_SNAPSHOT_FEATURE_FLAG.isEnabled());
+        assumeTrue("delay() is only available in snapshot builds", Build.current().isSnapshot());
+        // the default can't be above the max
+        updateClusterSettings(
+            adminClient(),
+            Settings.builder().put("search.default_keep_alive", "1s").put("search.max_keep_alive", "2s").build()
+        );
+        try {
+            Response resp = runESQLCommand("alias_user1", """
+                FROM first-alias
+                | WHERE value IN (FROM first-alias | SORT value | LIMIT 1 | WHERE delay(6s) | KEEP value)
+                | KEEP value, org
+                | LIMIT 10""");
+            assertOK(resp);
+            Map<String, Object> result = entityAsMap(resp);
+            assertThat(result.get("values"), equalTo(List.of(List.of(31.0, "sales"))));
+            assertThat(result.get("is_partial"), equalTo(false));
+        } finally {
+            updateClusterSettings(
+                adminClient(),
+                Settings.builder().putNull("search.default_keep_alive").putNull("search.max_keep_alive").build()
+            );
         }
     }
 

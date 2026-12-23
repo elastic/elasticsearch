@@ -10,10 +10,8 @@
 package org.elasticsearch.action.search;
 
 import org.elasticsearch.action.ActionRequestValidationException;
-import org.elasticsearch.action.IndicesRequest;
 import org.elasticsearch.action.UntypedActionRequest;
 import org.elasticsearch.action.ValidateActions;
-import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.action.support.TransportAction;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.StreamOutput;
@@ -22,13 +20,13 @@ import org.elasticsearch.core.TimeValue;
 import java.util.Objects;
 
 /**
- * Renews the readers of a point in time, see {@link TransportRenewPointInTimeAction}. Its indices are those of the point in
- * time, as for a search on it.
+ * Renews the readers of a point in time, see {@link TransportRenewPointInTimeAction}. Like {@link ClosePointInTimeRequest} it
+ * names no indices: it reads nothing, and a user whose privileges come through an alias can't name the ones of the point in
+ * time.
  */
-public class RenewPointInTimeRequest extends UntypedActionRequest implements IndicesRequest {
+public class RenewPointInTimeRequest extends UntypedActionRequest {
     private final BytesReference id;
     private final TimeValue keepAlive;
-    private String[] indices;
 
     /**
      * @param id        the id of the point in time
@@ -45,19 +43,6 @@ public class RenewPointInTimeRequest extends UntypedActionRequest implements Ind
 
     public TimeValue keepAlive() {
         return keepAlive;
-    }
-
-    @Override
-    public String[] indices() {
-        if (indices == null) {
-            indices = SearchContextId.decodeIndices(id);
-        }
-        return indices;
-    }
-
-    @Override
-    public IndicesOptions indicesOptions() {
-        return IndicesOptions.STRICT_NO_EXPAND_FORBID_CLOSED;
     }
 
     @Override

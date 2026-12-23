@@ -58,8 +58,10 @@ import org.elasticsearch.xpack.esql.core.type.TypeConflictedField;
 import org.elasticsearch.xpack.esql.core.type.UnsupportedEsField;
 import org.elasticsearch.xpack.esql.index.EsIndex;
 import org.elasticsearch.xpack.esql.index.FieldSemantics;
+import org.elasticsearch.xpack.esql.index.GrantedNames;
 import org.elasticsearch.xpack.esql.index.IndexProperties;
 import org.elasticsearch.xpack.esql.index.IndexResolution;
+import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.elasticsearch.xpack.esql.type.EsqlDataTypeRegistry;
 import org.elasticsearch.xpack.esql.view.IndexViewOrigins;
 
@@ -240,7 +242,8 @@ public class IndexResolver {
                 requestFilter,
                 includeAllDimensions,
                 nestedScope,
-                false,
+                // the query's snapshot opens on the names security grants
+                EsqlFlags.QUERY_SNAPSHOT_FEATURE_FLAG.isEnabled(),
                 hasTimeSeriesAggregation
             ),
             nestedScope,
@@ -467,7 +470,9 @@ public class IndexResolver {
 
             l.onResponse(
                 new Versioned<>(
-                    mergedMappings(indexPattern, allowEmpty, info, trackUnmappedFieldIndices, originalIndexExtractor),
+                    mergedMappings(indexPattern, allowEmpty, info, trackUnmappedFieldIndices, originalIndexExtractor).withGrantedNames(
+                        GrantedNames.from(response.caps(), request.fieldCapsRequest().indicesOptions().resolveCrossProjectIndexExpression())
+                    ),
                     info.minTransportVersion()
                 )
             );

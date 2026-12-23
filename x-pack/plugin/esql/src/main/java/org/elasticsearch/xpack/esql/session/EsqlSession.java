@@ -140,6 +140,7 @@ import org.elasticsearch.xpack.esql.expression.function.UnresolvedFunction;
 import org.elasticsearch.xpack.esql.expression.function.grouping.BucketColumnMetadata;
 import org.elasticsearch.xpack.esql.expression.promql.function.PromqlFunctionRegistry;
 import org.elasticsearch.xpack.esql.index.EsIndex;
+import org.elasticsearch.xpack.esql.index.GrantedNames;
 import org.elasticsearch.xpack.esql.index.IndexProperties;
 import org.elasticsearch.xpack.esql.index.IndexResolution;
 import org.elasticsearch.xpack.esql.inference.InferenceResolution;
@@ -235,6 +236,7 @@ import java.util.TreeSet;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.LongFunction;
+import java.util.stream.Stream;
 
 import static java.util.stream.Collectors.toSet;
 import static org.elasticsearch.xpack.esql.session.SessionUtils.checkPagesBelowSize;
@@ -465,6 +467,11 @@ public class EsqlSession {
     }
 
     private volatile PlanSnapshot planSnapshot = PlanSnapshot.EMPTY;
+
+    /**
+     * The names under which the query may read the indices of each of its patterns.
+     */
+    private volatile Map<String, GrantedNames> grantedNames = Map.of();
 
     public PlanSnapshot planSnapshot() {
         return planSnapshot;
@@ -1155,7 +1162,8 @@ public class EsqlSession {
             configuration,
             minimumVersion,
             request.filter(),
-            QuerySnapshots.keepAlive(services.clusterService().getClusterSettings())
+            QuerySnapshots.keepAlive(services.clusterService().getClusterSettings()),
+            grantedNames
         );
         ActionListener<QuerySnapshot> opened = listener.delegateFailure((l, snapshot) -> {
             Exception denied = snapshot.skippedClusters().values().stream().filter(QuerySnapshots::unauthorized).findFirst().orElse(null);
@@ -4037,6 +4045,15 @@ public class EsqlSession {
         return physicalPlan;
     }
 
+    private static Map<String, GrantedNames> grantedNames(Collection<IndexResolution> main, Collection<IndexResolution> linked) {
+        Map<String, GrantedNames> names = new HashMap<>();
+        Stream.concat(main.stream(), linked.stream())
+            .filter(IndexResolution::isValid)
+            .map(IndexResolution::get)
+            .forEach(index -> names.putIfAbsent(index.name(), index.grantedNames()));
+        return names;
+    }
+
     private LogicalPlan analyzedPlan(
         LogicalPlan parsed,
         UnmappedResolution unmappedResolution,
@@ -4052,6 +4069,7 @@ public class EsqlSession {
             indexResolutions.add(r.exemplarsResolution());
         }
         handleFieldCapsFailures(configuration.allowPartialResults(), executionInfo, indexResolutions);
+        grantedNames = grantedNames(indexResolutions, r.linkedResolution().values());
         AnalyzerContext analyzerContext = new AnalyzerContext(
             configuration,
             functionRegistry,

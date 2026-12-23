@@ -1114,41 +1114,10 @@ public class AuthorizationServiceTests extends ESTestCase {
     }
 
     /**
-     * Renewing a point in time takes the privilege to search its indices.
+     * Renewing or closing a point in time reads nothing, so it takes no privileges on its indices. A user whose privileges come
+     * only through an alias couldn't name them.
      */
-    public void testRenewPITAgainstIndex() {
-        RoleDescriptor role = new RoleDescriptor(
-            "search_index",
-            null,
-            new IndicesPrivileges[] { IndicesPrivileges.builder().indices("index-*").privileges("read").build() },
-            null
-        );
-        roleMap.put(role.getName(), role);
-        final Authentication authentication = createAuthentication(new User("test renew user", role.getName()));
-        final String requestId = AuditUtil.getOrGenerateRequestId(threadContext);
-        final String indexName = "index-" + randomAlphaOfLengthBetween(1, 5);
-        final ClusterState clusterState = mockMetadataWithIndex(indexName);
-        final IndexMetadata indexMetadata = clusterState.metadata().getProject(projectId).index(indexName);
-
-        RenewPointInTimeRequest request = new RenewPointInTimeRequest(
-            createEncodedPIT(indexMetadata.getIndex()),
-            TimeValue.timeValueMinutes(1)
-        );
-        authorize(authentication, TransportRenewPointInTimeAction.TYPE.name(), request);
-        verify(auditTrail).accessGranted(
-            eq(requestId),
-            eq(authentication),
-            eq(TransportRenewPointInTimeAction.TYPE.name()),
-            eq(request),
-            authzInfoRoles(new String[] { role.getName() })
-        );
-        verifyNoMoreInteractions(auditTrail);
-    }
-
-    /**
-     * A user who can't search the indices of a point in time can't renew it, but can close it.
-     */
-    public void testRenewPITAgainstUnauthorizedIndexIsDenied() {
+    public void testRenewAndClosePITNeedNoPrivilegesOnItsIndices() {
         RoleDescriptor role = new RoleDescriptor(
             "search_public",
             null,
@@ -1160,33 +1129,24 @@ public class AuthorizationServiceTests extends ESTestCase {
         final String requestId = AuditUtil.getOrGenerateRequestId(threadContext);
         final ClusterState clusterState = mockMetadataWithIndex("private");
         final IndexMetadata indexMetadata = clusterState.metadata().getProject(projectId).index("private");
+        final BytesReference pit = createEncodedPIT(indexMetadata.getIndex());
 
-        RenewPointInTimeRequest request = new RenewPointInTimeRequest(
-            createEncodedPIT(indexMetadata.getIndex()),
-            TimeValue.timeValueMinutes(1)
-        );
-        assertThrowsAuthorizationException(
-            () -> authorize(authentication, TransportRenewPointInTimeAction.TYPE.name(), request),
+        final Map<String, TransportRequest> requests = Map.of(
             TransportRenewPointInTimeAction.TYPE.name(),
-            "pit-renewer"
+            new RenewPointInTimeRequest(pit, TimeValue.timeValueMinutes(1)),
+            TransportClosePointInTimeAction.TYPE.name(),
+            new ClosePointInTimeRequest(pit)
         );
-        verify(auditTrail).accessDenied(
-            eq(requestId),
-            eq(authentication),
-            eq(TransportRenewPointInTimeAction.TYPE.name()),
-            eq(request),
-            authzInfoRoles(new String[] { role.getName() })
-        );
-
-        ClosePointInTimeRequest close = new ClosePointInTimeRequest(createEncodedPIT(indexMetadata.getIndex()));
-        authorize(authentication, TransportClosePointInTimeAction.TYPE.name(), close);
-        verify(auditTrail).accessGranted(
-            eq(requestId),
-            eq(authentication),
-            eq(TransportClosePointInTimeAction.TYPE.name()),
-            eq(close),
-            authzInfoRoles(new String[] { role.getName() })
-        );
+        requests.forEach((action, request) -> {
+            authorize(authentication, action, request);
+            verify(auditTrail).accessGranted(
+                eq(requestId),
+                eq(authentication),
+                eq(action),
+                eq(request),
+                authzInfoRoles(new String[] { role.getName() })
+            );
+        });
         verifyNoMoreInteractions(auditTrail);
     }
 

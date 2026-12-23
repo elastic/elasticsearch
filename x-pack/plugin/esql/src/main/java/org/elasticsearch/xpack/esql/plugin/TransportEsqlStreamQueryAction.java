@@ -234,10 +234,7 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
         );
         // The task keeps them too, for the delete or cancel of a stream: it will check its caller against them while nothing is stored yet.
         streamTask(task).setOriginHeaders(originHeaders);
-        ActionListener<ActionResponse.Empty> failingStream = listener.delegateResponse(
-            (l, e) -> request.streamSubscriber().failBeforeStart(null, e, l)
-        );
-        requestExecutor.execute(ActionRunnable.wrap(failingStream, l -> prepareAndExecuteWithLogging(task, request, originHeaders, l)));
+        requestExecutor.execute(ActionRunnable.wrap(listener, l -> prepareAndExecuteWithLogging(task, request, originHeaders, l)));
     }
 
     private void prepareAndExecuteWithLogging(
@@ -499,7 +496,7 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
                             result.completionInfo(),
                             PlanExecutor.outcomeOf(startFailure)
                         );
-                        listener.onFailure(startFailure);
+                        request.streamSubscriber().completeAction(startFailure, listener);
                         return;
                     }
                     publisher.registerProducer().finish();
@@ -540,14 +537,7 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
                     result.completionInfo(),
                     QueryMetricsListener.Outcome.SUCCESS
                 );
-                publisher.addCloseListener(ActionListener.running(() -> {
-                    Exception consumerFailure = publisher.failure();
-                    if (consumerFailure != null) {
-                        listener.onFailure(consumerFailure);
-                    } else {
-                        listener.onResponse(ActionResponse.Empty.INSTANCE);
-                    }
-                }));
+                request.streamSubscriber().completeAction(null, listener);
                 CancellableTask cancellableTask = (CancellableTask) task;
                 cancellableTask.addListener(() -> publisher.failStream(new TaskCancelledException(cancellableTask.getReasonCancelled())));
             }, failure -> {
@@ -569,24 +559,12 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
                     threadPool.getThreadContext()
                 );
                 executionInfo.addFailedWork(DriverCompletionInfo.EMPTY.withPeakMemory(footer.failedPeakMemoryBytes()));
-                Exception actionFailure = withConsumerFailure(publisher, ex);
                 if (streamStarted.get()) {
                     publisher.failStream(ex, footer);
-                    listener.onFailure(actionFailure);
-                } else {
-                    request.streamSubscriber().failBeforeStart(footer, actionFailure, listener);
                 }
+                request.streamSubscriber().completeAction(ex, listener);
             })
         );
-    }
-
-    private static Exception withConsumerFailure(PageStreamPublisher publisher, Exception computeFailure) {
-        Exception consumerFailure = publisher.failure();
-        if (consumerFailure == null || consumerFailure == computeFailure) {
-            return computeFailure;
-        }
-        consumerFailure.addSuppressed(computeFailure);
-        return consumerFailure;
     }
 
     /**
@@ -613,7 +591,7 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
     @FunctionalInterface
     private interface StreamStarter {
         /**
-         * @return the failure that kept the stream from starting, or {@code null}
+         * @return the failure that ended the stream as it started, or {@code null}
          */
         Exception start(List<ColumnInfoImpl> columns, boolean[] nullColumns, ZoneId zoneId);
     }
@@ -632,12 +610,8 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
     ) {
         request.streamSubscriber()
             .start(new StreamHeader(columns, nullColumns, zoneId, streamId, stats.get(), originHeaders, onWriterCreated), stats, publisher);
-        Exception startFailure = publisher.failure();
-        if (startFailure != null) {
-            return startFailure;
-        }
         streamStarted.set(true);
-        return null;
+        return publisher.failure();
     }
 
     static List<ColumnInfoImpl> buildColumns(List<Attribute> output, Map<NameId, Map<String, Object>> columnMetadata) {

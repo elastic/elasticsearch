@@ -198,7 +198,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
     private volatile long firstRow;
     private volatile SystemIndexStreamWriter writer;
     private volatile Exception storeFailure;
-    private volatile StreamFooter preStartFooter;
+    private volatile boolean streamCancelled;
     private volatile String streamId;
     private final AtomicLong rowsSeen = new AtomicLong();
     private volatile long currentOffset;
@@ -475,8 +475,20 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
             finishAtLimit();
             EsqlStreamSubscription subscription = this.subscription;
             if (subscription != null) {
-                subscription.cancel();
+                cancel(subscription);
             }
+        }
+    }
+
+    private void cancel(EsqlStreamSubscription subscription) {
+        streamCancelled = true;
+        subscription.cancel();
+    }
+
+    private void cancelUnlessStoring() {
+        EsqlStreamSubscription subscription = this.subscription;
+        if (subscription != null && writer == null) {
+            cancel(subscription);
         }
     }
 
@@ -484,7 +496,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
         EsqlStreamSubscription subscription = this.subscription;
         if (storeFailure != null && limitReached()) {
             finishAtLimit();
-            subscription.cancel();
+            cancel(subscription);
         } else if (writer == null) {
             subscription.request(1);
         } else {
@@ -494,13 +506,13 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
 
     private void release() {
         releasedMillis.compareAndSet(-1, (nanoTime.getAsLong() - startNanos) / 1_000_000L);
-        if (deferredSendState.compareAndSet(SendState.IN_PROGRESS, SendState.RELEASED_IN_PROGRESS) == false) {
+        boolean sending = deferredSendState.compareAndSet(SendState.IN_PROGRESS, SendState.RELEASED_IN_PROGRESS);
+        if (sending == false) {
             recordMetrics();
         }
-        EsqlStreamSubscription subscription = this.subscription;
         try {
-            if (subscription != null && writer == null) {
-                subscription.cancel();
+            if (sending == false) {
+                cancelUnlessStoring();
             }
         } finally {
             Page page = inFlightPage.getAndSet(null);
@@ -522,19 +534,19 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
             logger.debug("transport failure after stream started; delivering the error via the publisher", e);
             return;
         }
-        failBeforeStart(preStartFooter, e);
+        failBeforeStart(e);
     }
 
-    private void failBeforeStart(@Nullable StreamFooter footer, Exception e) {
+    private void failBeforeStart(Exception e) {
         try {
             if (terminalEmitted.compareAndSet(false, true) == false) {
                 logger.debug("failure response already sent; discarding duplicate onFailure", e);
                 return;
             }
             decideTermination(terminationOf(e));
-            StreamFooter sent = footer != null ? footer : fallbackFailureFooter(e);
+            StreamFooter sent = fallbackFailureFooter(e);
             RestStatus status = RestStatus.fromCode(sent.status());
-            RestResponse response = RestResponse.chunked(status, new NdjsonFooterBodyPart(sent, false), this::release);
+            RestResponse response = RestResponse.chunked(status, new NdjsonFooterBodyPart(sent, false, false), this::release);
             if (e instanceof ElasticsearchException ese) {
                 response.copyHeaders(ese);
             }
@@ -559,6 +571,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
             } finally {
                 if (deferredSendState.getAndSet(SendState.IDLE) == SendState.RELEASED_IN_PROGRESS) {
                     recordMetrics();
+                    cancelUnlessStoring();
                 }
             }
         }
@@ -587,8 +600,8 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
             pendingPagePart = null;
             pendingTerminalPart = null;
         }
-        release();
         subscription.fail(e);
+        release();
         if (status != RestStatus.OK) {
             return;
         }
@@ -686,8 +699,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
 
     @Override
     public void onError(@Nullable StreamFooter footer, Exception e) {
-        if (subscribed == false) {
-            preStartFooter = footer;
+        if (streamCancelled || subscribed == false) {
             return;
         }
         if (footer == null) {
@@ -908,6 +920,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
     private class NdjsonFooterBodyPart implements ChunkedRestResponseBodyPart {
         private final StreamFooter footer;
         private final boolean complete;
+        private final boolean queryStarted;
         private boolean encoded = false;
 
         private RecyclerBytesStreamOutput target;
@@ -926,8 +939,13 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
         private Iterator<? extends ToXContent> contentIterator;  // built on the first encodeChunk
 
         NdjsonFooterBodyPart(StreamFooter footer, boolean complete) {
+            this(footer, complete, true);
+        }
+
+        NdjsonFooterBodyPart(StreamFooter footer, boolean complete, boolean queryStarted) {
             this.footer = footer;
             this.complete = complete;
+            this.queryStarted = queryStarted;
         }
 
         @Override
@@ -958,7 +976,9 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
                     Iterator<? extends ToXContent> statusChunk = Iterators.single((b, p) -> {
                         b.field("status", footer.status());
                         b.field("took", footer.tookMillis());
-                        b.field(EsqlExecutionInfo.IS_PARTIAL_FIELD.getPreferredName(), footer.isPartial());
+                        if (queryStarted) {
+                            b.field(EsqlExecutionInfo.IS_PARTIAL_FIELD.getPreferredName(), footer.isPartial());
+                        }
                         b.array("warnings", footer.warnings().toArray(String[]::new));
                         b.field("complete", complete);
                         if (streamId != null && complete == false && footer.error() instanceof StreamOffsetOutOfRangeException == false) {

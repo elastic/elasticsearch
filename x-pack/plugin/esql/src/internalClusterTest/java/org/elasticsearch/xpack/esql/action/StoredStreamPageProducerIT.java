@@ -772,8 +772,9 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
         awaitStored();
         ManualRead read = new ManualRead(id("cancel-late"));
         read.subscription.request(1);
-        assertBusy(() -> assertThat("the read ended", read.completions, hasSize(1)));
+        safeAwait(read.readReturned);
         assertThat("the first page was delivered, the second one waits for demand", read.rows.get(), equalTo(3));
+        assertThat("the action waits for the last call to the listener", read.completions, empty());
 
         TaskCancelHelper.cancel(read.task, "test");
         read.subscription.request(2);

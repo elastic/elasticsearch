@@ -11,34 +11,56 @@ package org.elasticsearch.columnar.string;
 /**
  * Holds the parameters that determine how a plain column is written.
  *
- * @param capturesBounds      whether the bounds of each chunk are captured for a skip region
+ * @param skipKind            the kind that writes the skip region that serves terms and order, which is the separators
+ *                            of an ordered column or the filters of the chunks, or null where the column writes none
+ * @param chunkRanges         whether the bounds of the chunks are written, beside {@code skipKind}, for range and prefix
+ *                            queries
  * @param streamsValues       whether bytes are copied from the cursor a piece at a time instead of read as values
  * @param checksOrder         whether each value is compared with the one before it to find out whether the column is sorted
  * @param skipsRepeatedValueReads whether a value the cursor reports as a repeat is written without being read
  */
-record PlainWritePlan(boolean capturesBounds, boolean streamsValues, boolean checksOrder, boolean skipsRepeatedValueReads) {
+record PlainWritePlan(
+    PlainSkipKind skipKind,
+    boolean chunkRanges,
+    boolean streamsValues,
+    boolean checksOrder,
+    boolean skipsRepeatedValueReads
+) {
 
     /**
-     * Returns the plan for a column, given its options and what its cursor offers.
-     * At most one of {@code capturesBounds}, {@code streamsValues} and {@code checksOrder} is true.
+     * Returns the plan for a column, given the regions it asks for and what its cursor offers. Exactly one of three
+     * holds: a region captures the column, or {@code streamsValues} is true, or {@code checksOrder} is true.
      *
-     * @param skipIndexRequested      whether the column's options ask for a skip region of bounds or of filters. Each
-     *                                needs every value, so it rules out copying bytes without reading them
-     * @param skipIndexOutputAvailable whether the caller gave an output to write the region to
+     * <p>Capturing needs the values, whether they feed separators, filters or bounds, so it does not stream. Where the
+     * cursor reports repeats, a repeat of a value already seen cannot change a bound and is not read. A column that does
+     * not capture streams only if its inputs cannot be ascending, because an ascending column must be read to be found
+     * out.
+     *
+     * @param requested                the kind of region that serves terms and order the column's options ask for, or null
+     * @param chunkRangesRequested     whether the column's options ask for the bounds of its chunks
+     * @param skipIndexOutputAvailable whether the caller gave an output to write the regions to
      * @param inputsStream             whether the cursor can hand over values without a caller holding them, and report
      *                                 which ones repeat the value before
      * @param inputsMayBeSorted        whether the values may arrive in ascending term order
      */
     static PlainWritePlan of(
-        boolean skipIndexRequested,
+        PlainSkipKind requested,
+        boolean chunkRangesRequested,
         boolean skipIndexOutputAvailable,
         boolean inputsStream,
         boolean inputsMayBeSorted
     ) {
-        final boolean capturesBounds = skipIndexRequested && skipIndexOutputAvailable;
-        final boolean streamsValues = inputsStream && inputsMayBeSorted == false && capturesBounds == false;
-        final boolean checksOrder = streamsValues == false && capturesBounds == false;
-        final boolean skipsRepeatedValueReads = capturesBounds && inputsStream;
-        return new PlainWritePlan(capturesBounds, streamsValues, checksOrder, skipsRepeatedValueReads);
+        final PlainSkipKind skipKind = skipIndexOutputAvailable ? requested : null;
+        final boolean chunkRanges = skipIndexOutputAvailable && chunkRangesRequested;
+        final boolean captures = skipKind != null || chunkRanges;
+        final boolean streamsValues = inputsStream && inputsMayBeSorted == false && captures == false;
+        final boolean checksOrder = streamsValues == false && captures == false;
+        final boolean skipsRepeatedValueReads = captures && inputsStream;
+        return new PlainWritePlan(skipKind, chunkRanges, streamsValues, checksOrder, skipsRepeatedValueReads);
+    }
+
+    /** Whether the values of each chunk are captured for a skip region. */
+    boolean capturesValues() {
+        return skipKind != null || chunkRanges;
     }
 }

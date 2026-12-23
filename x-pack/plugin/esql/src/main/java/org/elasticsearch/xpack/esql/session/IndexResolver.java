@@ -709,6 +709,7 @@ public class IndexResolver {
         // TODO flattened is simpler - could we get away with that?
         ScopedName[] names = fieldsCaps.keySet().toArray(new ScopedName[0]);
         Arrays.sort(names, SCOPED_NAME_ORDER);
+        Map<String, Set<String>> ownersOfChildNames = ownersOfChildNames(names);
         Map<String, EsField> rootFields = new HashMap<>();
         for (ScopedName scopedName : names) {
             String fullName = scopedName.name();
@@ -782,7 +783,7 @@ public class IndexResolver {
                     firstUnsupportedParent.getName(),
                     new HashMap<>()
                 );
-            String conflict = child ? collectedFieldCaps.ownership.conflict(fullName) : null;
+            String conflict = child && ownersOfChildNames.get(fullName).size() > 1 ? ownershipConflict(fullName, fieldsInfo) : null;
             if (conflict != null) {
                 field = new InvalidMappedRoleField(field.getName(), conflict, field.getProperties());
             } else if (field.getDataType() == NESTED) {
@@ -803,63 +804,78 @@ public class IndexResolver {
         Map<ScopedName, IndexFieldCapabilitiesWithSourceHash> fieldsCaps,
         // The map won't contain entries without duplicates, i.e., it's number of occurrences - 1.
         Map<String, Integer> indexMappingHashDuplicates,
-        Map<String, Set<String>> fieldToMappedIndices,
-        Ownership ownership
+        Map<String, Set<String>> fieldToMappedIndices
     ) {}
 
     /**
-     * The documents that hold each name in each mapping: the nested object nearest above it, or {@code ""} for the top-level
-     * documents. A field of the nested objects of a collection is a role conflict where they differ, as the field holds one value
-     * per document of a different kind in each.
-     *
-     * @param indicesByMapping the indices of each mapping hash
+     * The owners of each name that some index maps as a field of nested objects: the nested object nearest above it, or {@code ""}
+     * for the top-level documents. Only such a name can be a role conflict, so the other names are not looked at.
      */
-    private record Ownership(Map<String, Map<String, Set<String>>> mappingsByOwner, Map<String, List<String>> indicesByMapping) {
-        void add(String name, List<String> scopes, String mapping) {
-            mappingsByOwner.computeIfAbsent(name, k -> new HashMap<>())
-                .computeIfAbsent(scopes.isEmpty() ? "" : scopes.getLast(), k -> new HashSet<>())
-                .add(mapping);
-        }
-
-        /** How the indices disagree on the documents that hold {@code name}, or {@code null} if they agree. */
-        @Nullable
-        String conflict(String name) {
-            Map<String, Set<String>> byOwner = mappingsByOwner.getOrDefault(name, Map.of());
-            if (byOwner.size() < 2) {
-                return null;
+    private static Map<String, Set<String>> ownersOfChildNames(ScopedName[] names) {
+        Map<String, Set<String>> owners = new HashMap<>();
+        for (ScopedName name : names) {
+            if (name.scopes().isEmpty() == false) {
+                owners.put(name.name(), new HashSet<>());
             }
-            Map<String, Set<String>> indicesByOwner = new TreeMap<>(Comparator.reverseOrder());
-            byOwner.forEach((owner, mappings) -> {
-                Set<String> indices = indicesByOwner.computeIfAbsent(owner, k -> new TreeSet<>());
-                mappings.forEach(mapping -> indices.addAll(indicesByMapping.get(mapping)));
-            });
-            StringBuilder message = new StringBuilder("it is a field of ");
-            boolean first = true;
-            for (Map.Entry<String, Set<String>> entry : indicesByOwner.entrySet()) {
-                if (first == false) {
-                    message.append(" and of ");
+        }
+        if (owners.isEmpty() == false) {
+            for (ScopedName name : names) {
+                Set<String> ownersOfName = owners.get(name.name());
+                if (ownersOfName != null) {
+                    ownersOfName.add(owner(name.scopes()));
                 }
-                first = false;
-                message.append(entry.getKey().isEmpty() ? "the top-level documents" : "nested [" + entry.getKey() + "]");
-                message.append(" in ").append(sample(entry.getValue()));
             }
-            return message.toString();
         }
+        return owners;
+    }
 
-        /** How many indices of each owner the message names before it counts the others, as a type conflict does. */
-        private static final int MAX_INDICES_TO_DISPLAY = 3;
+    private static String owner(List<String> scopes) {
+        return scopes.isEmpty() ? "" : scopes.getLast();
+    }
 
-        private static String sample(Set<String> indices) {
-            if (indices.size() <= MAX_INDICES_TO_DISPLAY) {
-                return indices.toString();
+    /**
+     * How the indices disagree on the documents that hold {@code name}, a field of nested objects in some of them. It holds one value
+     * per document of a different kind in each. Like {@link #conflictingTypes}, walks every index response, as the occurrences are
+     * deduplicated by mapping hash, so it is only built for a name in conflict.
+     */
+    private static String ownershipConflict(String name, FieldsInfo fieldsInfo) {
+        Map<String, Set<String>> indicesByOwner = new TreeMap<>(Comparator.reverseOrder());
+        for (FieldCapabilitiesIndexResponse ir : fieldsInfo.caps().getIndexResponses()) {
+            Map<String, IndexFieldCapabilities> fields = ir.get();
+            IndexFieldCapabilities fc = fields.get(name);
+            // A key is held by the documents that hold its field
+            IndexFieldCapabilities holder = fc != null ? fc : flattenedRoot(fields, name);
+            List<String> scopes = holder == null ? null : scopes(holder, fields);
+            if (scopes != null) {
+                indicesByOwner.computeIfAbsent(owner(scopes), k -> new TreeSet<>()).add(ir.getIndexName());
             }
-            int others = indices.size() - MAX_INDICES_TO_DISPLAY;
-            return indices.stream().limit(MAX_INDICES_TO_DISPLAY).toList()
-                + " and ["
-                + others
-                + "] other "
-                + (others == 1 ? "index" : "indices");
         }
+        StringBuilder message = new StringBuilder("it is a field of ");
+        boolean first = true;
+        for (Map.Entry<String, Set<String>> entry : indicesByOwner.entrySet()) {
+            if (first == false) {
+                message.append(" and of ");
+            }
+            first = false;
+            message.append(entry.getKey().isEmpty() ? "the top-level documents" : "nested [" + entry.getKey() + "]");
+            message.append(" in ").append(sample(entry.getValue()));
+        }
+        return message.toString();
+    }
+
+    /** How many indices of each owner a role conflict names before it counts the others, as a type conflict does. */
+    private static final int MAX_INDICES_TO_DISPLAY = 3;
+
+    private static String sample(Set<String> indices) {
+        if (indices.size() <= MAX_INDICES_TO_DISPLAY) {
+            return indices.toString();
+        }
+        int others = indices.size() - MAX_INDICES_TO_DISPLAY;
+        return indices.stream().limit(MAX_INDICES_TO_DISPLAY).toList()
+            + " and ["
+            + others
+            + "] other "
+            + (others == 1 ? "index" : "indices");
     }
 
     /**
@@ -879,7 +895,6 @@ public class IndexResolver {
         Map<String, Integer> indexMappingHashToDuplicateCount = new HashMap<>();
         Map<ScopedName, IndexFieldCapabilitiesWithSourceHash> fieldsCaps = new HashMap<>();
         Map<String, Set<String>> fieldToMappedIndices = trackUnmappedFieldIndices ? new HashMap<>() : null;
-        Ownership ownership = new Ownership(new HashMap<>(), new HashMap<>());
         // The names each mapping maps under a nested object, which are no fields of the top-level documents
         Map<String, Set<String>> nestedNamesByMapping = new HashMap<>();
         List<FieldCapabilitiesIndexResponse> responses = fieldCapsResponse.getIndexResponses();
@@ -892,9 +907,6 @@ public class IndexResolver {
             isNewMapping[r] = isNew;
             String indexName = response.getIndexName();
             Map<String, IndexFieldCapabilities> fields = response.get();
-            if (nestedScope) {
-                ownership.indicesByMapping().computeIfAbsent(hash, k -> new ArrayList<>()).add(indexName);
-            }
             Set<String> nestedNames = isNew ? new HashSet<>() : nestedNamesByMapping.getOrDefault(hash, Set.of());
             for (IndexFieldCapabilities fc : fields.values()) {
                 if (fc.isMetadatafield()) {
@@ -908,9 +920,6 @@ public class IndexResolver {
                     }
                     if (scopes == null) {
                         continue;
-                    }
-                    if (nestedScope) {
-                        ownership.add(fc.name(), scopes, hash);
                     }
                     fieldsCaps.computeIfAbsent(
                         new ScopedName(scopes, fc.name()),
@@ -945,9 +954,6 @@ public class IndexResolver {
                         continue;
                     }
                     ScopedName key = new ScopedName(scopes, name);
-                    if (isNewMapping[r] && nestedScope) {
-                        ownership.add(name, scopes, response.getIndexMappingHash());
-                    }
                     if (mappedAsALeaf.computeIfAbsent(key, k -> mapsALeaf(fieldsCaps.get(k)))) {
                         continue;
                     }
@@ -983,7 +989,7 @@ public class IndexResolver {
             }
         }
 
-        return new CollectedFieldCaps(fieldsCaps, indexMappingHashToDuplicateCount, fieldToMappedIndices, ownership);
+        return new CollectedFieldCaps(fieldsCaps, indexMappingHashToDuplicateCount, fieldToMappedIndices);
     }
 
     /**

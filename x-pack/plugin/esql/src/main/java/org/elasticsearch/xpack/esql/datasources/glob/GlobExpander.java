@@ -6229,6 +6229,11 @@ public final class GlobExpander {
         int maxSliceKept = bounded ? maxFiles : Integer.MAX_VALUE;
         int leadingListed = bounded ? sharedListedCount.get() : 0;
         int leadingKept = bounded ? sharedKeptCount.get() : 0;
+        // For bounded scans, SlotAccumulator still receives Integer.MAX_VALUE so speculative
+        // trailing slices never trigger false ListedObjectsLimitExceptions. Soft-stop each bounded
+        // slice once its own listed count exceeds the remaining global budget so a stalled head
+        // cannot let trailing slices drain unbounded pages.
+        int boundedListedLimit = bounded ? Math.max(0, maxListedObjects - leadingListed) : Integer.MAX_VALUE;
         FolderPostFilter postFilter = FolderPostFilter.forGlob(glob, hints, partitionConfig);
         AtomicReference<Exception> failure = new AtomicReference<>();
         Object schedLock = new Object();
@@ -6441,7 +6446,7 @@ public final class GlobExpander {
                         next = readyQueue.pollFirst();
                     }
                     if (next == null && allowResplit && prefixSatisfied[0] == false && state[1] < maxRangeSlices) {
-                        next = trySplitLiveSlice(liveSlices, maxSliceKept);
+                        next = trySplitLiveSlice(liveSlices, maxSliceKept, boundedListedLimit);
                         if (next != null) {
                             state[1]++;
                         }
@@ -6483,6 +6488,7 @@ public final class GlobExpander {
                                 postFilter,
                                 maxDiscoveredFiles,
                                 bounded ? Integer.MAX_VALUE : maxListedObjects,
+                                boundedListedLimit,
                                 maxSliceKept,
                                 bounded,
                                 recursive,
@@ -6559,7 +6565,7 @@ public final class GlobExpander {
 
     /** Must be called while holding {@code schedLock}; acquires each {@code slice.lock} individually. */
     @Nullable
-    private static RangeSlice trySplitLiveSlice(List<RangeSlice> liveSlices, int maxSliceKept) {
+    private static RangeSlice trySplitLiveSlice(List<RangeSlice> liveSlices, int maxSliceKept, int boundedListedLimit) {
         RangeSlice bestSlice = null;
         int bestPages = -1;
         for (RangeSlice slice : liveSlices) {
@@ -6567,7 +6573,11 @@ public final class GlobExpander {
                 continue;
             }
             synchronized (slice.lock) {
-                if (slice.done || slice.pagesRead < 2 || slice.committedCur == null || slice.nextToken == null) {
+                if (slice.done
+                    || slice.pagesRead < 2
+                    || slice.committedCur == null
+                    || slice.nextToken == null
+                    || slice.liveListed.get() > boundedListedLimit) {
                     continue;
                 }
                 if (slice.pagesRead <= bestPages) {
@@ -6586,7 +6596,11 @@ public final class GlobExpander {
             return null;
         }
         synchronized (bestSlice.lock) {
-            if (bestSlice.done || bestSlice.obsolete.get() || bestSlice.committedCur == null || bestSlice.nextToken == null) {
+            if (bestSlice.done
+                || bestSlice.obsolete.get()
+                || bestSlice.committedCur == null
+                || bestSlice.nextToken == null
+                || bestSlice.liveListed.get() > boundedListedLimit) {
                 return null;
             }
             String startForMid = bestSlice.isFolderPage ? (bestSlice.firstKey != null ? bestSlice.firstKey : "") : bestSlice.startAfter;
@@ -6620,6 +6634,7 @@ public final class GlobExpander {
         FolderPostFilter postFilter,
         int maxDiscoveredFiles,
         int maxListedObjects,
+        int boundedListedLimit,
         int maxSliceKept,
         boolean bounded,
         boolean recursive,
@@ -6756,7 +6771,7 @@ public final class GlobExpander {
                     return;
                 }
                 hitSliceCap = acceptOutcome == SlotAccumulator.ACCEPT_SLICE_CAP;
-                if (hitSliceCap) {
+                if (hitSliceCap || accumulator.localListed() > boundedListedLimit) {
                     synchronized (slice.lock) {
                         slice.nextToken = null;
                         slice.done = true;

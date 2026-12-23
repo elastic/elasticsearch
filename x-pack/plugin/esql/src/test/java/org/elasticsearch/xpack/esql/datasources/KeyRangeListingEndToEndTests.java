@@ -73,6 +73,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -84,6 +85,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 
 /**
  * End-to-end tests exercising {@link ExternalSourceResolver}, {@link DatasetListingService},
@@ -685,6 +687,124 @@ public class KeyRangeListingEndToEndTests extends ESTestCase {
         assertEquals(maxFiles, result.fileCount());
         assertTrue(result.isTruncated());
         assertTrue("expected trailing slice to enter retry scope and observe cancellation", sawSliceCancel.get());
+    }
+
+    /**
+     * Regression for Libra 5018040148: while the leading range slice R0 is stalled, unmatched
+     * trailing slices must soft-stop once their own listed count exceeds
+     * {@code maxListedObjects - leadingListed} (within one page overshoot) rather than draining
+     * their entire key range, without causing a false {@code ListedObjectsLimitException}.
+     */
+    public void testBoundedStalledHeadSoftStopsUnmatchedTrailingSlice() throws Exception {
+        int totalKeys = 80_000;
+        int pageSize = 1_000;
+        int maxFiles = 5;
+        int maxListedObjects = 3_500;
+        int expectedWarmListed = 2 * pageSize;
+        int expectedPerSliceSoftCap = maxListedObjects - expectedWarmListed;
+        List<PartitionFilterHint> sparseHit = List.of(
+            new PartitionFilterHint(FileMetadataColumns.NAME, Operator.LIKE, List.of("*-hit.txt.zst"))
+        );
+        InMemoryRangeStorageProvider raw = new InMemoryRangeStorageProvider("s3", "bucket", pageSize);
+        long step = (1L << 32) / totalKeys;
+        for (int i = 0; i < totalKeys; i++) {
+            long val = i * step;
+            boolean isHit = i >= expectedWarmListed && i < expectedWarmListed + maxFiles;
+            String suffix = isHit ? "-hit.txt.zst" : ".txt.zst";
+            raw.put(String.format(Locale.ROOT, "mlhd/%08x-0000-0000-0000-000000000000%s", val, suffix), 64L);
+        }
+
+        AtomicReference<String> warmLastPath = new AtomicReference<>();
+        AtomicReference<String> watchedTrailingBound = new AtomicReference<>();
+        CountDownLatch watchedCrossedCap = new CountDownLatch(1);
+        ConcurrentHashMap<String, AtomicInteger> listedByTrailingSlice = new ConcurrentHashMap<>();
+        StorageProvider provider = new DelegatingStorageProvider() {
+            @Override
+            protected StorageProvider delegate() {
+                return raw;
+            }
+
+            @Override
+            public StorageProvider.ListingPage listObjectsPage(StoragePath dir, String namePrefix, boolean recursive, String token)
+                throws IOException {
+                StorageProvider.ListingPage page = super.listObjectsPage(dir, namePrefix, recursive, token);
+                if (page != null && page.entries().isEmpty() == false) {
+                    warmLastPath.set(page.entries().get(page.entries().size() - 1).path().toString());
+                }
+                return page;
+            }
+
+            @Override
+            public StorageProvider.ListingPage listObjectsRangePage(
+                StoragePath dir,
+                String namePrefix,
+                boolean recursive,
+                String startAfter,
+                String endInclusive,
+                int maxKeys,
+                String token
+            ) throws IOException {
+                String last = warmLastPath.get();
+                if (maxKeys != 1 && last != null && startAfter != null) {
+                    boolean isR0 = last.endsWith("/" + startAfter);
+                    if (isR0) {
+                        try {
+                            watchedCrossedCap.await(10, TimeUnit.SECONDS);
+                            // Give a broken implementation time to request another page from the in-memory store.
+                            Thread.sleep(50L);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                        return super.listObjectsRangePage(dir, namePrefix, recursive, startAfter, endInclusive, maxKeys, token);
+                    }
+                    watchedTrailingBound.compareAndSet(null, startAfter);
+                    StorageProvider.ListingPage page = super.listObjectsRangePage(
+                        dir,
+                        namePrefix,
+                        recursive,
+                        startAfter,
+                        endInclusive,
+                        maxKeys,
+                        token
+                    );
+                    if (page != null) {
+                        int listed = listedByTrailingSlice.computeIfAbsent(startAfter, k -> new AtomicInteger())
+                            .addAndGet(page.entries().size());
+                        if (startAfter.equals(watchedTrailingBound.get()) && listed > expectedPerSliceSoftCap) {
+                            watchedCrossedCap.countDown();
+                        }
+                    }
+                    return page;
+                }
+                return super.listObjectsRangePage(dir, namePrefix, recursive, startAfter, endInclusive, maxKeys, token);
+            }
+
+            @Override
+            public void close() {}
+        };
+
+        FileList result = expandWithKeyRangeFlag(
+            provider,
+            sparseHit,
+            new ListingExtents(maxFiles),
+            maxListedObjects,
+            true,
+            PlanningMemory.NONE
+        );
+        assertEquals(maxFiles, result.fileCount());
+        assertTrue(result.isTruncated());
+        String watched = watchedTrailingBound.get();
+        assertNotNull("expected a trailing slice to run while R0 was stalled", watched);
+        assertTrue("expected watched trailing slice to cross the soft cap", watchedCrossedCap.await(0, TimeUnit.SECONDS));
+        int watchedListed = listedByTrailingSlice.get(watched).get();
+        assertThat(watchedListed, greaterThan(expectedPerSliceSoftCap));
+        for (var entry : listedByTrailingSlice.entrySet()) {
+            assertThat(
+                "trailing slice [" + entry.getKey() + "] exceeded soft cap + one page",
+                entry.getValue().get(),
+                lessThanOrEqualTo(expectedPerSliceSoftCap + pageSize)
+            );
+        }
     }
 
     private FileList expandWithKeyRangeFlag(

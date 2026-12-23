@@ -45,7 +45,7 @@ public class CollectionContainerCodecTests extends ComputeTestCase {
                 assertThat(decoded.getBlockCount(), equalTo(2));
                 LongBlock qty = decoded.getBlock(0);
                 assertThat(qty.getLong(qty.getFirstValueIndex(0)), equalTo(1L));
-                assertThat(qty.isNull(1), equalTo(true));
+                assertTrue(qty.isNull(1));
                 assertThat(qty.getLong(qty.getFirstValueIndex(2)), equalTo(5L));
                 BytesRefBlock sku = decoded.getBlock(1);
                 assertThat(sku.getValueCount(0), equalTo(2));

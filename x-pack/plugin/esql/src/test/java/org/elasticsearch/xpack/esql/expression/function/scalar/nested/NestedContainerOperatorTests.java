@@ -12,6 +12,7 @@ import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.compute.data.BlockFactory;
+import org.elasticsearch.compute.data.BlockUtils;
 import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.Page;
@@ -43,6 +44,11 @@ public class NestedContainerOperatorTests extends NestedIndexOperatorTestCase {
     private static final String PATH = "items";
     private static final List<String> NAMES = List.of("price", "note");
     private static final List<DataType> TYPES = List.of(DataType.LONG, DataType.TEXT);
+
+    @Override
+    protected boolean childrenHaveParts() {
+        return true;
+    }
 
     @Override
     protected Operator.OperatorFactory simple(SimpleOptions options) {
@@ -238,6 +244,76 @@ public class NestedContainerOperatorTests extends NestedIndexOperatorTestCase {
         }
         assertThat(actual, equalTo(expected));
         assertThat(context.breaker().getUsed(), equalTo(0L));
+    }
+
+    public void testMultivaluedChildFieldsKeepEveryValue() throws IOException {
+        List<String> names = List.of("price", "tags");
+        List<List<Object>> expected = new ArrayList<>();
+        for (int parent = 0; parent < PARENTS; parent++) {
+            for (int j = 0; j < parent % 4; j++) {
+                List<BytesRef> tags = tags(parent, j).stream().map(BytesRef::new).toList();
+                Object tagsValue = switch (tags.size()) {
+                    case 0 -> null;
+                    case 1 -> tags.getFirst();
+                    default -> tags;
+                };
+                expected.add(Arrays.asList(parent, price(parent, j), tagsValue));
+            }
+        }
+        assertThat(packedObjects(names, List.of(DataType.LONG, DataType.KEYWORD)), equalTo(expected));
+    }
+
+    public void testAChildOfAnUnsupportedTypeIsPackedAsNulls() throws IOException {
+        assertSecondFieldIsNull(List.of("price", "note"), List.of(DataType.LONG, DataType.UNSUPPORTED));
+    }
+
+    /** The nested objects of a child are not packed yet: the child holds null in every object. */
+    public void testANestedChildIsPackedAsNulls() throws IOException {
+        assertSecondFieldIsNull(List.of("price", "parts"), List.of(DataType.LONG, DataType.NESTED));
+    }
+
+    private void assertSecondFieldIsNull(List<String> names, List<DataType> types) throws IOException {
+        List<List<Object>> expected = new ArrayList<>();
+        for (int parent = 0; parent < PARENTS; parent++) {
+            for (int j = 0; j < parent % 4; j++) {
+                expected.add(Arrays.asList(parent, price(parent, j), null));
+            }
+        }
+        assertThat(packedObjects(names, types), equalTo(expected));
+    }
+
+    /**
+     * Packs every parent with the child fields {@code names} of {@code types} and decodes each container: one list per object,
+     * its parent followed by the value of each field.
+     */
+    private List<List<Object>> packedObjects(List<String> names, List<DataType> types) throws IOException {
+        var context = driverContext();
+        var factory = new NestedContainerPackOperator.Factory(0, PATH, children(names, types, PlannerSettings.DEFAULTS), names, types);
+        List<List<Object>> objects = new ArrayList<>();
+        for (Page page : pack(context, factory, 0, PARENTS)) {
+            BytesRefBlock containers = page.getBlock(1);
+            for (int p = 0; p < page.getPositionCount(); p++) {
+                if (containers.isNull(p)) {
+                    continue;
+                }
+                BytesRef container = containers.getBytesRef(containers.getFirstValueIndex(p), new BytesRef());
+                try (CollectionContainer children = CollectionContainerCodec.decode(context.blockFactory(), container)) {
+                    assertThat(children.names(), equalTo(names));
+                    assertThat(children.types(), equalTo(types));
+                    for (int c = 0; c < children.page().getPositionCount(); c++) {
+                        List<Object> object = new ArrayList<>();
+                        object.add(parent(page, p));
+                        for (int f = 0; f < names.size(); f++) {
+                            object.add(BlockUtils.toJavaObject(children.page().getBlock(f), c));
+                        }
+                        objects.add(object);
+                    }
+                }
+            }
+            page.releaseBlocks();
+        }
+        assertThat(context.breaker().getUsed(), equalTo(0L));
+        return objects;
     }
 
     public void testWithoutChildFieldsEveryParentIsNull() {

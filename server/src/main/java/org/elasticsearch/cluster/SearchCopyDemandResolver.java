@@ -1,0 +1,72 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the "Elastic License
+ * 2.0", the "GNU Affero General Public License v3.0 only", and the "Server Side
+ * Public License v 1"; you may not use this file except in compliance with, at
+ * your election, the "Elastic License 2.0", the "GNU Affero General Public
+ * License v3.0 only", or the "Server Side Public License, v 1".
+ */
+
+package org.elasticsearch.cluster;
+
+import org.elasticsearch.cluster.metadata.Metadata;
+import org.elasticsearch.index.shard.ShardId;
+
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+
+/**
+ * Resolves the search demand to charge to one search copy on one node: the measured demand published for that node and shard,
+ * otherwise the per-replica share of the shard ({@code perShardDemands / number_of_replicas}).
+ * <p>
+ * The resolver is bound to the {@link Metadata} and {@link ClusterInfo} it is constructed with, and the shares it computes are
+ * cached and never invalidated. The shard demands and the number of replicas of a shard are not expected to change during the
+ * lifetime of one resolver.
+ */
+public final class SearchCopyDemandResolver {
+
+    final Map<ShardId, SearchCopyDemand> perReplicaDemands = new ConcurrentHashMap<>();
+
+    private final Metadata metadata;
+    private final ClusterInfo clusterInfo;
+
+    public SearchCopyDemandResolver(Metadata metadata, ClusterInfo clusterInfo) {
+        this.metadata = metadata;
+        this.clusterInfo = clusterInfo;
+    }
+
+    /** Measured demand published for this node and shard, otherwise the per-replica share. */
+    public SearchCopyDemand resolve(String nodeId, ShardId shardId) {
+        // Return the measured search load if it exists
+        final SearchCopyDemand measured = clusterInfo.getSearchCopyDemands().get(new ClusterInfo.NodeAndShard(nodeId, shardId));
+        if (measured != null) {
+            return measured;
+        }
+
+        // The copy has no measurement, so charge the per-replica share
+        return perReplicaDemand(shardId);
+    }
+
+    /**
+     * Whether {@code searchCopyDemands} and {@code perShardDemands} equal the demands this resolver was
+     * constructed with. Used to assert that a replacement {@link ClusterInfo} does not change the source metrics
+     * this resolver relies on.
+     */
+    public boolean sourceMetricsAreUnchanged(ClusterInfo newClusterInfo) {
+        return clusterInfo.getSearchCopyDemands().equals(newClusterInfo.getSearchCopyDemands())
+            && clusterInfo.getPerShardDemands().equals(newClusterInfo.getPerShardDemands());
+    }
+
+    /**
+     * Computes the per-replica share of one shard ({@code perShardDemands / number_of_replicas})
+     * <p>
+     * A shard with no demand entry returns a zero demand.
+     * An index that is gone, or whose {@code number_of_replicas} is below one, returns {@link SearchCopyDemand#NO_DEMAND}.
+     */
+    public SearchCopyDemand perReplicaDemand(ShardId shardId) {
+        return perReplicaDemands.computeIfAbsent(
+            shardId,
+            (id) -> SearchCopyDemand.perReplicaDemand(metadata, clusterInfo.getPerShardDemands(), id)
+        );
+    }
+}

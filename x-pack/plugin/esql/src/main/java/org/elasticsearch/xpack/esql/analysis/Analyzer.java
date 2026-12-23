@@ -13,6 +13,7 @@ import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.logging.HeaderWarning;
 import org.elasticsearch.common.logging.LoggerMessageFormat;
 import org.elasticsearch.common.lucene.BytesRefs;
+import org.elasticsearch.common.util.CachedSupplier;
 import org.elasticsearch.common.util.iterable.Iterables;
 import org.elasticsearch.compute.data.AggregateMetricDoubleBlockBuilder;
 import org.elasticsearch.compute.data.Block;
@@ -288,6 +289,7 @@ import java.util.SortedMap;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
+import java.util.function.Supplier;
 import java.util.stream.Stream;
 
 import static java.util.Collections.emptyList;
@@ -5633,13 +5635,14 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             // If not, we apply checkUnresolved to the field attributes of the original plan, resulting in unsupported attributes
             // This removes attributes such as converted types if they are aliased, but retains them otherwise, while also guaranteeing that
             // unsupported / unresolved fields can be explicitly retained
-            return cleanPlan.transformUp(
-                LogicalPlan.class,
-                p -> p.transformExpressionsOnly(FieldAttribute.class, fa -> cleanTypeConflicts(fa, p))
-            );
+            return cleanPlan.transformUp(LogicalPlan.class, p -> {
+                // Only a node with a conflict asks, as the reads need the node's input, which an unresolved node does not have
+                Supplier<Set<NameId>> nestedFieldReads = CachedSupplier.wrap(() -> BindNestedAny.nestedFieldReads(p));
+                return p.transformExpressionsOnly(FieldAttribute.class, fa -> cleanTypeConflicts(fa, nestedFieldReads));
+            });
         }
 
-        private static Attribute cleanTypeConflicts(FieldAttribute fa, LogicalPlan plan) {
+        private static Attribute cleanTypeConflicts(FieldAttribute fa, Supplier<Set<NameId>> nestedFieldReads) {
             EsField field = fa.field();
             FieldAttribute shipped;
             if (field instanceof PotentiallyUnmappedSingleTypeEsField punk) {
@@ -5648,7 +5651,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             } else if (field instanceof TypeConflictedField) {
                 // A top-level conflict is representable as an UnsupportedAttribute; its properties never ship.
                 // A nested field read is named as the index names it, so its error quotes the name the query gives it instead.
-                if (BindNestedAny.nestedFieldReads(plan).contains(fa.id())) {
+                if (nestedFieldReads.get().contains(fa.id())) {
                     return ((FieldAttribute) fa.withName(fa.sourceText())).flagTypeConflicts();
                 }
                 return fa.flagTypeConflicts();

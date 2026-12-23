@@ -173,6 +173,7 @@ import org.elasticsearch.xpack.esql.plan.physical.TopNByExec;
 import org.elasticsearch.xpack.esql.plan.physical.TopNExec;
 import org.elasticsearch.xpack.esql.plan.physical.UnaryExec;
 import org.elasticsearch.xpack.esql.plan.physical.UriPartsExec;
+import org.elasticsearch.xpack.esql.plan.physical.inference.DecisionExec;
 import org.elasticsearch.xpack.esql.planner.EsPhysicalOperationProviders;
 import org.elasticsearch.xpack.esql.planner.FetchOperatorProvider;
 import org.elasticsearch.xpack.esql.planner.LocalExecutionPlanner;
@@ -10865,6 +10866,25 @@ public class PhysicalPlanOptimizerTests extends ESTestCase {
         assertThat(aggregateExec.getMode(), equalTo(AggregatorMode.INTERMEDIATE));
         assertThat(aggregateExec.groupings(), hasSize(1));
         as(aggregateExec.child(), TimeSeriesAggregateExec.class);
+    }
+
+    public void testDecisionRunsOnTheCoordinator() {
+        assumeTrue("DECISION command required", EsqlCapabilities.Cap.DECISION_COMMAND.isEnabled());
+        Analyzer analyzer = analyzer().configuration(config)
+            .addIndex(testData.index())
+            .addAnalysisTestsInferenceResolution()
+            .minimumTransportVersion(TransportVersion.current())
+            .buildAnalyzer();
+        var data = new TestDataSource(testData.mapping(), testData.index(), analyzer, testData.stats());
+
+        var plan = physicalPlan("""
+            FROM test
+            | DECISION p = PREDICATE("Is it urgent?") ON first_name WITH { "inference_id" : "decision-inference-id" }
+            | WHERE p > 0.5
+            """, data);
+        Tuple<PhysicalPlan, PhysicalPlan> plans = PlannerUtils.breakPlanBetweenCoordinatorAndDataNode(plan, config);
+        assertTrue(plans.v1().anyMatch(DecisionExec.class::isInstance));
+        assertFalse(plans.v2().anyMatch(DecisionExec.class::isInstance));
     }
 
     private ExchangeSinkExec timeSeriesAggsDataPlan(TransportVersion minimumVersion) {

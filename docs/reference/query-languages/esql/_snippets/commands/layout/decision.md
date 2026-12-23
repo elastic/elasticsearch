@@ -15,7 +15,7 @@ DECISION <name> = <question> [, <name> = <question>, ...]
 
 `name`
 :   (Required) The name of the answer column. If the name matches an existing
-    column, or another answer column, the query fails.
+    column, the answer column replaces it. Each question needs its own name.
 
 `question`
 :   (Required) One of the following. The answer type depends on the question:
@@ -34,8 +34,8 @@ DECISION <name> = <question> [, <name> = <question>, ...]
 :   (Required) One or more columns or expressions the model reads, for example
     `subject` or `published = TO_STRING(year)`. A value that isn't a string is
     converted to one. A single input is sent as text. Several inputs are sent
-    as a JSON object keyed by their names. A row whose inputs are all `null` or
-    empty gets `null` answers and isn't sent.
+    as a JSON object keyed by their names, with `null` for a missing value. A
+    row whose inputs are all `null` or empty gets `null` answers and isn't sent.
 
 ## WITH options
 
@@ -47,7 +47,8 @@ DECISION <name> = <question> [, <name> = <question>, ...]
 `confidence`
 :   (Optional) If `true`, adds a `<name>_confidence` column for each `CHOICE`
     and `SCORE` question, with the model's confidence in its answer. A
-    `PREDICATE` is already a probability, so it gets no confidence column.
+    `PREDICATE` is already a probability, so it gets no confidence column. A
+    confidence column can't have the name of a question or an existing column.
     Defaults to `false`.
 
 `timeout`

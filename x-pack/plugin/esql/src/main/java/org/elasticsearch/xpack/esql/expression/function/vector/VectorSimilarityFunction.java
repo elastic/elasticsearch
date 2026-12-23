@@ -229,6 +229,10 @@ public abstract class VectorSimilarityFunction extends BinaryScalarFunction
             return null;
         }
 
+        // a vector of one dimension is a single value, not a list
+        if (literal.value() instanceof List<?> == false) {
+            return null;
+        }
         List<?> vectorList = (List<?>) literal.value();
         DenseVectorFieldMapper.ElementType elementType = null;
         var fieldType = stats.fieldType(field.fieldName());
@@ -249,7 +253,12 @@ public abstract class VectorSimilarityFunction extends BinaryScalarFunction
         } else {
             byte[] byteVector = new byte[vectorList.size()];
             for (int i = 0; i < vectorList.size(); i++) {
-                byteVector[i] = ((Number) vectorList.get(i)).byteValue();
+                Number value = (Number) vectorList.get(i);
+                if (value.doubleValue() != value.byteValue()) {
+                    // the evaluator keeps the fraction, and the loader would truncate it
+                    return null;
+                }
+                byteVector[i] = value.byteValue();
             }
             return new PushedBlockLoaderExpression(
                 field,

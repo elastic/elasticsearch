@@ -91,6 +91,27 @@ public class AzureStorageProviderConnectionTests extends ESTestCase {
         }
     }
 
+    /**
+     * A 403 without {@code x-ms-error-code} (for example from an egress proxy that never reached Azure) is not proof
+     * that the credentials were accepted, so it must be reported as a failure.
+     */
+    public void testTestConnectionBare403IsFailure() throws IOException {
+        HttpServer server = MockHttpServer.createHttp(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+        server.createContext("/", exchange -> {
+            exchange.sendResponseHeaders(403, -1);
+            exchange.close();
+        });
+        server.start();
+        try {
+            BlobServiceClient client = newBlobServiceClient(server);
+            AzureStorageProvider provider = new AzureStorageProvider(client);
+            BlobStorageException ex = expectThrows(BlobStorageException.class, provider::testConnection);
+            assertEquals(403, ex.getStatusCode());
+        } finally {
+            server.stop(0);
+        }
+    }
+
     private static BlobServiceClient newBlobServiceClient(HttpServer server) {
         String endpoint = "http://" + server.getAddress().getHostString() + ":" + server.getAddress().getPort() + "/devstoreaccount1";
         // Azurite's well-known dev-storage shared key — value comes from public Azure SDK docs.

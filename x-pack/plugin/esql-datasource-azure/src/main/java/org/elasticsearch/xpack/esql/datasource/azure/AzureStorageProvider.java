@@ -231,10 +231,12 @@ public final class AzureStorageProvider implements StorageProvider {
      * <p>Configurations with nothing to verify return normally: anonymous access, and
      * {@code auth=managed_identity} / {@code auth=federated_identity} without an account or endpoint in the data source
      * settings (the account is only resolvable from the per-query {@code wasbs://account…} URI). A 403 from
-     * {@code Get Account Information} also returns normally: the principal may have {@code Storage Blob Data Reader}
-     * at the container scope, which is valid for reading blobs but insufficient for this account-level probe.
+     * {@code Get Account Information} with the {@code AuthorizationPermissionMismatch} error code also returns normally:
+     * the principal may have {@code Storage Blob Data Reader} at the container scope, which is valid for reading blobs
+     * but insufficient for this account-level probe.
      * Any other failure (e.g. incomplete static credentials, workload identity disabled on the node, an authentication
-     * failure) propagates, and its message is shown to the caller.
+     * failure, a 403 without an Azure error code such as one from an egress proxy) propagates, and its message is shown
+     * to the caller.
      */
     public void testConnection() {
         if (config != null && config.isAnonymous()) {
@@ -264,12 +266,12 @@ public final class AzureStorageProvider implements StorageProvider {
      * (which are valid for the actual container but lack the account-wide listing privilege), and {@code false}
      * when the credentials are definitively wrong (e.g. {@link BlobErrorCode#AUTHENTICATION_FAILED}).
      * <p>
-     * A null error code is treated conservatively as container-scoped: the header may be absent on older
-     * API versions or on proxies that strip Azure-specific headers.
+     * A 403 without an error code is not container-scoped: it may come from a proxy that never reached Azure, so
+     * it is reported as a failure.
      */
     static boolean isContainerScoped403(BlobStorageException e) {
         BlobErrorCode errorCode = e.getErrorCode();
-        return errorCode == null || errorCode == BlobErrorCode.AUTHORIZATION_PERMISSION_MISMATCH;
+        return errorCode == BlobErrorCode.AUTHORIZATION_PERMISSION_MISMATCH;
     }
 
     /**

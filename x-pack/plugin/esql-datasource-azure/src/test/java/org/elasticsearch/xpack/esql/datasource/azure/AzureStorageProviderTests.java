@@ -526,15 +526,15 @@ public class AzureStorageProviderTests extends ESTestCase {
      * Container-scoped credentials deny the account-wide Get Account Info call with 403
      * {@code AuthorizationPermissionMismatch}. That is not a failure of the test — the credentials
      * are valid for the bucket, they just lack account-wide listing rights.
-     * A null error-code 403 is also treated as container-scoped (conservative: we don't know which kind it is).
+     * A 403 without an error code is not container-scoped: it may come from a proxy that never reached Azure.
      */
     public void testContainerScoped403IsContainerScoped() {
         assertTrue(
             "AuthorizationPermissionMismatch must be considered container-scoped",
             AzureStorageProvider.isContainerScoped403(blobStorageExceptionWithErrorCode(403, "AuthorizationPermissionMismatch"))
         );
-        assertTrue(
-            "null error code must be treated as container-scoped (conservative)",
+        assertFalse(
+            "null error code must not be treated as container-scoped",
             AzureStorageProvider.isContainerScoped403(new BlobStorageException("403 bare", new StatusOnlyHttpResponse(403), null))
         );
     }

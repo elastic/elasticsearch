@@ -1,0 +1,6 @@
+area: ES|QL
+issues:
+ - 154608
+pr: 169791
+summary: Keep the aggregated field type for TOP with a null output field
+type: bug

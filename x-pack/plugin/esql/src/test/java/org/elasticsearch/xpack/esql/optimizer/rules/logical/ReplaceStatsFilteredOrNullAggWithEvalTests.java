@@ -864,6 +864,30 @@ public class ReplaceStatsFilteredOrNullAggWithEvalTests extends AbstractLogicalP
     }
 
     /**
+     * TOP returns the values of its optional output field instead of the aggregated field, so a NULL-typed output field
+     * must be replaced by a typed null, just like a NULL-typed aggregated field.
+     * {@snippet lang="text":
+     * Limit[1000[INTEGER],false,false]
+     * \_LocalRelation[[t{r}#6],Page{blocks=[ConstantNullBlock[positions=1]]}]
+     * }
+     */
+    public void testReplaceStatsTopWithNullOutputField() {
+        var plan = plan("""
+            row salary = 100, missing = null
+            | stats t = top(salary, 3, "asc", missing)
+            """);
+
+        var limit = as(plan, Limit.class);
+        var source = as(limit.child(), LocalRelation.class);
+        assertThat(Expressions.names(source.output()), contains("t"));
+        assertThat(source.output().getFirst().dataType(), is(INTEGER));
+        Page page = source.supplier().get();
+        assertThat(page.getBlockCount(), is(1));
+        assertThat(page.getPositionCount(), is(1));
+        assertTrue(page.getBlock(0).areAllValuesNull());
+    }
+
+    /**
      * {@snippet lang="text":
      * Project[[y{r}#6]]
      * \_Eval[[null[NULL] AS y#6]]

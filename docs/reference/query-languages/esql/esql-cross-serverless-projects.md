@@ -402,6 +402,8 @@ Two [{{esql}} cross-cluster search limitations](/reference/query-languages/esql/
 
 {applies_to}`serverless: preview` This also applies to `DENSE_VECTOR`.
 
+{applies_to}`serverless: preview` This also applies to `DECISION`.
+
 ### LOOKUP JOIN across projects
 
 {{esql}} `LOOKUP JOIN` follows the same constraints as [{{esql}} cross-cluster `LOOKUP JOIN`](/reference/query-languages/esql/esql-lookup-join.md#cross-cluster-support). By default, {{esql}} resolves the lookup index on every project in the query and each project joins against its own local index with that name. In this case, the lookup index must exist on every project being queried.

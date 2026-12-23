@@ -63,7 +63,8 @@ public class DependenciesReportPlugin implements Plugin<Project> {
             task.getFiles().from(artifacts.getArtifactFiles());
             task.getDependencyInfoArtifacts().set(artifacts);
             task.getHeaderLine().set("name,version,url,license,sourceURL");
-            // the -Dcsv system property overrides the report location
+            // the -Dcsv system property overrides the report location; a relative path is resolved against the working directory
+            // of the invocation, as before, not against the project directory
             task.getTarget()
                 .convention(
                     project.getLayout()
@@ -76,7 +77,7 @@ public class DependenciesReportPlugin implements Plugin<Project> {
                                         .file("reports/dependencies/es-dependencies.csv")
                                         .map(f -> f.getAsFile().getPath())
                                 )
-                                .map(File::new)
+                                .map(path -> new File(path).getAbsoluteFile())
                         )
                 );
             task.getAdditionalLines().add(openJdkLine());

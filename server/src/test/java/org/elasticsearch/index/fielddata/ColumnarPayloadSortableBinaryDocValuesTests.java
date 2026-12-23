@@ -16,6 +16,7 @@ import org.apache.lucene.codecs.perfield.PerFieldDocValuesFormat;
 import org.apache.lucene.document.Document;
 import org.apache.lucene.document.Field;
 import org.apache.lucene.document.FieldType;
+import org.apache.lucene.index.BinaryDocValues;
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.DocValuesType;
 import org.apache.lucene.index.IndexWriter;
@@ -32,6 +33,8 @@ import org.elasticsearch.columnar.string.StringBinaryPayload;
 import org.elasticsearch.columnar.string.StringColumnOptions;
 import org.elasticsearch.columnar.string.StringColumnOptionsSelector;
 import org.elasticsearch.columnar.string.StringColumnSource;
+import org.elasticsearch.core.BytesChargeable;
+import org.elasticsearch.index.mapper.blockloader.docvalues.tracking.TrackingBinaryDocValues;
 import org.elasticsearch.test.ESTestCase;
 
 import java.io.IOException;
@@ -187,6 +190,73 @@ public class ColumnarPayloadSortableBinaryDocValuesTests extends ESTestCase {
             assertEquals(new BytesRef("b"), values.nextValue());
             assertEquals(new BytesRef("a"), values.nextValue());
         });
+    }
+
+    public void testChargesTheDecodeEstimateOfTheColumn() throws IOException {
+        withColumn(new String[][] { { "a" }, { "b", "c" } }, values -> {
+            final StringColumnSource column = ((ColumnarPayloadSortableBinaryDocValues) values).columnSource();
+            assertThat(column, instanceOf(BytesChargeable.class));
+            assertEquals(((BytesChargeable) column).bytesToCharge(), values.bytesToCharge());
+        });
+    }
+
+    public void testForwardsTheDecodeEstimateOfTheUnderlyingReader() {
+        long estimate = randomLongBetween(0, 1L << 20);
+        var values = new ColumnarPayloadSortableBinaryDocValues(new EstimatingBinaryDocValues(estimate));
+
+        assertEquals(estimate, values.bytesToCharge());
+    }
+
+    public void testUsesTheDefaultEstimateWhenTheUnderlyingReaderHasNone() {
+        var values = new ColumnarPayloadSortableBinaryDocValues(new PlainBinaryDocValues());
+
+        assertEquals(TrackingBinaryDocValues.ESTIMATED_SIZE, values.bytesToCharge());
+    }
+
+    private static class PlainBinaryDocValues extends BinaryDocValues {
+        @Override
+        public BytesRef binaryValue() {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public boolean advanceExact(int target) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public int docID() {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public int nextDoc() {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public int advance(int target) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public long cost() {
+            throw new UnsupportedOperationException();
+        }
+    }
+
+    /** A reader that reports how much its decoder can allocate, as the ColumNAR doc values do. */
+    private static final class EstimatingBinaryDocValues extends PlainBinaryDocValues implements BytesChargeable {
+        private final long bytesToCharge;
+
+        EstimatingBinaryDocValues(long bytesToCharge) {
+            this.bytesToCharge = bytesToCharge;
+        }
+
+        @Override
+        public long bytesToCharge() {
+            return bytesToCharge;
+        }
     }
 
     private interface Check {

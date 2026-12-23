@@ -93,6 +93,7 @@ import org.elasticsearch.search.sort.SortAndFormats;
 import org.elasticsearch.search.sort.SortBuilder;
 import org.elasticsearch.sourcebatch.KeyValueWriter;
 import org.elasticsearch.sourcebatch.ObjectFieldSink;
+import org.elasticsearch.sourcebatch.SourceRowCursor;
 import org.elasticsearch.sourcebatch.SourceRowToXContent;
 import org.elasticsearch.telemetry.TelemetryLogResourceProvider;
 import org.elasticsearch.telemetry.TelemetryProvider;
@@ -639,9 +640,10 @@ public abstract class MapperServiceTestCase extends FieldTypeTestCase {
             columns.whole().addKeyValue(payload.toBytes());
             builder.commitRows(2);
             try (EscfBatch batch = builder.build()) {
+                SourceRowCursor rows = batch.rowCursor();
                 for (int row = 0; row < batch.docCount(); row++) {
                     try (XContentBuilder json = JsonXContent.contentBuilder()) {
-                        SourceRowToXContent.writeRow(batch.row(row), batch.schema(), json);
+                        SourceRowToXContent.writeRow(rows.advanceTo(row), batch.schema(), json);
                         sources.add(new SourceToParse("1", BytesReference.bytes(json), XContentType.JSON));
                     }
                 }

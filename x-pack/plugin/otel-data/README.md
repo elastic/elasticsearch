@@ -61,3 +61,33 @@ PUT _component_template/logs-otel@custom
 }
 ```
 
+
+## Client session datasets
+
+Logs and traces for the `browser`, `android`, `ios` and `react_native` datasets use `logs-client.otel@template` and
+`traces-client.otel@template`. They sort by `resource.attributes.service.name`, `attributes.session.id` and `@timestamp` (descending),
+and map those two fields explicitly through the `otel-client-session@mappings` component template, which only these templates use.
+
+Besides the shared hooks (`logs@custom`, `logs-otel@custom` and their `traces-*` equivalents), these datasets have their own optional
+hooks, `logs-client.otel@custom` and `traces-client.otel@custom`. Anything installed there applies to the client datasets only.
+
+To change the sort or the index mode for the client datasets, use those hooks. For example, to store client logs as a time series
+data stream:
+
+```http
+PUT _component_template/logs-client.otel@custom
+{
+  "template": {
+    "settings": {
+      "index.mode": "time_series",
+      "index.routing_path": ["resource.attributes.*"],
+      "index.sort.field": ["_tsid", "@timestamp"],
+      "index.sort.order": ["asc", "desc"]
+    }
+  }
+}
+```
+
+Time series mode requires a routing path and rejects any sort other than `_tsid` then `@timestamp`, so the mode, routing path and sort
+have to be set together. Installing the same settings in `logs@custom` or `logs-otel@custom` would switch every logs data stream they
+apply to, not only the client ones.

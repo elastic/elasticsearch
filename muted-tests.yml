@@ -386,6 +386,7 @@ tests:
   issue: https://github.com/elastic/elasticsearch/issues/168818
 - class: org.elasticsearch.backwards.MixedClusterClientYamlTestSuiteIT
   tasks:
+  - :qa:mixed-cluster:v9.5.10#yamlRestTest
   - :qa:mixed-cluster:v9.5.8#yamlRestTest
   - :qa:mixed-cluster:v9.5.9#yamlRestTest
   - :qa:mixed-cluster:v9.6.0#yamlRestTest
@@ -420,11 +421,6 @@ tests:
   - :x-pack:plugin:yamlRestTest
   method: test {yaml=esql/281_unmapped_load_subqueries_views/load warns when a view's output null-fills a field the view would have loaded}
   issue: https://github.com/elastic/elasticsearch/issues/169200
-- class: org.elasticsearch.xpack.esql.action.IntoIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: testRefreshFalseLeavesRowsInvisibleUntilRefreshed
-  issue: https://github.com/elastic/elasticsearch/issues/169324
 - class: org.elasticsearch.index.codec.vectors.ES814HnswScalarQuantizedVectorsFormatTests
   tasks:
   - :server:test
@@ -513,11 +509,6 @@ tests:
   - :x-pack:plugin:slm:javaRestTest
   method: testStartStopStatus
   issue: https://github.com/elastic/elasticsearch/issues/170740
-- class: org.elasticsearch.xpack.searchablesnapshots.heappressure.PartiallyMountedRequestCacheHitHeapPressureIT
-  tasks:
-  - :x-pack:plugin:searchable-snapshots:heapPressureTest
-  method: testHeldRequestCacheHitsDoNotKillTheDataNode
-  issue: https://github.com/elastic/elasticsearch/issues/170726
 - class: org.elasticsearch.indices.breaker.HierarchyCircuitBreakerServiceTests
   tasks:
   - :server:test
@@ -548,18 +539,13 @@ tests:
   - :server:internalClusterTest
   method: testRandomDirectoryIOExceptions
   issue: https://github.com/elastic/elasticsearch/issues/171247
-- class: org.elasticsearch.xpack.esql.action.ExternalPagedReducerMultiNodeIT
+- class: org.elasticsearch.xpack.esql.qa.single_node.CrossIndexModeGenerativeIT
   tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: testFirstPageReservationReleasedOnCancelBeforeInitialHandoff
-  issue: https://github.com/elastic/elasticsearch/issues/171379
-- class: org.elasticsearch.xpack.esql.datasources.FileSplitProviderPagedListingTests
+  - :x-pack:plugin:esql:qa:server:single-node:javaRestTest
+  method: test
+  issue: https://github.com/elastic/elasticsearch/issues/170178
+- class: org.elasticsearch.upgrades.ColumnarNullElementsRollingUpgradeIT
   tasks:
-  - :x-pack:plugin:esql:test
-  method: testMultiPagePrefixReleasesPagerAfterFinalCachedSliceSoLiveTailFits
-  issue: https://github.com/elastic/elasticsearch/issues/171390
-- class: org.elasticsearch.compute.operator.ParallelHashAggregationOperatorTests
-  tasks:
-  - :x-pack:plugin:esql:compute:test
-  method: testBytesRefPromotionClosesOriginBeforeWorkersConsume
-  issue: https://github.com/elastic/elasticsearch/issues/171366
+  - :qa:rolling-upgrade:v9.6.1#bwcTest
+  method: testNullElements {upgradedNodes=3}
+  issue: https://github.com/elastic/elasticsearch/issues/171515

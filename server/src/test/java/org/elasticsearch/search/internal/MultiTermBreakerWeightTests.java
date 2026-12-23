@@ -240,6 +240,16 @@ public class MultiTermBreakerWeightTests extends ESTestCase {
         assertChargesThenReleases(termRangeQuery(BOOLEAN_REWRITE_TERM_COUNT_THRESHOLD + 1));
     }
 
+    public void testEmptyTermRangeChargesNothing() throws IOException {
+        // Equal bounds with an exclusive lower bound compile to Lucene's NONE automaton.
+        BytesRef bound = new BytesRef(term(0));
+        Query query = new TermRangeQuery(FIELD, bound, bound, false, true);
+        TrackingCircuitBreaker breaker = new TrackingCircuitBreaker(-1L);
+        assertThat(runSearch(query, breaker), equalTo(0));
+        assertThat("an empty range builds no doc-id set", breaker.peak(), equalTo(0L));
+        assertThat(breaker.getUsed(), equalTo(0L));
+    }
+
     /**
      * Queries whose matches can be spread over the term dictionary are not walked, even when they match few terms, since the walk
      * could scan the whole dictionary right before Lucene does.

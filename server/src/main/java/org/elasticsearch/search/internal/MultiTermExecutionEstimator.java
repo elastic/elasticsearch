@@ -41,15 +41,22 @@ final class MultiTermExecutionEstimator implements LeafExecutionEstimator {
     private static final int BOOLEAN_REWRITE_TERM_COUNT_THRESHOLD = 16;
 
     /**
-     * The query {@link #skipsDocIdSet} walks, or {@code null} when every leaf is charged. It is null when no multi-term query was
-     * found, or when the term count is unknown and the matches can be spread over the term dictionary, such as wildcard and regexp.
+     * The query {@link #skipsDocIdSet} walks, or {@code null} when there is none to walk. It is null when the query matches no
+     * terms, or when the term count is unknown and the matches can be spread over the term dictionary, such as wildcard and regexp.
      * Walking those could scan the whole dictionary right before Lucene does.
      */
     @Nullable
     private final MultiTermQuery walkableQuery;
 
+    /**
+     * Whether the query reported no terms to a visitor, which a multi-term query does only when it matches none, such as an empty
+     * range compiled to an empty automaton.
+     */
+    private final boolean matchesNoTerms;
+
     MultiTermExecutionEstimator(Query costlyQuery) {
         final MultiTermQuery query = unwrapMultiTermQuery(costlyQuery);
+        this.matchesNoTerms = query == null;
         this.walkableQuery = query != null && (query.getTermsCount() >= 0 || hasAdjacentMatches(query)) ? query : null;
     }
 
@@ -60,6 +67,9 @@ final class MultiTermExecutionEstimator implements LeafExecutionEstimator {
 
     /** Mirrors Lucene's check for running the leaf as a plain disjunction, repeating Lucene's term walk. */
     private boolean skipsDocIdSet(LeafReaderContext context) throws IOException {
+        if (matchesNoTerms) {
+            return true;
+        }
         if (walkableQuery == null) {
             return false;
         }

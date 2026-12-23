@@ -707,7 +707,7 @@ public class AnalyzerNestedParentColumnTests extends AnalyzerTestCase {
         Map<String, EsField> mapping = new HashMap<>(index.mapping());
         NestedEsField items = (NestedEsField) mapping.get("items");
         // The column carries only sku, while the private nested schema of the index still describes qty
-        mapping.put("items", new NestedEsField(items, Map.of("sku", items.children().get("sku"))));
+        mapping.put("items", new NestedEsField(items, Map.of("sku", items.children().get("sku")), items.parentRuntimeFields()));
         TestAnalyzer analyzer = nestedAnalyzer().addIndex(
             "ne_carried",
             IndexResolution.valid(

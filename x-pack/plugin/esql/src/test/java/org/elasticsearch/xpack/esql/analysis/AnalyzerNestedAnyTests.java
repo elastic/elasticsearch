@@ -35,6 +35,7 @@ import java.util.List;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.withDefaultLimitWarning;
+import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
@@ -376,6 +377,39 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
         }
     }
 
+    /**
+     * A collection of the top-level documents in one index is read as one even where another index nests it inside another
+     * collection: there the top-level documents have none of its nested objects.
+     */
+    public void testCollectionOfTheTopLevelDocumentsThatAnotherIndexNestsDeeperIsOneNestingLevel() {
+        TestAnalyzer analyzer = nestedAnalyzer().addIndex(
+            "ne_depth",
+            AnalyzerNestedExpandTests.resolution(
+                "ne_depth",
+                AnalyzerNestedExpandTests.index(
+                    "ne_depth_top",
+                    IndexMode.STANDARD,
+                    AnalyzerNestedExpandTests.field("items", "object"),
+                    AnalyzerNestedExpandTests.field("items.sub", "nested"),
+                    AnalyzerNestedExpandTests.field("items.sub.v", "keyword")
+                ),
+                AnalyzerNestedExpandTests.index(
+                    "ne_depth_inner",
+                    IndexMode.STANDARD,
+                    AnalyzerNestedExpandTests.field("items", "nested"),
+                    AnalyzerNestedExpandTests.field("items.sub", "nested"),
+                    AnalyzerNestedExpandTests.field("items.sub.v", "keyword")
+                )
+            )
+        );
+        String query = "FROM ne_depth | WHERE NESTED_ANY(items.sub, items.sub.v == \"x\")";
+        assertThat(predicate(analyzer.statement(query)).path(), equalTo("items.sub"));
+        analyzer.error(
+            "FROM ne_depth | KEEP items | WHERE NESTED_ANY(items.sub.v == \"x\")",
+            containsString("NESTED_ANY supports one nesting level")
+        );
+    }
+
     public void testParentFieldInTheBodyIsRejected() {
         nestedAnalyzer().error("FROM ne | WHERE NESTED_ANY(items.sku == id)", containsString("Field [id] is outside the nested scope"));
     }
@@ -610,6 +644,16 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
         );
     }
 
+    public void testEveryConflictingChildOfOneNestedAnyIsAmbiguous() {
+        nestedAnalyzer().error(
+            "FROM ne_types | WHERE NESTED_ANY(items.v == \"a\" AND items.n > 1)",
+            allOf(
+                containsString("Cannot use field [items.v] due to ambiguities being mapped as [2] incompatible types"),
+                containsString("Cannot use field [items.n] due to ambiguities being mapped as [2] incompatible types")
+            )
+        );
+    }
+
     public void testCastOfConflictingChildReadsEachIndexsType() {
         LogicalPlan plan = nestedAnalyzer().statement("FROM ne_types | WHERE NESTED_ANY(TO_LONG(items.v) == 1) | KEEP id");
         NestedPredicate predicate = predicate(plan);
@@ -658,10 +702,7 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
         assertFalse(sku.synthetic());
         nestedAnalyzer().error(
             "FROM ne_rt_mix | EVAL o = items | WHERE NESTED_ANY(o, o.calc == 1)",
-            containsString(
-                "Cannot use field [o.calc]: it is a field of nested [items] in [ne_rt_mix_b] "
-                    + "and of the top-level documents in [ne_rt_mix_a]"
-            )
+            containsString("NESTED_ANY cannot read [o.calc]: it is a runtime field in some indices")
         );
     }
 
@@ -706,7 +747,7 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
             "FROM ne_rt_cast | WHERE NESTED_ANY(TO_LONG(items.calc) == 1) | KEEP id",
             "FROM ne_rt_cast | WHERE NESTED_ANY(TO_STRING(items.calc) == \"1\") | KEEP id"
         )) {
-            nestedAnalyzer().error(query, containsString("Cannot use field [items.calc]: it is a field of nested [items] in ["));
+            nestedAnalyzer().error(query, containsString("NESTED_ANY cannot read [items.calc]: it is a runtime field in some indices"));
         }
     }
 
@@ -719,8 +760,8 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
             nestedAnalyzer().error(
                 query,
                 containsString(
-                    "Cannot use field [items.calc]: it is a field of nested [items] in [ne_rt_mix_b] "
-                        + "and of the top-level documents in [ne_rt_mix_a]"
+                    "NESTED_ANY cannot read [items.calc]: it is a runtime field in some indices; "
+                        + "exclude those indices to read the nested field"
                 )
             );
         }
@@ -736,10 +777,7 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
     public void testTwoNamesThatAreRuntimeFieldsInSomeIndicesAreRejected() {
         nestedAnalyzer().error(
             "FROM ne_rt_cross | WHERE NESTED_ANY(items.a == 1 AND items.b == 2) | KEEP id",
-            containsString(
-                "Cannot use field [items.a]: it is a field of nested [items] in [ne_rt_cross_b] "
-                    + "and of the top-level documents in [ne_rt_cross_a]"
-            )
+            containsString("NESTED_ANY cannot read [items.a]: it is a runtime field in some indices")
         );
     }
 
@@ -781,10 +819,7 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
     public void testAMemberThatIsARuntimeFieldInSomeIndicesIsRejectedWhateverTheColumnsAreCalled() {
         nestedAnalyzer().error(
             "FROM ne_rt_mix | EVAL items.calc = 1 | WHERE NESTED_ANY(items.calc == 1)",
-            containsString(
-                "Cannot use field [items.calc]: it is a field of nested [items] in [ne_rt_mix_b] "
-                    + "and of the top-level documents in [ne_rt_mix_a]"
-            )
+            containsString("NESTED_ANY cannot read [items.calc]: it is a runtime field in some indices")
         );
     }
 
@@ -798,9 +833,7 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
     public void testRuntimeFieldOfTheMainIndexIsRejectedNextToAnInSubquery() {
         nestedAnalyzer().error(
             "FROM ne_rt_qty_mix | WHERE id IN (FROM ne | KEEP id) | WHERE NESTED_ANY(items.qty > 0)",
-            containsString(
-                "Cannot use field [items.qty]: it is a field of nested [items] in [ne] and of the top-level documents in [ne_rt_qty]"
-            )
+            containsString("NESTED_ANY cannot read [items.qty]: it is a runtime field in some indices")
         );
     }
 

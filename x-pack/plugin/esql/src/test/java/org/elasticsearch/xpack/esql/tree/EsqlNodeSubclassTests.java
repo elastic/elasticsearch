@@ -690,7 +690,8 @@ public class EsqlNodeSubclassTests<T extends B, B extends Node<B>> extends NodeS
                 Map.of(
                     randomAlphaOfLength(5),
                     new EsField(randomAlphaOfLength(5), DataType.KEYWORD, Map.of(), true, EsField.TimeSeriesFieldType.NONE)
-                )
+                ),
+                Set.of()
             );
         }
         if (argClass == DatasetField.class) {

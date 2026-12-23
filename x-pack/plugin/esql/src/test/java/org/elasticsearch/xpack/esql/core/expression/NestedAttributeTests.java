@@ -59,7 +59,11 @@ public class NestedAttributeTests extends ESTestCase {
 
     /** The parent of nested objects, with the fields of one object. */
     private static NestedEsField nested(Map<String, EsField> nestedFields) {
-        return new NestedEsField(new EsField("items", DataType.NESTED, Map.of(), false, EsField.TimeSeriesFieldType.NONE), nestedFields);
+        return new NestedEsField(
+            new EsField("items", DataType.NESTED, Map.of(), false, EsField.TimeSeriesFieldType.NONE),
+            nestedFields,
+            Set.of()
+        );
     }
 
     private static EsField value(String name, DataType type) {
@@ -288,7 +292,8 @@ public class NestedAttributeTests extends ESTestCase {
     public void testANestedObjectBelowAnother() {
         NestedEsField parts = new NestedEsField(
             new EsField("parts", DataType.NESTED, Map.of("stray", value("stray", DataType.LONG)), false, EsField.TimeSeriesFieldType.NONE),
-            Map.of("id", value("id", DataType.KEYWORD))
+            Map.of("id", value("id", DataType.KEYWORD)),
+            Set.of()
         );
         NestedEsField field = nested(Map.of("qty", value("qty", DataType.LONG), "parts", parts));
         IndexNestedAttribute items = attribute(field);
@@ -413,7 +418,8 @@ public class NestedAttributeTests extends ESTestCase {
     public void testTheColumnsOfAnIndexDoNotIncludeNestedFields() {
         NestedEsField items = new NestedEsField(
             new EsField("items", DataType.NESTED, Map.of("count", value("count", DataType.LONG)), false, EsField.TimeSeriesFieldType.NONE),
-            Map.of("qty", value("qty", DataType.LONG))
+            Map.of("qty", value("qty", DataType.LONG)),
+            Set.of()
         );
         List<String> columns = new ArrayList<>();
         FieldAttribute.forEachMappedField(Source.EMPTY, null, Map.of("items", items), column -> columns.add(column.name()));

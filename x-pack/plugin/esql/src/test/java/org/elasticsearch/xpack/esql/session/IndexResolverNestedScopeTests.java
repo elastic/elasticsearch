@@ -102,8 +102,8 @@ public class IndexResolverNestedScopeTests extends ESTestCase {
 
     /**
      * An object only shapes the fields under it, as it does beside a value, so a name that is nested in one index and an object in
-     * another is the collection. A field the other index maps under the object is a field of the parent documents there, so as a
-     * child it is a role conflict, and as a field of the parent documents an ordinary column.
+     * another is the collection. A field the other index maps under the object is a field of the parent documents there, an ordinary
+     * column of its own, so the child only has the occurrences of the index that nests it.
      */
     public void testNameThatIsNestedInSomeIndicesAndAnObjectInOthersIsTheCollection() {
         assumeNestedType();
@@ -113,16 +113,13 @@ public class IndexResolverNestedScopeTests extends ESTestCase {
             index("b", field("items", "object"), field("items.v", "long"))
         );
         NestedEsField items = (NestedEsField) mapping.get("items");
-        assertThat(
-            ((InvalidMappedRoleField) items.children().get("v")).errorMessage(),
-            equalTo("it is a field of nested [items] in [a] and of the top-level documents in [b]")
-        );
+        assertThat(items.children().get("v").getDataType(), equalTo(DataType.KEYWORD));
         assertThat(items.getProperties().get("v").getDataType(), equalTo(DataType.LONG));
     }
 
     /**
      * A name that is a collection of the top-level documents in one index and a field of another collection's objects in another is
-     * resolved by its owner in each: the collection of the first index, with its children, and a role conflict as a child.
+     * resolved by its owner in each: the collection of the first index, with its children, and a child of the second's collection.
      */
     public void testNameThatIsNestedInOneIndexAndAChildOfNestedInAnotherIsTheCollectionOfTheFirst() {
         assumeNestedType();
@@ -133,10 +130,7 @@ public class IndexResolverNestedScopeTests extends ESTestCase {
         );
         NestedEsField b = (NestedEsField) mapping.get("a").getProperties().get("b");
         assertThat(b.children().get("v").getDataType(), equalTo(DataType.KEYWORD));
-        assertThat(
-            ((InvalidMappedRoleField) ((NestedEsField) mapping.get("a")).children().get("b")).errorMessage(),
-            equalTo("it is a field of nested [a] in [b] and of the top-level documents in [a]")
-        );
+        assertThat(((NestedEsField) mapping.get("a")).children().get("b").getDataType(), equalTo(DataType.LONG));
     }
 
     /** The field of the top-level documents merges the occurrences of the indices where they own it, as any field does. */
@@ -284,7 +278,7 @@ public class IndexResolverNestedScopeTests extends ESTestCase {
         assertThat(leaf.getTypesToIndices(), equalTo(Map.of("integer", Set.of("a"), "keyword", Set.of("b"))));
     }
 
-    /** The property merges its own occurrences. The child's owner differs in the third index, which outweighs its type conflict. */
+    /** The child and the property each merge their own occurrences: the child's type conflict names only the indices that nest it. */
     public void testChildrenAndPropertiesMergeTheirOwnOccurrences() {
         assumeNestedType();
         Map<String, EsField> mapping = resolve(
@@ -296,8 +290,8 @@ public class IndexResolverNestedScopeTests extends ESTestCase {
         assertThat(mapping.get("items").getDataType(), equalTo(DataType.NESTED));
         assertThat(mapping.get("items").getProperties().get("v").getDataType(), equalTo(DataType.LONG));
         assertThat(
-            ((InvalidMappedRoleField) nestedLeaf(mapping, "items", "v")).errorMessage(),
-            equalTo("it is a field of nested [items] in [a, b] and of the top-level documents in [c]")
+            ((TypeConflictedField) nestedLeaf(mapping, "items", "v")).getTypesToIndices(),
+            equalTo(Map.of("integer", Set.of("a"), "keyword", Set.of("b")))
         );
     }
 
@@ -445,15 +439,14 @@ public class IndexResolverNestedScopeTests extends ESTestCase {
         assertThat(((NestedEsField) mapping.get("items")).children(), not(hasKey("calc")));
     }
 
-    public void testNestedChildNamedLikeARuntimeFieldOfAnotherIndexIsARoleConflictAndTheRuntimeFieldTheOrdinaryColumn() {
+    /** The collection says which of its names some index defines as runtime fields, which the nested objects cannot read. */
+    public void testNestedChildNamedLikeARuntimeFieldOfAnotherIndexIsAChildAndTheRuntimeFieldTheOrdinaryColumn() {
         assumeNestedType();
         Map<String, EsField> mapping = resolve(true, runtimeIndex("rt"), childIndex("mp"));
         assertThat(ordinary(mapping, "items", "calc").getDataType(), equalTo(DataType.LONG));
         assertThat(ordinary(mapping, "items", "calc"), not(instanceOf(TypeConflictedField.class)));
-        assertThat(
-            ((InvalidMappedRoleField) nestedLeaf(mapping, "items", "calc")).errorMessage(),
-            equalTo("it is a field of nested [items] in [mp] and of the top-level documents in [rt]")
-        );
+        assertThat(nestedLeaf(mapping, "items", "calc").getDataType(), equalTo(DataType.LONG));
+        assertThat(((NestedEsField) mapping.get("items")).parentRuntimeFields(), equalTo(Set.of("items.calc")));
     }
 
     public void testTheOrdinaryColumnTakesItsTypeFromTheRuntimeIndicesOnly() {
@@ -464,16 +457,23 @@ public class IndexResolverNestedScopeTests extends ESTestCase {
             index("mp", field("items", "nested"), field("items.sku", "keyword"), field("items.calc", "keyword"))
         );
         assertThat(ordinary(mapping, "items", "calc").getDataType(), equalTo(DataType.LONG));
-        assertThat(nestedLeaf(mapping, "items", "calc"), instanceOf(InvalidMappedRoleField.class));
+        assertThat(nestedLeaf(mapping, "items", "calc").getDataType(), equalTo(DataType.KEYWORD));
+    }
+
+    public void testTheOwnerOfANameCanDifferInEveryIndex() {
+        assumeNestedType();
+        Map<String, EsField> mapping = resolve(true, runtimeIndex("a"), childIndex("b"), runtimeIndex("c"));
+        assertThat(ordinary(mapping, "items", "calc").getDataType(), equalTo(DataType.LONG));
+        assertThat(nestedLeaf(mapping, "items", "calc").getDataType(), equalTo(DataType.LONG));
+        assertThat(((NestedEsField) mapping.get("items")).parentRuntimeFields(), equalTo(Set.of("items.calc")));
     }
 
     public void testEveryIndexOfEachOwnerIsNamed() {
         assumeNestedType();
-        Map<String, EsField> mapping = resolve(true, runtimeIndex("a"), childIndex("b"), runtimeIndex("c"));
-        assertThat(ordinary(mapping, "items", "calc").getDataType(), equalTo(DataType.LONG));
+        Map<String, EsField> mapping = resolve(true, innerOwner("a"), outerOwner("b"), innerOwner("c"));
         assertThat(
-            ((InvalidMappedRoleField) nestedLeaf(mapping, "items", "calc")).errorMessage(),
-            equalTo("it is a field of nested [items] in [b] and of the top-level documents in [a, c]")
+            ((InvalidMappedRoleField) ((NestedEsField) nestedLeaf(mapping, "p", "q")).children().get("v")).errorMessage(),
+            equalTo("it is a field of nested [p.q] in [a, c] and of nested [p] in [b]")
         );
     }
 
@@ -502,9 +502,9 @@ public class IndexResolverNestedScopeTests extends ESTestCase {
     }
 
     /**
-     * A field of a collection's nested objects has the same owner in every index that maps it. Where another index maps the name as
-     * a field of the parent documents, as a runtime field or under an object, the child is a role conflict that names the indices,
-     * whichever index comes first. The field of the parent documents stays an ordinary column.
+     * Where one index maps a name as a field of a collection's nested objects and another as a field of the parent documents, as a
+     * runtime field or under an object, each is a field of its own: the child and an ordinary column, whichever index comes first.
+     * The collection says which names some index defines as runtime fields.
      */
     public void testEveryCombinationOfTheOwnersOfAChild() {
         assumeNestedType();
@@ -523,18 +523,15 @@ public class IndexResolverNestedScopeTests extends ESTestCase {
                 boolean parentSomewhere = a == Owner.RUNTIME || a == Owner.OBJECT || b == Owner.RUNTIME || b == Owner.OBJECT;
                 if (childSomewhere == false) {
                     assertThat(combination, child, equalTo(null));
-                } else if (parentSomewhere) {
-                    assertThat(combination, child, instanceOf(InvalidMappedRoleField.class));
-                    String childIn = a == Owner.CHILD ? "a" : "b";
-                    String parentIn = a == Owner.CHILD ? "b" : "a";
-                    assertThat(
-                        combination,
-                        ((InvalidMappedRoleField) child).errorMessage(),
-                        equalTo("it is a field of nested [items] in [" + childIn + "] and of the top-level documents in [" + parentIn + "]")
-                    );
                 } else {
                     assertThat(combination, child.getDataType(), equalTo(DataType.KEYWORD));
                 }
+                boolean runtimeSomewhere = a == Owner.RUNTIME || b == Owner.RUNTIME;
+                assertThat(
+                    combination,
+                    ((NestedEsField) mapping.get("items")).parentRuntimeFields(),
+                    equalTo(runtimeSomewhere ? Set.of("items.v") : Set.of())
+                );
                 if (parentSomewhere) {
                     assertThat(combination, ordinary.getDataType(), equalTo(DataType.KEYWORD));
                 } else {
@@ -569,14 +566,24 @@ public class IndexResolverNestedScopeTests extends ESTestCase {
         assumeNestedType();
         List<FieldCapabilitiesIndexResponse> indices = new ArrayList<>();
         for (int i = 0; i < 5; i++) {
-            indices.add(owning("c" + i, Owner.CHILD));
+            indices.add(innerOwner("c" + i));
         }
-        indices.add(owning("r", Owner.RUNTIME));
+        indices.add(outerOwner("o"));
         Map<String, EsField> mapping = resolve(true, indices.toArray(FieldCapabilitiesIndexResponse[]::new));
         assertThat(
-            ((InvalidMappedRoleField) nestedLeaf(mapping, "items", "v")).errorMessage(),
-            equalTo("it is a field of nested [items] in [c0, c1, c2] and [2] other indices and of the top-level documents in [r]")
+            ((InvalidMappedRoleField) ((NestedEsField) nestedLeaf(mapping, "p", "q")).children().get("v")).errorMessage(),
+            equalTo("it is a field of nested [p.q] in [c0, c1, c2] and [2] other indices and of nested [p] in [o]")
         );
+    }
+
+    /** An index whose {@code p.q.v} is a field of the nested objects of {@code p.q}. */
+    private static FieldCapabilitiesIndexResponse innerOwner(String name) {
+        return index(name, field("p", "nested"), field("p.q", "nested"), field("p.q.v", "keyword"));
+    }
+
+    /** An index whose {@code p.q.v} is a field of the nested objects of {@code p}, under the object {@code p.q}. */
+    private static FieldCapabilitiesIndexResponse outerOwner(String name) {
+        return index(name, field("p", "nested"), field("p.q", "object"), field("p.q.v", "keyword"));
     }
 
     private static FieldCapabilitiesIndexResponse runtimeIndex(String name) {
@@ -603,8 +610,7 @@ public class IndexResolverNestedScopeTests extends ESTestCase {
 
     /**
      * A runtime field is a field of the parent documents, so it does not take part in resolving the children: the key is a child,
-     * and the runtime field a property. A key is owned by the documents that own its flattened field, so as a child it is a role
-     * conflict.
+     * and the runtime field a property that the collection names among its runtime fields.
      */
     public void testARuntimeFieldOfOneIndexAndAKeyOfANestedFlattenedFieldOfAnotherAreBothKept() {
         assumeNestedType();
@@ -616,11 +622,9 @@ public class IndexResolverNestedScopeTests extends ESTestCase {
         FieldCapabilitiesIndexResponse flattened = index("flattened", field("items", "nested"), field("items.attrs", "flattened"));
         IndexResolver.NamedFields named = new IndexResolver.NamedFields(Set.of("items.attrs.color"), Set.of());
         Map<String, EsField> mapping = resolve(named, true, runtime, flattened);
-        assertThat(
-            ((InvalidMappedRoleField) nestedLeaf(mapping, "items", "attrs").getProperties().get("color")).errorMessage(),
-            equalTo("it is a field of nested [items] in [flattened] and of the top-level documents in [runtime]")
-        );
+        assertThat(nestedLeaf(mapping, "items", "attrs").getProperties().get("color").getDataType(), equalTo(DataType.KEYWORD));
         assertThat(ordinary(mapping, "items", "attrs").getProperties().get("color").getDataType(), equalTo(DataType.KEYWORD));
+        assertThat(((NestedEsField) mapping.get("items")).parentRuntimeFields(), equalTo(Set.of("items.attrs.color")));
     }
 
     /** The parent of a nested object is a column only in a build that knows the nested type. */

@@ -714,28 +714,32 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
             "FROM ne_rt_mix | NESTED_EXPAND items | WHERE items.calc > 1 | KEEP id",
             "FROM ne_rt_types | NESTED_EXPAND items | EVAL s = TO_STRING(items.calc) | KEEP s"
         )) {
-            nestedAnalyzer().error(query, containsString("Cannot use field [items.calc]: it is a field of nested [items] in [ne_rt_"));
+            nestedAnalyzer().error(
+                query,
+                containsString(
+                    "NESTED_EXPAND cannot read [items.calc]: it is a runtime field in some indices and a field of nested [items] in others"
+                )
+            );
         }
     }
 
     /** Which documents own a child is a property of the indices, so renaming or dropping a column does not change it. */
-    public void testRuntimeFieldRenamedOrDroppedBeforeTheExpansionLeavesTheChildUnsupported() {
+    public void testRuntimeFieldRenamedOrDroppedBeforeTheExpansionLeavesTheNameToTheChild() {
         for (String query : List.of(
             "FROM ne_rt_mix | RENAME items.calc AS saved | NESTED_EXPAND items | KEEP id, saved, items.calc",
-            "FROM ne_rt_mix | DROP items.calc | NESTED_EXPAND items | KEEP id, items.calc",
-            "FROM ne_rt_mix | LOOKUP JOIN ne_lookup_rt ON id | NESTED_EXPAND items | KEEP id, items.calc"
+            "FROM ne_rt_mix | DROP items.calc | NESTED_EXPAND items | KEEP id, items.calc"
         )) {
             LogicalPlan plan = nestedAnalyzer().query(query);
             assertThat(query, names(expand(plan).expanded()), hasItem("items.calc"));
-            assertThat(query, types(plan.output()).getLast(), equalTo(DataType.UNSUPPORTED));
-            nestedAnalyzer().error(
-                query + " | WHERE items.calc > 1",
-                containsString(
-                    "Cannot use field [items.calc]: it is a field of nested [items] in [ne_rt_mix_b] "
-                        + "and of the top-level documents in [ne_rt_mix_a]"
-                )
-            );
+            assertThat(query, types(plan.output()).getLast(), equalTo(DataType.LONG));
         }
+    }
+
+    public void testLookupJoinColumnNamedLikeARuntimeFieldLeavesTheNameToTheChild() {
+        LogicalPlan plan = nestedAnalyzer().query(
+            "FROM ne_rt_mix | LOOKUP JOIN ne_lookup_rt ON id | NESTED_EXPAND items | KEEP id, items.calc"
+        );
+        assertThat(types(plan.output()).getLast(), equalTo(DataType.LONG));
     }
 
     public void testNodeWithoutTheNestedTypeIsRejected() {

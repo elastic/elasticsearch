@@ -33,11 +33,14 @@ final class IndexNestedFields {
      */
     @Nullable
     static String nestedOwner(IndexFieldCapabilities field, Map<String, IndexFieldCapabilities> fields) {
-        if (field.isRuntimeField()) {
-            return null;
-        }
-        int dot = field.name().lastIndexOf('.');
-        return dot < 0 ? null : pathFor(field.name().substring(0, dot), fields);
+        return field.isRuntimeField() ? null : nestedObjectAbove(field.name(), fields);
+    }
+
+    /** The nearest nested object that {@code name} is under in this index, or {@code null} when none is. */
+    @Nullable
+    static String nestedObjectAbove(String name, Map<String, IndexFieldCapabilities> fields) {
+        int dot = name.lastIndexOf('.');
+        return dot < 0 ? null : pathFor(name.substring(0, dot), fields);
     }
 
     /** The nested object that is {@code name} or holds it in this index, or {@code null} when none does. */

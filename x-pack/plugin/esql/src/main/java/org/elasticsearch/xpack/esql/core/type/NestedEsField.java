@@ -13,6 +13,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.SortedMap;
 import java.util.TreeMap;
 
@@ -30,12 +31,17 @@ import java.util.TreeMap;
  */
 public final class NestedEsField extends EsField implements ChildTypes {
     private final Map<String, EsField> nestedFields;
+    private final Set<String> parentRuntimeFields;
     private volatile ChildFields lazyChildFields;
 
     /** The child fields by their path, and for each path the path of what holds the field, {@code null} for the nested object. */
     private record ChildFields(SortedMap<String, EsField> fields, Map<String, String> parents) {}
 
-    public NestedEsField(EsField field, Map<String, EsField> nestedFields) {
+    /**
+     * @param parentRuntimeFields the full names of the runtime fields that some index names under this field, where it maps it as
+     *                            nested. Such a field holds one value per parent document, so the nested objects cannot read it
+     */
+    public NestedEsField(EsField field, Map<String, EsField> nestedFields, Set<String> parentRuntimeFields) {
         super(
             field.getName(),
             field.getDataType(),
@@ -49,12 +55,18 @@ public final class NestedEsField extends EsField implements ChildTypes {
         assert field.getDataType() == DataType.NESTED
             : "the parent of nested objects has the nested type, not [" + field.getDataType() + "]";
         this.nestedFields = nestedFields;
+        this.parentRuntimeFields = Set.copyOf(parentRuntimeFields);
     }
 
     /** The fields under this one are those of one nested object, by their name in it, and not the properties. */
     @Override
     public Map<String, EsField> children() {
         return nestedFields;
+    }
+
+    /** The full names of the runtime fields that some index names under this field, see the constructor. */
+    public Set<String> parentRuntimeFields() {
+        return parentRuntimeFields;
     }
 
     /**
@@ -135,16 +147,18 @@ public final class NestedEsField extends EsField implements ChildTypes {
 
     @Override
     public EsField withProperties(Map<String, EsField> newProperties) {
-        return new NestedEsField(super.withProperties(newProperties), nestedFields);
+        return new NestedEsField(super.withProperties(newProperties), nestedFields, parentRuntimeFields);
     }
 
     @Override
     public boolean equals(Object o) {
-        return super.equals(o) && Objects.equals(nestedFields, ((NestedEsField) o).nestedFields);
+        return super.equals(o)
+            && Objects.equals(nestedFields, ((NestedEsField) o).nestedFields)
+            && parentRuntimeFields.equals(((NestedEsField) o).parentRuntimeFields);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(super.hashCode(), nestedFields);
+        return Objects.hash(super.hashCode(), nestedFields, parentRuntimeFields);
     }
 }

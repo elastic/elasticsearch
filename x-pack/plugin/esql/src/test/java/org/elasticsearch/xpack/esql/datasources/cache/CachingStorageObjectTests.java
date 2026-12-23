@@ -12,6 +12,9 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
+import org.elasticsearch.telemetry.InstrumentType;
+import org.elasticsearch.telemetry.Measurement;
+import org.elasticsearch.telemetry.RecordingMeterRegistry;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.datasources.StorageRetryCancellation;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectBufferFactory;
@@ -1000,6 +1003,102 @@ public class CachingStorageObjectTests extends ESTestCase {
             assertEquals("round " + r + " dataEvictions", expectedTotal, snap.dataEvictions());
             assertTrue("round " + r + " local collector must be drained", local.snapshot().isZero());
         }
+    }
+
+    public void testDiskCacheApmMetersRecordEndToEndWithoutDoubleCounting() throws Exception {
+        Path dir = createTempDir("caching-obj-apm-meters");
+        byte[] content = randomByteArrayOfLength(4096);
+        StorageIdentity id = StorageIdentity.unique();
+        RecordingMeterRegistry registry = new RecordingMeterRegistry();
+        ExternalSourceMetrics metrics = new ExternalSourceMetrics(registry);
+
+        try (
+            DiskSlabByteCache cache = new DiskSlabByteCache(
+                dir,
+                new DiskSlabByteCache.Layout(64 * 1024, 1, 8192, 2, 4096, 1024),
+                1024,
+                512 * 1024,
+                1024,
+                DiskSlabByteCache.DataAdmission.ALWAYS,
+                16,
+                32L * 1024L * 1024L,
+                TimeUnit.SECONDS.toNanos(5),
+                System::nanoTime,
+                Files::deleteIfExists,
+                path -> FileChannel.open(
+                    path,
+                    StandardOpenOption.CREATE,
+                    StandardOpenOption.TRUNCATE_EXISTING,
+                    StandardOpenOption.READ,
+                    StandardOpenOption.WRITE
+                )
+            )
+        ) {
+            cache.attachMetrics(metrics);
+            FakeStorageObject delegate = new FakeStorageObject(id, "s3://bucket/apm.parquet", content, "v1", content.length, 0L);
+            CachingStorageObject obj = new CachingStorageObject(delegate, cache);
+
+            // 1. Cold data read -> 1 miss, 512B from source, 1 write, 512B written.
+            assertArrayEquals(Arrays.copyOfRange(content, 0, 512), readAsync(obj, 0, 512, Runnable::run));
+            cache.awaitPendingWritesForTests(5000);
+            // 2. Warm data read -> 1 hit, 512B from cache.
+            assertArrayEquals(Arrays.copyOfRange(content, 0, 512), readAsync(obj, 0, 512, Runnable::run));
+            // 3. Bypasses: oversized (2048 > maxEntryBytes 1024), sync, stream, other (negative offset).
+            assertArrayEquals(Arrays.copyOfRange(content, 0, 2048), readAsync(obj, 0, 2048, Runnable::run));
+            assertEquals(16, obj.readBytes(0, ByteBuffer.allocate(16)));
+            try (InputStream ignored = obj.newStream(0, 16)) {
+                // opened only to record stream bypass
+            }
+            FakeStorageObject unversioned = new FakeStorageObject(id, "s3://bucket/no-ver.parquet", content, null, content.length, 0L);
+            CachingStorageObject unversionedObj = new CachingStorageObject(unversioned, cache);
+            assertArrayEquals(Arrays.copyOfRange(content, 0, 16), readAsync(unversionedObj, 0, 16, Runnable::run));
+
+            // 4. Unattributed metadata read/write/hit (no ExternalPlanningIo active) still reaches APM.
+            assertNull(ExternalPlanningIo.current());
+            String metaKey = "meta-apm-key";
+            byte[] metaBytes = randomByteArrayOfLength(64);
+            assertNull(cache.getMetadata(metaKey));
+            cache.offerMetadataAsync(metaKey, metaBytes, 0L, null, null);
+            cache.awaitPendingWritesForTests(5000);
+            assertArrayEquals(metaBytes, cache.getMetadata(metaKey));
+
+            assertEquals(1L, apmKindSum(registry, ExternalSourceMetrics.DISK_CACHE_MISSES_TOTAL, "data"));
+            assertEquals(512L, apmKindSum(registry, ExternalSourceMetrics.DISK_CACHE_BYTES_FROM_SOURCE_TOTAL, "data"));
+            assertEquals(1L, apmKindSum(registry, ExternalSourceMetrics.DISK_CACHE_WRITES_TOTAL, "data"));
+            assertEquals(512L, apmKindSum(registry, ExternalSourceMetrics.DISK_CACHE_BYTES_WRITTEN_TOTAL, "data"));
+            assertEquals(1L, apmKindSum(registry, ExternalSourceMetrics.DISK_CACHE_HITS_TOTAL, "data"));
+            assertEquals(512L, apmKindSum(registry, ExternalSourceMetrics.DISK_CACHE_BYTES_FROM_CACHE_TOTAL, "data"));
+
+            assertEquals(1L, apmBypassSum(registry, ExternalSourceMetrics.DISK_CACHE_BYPASS_TOTAL, "oversized"));
+            assertEquals(2048L, apmBypassSum(registry, ExternalSourceMetrics.DISK_CACHE_BYPASS_BYTES_TOTAL, "oversized"));
+            assertEquals(1L, apmBypassSum(registry, ExternalSourceMetrics.DISK_CACHE_BYPASS_TOTAL, "sync"));
+            assertEquals(1L, apmBypassSum(registry, ExternalSourceMetrics.DISK_CACHE_BYPASS_TOTAL, "stream"));
+            assertEquals(1L, apmBypassSum(registry, ExternalSourceMetrics.DISK_CACHE_BYPASS_TOTAL, "other"));
+
+            assertEquals(1L, apmKindSum(registry, ExternalSourceMetrics.DISK_CACHE_MISSES_TOTAL, "metadata"));
+            assertEquals(1L, apmKindSum(registry, ExternalSourceMetrics.DISK_CACHE_WRITES_TOTAL, "metadata"));
+            assertEquals(64L, apmKindSum(registry, ExternalSourceMetrics.DISK_CACHE_BYTES_WRITTEN_TOTAL, "metadata"));
+            assertEquals(1L, apmKindSum(registry, ExternalSourceMetrics.DISK_CACHE_HITS_TOTAL, "metadata"));
+            assertEquals(64L, apmKindSum(registry, ExternalSourceMetrics.DISK_CACHE_BYTES_FROM_CACHE_TOTAL, "metadata"));
+        }
+    }
+
+    private static long apmKindSum(RecordingMeterRegistry registry, String name, String kind) {
+        return registry.getRecorder()
+            .getMeasurements(InstrumentType.LONG_COUNTER, name)
+            .stream()
+            .filter(m -> kind.equals(m.attributes().get(ExternalSourceMetrics.CACHE_KIND_ATTRIBUTE)))
+            .mapToLong(Measurement::getLong)
+            .sum();
+    }
+
+    private static long apmBypassSum(RecordingMeterRegistry registry, String name, String reason) {
+        return registry.getRecorder()
+            .getMeasurements(InstrumentType.LONG_COUNTER, name)
+            .stream()
+            .filter(m -> reason.equals(m.attributes().get(ExternalSourceMetrics.CACHE_BYPASS_REASON_ATTRIBUTE)))
+            .mapToLong(Measurement::getLong)
+            .sum();
     }
 
     private static class FakeStorageObject implements StorageObject {

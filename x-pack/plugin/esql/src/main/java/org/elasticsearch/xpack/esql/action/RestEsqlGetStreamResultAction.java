@@ -31,6 +31,9 @@ import static org.elasticsearch.xpack.esql.formatter.TextFormat.URL_PARAM_FORMAT
  *       {@code POST /_query/stream}, which rejects {@code max_bytes=0} because its response always writes the first row.</li>
  *   <li>{@code wait_timeout}: how long to keep reading rows that are not stored yet, until {@code max_rows} or {@code max_bytes} is
  *       reached. Defaults to 1m, at most 5m.</li>
+ *   <li>{@code keep_alive}: how long to keep the stream from now on. It replaces the expiration time stored for the stream, as it does
+ *       for {@code GET /_query/async/{id}}, so it may also shorten it. Without it the expiration time does not change. It must be
+ *       greater than zero and at most {@code esql.stream.max_keep_alive}.</li>
  * </ul>
  * NDJSON is the only format: a {@code format} parameter or an {@code Accept} header that asks for another one is a 400, as for
  * {@code POST /_query/stream}.
@@ -72,7 +75,8 @@ public class RestEsqlGetStreamResultAction extends BaseRestHandler {
     /**
      * Reads the parameters. A limit that is not provided stays unlimited, and an unset {@code wait_timeout} is
      * {@link GetStreamResultRequest#DEFAULT_WAIT_TIMEOUT}. A value that cannot be parsed is a 400, and so is a negative offset or
-     * limit, a {@code wait_timeout} above {@link GetStreamResultRequest#MAX_WAIT_TIMEOUT}, and a negative {@code wait_timeout}.
+     * limit, a {@code wait_timeout} above {@link GetStreamResultRequest#MAX_WAIT_TIMEOUT}, a negative {@code wait_timeout}, and a
+     * {@code keep_alive} that is not greater than zero. A {@code keep_alive} that is not provided stays {@code null}.
      */
     static GetStreamResultRequest parseRequest(RestRequest request) {
         String streamId = request.param("id");
@@ -93,7 +97,8 @@ public class RestEsqlGetStreamResultAction extends BaseRestHandler {
             }
         }
         TimeValue waitTimeout = request.paramAsTime("wait_timeout", null);
-        return new GetStreamResultRequest(streamId, offset, maxRows, maxBytes, waitTimeout);
+        TimeValue keepAlive = request.paramAsTime("keep_alive", null);
+        return new GetStreamResultRequest(streamId, offset, maxRows, maxBytes, waitTimeout, keepAlive);
     }
 
     private static long parseMaxBytes(String value, RestRequest request) {

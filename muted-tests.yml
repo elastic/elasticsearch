@@ -309,12 +309,6 @@ tests:
   - :x-pack:plugin:sql:qa:server:single-node:javaRestTest
   method: testNestedFieldsHierarchy
   issue: https://github.com/elastic/elasticsearch/issues/165099
-- class: org.elasticsearch.xpack.esql.qa.mixed.EsqlClientYamlIT
-  tasks:
-  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.6.0#yamlRestTest
-  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.6.1#yamlRestTest
-  method: test {yaml=esql/40_tsdb/PromQL time range params as range selector duration}
-  issue: https://github.com/elastic/elasticsearch/issues/165214
 - class: org.elasticsearch.xpack.esql.action.ComputeExecutorIT
   tasks:
   - :x-pack:plugin:esql:internalClusterTest
@@ -554,11 +548,6 @@ tests:
   - :server:internalClusterTest
   method: testRandomDirectoryIOExceptions
   issue: https://github.com/elastic/elasticsearch/issues/171247
-- class: org.elasticsearch.xpack.esql.CsvFillNullIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: test {csv-spec:exemplars.metricOnlyInDataStreamWithoutExemplars}
-  issue: https://github.com/elastic/elasticsearch/issues/171355
 - class: org.elasticsearch.xpack.esql.action.ExternalPagedReducerMultiNodeIT
   tasks:
   - :x-pack:plugin:esql:internalClusterTest

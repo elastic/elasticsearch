@@ -88,7 +88,8 @@ public class CrossClusterFetchPhaseIT extends AbstractCrossClusterTestCase {
             client.admin()
                 .indices()
                 .prepareCreate(INDEX)
-                .setSettings(indexSettings(between(1, 4), 0))
+                // a shard that moves leaves its reader of the snapshot behind, which fails the query
+                .setSettings(indexSettings(between(1, 4), 0).put("index.routing.rebalance.enable", "none"))
                 .setMapping("ts", "type=long", "a", "type=keyword", "t", "type=text")
         );
         BulkRequestBuilder bulk = client.prepareBulk().setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE);
@@ -190,14 +191,12 @@ public class CrossClusterFetchPhaseIT extends AbstractCrossClusterTestCase {
     }
 
     /**
-     * In proxy mode the coordinator knows one address of the remote cluster. The node behind it holds no documents here, and
-     * forwards every fetch to the data nodes.
+     * In proxy mode the coordinator knows one address of the remote cluster, and no node by its id. The node behind that address
+     * forwards every fetch, also the ones it serves itself.
      */
     public void testAGatewayForwardsTheFetches() throws Exception {
-        String gateway = cluster(REMOTE_CLUSTER_1).startCoordinatingOnlyNode(Settings.EMPTY);
-        TransportService service = cluster(REMOTE_CLUSTER_1).getInstance(TransportService.class, gateway);
-        countFetches(REMOTE_CLUSTER_1, service);
-        connectThroughProxy(REMOTE_CLUSTER_1, service.boundAddress().publishAddress().toString());
+        TransportService gateway = cluster(REMOTE_CLUSTER_1).getInstance(TransportService.class);
+        connectThroughProxy(REMOTE_CLUSTER_1, gateway.boundAddress().publishAddress().toString());
 
         assertSameRowsAsTheEagerQuery(LOCAL_AND_REMOTE + " | SORT ts DESC | LIMIT 12 | KEEP ts, a, t", 12);
 

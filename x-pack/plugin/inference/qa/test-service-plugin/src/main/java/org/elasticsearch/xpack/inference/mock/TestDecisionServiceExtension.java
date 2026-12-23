@@ -28,6 +28,8 @@ import org.elasticsearch.inference.EmbeddingRequest;
 import org.elasticsearch.inference.InferenceServiceConfiguration;
 import org.elasticsearch.inference.InferenceServiceExtension;
 import org.elasticsearch.inference.InferenceServiceResults;
+import org.elasticsearch.inference.InferenceString;
+import org.elasticsearch.inference.InferenceStringGroup;
 import org.elasticsearch.inference.InputType;
 import org.elasticsearch.inference.Model;
 import org.elasticsearch.inference.ModelConfigurations;
@@ -54,6 +56,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.stream.Collectors;
 
 import static org.elasticsearch.inference.ModelConfigurations.TASK_SETTINGS;
 
@@ -193,7 +196,7 @@ public class TestDecisionServiceExtension implements InferenceServiceExtension {
                     throw validationException;
                 }
 
-                listener.onResponse(makeResults(request.input().value(), taskSettings.questions()));
+                listener.onResponse(makeResults(joinParts(request.input()), taskSettings.questions()));
             } catch (Exception e) {
                 listener.onFailure(e);
             }
@@ -214,6 +217,14 @@ public class TestDecisionServiceExtension implements InferenceServiceExtension {
                     RestStatus.BAD_REQUEST
                 )
             );
+        }
+
+        /**
+         * Joins the values of the parts of the input in order, so that the answers depend on every part and on their order. An input
+         * with a single part yields the value of that part, whichever form it was given in.
+         */
+        private static String joinParts(InferenceStringGroup input) {
+            return input.inferenceStrings().stream().map(InferenceString::value).collect(Collectors.joining("\n"));
         }
 
         /**

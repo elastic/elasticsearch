@@ -12,10 +12,11 @@ steps:
         agents:
           provider: gcp
           image: family/elasticsearch-ubuntu-2404
-          machineType: n1-standard-32
+          machineType: ${GCP_SPOT_32_MACHINE_TYPE?}
+          diskType: ${GCP_SPOT_32_DISK_TYPE?}
           buildDirectory: /dev/shm/bk
           preemptible: true
-          spotZones: 'asia-south2-a,asia-south2-b,asia-south2-c,europe-west2-a,europe-west2-b,europe-west2-c,northamerica-northeast2-b,northamerica-northeast2-c,southamerica-east1-a,southamerica-east1-b,southamerica-east1-c'
+          spotZones: '${GCP_SPOT_32_ZONES?}'
         env:
           BWC_VERSION: 8.0.1
         retry:
@@ -32,10 +33,11 @@ steps:
         agents:
           provider: gcp
           image: family/elasticsearch-ubuntu-2404
-          machineType: n1-standard-32
+          machineType: ${GCP_SPOT_32_MACHINE_TYPE?}
+          diskType: ${GCP_SPOT_32_DISK_TYPE?}
           buildDirectory: /dev/shm/bk
           preemptible: true
-          spotZones: 'asia-south2-a,asia-south2-b,asia-south2-c,europe-west2-a,europe-west2-b,europe-west2-c,northamerica-northeast2-b,northamerica-northeast2-c,southamerica-east1-a,southamerica-east1-b,southamerica-east1-c'
+          spotZones: '${GCP_SPOT_32_ZONES?}'
         env:
           BWC_VERSION: 8.1.3
         retry:
@@ -52,10 +54,11 @@ steps:
         agents:
           provider: gcp
           image: family/elasticsearch-ubuntu-2404
-          machineType: n1-standard-32
+          machineType: ${GCP_SPOT_32_MACHINE_TYPE?}
+          diskType: ${GCP_SPOT_32_DISK_TYPE?}
           buildDirectory: /dev/shm/bk
           preemptible: true
-          spotZones: 'asia-south2-a,asia-south2-b,asia-south2-c,europe-west2-a,europe-west2-b,europe-west2-c,northamerica-northeast2-b,northamerica-northeast2-c,southamerica-east1-a,southamerica-east1-b,southamerica-east1-c'
+          spotZones: '${GCP_SPOT_32_ZONES?}'
         env:
           BWC_VERSION: 8.2.3
         retry:
@@ -72,10 +75,11 @@ steps:
         agents:
           provider: gcp
           image: family/elasticsearch-ubuntu-2404
-          machineType: n1-standard-32
+          machineType: ${GCP_SPOT_32_MACHINE_TYPE?}
+          diskType: ${GCP_SPOT_32_DISK_TYPE?}
           buildDirectory: /dev/shm/bk
           preemptible: true
-          spotZones: 'asia-south2-a,asia-south2-b,asia-south2-c,europe-west2-a,europe-west2-b,europe-west2-c,northamerica-northeast2-b,northamerica-northeast2-c,southamerica-east1-a,southamerica-east1-b,southamerica-east1-c'
+          spotZones: '${GCP_SPOT_32_ZONES?}'
         env:
           BWC_VERSION: 8.3.3
         retry:
@@ -92,10 +96,11 @@ steps:
         agents:
           provider: gcp
           image: family/elasticsearch-ubuntu-2404
-          machineType: n1-standard-32
+          machineType: ${GCP_SPOT_32_MACHINE_TYPE?}
+          diskType: ${GCP_SPOT_32_DISK_TYPE?}
           buildDirectory: /dev/shm/bk
           preemptible: true
-          spotZones: 'asia-south2-a,asia-south2-b,asia-south2-c,europe-west2-a,europe-west2-b,europe-west2-c,northamerica-northeast2-b,northamerica-northeast2-c,southamerica-east1-a,southamerica-east1-b,southamerica-east1-c'
+          spotZones: '${GCP_SPOT_32_ZONES?}'
         env:
           BWC_VERSION: 8.4.3
         retry:
@@ -112,10 +117,11 @@ steps:
         agents:
           provider: gcp
           image: family/elasticsearch-ubuntu-2404
-          machineType: n1-standard-32
+          machineType: ${GCP_SPOT_32_MACHINE_TYPE?}
+          diskType: ${GCP_SPOT_32_DISK_TYPE?}
           buildDirectory: /dev/shm/bk
           preemptible: true
-          spotZones: 'asia-south2-a,asia-south2-b,asia-south2-c,europe-west2-a,europe-west2-b,europe-west2-c,northamerica-northeast2-b,northamerica-northeast2-c,southamerica-east1-a,southamerica-east1-b,southamerica-east1-c'
+          spotZones: '${GCP_SPOT_32_ZONES?}'
         env:
           BWC_VERSION: 8.5.3
         retry:
@@ -132,10 +138,11 @@ steps:
         agents:
           provider: gcp
           image: family/elasticsearch-ubuntu-2404
-          machineType: n1-standard-32
+          machineType: ${GCP_SPOT_32_MACHINE_TYPE?}
+          diskType: ${GCP_SPOT_32_DISK_TYPE?}
           buildDirectory: /dev/shm/bk
           preemptible: true
-          spotZones: 'asia-south2-a,asia-south2-b,asia-south2-c,europe-west2-a,europe-west2-b,europe-west2-c,northamerica-northeast2-b,northamerica-northeast2-c,southamerica-east1-a,southamerica-east1-b,southamerica-east1-c'
+          spotZones: '${GCP_SPOT_32_ZONES?}'
         env:
           BWC_VERSION: 8.6.2
         retry:
@@ -152,10 +159,11 @@ steps:
         agents:
           provider: gcp
           image: family/elasticsearch-ubuntu-2404
-          machineType: n1-standard-32
+          machineType: ${GCP_SPOT_32_MACHINE_TYPE?}
+          diskType: ${GCP_SPOT_32_DISK_TYPE?}
           buildDirectory: /dev/shm/bk
           preemptible: true
-          spotZones: 'asia-south2-a,asia-south2-b,asia-south2-c,europe-west2-a,europe-west2-b,europe-west2-c,northamerica-northeast2-b,northamerica-northeast2-c,southamerica-east1-a,southamerica-east1-b,southamerica-east1-c'
+          spotZones: '${GCP_SPOT_32_ZONES?}'
         env:
           BWC_VERSION: 8.7.1
         retry:
@@ -172,10 +180,11 @@ steps:
         agents:
           provider: gcp
           image: family/elasticsearch-ubuntu-2404
-          machineType: n1-standard-32
+          machineType: ${GCP_SPOT_32_MACHINE_TYPE?}
+          diskType: ${GCP_SPOT_32_DISK_TYPE?}
           buildDirectory: /dev/shm/bk
           preemptible: true
-          spotZones: 'asia-south2-a,asia-south2-b,asia-south2-c,europe-west2-a,europe-west2-b,europe-west2-c,northamerica-northeast2-b,northamerica-northeast2-c,southamerica-east1-a,southamerica-east1-b,southamerica-east1-c'
+          spotZones: '${GCP_SPOT_32_ZONES?}'
         env:
           BWC_VERSION: 8.8.2
         retry:
@@ -192,10 +201,11 @@ steps:
         agents:
           provider: gcp
           image: family/elasticsearch-ubuntu-2404
-          machineType: n1-standard-32
+          machineType: ${GCP_SPOT_32_MACHINE_TYPE?}
+          diskType: ${GCP_SPOT_32_DISK_TYPE?}
           buildDirectory: /dev/shm/bk
           preemptible: true
-          spotZones: 'asia-south2-a,asia-south2-b,asia-south2-c,europe-west2-a,europe-west2-b,europe-west2-c,northamerica-northeast2-b,northamerica-northeast2-c,southamerica-east1-a,southamerica-east1-b,southamerica-east1-c'
+          spotZones: '${GCP_SPOT_32_ZONES?}'
         env:
           BWC_VERSION: 8.9.2
         retry:
@@ -212,10 +222,11 @@ steps:
         agents:
           provider: gcp
           image: family/elasticsearch-ubuntu-2404
-          machineType: n1-standard-32
+          machineType: ${GCP_SPOT_32_MACHINE_TYPE?}
+          diskType: ${GCP_SPOT_32_DISK_TYPE?}
           buildDirectory: /dev/shm/bk
           preemptible: true
-          spotZones: 'asia-south2-a,asia-south2-b,asia-south2-c,europe-west2-a,europe-west2-b,europe-west2-c,northamerica-northeast2-b,northamerica-northeast2-c,southamerica-east1-a,southamerica-east1-b,southamerica-east1-c'
+          spotZones: '${GCP_SPOT_32_ZONES?}'
         env:
           BWC_VERSION: 8.10.4
         retry:
@@ -232,10 +243,11 @@ steps:
         agents:
           provider: gcp
           image: family/elasticsearch-ubuntu-2404
-          machineType: n1-standard-32
+          machineType: ${GCP_SPOT_32_MACHINE_TYPE?}
+          diskType: ${GCP_SPOT_32_DISK_TYPE?}
           buildDirectory: /dev/shm/bk
           preemptible: true
-          spotZones: 'asia-south2-a,asia-south2-b,asia-south2-c,europe-west2-a,europe-west2-b,europe-west2-c,northamerica-northeast2-b,northamerica-northeast2-c,southamerica-east1-a,southamerica-east1-b,southamerica-east1-c'
+          spotZones: '${GCP_SPOT_32_ZONES?}'
         env:
           BWC_VERSION: 8.11.4
         retry:
@@ -252,10 +264,11 @@ steps:
         agents:
           provider: gcp
           image: family/elasticsearch-ubuntu-2404
-          machineType: n1-standard-32
+          machineType: ${GCP_SPOT_32_MACHINE_TYPE?}
+          diskType: ${GCP_SPOT_32_DISK_TYPE?}
           buildDirectory: /dev/shm/bk
           preemptible: true
-          spotZones: 'asia-south2-a,asia-south2-b,asia-south2-c,europe-west2-a,europe-west2-b,europe-west2-c,northamerica-northeast2-b,northamerica-northeast2-c,southamerica-east1-a,southamerica-east1-b,southamerica-east1-c'
+          spotZones: '${GCP_SPOT_32_ZONES?}'
         env:
           BWC_VERSION: 8.12.2
         retry:
@@ -272,10 +285,11 @@ steps:
         agents:
           provider: gcp
           image: family/elasticsearch-ubuntu-2404
-          machineType: n1-standard-32
+          machineType: ${GCP_SPOT_32_MACHINE_TYPE?}
+          diskType: ${GCP_SPOT_32_DISK_TYPE?}
           buildDirectory: /dev/shm/bk
           preemptible: true
-          spotZones: 'asia-south2-a,asia-south2-b,asia-south2-c,europe-west2-a,europe-west2-b,europe-west2-c,northamerica-northeast2-b,northamerica-northeast2-c,southamerica-east1-a,southamerica-east1-b,southamerica-east1-c'
+          spotZones: '${GCP_SPOT_32_ZONES?}'
         env:
           BWC_VERSION: 8.13.4
         retry:
@@ -292,10 +306,11 @@ steps:
         agents:
           provider: gcp
           image: family/elasticsearch-ubuntu-2404
-          machineType: n1-standard-32
+          machineType: ${GCP_SPOT_32_MACHINE_TYPE?}
+          diskType: ${GCP_SPOT_32_DISK_TYPE?}
           buildDirectory: /dev/shm/bk
           preemptible: true
-          spotZones: 'asia-south2-a,asia-south2-b,asia-south2-c,europe-west2-a,europe-west2-b,europe-west2-c,northamerica-northeast2-b,northamerica-northeast2-c,southamerica-east1-a,southamerica-east1-b,southamerica-east1-c'
+          spotZones: '${GCP_SPOT_32_ZONES?}'
         env:
           BWC_VERSION: 8.14.3
         retry:
@@ -312,10 +327,11 @@ steps:
         agents:
           provider: gcp
           image: family/elasticsearch-ubuntu-2404
-          machineType: n1-standard-32
+          machineType: ${GCP_SPOT_32_MACHINE_TYPE?}
+          diskType: ${GCP_SPOT_32_DISK_TYPE?}
           buildDirectory: /dev/shm/bk
           preemptible: true
-          spotZones: 'asia-south2-a,asia-south2-b,asia-south2-c,europe-west2-a,europe-west2-b,europe-west2-c,northamerica-northeast2-b,northamerica-northeast2-c,southamerica-east1-a,southamerica-east1-b,southamerica-east1-c'
+          spotZones: '${GCP_SPOT_32_ZONES?}'
         env:
           BWC_VERSION: 8.15.5
         retry:
@@ -332,10 +348,11 @@ steps:
         agents:
           provider: gcp
           image: family/elasticsearch-ubuntu-2404
-          machineType: n1-standard-32
+          machineType: ${GCP_SPOT_32_MACHINE_TYPE?}
+          diskType: ${GCP_SPOT_32_DISK_TYPE?}
           buildDirectory: /dev/shm/bk
           preemptible: true
-          spotZones: 'asia-south2-a,asia-south2-b,asia-south2-c,europe-west2-a,europe-west2-b,europe-west2-c,northamerica-northeast2-b,northamerica-northeast2-c,southamerica-east1-a,southamerica-east1-b,southamerica-east1-c'
+          spotZones: '${GCP_SPOT_32_ZONES?}'
         env:
           BWC_VERSION: 8.16.6
         retry:
@@ -352,10 +369,11 @@ steps:
         agents:
           provider: gcp
           image: family/elasticsearch-ubuntu-2404
-          machineType: n1-standard-32
+          machineType: ${GCP_SPOT_32_MACHINE_TYPE?}
+          diskType: ${GCP_SPOT_32_DISK_TYPE?}
           buildDirectory: /dev/shm/bk
           preemptible: true
-          spotZones: 'asia-south2-a,asia-south2-b,asia-south2-c,europe-west2-a,europe-west2-b,europe-west2-c,northamerica-northeast2-b,northamerica-northeast2-c,southamerica-east1-a,southamerica-east1-b,southamerica-east1-c'
+          spotZones: '${GCP_SPOT_32_ZONES?}'
         env:
           BWC_VERSION: 8.17.10
         retry:
@@ -372,10 +390,11 @@ steps:
         agents:
           provider: gcp
           image: family/elasticsearch-ubuntu-2404
-          machineType: n1-standard-32
+          machineType: ${GCP_SPOT_32_MACHINE_TYPE?}
+          diskType: ${GCP_SPOT_32_DISK_TYPE?}
           buildDirectory: /dev/shm/bk
           preemptible: true
-          spotZones: 'asia-south2-a,asia-south2-b,asia-south2-c,europe-west2-a,europe-west2-b,europe-west2-c,northamerica-northeast2-b,northamerica-northeast2-c,southamerica-east1-a,southamerica-east1-b,southamerica-east1-c'
+          spotZones: '${GCP_SPOT_32_ZONES?}'
         env:
           BWC_VERSION: 8.18.8
         retry:
@@ -386,18 +405,19 @@ steps:
             - signal_reason: agent_stop
               limit: 3
 
-      - label: 8.19.27 / bwc
-        command: .ci/scripts/run-gradle.sh -Druntime.java=$$JAVA_EA_VERSION -Dbwc.checkout.align=true v8.19.27#bwcTest
+      - label: 8.19.28 / bwc
+        command: .ci/scripts/run-gradle.sh -Druntime.java=$$JAVA_EA_VERSION -Dbwc.checkout.align=true v8.19.28#bwcTest
         timeout_in_minutes: 300
         agents:
           provider: gcp
           image: family/elasticsearch-ubuntu-2404
-          machineType: n1-standard-32
+          machineType: ${GCP_SPOT_32_MACHINE_TYPE?}
+          diskType: ${GCP_SPOT_32_DISK_TYPE?}
           buildDirectory: /dev/shm/bk
           preemptible: true
-          spotZones: 'asia-south2-a,asia-south2-b,asia-south2-c,europe-west2-a,europe-west2-b,europe-west2-c,northamerica-northeast2-b,northamerica-northeast2-c,southamerica-east1-a,southamerica-east1-b,southamerica-east1-c'
+          spotZones: '${GCP_SPOT_32_ZONES?}'
         env:
-          BWC_VERSION: 8.19.27
+          BWC_VERSION: 8.19.28
         retry:
           automatic:
             - exit_status: "-1"
@@ -412,10 +432,11 @@ steps:
         agents:
           provider: gcp
           image: family/elasticsearch-ubuntu-2404
-          machineType: n1-standard-32
+          machineType: ${GCP_SPOT_32_MACHINE_TYPE?}
+          diskType: ${GCP_SPOT_32_DISK_TYPE?}
           buildDirectory: /dev/shm/bk
           preemptible: true
-          spotZones: 'asia-south2-a,asia-south2-b,asia-south2-c,europe-west2-a,europe-west2-b,europe-west2-c,northamerica-northeast2-b,northamerica-northeast2-c,southamerica-east1-a,southamerica-east1-b,southamerica-east1-c'
+          spotZones: '${GCP_SPOT_32_ZONES?}'
         env:
           BWC_VERSION: 9.0.8
         retry:
@@ -432,10 +453,11 @@ steps:
         agents:
           provider: gcp
           image: family/elasticsearch-ubuntu-2404
-          machineType: n1-standard-32
+          machineType: ${GCP_SPOT_32_MACHINE_TYPE?}
+          diskType: ${GCP_SPOT_32_DISK_TYPE?}
           buildDirectory: /dev/shm/bk
           preemptible: true
-          spotZones: 'asia-south2-a,asia-south2-b,asia-south2-c,europe-west2-a,europe-west2-b,europe-west2-c,northamerica-northeast2-b,northamerica-northeast2-c,southamerica-east1-a,southamerica-east1-b,southamerica-east1-c'
+          spotZones: '${GCP_SPOT_32_ZONES?}'
         env:
           BWC_VERSION: 9.1.9
         retry:
@@ -452,10 +474,11 @@ steps:
         agents:
           provider: gcp
           image: family/elasticsearch-ubuntu-2404
-          machineType: n1-standard-32
+          machineType: ${GCP_SPOT_32_MACHINE_TYPE?}
+          diskType: ${GCP_SPOT_32_DISK_TYPE?}
           buildDirectory: /dev/shm/bk
           preemptible: true
-          spotZones: 'asia-south2-a,asia-south2-b,asia-south2-c,europe-west2-a,europe-west2-b,europe-west2-c,northamerica-northeast2-b,northamerica-northeast2-c,southamerica-east1-a,southamerica-east1-b,southamerica-east1-c'
+          spotZones: '${GCP_SPOT_32_ZONES?}'
         env:
           BWC_VERSION: 9.2.8
         retry:
@@ -472,10 +495,11 @@ steps:
         agents:
           provider: gcp
           image: family/elasticsearch-ubuntu-2404
-          machineType: n1-standard-32
+          machineType: ${GCP_SPOT_32_MACHINE_TYPE?}
+          diskType: ${GCP_SPOT_32_DISK_TYPE?}
           buildDirectory: /dev/shm/bk
           preemptible: true
-          spotZones: 'asia-south2-a,asia-south2-b,asia-south2-c,europe-west2-a,europe-west2-b,europe-west2-c,northamerica-northeast2-b,northamerica-northeast2-c,southamerica-east1-a,southamerica-east1-b,southamerica-east1-c'
+          spotZones: '${GCP_SPOT_32_ZONES?}'
         env:
           BWC_VERSION: 9.3.8
         retry:
@@ -492,10 +516,11 @@ steps:
         agents:
           provider: gcp
           image: family/elasticsearch-ubuntu-2404
-          machineType: n1-standard-32
+          machineType: ${GCP_SPOT_32_MACHINE_TYPE?}
+          diskType: ${GCP_SPOT_32_DISK_TYPE?}
           buildDirectory: /dev/shm/bk
           preemptible: true
-          spotZones: 'asia-south2-a,asia-south2-b,asia-south2-c,europe-west2-a,europe-west2-b,europe-west2-c,northamerica-northeast2-b,northamerica-northeast2-c,southamerica-east1-a,southamerica-east1-b,southamerica-east1-c'
+          spotZones: '${GCP_SPOT_32_ZONES?}'
         env:
           BWC_VERSION: 9.4.10
         retry:
@@ -506,18 +531,19 @@ steps:
             - signal_reason: agent_stop
               limit: 3
 
-      - label: 9.5.9 / bwc
-        command: .ci/scripts/run-gradle.sh -Druntime.java=$$JAVA_EA_VERSION -Dbwc.checkout.align=true v9.5.9#bwcTest
+      - label: 9.5.10 / bwc
+        command: .ci/scripts/run-gradle.sh -Druntime.java=$$JAVA_EA_VERSION -Dbwc.checkout.align=true v9.5.10#bwcTest
         timeout_in_minutes: 300
         agents:
           provider: gcp
           image: family/elasticsearch-ubuntu-2404
-          machineType: n1-standard-32
+          machineType: ${GCP_SPOT_32_MACHINE_TYPE?}
+          diskType: ${GCP_SPOT_32_DISK_TYPE?}
           buildDirectory: /dev/shm/bk
           preemptible: true
-          spotZones: 'asia-south2-a,asia-south2-b,asia-south2-c,europe-west2-a,europe-west2-b,europe-west2-c,northamerica-northeast2-b,northamerica-northeast2-c,southamerica-east1-a,southamerica-east1-b,southamerica-east1-c'
+          spotZones: '${GCP_SPOT_32_ZONES?}'
         env:
-          BWC_VERSION: 9.5.9
+          BWC_VERSION: 9.5.10
         retry:
           automatic:
             - exit_status: "-1"
@@ -532,10 +558,11 @@ steps:
         agents:
           provider: gcp
           image: family/elasticsearch-ubuntu-2404
-          machineType: n1-standard-32
+          machineType: ${GCP_SPOT_32_MACHINE_TYPE?}
+          diskType: ${GCP_SPOT_32_DISK_TYPE?}
           buildDirectory: /dev/shm/bk
           preemptible: true
-          spotZones: 'asia-south2-a,asia-south2-b,asia-south2-c,europe-west2-a,europe-west2-b,europe-west2-c,northamerica-northeast2-b,northamerica-northeast2-c,southamerica-east1-a,southamerica-east1-b,southamerica-east1-c'
+          spotZones: '${GCP_SPOT_32_ZONES?}'
         env:
           BWC_VERSION: 9.6.1
         retry:
@@ -552,10 +579,11 @@ steps:
         agents:
           provider: gcp
           image: family/elasticsearch-ubuntu-2404
-          machineType: n1-standard-32
+          machineType: ${GCP_SPOT_32_MACHINE_TYPE?}
+          diskType: ${GCP_SPOT_32_DISK_TYPE?}
           buildDirectory: /dev/shm/bk
           preemptible: true
-          spotZones: 'asia-south2-a,asia-south2-b,asia-south2-c,europe-west2-a,europe-west2-b,europe-west2-c,northamerica-northeast2-b,northamerica-northeast2-c,southamerica-east1-a,southamerica-east1-b,southamerica-east1-c'
+          spotZones: '${GCP_SPOT_32_ZONES?}'
         env:
           BWC_VERSION: 9.7.0
         retry:
@@ -643,7 +671,7 @@ steps:
         timeout_in_minutes: 300
         matrix:
           setup:
-            BWC_VERSION: ["8.19.27", "9.5.9", "9.6.1", "9.7.0"]
+            BWC_VERSION: ["8.19.28", "9.5.10", "9.6.1", "9.7.0"]
         agents:
           provider: gcp
           image: family/elasticsearch-ubuntu-2404

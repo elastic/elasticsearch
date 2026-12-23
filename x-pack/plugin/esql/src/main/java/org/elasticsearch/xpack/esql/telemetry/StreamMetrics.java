@@ -114,8 +114,9 @@ public class StreamMetrics {
          * with no outcome, or the query failed with a cancellation. That is a disconnect in nearly every case, but a cancel through
          * the task management API ends up here too. An outcome that was already decided when the client went away, for example a
          * footer that was never read, keeps its own value. It also covers a connection that was already closed when a page, the
-         * end of the result or a failure would have picked another outcome, because the cancellation the close requests is
-         * asynchronous.
+         * end of the result or a failure would have picked another outcome, because a cancellation that the close causes is
+         * asynchronous. With {@code store: all} a disconnect usually does not cancel the query, but the response still ends
+         * here: the query goes on to store the rest of the result.
          */
         CLIENT_CLOSED;
 

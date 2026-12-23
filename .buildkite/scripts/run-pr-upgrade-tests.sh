@@ -45,11 +45,11 @@ steps:
           agents:
             provider: gcp
             image: family/elasticsearch-ubuntu-2404
-            machineType: n4-standard-16
-            diskType: hyperdisk-balanced
+            machineType: ${GCP_SPOT_16_MACHINE_TYPE?}
+            diskType: ${GCP_SPOT_16_DISK_TYPE?}
             buildDirectory: /dev/shm/bk
             preemptible: true
-            spotZones: 'asia-south2-a,asia-south2-b,asia-south2-c,europe-west2-a,europe-west2-b,europe-west2-c,northamerica-northeast2-b,northamerica-northeast2-c,southamerica-east1-a,southamerica-east1-b,southamerica-east1-c'
+            spotZones: '${GCP_SPOT_16_ZONES?}'
           matrix:
             setup:
               PART: ["1", "2", "3", "4", "5", "6"]

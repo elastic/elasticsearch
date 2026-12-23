@@ -42,9 +42,9 @@ describe("stats", () => {
     expect(JSON.stringify(jobFilter({ ...jobs, builds: ["197107", "197162"] }))).toContain('"build.values.Job Number.keyword":["197107","197162"]');
   });
 
-  test("task rows read the median executed duration of each path and type", async () => {
+  test("task rows read the median executed duration and run count of each path and type", async () => {
     const client = fakeClient([[{ key: { p: ":x:test", t: "org.gradle.api.tasks.testing.Test" }, doc_count: 3, d: { values: { "50.0": 1500 } } }]]);
-    expect(await taskRows(client, jobs)).toEqual([{ path: ":x:test", type: "org.gradle.api.tasks.testing.Test", p50Ms: 1500 }]);
+    expect(await taskRows(client, jobs)).toEqual([{ path: ":x:test", type: "org.gradle.api.tasks.testing.Test", p50Ms: 1500, runs: 3 }]);
     expect(JSON.stringify(client.requests[0].body)).toContain('"outcome.keyword":["SUCCESS","FAILED"]');
   });
 

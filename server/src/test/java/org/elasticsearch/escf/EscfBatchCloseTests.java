@@ -98,7 +98,7 @@ public class EscfBatchCloseTests extends ESTestCase {
         }
     }
 
-    /** Asserts that every read of {@code batch}, and of {@code rows} and {@code row} taken from it before the close, trips {@code message}. */
+    /** Asserts that every read of {@code batch}, and of {@code rows} and {@code row} taken from it before the close, trips an assertion. */
     private static void assertReadsTripAssertion(EscfBatch batch, SourceRowCursor rows, SourceRow row, String message) {
         assertTrips(message, batch::rowCursor);
         assertTrips(message, () -> rows.advanceTo(batch.docCount() - 1));

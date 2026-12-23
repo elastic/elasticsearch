@@ -490,10 +490,12 @@ public class RemoteClusterServiceTests extends ESTestCase {
         }
     }
 
-    public void testCrossProjectGroupingValidatesBeforeRelaxingOptions() {
+    public void testCrossProjectGroupingValidatesWithOriginalOptions() {
         try (MockTransportService transportService = startTransport()) {
             RemoteClusterService service = transportService.getRemoteClusterService();
             var strict = IndicesOptions.fromOptions(false, false, false, false);
+            var relaxed = indicesOptionsForCrossProjectFanout(strict);
+            expectThrows(IndexNotFoundException.class, () -> service.groupIndices(relaxed, new String[] { "missing*:x" }, true, strict));
             expectThrows(
                 IndexNotFoundException.class,
                 () -> groupIndicesForCrossProjectFanout(service, strict, new String[] { "missing*:x" }, true)
@@ -501,7 +503,7 @@ public class RemoteClusterServiceTests extends ESTestCase {
             assertOnlyGroup(
                 groupIndicesForCrossProjectFanout(service, strict, new String[] { "local" }, true),
                 RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY,
-                indicesOptionsForCrossProjectFanout(strict),
+                relaxed,
                 "local"
             );
             assertMutableEmptyGroups(groupIndicesForCrossProjectFanout(service, strict, new String[] { "*", "-*" }, true));

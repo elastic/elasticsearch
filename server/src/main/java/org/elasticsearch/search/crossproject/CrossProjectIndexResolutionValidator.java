@@ -17,7 +17,6 @@ import org.elasticsearch.action.OriginalIndices;
 import org.elasticsearch.action.ResolvedIndexExpression;
 import org.elasticsearch.action.ResolvedIndexExpressions;
 import org.elasticsearch.action.support.IndicesOptions;
-import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.IndexNotFoundException;
@@ -340,7 +339,7 @@ public class CrossProjectIndexResolutionValidator {
     }
 
     /**
-     * Validates the cluster selection with the original options and relaxes index resolution in each group for CPS fan-out.
+     * Groups indices with relaxed resolution options for CPS fan-out and validates the selection with the original options.
      */
     public static Map<String, OriginalIndices> groupIndicesForCrossProjectFanout(
         RemoteClusterService remoteClusterService,
@@ -348,14 +347,12 @@ public class CrossProjectIndexResolutionValidator {
         String[] indices,
         boolean returnLocalAll
     ) {
-        final IndicesOptions fanoutOptions = indicesOptionsForCrossProjectFanout(originalOptions);
-        if (IndexNameExpressionResolver.isNoneExpression(indices)) {
-            // Match-none is exempt from cluster validation. Use the relaxed options to preserve its grouping shortcut.
-            return remoteClusterService.groupIndices(fanoutOptions, indices, returnLocalAll);
-        }
-        final var groups = remoteClusterService.groupIndices(originalOptions, indices, returnLocalAll);
-        groups.replaceAll((alias, group) -> new OriginalIndices(group.indices(), fanoutOptions));
-        return groups;
+        return remoteClusterService.groupIndices(
+            indicesOptionsForCrossProjectFanout(originalOptions),
+            indices,
+            returnLocalAll,
+            originalOptions
+        );
     }
 
     private ResolutionFailure checkSingleRemoteExpression(String projectAlias, String resource, String remoteExpression) {

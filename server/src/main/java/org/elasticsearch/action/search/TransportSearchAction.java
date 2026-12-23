@@ -152,7 +152,6 @@ import static org.elasticsearch.action.search.AbstractSearchAsyncAction.ALL_SHAR
 import static org.elasticsearch.action.search.SearchType.DFS_QUERY_THEN_FETCH;
 import static org.elasticsearch.action.search.SearchType.QUERY_THEN_FETCH;
 import static org.elasticsearch.action.search.TransportSearchHelper.checkCCSVersionCompatibility;
-import static org.elasticsearch.search.crossproject.CrossProjectIndexResolutionValidator.groupIndicesForCrossProjectFanout;
 import static org.elasticsearch.search.crossproject.CrossProjectIndexResolutionValidator.indicesOptionsForCrossProjectFanout;
 import static org.elasticsearch.search.sort.FieldSortBuilder.hasPrimaryFieldSort;
 import static org.elasticsearch.threadpool.ThreadPool.Names.SYSTEM_CRITICAL_READ;
@@ -519,9 +518,7 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
                 namedWriteableRegistry
             );
         } else {
-            var groups = resolvesCrossProject
-                ? groupIndicesForCrossProjectFanout(remoteClusterService, original.indicesOptions(), original.indices(), true)
-                : remoteClusterService.groupIndices(original.indicesOptions(), original.indices());
+            var groups = remoteClusterService.groupIndices(resolutionIdxOpts, original.indices(), true, original.indicesOptions());
             resolvedIndices = ResolvedIndices.resolveWithClusterGroups(
                 groups,
                 projectState.metadata(),

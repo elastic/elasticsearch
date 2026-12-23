@@ -166,13 +166,26 @@ public final class RemoteClusterService extends RemoteClusterAware
 
     @Override
     public Map<String, OriginalIndices> groupIndices(IndicesOptions indicesOptions, String[] indices, boolean returnLocalAll) {
-        final var groups = groupIndices(getRegisteredRemoteClusterNames(), indicesOptions, indices, returnLocalAll);
-        validateClusterGroups(indices, groups, indicesOptions);
-        return groups;
+        return groupIndices(indicesOptions, indices, returnLocalAll, indicesOptions);
     }
 
     public Map<String, OriginalIndices> groupIndices(IndicesOptions indicesOptions, String[] indices) {
         return groupIndices(indicesOptions, indices, true);
+    }
+
+    /**
+     * Groups indices with the options used for index resolution, then validates the cluster selection with the original request options.
+     * The options can differ when a coordinator relaxes index resolution for fan-out.
+     */
+    public Map<String, OriginalIndices> groupIndices(
+        IndicesOptions resolutionOptions,
+        String[] indices,
+        boolean returnLocalAll,
+        IndicesOptions requestOptions
+    ) {
+        final var groups = groupIndices(getRegisteredRemoteClusterNames(), resolutionOptions, indices, returnLocalAll);
+        validateClusterGroups(indices, groups, requestOptions);
+        return groups;
     }
 
     private static void validateClusterGroups(String[] indices, Map<String, OriginalIndices> groups, IndicesOptions indicesOptions) {

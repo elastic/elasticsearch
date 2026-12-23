@@ -588,11 +588,8 @@ public class IndexResolver {
         /**
          * The names the query uses that no index maps as a leaf: in an index where such a name is under a {@code flattened} field,
          * it is the {@code keyword} key of that name. Empty unless every node reads keys.
-         *
-         * @param ofTheTopLevelDocuments whether the keys are those of the top-level documents, which their leaves hide, rather than
-         *                               of nested objects, whose own leaves hide them there
          */
-        Set<String> keyNames(boolean ofTheTopLevelDocuments) {
+        Set<String> keyNames() {
             if (namedFields == null || flattenedDataTypeEnabled == false || minTransportVersion == null) {
                 return Set.of();
             }
@@ -601,7 +598,7 @@ public class IndexResolver {
             }
             Set<String> keys = new HashSet<>();
             for (String name : namedFields.names()) {
-                if (name.indexOf('.') > 0 && (ofTheTopLevelDocuments == false || isLeaf(name) == false)) {
+                if (name.indexOf('.') > 0 && isLeaf(name) == false) {
                     keys.add(name);
                 }
             }
@@ -649,7 +646,7 @@ public class IndexResolver {
             fieldsInfo.caps,
             trackUnmappedFieldIndices,
             fieldsInfo.objectsAreNotLeaves(),
-            fieldsInfo.keyNames(true),
+            fieldsInfo.keyNames(),
             fieldsInfo.nestedScope()
         );
         Map<String, IndexFieldCapabilitiesWithSourceHash> fieldsCaps = collectedFieldCaps.fieldsCaps;
@@ -721,7 +718,7 @@ public class IndexResolver {
             giveCollectionsTheirChildren(
                 rootFields,
                 null,
-                IndexNestedFields.Children.collect(indexResponses, fieldsInfo.keyNames(false)),
+                IndexNestedFields.Children.collect(indexResponses, fieldsInfo.keyNames()),
                 (name, fullName, collection, occurrences) -> createField(
                     fieldsInfo,
                     name,
@@ -795,15 +792,10 @@ public class IndexResolver {
         Map<String, IndexFieldCapabilitiesWithSourceHash> fieldsCaps = new HashMap<>();
         Map<String, Set<String>> fieldToMappedIndices = trackUnmappedFieldIndices ? new HashMap<>() : null;
         Set<String> namesUnderNested = new HashSet<>();
-        // The names each mapping maps under a nested object, so that the indices that share the mapping do not look for them again
-        Map<String, Set<String>> namesUnderNestedByMapping = new HashMap<>();
 
         for (FieldCapabilitiesIndexResponse response : fieldCapsResponse.getIndexResponses()) {
             boolean isNew = indexMappingHashToDuplicateCount.compute(response.getIndexMappingHash(), (k, v) -> v == null ? 1 : v + 1) <= 1;
             String indexName = response.getIndexName();
-            Set<String> underNested = isNew
-                ? new HashSet<>()
-                : namesUnderNestedByMapping.getOrDefault(response.getIndexMappingHash(), Set.of());
             for (IndexFieldCapabilities fc : response.get().values()) {
                 if (fc.isMetadatafield()) {
                     // ESQL builds the metadata fields if they are asked for without using the resolution.
@@ -811,10 +803,10 @@ public class IndexResolver {
                 }
                 // What is under a nested object is a child of its collection, given to it below. The nested object itself is an
                 // ordinary field, of the nested type, unless it is itself under a nested object.
-                if (isNew && nestedScope && isTopLevelNested(fc, response.get()) == false && inNestedScope(fc, response.get())) {
-                    underNested.add(fc.name());
-                }
-                if (underNested.contains(fc.name())) {
+                if (nestedScope && isTopLevelNested(fc, response.get()) == false && inNestedScope(fc, response.get())) {
+                    if (isNew) {
+                        namesUnderNested.add(fc.name());
+                    }
                     continue;
                 }
                 if (isNew) {
@@ -828,14 +820,10 @@ public class IndexResolver {
                     fieldToMappedIndices.computeIfAbsent(fc.name(), k -> new HashSet<>()).add(indexName);
                 }
             }
-            if (isNew && underNested.isEmpty() == false) {
-                namesUnderNested.addAll(underNested);
-                namesUnderNestedByMapping.put(response.getIndexMappingHash(), underNested);
-            }
             for (String name : keyNames) {
                 IndexFieldCapabilities root = flattenedRoot(response.get(), name);
                 // A key of a field under a nested object is a child's, like the field, so it is not an ordinary column either
-                if (root == null || underNested.contains(root.name())) {
+                if (root == null || (nestedScope && inNestedScope(root, response.get()))) {
                     continue;
                 }
                 if (isNew) {

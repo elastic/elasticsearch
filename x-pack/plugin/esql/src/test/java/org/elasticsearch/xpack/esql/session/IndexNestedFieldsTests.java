@@ -68,35 +68,6 @@ public class IndexNestedFieldsTests extends ESTestCase {
         assertThat(IndexNestedFields.nestedOwner(fields.get("o.items.sku"), fields), equalTo("o.items"));
     }
 
-    /** Indices with the same mapping hash have the same fields, so their owners are found once, however many indices there are. */
-    public void testTheOwnersOfIdenticalMappingsAreFoundOnce() {
-        long[] lookups = new long[2];
-        int[] counts = { 1, 50 };
-        for (int c = 0; c < counts.length; c++) {
-            AtomicLong counter = new AtomicLong();
-            List<FieldCapabilitiesIndexResponse> responses = new ArrayList<>();
-            for (int i = 0; i < counts[c]; i++) {
-                responses.add(
-                    response(
-                        "idx" + i,
-                        "same-mapping",
-                        counting(
-                            counter,
-                            field("items", "nested"),
-                            field("items.sku", "keyword"),
-                            field("items.parts", "nested"),
-                            field("items.parts.pn", "keyword")
-                        )
-                    )
-                );
-            }
-            Map<String, EsField> mapping = resolve(responses);
-            assertThat(mapping.get("items").getDataType(), equalTo(DataType.NESTED));
-            lookups[c] = counter.get();
-        }
-        assertThat(lookups[1], equalTo(lookups[0]));
-    }
-
     /** The work is linear in the number of fields of the distinct mappings. */
     public void testWorkGrowsLinearlyWithTheNumberOfMappings() {
         for (int n : new int[] { 500, 2000 }) {

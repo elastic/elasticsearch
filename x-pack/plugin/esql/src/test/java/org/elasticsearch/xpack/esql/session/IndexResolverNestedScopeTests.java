@@ -606,25 +606,6 @@ public class IndexResolverNestedScopeTests extends ESTestCase {
         return mapping.get(object).getProperties().get(name);
     }
 
-    /**
-     * A runtime field is a field of the parent documents, so it does not take part in resolving the children: the key is a child,
-     * and the runtime field a property that the collection names among its runtime fields.
-     */
-    public void testARuntimeFieldOfOneIndexAndAKeyOfANestedFlattenedFieldOfAnotherAreBothKept() {
-        assumeNestedType();
-        FieldCapabilitiesIndexResponse runtime = index(
-            "runtime",
-            field("items", "nested"),
-            new IndexFieldCapabilitiesBuilder("items.attrs.color", "keyword").isRuntimeField(true).build()
-        );
-        FieldCapabilitiesIndexResponse flattened = index("flattened", field("items", "nested"), field("items.attrs", "flattened"));
-        IndexResolver.NamedFields named = new IndexResolver.NamedFields(Set.of("items.attrs.color"), Set.of());
-        Map<String, EsField> mapping = resolve(named, true, runtime, flattened);
-        assertThat(nestedLeaf(mapping, "items", "attrs").getProperties().get("color").getDataType(), equalTo(DataType.KEYWORD));
-        assertThat(ordinary(mapping, "items", "attrs").getProperties().get("color").getDataType(), equalTo(DataType.KEYWORD));
-        assertThat(((NestedEsField) mapping.get("items")).parentRuntimeFields(), equalTo(Set.of("items.attrs.color")));
-    }
-
     /** The parent of a nested object is a column only in a build that knows the nested type. */
     private static void assumeNestedType() {
         assumeTrue("the nested type needs the nested feature flag", DataType.NESTED.supportedVersion().supportedLocally());

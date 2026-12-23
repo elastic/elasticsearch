@@ -76,6 +76,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -696,7 +697,7 @@ public class KeyRangeListingEndToEndTests extends ESTestCase {
      * their entire key range, without causing a false {@code ListedObjectsLimitException}.
      */
     public void testBoundedStalledHeadSoftStopsUnmatchedTrailingSlice() throws Exception {
-        int totalKeys = 80_000;
+        int totalKeys = 160_000;
         int pageSize = 1_000;
         int maxFiles = 5;
         int maxListedObjects = 3_500;
@@ -716,8 +717,21 @@ public class KeyRangeListingEndToEndTests extends ESTestCase {
 
         AtomicReference<String> warmLastPath = new AtomicReference<>();
         AtomicReference<String> watchedTrailingBound = new AtomicReference<>();
+        AtomicReference<Thread> watchedWorkerThread = new AtomicReference<>();
+        AtomicBoolean watchedCapPageHadNextToken = new AtomicBoolean();
         CountDownLatch watchedCrossedCap = new CountDownLatch(1);
+        CountDownLatch watchedWorkerFinished = new CountDownLatch(1);
         ConcurrentHashMap<String, AtomicInteger> listedByTrailingSlice = new ConcurrentHashMap<>();
+        Executor trackingExecutor = command -> executor.execute(() -> {
+            try {
+                command.run();
+            } finally {
+                Thread watched = watchedWorkerThread.get();
+                if (watched != null && watched == Thread.currentThread()) {
+                    watchedWorkerFinished.countDown();
+                }
+            }
+        });
         StorageProvider provider = new DelegatingStorageProvider() {
             @Override
             protected StorageProvider delegate() {
@@ -749,15 +763,18 @@ public class KeyRangeListingEndToEndTests extends ESTestCase {
                     boolean isR0 = last.endsWith("/" + startAfter);
                     if (isR0) {
                         try {
-                            watchedCrossedCap.await(10, TimeUnit.SECONDS);
-                            // Give a broken implementation time to request another page from the in-memory store.
-                            Thread.sleep(50L);
+                            if (watchedWorkerFinished.await(10, TimeUnit.SECONDS) == false) {
+                                throw new AssertionError("watched trailing worker did not finish while R0 was stalled");
+                            }
                         } catch (InterruptedException e) {
                             Thread.currentThread().interrupt();
+                            throw new TaskCancelledException("interrupted waiting for trailing worker");
                         }
                         return super.listObjectsRangePage(dir, namePrefix, recursive, startAfter, endInclusive, maxKeys, token);
                     }
-                    watchedTrailingBound.compareAndSet(null, startAfter);
+                    if (watchedTrailingBound.compareAndSet(null, startAfter)) {
+                        watchedWorkerThread.set(Thread.currentThread());
+                    }
                     StorageProvider.ListingPage page = super.listObjectsRangePage(
                         dir,
                         namePrefix,
@@ -771,6 +788,9 @@ public class KeyRangeListingEndToEndTests extends ESTestCase {
                         int listed = listedByTrailingSlice.computeIfAbsent(startAfter, k -> new AtomicInteger())
                             .addAndGet(page.entries().size());
                         if (startAfter.equals(watchedTrailingBound.get()) && listed > expectedPerSliceSoftCap) {
+                            if (page.nextToken() != null) {
+                                watchedCapPageHadNextToken.set(true);
+                            }
                             watchedCrossedCap.countDown();
                         }
                     }
@@ -783,19 +803,40 @@ public class KeyRangeListingEndToEndTests extends ESTestCase {
             public void close() {}
         };
 
+        FileList serialResult = expandWithKeyRangeFlag(
+            raw,
+            sparseHit,
+            new ListingExtents(maxFiles),
+            maxListedObjects,
+            false,
+            PlanningMemory.NONE,
+            executor
+        );
         FileList result = expandWithKeyRangeFlag(
             provider,
             sparseHit,
             new ListingExtents(maxFiles),
             maxListedObjects,
             true,
-            PlanningMemory.NONE
+            PlanningMemory.NONE,
+            trackingExecutor
         );
-        assertEquals(maxFiles, result.fileCount());
+        assertEquals(maxFiles, serialResult.fileCount());
+        assertEquals(serialResult.fileCount(), result.fileCount());
+        assertEquals(serialResult.isTruncated(), result.isTruncated());
         assertTrue(result.isTruncated());
+        List<StoragePath> expectedPaths = new ArrayList<>(serialResult.fileCount());
+        List<StoragePath> actualPaths = new ArrayList<>(result.fileCount());
+        for (int i = 0; i < serialResult.fileCount(); i++) {
+            expectedPaths.add(serialResult.path(i));
+            actualPaths.add(result.path(i));
+        }
+        assertEquals(expectedPaths, actualPaths);
         String watched = watchedTrailingBound.get();
         assertNotNull("expected a trailing slice to run while R0 was stalled", watched);
+        assertEquals("expected watched worker to finish before R0 resumed", 0L, watchedWorkerFinished.getCount());
         assertTrue("expected watched trailing slice to cross the soft cap", watchedCrossedCap.await(0, TimeUnit.SECONDS));
+        assertTrue("expected non-null nextToken on cap-crossing page", watchedCapPageHadNextToken.get());
         int watchedListed = listedByTrailingSlice.get(watched).get();
         assertThat(watchedListed, greaterThan(expectedPerSliceSoftCap));
         for (var entry : listedByTrailingSlice.entrySet()) {
@@ -814,6 +855,18 @@ public class KeyRangeListingEndToEndTests extends ESTestCase {
         int maxListedObjects,
         boolean keyRangeEnabled,
         PlanningMemory memory
+    ) throws Exception {
+        return expandWithKeyRangeFlag(provider, hints, extents, maxListedObjects, keyRangeEnabled, memory, executor);
+    }
+
+    private FileList expandWithKeyRangeFlag(
+        StorageProvider provider,
+        List<PartitionFilterHint> hints,
+        ListingExtents extents,
+        int maxListedObjects,
+        boolean keyRangeEnabled,
+        PlanningMemory memory,
+        Executor taskExecutor
     ) throws Exception {
         Settings settings = Settings.builder()
             .put(ExternalSourceCacheSettings.CACHE_ENABLED.getKey(), false)
@@ -841,7 +894,7 @@ public class KeyRangeListingEndToEndTests extends ESTestCase {
                 memory,
                 () -> false,
                 16,
-                executor,
+                taskExecutor,
                 ActionListener.wrap(future::complete, future::completeExceptionally),
                 null
             );

@@ -17,6 +17,7 @@ import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
+import org.elasticsearch.common.compress.CompressorFactory;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.common.xcontent.support.XContentMapValues;
@@ -224,6 +225,55 @@ public class UnmappedFieldsTests extends MapperServiceTestCase {
             BlockLoader.Builder builder = loader.builder(TestBlock.factory(), 1);
             reader.read(0, storedFields(Source.fromBytes(new BytesArray(json), XContentType.JSON)), builder);
             assertThat((List<?>) asValue(((TestBlock) builder.build()).get(0)), containsInAnyOrder("a", "e", "f"));
+        }
+    }
+
+    /**
+     * A {@code _source} whose format cannot be told from its bytes, such as YAML stored without its leading {@code ---}, has nothing
+     * to walk, as when {@code _source} is disabled: a null value, not an exception that fails the request.
+     */
+    public void testASourceOfNoDetectableFormatHasNothingToRead() throws IOException {
+        MapperService mapperService = createMapperService(topMapping(b -> b.field("dynamic", false)));
+        UnmappedFields unmappedFields = createSearchExecutionContext(mapperService).unmappedFields();
+        Source source = Source.fromBytes(new BytesArray("a: 1\nb: two\n"));
+        assertNull(source.sourceContentType());
+        for (BlockLoader loader : List.of(
+            unmappedFields.blockLoader("a"),
+            unmappedFields.allFieldsBlockLoader(new UnmappedFields.Walk(Set.of(), UnmappedFields.Filter.ALL, 2.0))
+        )) {
+            try (BlockLoader.RowStrideReader reader = loader.rowStrideReader(newLimitedBreaker(ByteSizeValue.ofMb(1)), null)) {
+                BlockLoader.Builder builder = loader.builder(TestBlock.factory(), 1);
+                reader.read(0, storedFields(source), builder);
+                assertNull(loader.toString(), ((TestBlock) builder.build()).get(0));
+            }
+        }
+    }
+
+    /**
+     * A legacy {@code _source} stored deflate-compressed can still be walked. {@code sourceContentType()} sniffs without
+     * decompressing, so it is null for these bytes, and the walk has to uncompress them before it gives up on the document.
+     */
+    public void testADeflateCompressedSourceIsUncompressedBeforeTheWalk() throws IOException {
+        MapperService mapperService = createMapperService(topMapping(b -> b.field("dynamic", false)));
+        UnmappedFields unmappedFields = createSearchExecutionContext(mapperService).unmappedFields();
+        Source source = Source.fromBytes(CompressorFactory.COMPRESSOR.compress(new BytesArray("{\"a\":1,\"b\":{\"c\":\"two\"}}")));
+        assertNull(source.sourceContentType());
+
+        assertThat(loadFrom("a", source), equalTo("1"));
+        assertThat(loadFrom("b.c", source), equalTo("two"));
+
+        BlockLoader allFields = unmappedFields.allFieldsBlockLoader(new UnmappedFields.Walk(Set.of(), UnmappedFields.Filter.ALL, 2.0));
+        try (BlockLoader.RowStrideReader reader = allFields.rowStrideReader(newLimitedBreaker(ByteSizeValue.ofMb(1)), null)) {
+            BlockLoader.Builder builder = allFields.builder(TestBlock.factory(), 1);
+            reader.read(0, storedFields(source), builder);
+            assertThat(
+                XContentHelper.convertToMap(
+                    JsonXContent.jsonXContent,
+                    ((BytesRef) ((TestBlock) builder.build()).get(0)).utf8ToString(),
+                    true
+                ),
+                equalTo(Map.of("a", 1, "b.c", "two"))
+            );
         }
     }
 

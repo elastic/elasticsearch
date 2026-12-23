@@ -509,11 +509,6 @@ tests:
   - :x-pack:plugin:slm:javaRestTest
   method: testStartStopStatus
   issue: https://github.com/elastic/elasticsearch/issues/170740
-- class: org.elasticsearch.xpack.searchablesnapshots.heappressure.PartiallyMountedRequestCacheHitHeapPressureIT
-  tasks:
-  - :x-pack:plugin:searchable-snapshots:heapPressureTest
-  method: testHeldRequestCacheHitsDoNotKillTheDataNode
-  issue: https://github.com/elastic/elasticsearch/issues/170726
 - class: org.elasticsearch.indices.breaker.HierarchyCircuitBreakerServiceTests
   tasks:
   - :server:test

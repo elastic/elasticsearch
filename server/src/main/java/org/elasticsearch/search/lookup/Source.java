@@ -143,7 +143,8 @@ public interface Source {
             private void parseBytes() {
                 XContentType resolvedType = sourceContentType();
                 if (resolvedType == null) {
-                    // Genuinely undetectable: keep throwing, as this deprecated overload already does.
+                    // Compressed, or genuinely undetectable. This deprecated overload decompresses before it detects, and
+                    // throws for bytes that are neither, so keep using it.
                     Tuple<XContentType, Map<String, Object>> t = XContentHelper.convertToMap(bytes, true);
                     this.xContentType = t.v1();
                     this.asMap = t.v2();

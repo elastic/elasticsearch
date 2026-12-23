@@ -934,15 +934,15 @@ public final class SearchHit implements Writeable, ToXContentObject, RefCounted 
             }
         }
         if (source != null) {
-            if (XContentHelper.xContentType(source) != null) {
-                // The usual case: writeRawField's own, non-source-aware detection already recognises it.
+            if (XContentHelper.xContentType(source) != null || CompressorFactory.compressor(source) != null) {
+                // The usual cases: writeRawField's own, non-source-aware detection recognises the type, or the bytes are
+                // compressed, which it decompresses before detecting. The sniff on its own returns null for compressed bytes.
                 XContentHelper.writeRawField(SourceFieldMapper.NAME, source, builder, params);
             } else {
                 XContentType sourceType = XContentHelper.xContentTypeOfSource(source);
                 if (sourceType != null) {
-                    // YAML stored without its leading "---": never compressed, since a compressed source is already
-                    // recognised above. writeRawField's own detection would fail on it regardless of an explicit type, so
-                    // write the bytes directly instead.
+                    // A source the plain sniff misses, such as YAML stored without its leading "---". writeRawField's own
+                    // detection would fail on it, so write the bytes directly with the type found here.
                     try (InputStream stream = source.streamInput()) {
                         builder.rawField(SourceFieldMapper.NAME, stream, sourceType);
                     }

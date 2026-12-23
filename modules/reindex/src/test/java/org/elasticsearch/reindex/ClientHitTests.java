@@ -14,6 +14,7 @@ import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.document.DocumentField;
 import org.elasticsearch.common.unit.ByteSizeValue;
+import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.SliceIndexing;
 import org.elasticsearch.index.mapper.RoutingFieldMapper;
@@ -80,13 +81,57 @@ public class ClientHitTests extends ESTestCase {
         }
     }
 
-    /** A _source stored as YAML without its leading "---" is still detected, via Source's own fallback. */
-    public void testGetXContentTypeOfMarkerlessYamlSource() {
+    /**
+     * A _source stored as YAML without its leading "---" can't be indexed again as it is, so the hit hands it on as JSON, which lets
+     * reindex copy it and update by query rewrite it.
+     */
+    public void testMarkerlessYamlSourceIsReEncodedAsJson() {
+        assertReEncodedAsJson("a: 1\nb:\n  - x\n", Map.of("a", 1, "b", List.of("x")));
+    }
+
+    /** JSON that starts with a comment is the other source the primary rejects. */
+    public void testJsonSourceWithALeadingCommentIsReEncodedAsJson() {
+        assertReEncodedAsJson("/* note */ {\"a\":1}", Map.of("a", 1));
+    }
+
+    /** YAML that does have its marker is recognised as usual, so the bytes and the type are passed through untouched. */
+    public void testMarkedYamlSourceIsPassedThrough() {
+        BytesReference source = new BytesArray("---\na: 1\n");
         SearchHit searchHit = new SearchHit(randomInt(), randomAlphaOfLengthBetween(1, 20));
-        searchHit.sourceRef(new BytesArray("a: 1\n"));
+        searchHit.sourceRef(source);
         ClientHit clientHit = new ClientHit(searchHit);
         try {
+            assertThat(clientHit.getSource(), equalTo(source));
             assertThat(clientHit.getXContentType(), equalTo(XContentType.YAML));
+        } finally {
+            clientHit.release();
+            searchHit.decRef();
+        }
+    }
+
+    /** A source that looks like YAML at its first token but is not well-formed is left as it is, for the write to reject. */
+    public void testMalformedSourceIsLeftAsItIs() {
+        BytesReference source = new BytesArray("a: 1\n\tb: [");
+        SearchHit searchHit = new SearchHit(randomInt(), randomAlphaOfLengthBetween(1, 20));
+        searchHit.sourceRef(source);
+        ClientHit clientHit = new ClientHit(searchHit);
+        try {
+            assertThat(clientHit.getSource(), equalTo(source));
+            assertThat(clientHit.getXContentType(), equalTo(XContentType.YAML));
+        } finally {
+            clientHit.release();
+            searchHit.decRef();
+        }
+    }
+
+    private void assertReEncodedAsJson(String stored, Map<String, Object> expected) {
+        SearchHit searchHit = new SearchHit(randomInt(), randomAlphaOfLengthBetween(1, 20));
+        searchHit.sourceRef(new BytesArray(stored));
+        ClientHit clientHit = new ClientHit(searchHit);
+        try {
+            assertThat(clientHit.getXContentType(), equalTo(XContentType.JSON));
+            assertThat(XContentHelper.xContentType(clientHit.getSource()), equalTo(XContentType.JSON));
+            assertThat(XContentHelper.convertToMap(clientHit.getSource(), false, XContentType.JSON).v2(), equalTo(expected));
         } finally {
             clientHit.release();
             searchHit.decRef();

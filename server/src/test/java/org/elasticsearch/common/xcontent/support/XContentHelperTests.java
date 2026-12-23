@@ -462,4 +462,48 @@ public class XContentHelperTests extends ESTestCase {
         assertNotNull("Should not detect bad JSON", parser); // This is more like assertNotThrows
         assertThrows("Should detect bad JSON at parse time", XContentParseException.class, parser::numberValue);
     }
+
+    public void testXContentTypeOfSourceDetectsJsonAsUsual() {
+        assertEquals(XContentType.JSON, XContentHelper.xContentTypeOfSource(new BytesArray("{\"a\":1}")));
+    }
+
+    public void testXContentTypeOfSourceDetectsMarkedYamlAsUsual() {
+        assertEquals(XContentType.YAML, XContentHelper.xContentTypeOfSource(new BytesArray("---\na: 1\n")));
+    }
+
+    public void testXContentTypeOfSourceFallsBackToYamlWithoutMarker() {
+        assertEquals(XContentType.YAML, XContentHelper.xContentTypeOfSource(new BytesArray("a: 1\nb:\n  - x\n")));
+    }
+
+    public void testXContentTypeOfSourceRejectsAPlainScalar() {
+        // "a plain sentence" is a valid YAML scalar, not an object: must not be mistaken for a document.
+        assertNull(XContentHelper.xContentTypeOfSource(new BytesArray("a plain sentence")));
+    }
+
+    public void testXContentTypeOfSourceRejectsASequence() {
+        // A YAML sequence at the root is not an object either: _source is always an object.
+        assertNull(XContentHelper.xContentTypeOfSource(new BytesArray("- a\n- b\n")));
+    }
+
+    public void testXContentTypeOfSourceRejectsGarbageBytes() {
+        assertNull(XContentHelper.xContentTypeOfSource(new BytesArray(new byte[] { (byte) 0xff, (byte) 0xfe, 0x00, 0x01, 0x02 })));
+    }
+
+    public void testXContentTypeOfSourceRejectsEmptyBytes() {
+        assertNull(XContentHelper.xContentTypeOfSource(new BytesArray(new byte[0])));
+    }
+
+    public void testXContentTypeOfSourceDetectsJsonPrecededByAComment() {
+        // The sniff misses these, and a YAML parser reads the first one as a single key, so JSON has to be tried first.
+        for (String source : List.of("/* note: x */ {\"a\":1}", "// note\n{\"a\":1}")) {
+            BytesArray bytes = new BytesArray(source);
+            XContentType type = XContentHelper.xContentTypeOfSource(bytes);
+            assertEquals(source, XContentType.JSON, type);
+            assertEquals(source, Map.of("a", 1), XContentHelper.convertToMap(bytes, true, type).v2());
+        }
+    }
+
+    public void testXContentTypeOfSourceRejectsACommentFollowedByANonObject() {
+        assertNull(XContentHelper.xContentTypeOfSource(new BytesArray("/* note */ [1, 2]")));
+    }
 }

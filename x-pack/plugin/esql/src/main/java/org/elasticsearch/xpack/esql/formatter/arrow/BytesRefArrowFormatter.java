@@ -406,11 +406,7 @@ class BytesRefArrowFormatter extends BlockArrowFormatter {
             if (bytes.length != 0) {
                 bytes = valueConverter.apply(bytes, scratch);
             }
-            if (bytes == null) {
-                builder.appendNull();
-            } else {
-                builder.appendBytesRef(bytes);
-            }
+            builder.appendBytesRef(bytes);
         }
     }
 

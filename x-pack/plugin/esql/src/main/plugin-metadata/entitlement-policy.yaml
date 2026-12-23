@@ -11,3 +11,7 @@ ALL-UNNAMED:
       - relative_path: esql-warming
         relative_to: data
         mode: read_write
+      # DiskSlabByteCache stores bounded append-only slab files under node.data/esql-cache.
+      - relative_path: esql-cache
+        relative_to: data
+        mode: read_write

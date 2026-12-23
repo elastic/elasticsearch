@@ -470,11 +470,44 @@ public abstract class CrossIndexModeGenerativeRestRunner extends GenerativeRestT
     // Determinism gate
     // -----------------------------------------------------------------------------------------
 
+    /** Matches {@code FIRST(} and {@code LAST(} calls, but not {@code MV_FIRST(} or {@code MV_LAST(}. */
+    private static final Pattern AGG_FIRST_LAST = Pattern.compile("(?<![A-Z_])(?:FIRST|LAST)\\(");
+
+    /**
+     * Returns {@code true} if the previous step's result may hold a multi-value cell. Conservative:
+     * a missing previous result counts as multi-value. The previous result is complete here, as the
+     * gate already closed if it hit the implicit 1000-row limit.
+     */
+    private static boolean hasMultiValueCell(QueryExecuted prev) {
+        if (prev == null || prev.result() == null) {
+            return true;
+        }
+        for (List<Object> row : prev.result()) {
+            for (Object cell : row) {
+                if (containsList(cell)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /** A {@code flattened} cell is a map, so look for arrays inside it too. */
+    private static boolean containsList(Object cell) {
+        if (cell instanceof List<?>) {
+            return true;
+        }
+        if (cell instanceof Map<?, ?> map) {
+            return map.values().stream().anyMatch(CrossIndexModeGenerativeRestRunner::containsList);
+        }
+        return false;
+    }
+
     /**
      * Returns {@code false} if value comparison can no longer be trusted for the remaining steps
      * in this pipeline iteration. The gate latches to {@code false} and never re-opens.
      */
-    private static boolean updateDeterminismGate(
+    static boolean updateDeterminismGate(
         boolean currentGate,
         CommandGenerator.CommandDescription current,
         QueryExecuted refResult,
@@ -485,6 +518,9 @@ public abstract class CrossIndexModeGenerativeRestRunner extends GenerativeRestT
         }
         String cmdText = current.commandString().toUpperCase(Locale.ROOT);
         String cmdName = current.commandName();
+        // The MV-order gates below only matter when the command can see a multi-value cell.
+        // VALUES() builds a multi-value cell in the same command, in arbitrary order.
+        boolean mvInput = hasMultiValueCell(prevRef) || cmdText.contains("VALUES(");
 
         // Non-deterministic built-in functions. SAMPLE(field,n) draws a random subset and
         // can return different rows from the two physically different index layouts.
@@ -513,18 +549,19 @@ public abstract class CrossIndexModeGenerativeRestRunner extends GenerativeRestT
         // See also: ints.csv-spec:795+, string.csv-spec:696+, mv_expand.csv-spec:104+
         // (skip_columnar markers that document the same ordering divergence for each function).
         // MV_ZIP pairs values by position, so the pairing itself differs between the modes.
-        if (cmdText.contains("MV_SLICE(")
-            || cmdText.contains("MV_FIRST(")
-            || cmdText.contains("MV_LAST(")
-            || cmdText.contains("MV_CONCAT(")
-            || cmdText.contains("MV_DIFFERENCE(")
-            || cmdText.contains("MV_ZIP(")) {
+        if (mvInput
+            && (cmdText.contains("MV_SLICE(")
+                || cmdText.contains("MV_FIRST(")
+                || cmdText.contains("MV_LAST(")
+                || cmdText.contains("MV_CONCAT(")
+                || cmdText.contains("MV_DIFFERENCE(")
+                || cmdText.contains("MV_ZIP("))) {
             return false;
         }
         // LEAST / GREATEST applied to multi-value fields are element-wise: they pair up values by
         // position across their arguments and return MV results whose element order depends on the
         // insertion / doc-values order of the input fields. Close the gate whenever either appears.
-        if (cmdText.contains("LEAST(") || cmdText.contains("GREATEST(")) {
+        if (mvInput && (cmdText.contains("LEAST(") || cmdText.contains("GREATEST("))) {
             return false;
         }
         // FIRST() / LAST() pick the search-field value from the row with the minimum (FIRST) or
@@ -539,10 +576,8 @@ public abstract class CrossIndexModeGenerativeRestRunner extends GenerativeRestT
         // Correct columnar behavior for boolean MV fields (no spurious null) is covered by the
         // stats_first_last.csv-spec "Test retrieval of multi-values" case, which CsvColumnarIT runs
         // against voyager's low_power_mode field.
-        // Note: contains("FIRST(") also matches MV_FIRST(, and contains("LAST(") matches MV_LAST(;
-        // both share the same ordering-sensitivity rationale. The generator never emits a bare
-        // last(...) aggregate, so LAST( here only catches MV_LAST(.
-        if (cmdText.contains("FIRST(") || cmdText.contains("LAST(")) {
+        // The lookbehind skips MV_FIRST( and MV_LAST(, which are gated above on multi-value input only.
+        if (AGG_FIRST_LAST.matcher(cmdText).find()) {
             return false;
         }
         // Commands whose output order depends on per-segment or per-shard execution order.
@@ -555,7 +590,7 @@ public abstract class CrossIndexModeGenerativeRestRunner extends GenerativeRestT
         // differ in columnar (one cell [a,b], another [b,a]), so DEDUP can remove a different
         // number of rows in each mode. Close the gate once DEDUP appears to prevent false-positive
         // row-count divergences.
-        if ("dedup".equals(cmdName)) {
+        if (mvInput && "dedup".equals(cmdName)) {
             return false;
         }
         // HIGHLIGHT returns a highlighted snippet from stored source (standard mode) versus

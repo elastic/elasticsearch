@@ -108,6 +108,15 @@ public interface ExternalByteCache {
     }
 
     /**
+     * Returns {@code true} when this store is experiencing asynchronous write pressure (such as
+     * queued/in-flight write saturation or recent pinned-wrap drops / write I/O failures) and
+     * background warming should back off.
+     */
+    default boolean isUnderWritePressure() {
+        return false;
+    }
+
+    /**
      * Default heap adapter wrapping an existing {@link FooterByteCache}.
      */
     static ExternalByteCache forHeap(FooterByteCache heapCache) {

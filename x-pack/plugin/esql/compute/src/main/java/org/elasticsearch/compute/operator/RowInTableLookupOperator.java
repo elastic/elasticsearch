@@ -22,6 +22,7 @@ import org.elasticsearch.core.Releasables;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.NoSuchElementException;
 
 /**
  * Looks up each row of an input {@link Page} in a pre-built table and appends
@@ -73,6 +74,11 @@ import java.util.List;
  * └─────┴─────┴──────────┴───────────┘
  * }
  * <p>
+ *     With {@code dropMisses}, as for an inner join, the operator drops the
+ *     rows that match nothing instead, so the operators after it never expand
+ *     them or load their values: the {@code Thaumiel} row isn't in the output.
+ * </p>
+ * <p>
  *     The {@link Factory} holds the key {@link Block}s and is shared across
  *     all drivers. The table is built directly from those blocks, and this
  *     operator never releases them. Every operator the factory
@@ -119,6 +125,7 @@ public class RowInTableLookupOperator extends AbstractPageMappingToIteratorOpera
         private final Key[] keys;
         private final int[] blockMapping;
         private final boolean repeatedKeys;
+        private final boolean dropMisses;
         private final WarningSourceLocation warningSource;
         /**
          * Whether a repeated-key table has a multivalued build key. The table skips such rows, and every operator warns
@@ -143,6 +150,20 @@ public class RowInTableLookupOperator extends AbstractPageMappingToIteratorOpera
          * Opt in to returning all build-side matches and reporting multivalued keys, on either side, at the join's source.
          */
         public Factory(Key[] keys, int[] blockMapping, boolean repeatedKeys, @Nullable WarningSourceLocation warningSource) {
+            this(keys, blockMapping, repeatedKeys, false, warningSource);
+        }
+
+        /**
+         * With {@code dropMisses}, as for an inner join, a probe row that matches nothing is left out of the output rather than
+         * given a null row index.
+         */
+        public Factory(
+            Key[] keys,
+            int[] blockMapping,
+            boolean repeatedKeys,
+            boolean dropMisses,
+            @Nullable WarningSourceLocation warningSource
+        ) {
             if (keys.length < 1) {
                 throw new IllegalArgumentException("expected [keys] to be non-empty");
             }
@@ -152,6 +173,7 @@ public class RowInTableLookupOperator extends AbstractPageMappingToIteratorOpera
             this.keys = keys;
             this.blockMapping = blockMapping;
             this.repeatedKeys = repeatedKeys;
+            this.dropMisses = dropMisses;
             this.warningSource = warningSource;
             this.multivaluedBuildKeys = repeatedKeys && Arrays.stream(keys).anyMatch(key -> key.block.doesHaveMultivaluedFields());
         }
@@ -168,7 +190,7 @@ public class RowInTableLookupOperator extends AbstractPageMappingToIteratorOpera
              * be charged to a driver-local breaker.
              */
             SharedLookup lookup = acquire(driverContext.blockFactory().parent());
-            return new RowInTableLookupOperator(driverContext.blockFactory(), keyNames(keys), lookup, blockMapping, warnings);
+            return new RowInTableLookupOperator(driverContext.blockFactory(), keyNames(keys), lookup, blockMapping, dropMisses, warnings);
         }
 
         /**
@@ -190,7 +212,13 @@ public class RowInTableLookupOperator extends AbstractPageMappingToIteratorOpera
 
         @Override
         public String describe() {
-            return "RowInTableLookup[keys=" + Arrays.toString(keys) + ", mapping=" + Arrays.toString(blockMapping) + "]";
+            return "RowInTableLookup[keys="
+                + Arrays.toString(keys)
+                + ", mapping="
+                + Arrays.toString(blockMapping)
+                + ", dropMisses="
+                + dropMisses
+                + "]";
         }
     }
 
@@ -247,7 +275,13 @@ public class RowInTableLookupOperator extends AbstractPageMappingToIteratorOpera
     private final SharedLookup shared;
     private final Releasable releaseShared;
     private final int[] blockMapping;
+    private final boolean dropMisses;
     private final Warnings warnings;
+    /**
+     * Time spent finding the next page with a match, which {@link MatchesOnly} does in {@code hasNext()}, outside the time
+     * the base class measures in {@code next()}.
+     */
+    private long dropMissesNanos;
 
     /**
      * Takes ownership of one reference to {@code shared}.
@@ -257,6 +291,7 @@ public class RowInTableLookupOperator extends AbstractPageMappingToIteratorOpera
         List<String> keys,
         SharedLookup shared,
         int[] blockMapping,
+        boolean dropMisses,
         Warnings warnings
     ) {
         this.blockFactory = blockFactory;
@@ -264,6 +299,7 @@ public class RowInTableLookupOperator extends AbstractPageMappingToIteratorOpera
         this.shared = shared;
         this.releaseShared = Releasables.releaseOnce(shared::decRef);
         this.blockMapping = blockMapping;
+        this.dropMisses = dropMisses;
         this.warnings = warnings;
     }
 
@@ -272,8 +308,13 @@ public class RowInTableLookupOperator extends AbstractPageMappingToIteratorOpera
         Page mapped = page.projectBlocks(blockMapping);
         try {
             warnOnMultivaluedKeys(mapped);
+            int rowIndexChannel = page.getBlockCount();
             // lookup increments any references we need to keep for the iterator
-            return appendBlocks(page, shared.table.lookup(mapped, blockFactory, BlockFactory.DEFAULT_MAX_BLOCK_PRIMITIVE_ARRAY_SIZE));
+            ReleasableIterator<Page> withRowIndices = appendBlocks(
+                page,
+                shared.table.lookup(mapped, blockFactory, BlockFactory.DEFAULT_MAX_BLOCK_PRIMITIVE_ARRAY_SIZE)
+            );
+            return dropMisses ? new MatchesOnly(withRowIndices, rowIndexChannel) : withRowIndices;
         } finally {
             mapped.releaseBlocks();
         }
@@ -295,9 +336,102 @@ public class RowInTableLookupOperator extends AbstractPageMappingToIteratorOpera
         }
     }
 
+    /**
+     * Keeps the rows of each page that matched something. Drops a page in which no row did, rather than emit an empty page.
+     */
+    private final class MatchesOnly implements ReleasableIterator<Page> {
+        private final ReleasableIterator<Page> pages;
+        private final int rowIndexChannel;
+        private Page next;
+
+        private MatchesOnly(ReleasableIterator<Page> pages, int rowIndexChannel) {
+            this.pages = pages;
+            this.rowIndexChannel = rowIndexChannel;
+        }
+
+        @Override
+        public boolean hasNext() {
+            if (next == null && pages.hasNext()) {
+                // The lookup itself runs lazily in pages.next(), so time it here.
+                long start = System.nanoTime();
+                while (next == null && pages.hasNext()) {
+                    next = keepMatches(pages.next(), rowIndexChannel);
+                }
+                dropMissesNanos += System.nanoTime() - start;
+            }
+            return next != null;
+        }
+
+        @Override
+        public Page next() {
+            if (hasNext() == false) {
+                throw new NoSuchElementException();
+            }
+            Page result = next;
+            next = null;
+            return result;
+        }
+
+        @Override
+        public void close() {
+            Releasables.closeExpectNoException(next == null ? null : next::releaseBlocks, pages);
+        }
+    }
+
+    /**
+     * The rows of {@code page} whose row index isn't null, or {@code null} if there are none. Takes ownership of {@code page}.
+     */
+    @Nullable
+    private static Page keepMatches(Page page, int rowIndexChannel) {
+        IntBlock rowIndices = page.getBlock(rowIndexChannel);
+        if (rowIndices.mayHaveNulls() == false) {
+            // Every row matched, so there's nothing to check row by row.
+            return page;
+        }
+        if (rowIndices.areAllValuesNull()) {
+            // Nothing matched, as with an empty build side.
+            page.releaseBlocks();
+            return null;
+        }
+        int[] matches = new int[page.getPositionCount()];
+        int matchCount = 0;
+        for (int p = 0; p < page.getPositionCount(); p++) {
+            if (rowIndices.isNull(p) == false) {
+                matches[matchCount++] = p;
+            }
+        }
+        if (matchCount == page.getPositionCount()) {
+            return page;
+        }
+        try {
+            return matchCount == 0 ? null : page.filter(false, matches, 0, matchCount);
+        } finally {
+            page.releaseBlocks();
+        }
+    }
+
+    @Override
+    protected AbstractPageMappingToIteratorOperator.Status status(
+        long processNanos,
+        int pagesReceived,
+        int pagesEmitted,
+        long rowsReceived,
+        long rowsEmitted
+    ) {
+        return super.status(processNanos + dropMissesNanos, pagesReceived, pagesEmitted, rowsReceived, rowsEmitted);
+    }
+
     @Override
     public String toString() {
-        return "RowInTableLookup[" + shared.table + ", keys=" + keys + ", mapping=" + Arrays.toString(blockMapping) + "]";
+        return "RowInTableLookup["
+            + shared.table
+            + ", keys="
+            + keys
+            + ", mapping="
+            + Arrays.toString(blockMapping)
+            + ", dropMisses="
+            + dropMisses
+            + "]";
     }
 
     @Override

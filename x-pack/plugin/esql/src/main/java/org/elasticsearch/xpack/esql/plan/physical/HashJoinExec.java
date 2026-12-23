@@ -13,6 +13,8 @@ import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.plan.logical.join.JoinType;
+import org.elasticsearch.xpack.esql.plan.logical.join.JoinTypes;
 
 import java.io.IOException;
 import java.util.List;
@@ -23,6 +25,9 @@ import static org.elasticsearch.xpack.esql.expression.NamedExpressions.mergeOutp
 /**
  * Joins its left side's rows to the rows of local data, the build side, on equal keys.
  * <p>
+ * A {@link JoinTypes#LEFT} join keeps a left row that matches nothing, with nulls for the build side's columns. A
+ * {@link JoinTypes#INNER} join drops it as soon as the lookup finds no match, so it is never expanded or given values.
+ * <p>
  * Never serialized: the {@code Mapper} only puts it in the coordinator's plan, never below an exchange, and a data node builds
  * its own from the logical join that reaches it inside a {@link FragmentExec}.
  */
@@ -30,6 +35,7 @@ public class HashJoinExec extends BinaryExec implements EstimatesRowSize {
     private final List<Attribute> leftFields;
     private final List<Attribute> rightFields;
     private final List<Attribute> addedFields;
+    private final JoinType type;
     /** Whether the build side may repeat a key. See {@code HashJoin} for what that changes. */
     private final boolean repeatedKeys;
     private volatile List<Attribute> lazyOutput;
@@ -41,12 +47,17 @@ public class HashJoinExec extends BinaryExec implements EstimatesRowSize {
         List<Attribute> leftFields,
         List<Attribute> rightFields,
         List<Attribute> addedFields,
+        JoinType type,
         boolean repeatedKeys
     ) {
         super(source, left, hashData);
+        if (type != JoinTypes.LEFT && type != JoinTypes.INNER) {
+            throw new IllegalArgumentException("unsupported hash join type [" + type + "]");
+        }
         this.leftFields = leftFields;
         this.rightFields = rightFields;
         this.addedFields = addedFields;
+        this.type = type;
         this.repeatedKeys = repeatedKeys;
     }
 
@@ -70,6 +81,10 @@ public class HashJoinExec extends BinaryExec implements EstimatesRowSize {
 
     public List<Attribute> rightFields() {
         return rightFields;
+    }
+
+    public JoinType type() {
+        return type;
     }
 
     public boolean repeatedKeys() {
@@ -119,12 +134,12 @@ public class HashJoinExec extends BinaryExec implements EstimatesRowSize {
 
     @Override
     public HashJoinExec replaceChildren(PhysicalPlan left, PhysicalPlan right) {
-        return new HashJoinExec(source(), left, right, leftFields, rightFields, addedFields, repeatedKeys);
+        return new HashJoinExec(source(), left, right, leftFields, rightFields, addedFields, type, repeatedKeys);
     }
 
     @Override
     protected NodeInfo<? extends PhysicalPlan> info() {
-        return NodeInfo.create(this, HashJoinExec::new, left(), right(), leftFields, rightFields, addedFields, repeatedKeys);
+        return NodeInfo.create(this, HashJoinExec::new, left(), right(), leftFields, rightFields, addedFields, type, repeatedKeys);
     }
 
     @Override
@@ -142,11 +157,12 @@ public class HashJoinExec extends BinaryExec implements EstimatesRowSize {
         return leftFields.equals(hash.leftFields)
             && rightFields.equals(hash.rightFields)
             && addedFields.equals(hash.addedFields)
+            && type == hash.type
             && repeatedKeys == hash.repeatedKeys;
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(super.hashCode(), leftFields, rightFields, addedFields, repeatedKeys);
+        return Objects.hash(super.hashCode(), leftFields, rightFields, addedFields, type, repeatedKeys);
     }
 }

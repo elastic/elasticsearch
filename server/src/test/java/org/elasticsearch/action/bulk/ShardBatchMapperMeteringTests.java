@@ -48,6 +48,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
+import static org.elasticsearch.sourcebatch.SliceTestUtils.slice;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 
@@ -355,7 +356,7 @@ public class ShardBatchMapperMeteringTests extends IndexShardTestCase {
                 }
                 if (numDocs > 1) {
                     final int from = randomIntBetween(1, numDocs - 1);
-                    assertThat(indexBatch.slice(from, numDocs).normalizedSize(0), equalTo(expected[from]));
+                    assertThat(slice(indexBatch, from, numDocs).normalizedSize(0), equalTo(expected[from]));
                 }
             }
         } finally {

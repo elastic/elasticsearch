@@ -32,10 +32,11 @@ import org.elasticsearch.index.fielddata.IndexFieldData;
 import org.elasticsearch.sourcebatch.CompactedColumns;
 import org.elasticsearch.sourcebatch.LuceneColumn;
 import org.elasticsearch.sourcebatch.MappedColumns;
+import org.elasticsearch.sourcebatch.RowWindowSlicer;
+import org.elasticsearch.sourcebatch.Slicer;
 
 import java.util.List;
 import java.util.Locale;
-import java.util.Objects;
 import java.util.Set;
 
 import static org.elasticsearch.escf.EscfColumn.windowValidity;
@@ -437,9 +438,18 @@ public class TsidExtractingIdFieldMapper extends IdFieldMapper {
         }
 
         @Override
-        public LuceneColumn slice(int from, int count) {
-            Objects.checkFromIndexSize(from, count, this.count);
-            return new SyntheticIdTokenStreamColumn(uids, this.from + from, count, windowValidity(filter, from, count));
+        public Slicer<SyntheticIdTokenStreamColumn> slicer() {
+            return new RowWindowSlicer<>(count) {
+                @Override
+                protected SyntheticIdTokenStreamColumn window(int sliceFrom, int sliceCount) {
+                    return new SyntheticIdTokenStreamColumn(
+                        uids,
+                        from + sliceFrom,
+                        sliceCount,
+                        windowValidity(filter, sliceFrom, sliceCount)
+                    );
+                }
+            };
         }
 
         @Override

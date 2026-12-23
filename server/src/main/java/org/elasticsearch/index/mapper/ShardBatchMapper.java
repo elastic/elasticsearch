@@ -696,10 +696,12 @@ public final class ShardBatchMapper {
      * Executes the columnar batch-mapping fast path for one chunk. Returns {@code null} (the
      * fallback signal — same contract as {@link #resolveMappers}) if mapping hits an unexpected
      * exception.
+     *
+     * @param chunkSource the rows of the chunk, already cut from the source batch: those of items {@code [chunkStart, chunkEnd)}
      */
     public static EngineBatch mapColumnBatch(
         BulkItemRequest[] items,
-        SourceBatch batch,
+        SourceBatch chunkSource,
         BatchMappingShardContext shard,
         int chunkStart,
         int chunkEnd,
@@ -708,9 +710,10 @@ public final class ShardBatchMapper {
         Recycler<BytesRef> recycler,
         DocumentParsingProvider documentParsingProvider
     ) {
+        assert chunkSource.docCount() == chunkEnd - chunkStart
+            : "chunk has [" + chunkSource.docCount() + "] rows for items [" + chunkStart + ", " + chunkEnd + ")";
         final MappingLookup mappingLookup = shard.mapperService().mappingLookup();
 
-        final SourceBatch chunkSource = batch.slice(chunkStart, chunkEnd);
         final long[] normalizedSizes;
         try {
             normalizedSizes = meterRows(documentParsingProvider, chunkSource);

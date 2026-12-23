@@ -121,6 +121,7 @@ import org.elasticsearch.indices.recovery.RecoverySettings;
 import org.elasticsearch.search.fetch.StoredFieldsSpec;
 import org.elasticsearch.search.suggest.completion.CompletionStats;
 import org.elasticsearch.sourcebatch.MappedColumns;
+import org.elasticsearch.sourcebatch.Slicer;
 import org.elasticsearch.threadpool.ThreadPool;
 
 import java.io.Closeable;
@@ -1491,6 +1492,9 @@ public class InternalEngine extends Engine {
             final boolean isRecovery = indexBatch.origin().isRecovery();
             final int batchSize = indexBatch.docCount();
             final IndexResult[] allResults = new IndexResult[batchSize];
+            // Every sub-batch cuts its operations and its columns off these, in order.
+            final IndexOperationBatch.BatchSlicer subBatches = indexBatch.slicer();
+            final Slicer<MappedColumns> subBatchColumns = engineBatch.columns().slicer();
 
             int idx = 0;
             while (idx < batchSize) {
@@ -1514,7 +1518,7 @@ public class InternalEngine extends Engine {
                     }
 
                     assert assertNoDuplicateUidsInSubBatch(indexBatch, idx, subBatchCount);
-                    processSubBatch(idx, subBatchCount, engineBatch, allResults);
+                    processSubBatch(idx, subBatchCount, subBatches, subBatchColumns, allResults);
                 } catch (RuntimeException | IOException e) {
                     if (engineSurvived(e) == false) {
                         throw e;
@@ -1739,17 +1743,22 @@ public class InternalEngine extends Engine {
         }
     }
 
-    private void processSubBatch(int subBatchIdx, int subBatchSize, EngineBatch engineBatch, IndexResult[] allResults) throws IOException {
-        final IndexOperationBatch indexBatch = engineBatch.batch();
-        final IndexOperationBatch subBatch = indexBatch.slice(
-            subBatchIdx,
-            subBatchIdx + subBatchSize,
-            relativeTimeInNanosSupplier.getAsLong()
-        );
+    /**
+     * Indexes the next {@code subBatchSize} operations of the batch. {@code subBatches} and {@code subBatchColumns} must both stand
+     * at {@code subBatchIdx}, where the previous sub-batch left them, and are moved past this sub-batch.
+     */
+    private void processSubBatch(
+        int subBatchIdx,
+        int subBatchSize,
+        IndexOperationBatch.BatchSlicer subBatches,
+        Slicer<MappedColumns> subBatchColumns,
+        IndexResult[] allResults
+    ) throws IOException {
+        final IndexOperationBatch subBatch = subBatches.slice(subBatchSize, relativeTimeInNanosSupplier.getAsLong());
         final boolean fromTranslog = subBatch.origin().isFromTranslog();
         final Operation.Origin origin = subBatch.origin();
         final long primaryTerm = subBatch.primaryTerm();
-        final MappedColumns colSlice = engineBatch.columns().slice(subBatchIdx, subBatchIdx + subBatchSize);
+        final MappedColumns colSlice = subBatchColumns.slice(subBatchSize);
         final IndexingStrategy[] plans = new IndexingStrategy[subBatchSize];
         // Tracks assigned sequence numbers; set in the seqNo-assignment loop below.
         final long[] assignedSeqNos = new long[subBatchSize];

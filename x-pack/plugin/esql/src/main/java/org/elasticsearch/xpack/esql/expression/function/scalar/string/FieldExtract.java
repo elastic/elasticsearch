@@ -17,14 +17,10 @@ import org.elasticsearch.compute.ann.Fixed;
 import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.expression.ExpressionEvaluator;
 import org.elasticsearch.core.Nullable;
-import org.elasticsearch.index.mapper.MappedFieldType;
-import org.elasticsearch.index.mapper.flattened.ExtractFlattenedSubfieldConfig;
 import org.elasticsearch.xcontent.XContentParseException;
 import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xcontent.XContentParserConfiguration;
 import org.elasticsearch.xcontent.XContentType;
-import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
-import org.elasticsearch.xpack.esql.capabilities.TranslationAware;
 import org.elasticsearch.xpack.esql.core.expression.AnyNullIsNull;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
@@ -42,8 +38,6 @@ import org.elasticsearch.xpack.esql.expression.function.Param;
 import org.elasticsearch.xpack.esql.expression.function.blockloader.BlockLoaderExpression;
 import org.elasticsearch.xpack.esql.expression.function.scalar.EsqlScalarFunction;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamInput;
-import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.LucenePushdownPredicates;
-import org.elasticsearch.xpack.esql.stats.SearchStats;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -71,7 +65,7 @@ import static org.elasticsearch.xpack.esql.core.expression.TypeResolutions.isTyp
  *     verifier-time validation is eligible for pushdown.
  * </p>
  */
-public class FieldExtract extends EsqlScalarFunction implements BlockLoaderExpression, AnyNullIsNull {
+public class FieldExtract extends EsqlScalarFunction implements FlattenedKeyExpression, AnyNullIsNull {
     private static final BytesRef TRUE_BYTES = new BytesRef("true");
     private static final BytesRef FALSE_BYTES = new BytesRef("false");
 
@@ -211,7 +205,7 @@ public class FieldExtract extends EsqlScalarFunction implements BlockLoaderExpre
      * indices ({@code tags[0]}) and quoted bracket keys ({@code ['host.name']}). Neither has any
      * meaning for flattened storage where every leaf is addressed by its dotted key.
      */
-    static void validateFieldExtractPath(String path) {
+    public static void validateFieldExtractPath(String path) {
         if (path.isEmpty()) {
             throw new IllegalArgumentException("field_extract path must not be empty");
         }
@@ -434,69 +428,6 @@ public class FieldExtract extends EsqlScalarFunction implements BlockLoaderExpre
         return EsqlFunctionRegistry.isSnapshotOnly("field_extract") == false || Build.current().isSnapshot();
     }
 
-    @Override
-    public PushedBlockLoaderExpression tryPushToFieldLoading(SearchStats stats) {
-        // Pushdown requires a real flattened field reference and a constant literal key. The
-        // path argument is already the flat storage key (verifier rejects brackets and indices),
-        // so we hand it to the keyed sub-field loader as is.
-        if (EsqlCapabilities.Cap.FIELD_EXTRACT_FLATTENED_PUSHDOWN.isEnabled() == false) {
-            return null;
-        }
-        return foldedKeyForFlattenedRoot().map(
-            keyForRoot -> new PushedBlockLoaderExpression(keyForRoot.root(), new ExtractFlattenedSubfieldConfig(keyForRoot.key()))
-        ).orElse(null);
-    }
-
-    /**
-     * If this {@code field_extract} can be pushed to a Lucene query against the keyed sub-field,
-     * returns the synthetic data-node field name (e.g. {@code "resource.attributes.host.name"}).
-     * The data node's {@code FieldTypeLookup} resolves this name to a
-     * {@code KeyedFlattenedFieldType} which handles the key-prefix encoding in
-     * {@code indexedValueForSearch}.
-     * <p>
-     *     The produced query is a <em>candidate</em> query: it matches every document whose keyed
-     *     sub-field holds the value under that key, including multi-valued documents. Exact ES|QL
-     *     single-value semantics are restored by rechecking the predicate in the compute engine, so
-     *     the comparison operators report {@link TranslationAware.Translatable#RECHECK} rather than
-     *     wrapping the query in a {@code SingleValueQuery}. A {@code SingleValueQuery} would have to
-     *     decompress the flattened field's binary doc values to count the values per document; the
-     *     recheck instead reuses the keyword column the evaluator already extracts, which is far cheaper.
-     * </p>
-     * <p>
-     *     Pushdown requires the flattened root to be <strong>indexed</strong>. The candidate query is
-     *     only worthwhile against a real postings list; on a doc-values-only field the keyed term query
-     *     degrades to a full doc-values scan, which is no better than running the predicate as a plain
-     *     filter. In that case this returns empty so the comparison stays in the {@code FilterExec}.
-     * </p>
-     * <p>
-     *     Explicitly mapped sub-fields are <strong>not</strong> pushed: for them the synthetic name
-     *     resolves to the real typed field (e.g. an {@code ip} or {@code long}), so a pushed query
-     *     would apply that field's typed comparison semantics while the per-row evaluator compares the
-     *     extracted value as a {@code keyword}. Keeping mapped sub-fields on the evaluator path makes
-     *     {@code field_extract}'s result independent of whether the optimizer pushed the call. That
-     *     rejection is delegated to the flattened field type's
-     *     {@link org.elasticsearch.index.mapper.MappedFieldType#supportsBlockLoaderConfig}, the same hook that
-     *     gates block-loader fusion, so both pushdown paths agree on which keys are pushable. The
-     *     mapped/unmapped decision needs the data-node mapping, so the stats-less {@code can_match} predicates
-     *     report no loader config as supported and push nothing.
-     * </p>
-     */
-    public Optional<String> tryAsKeyedSubfieldName(LucenePushdownPredicates pushdownPredicates) {
-        if (EsqlCapabilities.Cap.FIELD_EXTRACT_FLATTENED_PUSHDOWN.isEnabled() == false) {
-            return Optional.empty();
-        }
-        return foldedKeyForFlattenedRoot().filter(k -> pushdownPredicates.isQueryable(k.root()))
-            .filter(k -> pushdownPredicates.isIndexed(k.root()))
-            .filter(
-                k -> pushdownPredicates.supportsLoaderConfig(
-                    k.root(),
-                    new ExtractFlattenedSubfieldConfig(k.key()),
-                    MappedFieldType.FieldExtractPreference.NONE
-                )
-            )
-            .map(k -> k.root().name() + "." + k.key());
-    }
-
     /**
      * Common precondition check for both block-loader and query pushdown: the field must be a real
      * {@link FieldAttribute} of {@link DataType#FLATTENED} type, and the path must fold to a literal
@@ -504,7 +435,8 @@ public class FieldExtract extends EsqlScalarFunction implements BlockLoaderExpre
      * {@link #validateFieldExtractPath} for any foldable path, so by the time we reach pushdown the
      * key is guaranteed to be a non-empty literal sub-field name (no brackets, no array indices).
      */
-    private Optional<RootAndKey> foldedKeyForFlattenedRoot() {
+    @Override
+    public Optional<RootAndKey> flattenedRootAndKey() {
         if (field instanceof FieldAttribute fa
             && fa.dataType() == DataType.FLATTENED
             && path.foldable()
@@ -513,6 +445,4 @@ public class FieldExtract extends EsqlScalarFunction implements BlockLoaderExpre
         }
         return Optional.empty();
     }
-
-    private record RootAndKey(FieldAttribute root, String key) {}
 }

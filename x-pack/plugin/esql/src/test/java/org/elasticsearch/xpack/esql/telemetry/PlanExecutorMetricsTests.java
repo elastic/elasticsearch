@@ -52,6 +52,9 @@ import org.elasticsearch.search.scheduling.QueryScheduler;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskId;
+import org.elasticsearch.telemetry.InstrumentType;
+import org.elasticsearch.telemetry.Measurement;
+import org.elasticsearch.telemetry.RecordingMeterRegistry;
 import org.elasticsearch.telemetry.metric.MeterRegistry;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.threadpool.ThreadPool;
@@ -61,6 +64,7 @@ import org.elasticsearch.useragent.api.UserAgentParserRegistry;
 import org.elasticsearch.xpack.encryption.spi.EncryptionService;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.VerificationException;
+import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo;
 import org.elasticsearch.xpack.esql.action.EsqlQueryRequest;
 import org.elasticsearch.xpack.esql.action.EsqlResolveFieldsAction;
@@ -110,7 +114,9 @@ import static org.elasticsearch.xpack.esql.EsqlTestUtils.queryClusterSettings;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.withDefaultLimitWarning;
 import static org.elasticsearch.xpack.esql.action.EsqlExecutionInfoTests.createEsqlExecutionInfo;
 import static org.elasticsearch.xpack.esql.querylog.EsqlQueryLogTests.mockLogFieldProvider;
+import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.mockito.ArgumentMatchers.any;
@@ -777,11 +783,14 @@ public class PlanExecutorMetricsTests extends ESTestCase {
     }
 
     private IndexResolver mockIndexResolver() {
-        return new IndexResolver(mockClient(), () -> true);
+        return new IndexResolver(mockClient(Map.of("test", IndexMode.STANDARD)), () -> true);
     }
 
     private Client mockClient() {
-        String[] indices = new String[] { "test" };
+        return mockClient(Map.of("test", IndexMode.STANDARD));
+    }
+
+    private Client mockClient(Map<String, IndexMode> indexModes) {
         Client esqlClient = mock(Client.class);
         doAnswer((Answer<Void>) invocation -> {
             @SuppressWarnings("unchecked")
@@ -789,7 +798,7 @@ public class PlanExecutorMetricsTests extends ESTestCase {
             // Must supply non-null resolvedLocally so EsqlResolvedIndexExpression.from() doesn't NPE
             // when CPS is enabled and the flat-index resolution path is taken.
             FieldCapabilitiesResponse fcResponse = FieldCapabilitiesResponse.builder()
-                .withIndexResponses(indexFieldCapabilities(indices))
+                .withIndexResponses(indexFieldCapabilities(indexModes))
                 .withResolvedLocally(new ResolvedIndexExpressions(List.of(), null))
                 .build();
             listener.onResponse(new EsqlResolveFieldsResponse(fcResponse));
@@ -945,6 +954,104 @@ public class PlanExecutorMetricsTests extends ESTestCase {
         );
     }
 
+    public void testIndexModesOfEveryIndexOfAPatternAreCounted() throws Exception {
+        IndexResolver indexResolver = new IndexResolver(
+            mockClient(Map.of("logs-a", IndexMode.LOGSDB, "logs-b", IndexMode.LOGSDB, "logs-c", IndexMode.STANDARD)),
+            () -> true
+        );
+        try (
+            DataSourceModule dataSourceModule = makeDataSourceModule();
+            InMemoryViewService viewService = InMemoryViewService.makeViewService()
+        ) {
+            RecordingMeterRegistry meterRegistry = new RecordingMeterRegistry();
+            var planExecutor = buildPlanExecutor(indexResolver, dataSourceModule, CrossProjectModeDecider.NOOP, meterRegistry);
+            var request = new EsqlQueryRequest();
+            request.query("from logs-* | stats m = max(foo)");
+            request.allowPartialResults(false);
+            var executionInfo = createEsqlExecutionInfo(randomBoolean());
+
+            planExecutor.esql(
+                request,
+                randomAlphaOfLength(10),
+                TransportVersion.current(),
+                queryClusterSettings(),
+                mockEnrichResolver(),
+                viewService.getViewResolver(),
+                noDatasetsResolver(),
+                executionInfo,
+                (indicesOptions, indexExpressions, returnLocalAll) -> Map.of(
+                    "",
+                    new OriginalIndices(new String[] { "logs-*" }, IndicesOptions.DEFAULT)
+                ),
+                (role, p, configuration, foldContext, planTimeProfile, maxResultSize, r) -> r.onResponse(
+                    createPlanRunnerResult(configuration, executionInfo)
+                ),
+                MOCK_TRANSPORT_ACTION_SERVICES,
+                EsExecutors.DIRECT_EXECUTOR_SERVICE,
+                1,
+                new CancellableTask(1, "transport", "esql", "test", TaskId.EMPTY_TASK_ID, Map.of()),
+                NoopCircuitBreaker.INSTANCE,
+                ActionListener.wrap(r -> {}, e -> fail("unexpected failure: " + e))
+            );
+
+            List<Measurement> measurements = meterRegistry.getRecorder()
+                .getMeasurements(InstrumentType.LONG_COUNTER, PlanTelemetryManager.INDEX_MODE_METRICS);
+            assertThat(
+                measurements.stream().map(Measurement::attributes).toList(),
+                containsInAnyOrder(
+                    Map.of(PlanTelemetryManager.INDEX_MODE, "logsdb", PlanTelemetryManager.SUCCESS, true),
+                    Map.of(PlanTelemetryManager.INDEX_MODE, "standard", PlanTelemetryManager.SUCCESS, true)
+                )
+            );
+            measurements.forEach(measurement -> assertThat(measurement.getLong(), equalTo(1L)));
+        }
+    }
+
+    public void testExplainDoesNotCountIndexModes() throws Exception {
+        assumeTrue("Requires EXPLAIN capability", EsqlCapabilities.Cap.EXPLAIN.isEnabled());
+        IndexResolver indexResolver = new IndexResolver(mockClient(Map.of("logs-a", IndexMode.LOGSDB)), () -> true);
+        try (
+            DataSourceModule dataSourceModule = makeDataSourceModule();
+            InMemoryViewService viewService = InMemoryViewService.makeViewService()
+        ) {
+            RecordingMeterRegistry meterRegistry = new RecordingMeterRegistry();
+            var planExecutor = buildPlanExecutor(indexResolver, dataSourceModule, CrossProjectModeDecider.NOOP, meterRegistry);
+            var request = new EsqlQueryRequest();
+            request.query("EXPLAIN (from logs-* | limit 1)");
+            request.allowPartialResults(false);
+            var executionInfo = createEsqlExecutionInfo(randomBoolean());
+
+            planExecutor.esql(
+                request,
+                randomAlphaOfLength(10),
+                TransportVersion.current(),
+                queryClusterSettings(),
+                mockEnrichResolver(),
+                viewService.getViewResolver(),
+                noDatasetsResolver(),
+                executionInfo,
+                (indicesOptions, indexExpressions, returnLocalAll) -> Map.of(
+                    "",
+                    new OriginalIndices(new String[] { "logs-*" }, IndicesOptions.DEFAULT)
+                ),
+                (role, p, configuration, foldContext, planTimeProfile, maxResultSize, r) -> r.onResponse(
+                    createPlanRunnerResult(configuration, executionInfo)
+                ),
+                MOCK_TRANSPORT_ACTION_SERVICES,
+                EsExecutors.DIRECT_EXECUTOR_SERVICE,
+                1,
+                new CancellableTask(1, "transport", "esql", "test", TaskId.EMPTY_TASK_ID, Map.of()),
+                NoopCircuitBreaker.INSTANCE,
+                ActionListener.wrap(r -> {}, e -> fail("unexpected failure: " + e))
+            );
+
+            assertThat(
+                meterRegistry.getRecorder().getMeasurements(InstrumentType.LONG_COUNTER, PlanTelemetryManager.INDEX_MODE_METRICS),
+                empty()
+            );
+        }
+    }
+
     /**
      * These tests register no datasets, so the resolver short-circuits before ever touching a client,
      * executor, cross-project remote leg, or license state — nulls are never dereferenced.
@@ -953,9 +1060,10 @@ public class PlanExecutorMetricsTests extends ESTestCase {
         return new DatasetResolver(null, null, CrossProjectModeDecider.NOOP, true, new FederationLicense(() -> null));
     }
 
-    private List<FieldCapabilitiesIndexResponse> indexFieldCapabilities(String[] indices) {
+    private List<FieldCapabilitiesIndexResponse> indexFieldCapabilities(Map<String, IndexMode> indexModes) {
         List<FieldCapabilitiesIndexResponse> responses = new ArrayList<>();
-        for (String idx : indices) {
+        for (Map.Entry<String, IndexMode> index : indexModes.entrySet()) {
+            String idx = index.getKey();
             responses.add(
                 new FieldCapabilitiesIndexResponse(
                     idx,
@@ -965,7 +1073,7 @@ public class PlanExecutorMetricsTests extends ESTestCase {
                         Map.entry("bar", new IndexFieldCapabilitiesBuilder("bar", "long").build())
                     ),
                     true,
-                    IndexMode.STANDARD,
+                    index.getValue(),
                     0,
                     0,
                     0,
@@ -1013,9 +1121,18 @@ public class PlanExecutorMetricsTests extends ESTestCase {
         DataSourceModule dataSourceModule,
         CrossProjectModeDecider cpsDecider
     ) {
+        return buildPlanExecutor(indexResolver, dataSourceModule, cpsDecider, MeterRegistry.NOOP);
+    }
+
+    private PlanExecutor buildPlanExecutor(
+        IndexResolver indexResolver,
+        DataSourceModule dataSourceModule,
+        CrossProjectModeDecider cpsDecider,
+        MeterRegistry meterRegistry
+    ) {
         return new PlanExecutor(
             indexResolver,
-            MeterRegistry.NOOP,
+            meterRegistry,
             new XPackLicenseState(() -> 0L),
             mockQueryLog(),
             List.of(),

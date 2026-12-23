@@ -1007,6 +1007,9 @@ public class EsqlSession {
                     // Capture the analyzed plan for failure-path logging: schema-resolved,
                     // PROMQL→TS conversion done, but surrogate rewrites haven't fired yet.
                     planSnapshot = planSnapshot.withAnalyzed(plan);
+                    if (explainContext == null && request.analyzeOnly() == false) {
+                        plan.forEachDown(EsRelation.class, relation -> planTelemetry.indexModes(relation.resolvedIndexModes()));
+                    }
                     // Flag external-source usage on the execution info so the coordinator emits external-source-scoped
                     // operational metrics and query metering for any query whose analyzed plan references one, even if
                     // nothing ends up being scanned.

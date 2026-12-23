@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.esql.telemetry;
 import org.elasticsearch.action.search.TimeRangeBucket;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.telemetry.InstrumentType;
 import org.elasticsearch.telemetry.Measurement;
 import org.elasticsearch.telemetry.RecordingMeterRegistry;
@@ -20,17 +21,22 @@ import org.elasticsearch.xpack.esql.plan.QuerySettings;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.util.EnumSet;
 import java.util.List;
 import java.util.Map;
 
 import static org.elasticsearch.xpack.core.esql.QueryMetricsListener.Outcome.CANCELLED;
 import static org.elasticsearch.xpack.core.esql.QueryMetricsListener.Outcome.FAILED;
 import static org.elasticsearch.xpack.core.esql.QueryMetricsListener.Outcome.SUCCESS;
+import static org.elasticsearch.xpack.esql.telemetry.PlanTelemetryManager.INDEX_MODE;
+import static org.elasticsearch.xpack.esql.telemetry.PlanTelemetryManager.INDEX_MODE_METRICS;
 import static org.elasticsearch.xpack.esql.telemetry.PlanTelemetryManager.OUTCOME;
 import static org.elasticsearch.xpack.esql.telemetry.PlanTelemetryManager.QUERY_DURATION_HISTOGRAM;
 import static org.elasticsearch.xpack.esql.telemetry.PlanTelemetryManager.QUERY_TOTAL;
 import static org.elasticsearch.xpack.esql.telemetry.PlanTelemetryManager.SOURCE_COMMAND;
 import static org.elasticsearch.xpack.esql.telemetry.PlanTelemetryManager.TIME_RANGE_FILTER_FROM;
+import static org.hamcrest.Matchers.containsInAnyOrder;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
 
@@ -60,6 +66,36 @@ public class PlanTelemetryManagerTests extends ESTestCase {
         assertMeasurement(counts.get(1), 1, Map.of(SOURCE_COMMAND, "OTHER", OUTCOME, "success"));
         assertMeasurement(counts.get(2), 1, Map.of(SOURCE_COMMAND, "FROM", TIME_RANGE_FILTER_FROM, "3_days", OUTCOME, "cancelled"));
         assertMeasurement(counts.get(3), 1, Map.of(SOURCE_COMMAND, "UNKNOWN", OUTCOME, "failed"));
+    }
+
+    public void testPublishCountsEachIndexModeOncePerQuery() {
+        RecordingMeterRegistry registry = new RecordingMeterRegistry();
+        PlanTelemetryManager manager = new PlanTelemetryManager(registry);
+        PlanTelemetry telemetry = telemetry(QuerySourceCommand.FROM);
+        telemetry.indexModes(EnumSet.of(IndexMode.LOGSDB, IndexMode.TIME_SERIES));
+        telemetry.indexModes(EnumSet.of(IndexMode.LOGSDB));
+
+        manager.publish(telemetry, true);
+        manager.publish(telemetry, false);
+
+        List<Measurement> counts = registry.getRecorder().getMeasurements(InstrumentType.LONG_COUNTER, INDEX_MODE_METRICS);
+        counts.forEach(count -> assertThat(count.getLong(), equalTo(1L)));
+        assertThat(
+            counts.stream().map(Measurement::attributes).toList(),
+            containsInAnyOrder(
+                Map.of(INDEX_MODE, "logsdb", PlanTelemetryManager.SUCCESS, true),
+                Map.of(INDEX_MODE, "time_series", PlanTelemetryManager.SUCCESS, true),
+                Map.of(INDEX_MODE, "logsdb", PlanTelemetryManager.SUCCESS, false),
+                Map.of(INDEX_MODE, "time_series", PlanTelemetryManager.SUCCESS, false)
+            )
+        );
+    }
+
+    public void testPublishCountsNoIndexModesForQueryWithoutIndices() {
+        RecordingMeterRegistry registry = new RecordingMeterRegistry();
+        new PlanTelemetryManager(registry).publish(telemetry(QuerySourceCommand.OTHER), true);
+
+        assertThat(registry.getRecorder().getMeasurements(InstrumentType.LONG_COUNTER, INDEX_MODE_METRICS), empty());
     }
 
     /**

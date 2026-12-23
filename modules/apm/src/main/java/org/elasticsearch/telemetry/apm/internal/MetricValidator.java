@@ -209,6 +209,7 @@ public class MetricValidator {
             Map.entry("es.esql.commands.usages.total", ESQL_ATTRIBUTES),
             Map.entry("es.esql.functions.queries.total", ESQL_ATTRIBUTES),
             Map.entry("es.esql.functions.usages.total", ESQL_ATTRIBUTES),
+            Map.entry("es.esql.index_modes.queries.total", ESQL_ATTRIBUTES),
             Map.entry("es.esql.query.duration.histogram", ESQL_QUERY_ATTRIBUTES),
             Map.entry("es.esql.query.total", ESQL_QUERY_ATTRIBUTES),
             Map.entry("es.esql.settings.queries.total", ESQL_ATTRIBUTES),

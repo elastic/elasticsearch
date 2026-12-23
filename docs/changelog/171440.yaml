@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 171440
+summary: Add parallel key-range listing for large prefixes
+type: enhancement

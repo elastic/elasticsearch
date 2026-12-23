@@ -1,7 +1,7 @@
 {
   "security.put_user": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-security-put-user",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-security-put-user",
       "description": "Create or update users"
     },
     "stability": "stable",

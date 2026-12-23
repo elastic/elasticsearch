@@ -18,12 +18,17 @@ import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.QueryVisitor;
 import org.apache.lucene.search.ScoreMode;
+import org.apache.lucene.search.Scorer;
 import org.apache.lucene.search.ScorerSupplier;
 import org.apache.lucene.search.TwoPhaseIterator;
 import org.apache.lucene.search.Weight;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.io.stream.ByteArrayStreamInput;
+import org.elasticsearch.core.BytesChargeable;
 import org.elasticsearch.index.mapper.RangeType;
+import org.elasticsearch.index.mapper.blockloader.docvalues.tracking.TrackingBinaryDocValues;
+import org.elasticsearch.search.internal.ContextIndexSearcher;
+import org.elasticsearch.search.internal.ContextIndexSearcher.LeafCharger;
 
 import java.io.IOException;
 import java.util.Objects;
@@ -58,6 +63,7 @@ public final class BinaryDocValuesRangeQuery extends Query {
 
     @Override
     public Weight createWeight(IndexSearcher searcher, ScoreMode scoreMode, float boost) throws IOException {
+        final LeafCharger charger = ContextIndexSearcher.getLeafCharger(searcher);
         return new ConstantScoreWeight(this, boost) {
 
             @Override
@@ -107,7 +113,24 @@ public final class BinaryDocValuesRangeQuery extends Query {
                     }
                 };
 
-                return new DefaultScorerSupplier(new ConstantScoreScorer(score(), scoreMode, iterator));
+                return new ScorerSupplier() {
+                    @Override
+                    public Scorer get(long leadCost) {
+                        // Charged when the supplier is used, not when it is made: an IndexOrDocValuesQuery makes the suppliers of
+                        // both its sides and uses one.
+                        charger.charge(
+                            context,
+                            values instanceof BytesChargeable chargeable ? chargeable : TrackingBinaryDocValues.ESTIMATE,
+                            TrackingBinaryDocValues.DECODE_BREAKER_LABEL
+                        );
+                        return new ConstantScoreScorer(score(), scoreMode, iterator);
+                    }
+
+                    @Override
+                    public long cost() {
+                        return values.cost();
+                    }
+                };
             }
 
             @Override

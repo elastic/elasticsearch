@@ -97,13 +97,7 @@ public class NdJsonTextStructureFinder implements TextStructureFinder {
             ? DEFAULT_RECURSION_DEPTH
             : NO_RECURSION_DEPTH;
         Tuple<SortedMap<String, Object>, SortedMap<String, FieldStats>> mappingsAndFieldStats = TextStructureUtils
-            .guessMappingsAndCalculateFieldStats(
-                explanation,
-                sampleRecords,
-                timeoutChecker,
-                overrides.getTimestampFormat(),
-                maxRecursionDepth
-            );
+            .guessMappingsAndCalculateFieldStats(explanation, sampleRecords, overrides, timeoutChecker, maxRecursionDepth);
 
         Map<String, Object> fieldMappings = mappingsAndFieldStats.v1();
         if (timeField != null) {

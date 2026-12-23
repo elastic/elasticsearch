@@ -26,6 +26,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.LongSupplier;
+import java.util.function.UnaryOperator;
 
 /**
  * Pool of live {@link StorageProvider} clients, keyed by {@code (scheme, config)}.
@@ -150,6 +151,15 @@ public class StorageProviderCache implements Closeable {
         }
     }
 
+    /** Test-only: total number of active pooled provider borrows across all entries. */
+    public int leasedCountForTests() {
+        int leased = 0;
+        for (Entry entry : entries.values()) {
+            leased += Math.max(0, entry.refCount() - 1);
+        }
+        return leased;
+    }
+
     /** Removes all map slots. In-flight leases keep their clients alive until returned. */
     public void invalidateAll() {
         List<Entry> toClose = new ArrayList<>();
@@ -189,6 +199,17 @@ public class StorageProviderCache implements Closeable {
     /** {@code true} when {@code close()} is a pool return, not a client shutdown. */
     public static boolean isPooledLease(StorageProvider provider) {
         return provider instanceof PooledStorageProvider;
+    }
+
+    /**
+     * Wraps the underlying provider of a {@link PooledStorageProvider} while keeping the pooled lease
+     * wrapper outermost so {@link #isPooledLease} and {@link #closeLease} continue to manage the borrow.
+     */
+    public static StorageProvider wrapLeased(StorageProvider provider, UnaryOperator<StorageProvider> wrapper) {
+        if (provider instanceof PooledStorageProvider pooled) {
+            return pooled.wrappingDelegate(wrapper);
+        }
+        return wrapper.apply(provider);
     }
 
     private Configured<StorageProvider> wrap(Entry entry) {
@@ -346,6 +367,15 @@ public class StorageProviderCache implements Closeable {
                 }
                 evictExcessIdle();
             });
+        }
+
+        private PooledStorageProvider(StorageProvider delegate, Releasable lease) {
+            this.delegate = delegate;
+            this.lease = lease;
+        }
+
+        PooledStorageProvider wrappingDelegate(UnaryOperator<StorageProvider> wrapper) {
+            return new PooledStorageProvider(wrapper.apply(delegate), lease);
         }
 
         @Override

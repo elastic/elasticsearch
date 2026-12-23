@@ -8,30 +8,35 @@
 package org.elasticsearch.xpack.esql.plugin;
 
 import org.elasticsearch.action.ActionListener;
-import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.concurrent.RunOnce;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.lucene.EmptyIndexedByShardId;
 import org.elasticsearch.compute.operator.DriverCompletionInfo;
-import org.elasticsearch.compute.operator.PageStreamPublisher;
 import org.elasticsearch.compute.operator.PlanTimeProfile;
 import org.elasticsearch.compute.operator.exchange.ExchangeService;
 import org.elasticsearch.compute.operator.exchange.LocalExchange;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
+import org.elasticsearch.search.scheduling.QueryLoad;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo;
 import org.elasticsearch.xpack.esql.action.QueryCpuCap;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
+import org.elasticsearch.xpack.esql.fetch.QueryFetchContexts;
+import org.elasticsearch.xpack.esql.fetch.QueryFetchScope;
+import org.elasticsearch.xpack.esql.plan.physical.FetchExec;
 import org.elasticsearch.xpack.esql.plan.physical.MergeExec;
 import org.elasticsearch.xpack.esql.plan.physical.OutputExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 import org.elasticsearch.xpack.esql.plan.physical.StreamingOutputExec;
+import org.elasticsearch.xpack.esql.planner.FetchOperatorProvider;
 import org.elasticsearch.xpack.esql.planner.SubPlan;
 import org.elasticsearch.xpack.esql.plugin.ComputeContext.CpuCap;
 import org.elasticsearch.xpack.esql.session.Configuration;
 import org.elasticsearch.xpack.esql.session.Result;
+import org.elasticsearch.xpack.esql.session.SubPlanResultLimit;
+import org.elasticsearch.xpack.esql.streaming.PageStreamPublisher;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -84,6 +89,10 @@ import static org.elasticsearch.xpack.esql.plugin.ComputeService.LOCAL_CLUSTER;
  * If the query is stopped or the parent exchange is already finished ({@code LIMIT} satisfied), the visit completes the node without
  * {@code runCompute} / {@code executePlan}; a stopped skip marks the response partial. Failure cancels the root task; remaining nodes
  * observe that and fail without starting new work.
+ * <p>
+ * When the root merge fetches, after the cut of a {@code FORK}, the leaves send the documents of their rows instead of some of their
+ * columns. The documents name the readers of the query's snapshot, which every leaf reads, so the fetch reads them after the leaves
+ * ended. The snapshot frees them when the query ends.
  */
 final class SubPlansExecutor {
     private final ComputeService computeService;
@@ -112,8 +121,8 @@ final class SubPlansExecutor {
     private final ExecutionMerge rootExecution;
 
     /**
-     * @param maxResultSize limit on the root's collected result pages, or {@code null} for no limit, see
-     *                      {@link BoundedPageCollector}
+     * @param resultLimit limit on the root's collected result pages, or {@code null} for no limit, see
+     *                    {@link BoundedPageCollector}
      */
     SubPlansExecutor(
         ComputeService computeService,
@@ -128,7 +137,7 @@ final class SubPlansExecutor {
         Runnable warnIndexCoordinatorOnce,
         PlanTimeProfile planTimeProfile,
         SubPlan.Merge rootPlan,
-        @Nullable ByteSizeValue maxResultSize,
+        @Nullable SubPlanResultLimit resultLimit,
         ActionListener<Result> listener
     ) {
         this.computeService = computeService;
@@ -144,7 +153,7 @@ final class SubPlansExecutor {
         this.executionPermits = new AtomicInteger(queryPragmas.branchParallelDegree());
         this.cancelOnFailure = new RunOnce(computeService.cancelQueryOnFailure(rootTask));
         this.rootPlanTimeProfile = planTimeProfile;
-        final BoundedPageCollector pageCollector = new BoundedPageCollector(maxResultSize);
+        final BoundedPageCollector pageCollector = new BoundedPageCollector(resultLimit);
         final List<Page> collectedPages = pageCollector.pages();
         final PageStreamPublisher streamPublisher = rootPlan.plan() instanceof StreamingOutputExec streaming
             ? streaming.pageStream()
@@ -351,6 +360,22 @@ final class SubPlansExecutor {
                     listener.onResponse(DriverCompletionInfo.EMPTY);
                     return;
                 }
+                final FetchOperatorProvider fetchOperators;
+                if (plan.anyMatch(FetchExec.class::isInstance)) {
+                    assert parent == null && execInfo.querySnapshot() != null : "only the root merge fetches, from the query's snapshot";
+                    // the fetch sends its requests as children of the query's task, and counts its drivers as this merge's
+                    fetchOperators = computeService.fetchOperators(
+                        new QueryFetchScope(
+                            rootTask,
+                            childSessionId,
+                            configuration,
+                            computeListener::acquireCompute,
+                            QueryFetchContexts.QUERY_SNAPSHOT
+                        )
+                    );
+                } else {
+                    fetchOperators = FetchOperatorProvider.UNSUPPORTED;
+                }
                 // runCompute doesn't throw
                 computeService.runCompute(
                     rootTask,
@@ -365,15 +390,19 @@ final class SubPlansExecutor {
                         foldContext,
                         exchange::exchangeSource,
                         parent == null ? null : () -> parent.exchange.exchangeSink(() -> {}),
-                        false
-                    )
-                        // not the execution info itself: this compute must not report to it. The plan of a merge reads only
-                        // exchanges, so it cannot show that the query is external
-                        .withCpuCap(
-                            execInfo.externalSource() && execInfo.cpuCapNanos() > 0
-                                ? new CpuCap(execInfo.cpuCapNanos(), execInfo::cpuBaselineNanos)
-                                : null
-                        ),
+                        false,
+                        null,
+                        null,
+                        fetchOperators,
+                        // not the execution info itself: this compute must not report to it
+                        null,
+                        new QueryLoad(),
+                        // the plan of a merge reads only exchanges, so it cannot show that the query is external
+                        execInfo.externalSource() && execInfo.cpuCapNanos() > 0
+                            ? new CpuCap(execInfo.cpuCapNanos(), execInfo::cpuBaselineNanos)
+                            : null,
+                        null
+                    ),
                     plan,
                     computeService.plannerSettings().get(),
                     LocalPhysicalOptimization.ENABLED,

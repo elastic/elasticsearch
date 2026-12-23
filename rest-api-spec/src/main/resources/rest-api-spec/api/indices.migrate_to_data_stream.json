@@ -1,7 +1,7 @@
 {
   "indices.migrate_to_data_stream": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-migrate-to-data-stream",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-migrate-to-data-stream",
       "description": "Convert an index alias to a data stream"
     },
     "stability": "stable",

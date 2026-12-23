@@ -29,6 +29,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Objects;
@@ -124,6 +125,10 @@ public final class ExternalSliceQueue {
     private volatile SplitThresholdSkip.SplitOrder splitOrder;
     @Nullable
     private ArrayDeque<RankedEntry> rankedPending;
+    /** Tracks skips of the current head entry during preferred broker polls so no head split pins a page lease. */
+    @Nullable
+    private QueuedSplit headSkipEntry;
+    private int headSkipCount;
     private final AtomicInteger skippedByThreshold = new AtomicInteger();
     /** Splits returned by {@link #nextSplit()} that the producer has not {@link #releaseClaim()}ed. */
     private int claimed;
@@ -135,6 +140,8 @@ public final class ExternalSliceQueue {
     private final int lowWater;
     /** Coalesce refill pages to this floor. Zero means leave listing order (paged LIMIT). */
     private final int coalesceFloor;
+    /** Sorted candidate node IDs for affinity-bucketed refill coalescing; empty disables bucketing. */
+    private volatile List<String> affinityNodeIds = List.of();
     private final Set<PageLease> pageLeases;
     private int residentFiles;
     private volatile boolean strictResidency;
@@ -735,6 +742,17 @@ public final class ExternalSliceQueue {
      * listing is exhausted. A second caller while a load is in flight shares that listener.
      * Prefetch of page N+1 is a separate slot and is not this listener.
      */
+    /**
+     * Records a genuine consumer or broker park waiting on an in-flight continuation refill.
+     * Called strictly at actual park sites rather than inside {@link #refill(BooleanSupplier)} so
+     * low-water kicks and ready/synchronous prefetch hits never inflate {@code external_listing_empty_waits}.
+     */
+    public void recordEmptyWait() {
+        if (planningIo != null) {
+            planningIo.incRefillEmptyWaits();
+        }
+    }
+
     public SubscribableListener<Void> refill(BooleanSupplier isCancelled) {
         if (lock == null) {
             return SubscribableListener.nullSuccess();
@@ -939,6 +957,8 @@ public final class ExternalSliceQueue {
                     continuation = null;
                     remoteExhausted = true;
                     pending.clear();
+                    headSkipEntry = null;
+                    headSkipCount = 0;
                     if (rankedPending != null) {
                         rankedPending.clear();
                     }
@@ -994,6 +1014,25 @@ public final class ExternalSliceQueue {
 
     public int coalesceFloor() {
         return coalesceFloor;
+    }
+
+    /**
+     * Sets the candidate node IDs used to bucket coalesced refill pages by HRW preferred owner.
+     * Stored as a sorted immutable copy; passing null or an empty list disables affinity bucketing.
+     */
+    public void setAffinityNodeIds(@Nullable List<String> nodeIds) {
+        if (nodeIds == null || nodeIds.isEmpty()) {
+            this.affinityNodeIds = List.of();
+            return;
+        }
+        String[] sorted = nodeIds.toArray(String[]::new);
+        Arrays.sort(sorted);
+        this.affinityNodeIds = List.of(sorted);
+    }
+
+    /** Returns the sorted candidate node IDs for affinity-bucketed refill coalescing. */
+    public List<String> affinityNodeIds() {
+        return affinityNodeIds;
     }
 
     /**
@@ -1733,6 +1772,10 @@ public final class ExternalSliceQueue {
     }
 
     private void finishRemoteAppend(RemoteBatch batch, SubscribableListener<Void> listener) {
+        SplitThresholdSkip.SplitOrder order = this.splitOrder;
+        SplitThresholdSkip.RankedSplit[] sortedPage = order != null && batch.splits().isEmpty() == false
+            ? order.rankAndSort(batch.splits())
+            : null;
         final Exception storedFailure;
         synchronized (lock) {
             if (inFlight == listener) {
@@ -1743,9 +1786,24 @@ public final class ExternalSliceQueue {
                 if (batch.warnings().isEmpty() == false) {
                     pageWarnings.addAll(batch.warnings());
                 }
-                for (ExternalSplit split : batch.splits()) {
-                    pending.add(new QueuedSplit(split, null));
-                    discovered++;
+                SplitThresholdSkip.SplitOrder lockedOrder = this.splitOrder;
+                if (lockedOrder == null) {
+                    for (ExternalSplit split : batch.splits()) {
+                        pending.add(new QueuedSplit(split, null));
+                        discovered++;
+                    }
+                } else if (batch.splits().isEmpty() == false) {
+                    if (sortedPage == null || order != lockedOrder) {
+                        sortedPage = lockedOrder.rankAndSort(batch.splits());
+                    }
+                    discovered += sortedPage.length;
+                    if (rankedPending.isEmpty()) {
+                        for (SplitThresholdSkip.RankedSplit entry : sortedPage) {
+                            rankedPending.addLast(new RankedEntry(entry, null));
+                        }
+                    } else {
+                        mergeRankedPendingLocked(lockedOrder, sortedPage, null);
+                    }
                 }
                 if (batch.eof()) {
                     remoteExhausted = true;
@@ -2054,8 +2112,11 @@ public final class ExternalSliceQueue {
         List<ExternalSplit> queueSplits = classified.queueSplits();
         int pageResidentFiles = classified.residentFiles();
         residentFiles += pageResidentFiles;
-        if (planningIo != null && preCoalesce != null) {
-            planningIo.addRefillScanStats(result.filesScanned(), preCoalesce[0], preCoalesce[1]);
+        if (planningIo != null) {
+            planningIo.incRefillPages();
+            if (preCoalesce != null) {
+                planningIo.addRefillScanStats(result.filesScanned(), preCoalesce[0], preCoalesce[1]);
+            }
         }
         PageLease lease = new PageLease(queueSplits.size(), pageResidentFiles, result.planningReservation());
         Releasable emptyRefund = null;
@@ -2092,6 +2153,7 @@ public final class ExternalSliceQueue {
     }
 
     private ClassifiedPage classifyPage(List<ExternalSplit> splits, int pageFiles, boolean allowCoalesce) {
+        List<String> affinityIds = this.affinityNodeIds;
         if (statsAccumulator != null) {
             List<ExternalSplit> unservable = new ArrayList<>();
             for (ExternalSplit split : splits) {
@@ -2099,20 +2161,22 @@ public final class ExternalSliceQueue {
                     unservable.add(split);
                 }
             }
-            List<ExternalSplit> queueSplits = coalesceForQueue(unservable, coalesceFloor);
+            List<ExternalSplit> queueSplits = coalesceForQueue(unservable, coalesceFloor, affinityIds);
             return new ClassifiedPage(queueSplits, fileCount(unservable));
         }
-        List<ExternalSplit> queueSplits = allowCoalesce && hasCoalesced(splits) == false ? coalesceForQueue(splits, coalesceFloor) : splits;
+        List<ExternalSplit> queueSplits = allowCoalesce && hasCoalesced(splits) == false
+            ? coalesceForQueue(splits, coalesceFloor, affinityIds)
+            : splits;
         return new ClassifiedPage(queueSplits, pageFiles);
     }
 
     private record ClassifiedPage(List<ExternalSplit> queueSplits, int residentFiles) {}
 
-    private static List<ExternalSplit> coalesceForQueue(List<ExternalSplit> splits, int floor) {
+    private static List<ExternalSplit> coalesceForQueue(List<ExternalSplit> splits, int floor, List<String> affinityNodeIds) {
         if (floor < 1 || SplitCoalescer.shouldCoalesce(splits.size()) == false) {
             return splits;
         }
-        return SplitCoalescer.coalesce(splits, floor);
+        return SplitCoalescer.coalesce(splits, floor, affinityNodeIds);
     }
 
     private static boolean hasCoalesced(List<ExternalSplit> splits) {
@@ -2350,6 +2414,153 @@ public final class ExternalSliceQueue {
      */
     public List<ExternalSplit> nextSplitsForBroker(int max) {
         return nextSplits(max, false);
+    }
+
+    /**
+     * Pulls up to {@code max} splits for a remote broker worker without registering coordinator-side
+     * local claims, preferring splits matching {@code preferred} within the first {@code window}
+     * pending entries. Every taken split flows through the same {@link #onPolledLocked} and
+     * {@link #skipDominated} accounting as {@link #nextSplitsForBroker(int)}, so page leases,
+     * {@link #residentFiles()}, and breaker reservations stay exact with no lookahead buffer.
+     *
+     * <p>Once the head entry has been bypassed {@code maxHeadSkips} times, the next pull takes the
+     * head unconditionally so a slow or absent node cannot pin a page lease or stall strict-residency
+     * refills. Strictly falls back to FIFO {@link #nextSplitsForBroker(int)} for the array path or
+     * when {@code rankedPending != null} (TopN ranked pull) so best-first ordering is never perturbed.
+     */
+    public List<ExternalSplit> nextSplitsForBrokerPreferring(
+        int max,
+        @Nullable Predicate<ExternalSplit> preferred,
+        int window,
+        int maxHeadSkips
+    ) {
+        if (max <= 0) {
+            return List.of();
+        }
+        if (lock == null || preferred == null || window <= 0) {
+            return nextSplits(max, false);
+        }
+        boolean kick = false;
+        boolean closeOnSkip = false;
+        boolean delegateToFifo = false;
+        List<ExternalSplit> taken;
+        List<Releasable> refunds = null;
+        SubscribableListener<Void> toWake;
+        Exception wakeFailure;
+        synchronized (lock) {
+            if (skipPlan() || (closed && failure == null)) {
+                closeOnSkip = closed == false;
+                taken = List.of();
+            } else if (rankedPending != null) {
+                // Never perturb TopN best-first ordering or early threshold termination.
+                delegateToFifo = true;
+                taken = List.of();
+            } else if (pending.isEmpty()) {
+                headSkipEntry = null;
+                headSkipCount = 0;
+                kick = shouldKickLowWaterLocked();
+                taken = List.of();
+            } else {
+                List<ExternalSplit> list = new ArrayList<>(Math.min(max, pending.size()));
+                QueuedSplit currentHead = pending.peekFirst();
+                if (currentHead != headSkipEntry) {
+                    headSkipEntry = null;
+                    headSkipCount = 0;
+                }
+                // Enforce head-of-line skip budget before scanning ahead.
+                if (maxHeadSkips > 0 && currentHead == headSkipEntry && headSkipCount >= maxHeadSkips) {
+                    QueuedSplit forced = pending.pollFirst();
+                    headSkipEntry = null;
+                    headSkipCount = 0;
+                    refunds = collectRefund(refunds, onPolledLocked(forced));
+                    if (skipDominated(forced.split()) == false) {
+                        list.add(forced.split());
+                    }
+                }
+
+                QueuedSplit origHead = pending.peekFirst();
+                boolean scannedAhead = false;
+                int scanLimit = Math.min(window, pending.size());
+                int scanned = 0;
+                if (list.size() < max && origHead != null) {
+                    scannedAhead = true;
+                    Iterator<QueuedSplit> it = pending.iterator();
+                    while (it.hasNext() && scanned < scanLimit && list.size() < max) {
+                        if (skipPlan() || (closed && failure == null)) {
+                            closeOnSkip = closed == false;
+                            break;
+                        }
+                        QueuedSplit entry = it.next();
+                        scanned++;
+                        if (preferred.test(entry.split())) {
+                            it.remove();
+                            if (entry == headSkipEntry) {
+                                headSkipEntry = null;
+                                headSkipCount = 0;
+                            }
+                            refunds = collectRefund(refunds, onPolledLocked(entry));
+                            if (skipDominated(entry.split()) == false) {
+                                list.add(entry.split());
+                            }
+                        }
+                    }
+                }
+
+                // Fill any remaining slots FIFO from the head (work-stealing).
+                while (list.size() < max && pending.isEmpty() == false && closeOnSkip == false) {
+                    if (skipPlan() || (closed && failure == null)) {
+                        closeOnSkip = closed == false;
+                        break;
+                    }
+                    QueuedSplit polled = pending.pollFirst();
+                    if (polled == headSkipEntry) {
+                        headSkipEntry = null;
+                        headSkipCount = 0;
+                    }
+                    refunds = collectRefund(refunds, onPolledLocked(polled));
+                    if (skipDominated(polled.split()) == false) {
+                        list.add(polled.split());
+                    }
+                }
+
+                QueuedSplit remainingHead = pending.peekFirst();
+                if (remainingHead == null) {
+                    headSkipEntry = null;
+                    headSkipCount = 0;
+                } else if (scannedAhead && origHead != null && remainingHead == origHead && closeOnSkip == false) {
+                    if (headSkipEntry == origHead) {
+                        headSkipCount++;
+                    } else {
+                        headSkipEntry = origHead;
+                        headSkipCount = 1;
+                    }
+                } else if (remainingHead != headSkipEntry) {
+                    headSkipEntry = null;
+                    headSkipCount = 0;
+                }
+
+                taken = List.copyOf(list);
+                if (closeOnSkip == false) {
+                    kick = shouldKickLowWaterLocked();
+                }
+            }
+            toWake = delegateToFifo ? null : takeDeferredWaiterToWakeLocked();
+            wakeFailure = failure;
+        }
+        if (delegateToFifo) {
+            return nextSplits(max, false);
+        }
+        try {
+            closeRefunds(refunds);
+        } finally {
+            settleDeferredWaiter(toWake, wakeFailure);
+        }
+        if (closeOnSkip) {
+            close();
+        } else if (kick) {
+            refill(this::taskCancelled);
+        }
+        return taken;
     }
 
     private List<ExternalSplit> nextSplits(int max, boolean registerLocalClaim) {

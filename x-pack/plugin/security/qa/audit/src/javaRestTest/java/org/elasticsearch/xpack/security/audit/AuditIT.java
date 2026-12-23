@@ -310,8 +310,9 @@ public class AuditIT extends ESRestTestCase {
      * Verifies that credentials in a {@code POST /_query/data_source/_test} body are masked in the audit log.
      * The handler implements {@link org.elasticsearch.rest.RestRequestFilter} with the same secret-field mask
      * as the PUT handler, so {@code access_key}, {@code secret_key}, etc. must not appear in the audit event
-     * even when {@code emit_request_body} is enabled. The probe itself will fail (no real S3 at the endpoint),
-     * but the audit event fires at authentication time and is written regardless of the probe outcome.
+     * even when {@code emit_request_body} is enabled. The probe itself may fail or be skipped (a custom endpoint
+     * without an STS endpoint is not probed), but the audit event fires at authentication time and is written regardless
+     * of the probe outcome.
      */
     public void testFilteringOfTestConnectionCredentials() throws Exception {
         final String accessKey = randomAlphaOfLength(20);

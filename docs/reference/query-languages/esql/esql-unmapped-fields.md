@@ -153,7 +153,6 @@ The value is not lost. It remains in `_source`, and the [get API](https://www.el
 `LOAD` and `LOAD_ALL` do not support every command, function, and field type. Notable restrictions include:
 
 - [`PROMQL`](commands/promql.md) is not supported with `LOAD` or `LOAD_ALL`.
-- [`EQL`](commands/eql.md) {applies_to}`serverless: preview` {applies_to}`stack: preview 9.7` is not supported with `LOAD_ALL`.
 - Referencing subfields of [`flattened`](/reference/elasticsearch/mapping-reference/flattened.md) parents is not supported.
 - Partially mapped fields whose type has no implicit conversion from `keyword` (for example `text` or `aggregate_metric_double`) keep their mapped type but are not loaded from `_source` (i.e., they're set as `null` where unmapped). Using explicit cast, e.g., `to_text` allows loading from `_source`. {applies_to}`stack: ga 9.5+`
 

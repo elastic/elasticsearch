@@ -125,7 +125,7 @@ allowed. Each EQL search lists at most five failed shards per cluster, so the li
 ### Unavailable remote clusters
 
 ```{applies_to}
-stack: preview 9.7+
+stack: ga 9.7+
 serverless: unavailable
 ```
 
@@ -289,7 +289,7 @@ Split an event query into two branches with `FORK`:
 :::{include} ../../generated/x-pack-esql/commands/examples/eql.csv-spec/docsFork.md
 :::
 
-{applies_to}`stack: preview 9.7+` {applies_to}`serverless: unavailable` Query a remote cluster by prefixing the leading pattern with the cluster name, here counting up to the 1,000 most recent matches:
+{applies_to}`stack: ga 9.7+` {applies_to}`serverless: unavailable` Query a remote cluster by prefixing the leading pattern with the cluster name, here counting up to the 1,000 most recent matches:
 
 ```esql
 EQL my_remote:logs-endpoint """process where process.name == "regsvr32.exe" """ WITH { "size": 1000 }
@@ -335,7 +335,7 @@ EQL my_remote:logs-endpoint """process where process.name == "regsvr32.exe" """ 
   resolved, which leaves out nested fields. Then a query that names one fails
   with a different error than `_eql/search` returns, and one named with the optional `?` syntax is treated as
   missing instead of failing the query.
-* {applies_to}`stack: preview 9.7+` {applies_to}`serverless: unavailable` **A remote cluster lost before the EQL search resolves its fields can fail the query.** The EQL search resolves
+* {applies_to}`stack: ga 9.7+` {applies_to}`serverless: unavailable` **A remote cluster lost before the EQL search resolves its fields can fail the query.** The EQL search resolves
   the fields of a pattern with a remote cluster again. If a remote cluster became unavailable after {{esql}}
   planned the query, the pattern also targets a cluster that is still available, and the EQL query uses a field
   mapped only on the lost cluster, the query fails with an unknown-column error instead of skipping the cluster

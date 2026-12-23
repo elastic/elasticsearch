@@ -134,7 +134,6 @@ The following query patterns are not currently supported for approximation and f
 ::::{applies-switch}
 :::{applies-item} { "stack": "ga 9.5+", "serverless": "ga" }
 - Queries using the `TS` and `PROMQL` source command
-- Queries using the `EQL` source command {applies_to}`serverless: preview` {applies_to}`stack: preview 9.7`
 - Pipelines containing two or more `STATS` commands
 :::
 :::{applies-item} {"stack": "preview =9.4"}

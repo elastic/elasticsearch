@@ -22,8 +22,7 @@ come before the `LET` directives.
 
 `<query>`
 :   The subquery body: a complete {{esql}} query in parentheses, starting with a
-    `FROM`, `TS`, `ROW`, or [`EQL`](/reference/query-languages/esql/commands/eql.md)
-    {applies_to}`serverless: preview` {applies_to}`stack: preview 9.7` source command.
+    `FROM`, `TS`, or `ROW` source command.
 
 ## Description
 

@@ -47,7 +47,7 @@ when the nested branches can be flattened into one branch point.
 ### How FORK differs
 
 * `FORK` does not include a source command. Every branch receives the same incoming rows and columns.
-* `FROM` subqueries and views each have their own source command (`FROM`, `TS`, `ROW`, or `EQL` {applies_to}`serverless: preview` {applies_to}`stack: preview 9.7`), so branches can read from different sources with different columns.
+* `FROM` subqueries and views each have their own source command (`FROM`, `TS`, or `ROW`), so branches can read from different sources with different columns.
 
 ::::{applies-switch}
 :::{applies-item} { "stack": "ga 9.6+", "serverless": "ga" }

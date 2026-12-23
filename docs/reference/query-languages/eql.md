@@ -22,11 +22,6 @@ Event Query Language (EQL) is a query language for event-based time series data,
 * **EQL has a low learning curve.**<br> [EQL syntax](/reference/query-languages/eql/eql-syntax.md) looks like other common query languages, such as SQL. EQL lets you write and read queries intuitively, which makes for quick, iterative searching.
 * **EQL is designed for security use cases.**<br> While you can use it for any event-based data, we created EQL for threat hunting. EQL not only supports indicator of compromise (IOC) searches but can describe activity that goes beyond IOCs.
 
-::::{tip}
-:applies_to: { "stack": "preview 9.7+", "serverless": "preview" }
-You can also run an EQL query from {{esql}} with the [`EQL` source command](/reference/query-languages/esql/commands/eql.md), and filter, aggregate, and reshape its matches with {{esql}} commands.
-::::
-
 
 ## Required fields [eql-required-fields]
 

@@ -36,6 +36,14 @@ gradlePlugin {
       id = 'elasticsearch.base'
       implementationClass = 'org.elasticsearch.gradle.internal.ElasticsearchBasePlugin'
     }
+    forbiddenDependencies {
+      id = 'elasticsearch.forbidden-dependencies'
+      implementationClass = 'org.elasticsearch.gradle.internal.ForbiddenDependenciesPlugin'
+    }
+    runtimeJdkProvision {
+      id = 'elasticsearch.runtime-jdk-provision'
+      implementationClass = 'org.elasticsearch.gradle.internal.RuntimeJdkProvisionPlugin'
+    }
     build {
       id = 'elasticsearch.build'
       implementationClass = 'org.elasticsearch.gradle.internal.BuildPlugin'

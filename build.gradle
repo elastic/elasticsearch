@@ -45,7 +45,6 @@ plugins {
   id 'elasticsearch.build-scan'
   id 'elasticsearch.runtime-jdk-provision'
   id 'elasticsearch.ide'
-  id 'elasticsearch.forbidden-dependencies'
   id 'elasticsearch.local-distribution'
   id 'elasticsearch.fips'
   id 'elasticsearch.internal-testclusters'

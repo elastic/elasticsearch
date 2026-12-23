@@ -16,6 +16,7 @@ import org.elasticsearch.index.codec.tsdb.pipeline.StageId;
 import org.elasticsearch.index.codec.tsdb.pipeline.StageSpec;
 import org.elasticsearch.index.codec.tsdb.pipeline.numeric.stages.AlpDoubleTransformStage;
 import org.elasticsearch.index.codec.tsdb.pipeline.numeric.stages.BitPackCodecStage;
+import org.elasticsearch.index.codec.tsdb.pipeline.numeric.stages.ByteAlignedZstdCodecStage;
 import org.elasticsearch.index.codec.tsdb.pipeline.numeric.stages.DeltaCodecStage;
 import org.elasticsearch.index.codec.tsdb.pipeline.numeric.stages.GcdCodecStage;
 import org.elasticsearch.index.codec.tsdb.pipeline.numeric.stages.OffsetCodecStage;
@@ -64,6 +65,7 @@ public final class StageFactory {
     static PayloadCodecStage newPayloadStage(final StageSpec spec, int blockSize) {
         return switch (spec) {
             case StageSpec.BitPackPayload ignored -> new BitPackCodecStage(new DocValuesForUtil(blockSize));
+            case StageSpec.ByteAlignedZstdPayload zstd -> new ByteAlignedZstdCodecStage(blockSize, zstd.level());
             default -> throw new IllegalArgumentException("Not a payload stage: " + spec);
         };
     }
@@ -85,6 +87,7 @@ public final class StageFactory {
             case SPLIT_DELTA_STAGE -> new StageSpec.SplitDeltaStage(StageSpec.SplitDeltaStage.MAX_K_MAX);
             case ALP_DOUBLE_STAGE -> new StageSpec.AlpDoubleStage();
             case BITPACK_PAYLOAD -> new StageSpec.BitPackPayload();
+            case BYTE_ALIGNED_ZSTD_PAYLOAD -> new StageSpec.ByteAlignedZstdPayload(StageSpec.ByteAlignedZstdPayload.DEFAULT_LEVEL);
         };
     }
 }

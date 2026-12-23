@@ -592,8 +592,8 @@ public class LogicalPlanOptimizerSubqueryJoinGoldenTests extends GoldenTestCase 
     }
 
     /**
-     * The other filter turns the join into an {@code INNER} join and moves into the subquery, but the search stays above the join:
-     * inside the subquery, it could become a Lucene query on the field instead of a search of the converted values.
+     * Even when the join drops unmatched rows, the runtime search belongs to the main query: moving it into the subquery would
+     * lose its contribution to the main query's {@code _score}.
      */
     public void testFullTextFunctionOnConvertedSubqueryColumnStaysAboveInnerJoin() {
         runGoldenTest("""

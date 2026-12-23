@@ -243,18 +243,6 @@ public class HashJoin extends Join implements SubPlanJoin, SortPreserving {
         };
     }
 
-    /**
-     * How the errors of this join's checks name it, or {@code null} for a PromQL vector match, whose command checks it. Both ES|QL
-     * kinds name it the same way: the optimizer turns a {@code LEFT OUTER JOIN} into an inner join when a filter drops the rows
-     * without a match, so the kind isn't always the command the query wrote.
-     */
-    private String nameInErrors() {
-        return switch (kind) {
-            case PROMQL_ONE_TO_ONE, PROMQL_MANY_TO_ONE -> null;
-            case ESQL_LEFT_OUTER_JOIN, ESQL_INNER_JOIN -> "JOIN on a subquery";
-        };
-    }
-
     @Override
     public boolean expressionsResolved() {
         return true;
@@ -324,17 +312,18 @@ public class HashJoin extends Join implements SubPlanJoin, SortPreserving {
     @Override
     public void postOptimizationVerification(Failures failures) {
         super.postOptimizationVerification(failures);
-        String name = nameInErrors();
-        if (name == null) {
+        if (buildSideIsSeparateQuery() == false) {
+            // PromQL checks its own vector matches.
             return;
         }
         for (Attribute field : addedFields) {
             if (SUPPORTED_PAYLOAD_TYPES.contains(field.dataType()) == false) {
+                // The optimizer can turn a LEFT OUTER JOIN into an inner join, so name the command from its source, not its kind.
                 failures.add(
                     fail(
                         field,
-                        "{} cannot return column [{}] of type [{}]; remove it from the subquery with KEEP or DROP",
-                        name,
+                        "[{}] cannot return column [{}] of type [{}]; remove it from the subquery with KEEP or DROP",
+                        sourceText(),
                         field.name(),
                         field.dataType()
                     )

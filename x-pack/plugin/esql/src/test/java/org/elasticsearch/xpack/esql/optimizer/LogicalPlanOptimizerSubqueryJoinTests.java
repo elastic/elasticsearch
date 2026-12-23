@@ -32,7 +32,7 @@ import static org.hamcrest.Matchers.equalTo;
 public class LogicalPlanOptimizerSubqueryJoinTests extends AbstractLogicalPlanOptimizerTests {
 
     private static final String PAYLOAD_TYPE_ERROR =
-        "JOIN on a subquery cannot return column [m] of type [AGGREGATE_METRIC_DOUBLE]; remove it from the subquery with KEEP or DROP";
+        "cannot return column [m] of type [AGGREGATE_METRIC_DOUBLE]; remove it from the subquery with KEEP or DROP";
 
     public LogicalPlanOptimizerSubqueryJoinTests(VersionMode versionMode) {
         super(versionMode);
@@ -55,6 +55,10 @@ public class LogicalPlanOptimizerSubqueryJoinTests extends AbstractLogicalPlanOp
             | LEFT OUTER JOIN (ROW language_code = 1, m = TO_AGGREGATE_METRIC_DOUBLE(1)) ON language_code
             """;
         VerificationException e = expectThrows(VerificationException.class, () -> optimizedJoinPlan(query));
+        assertThat(
+            e.getMessage(),
+            containsString("[LEFT OUTER JOIN (ROW language_code = 1, m = TO_AGGREGATE_METRIC_DOUBLE(1)) ON language_code]")
+        );
         assertThat(e.getMessage(), containsString(PAYLOAD_TYPE_ERROR));
     }
 
@@ -69,6 +73,10 @@ public class LogicalPlanOptimizerSubqueryJoinTests extends AbstractLogicalPlanOp
             | WHERE n == "x"
             """;
         VerificationException e = expectThrows(VerificationException.class, () -> optimizedJoinPlan(query));
+        assertThat(
+            e.getMessage(),
+            containsString("[LEFT OUTER JOIN (ROW language_code = 1, m = TO_AGGREGATE_METRIC_DOUBLE(1), n = \"x\") ON language_code]")
+        );
         assertThat(e.getMessage(), containsString(PAYLOAD_TYPE_ERROR));
     }
 

@@ -16,7 +16,6 @@ import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
-import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.util.CollectionUtils;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.FullTextFunction;
@@ -45,9 +44,7 @@ import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 import org.elasticsearch.xpack.esql.rule.ParameterizedRule;
 
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.function.Function;
 import java.util.function.Predicate;
 
@@ -361,8 +358,8 @@ public final class PushDownAndCombineFilters extends OptimizerRules.Parameterize
      * {@code LOOKUP JOIN}, none is copied into the subquery: a copy would drop the subquery rows that the filter rejects, and the left
      * rows that matched them would then have {@code null} in the subquery columns and pass the filter.
      * <p>
-     * Full-text functions stay above the join. They only reach a subquery column through a conversion that searches the converted
-     * values row by row, which inside the subquery could become a Lucene query on the original field.
+     * Full-text functions stay above the join. Even a search that runs row by row on both sides of the join contributes to the
+     * main query's {@code _score} only above the join. The subquery scores its own rows independently.
      */
     private static SubqueryJoin pushIntoSubquery(SubqueryJoin join, List<Expression> rightFilters, FoldContext foldCtx) {
         List<Expression> pushable = rightFilters.stream().filter(f -> keptAboveSubqueryJoin(f) == false).toList();
@@ -394,11 +391,16 @@ public final class PushDownAndCombineFilters extends OptimizerRules.Parameterize
      * reads the subquery's own attributes, so that a filter on a field can still be pushed down to Lucene.
      */
     private static List<Expression> rebindToOutput(List<Expression> filters, List<Attribute> output) {
-        Map<NameId, Attribute> byId = new HashMap<>();
-        for (Attribute attribute : output) {
-            byId.put(attribute.id(), attribute);
-        }
-        return filters.stream().map(f -> f.transformUp(Attribute.class, a -> byId.getOrDefault(a.id(), a))).toList();
+        AttributeMap<Attribute> byId = AttributeMap.mapAll(output, Function.identity());
+        return filters.stream().map(filter -> filter.transformUp(Attribute.class, attribute -> {
+            Attribute rebound = byId.get(attribute);
+            if (rebound == null) {
+                // A nested predicate's element fields are local to its body, not references to the subquery's output.
+                assert filter.references().contains(attribute) == false : "missing [" + attribute + "] in subquery output " + output;
+                return attribute;
+            }
+            return rebound;
+        })).toList();
     }
 
     /**

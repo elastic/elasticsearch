@@ -161,6 +161,60 @@
   - match: { hits.total.value: 2 }
   - match: { hits.total.relation: "eq" }
 
+  # Or stored in a binary field, and read back with a lookup.
+  - do:
+      indices.create:
+        index: test_roaring_bitmap_aggregation_sets
+        body:
+          mappings:
+            properties:
+              members:
+                type: binary
+
+  - do:
+      index:
+        index: test_roaring_bitmap_aggregation_sets
+        id: odd
+        refresh: true
+        body:
+          members: $bitmap
+
+  - do:
+      search:
+        index: test_roaring_bitmap_aggregation_filtered
+        body:
+          query:
+            bitmap_terms:
+              field: id
+              lookup: { index: test_roaring_bitmap_aggregation_sets, id: odd, path: members }
+
+  - match: { hits.total.value: 2 }
+  - set: { hits.hits.0._id: doc_id }
+
+  # validate query and explain resolve the lookup too
+  - do:
+      indices.validate_query:
+        index: test_roaring_bitmap_aggregation_filtered
+        body:
+          query:
+            bitmap_terms:
+              field: id
+              lookup: { index: test_roaring_bitmap_aggregation_sets, id: odd, path: members }
+
+  - is_true: valid
+
+  - do:
+      explain:
+        index: test_roaring_bitmap_aggregation_filtered
+        id: $doc_id
+        body:
+          query:
+            bitmap_terms:
+              field: id
+              lookup: { index: test_roaring_bitmap_aggregation_sets, id: odd, path: members }
+
+  - is_true: matched
+
 ---
 "roaring_bitmap aggregation on a long field only sees documents matching a filter":
   - requires:

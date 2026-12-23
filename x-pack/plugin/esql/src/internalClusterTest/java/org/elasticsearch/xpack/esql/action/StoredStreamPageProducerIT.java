@@ -30,7 +30,6 @@ import org.elasticsearch.common.util.PageCacheRecycler;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BlockFactoryProvider;
 import org.elasticsearch.compute.data.Page;
-import org.elasticsearch.compute.operator.StreamFooter;
 import org.elasticsearch.core.CheckedFunction;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
@@ -1104,7 +1103,7 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
     private void deleteStream(String label) {
         Client store = EsqlStreamResultsIndexDescriptor.createSystemIndexClient(client(), ProjectId.DEFAULT);
         PlainActionFuture<Boolean> deleted = new PlainActionFuture<>();
-        new SystemIndexStreamDeleter(store).delete(StreamQueryTestUtils.readStreamMetadata(client(), id(label)), false, deleted);
+        new SystemIndexStreamDeleter(store).delete(id(label), false, deleted);
         assertTrue("the stream was deleted", safeGet(deleted));
         // awaitStored() expects the metadata of every stream it knows
         writers.removeIf(writer -> writer.id.equals(id(label)));
@@ -1119,7 +1118,7 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
         final CancellableTask task = new CancellableTask(1, "test", "test", "read of a stored stream", TaskId.EMPTY_TASK_ID, Map.of());
         /** How the action completed, each time it did: the failure, or the response of a success. */
         final List<Object> completions = Collections.synchronizedList(new ArrayList<>());
-        final AtomicReference<Throwable> error = new AtomicReference<>();
+        final AtomicReference<Exception> error = new AtomicReference<>();
         final AtomicInteger rows = new AtomicInteger();
         final AtomicInteger reads = new AtomicInteger();
         final AtomicReference<Runnable> heldRead = new AtomicReference<>();
@@ -1167,9 +1166,8 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
                     }
                 }
             };
-            GetStreamResultRequest request = new GetStreamResultRequest(streamId, 0, NO_LIMIT, NO_LIMIT, TimeValue.ZERO).withStreamListener(
-                this
-            );
+            GetStreamResultRequest request = new GetStreamResultRequest(streamId, 0, NO_LIMIT, NO_LIMIT, TimeValue.ZERO, null)
+                .withStreamListener(this);
             new StoredStreamPageProducer(
                 task,
                 request,
@@ -1200,9 +1198,9 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
         }
 
         @Override
-        public void onError(@Nullable StreamFooter footer, Throwable throwable) {
+        public void onError(@Nullable StreamFooter footer, Exception e) {
             this.footer = footer;
-            error.set(throwable);
+            error.set(e);
         }
 
         @Override

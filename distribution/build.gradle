@@ -9,7 +9,7 @@
 
 
 import org.elasticsearch.gradle.VersionProperties
-import org.elasticsearch.gradle.internal.ConcatFilesTask
+import org.elasticsearch.gradle.internal.DependenciesReportTask
 import org.elasticsearch.gradle.internal.NoticeTask
 import org.elasticsearch.gradle.internal.distribution.BundledJdkPlatforms
 import org.elasticsearch.gradle.internal.test.ClusterFeaturesMetadataPlugin
@@ -40,17 +40,17 @@ dependencies {
  *****************************************************************************/
 
 // The elasticsearch.dependencies-report plugin registers the task and wires the dependency info files of all projects
-tasks.named("generateDependenciesReport", ConcatFilesTask) {
-  target = new File(
+tasks.named("generateDependenciesReport", DependenciesReportTask) {
+  target = layout.file(
     providers.systemProperty('csv')
-      .orElse("${project.buildDir}/reports/dependencies/es-dependencies.csv")
-      .get()
+      .orElse(layout.buildDirectory.file("reports/dependencies/es-dependencies.csv").map { it.asFile.path })
+      .map { new File(it) }
   )
   // explicitly add our dependency on the JDK
   String jdkVersion = VersionProperties.versions.get('bundled_jdk').split('@')[0]
   String jdkMajorVersion = jdkVersion.split('[+.]')[0]
   String sourceUrl = "https://github.com/openjdk/jdk${jdkMajorVersion}u/archive/refs/tags/jdk-${jdkVersion}.tar.gz"
-  additionalLines << "OpenJDK,${jdkVersion},https://openjdk.java.net/,GPL-2.0-with-classpath-exception,${sourceUrl}".toString()
+  additionalLines.add("OpenJDK,${jdkVersion},https://openjdk.java.net/,GPL-2.0-with-classpath-exception,${sourceUrl}".toString())
 
   // Explicitly add the dependency on the RHEL UBI Docker base image
   String[] rhelUbiFields = [
@@ -60,9 +60,9 @@ tasks.named("generateDependenciesReport", ConcatFilesTask) {
     'Custom;https://www.redhat.com/licenses/EULA_Red_Hat_Universal_Base_Image_English_20190422.pdf',
     'https://oss-dependencies.elastic.co/red-hat-universal-base-image-minimal/9/ubi-minimal-9-source.tar.gz'
   ]
-  additionalLines << rhelUbiFields.join(',')
+  additionalLines.add(rhelUbiFields.join(','))
   doLast {
-    if(target.text.readLines().size() < 100) {
+    if(target.get().asFile.text.readLines().size() < 100) {
       throw new GradleException("Suspiciously low number of dependencies. Double check.")
     }
   }

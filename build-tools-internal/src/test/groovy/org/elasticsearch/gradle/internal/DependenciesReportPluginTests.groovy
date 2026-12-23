@@ -35,13 +35,13 @@ class DependenciesReportPluginTests extends AbstractProjectBuilderPluginSpec {
         applyPluginUnderTest(project)
 
         then:
-        project.tasks.findByName("generateDependenciesReport") instanceof ConcatFilesTask
+        project.tasks.findByName("generateDependenciesReport") instanceof DependenciesReportTask
         project.configurations.dependencyInfos.dependencies.withType(ProjectDependency)*.path.sort() == [":a", ":b:c"]
     }
 
     def "only no-dependency-info failures are expected skips"() {
         expect:
-        DependenciesReportPlugin.isExpectedSkip(message) == expected
+        DependenciesReportTask.isExpectedSkip(message) == expected
 
         where:
         message                                                                  | expected

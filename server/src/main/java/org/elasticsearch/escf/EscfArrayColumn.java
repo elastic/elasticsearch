@@ -413,6 +413,8 @@ final class EscfArrayColumn extends EscfColumn {
         int elemFrom = intAt(rowOffsets, 0);
         int elemTo = intAt(rowOffsets, docCount);
         // Slice the child to the element range referenced by this window, then materialize it.
+        // TODO: remove once sliceInternal slices the child too, so that it holds only the elements of this window: part 9 of
+        // https://github.com/elastic/elasticsearch/issues/170160
         EscfColumnCursor elements = child.cursor();
         elements.advanceTo(elemFrom);
         EscfColumnCursor start = elements.copy();

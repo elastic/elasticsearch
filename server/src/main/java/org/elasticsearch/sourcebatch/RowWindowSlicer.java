@@ -34,9 +34,9 @@ public abstract class RowWindowSlicer<T> implements Slicer<T> {
     public final T slice(int count) {
         final int from = at;
         at = Slicer.end(at, count, rowCount);
-        return window(from, count);
+        return doSlice(from, count);
     }
 
     /** The view over the {@code count} rows from row {@code from} of the source, which are in its bounds. */
-    protected abstract T window(int from, int count);
+    protected abstract T doSlice(int from, int count);
 }

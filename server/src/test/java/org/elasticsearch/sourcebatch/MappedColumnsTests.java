@@ -541,7 +541,7 @@ public class MappedColumnsTests extends ESTestCase {
         public Slicer<TermColumn> slicer() {
             return new RowWindowSlicer<>(count) {
                 @Override
-                protected TermColumn window(int sliceFrom, int sliceCount) {
+                protected TermColumn doSlice(int sliceFrom, int sliceCount) {
                     final FixedBitSet sliceFilter = EscfColumn.windowValidity(filter, sliceFrom, sliceCount);
                     return new TermColumn(terms, from + sliceFrom, sliceCount, sliceFilter);
                 }
@@ -599,7 +599,7 @@ public class MappedColumnsTests extends ESTestCase {
         public Slicer<FloatVectorColumn> slicer() {
             return new RowWindowSlicer<>(count) {
                 @Override
-                protected FloatVectorColumn window(int sliceFrom, int sliceCount) {
+                protected FloatVectorColumn doSlice(int sliceFrom, int sliceCount) {
                     final FixedBitSet sliceFilter = EscfColumn.windowValidity(filter, sliceFrom, sliceCount);
                     return new FloatVectorColumn(vectors, from + sliceFrom, sliceCount, sliceFilter);
                 }

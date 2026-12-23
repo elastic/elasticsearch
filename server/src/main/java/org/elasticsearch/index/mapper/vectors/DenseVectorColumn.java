@@ -126,7 +126,7 @@ final class DenseVectorColumn<T> extends VectorColumn<T> implements LuceneColumn
     public Slicer<DenseVectorColumn<T>> slicer() {
         return new RowWindowSlicer<>(count) {
             @Override
-            protected DenseVectorColumn<T> window(int sliceFrom, int sliceCount) {
+            protected DenseVectorColumn<T> doSlice(int sliceFrom, int sliceCount) {
                 return new DenseVectorColumn<>(
                     name(),
                     luceneFieldType,

@@ -412,7 +412,7 @@ public class TsidExtractingIdFieldMapper extends IdFieldMapper {
      * handled by the companion {@code binaryDvOnlyColumn}. In the row-oriented fallback path, this column
      * emits a full {@link SyntheticIdField} (which covers both binary DV and the empty-token inverted index).
      */
-    private static final class SyntheticIdTokenStreamColumn extends TokenStreamColumn implements LuceneColumn {
+    static final class SyntheticIdTokenStreamColumn extends TokenStreamColumn implements LuceneColumn {
 
         private final BytesRef[] uids;
         private final int from;
@@ -441,7 +441,7 @@ public class TsidExtractingIdFieldMapper extends IdFieldMapper {
         public Slicer<SyntheticIdTokenStreamColumn> slicer() {
             return new RowWindowSlicer<>(count) {
                 @Override
-                protected SyntheticIdTokenStreamColumn window(int sliceFrom, int sliceCount) {
+                protected SyntheticIdTokenStreamColumn doSlice(int sliceFrom, int sliceCount) {
                     return new SyntheticIdTokenStreamColumn(
                         uids,
                         from + sliceFrom,

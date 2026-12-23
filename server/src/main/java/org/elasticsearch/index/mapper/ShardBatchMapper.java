@@ -57,7 +57,7 @@ import java.util.function.IntPredicate;
  *     outside the v1 support matrix — runtime fields, index-time scripts, dynamic mapping,
  *     unsupported mapper types, etc. — causes the method to return {@code null}, at which point
  *     {@link ShardBatchIndexer} falls back to the sequential path.</li>
- *     <li>{@link #mapColumnBatch(BulkItemRequest[], SourceBatch, BatchMappingShardContext, int, int, BatchMapperResolution,
+ *     <li>{@link #mapColumnBatch(BulkItemRequest[], SourceBatch, BatchMappingShardContext, int, BatchMapperResolution,
  *     Engine.Operation.Origin, Recycler, DocumentParsingProvider)} runs per chunk. It meters the chunk under the provider's
  *     metering model, then invokes each mapper once for the whole chunk — attaching one Lucene column per batch-wide value
  *     (id, source, engine-assigned seq-no/version, ...) via {@link BatchMappingContext}, and assembles {@link Engine.Index}
@@ -697,21 +697,19 @@ public final class ShardBatchMapper {
      * fallback signal — same contract as {@link #resolveMappers}) if mapping hits an unexpected
      * exception.
      *
-     * @param chunkSource the rows of the chunk, already cut from the source batch: those of items {@code [chunkStart, chunkEnd)}
+     * @param chunkSource the rows of the chunk, already cut from the source batch
+     * @param chunkStart  the index in {@code items} of the item of the chunk's first row; the items of the other rows follow it
      */
     public static EngineBatch mapColumnBatch(
         BulkItemRequest[] items,
         SourceBatch chunkSource,
         BatchMappingShardContext shard,
         int chunkStart,
-        int chunkEnd,
         BatchMapperResolution resolution,
         Engine.Operation.Origin origin,
         Recycler<BytesRef> recycler,
         DocumentParsingProvider documentParsingProvider
     ) {
-        assert chunkSource.docCount() == chunkEnd - chunkStart
-            : "chunk has [" + chunkSource.docCount() + "] rows for items [" + chunkStart + ", " + chunkEnd + ")";
         final MappingLookup mappingLookup = shard.mapperService().mappingLookup();
 
         final long[] normalizedSizes;
@@ -724,7 +722,7 @@ public final class ShardBatchMapper {
         final IndexOperationBatch indexBatch = IndexOperationBatch.initFromBulk(
             items,
             chunkStart,
-            chunkEnd,
+            chunkStart + chunkSource.docCount(),
             chunkSource,
             shard.indexSettings().getMode(),
             origin,

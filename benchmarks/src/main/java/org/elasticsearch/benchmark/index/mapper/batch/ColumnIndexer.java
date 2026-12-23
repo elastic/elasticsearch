@@ -121,8 +121,8 @@ public final class ColumnIndexer {
             int size = request.size();
             Slicer<SourceBatch> chunks = request.batch().slicer();
             for (int chunkStart = 0; chunkStart < size; chunkStart += ShardBatchIndexer.BATCH_CHUNK_SIZE) {
-                int chunkEnd = Math.min(chunkStart + ShardBatchIndexer.BATCH_CHUNK_SIZE, size);
-                docs += indexChunk(writer, stamper, request, chunks.slice(chunkEnd - chunkStart), chunkStart, chunkEnd, resolution);
+                int chunkSize = Math.min(ShardBatchIndexer.BATCH_CHUNK_SIZE, size - chunkStart);
+                docs += indexChunk(writer, stamper, request, chunks.slice(chunkSize), chunkStart, resolution);
             }
         }
         return docs;
@@ -134,16 +134,15 @@ public final class ColumnIndexer {
         RequestBatch request,
         SourceBatch chunk,
         int chunkStart,
-        int chunkEnd,
         BatchMapperResolution resolution
     ) throws IOException {
+        int n = chunk.docCount();
         try (
             EngineBatch engineBatch = ShardBatchMapper.mapColumnBatch(
                 request.items(),
                 chunk,
                 ctx,
                 chunkStart,
-                chunkEnd,
                 resolution,
                 Engine.Operation.Origin.PRIMARY,
                 recycler,
@@ -152,11 +151,15 @@ public final class ColumnIndexer {
         ) {
             if (engineBatch == null) {
                 throw new IllegalStateException(
-                    "mapColumnBatch fell back on request at offset [" + request.offset() + "] chunk [" + chunkStart + ", " + chunkEnd + ")"
+                    "mapColumnBatch fell back on request at offset ["
+                        + request.offset()
+                        + "] chunk ["
+                        + chunkStart
+                        + ", "
+                        + (chunkStart + n)
+                        + ")"
                 );
             }
-            int n = chunkEnd - chunkStart;
-            // The engine cuts every sub-batch off the mapped columns, even one that covers the whole chunk.
             MappedColumns slice = engineBatch.columns().slicer().slice(n);
             slice.fillPrimaryTerm(stamper.primaryTerm());
             for (int i = 0; i < n; i++) {
@@ -186,14 +189,13 @@ public final class ColumnIndexer {
         BatchMapperResolution resolution,
         Recycler<BytesRef> recycler
     ) {
-        int chunkEnd = Math.min(ShardBatchIndexer.BATCH_CHUNK_SIZE, request.size());
+        int chunkSize = Math.min(ShardBatchIndexer.BATCH_CHUNK_SIZE, request.size());
         try (
             EngineBatch engineBatch = ShardBatchMapper.mapColumnBatch(
                 request.items(),
-                request.batch().slicer().slice(chunkEnd),
+                request.batch().slicer().slice(chunkSize),
                 ctx,
                 0,
-                chunkEnd,
                 resolution,
                 Engine.Operation.Origin.PRIMARY,
                 recycler,

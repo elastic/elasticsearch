@@ -324,7 +324,6 @@ public class ShardBatchMapperMeteringTests extends IndexShardTestCase {
             batch,
             shard,
             0,
-            items.length,
             resolution,
             Engine.Operation.Origin.PRIMARY,
             BytesRefRecycler.NON_RECYCLING_INSTANCE,

@@ -291,7 +291,7 @@ public final class MappedColumns {
         assert hasChildren() == false : "a column batch has no blocks, a window with nested children is written through the block cursor";
         if (filter == null) {
             final List<Column> luceneColumns = columns.stream().map(LuceneColumn::toLuceneColumn).toList();
-            return new SliceableColumnBatch(luceneColumns, count);
+            return new LuceneColumnBatch(luceneColumns, count);
         }
         final int[] compactedDocIds = new int[count];
         int numDocs = 0;
@@ -302,7 +302,7 @@ public final class MappedColumns {
         for (LuceneColumn column : columns) {
             luceneColumns.add(column.toLuceneColumn(compactedDocIds));
         }
-        return new SliceableColumnBatch(luceneColumns, numDocs);
+        return new LuceneColumnBatch(luceneColumns, numDocs);
     }
 
     /**
@@ -430,12 +430,12 @@ public final class MappedColumns {
         }
     }
 
-    private static final class SliceableColumnBatch extends ColumnBatch {
+    private static final class LuceneColumnBatch extends ColumnBatch {
 
         private final List<Column> columns;
         private final int numDocs;
 
-        SliceableColumnBatch(List<Column> columns, int numDocs) {
+        LuceneColumnBatch(List<Column> columns, int numDocs) {
             this.columns = columns;
             this.numDocs = numDocs;
         }
@@ -529,7 +529,7 @@ public final class MappedColumns {
         public Slicer<WindowedBinaryColumn> slicer() {
             return new RowWindowSlicer<>(count) {
                 @Override
-                protected WindowedBinaryColumn window(int sliceFrom, int sliceCount) {
+                protected WindowedBinaryColumn doSlice(int sliceFrom, int sliceCount) {
                     return new WindowedBinaryColumn(
                         values,
                         name(),

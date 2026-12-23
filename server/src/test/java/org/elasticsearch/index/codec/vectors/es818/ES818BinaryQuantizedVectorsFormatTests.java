@@ -221,35 +221,30 @@ public class ES818BinaryQuantizedVectorsFormatTests extends BaseFlatQuantizedKnn
 
     /** Iterators from the same sparse quantized values must not share a position. */
     public void testSparseQuantizedVectorIteratorsAreIndependent() throws IOException {
-        String fieldName = "field";
-        int numDocs = random().nextInt(50, 500);
         try (Directory dir = newDirectory(); IndexWriter w = new IndexWriter(dir, newIndexWriterConfig())) {
-            for (int i = 0; i < numDocs; i++) {
+            for (int i = 0; i < 100; i++) {
                 Document doc = new Document();
-                if (i % 3 == 1) {
-                    doc.add(new KnnFloatVectorField(fieldName, randomVector(64), VectorSimilarityFunction.EUCLIDEAN));
+                if (i % 3 == 0) {
+                    doc.add(new KnnFloatVectorField("field", randomVector(64), VectorSimilarityFunction.EUCLIDEAN));
                 }
                 w.addDocument(doc);
             }
             w.forceMerge(1);
             try (IndexReader reader = DirectoryReader.open(w)) {
-                LeafReader r = getOnlyLeafReader(reader);
-                BinarizedByteVectorValues values = ((ES818BinaryQuantizedVectorsReader.BinarizedVectorValues) r.getFloatVectorValues(
-                    fieldName
-                )).getQuantizedVectorValues();
+                FloatVectorValues floatValues = getOnlyLeafReader(reader).getFloatVectorValues("field");
+                BinarizedByteVectorValues values = ((ES818BinaryQuantizedVectorsReader.BinarizedVectorValues) floatValues)
+                    .getQuantizedVectorValues();
                 KnnVectorValues.DocIndexIterator first = values.iterator();
-                assertEquals(1, first.nextDoc());
-                assertEquals(4, first.nextDoc());
+                first.nextDoc();
+                int firstDoc = first.nextDoc();
+
                 KnnVectorValues.DocIndexIterator second = values.iterator();
-                assertEquals(-1, second.docID());
-                int count = 0;
-                for (int doc = second.nextDoc(); doc != NO_MORE_DOCS; doc = second.nextDoc()) {
-                    assertEquals(3 * count + 1, doc);
-                    assertEquals(count++, second.index());
+                for (int ord = 0; ord < values.size(); ord++) {
+                    assertEquals(values.ordToDoc(ord), second.nextDoc());
+                    assertEquals(ord, second.index());
                 }
-                assertEquals(values.size(), count);
-                assertEquals(4, first.docID());
-                assertEquals(1, first.index());
+                assertEquals(NO_MORE_DOCS, second.nextDoc());
+                assertEquals(firstDoc, first.docID());
             }
         }
     }

@@ -1,6 +1,6 @@
 * [`CHANGE_POINT`](/reference/query-languages/esql/commands/change-point.md) {applies_to}`serverless: ga` {applies_to}`stack: preview 9.1` {applies_to}`stack: ga 9.2`
 * [`COMPLETION`](/reference/query-languages/esql/commands/completion.md) {applies_to}`serverless: ga` {applies_to}`stack: preview 9.1` {applies_to}`stack: ga 9.3`
-* [`DECISION`](/reference/query-languages/esql/commands/decision.md) {applies_to}`serverless: preview` {applies_to}`stack: preview 9.7+`
+* [`DECISION`](/reference/query-languages/esql/commands/decision.md) {applies_to}`serverless: unavailable` {applies_to}`stack: preview 9.7+`
 * [`DEDUP`](/reference/query-languages/esql/commands/dedup.md) {applies_to}`serverless: ga` {applies_to}`stack: preview 9.6` {applies_to}`stack: ga 9.7`
 * [`DENSE_VECTOR`](/reference/query-languages/esql/commands/dense-vector.md) {applies_to}`serverless: preview` {applies_to}`stack: preview 9.6`
 * [`DESCRIBE`](/reference/query-languages/esql/commands/describe.md) {applies_to}`serverless: ga` {applies_to}`stack: ga 9.7`

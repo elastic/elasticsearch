@@ -1,6 +1,6 @@
 ---
 applies_to:
-  serverless: preview
+  serverless: unavailable
   stack: preview 9.7+
 navigation_title: "DECISION"
 ---

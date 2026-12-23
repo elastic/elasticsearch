@@ -96,6 +96,46 @@ public interface StorageProvider extends Closeable {
     }
 
     /**
+     * Whether this provider implements {@link #listObjectsRangePage}. Returns {@code false} by
+     * default; providers supporting key-range listing override this to {@code true}.
+     */
+    default boolean supportsKeyRangeListing() {
+        return false;
+    }
+
+    /**
+     * Lists one page of objects under {@code dir} matching {@code namePrefix} strictly after
+     * {@code startAfter} (exclusive, UTF-8 byte order via {@link Utf8KeyOrder}) and at most
+     * {@code endInclusive} (inclusive, nullable = unbounded), up to {@code maxKeys} entries
+     * ({@code <= 0} uses provider default). When {@code recursive} is {@code false}, providers that
+     * distinguish subdirectories omit nested entries, matching {@link #listObjectsPage}. Returns
+     * {@code null} if unsupported.
+     *
+     * <p>{@code startAfter} and {@code endInclusive} are full bucket-relative object keys (including
+     * {@code dir} and {@code namePrefix}). When {@code endInclusive} is non-null and less than or
+     * equal to {@code startAfter} in UTF-8 byte order, implementations return an empty page with a
+     * {@code null} continuation token without issuing a remote list request.
+     *
+     * <p>A returned continuation token is valid ONLY for the identical
+     * {@code (dir, namePrefix, recursive, startAfter, endInclusive)} tuple and must NEVER enter
+     * {@code PrefixListingEntry} chains.
+     *
+     * @throws KeyRangeUnsupportedException if the remote store ignores {@code startAfter} or rejects it
+     */
+    @Nullable
+    default ListingPage listObjectsRangePage(
+        StoragePath dir,
+        String namePrefix,
+        boolean recursive,
+        String startAfter,
+        @Nullable String endInclusive,
+        int maxKeys,
+        @Nullable String token
+    ) throws IOException {
+        return null;
+    }
+
+    /**
      * Lists the immediate children of a directory-like prefix, distinguishing subdirectories from
      * objects — for blob storage, a delimiter listing whose common prefixes are the subdirectories.
      * This lets a partition-aware caller skip whole subtrees; see {@link StorageChildren}.

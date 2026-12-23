@@ -8,6 +8,7 @@
 package org.elasticsearch.compute.operator.topn;
 
 import org.apache.lucene.util.Accountable;
+import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.PriorityQueue;
 import org.apache.lucene.util.RamUsageEstimator;
 import org.elasticsearch.common.breaker.CircuitBreaker;
@@ -62,6 +63,23 @@ class TopNQueue extends PriorityQueue<TopNRow> implements Accountable, Releasabl
             return evicted;
         }
         return row;
+    }
+
+    /**
+     * Appends key views for all surviving rows not yet marked {@link TopNRow#contributed} and
+     * marks them contributed. Bounds each {@link SharedGlobalTopK#mergeKeys} call to at most
+     * {@link #topCount} entries.
+     */
+    void collectUncontributedKeys(List<BytesRef> target) {
+        Object[] heap = getHeapArray();
+        int count = size();
+        for (int i = 1; i <= count; i++) {
+            TopNRow row = (TopNRow) heap[i];
+            if (row.contributed == false) {
+                row.contributed = true;
+                target.add(row.keys.bytesRefView());
+            }
+        }
     }
 
     /**

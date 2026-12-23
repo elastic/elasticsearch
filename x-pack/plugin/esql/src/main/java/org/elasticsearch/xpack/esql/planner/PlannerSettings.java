@@ -344,6 +344,17 @@ public class PlannerSettings {
         Setting.Property.Dynamic
     );
 
+    /**
+     * Enables cross-driver {@code SharedGlobalTopK} merging for generic TopN operators. When
+     * {@code false}, per-driver {@code SharedMinCompetitive} publishing and pruning remain active.
+     */
+    public static final Setting<Boolean> MIN_COMPETITIVE_GLOBAL_MERGE_ENABLED = Setting.boolSetting(
+        "esql.min_competitive.global_merge.enabled",
+        true,
+        Setting.Property.NodeScope,
+        Setting.Property.Dynamic
+    );
+
     public static final Setting<Integer> MIN_COMPETITIVE_GLOBAL_MERGE_BATCH_PAGES = Setting.intSetting(
         "esql.min_competitive.global_merge.batch_pages",
         1,
@@ -432,6 +443,7 @@ public class PlannerSettings {
             PARALLEL_OPERATOR_MAX_WORKERS,
             IN_SUBQUERY_HASH_JOIN_THRESHOLD,
             MIN_COMPETITIVE_TIMESTAMP_OPTIMIZATION_ENABLED,
+            MIN_COMPETITIVE_GLOBAL_MERGE_ENABLED,
             MIN_COMPETITIVE_GLOBAL_MERGE_BATCH_PAGES,
             MIN_COMPETITIVE_GLOBAL_MERGE_MAX_PENDING_KEYS,
             AGG_PARTITIONING_COUNT_THRESHOLD,
@@ -505,6 +517,10 @@ public class PlannerSettings {
                 v -> settings.updateAndGet(s -> s.minCompetitiveTimestampOptimizationEnabled(v))
             );
             clusterSettings.initializeAndWatch(
+                MIN_COMPETITIVE_GLOBAL_MERGE_ENABLED,
+                v -> settings.updateAndGet(s -> s.minCompetitiveGlobalMergeEnabled(v))
+            );
+            clusterSettings.initializeAndWatch(
                 MIN_COMPETITIVE_GLOBAL_MERGE_BATCH_PAGES,
                 v -> settings.updateAndGet(s -> s.minCompetitiveGlobalMergeBatchPages(v))
             );
@@ -557,6 +573,7 @@ public class PlannerSettings {
     private final int parallelTopNMaxWorkers;
     private final int inSubqueryHashJoinThreshold;
     private final boolean minCompetitiveTimestampOptimizationEnabled;
+    private final boolean minCompetitiveGlobalMergeEnabled;
     private final int minCompetitiveGlobalMergeBatchPages;
     private final int minCompetitiveGlobalMergeMaxPendingKeys;
     private final int aggregationPartitioningCountThreshold;
@@ -590,6 +607,7 @@ public class PlannerSettings {
         PARALLEL_OPERATOR_MAX_WORKERS.getDefault(Settings.EMPTY),
         IN_SUBQUERY_HASH_JOIN_THRESHOLD.getDefault(Settings.EMPTY),
         MIN_COMPETITIVE_TIMESTAMP_OPTIMIZATION_ENABLED.getDefault(Settings.EMPTY),
+        MIN_COMPETITIVE_GLOBAL_MERGE_ENABLED.getDefault(Settings.EMPTY),
         MIN_COMPETITIVE_GLOBAL_MERGE_BATCH_PAGES.getDefault(Settings.EMPTY),
         MIN_COMPETITIVE_GLOBAL_MERGE_MAX_PENDING_KEYS.getDefault(Settings.EMPTY),
         AGG_PARTITIONING_COUNT_THRESHOLD.getDefault(Settings.EMPTY),
@@ -624,6 +642,7 @@ public class PlannerSettings {
         int parallelTopNMaxWorkers,
         int inSubqueryHashJoinThreshold,
         boolean minCompetitiveTimestampOptimizationEnabled,
+        boolean minCompetitiveGlobalMergeEnabled,
         int minCompetitiveGlobalMergeBatchPages,
         int minCompetitiveGlobalMergeMaxPendingKeys,
         int aggregationPartitioningCountThreshold,
@@ -653,6 +672,7 @@ public class PlannerSettings {
         this.parallelTopNMaxWorkers = parallelTopNMaxWorkers;
         this.inSubqueryHashJoinThreshold = inSubqueryHashJoinThreshold;
         this.minCompetitiveTimestampOptimizationEnabled = minCompetitiveTimestampOptimizationEnabled;
+        this.minCompetitiveGlobalMergeEnabled = minCompetitiveGlobalMergeEnabled;
         this.minCompetitiveGlobalMergeBatchPages = minCompetitiveGlobalMergeBatchPages;
         this.minCompetitiveGlobalMergeMaxPendingKeys = minCompetitiveGlobalMergeMaxPendingKeys;
         this.aggregationPartitioningCountThreshold = aggregationPartitioningCountThreshold;
@@ -685,6 +705,7 @@ public class PlannerSettings {
             parallelTopNMaxWorkers,
             inSubqueryHashJoinThreshold,
             minCompetitiveTimestampOptimizationEnabled,
+            minCompetitiveGlobalMergeEnabled,
             minCompetitiveGlobalMergeBatchPages,
             minCompetitiveGlobalMergeMaxPendingKeys,
             aggregationPartitioningCountThreshold,
@@ -722,6 +743,7 @@ public class PlannerSettings {
             parallelTopNMaxWorkers,
             inSubqueryHashJoinThreshold,
             minCompetitiveTimestampOptimizationEnabled,
+            minCompetitiveGlobalMergeEnabled,
             minCompetitiveGlobalMergeBatchPages,
             minCompetitiveGlobalMergeMaxPendingKeys,
             aggregationPartitioningCountThreshold,
@@ -759,6 +781,7 @@ public class PlannerSettings {
             parallelTopNMaxWorkers,
             inSubqueryHashJoinThreshold,
             minCompetitiveTimestampOptimizationEnabled,
+            minCompetitiveGlobalMergeEnabled,
             minCompetitiveGlobalMergeBatchPages,
             minCompetitiveGlobalMergeMaxPendingKeys,
             aggregationPartitioningCountThreshold,
@@ -810,6 +833,7 @@ public class PlannerSettings {
             parallelTopNMaxWorkers,
             inSubqueryHashJoinThreshold,
             minCompetitiveTimestampOptimizationEnabled,
+            minCompetitiveGlobalMergeEnabled,
             minCompetitiveGlobalMergeBatchPages,
             minCompetitiveGlobalMergeMaxPendingKeys,
             aggregationPartitioningCountThreshold,
@@ -847,6 +871,7 @@ public class PlannerSettings {
             parallelTopNMaxWorkers,
             inSubqueryHashJoinThreshold,
             minCompetitiveTimestampOptimizationEnabled,
+            minCompetitiveGlobalMergeEnabled,
             minCompetitiveGlobalMergeBatchPages,
             minCompetitiveGlobalMergeMaxPendingKeys,
             aggregationPartitioningCountThreshold,
@@ -884,6 +909,7 @@ public class PlannerSettings {
             parallelTopNMaxWorkers,
             inSubqueryHashJoinThreshold,
             minCompetitiveTimestampOptimizationEnabled,
+            minCompetitiveGlobalMergeEnabled,
             minCompetitiveGlobalMergeBatchPages,
             minCompetitiveGlobalMergeMaxPendingKeys,
             aggregationPartitioningCountThreshold,
@@ -921,6 +947,7 @@ public class PlannerSettings {
             parallelTopNMaxWorkers,
             inSubqueryHashJoinThreshold,
             minCompetitiveTimestampOptimizationEnabled,
+            minCompetitiveGlobalMergeEnabled,
             minCompetitiveGlobalMergeBatchPages,
             minCompetitiveGlobalMergeMaxPendingKeys,
             aggregationPartitioningCountThreshold,
@@ -958,6 +985,7 @@ public class PlannerSettings {
             parallelTopNMaxWorkers,
             inSubqueryHashJoinThreshold,
             minCompetitiveTimestampOptimizationEnabled,
+            minCompetitiveGlobalMergeEnabled,
             minCompetitiveGlobalMergeBatchPages,
             minCompetitiveGlobalMergeMaxPendingKeys,
             aggregationPartitioningCountThreshold,
@@ -1002,6 +1030,7 @@ public class PlannerSettings {
             parallelTopNMaxWorkers,
             inSubqueryHashJoinThreshold,
             minCompetitiveTimestampOptimizationEnabled,
+            minCompetitiveGlobalMergeEnabled,
             minCompetitiveGlobalMergeBatchPages,
             minCompetitiveGlobalMergeMaxPendingKeys,
             aggregationPartitioningCountThreshold,
@@ -1042,6 +1071,7 @@ public class PlannerSettings {
             parallelTopNMaxWorkers,
             inSubqueryHashJoinThreshold,
             minCompetitiveTimestampOptimizationEnabled,
+            minCompetitiveGlobalMergeEnabled,
             minCompetitiveGlobalMergeBatchPages,
             minCompetitiveGlobalMergeMaxPendingKeys,
             aggregationPartitioningCountThreshold,
@@ -1082,6 +1112,7 @@ public class PlannerSettings {
             parallelTopNMaxWorkers,
             inSubqueryHashJoinThreshold,
             minCompetitiveTimestampOptimizationEnabled,
+            minCompetitiveGlobalMergeEnabled,
             minCompetitiveGlobalMergeBatchPages,
             minCompetitiveGlobalMergeMaxPendingKeys,
             aggregationPartitioningCountThreshold,
@@ -1119,6 +1150,7 @@ public class PlannerSettings {
             parallelTopNMaxWorkers,
             inSubqueryHashJoinThreshold,
             minCompetitiveTimestampOptimizationEnabled,
+            minCompetitiveGlobalMergeEnabled,
             minCompetitiveGlobalMergeBatchPages,
             minCompetitiveGlobalMergeMaxPendingKeys,
             aggregationPartitioningCountThreshold,
@@ -1156,6 +1188,7 @@ public class PlannerSettings {
             parallelTopNMaxWorkers,
             inSubqueryHashJoinThreshold,
             minCompetitiveTimestampOptimizationEnabled,
+            minCompetitiveGlobalMergeEnabled,
             minCompetitiveGlobalMergeBatchPages,
             minCompetitiveGlobalMergeMaxPendingKeys,
             aggregationPartitioningCountThreshold,
@@ -1193,6 +1226,7 @@ public class PlannerSettings {
             parallelTopNMaxWorkers,
             inSubqueryHashJoinThreshold,
             minCompetitiveTimestampOptimizationEnabled,
+            minCompetitiveGlobalMergeEnabled,
             minCompetitiveGlobalMergeBatchPages,
             minCompetitiveGlobalMergeMaxPendingKeys,
             aggregationPartitioningCountThreshold,
@@ -1230,6 +1264,7 @@ public class PlannerSettings {
             parallelTopNMaxWorkers,
             inSubqueryHashJoinThreshold,
             minCompetitiveTimestampOptimizationEnabled,
+            minCompetitiveGlobalMergeEnabled,
             minCompetitiveGlobalMergeBatchPages,
             minCompetitiveGlobalMergeMaxPendingKeys,
             aggregationPartitioningCountThreshold,
@@ -1267,6 +1302,7 @@ public class PlannerSettings {
             parallelTopNMaxWorkers,
             inSubqueryHashJoinThreshold,
             minCompetitiveTimestampOptimizationEnabled,
+            minCompetitiveGlobalMergeEnabled,
             minCompetitiveGlobalMergeBatchPages,
             minCompetitiveGlobalMergeMaxPendingKeys,
             aggregationPartitioningCountThreshold,
@@ -1304,6 +1340,7 @@ public class PlannerSettings {
             parallelTopNMaxWorkers,
             inSubqueryHashJoinThreshold,
             minCompetitiveTimestampOptimizationEnabled,
+            minCompetitiveGlobalMergeEnabled,
             minCompetitiveGlobalMergeBatchPages,
             minCompetitiveGlobalMergeMaxPendingKeys,
             aggregationPartitioningCountThreshold,
@@ -1341,6 +1378,7 @@ public class PlannerSettings {
             parallelTopNMaxWorkers,
             inSubqueryHashJoinThreshold,
             minCompetitiveTimestampOptimizationEnabled,
+            minCompetitiveGlobalMergeEnabled,
             minCompetitiveGlobalMergeBatchPages,
             minCompetitiveGlobalMergeMaxPendingKeys,
             aggregationPartitioningCountThreshold,
@@ -1378,6 +1416,7 @@ public class PlannerSettings {
             parallelTopNMaxWorkers,
             inSubqueryHashJoinThreshold,
             minCompetitiveTimestampOptimizationEnabled,
+            minCompetitiveGlobalMergeEnabled,
             minCompetitiveGlobalMergeBatchPages,
             minCompetitiveGlobalMergeMaxPendingKeys,
             aggregationPartitioningCountThreshold,
@@ -1415,6 +1454,7 @@ public class PlannerSettings {
             parallelTopNMaxWorkers,
             inSubqueryHashJoinThreshold,
             minCompetitiveTimestampOptimizationEnabled,
+            minCompetitiveGlobalMergeEnabled,
             minCompetitiveGlobalMergeBatchPages,
             minCompetitiveGlobalMergeMaxPendingKeys,
             aggregationPartitioningCountThreshold,
@@ -1428,6 +1468,44 @@ public class PlannerSettings {
 
     public boolean minCompetitiveTimestampOptimizationEnabled() {
         return minCompetitiveTimestampOptimizationEnabled;
+    }
+
+    public PlannerSettings minCompetitiveGlobalMergeEnabled(boolean minCompetitiveGlobalMergeEnabled) {
+        return new PlannerSettings(
+            defaultDataPartitioning,
+            docsThresholdForAutoPartitioning,
+            valuesLoadingJumboSize,
+            luceneTopNLimit,
+            intermediateLocalRelationMaxSize,
+            partialEmitKeysThreshold,
+            partialEmitUniquenessThreshold,
+            timeSeriesTargetChunkRows,
+            reuseColumnLoadersThreshold,
+            blockLoaderSizeOrdinals,
+            blockLoaderSizeScript,
+            maxKeywordSortFields,
+            sourceReservationFactor,
+            bytesRefRamOverestimateThreshold,
+            bytesRefRamOverestimateFactor,
+            docSequenceBytesRefFieldThreshold,
+            parallelTopNPromotionThresholdRows,
+            parallelTopNMaxWorkers,
+            inSubqueryHashJoinThreshold,
+            minCompetitiveTimestampOptimizationEnabled,
+            minCompetitiveGlobalMergeEnabled,
+            minCompetitiveGlobalMergeBatchPages,
+            minCompetitiveGlobalMergeMaxPendingKeys,
+            aggregationPartitioningCountThreshold,
+            aggregationPartitioningMemoryThreshold,
+            tsInfoSampleMinRows,
+            tsInfoSampleLimitMultiplier,
+            tsInfoPartialEmitThreshold,
+            wideRowPageSize
+        );
+    }
+
+    public boolean minCompetitiveGlobalMergeEnabled() {
+        return minCompetitiveGlobalMergeEnabled;
     }
 
     public PlannerSettings minCompetitiveGlobalMergeBatchPages(int minCompetitiveGlobalMergeBatchPages) {
@@ -1452,6 +1530,7 @@ public class PlannerSettings {
             parallelTopNMaxWorkers,
             inSubqueryHashJoinThreshold,
             minCompetitiveTimestampOptimizationEnabled,
+            minCompetitiveGlobalMergeEnabled,
             minCompetitiveGlobalMergeBatchPages,
             minCompetitiveGlobalMergeMaxPendingKeys,
             aggregationPartitioningCountThreshold,
@@ -1489,6 +1568,7 @@ public class PlannerSettings {
             parallelTopNMaxWorkers,
             inSubqueryHashJoinThreshold,
             minCompetitiveTimestampOptimizationEnabled,
+            minCompetitiveGlobalMergeEnabled,
             minCompetitiveGlobalMergeBatchPages,
             minCompetitiveGlobalMergeMaxPendingKeys,
             aggregationPartitioningCountThreshold,
@@ -1526,6 +1606,7 @@ public class PlannerSettings {
             parallelTopNMaxWorkers,
             inSubqueryHashJoinThreshold,
             minCompetitiveTimestampOptimizationEnabled,
+            minCompetitiveGlobalMergeEnabled,
             minCompetitiveGlobalMergeBatchPages,
             minCompetitiveGlobalMergeMaxPendingKeys,
             aggregationPartitioningCountThreshold,
@@ -1567,6 +1648,7 @@ public class PlannerSettings {
             parallelTopNMaxWorkers,
             inSubqueryHashJoinThreshold,
             minCompetitiveTimestampOptimizationEnabled,
+            minCompetitiveGlobalMergeEnabled,
             minCompetitiveGlobalMergeBatchPages,
             minCompetitiveGlobalMergeMaxPendingKeys,
             aggregationPartitioningCountThreshold,
@@ -1608,6 +1690,7 @@ public class PlannerSettings {
             parallelTopNMaxWorkers,
             inSubqueryHashJoinThreshold,
             minCompetitiveTimestampOptimizationEnabled,
+            minCompetitiveGlobalMergeEnabled,
             minCompetitiveGlobalMergeBatchPages,
             minCompetitiveGlobalMergeMaxPendingKeys,
             aggregationPartitioningCountThreshold,
@@ -1645,6 +1728,7 @@ public class PlannerSettings {
             parallelTopNMaxWorkers,
             inSubqueryHashJoinThreshold,
             minCompetitiveTimestampOptimizationEnabled,
+            minCompetitiveGlobalMergeEnabled,
             minCompetitiveGlobalMergeBatchPages,
             minCompetitiveGlobalMergeMaxPendingKeys,
             aggregationPartitioningCountThreshold,
@@ -1682,6 +1766,7 @@ public class PlannerSettings {
             parallelTopNMaxWorkers,
             inSubqueryHashJoinThreshold,
             minCompetitiveTimestampOptimizationEnabled,
+            minCompetitiveGlobalMergeEnabled,
             minCompetitiveGlobalMergeBatchPages,
             minCompetitiveGlobalMergeMaxPendingKeys,
             aggregationPartitioningCountThreshold,
@@ -1719,6 +1804,7 @@ public class PlannerSettings {
             parallelTopNMaxWorkers,
             inSubqueryHashJoinThreshold,
             minCompetitiveTimestampOptimizationEnabled,
+            minCompetitiveGlobalMergeEnabled,
             minCompetitiveGlobalMergeBatchPages,
             minCompetitiveGlobalMergeMaxPendingKeys,
             aggregationPartitioningCountThreshold,

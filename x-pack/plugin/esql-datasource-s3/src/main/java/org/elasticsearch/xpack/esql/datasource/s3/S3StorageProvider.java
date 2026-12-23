@@ -67,12 +67,14 @@ import org.elasticsearch.xpack.esql.datasources.spi.ExternalException.Condition;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalPlanningIo;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalUnavailableException;
 import org.elasticsearch.xpack.esql.datasources.spi.InvalidListingContinuationException;
+import org.elasticsearch.xpack.esql.datasources.spi.KeyRangeUnsupportedException;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageChildren;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageIdentity;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageProvider;
 import org.elasticsearch.xpack.esql.datasources.spi.TestConnectionNotSupportedException;
+import org.elasticsearch.xpack.esql.datasources.spi.Utf8KeyOrder;
 
 import java.io.Closeable;
 import java.io.IOException;
@@ -844,6 +846,117 @@ public class S3StorageProvider implements StorageProvider {
         return listObjectsPage(dir, namePrefix, token, true);
     }
 
+    @Override
+    public boolean supportsKeyRangeListing() {
+        return true;
+    }
+
+    /**
+     * Lists one page strictly after {@code startAfter} and at most {@code endInclusive} in UTF-8
+     * byte order. Sends {@code startAfter} on every page (harmless on AWS when
+     * {@code continuationToken} is set, and required by some S3-compatible stores). {@code recursive}
+     * is ignored because S3 is a flat namespace, identical to {@link #listObjects} and
+     * {@link #listObjectsPage}.
+     */
+    @Override
+    public ListingPage listObjectsRangePage(
+        StoragePath dir,
+        String namePrefix,
+        boolean recursive,
+        String startAfter,
+        @Nullable String endInclusive,
+        int maxKeys,
+        @Nullable String token
+    ) throws IOException {
+        return listObjectsRangePage(dir, namePrefix, startAfter, endInclusive, maxKeys, token, true);
+    }
+
+    private ListingPage listObjectsRangePage(
+        StoragePath dir,
+        String namePrefix,
+        String startAfter,
+        @Nullable String endInclusive,
+        int maxKeys,
+        @Nullable String token,
+        boolean allowHeal
+    ) throws IOException {
+        validateS3Scheme(dir);
+        if (endInclusive != null && Utf8KeyOrder.compare(endInclusive, startAfter) <= 0) {
+            return new ListingPage(List.of(), null);
+        }
+        String bucket = dir.host();
+        String keyPrefix = listingKeyPrefix(dir, namePrefix);
+        String pathPrefix = bucketPathPrefix(dir.scheme(), bucket);
+        ListObjectsV2Request.Builder requestBuilder = ListObjectsV2Request.builder()
+            .bucket(bucket)
+            .prefix(keyPrefix)
+            .startAfter(startAfter);
+        if (maxKeys > 0) {
+            requestBuilder.maxKeys(maxKeys);
+        }
+        if (token != null) {
+            requestBuilder.continuationToken(token);
+        }
+        try {
+            throwIfListCancelled();
+            S3Client syncClient = clientsFor(bucket).sync();
+            ListObjectsV2Response response;
+            try (StorageRequestGate.PhysicalRequest ignoredGate = StorageRequestGate.enterPhysicalRequest()) {
+                ExternalPlanningIo.addMetadataGet(0);
+                response = syncClient.listObjectsV2(requestBuilder.build());
+            }
+            throwIfListCancelled();
+            if (truncatedWithoutToken(response)) {
+                throw new IOException("Failed to list objects in the configured path: " + TRUNCATED_WITHOUT_TOKEN_MESSAGE);
+            }
+            List<StorageEntry> entries = new ArrayList<>(response.contents().size());
+            boolean pastEnd = false;
+            for (S3Object s3Object : response.contents()) {
+                String rawKey = s3Object.key();
+                int cmpStart = Utf8KeyOrder.compare(rawKey, startAfter);
+                if (cmpStart <= 0) {
+                    if (token == null) {
+                        throw new KeyRangeUnsupportedException(
+                            "Object store ignored startAfter [" + startAfter + "] and returned key [" + rawKey + "]"
+                        );
+                    }
+                    continue;
+                }
+                if (endInclusive != null && Utf8KeyOrder.compare(rawKey, endInclusive) > 0) {
+                    pastEnd = true;
+                    break;
+                }
+                entries.add(toStorageEntry(s3Object, pathPrefix));
+            }
+            return new ListingPage(entries, pastEnd ? null : continuationTokenOf(response));
+        } catch (TaskCancelledException e) {
+            throw e;
+        } catch (Exception e) {
+            if (ExceptionsHelper.unwrap(e, TaskCancelledException.class) instanceof TaskCancelledException cancelled) {
+                throw cancelled;
+            }
+            throwIfListCancelled();
+            if (e instanceof IOException io) {
+                throw io;
+            }
+            if (allowHeal && healWrongRegion(bucket, e)) {
+                return listObjectsRangePage(dir, namePrefix, startAfter, endInclusive, maxKeys, token, false);
+            }
+            if (token == null && isKeyRangeRejection(e)) {
+                throw new KeyRangeUnsupportedException("Object store rejected key-range listing: " + S3FailureDetail.of(e), e);
+            }
+            throw wrapListingFailure(dir, e, token != null);
+        }
+    }
+
+    private static boolean isKeyRangeRejection(Exception e) {
+        if (e instanceof S3Exception s3e && s3e.awsErrorDetails() != null) {
+            String code = s3e.awsErrorDetails().errorCode();
+            return "InvalidArgument".equals(code) || "NotImplemented".equals(code);
+        }
+        return false;
+    }
+
     private ListingPage listObjectsPage(StoragePath dir, String namePrefix, @Nullable String token, boolean allowHeal) throws IOException {
         validateS3Scheme(dir);
         String bucket = dir.host();
@@ -1033,6 +1146,7 @@ public class S3StorageProvider implements StorageProvider {
 
     @Override
     public boolean listsInKeyOrder() {
+        // Safe because Express directory buckets (--x-s3/--xa-s3) are rejected up front in S3ResourceCheck.
         return true;
     }
 

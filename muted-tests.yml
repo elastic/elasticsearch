@@ -539,13 +539,6 @@ tests:
   - :x-pack:plugin:yamlRestTest
   method: test {yaml=esql/281_unmapped_load_subqueries_views/load warns when a view's output null-fills a field the view would have loaded}
   issue: https://github.com/elastic/elasticsearch/issues/169200
-<<<<<<< HEAD
-- class: org.elasticsearch.xpack.esql.action.IntoIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: testRefreshFalseLeavesRowsInvisibleUntilRefreshed
-  issue: https://github.com/elastic/elasticsearch/issues/169324
-=======
 - class: org.elasticsearch.index.codec.vectors.ES814HnswScalarQuantizedVectorsFormatTests
   tasks:
   - :server:test
@@ -561,7 +554,6 @@ tests:
   - :server:test
   method: testRandomWithUpdatesAndGraph
   issue: https://github.com/elastic/elasticsearch/issues/160380
->>>>>>> 3151b543bc61882a73c3c8157ecbb69e32dd257c
 - class: org.elasticsearch.xpack.esql.optimizer.rules.RuleUtilsFoldableRefsTests
   tasks:
   - :x-pack:plugin:esql:test

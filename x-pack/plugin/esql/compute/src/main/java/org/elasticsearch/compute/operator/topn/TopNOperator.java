@@ -470,14 +470,10 @@ public class TopNOperator implements Operator, Accountable {
                     inputQueue.add(spare);
                     spare = null;
                     modified = true;
-<<<<<<< HEAD
-                } else if (inputQueue.top().compareTo(spare) < 0) {
-=======
                     if (globalTopK != null && uncontributedGlobalKeys >= globalTopKMaxPendingKeys) {
                         flushPendingGlobalKeys();
                     }
-                } else if (inputQueue.lessThan(inputQueue.top(), spare)) {
->>>>>>> 3151b543bc61882a73c3c8157ecbb69e32dd257c
+                } else if (inputQueue.top().compareTo(spare) < 0) {
                     // Heap full AND this node fits in it.
                     TopNRow nextSpare = inputQueue.top();
                     rowFiller.writeValues(i, spare);

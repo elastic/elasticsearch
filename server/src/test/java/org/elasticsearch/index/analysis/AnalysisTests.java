@@ -10,13 +10,10 @@
 package org.elasticsearch.index.analysis;
 
 import org.apache.lucene.analysis.CharArraySet;
-<<<<<<< HEAD
 import org.apache.lucene.analysis.en.EnglishAnalyzer;
 import org.apache.lucene.analysis.th.ThaiAnalyzer;
 import org.apache.lucene.util.Version;
-=======
 import org.elasticsearch.common.io.Streams;
->>>>>>> 3151b543bc61882a73c3c8157ecbb69e32dd257c
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.PathUtils;
 import org.elasticsearch.env.Environment;

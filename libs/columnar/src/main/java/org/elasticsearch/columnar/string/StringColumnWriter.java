@@ -212,9 +212,12 @@ public final class StringColumnWriter {
         final PlainValues.Metadata written;
         final SlotAddressing addressing;
         final StringColumnValues values = cursors.get();
-        final boolean filtersChunks = options.enablePlainSkipIndex() == false && options.membershipBitsPerValue() > 0;
+        // NOTE: bounds take every value whole, and a merge must not hold a value longer than a chunk.
+        final boolean valuesFitAChunk = totals.maxLength() <= sizes.plainChunks().targetBytes();
+        final boolean chunkRanges = options.chunkRangesEnabled() && options.enablePlainSkipIndex() == false && valuesFitAChunk;
         final PlainWritePlan plan = PlainWritePlan.of(
-            options.enablePlainSkipIndex() || filtersChunks,
+            plainSkipKind(options),
+            chunkRanges,
             skipIndex != null,
             values.streamsValues(),
             values.mayBeSorted()
@@ -228,7 +231,7 @@ public final class StringColumnWriter {
             totals.constantLength(),
             outputs,
             windows,
-            plan.capturesBounds()
+            plan.capturesValues()
         );
         final AddressingWriter slots = AddressingWriter.open(
             numDocsWithField,
@@ -239,10 +242,8 @@ public final class StringColumnWriter {
         );
         long nulls = 0;
         long valueAddress = 0;
-        final PlainSkipKind.Writer bounds = plan.capturesBounds()
-            ? plainSkipKind(options, filtersChunks).newWriter(directory, context, outputs.data().getName(), numValues)
-            : null;
-        final StringColumnMetadata.Plain.Skipper skipper;
+        final PlainSkipWriters skipWriters = PlainSkipWriters.open(plan, options, directory, context, outputs.data().getName(), numValues);
+        final PlainSkipWriters.Regions regions;
         boolean finished = false;
         try {
             if (plan.streamsValues()) {
@@ -274,7 +275,7 @@ public final class StringColumnWriter {
                         values.nextValue();
                         if (values.repeatsPrevious()) {
                             stream.addRepeat();
-                            bounds.addRepeat(valueAddress, doc, stream.ownerChunk());
+                            skipWriters.addRepeat(valueAddress, doc, stream.ownerChunk(), stream.previousValue());
                             valueAddress++;
                             continue;
                         }
@@ -283,10 +284,10 @@ public final class StringColumnWriter {
                             sorted = false;
                             nulls++;
                             stream.addNull();
-                            bounds.add(valueAddress, doc, stream.ownerChunk(), null, false);
+                            skipWriters.add(valueAddress, doc, stream.ownerChunk(), null, false);
                         } else {
                             final boolean repeat = stream.add(value);
-                            bounds.add(valueAddress, doc, stream.ownerChunk(), value, repeat);
+                            skipWriters.add(valueAddress, doc, stream.ownerChunk(), value, repeat);
                         }
                         valueAddress++;
                     }
@@ -311,8 +312,8 @@ public final class StringColumnWriter {
                             sorted = false;
                             nulls++;
                             stream.addNull();
-                            if (bounds != null) {
-                                bounds.add(valueAddress, doc, stream.ownerChunk(), null, false);
+                            if (skipWriters != null) {
+                                skipWriters.add(valueAddress, doc, stream.ownerChunk(), null, false);
                             }
                         } else {
                             if (plan.checksOrder() && sorted) {
@@ -324,25 +325,27 @@ public final class StringColumnWriter {
                                 }
                             }
                             final boolean repeat = stream.add(value);
-                            if (bounds != null) {
-                                bounds.add(valueAddress, doc, stream.ownerChunk(), value, repeat);
+                            if (skipWriters != null) {
+                                skipWriters.add(valueAddress, doc, stream.ownerChunk(), value, repeat);
                             }
                         }
                         valueAddress++;
                     }
                 }
             }
-            if (bounds != null) {
-                sorted &= bounds.ascending();
+            if (skipWriters != null) {
+                sorted &= skipWriters.ascending();
             }
             written = stream.finish();
             valuesWorthNaming = dictionaryPolicy.enabled() == false || stream.runs() * StringColumnReader.MIN_PAGE_REPEAT <= numValues;
             addressing = slots.finish(valueAddress);
-            skipper = bounds == null ? null : bounds.finish(skipIndex);
+            regions = skipWriters == null
+                ? new PlainSkipWriters.Regions(null, null)
+                : skipWriters.finish(skipIndex, sorted && SlotAddressing.NONE.equals(addressing));
             finished = true;
         } finally {
             if (finished == false) {
-                IOUtils.closeWhileHandlingException(bounds);
+                IOUtils.closeWhileHandlingException(skipWriters);
             }
         }
         // Checked rather than asserted: these are on the wire, and a reader, or the next merge, would trust them.
@@ -376,7 +379,7 @@ public final class StringColumnWriter {
                 written,
                 sorted,
                 valuesWorthNaming
-            ).withSkipper(skipper),
+            ).withSkipper(regions.skipper()).withChunkRanges(regions.chunkRanges()),
             vocabulary,
             summaryPolicy,
             numValues - numNullSlots,
@@ -387,11 +390,15 @@ public final class StringColumnWriter {
     }
 
     /**
-     * The kind a plain column's skip region is written with: bounds of the chunks, which serve a column in term order,
-     * or filters of them, which serve a term query on any other.
+     * The kind of the skip region of a plain column that serves terms and order, or null for none. A column that asks
+     * for the separators of a column in term order gets them, and no filters; any other gets the filters of its chunks if it
+     * asks for them. The bounds of the chunks, which serve range and prefix queries, are a region of their own.
      */
-    private static PlainSkipKind plainSkipKind(StringColumnOptions options, boolean filtersChunks) {
-        return filtersChunks ? BloomSkip.forWriting(options.membershipBitsPerValue()) : PlainSkipKind.forWriting();
+    private static PlainSkipKind plainSkipKind(StringColumnOptions options) {
+        if (options.enablePlainSkipIndex()) {
+            return PlainSkipKind.forWriting();
+        }
+        return options.membershipBitsPerValue() > 0 ? BloomSkip.forWriting(options.membershipBitsPerValue()) : null;
     }
 
     /**
@@ -832,7 +839,7 @@ public final class StringColumnWriter {
             sizes.valuesPerBlock(),
             outputs
         );
-        // A chunk closes only between blocks, so the values of a block go to the filters once the block is written.
+        // The chunk of a block is known once the block is written, so its values go to the filters then.
         final EscapeBlock block = new EscapeBlock(sizes.valuesPerBlock());
         try (IndexInput staged = directory.openInput(name, IOContext.READONCE)) {
             final BytesRef value = new BytesRef();

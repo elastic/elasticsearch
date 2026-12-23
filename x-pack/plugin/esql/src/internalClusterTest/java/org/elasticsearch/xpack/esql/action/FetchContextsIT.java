@@ -296,6 +296,43 @@ public class FetchContextsIT extends AbstractEsqlIntegTestCase {
     }
 
     /**
+     * Both branches find {@code 54}, and both name it by the same reader of the query's snapshot. {@code FUSE} keeps the
+     * {@code _doc} of one of them, and the fetch reads that reader only. The snapshot registers a reader per shard and no
+     * other context, and the query frees them all once it ended.
+     */
+    public void testFuseFetchesTheDocumentBothBranchesFoundFromTheSnapshot() throws Exception {
+        assumeTrue("the fetch of a FUSE reads the query snapshot", EsqlFlags.QUERY_SNAPSHOT_FEATURE_FLAG.isEnabled());
+        Set<ShardSearchContextId> fetched = ConcurrentHashMap.newKeySet();
+        Set<ShardSearchContextId> openWhileFetching = ConcurrentHashMap.newKeySet();
+        for (TransportService transportService : internalCluster().getInstances(TransportService.class)) {
+            ((MockTransportService) transportService).<FetchRequest>addRequestHandlingBehavior(
+                FetchService.FETCH_ACTION_NAME,
+                (handler, request, channel, task) -> {
+                    request.shards().forEach(shard -> fetched.add(shard.contextId()));
+                    openWhileFetching.addAll(registeredIds);
+                    handler.messageReceived(request, channel, task);
+                }
+            );
+        }
+        // 54 is the third row of the first branch and the second of the other, so it scores the highest
+        String query = "FROM "
+            + INDEX
+            + " METADATA _id, _index, _score"
+            + " | FORK (WHERE ts % 2 == 0 | SORT ts DESC | LIMIT 5) (WHERE ts % 3 == 0 | SORT ts DESC | LIMIT 5)"
+            + " | FUSE | SORT _score DESC, ts DESC | LIMIT 1 | KEEP a, b, ts";
+        try (EsqlQueryResponse response = run(request(query, true))) {
+            assertThat(getValuesList(response), equalTo(List.of(List.of("a-54", 540L, 54L))));
+        }
+        assertThat("the fetch reads the reader of the shard of 54", fetched, hasSize(1));
+        assertThat("the fetch reads the readers of the snapshot", fetched, everyItem(in(openWhileFetching)));
+        assertThat("a reader of the snapshot per shard, and no other context", registered.get(), equalTo(shards));
+        assertBusy(() -> {
+            assertThat(freed.get(), equalTo(registered.get()));
+            assertThat(indicesAdmin().prepareStats(INDEX).setSearch(true).get().getTotal().getSearch().getOpenContexts(), equalTo(0L));
+        });
+    }
+
+    /**
      * Stopping a query discards the pages that still wait in the sinks of the data nodes. Their rows never leave, so the
      * coordinator never hears of their contexts, and the data nodes free them themselves, long before the reaper would.
      */

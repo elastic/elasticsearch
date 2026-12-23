@@ -141,6 +141,16 @@ final class PlainSkipFixture implements Closeable {
 
     /** As above, with the chunk that owns each slot given; it must never go back. */
     static PlainSkipFixture build(Directory dir, BytesRef[][] docSlots, int[] owners, boolean reuseBuffer) throws IOException {
+        return build(dir, docSlots, owners, reuseBuffer, SortedSeparatorsSkip.INSTANCE);
+    }
+
+    /** As above, with the bounds of each chunk kept whatever the column. */
+    static PlainSkipFixture buildChunkRanges(Directory dir, BytesRef[][] docSlots, int[] owners) throws IOException {
+        return build(dir, docSlots, owners, false, ChunkRangeSkip.INSTANCE);
+    }
+
+    private static PlainSkipFixture build(Directory dir, BytesRef[][] docSlots, int[] owners, boolean reuseBuffer, PlainSkipKind kind)
+        throws IOException {
         final BytesRef shared = new BytesRef(new byte[8192]);
         final int leading = ESTestCase.between(0, 9);
         long total = 0;
@@ -152,7 +162,7 @@ final class PlainSkipFixture implements Closeable {
             for (int i = 0; i < leading; i++) {
                 out.writeByte((byte) i);
             }
-            try (PlainSkipKind.Writer writer = PlainSkipKind.forWriting().newWriter(dir, IOContext.DEFAULT, "fixture", total)) {
+            try (PlainSkipKind.Writer writer = kind.newWriter(dir, IOContext.DEFAULT, "fixture", total)) {
                 long address = 0;
                 BytesRef previous = null;
                 for (int doc = 0; doc < docSlots.length; doc++) {

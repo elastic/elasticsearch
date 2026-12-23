@@ -1,7 +1,7 @@
 {
   "snapshot.delete_repository": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-snapshot-delete-repository",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-snapshot-delete-repository",
       "description": "Delete snapshot repositories"
     },
     "stability": "stable",

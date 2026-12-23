@@ -43,33 +43,22 @@ public class ActiveReaders {
     }
 
     ReaderContext get(ShardSearchContextId contextId) {
-        if (sessionId.equals(contextId.getSessionId())) {
-            return activeReaders.get(contextId.getId());
-        } else {
-            // the reader context was opened in another session, get it via the relocation mapping
-            Long activeReaderKey = relocationMap.get(contextId);
-            if (activeReaderKey != null) {
-                return activeReaders.get(activeReaderKey);
-            } else {
-                return null;
-            }
+        // A PIT may be relocated back to the node that opened it. In this case its session id is local,
+        // but it is still stored under a new local key and must be looked up via the relocation mapping.
+        Long activeReaderKey = relocationMap.get(contextId);
+        if (activeReaderKey != null) {
+            return activeReaders.get(activeReaderKey);
         }
+        return sessionId.equals(contextId.getSessionId()) ? activeReaders.get(contextId.getId()) : null;
     }
 
     ReaderContext remove(ShardSearchContextId contextId) {
-        if (sessionId.equals(contextId.getSessionId())) {
-            return activeReaders.remove(contextId.getId());
-        } else {
-            // reader context relocated from another node, also remove the relocation mapping
-            final Long activeReaderKey = relocationMap.get(contextId);
-            if (activeReaderKey != null) {
-                // remove the mapping
-                relocationMap.remove(contextId);
-                return activeReaders.remove(activeReaderKey);
-            } else {
-                return null;
-            }
+        // Check the mapping first because a relocated context can carry this node's own session id.
+        final Long activeReaderKey = relocationMap.remove(contextId);
+        if (activeReaderKey != null) {
+            return activeReaders.remove(activeReaderKey);
         }
+        return sessionId.equals(contextId.getSessionId()) ? activeReaders.remove(contextId.getId()) : null;
     }
 
     int size() {

@@ -48,6 +48,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiConsumer;
 import java.util.function.BooleanSupplier;
 import java.util.function.LongSupplier;
@@ -90,6 +91,7 @@ public class QueryRewriteContext {
     private final boolean allowPartialSearchResults;
     @Nullable
     private LookupReservation lookupReservation;
+    private final AtomicLong lookupTermsCount = new AtomicLong();
 
     public QueryRewriteContext(
         final XContentParserConfiguration parserConfiguration,
@@ -419,6 +421,15 @@ public class QueryRewriteContext {
     public boolean allowExpensiveQueries() {
         assert allowExpensiveQueries != null;
         return allowExpensiveQueries.getAsBoolean();
+    }
+
+    /**
+     * Adds {@code count} to the number of values that the terms lookups of this rewrite have fetched, and returns the new total. Every
+     * lookup clause counts its values, even one that fetches the same document as another, since each clause keeps its own copy of
+     * the values in the rewritten query.
+     */
+    long addLookupTerms(long count) {
+        return lookupTermsCount.addAndGet(count);
     }
 
     /**

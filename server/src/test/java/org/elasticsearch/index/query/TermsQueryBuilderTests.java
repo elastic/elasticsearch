@@ -343,6 +343,82 @@ public class TermsQueryBuilderTests extends AbstractQueryTestCase<TermsQueryBuil
     }
 
     /**
+     * The lookups of a request hold at most index.max_terms_count values together, even when each of them holds fewer.
+     */
+    public void testTermsLookupsOverMaxTermsCountTogetherAreRejected() {
+        int maxTermsCount = IndexSettings.MAX_TERMS_COUNT_SETTING.get(Settings.EMPTY);
+        int lookups = between(2, 2 * QueryRewriteContext.MAX_CONCURRENT_FETCHES);
+        lookupTermsOverride = numericTerms(maxTermsCount / lookups + 1);
+
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> rewriteAndFetch(distinctTermsLookups(lookups), createQueryRewriteContext())
+        );
+        assertThat(e.getMessage(), containsString("fetched by the terms lookups of the request has exceeded"));
+        assertThat(e.getMessage(), containsString("the allowed maximum of [" + maxTermsCount + "]"));
+        assertThat(e.getMessage(), containsString(IndexSettings.MAX_TERMS_COUNT_SETTING.getKey()));
+    }
+
+    /**
+     * Every clause counts its own values, also when several clauses look up the same document, since each of them keeps its own copy
+     * of the values in the rewritten query.
+     */
+    public void testIdenticalTermsLookupsCountTheValuesOfEveryClause() {
+        int maxTermsCount = IndexSettings.MAX_TERMS_COUNT_SETTING.get(Settings.EMPTY);
+        int clauses = between(2, 2 * QueryRewriteContext.MAX_CONCURRENT_FETCHES);
+        lookupTermsOverride = numericTerms(maxTermsCount / clauses + 1);
+        TermsLookup lookup = new TermsLookup("lookup_index", "1", termsPath);
+        BoolQueryBuilder query = new BoolQueryBuilder();
+        for (int i = 0; i < clauses; i++) {
+            query.should(new TermsQueryBuilder(TEXT_FIELD_NAME, lookup));
+        }
+
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> rewriteAndFetch(query, createQueryRewriteContext())
+        );
+        assertThat(e.getMessage(), containsString("fetched by the terms lookups of the request has exceeded"));
+    }
+
+    /**
+     * Lookups that hold exactly index.max_terms_count values together are resolved.
+     */
+    public void testTermsLookupsAtMaxTermsCountTogetherAreResolved() throws IOException {
+        int maxTermsCount = IndexSettings.MAX_TERMS_COUNT_SETTING.get(Settings.EMPTY);
+        int lookups = randomFrom(2, 4, 8);
+        lookupTermsOverride = numericTerms(maxTermsCount / lookups);
+
+        QueryBuilder rewritten = rewriteAndFetch(distinctTermsLookups(lookups), createQueryRewriteContext());
+        assertThat(rewritten, instanceOf(BoolQueryBuilder.class));
+        List<QueryBuilder> clauses = ((BoolQueryBuilder) rewritten).should();
+        assertEquals(lookups, clauses.size());
+        int total = 0;
+        for (QueryBuilder clause : clauses) {
+            total += ((TermsQueryBuilder) clause).values().size();
+        }
+        assertEquals(maxTermsCount, total);
+    }
+
+    /**
+     * Each request counts its own lookups.
+     */
+    public void testTermsLookupsAreCountedPerRequest() throws IOException {
+        int maxTermsCount = IndexSettings.MAX_TERMS_COUNT_SETTING.get(Settings.EMPTY);
+        lookupTermsOverride = numericTerms(maxTermsCount / 2);
+        for (int i = 0; i < 3; i++) {
+            rewriteAndFetch(distinctTermsLookups(2), createQueryRewriteContext());
+        }
+    }
+
+    private static List<Object> numericTerms(int count) {
+        List<Object> terms = new ArrayList<>(count);
+        for (int i = 0; i < count; i++) {
+            terms.add(i);
+        }
+        return terms;
+    }
+
+    /**
      * A lookup that holds more values than index.max_terms_count keeps none of the values over the limit while it is read, and still
      * reports how many values it holds.
      */

@@ -119,7 +119,7 @@ toc:
                 children:
                   - file: esql/commands/change-point.md
                   - file: esql/commands/completion.md
-                  - hidden: esql/commands/decision.md
+                  - file: esql/commands/decision.md
                   - file: esql/commands/dedup.md
                   - file: esql/commands/dense-vector.md
                   - file: esql/commands/describe.md

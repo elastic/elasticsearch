@@ -4144,7 +4144,7 @@ public class EsqlCapabilities {
         DEDUP_COMMAND,
 
         /** Support for the {@code DECISION} command. */
-        DECISION_COMMAND(Build.current().isSnapshot()),
+        DECISION_COMMAND,
 
         /**
          * Support for VALUES with date_range type.

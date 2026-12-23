@@ -31,7 +31,6 @@ import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.core.FixForMultiProject;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.TimeValue;
-import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.indices.IndicesExpressionGrouper;
 import org.elasticsearch.node.ReportingService;
 import org.elasticsearch.search.crossproject.CrossProjectModeDecider;
@@ -121,8 +120,6 @@ public final class RemoteClusterService extends RemoteClusterAware
      *        If false, omitted indices and the explicit match-none expression ({@code *,-*}) produce an empty map.
      *        Match-none also produces an empty map if wildcard expansion is disabled and {@code allow_no_indices} is true.
      * @return a new mutable map from cluster alias to its {@link OriginalIndices}, even when empty
-     * @throws IndexNotFoundException if grouping explicit indices yields no groups and {@code allow_no_indices} is false,
-     *         except for the explicit match-none case described above
      */
     public Map<String, OriginalIndices> groupIndices(
         Set<String> remoteClusterNames,
@@ -143,13 +140,8 @@ public final class RemoteClusterService extends RemoteClusterAware
             return originalIndicesMap;
         }
 
-        final Map<String, List<String>> groupedIndices = groupClusterIndices(remoteClusterNames, indices);
-        // Explicit expressions that leave no targets must never fall back to all local indices.
-        if (groupedIndices.isEmpty() && indicesOptions.allowNoIndices() == false) {
-            throw new IndexNotFoundException(String.join(",", indices));
-        }
-
-        for (Map.Entry<String, List<String>> entry : groupedIndices.entrySet()) {
+        final Map<String, List<String>> groups = groupClusterIndices(remoteClusterNames, indices);
+        for (Map.Entry<String, List<String>> entry : groups.entrySet()) {
             String clusterAlias = entry.getKey();
             List<String> originalIndices = entry.getValue();
             originalIndicesMap.put(clusterAlias, new OriginalIndices(originalIndices.toArray(new String[0]), indicesOptions));

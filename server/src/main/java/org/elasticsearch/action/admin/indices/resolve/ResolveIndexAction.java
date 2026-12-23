@@ -678,6 +678,7 @@ public class ResolveIndexAction extends ActionType<ResolveIndexAction.Response> 
                 resolveCrossProject ? indicesOptionsForCrossProjectFanout(originalIndicesOptions) : originalIndicesOptions,
                 request.indices()
             );
+            RemoteClusterAware.validateClusterGroups(request.indices(), remoteClusterIndices, originalIndicesOptions);
             final OriginalIndices localIndices = remoteClusterIndices.remove(RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY);
             List<ResolvedIndex> indices = new ArrayList<>();
             List<ResolvedAlias> aliases = new ArrayList<>();

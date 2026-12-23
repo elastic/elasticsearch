@@ -395,26 +395,9 @@ public class RemoteClusterSecurityRestIT extends AbstractRemoteClusterSecurityTe
             );
             long afterControl = remoteResolutionRequestCount();
 
-            for (String endpoint : List.of("/%s/_search", "/%s/_field_caps?fields=*", "/_resolve/index/%s")) {
-                var defaults = new Request("GET", endpoint.formatted("my_remote_cluster:not_found_index,-my_remote_cluster:*"));
-                assertEmptyRemoteExclusionResponse(endpoint, defaults);
-
-                for (boolean ignoreUnavailable : List.of(false, true)) {
-                    for (boolean allowNoIndices : List.of(false, true)) {
-                        var request = new Request("GET", defaults.getEndpoint());
-                        request.addParameter("ignore_unavailable", Boolean.toString(ignoreUnavailable));
-                        request.addParameter("allow_no_indices", Boolean.toString(allowNoIndices));
-                        if (allowNoIndices) {
-                            assertEmptyRemoteExclusionResponse(endpoint, request);
-                        } else {
-                            var exception = expectThrows(ResponseException.class, () -> performRequestWithRemoteSearchUser(request));
-                            assertEquals(404, exception.getResponse().getStatusLine().getStatusCode());
-                            assertEquals(
-                                "index_not_found_exception",
-                                ObjectPath.eval("error.type", responseAsMap(exception.getResponse()))
-                            );
-                        }
-                    }
+            for (String expression : List.of("my_remote_cluster:not_found_index,-my_remote_cluster:*", "missing*:index")) {
+                for (String endpoint : List.of("/%s/_search", "/%s/_field_caps?fields=*", "/_resolve/index/%s")) {
+                    assertNoTargetOptions(endpoint, expression);
                 }
             }
             var termsEnum = new Request("POST", "/my_remote_cluster:not_found_index,-my_remote_cluster:*/_terms_enum");
@@ -424,7 +407,7 @@ public class RemoteClusterSecurityRestIT extends AbstractRemoteClusterSecurityTe
             assertEquals(Boolean.TRUE, terms.evaluate("complete"));
             assertThat(terms.evaluate("_shards.total"), equalTo(0));
 
-            assertEquals("cancellation must not dispatch any requests to the remote cluster", afterControl, remoteResolutionRequestCount());
+            assertEquals("no targets must not dispatch any requests to the remote cluster", afterControl, remoteResolutionRequestCount());
         } finally {
             var disableTrace = new Request("PUT", "/_cluster/settings");
             disableTrace.setJsonEntity("""
@@ -435,6 +418,26 @@ public class RemoteClusterSecurityRestIT extends AbstractRemoteClusterSecurityTe
                   }
                 }""");
             assertOK(performRequestAgainstFulfillingCluster(disableTrace));
+        }
+    }
+
+    private void assertNoTargetOptions(String endpoint, String expression) throws IOException {
+        String path = endpoint.formatted(expression);
+        assertEmptyRemoteExclusionResponse(endpoint, new Request("GET", path));
+        for (boolean ignoreUnavailable : List.of(false, true)) {
+            for (boolean allowNoIndices : List.of(false, true)) {
+                var request = new Request("GET", path);
+                request.addParameter("ignore_unavailable", Boolean.toString(ignoreUnavailable));
+                request.addParameter("allow_no_indices", Boolean.toString(allowNoIndices));
+                if (allowNoIndices) {
+                    assertEmptyRemoteExclusionResponse(endpoint, request);
+                } else {
+                    var exception = expectThrows(ResponseException.class, () -> performRequestWithRemoteSearchUser(request));
+                    assertEquals(404, exception.getResponse().getStatusLine().getStatusCode());
+                    var error = responseAsMap(exception.getResponse());
+                    assertThat(ObjectPath.eval("error.type", error), equalTo("index_not_found_exception"));
+                }
+            }
         }
     }
 

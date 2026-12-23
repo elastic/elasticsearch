@@ -24,7 +24,9 @@ public class RemoteClusterRegistry {
     }
 
     public Set<String> clusterAliases(String[] indices, boolean discardLocal) {
-        Set<String> clusters = remoteClusterService.groupIndices(indicesOptions, indices).keySet();
+        var groups = remoteClusterService.groupIndices(indicesOptions, indices);
+        RemoteClusterAware.validateClusterGroups(indices, groups, indicesOptions);
+        Set<String> clusters = groups.keySet();
         if (discardLocal) {
             clusters.remove(RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY);
         }

@@ -9,6 +9,7 @@
 
 package org.elasticsearch.transport;
 
+import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.cluster.metadata.ClusterNameExpressionResolver;
 import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver;
 import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver.SelectorResolver;
@@ -19,6 +20,7 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Strings;
 import org.elasticsearch.core.Tuple;
+import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.node.Node;
 
 import java.util.ArrayList;
@@ -246,6 +248,19 @@ public abstract class RemoteClusterAware implements LinkedProjectConfigService.L
             }
         }
         return perClusterIndices;
+    }
+
+    /**
+     * Checks an empty cluster selection against the original request options, before resolving any group to actual indices.
+     * Omitted expressions and the internal match-none expression do not count as a failed cluster selection.
+     */
+    public static void validateClusterGroups(String[] indices, Map<String, ?> groups, IndicesOptions requestOptions) {
+        if (requestOptions.allowNoIndices() == false
+            && groups.isEmpty()
+            && indices.length > 0
+            && IndexNameExpressionResolver.isNoneExpression(indices) == false) {
+            throw new IndexNotFoundException(String.join(",", indices));
+        }
     }
 
     public static String buildRemoteIndexName(String clusterAlias, String indexName) {

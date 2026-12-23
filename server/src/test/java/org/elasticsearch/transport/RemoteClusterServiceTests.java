@@ -428,6 +428,8 @@ public class RemoteClusterServiceTests extends ESTestCase {
                     Map<String, OriginalIndices> omitted = service.groupIndices(remotes, options, Strings.EMPTY_ARRAY, returnLocalAll);
                     Map<String, OriginalIndices> none = service.groupIndices(remotes, options, matchNone, returnLocalAll);
                     assertNotSame(omitted, none);
+                    RemoteClusterAware.validateClusterGroups(Strings.EMPTY_ARRAY, omitted, options);
+                    RemoteClusterAware.validateClusterGroups(matchNone, none, options);
                     if (returnLocalAll) {
                         assertOnlyGroup(omitted, local, options, Strings.EMPTY_ARRAY);
                         assertOnlyGroup(none, local, options, matchNone);
@@ -441,16 +443,15 @@ public class RemoteClusterServiceTests extends ESTestCase {
                         new String[] { "missing*:x" },
                         new String[] { "-missing*:*" }
                     )) {
+                        var groups = service.groupIndices(remotes, options, expressions, returnLocalAll);
+                        assertMutableEmptyGroups(groups);
                         if (allowNoIndices) {
-                            assertMutableEmptyGroups(service.groupIndices(remotes, options, expressions, returnLocalAll));
+                            RemoteClusterAware.validateClusterGroups(expressions, groups, options);
                         } else {
-                            var exception = expectThrows(
+                            expectThrows(
                                 IndexNotFoundException.class,
-                                () -> service.groupIndices(remotes, options, expressions, returnLocalAll)
+                                () -> RemoteClusterAware.validateClusterGroups(expressions, groups, options)
                             );
-                            for (String expression : expressions) {
-                                assertThat(exception.getMessage(), containsString(expression));
-                            }
                         }
                     }
 

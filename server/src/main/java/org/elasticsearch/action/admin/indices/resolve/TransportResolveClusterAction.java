@@ -133,6 +133,7 @@ public class TransportResolveClusterAction extends HandledTransportAction<Resolv
             }
         } else {
             remoteClusterIndices = remoteClusterService.groupIndices(request.indicesOptions(), request.indices(), false);
+            RemoteClusterAware.validateClusterGroups(request.indices(), remoteClusterIndices, request.indicesOptions());
         }
 
         OriginalIndices localIndices = remoteClusterIndices.remove(RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY);

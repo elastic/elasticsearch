@@ -225,6 +225,7 @@ public class TransportFieldCapabilitiesAction extends HandledTransportAction<Fie
                 request.indices(),
                 request.returnLocalAll()
             );
+        RemoteClusterAware.validateClusterGroups(request.indices(), remoteClusterIndices, originalIndicesOptions);
         final OriginalIndices localIndices = remoteClusterIndices.remove(RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY);
 
         final String[] concreteLocalIndices;

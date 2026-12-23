@@ -130,12 +130,12 @@ public class TransportGetCheckpointAction extends HandledTransportAction<Request
     protected void doExecute(Task task, Request request, ActionListener<Response> listener) {
         ClusterState clusterState = clusterService.state();
 
+        var originalOptions = request.indicesOptions();
         var indicesPerCluster = remoteClusterService.groupIndices(
-            crossProjectModeDecider.resolvesCrossProject(request)
-                ? indicesOptionsForCrossProjectFanout(request.indicesOptions())
-                : request.indicesOptions(),
+            crossProjectModeDecider.resolvesCrossProject(request) ? indicesOptionsForCrossProjectFanout(originalOptions) : originalOptions,
             request.indices()
         );
+        RemoteClusterAware.validateClusterGroups(request.indices(), indicesPerCluster, originalOptions);
 
         if (indicesPerCluster.isEmpty()) {
             var resolvedIndexExpressions = request.includeResolvedIndexExpressions() ? request.getResolvedIndexExpressions() : null;

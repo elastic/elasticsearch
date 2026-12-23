@@ -168,8 +168,21 @@ public class ResolvedIndices {
         RemoteClusterService remoteClusterService,
         long startTimeInMillis
     ) {
-        final Map<String, OriginalIndices> remoteClusterIndices = remoteClusterService.groupIndices(indicesOptions, indexNames);
+        final Map<String, OriginalIndices> groups = remoteClusterService.groupIndices(indicesOptions, indexNames);
+        RemoteClusterAware.validateClusterGroups(indexNames, groups, indicesOptions);
+        return resolveWithClusterGroups(groups, projectMetadata, indexNameExpressionResolver, startTimeInMillis);
+    }
 
+    /**
+     * Resolves the local indices from a mutable map of cluster groups, removing the local group from the supplied map.
+     * The caller validates the cluster selection separately against the original request options.
+     */
+    public static ResolvedIndices resolveWithClusterGroups(
+        Map<String, OriginalIndices> remoteClusterIndices,
+        ProjectMetadata projectMetadata,
+        IndexNameExpressionResolver indexNameExpressionResolver,
+        long startTimeInMillis
+    ) {
         final OriginalIndices localIndices = remoteClusterIndices.remove(RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY);
 
         Index[] concreteLocalIndices = localIndices == null

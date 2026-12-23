@@ -21,7 +21,6 @@ import org.elasticsearch.action.search.SearchSliceMissingException;
 import org.elasticsearch.action.support.ActionFilters;
 import org.elasticsearch.action.support.DefaultShardOperationFailedException;
 import org.elasticsearch.action.support.HandledTransportAction;
-import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.action.support.broadcast.BroadcastShardOperationFailedException;
 import org.elasticsearch.cluster.ProjectState;
 import org.elasticsearch.cluster.block.ClusterBlockException;
@@ -570,10 +569,12 @@ public class TransportTermsEnumAction extends HandledTransportAction<TermsEnumRe
             }
 
             this.resolveCrossProject = crossProjectModeDecider.resolvesCrossProject(request);
-            IndicesOptions groupingOptions = resolveCrossProject
-                ? indicesOptionsForCrossProjectFanout(request.indicesOptions())
-                : request.indicesOptions();
-            this.remoteClusterIndices = remoteClusterService.groupIndices(groupingOptions, request.indices());
+            var originalOptions = request.indicesOptions();
+            this.remoteClusterIndices = remoteClusterService.groupIndices(
+                resolveCrossProject ? indicesOptionsForCrossProjectFanout(originalOptions) : originalOptions,
+                request.indices()
+            );
+            RemoteClusterAware.validateClusterGroups(request.indices(), remoteClusterIndices, originalOptions);
             this.localIndices = remoteClusterIndices.remove(RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY);
 
             // update to concrete indices

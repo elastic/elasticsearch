@@ -163,6 +163,7 @@ public class TransportOpenPointInTimeAction extends HandledTransportAction<OpenP
             indicesOptionsForCrossProjectFanout(originalIndicesOptions),
             indices
         );
+        RemoteClusterAware.validateClusterGroups(indices, indicesPerCluster, originalIndicesOptions);
         // local indices resolution was already taken care of by the Security Action Filter
         indicesPerCluster.remove(RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY);
 

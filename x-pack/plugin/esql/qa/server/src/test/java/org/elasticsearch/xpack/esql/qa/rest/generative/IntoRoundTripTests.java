@@ -207,6 +207,39 @@ public class IntoRoundTripTests extends ESTestCase {
         assertThat(IntoRoundTrip.sourcesMatch("FROM employees,books", target), equalTo(false));
     }
 
+    public void testSourcesAfterASubqueryMatchTheTarget() {
+        String target = "into_target_3";
+        assertThat(IntoRoundTrip.sourcesMatch("from (from employees | where a > 1),*", target), equalTo(true));
+        assertThat(IntoRoundTrip.sourcesMatch("from (from employees),(from books | limit 5), into_t* | keep a", target), equalTo(true));
+        assertThat(IntoRoundTrip.sourcesMatch("from (from employees,into_t* metadata _id),books", target), equalTo(true));
+        assertThat(IntoRoundTrip.sourcesMatch("from (from employees | where a > 1),books", target), equalTo(false));
+        assertThat(IntoRoundTrip.sourcesMatch("from (from employees),books metadata _id | eval into_target_3 = 1", target), equalTo(false));
+    }
+
+    /** INTO writes rows past the implicit limit of the plain query, so one of those can be the row that explains a refusal. */
+    public void testRowsCutByTheImplicitLimitExplainARefusalByTheirColumn() {
+        List<Column> schema = List.of(column("_id", "keyword"), column("@timestamp", "date"));
+        List<List<Object>> cut = new ArrayList<>();
+        for (int i = 0; i < 1000; i++) {
+            cut.add(row(Integer.toString(i), "2020-01-01T00:00:00.000Z"));
+        }
+        List<List<Object>> whole = cut.subList(0, 999);
+        for (String error : List.of(
+            "version conflict, document already exists",
+            "timestamp field [@timestamp] is missing",
+            "data stream timestamp field [@timestamp] encountered multiple values"
+        )) {
+            assertThat(error, IntoRoundTrip.refusalIsExplained(error, attempt(schema, cut, IndexMode.LOGSDB)), equalTo(true));
+            assertThat(error, IntoRoundTrip.refusalIsExplained(error, attempt(schema, whole, IndexMode.LOGSDB)), equalTo(false));
+        }
+        // Without the column that the refusal is about, rows that were cut explain nothing.
+        List<Column> other = List.of(column("a", "keyword"), column("b", "date"));
+        assertThat(
+            IntoRoundTrip.refusalIsExplained("version conflict, document already exists", attempt(other, cut, IndexMode.LOGSDB)),
+            equalTo(false)
+        );
+    }
+
     public void testBoundOnRefusals() {
         IntoRoundTrip.assertBounded(19, 19);
         IntoRoundTrip.assertBounded(10, 20);

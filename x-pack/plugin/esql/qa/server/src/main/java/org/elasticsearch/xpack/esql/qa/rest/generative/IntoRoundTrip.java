@@ -27,7 +27,6 @@ import org.elasticsearch.xpack.esql.generator.command.source.FromGenerator;
 
 import java.io.IOException;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -126,7 +125,7 @@ final class IntoRoundTrip {
      * write, so a wildcard source such as {@code FROM *} reads it. This is not a refusal to write, so it counts separately.
      */
     private static final Pattern DESTINATION_IS_READ = Pattern.compile("INTO destination \\[[^\\]]+] is also read by the query");
-    private static final Pattern SOURCE_PATTERNS = Pattern.compile("\\b(?:from|ts)\\s+([^\\s|()]+)", Pattern.CASE_INSENSITIVE);
+    private static final Pattern SOURCE_COMMANDS = Pattern.compile("\\b(?:from|ts)\\s+", Pattern.CASE_INSENSITIVE);
 
     /**
      * A way a dynamically mapped destination can legitimately refuse a write: the error it answers with, and a check that the rows
@@ -357,8 +356,20 @@ final class IntoRoundTrip {
             }
             writesAtDestination++;
             long totalWritten = ((Number) into.result().get(0).get(0)).longValue();
+            if (totalWritten > MAX_RESULT_ROWS) {
+                // Past the limit nothing else counts the rows, so a write that reports more than it can hold fails here.
+                fail(
+                    Strings.format(
+                        "INTO reports [%d] rows, more than the [%d] its LIMIT allows\n  mode: %s\n  query: %s",
+                        totalWritten,
+                        MAX_RESULT_ROWS,
+                        mode.getName(),
+                        into.query()
+                    )
+                );
+            }
             checkStats(into, (int) totalWritten, mode);
-            if (totalWritten >= MAX_RESULT_ROWS) {
+            if (totalWritten == MAX_RESULT_ROWS) {
                 // The write was cut at the limit, so which rows were kept is arbitrary, and one row more than was written cannot be
                 // asked for.
                 return;
@@ -455,10 +466,57 @@ final class IntoRoundTrip {
 
     /** Whether a source of the query, a {@code FROM} or {@code TS} (also of a subquery), has a pattern that matches the index. */
     static boolean sourcesMatch(String query, String index) {
-        return SOURCE_PATTERNS.matcher(query)
+        return SOURCE_COMMANDS.matcher(query)
             .results()
-            .flatMap(source -> Arrays.stream(source.group(1).split(",")))
+            .flatMap(source -> indexPatterns(query, source.end()).stream())
             .anyMatch(pattern -> Regex.simpleMatch(pattern, index));
+    }
+
+    /**
+     * The index patterns in the list of sources that starts at {@code start}. A source can be a subquery in parentheses, as in
+     * {@code FROM (FROM employees),*}: it is skipped, as its own sources are a list of their own, and the patterns after it count.
+     */
+    private static List<String> indexPatterns(String query, int start) {
+        List<String> patterns = new ArrayList<>();
+        StringBuilder pattern = new StringBuilder();
+        int depth = 0;
+        for (int i = start; i < query.length(); i++) {
+            char c = query.charAt(i);
+            if (c == '(') {
+                depth++;
+            } else if (c == ')') {
+                if (depth == 0) {
+                    // The end of the subquery that this list is in.
+                    break;
+                }
+                depth--;
+            } else if (depth == 0) {
+                if (c == ',') {
+                    patterns.add(pattern.toString());
+                    pattern.setLength(0);
+                } else if (c == '|') {
+                    break;
+                } else if (Character.isWhitespace(c)) {
+                    if (pattern.isEmpty() == false && nextIsComma(query, i) == false) {
+                        // What follows is not a source: METADATA, or the end of the command.
+                        break;
+                    }
+                } else {
+                    pattern.append(c);
+                }
+            }
+        }
+        patterns.add(pattern.toString());
+        return patterns;
+    }
+
+    private static boolean nextIsComma(String query, int from) {
+        for (int i = from; i < query.length(); i++) {
+            if (Character.isWhitespace(query.charAt(i)) == false) {
+                return query.charAt(i) == ',';
+            }
+        }
+        return false;
     }
 
     /** Whether a written column is also the prefix of a dotted written column, such as {@code languages} and {@code languages.byte}. */
@@ -476,9 +534,14 @@ final class IntoRoundTrip {
     }
 
     /**
-     * Whether a double column holds a value that is not finite as a float. The rows are those of the plain query, so when its
-     * implicit limit may have cut them, the value can be in a row that is not among them, and a double column is enough.
+     * Whether the implicit limit may have cut the rows of the plain query. {@code INTO} writes rows past that limit, so a refusal can
+     * then be explained by a row that is not among them, and the column that the refusal is about is explanation enough.
      */
+    private static boolean mayBeCut(QueryExecuted ref) {
+        return IMPLICIT_LIMITS.contains(ref.result().size());
+    }
+
+    /** Whether a double column holds a value that is not finite as a float, or may hold one in a row that the plain query cut. */
     private static boolean hasDoubleOutOfFloatRange(Attempt attempt) {
         List<Column> schema = attempt.ref().outputSchema();
         List<Integer> doubles = IntStream.range(0, schema.size())
@@ -488,9 +551,8 @@ final class IntoRoundTrip {
         if (doubles.isEmpty()) {
             return false;
         }
-        List<List<Object>> rows = attempt.ref().result();
-        return IMPLICIT_LIMITS.contains(rows.size())
-            || rows.stream().anyMatch(row -> doubles.stream().anyMatch(i -> outOfFloatRange(row.get(i))));
+        return mayBeCut(attempt.ref())
+            || attempt.ref().result().stream().anyMatch(row -> doubles.stream().anyMatch(i -> outOfFloatRange(row.get(i))));
     }
 
     private static boolean outOfFloatRange(Object value) {
@@ -505,18 +567,22 @@ final class IntoRoundTrip {
         if (id < 0) {
             return false;
         }
+        if (mayBeCut(attempt.ref())) {
+            return true;
+        }
         List<Object> ids = attempt.ref().result().stream().map(row -> row.get(id)).filter(Objects::nonNull).toList();
         return ids.size() != new HashSet<>(ids).size();
     }
 
     private static boolean hasNullTimestamp(QueryExecuted ref) {
         int timestamp = indexOf(ref.outputSchema(), "@timestamp");
-        return timestamp >= 0 && ref.result().stream().anyMatch(row -> row.get(timestamp) == null);
+        return timestamp >= 0 && (mayBeCut(ref) || ref.result().stream().anyMatch(row -> row.get(timestamp) == null));
     }
 
     private static boolean hasMultiValuedTimestamp(QueryExecuted ref) {
         int timestamp = indexOf(ref.outputSchema(), "@timestamp");
-        return timestamp >= 0 && ref.result().stream().anyMatch(row -> row.get(timestamp) instanceof List<?> values && values.size() > 1);
+        return timestamp >= 0
+            && (mayBeCut(ref) || ref.result().stream().anyMatch(row -> row.get(timestamp) instanceof List<?> values && values.size() > 1));
     }
 
     private static boolean idIsNotAString(Attempt attempt) {

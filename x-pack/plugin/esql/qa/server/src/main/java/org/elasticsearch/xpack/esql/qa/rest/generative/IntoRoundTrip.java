@@ -677,7 +677,8 @@ final class IntoRoundTrip {
 
     /** The settings of a target index with the given {@code index.mode}; {@code standard} is the default and sets nothing. */
     private static Settings targetSettings(IndexMode mode) {
-        Settings.Builder settings = Settings.builder().put("index.number_of_replicas", 0);
+        // The replica count is left alone: serverless searches the replica, so a target without one cannot be read back.
+        Settings.Builder settings = Settings.builder();
         if (mode != IndexMode.STANDARD) {
             settings.put("index.mode", mode.getName());
         }

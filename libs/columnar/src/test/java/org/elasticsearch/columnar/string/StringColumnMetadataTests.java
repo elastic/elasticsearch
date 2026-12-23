@@ -19,7 +19,10 @@ import org.elasticsearch.columnar.substrate.ColumnIteratorMetadata;
 import org.elasticsearch.columnar.substrate.MonotonicWriter;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
 
 import static org.elasticsearch.columnar.ColumnarTestUtils.randomValidBlockSize;
 import static org.hamcrest.Matchers.containsString;
@@ -417,17 +420,54 @@ public class StringColumnMetadataTests extends ColumnarStringTestCase {
     public void testAKindRecordedTwiceIsCorrupt() throws IOException {
         final BytesRef[] docValues = uniqueValues(between(50, 400));
         withColumn(singleValued(docValues), NO_SUMMARY, (column, reader) -> {
+            final List<Byte> kinds = new ArrayList<>(List.of(SortedSeparatorsSkip.ID, BloomSkip.ID, ChunkRangeSkip.ID));
+            Collections.shuffle(kinds, random());
+            final byte kind = kinds.get(0);
+            final byte[] one = written(
+                plainOf(column).withSkippers(new StringColumnMetadata.Plain.Skipper(kind, 0, 1, 1)),
+                FormatVersion.CURRENT
+            );
+            final byte[] two = written(
+                plainOf(column).withSkippers(
+                    new StringColumnMetadata.Plain.Skipper(kind, 0, 1, 1),
+                    new StringColumnMetadata.Plain.Skipper(kinds.get(1), 8, 1, 1)
+                ),
+                FormatVersion.CURRENT
+            );
+            // The count is the first byte that differs; the second region follows the first, which takes 4 bytes.
+            final int count = Arrays.mismatch(one, two);
+            assertEquals(2, two[count]);
+            two[count + 1 + 4] = kind;
+            final CorruptIndexException e = expectThrows(
+                CorruptIndexException.class,
+                () -> StringColumnMetadata.readFrom(new ByteArrayDataInput(two), docValues.length, FormatVersion.CURRENT)
+            );
+            assertThat(e.getMessage(), containsString("recorded twice"));
+        });
+    }
+
+    public void testWritingAKindTwiceFails() throws IOException {
+        final BytesRef[] docValues = uniqueValues(between(50, 400));
+        withColumn(singleValued(docValues), NO_SUMMARY, (column, reader) -> {
             final byte kind = randomFrom(SortedSeparatorsSkip.ID, BloomSkip.ID, ChunkRangeSkip.ID);
             final StringColumnMetadata with = plainOf(column).withSkippers(
                 new StringColumnMetadata.Plain.Skipper(kind, 0, 1, 1),
                 new StringColumnMetadata.Plain.Skipper(kind, 8, 1, 1)
             );
-            final byte[] current = written(with, FormatVersion.CURRENT);
-            final CorruptIndexException e = expectThrows(
-                CorruptIndexException.class,
-                () -> StringColumnMetadata.readFrom(new ByteArrayDataInput(current), docValues.length, FormatVersion.CURRENT)
-            );
-            assertThat(e.getMessage(), containsString("recorded twice"));
+            expectThrows(AssertionError.class, () -> written(with, FormatVersion.CURRENT));
+        });
+    }
+
+    public void testWritingTooManyRegionsFails() throws IOException {
+        final BytesRef[] docValues = uniqueValues(between(50, 400));
+        withColumn(singleValued(docValues), NO_SUMMARY, (column, reader) -> {
+            final StringColumnMetadata.Plain.Skipper[] regions =
+                new StringColumnMetadata.Plain.Skipper[StringColumnMetadata.Plain.MAX_SKIPPERS + 1];
+            for (int i = 0; i < regions.length; i++) {
+                regions[i] = new StringColumnMetadata.Plain.Skipper((byte) i, 8L * i, 1, 1);
+            }
+            final StringColumnMetadata with = plainOf(column).withSkippers(regions);
+            expectThrows(AssertionError.class, () -> written(with, FormatVersion.CURRENT));
         });
     }
 

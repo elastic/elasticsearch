@@ -305,6 +305,17 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
             return chunkRanges == null ? new Skipper[] { skipper } : new Skipper[] { skipper, chunkRanges };
         }
 
+        private static boolean distinctKinds(Skipper[] skippers) {
+            for (int i = 0; i < skippers.length; i++) {
+                for (int j = 0; j < i; j++) {
+                    if (skippers[j].kind() == skippers[i].kind()) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+
         /** Takes the array over: the caller does not change it afterwards. */
         public Plain withSkippers(Skipper... skippers) {
             return new Plain(
@@ -424,6 +435,8 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
             values.writeTo(out, formatVersion);
             out.writeByte((byte) (valuesWorthNaming ? 1 : 0));
             if (formatVersion.onOrAfter(FormatVersion.VERSION_PLAIN_SKIP_LIST)) {
+                assert skippers.length <= MAX_SKIPPERS : "too many plain skippers [" + skippers.length + "]";
+                assert distinctKinds(skippers) : "a plain skip kind is recorded twice";
                 out.writeVInt(skippers.length);
                 for (Skipper skipper : skippers) {
                     skipper.writeTo(out);

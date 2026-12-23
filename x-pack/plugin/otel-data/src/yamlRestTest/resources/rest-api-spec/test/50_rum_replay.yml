@@ -138,6 +138,10 @@ teardown:
               properties:
                 replay_marker:
                   type: keyword
+                body:
+                  properties:
+                    text:
+                      type: match_only_text
   - do:
       indices.simulate_index_template:
         name: logs-rum.replay.otel-production
@@ -146,6 +150,18 @@ teardown:
   - match: { template.settings.index.sort.order: ["desc"] }
   - match: { template.lifecycle.data_retention: 30d }
   - match: { template.mappings.properties.replay_marker.type: keyword }
+  - do:
+      indices.create_data_stream:
+        name: logs-rum.replay.otel-custom
+  - do:
+      indices.get_data_stream:
+        name: logs-rum.replay.otel-custom
+  - set: { data_streams.0.indices.0.index_name: custom_backing_index }
+  - do:
+      indices.get_mapping:
+        index: $custom_backing_index
+  - match: { .$custom_backing_index.mappings.properties.body\.text.type: match_only_text }
+  - is_false: .$custom_backing_index.mappings.properties.body\.text.index
   - do:
       indices.simulate_index_template:
         name: logs-browser.otel-production

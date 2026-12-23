@@ -10,6 +10,11 @@ template:
     dynamic: true
     properties:
       # Replay payloads are read back through the message alias but never searched.
-      body.text:
-        type: text
-        index: false
+      # Object notation matches logs-otel@mappings, so @custom can override it with
+      # either body.properties.text or a dotted body.text key.
+      body:
+        type: object
+        properties:
+          text:
+            type: text
+            index: false

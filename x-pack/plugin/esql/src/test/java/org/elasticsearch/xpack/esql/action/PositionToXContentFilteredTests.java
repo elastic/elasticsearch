@@ -96,6 +96,21 @@ public class PositionToXContentFilteredTests extends ESTestCase {
         assertThat(valuesOf(value, Set.of(), Set.of()), equalTo("{\"columns\":[\"c\"],\"values\":[[{\"a\":1,\"b\":[\"x\"]}]]}"));
     }
 
+    /**
+     * JSON that starts with a comment is written as tokens, not copied as bytes: copied, the comment would end up in the response
+     * and make the whole body invalid JSON.
+     */
+    public void testASourceOfJsonThatStartsWithACommentIsRenderedWithoutIt() throws IOException {
+        Block block = TestBlockFactory.getNonBreakingInstance().newConstantBytesRefBlockWith(new BytesRef("/* note */ {\"a\":1}"), 1);
+        PositionToXContent value = PositionToXContent.positionToXContent(
+            new ColumnInfoImpl("c", DataType.SOURCE, null),
+            block,
+            ZONE,
+            new BytesRef()
+        );
+        assertThat(valuesOf(value, Set.of(), Set.of()), equalTo("{\"columns\":[\"c\"],\"values\":[[{\"a\":1}]]}"));
+    }
+
     public void testASourceValueThatTheFilterDropsIsNotRendered() throws IOException {
         assertThat(valuesOf(unrenderable(DataType.SOURCE), Set.of("columns"), Set.of()), equalTo("{\"columns\":[\"c\"]}"));
         assertThat(valuesOf(unrenderable(DataType.SOURCE), Set.of(), Set.of("values")), equalTo("{\"columns\":[\"c\"]}"));

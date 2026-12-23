@@ -82,16 +82,42 @@ public class ClientHitTests extends ESTestCase {
     }
 
     /**
-     * A _source stored as YAML without its leading "---" can't be indexed again as it is, so the hit hands it on as JSON, which lets
-     * reindex copy it and update by query rewrite it.
+     * A _source stored as YAML without its leading "---" can't be indexed again as it is, so the hit hands it on with the marker
+     * put in front. Nothing else changes, so a value such as {@code 1.2300} keeps the text it was indexed with.
      */
-    public void testMarkerlessYamlSourceIsReEncodedAsJson() {
-        assertReEncodedAsJson("a: 1\nb:\n  - x\n", Map.of("a", 1, "b", List.of("x")));
+    public void testMarkerlessYamlSourceGetsTheMarker() {
+        SearchHit searchHit = new SearchHit(randomInt(), randomAlphaOfLengthBetween(1, 20));
+        searchHit.sourceRef(new BytesArray("v: 1.2300\nb:\n  - x\n"));
+        ClientHit clientHit = new ClientHit(searchHit);
+        try {
+            assertThat(clientHit.getSource().utf8ToString(), equalTo("---\nv: 1.2300\nb:\n  - x\n"));
+            assertThat(clientHit.getXContentType(), equalTo(XContentType.YAML));
+            assertThat(XContentHelper.xContentType(clientHit.getSource()), equalTo(XContentType.YAML));
+        } finally {
+            clientHit.release();
+            searchHit.decRef();
+        }
     }
 
-    /** JSON that starts with a comment is the other source the primary rejects. */
-    public void testJsonSourceWithALeadingCommentIsReEncodedAsJson() {
-        assertReEncodedAsJson("/* note */ {\"a\":1}", Map.of("a", 1));
+    /**
+     * JSON that starts with a comment is the other source the primary rejects. It is handed on without the comment, and its numbers
+     * keep the text they were written with, which a keyword field would index as it is.
+     */
+    public void testJsonSourceWithALeadingCommentLosesOnlyTheComment() {
+        SearchHit searchHit = new SearchHit(randomInt(), randomAlphaOfLengthBetween(1, 20));
+        searchHit.sourceRef(new BytesArray("/* note */ {\"v\":1.2300,\"w\":[1e3,-0.0],\"s\":\"x\",\"n\":null,\"t\":true,\"o\":{}}"));
+        ClientHit clientHit = new ClientHit(searchHit);
+        try {
+            assertThat(
+                clientHit.getSource().utf8ToString(),
+                equalTo("{\"v\":1.2300,\"w\":[1e3,-0.0],\"s\":\"x\",\"n\":null,\"t\":true,\"o\":{}}")
+            );
+            assertThat(clientHit.getXContentType(), equalTo(XContentType.JSON));
+            assertThat(XContentHelper.xContentType(clientHit.getSource()), equalTo(XContentType.JSON));
+        } finally {
+            clientHit.release();
+            searchHit.decRef();
+        }
     }
 
     /** YAML that does have its marker is recognised as usual, so the bytes and the type are passed through untouched. */
@@ -109,29 +135,15 @@ public class ClientHitTests extends ESTestCase {
         }
     }
 
-    /** A source that looks like YAML at its first token but is not well-formed is left as it is, for the write to reject. */
-    public void testMalformedSourceIsLeftAsItIs() {
-        BytesReference source = new BytesArray("a: 1\n\tb: [");
+    /** A source that starts like JSON after a comment but is not well-formed is left as it is, for the write to reject. */
+    public void testMalformedJsonSourceWithALeadingCommentIsLeftAsItIs() {
+        BytesReference source = new BytesArray("/* note */ {\"a\":");
         SearchHit searchHit = new SearchHit(randomInt(), randomAlphaOfLengthBetween(1, 20));
         searchHit.sourceRef(source);
         ClientHit clientHit = new ClientHit(searchHit);
         try {
             assertThat(clientHit.getSource(), equalTo(source));
-            assertThat(clientHit.getXContentType(), equalTo(XContentType.YAML));
-        } finally {
-            clientHit.release();
-            searchHit.decRef();
-        }
-    }
-
-    private void assertReEncodedAsJson(String stored, Map<String, Object> expected) {
-        SearchHit searchHit = new SearchHit(randomInt(), randomAlphaOfLengthBetween(1, 20));
-        searchHit.sourceRef(new BytesArray(stored));
-        ClientHit clientHit = new ClientHit(searchHit);
-        try {
             assertThat(clientHit.getXContentType(), equalTo(XContentType.JSON));
-            assertThat(XContentHelper.xContentType(clientHit.getSource()), equalTo(XContentType.JSON));
-            assertThat(XContentHelper.convertToMap(clientHit.getSource(), false, XContentType.JSON).v2(), equalTo(expected));
         } finally {
             clientHit.release();
             searchHit.decRef();

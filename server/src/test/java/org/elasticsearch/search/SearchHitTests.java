@@ -273,6 +273,25 @@ public class SearchHitTests extends AbstractWireSerializingTestCase<SearchHit> {
         }
     }
 
+    /**
+     * JSON that starts with a comment is written as tokens, not copied as bytes: copied, the comment would end up in the response
+     * and make the whole body invalid JSON.
+     */
+    public void testToXContentDoesNotCopyACommentFromAJsonSource() throws IOException {
+        SearchHit searchHit = new SearchHit(1, "id1");
+        try {
+            searchHit.score(1.5f);
+            searchHit.sourceRef(new BytesArray("/* note */ {\"a\":1,\"b\":[2]}"));
+            XContentBuilder builder = JsonXContent.contentBuilder();
+            searchHit.toXContent(builder, ToXContent.EMPTY_PARAMS);
+            assertEquals("""
+                {"_id":"id1","_score":1.5,"_source":{"a":1,"b":[2]}}""", Strings.toString(builder));
+            assertEquals("{\"a\":1,\"b\":[2]}", searchHit.getSourceAsString());
+        } finally {
+            searchHit.decRef();
+        }
+    }
+
     public void testToXContentOfGenuinelyUndetectableSourceStillThrows() throws IOException {
         // Genuinely undetectable bytes (not YAML stored without its leading "---") still fail, as before.
         SearchHit searchHit = new SearchHit(1, "id1");

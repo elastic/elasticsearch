@@ -41,10 +41,11 @@ import org.elasticsearch.xcontent.Text;
 import org.elasticsearch.xcontent.ToXContentFragment;
 import org.elasticsearch.xcontent.ToXContentObject;
 import org.elasticsearch.xcontent.XContentBuilder;
+import org.elasticsearch.xcontent.XContentParser;
+import org.elasticsearch.xcontent.XContentParserConfiguration;
 import org.elasticsearch.xcontent.XContentType;
 
 import java.io.IOException;
-import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -492,7 +493,8 @@ public final class SearchHit implements Writeable, ToXContentObject, RefCounted 
                     "Compressor detection can only be called on some xcontent bytes or compressed xcontent bytes"
                 );
             }
-            return XContentHelper.convertToJson(bytes, false, sourceType);
+            // JSON that starts with a comment is rewritten too, so that the string is JSON
+            return XContentHelper.convertToJson(bytes, XContentHelper.xContentType(bytes) == null, sourceType);
         } catch (IOException e) {
             throw new ElasticsearchParseException("failed to convert source to a json string");
         }
@@ -941,10 +943,19 @@ public final class SearchHit implements Writeable, ToXContentObject, RefCounted 
             } else {
                 XContentType sourceType = XContentHelper.xContentTypeOfSource(source);
                 if (sourceType != null) {
-                    // A source the plain sniff misses, such as YAML stored without its leading "---". writeRawField's own
-                    // detection would fail on it, so write the bytes directly with the type found here.
-                    try (InputStream stream = source.streamInput()) {
-                        builder.rawField(SourceFieldMapper.NAME, stream, sourceType);
+                    // A source the plain sniff misses: YAML stored without its leading "---", or JSON that starts with a comment.
+                    // writeRawField's own detection would fail on it, and copying its bytes as they are could put a comment into
+                    // the response, so parse it with the type found here and write the tokens.
+                    builder.field(SourceFieldMapper.NAME);
+                    try (
+                        XContentParser parser = XContentHelper.createParserNotCompressed(
+                            XContentParserConfiguration.EMPTY,
+                            source,
+                            sourceType
+                        )
+                    ) {
+                        parser.nextToken();
+                        builder.copyCurrentStructure(parser);
                     }
                 } else {
                     // Genuinely undetectable: preserve the original failure.

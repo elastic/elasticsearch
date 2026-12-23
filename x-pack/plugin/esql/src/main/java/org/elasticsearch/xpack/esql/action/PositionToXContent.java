@@ -278,6 +278,20 @@ public abstract class PositionToXContent {
                             return builder.nullValue();
                         }
                     }
+                    if (XContentHelper.xContentType(bytes) == null) {
+                        // Only the fallback recognised it: YAML stored without its leading "---", or JSON that starts with a
+                        // comment. Copying the bytes as they are could put a comment into the response, so write the tokens.
+                        try (
+                            XContentParser parser = XContentHelper.createParserNotCompressed(
+                                XContentParserConfiguration.EMPTY,
+                                bytes,
+                                sourceType
+                            )
+                        ) {
+                            parser.nextToken();
+                            return builder.copyCurrentStructure(parser);
+                        }
+                    }
                     /*
                      * _source is already serialised, so copy its bytes into the response instead of parsing and
                      * re-emitting every token. rawValue only does the raw copy when the output is JSON of the same content

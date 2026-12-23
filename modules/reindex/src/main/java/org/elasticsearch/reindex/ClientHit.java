@@ -9,7 +9,9 @@
 
 package org.elasticsearch.reindex;
 
+import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
+import org.elasticsearch.common.bytes.CompositeBytesReference;
 import org.elasticsearch.common.document.DocumentField;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.index.SliceIndexing;
@@ -34,6 +36,7 @@ class ClientHit implements PaginatedHitSource.Hit {
     private final SearchHit delegate;
     private final BytesReference source;
     private final XContentType sourceType;
+    private static final BytesReference YAML_MARKER = new BytesArray("---\n");
 
     ClientHit(SearchHit delegate) {
         delegate.mustIncRef();
@@ -41,31 +44,69 @@ class ClientHit implements PaginatedHitSource.Hit {
         BytesReference sourceRef = delegate.hasSource() ? delegate.getSourceRef() : null;
         XContentType type = sourceRef != null ? XContentHelper.xContentTypeOfSource(sourceRef) : null;
         if (type != null && XContentHelper.xContentType(sourceRef) == null) {
-            // Only the fallback in xContentTypeOfSource recognised this source (YAML stored without its leading "---", or JSON
-            // that starts with a comment). The primary rejects a source like that when it is indexed, so hand it on as plain JSON:
-            // reindex then copies the document, and update by query rewrites it, instead of failing it.
-            BytesReference json = toJson(sourceRef, type);
-            if (json != null) {
-                sourceRef = json;
-                type = XContentType.JSON;
+            // Only the fallback in xContentTypeOfSource recognised this source: YAML stored without its leading "---", or JSON that
+            // starts with a comment. The primary rejects a source like that when it is indexed, so make it recognisable first, so
+            // that reindex copies the document and update by query rewrites it, instead of failing it. Neither fix changes a value.
+            if (type == XContentType.YAML) {
+                sourceRef = CompositeBytesReference.of(YAML_MARKER, sourceRef);
+            } else {
+                assert type == XContentType.JSON : type;
+                BytesReference withoutComments = withoutComments(sourceRef);
+                if (withoutComments != null) {
+                    sourceRef = withoutComments;
+                }
             }
         }
         this.source = sourceRef;
         this.sourceType = type;
     }
 
-    /** Re-encodes the object in {@code source} as JSON, or returns {@code null} if the bytes turn out not to be well-formed. */
-    private static BytesReference toJson(BytesReference source, XContentType type) {
+    /**
+     * Rewrites JSON that starts with a comment without the comments, or returns {@code null} if the bytes turn out not to be
+     * well-formed. Numbers are written as they were read: a JSON parser would turn {@code 1.2300} into {@code 1.23}, and a field
+     * mapped as {@code keyword} would then index a different term.
+     */
+    private static BytesReference withoutComments(BytesReference source) {
         try (
-            XContentParser parser = XContentHelper.createParserNotCompressed(XContentParserConfiguration.EMPTY, source, type);
+            XContentParser parser = XContentHelper.createParserNotCompressed(XContentParserConfiguration.EMPTY, source, XContentType.JSON);
             XContentBuilder builder = XContentFactory.jsonBuilder()
         ) {
-            parser.nextToken();
-            builder.copyCurrentStructure(parser);
+            int depth = 0;
+            XContentParser.Token token = parser.nextToken();
+            do {
+                switch (token) {
+                    case START_OBJECT -> {
+                        builder.startObject();
+                        depth++;
+                    }
+                    case END_OBJECT -> {
+                        builder.endObject();
+                        depth--;
+                    }
+                    case START_ARRAY -> {
+                        builder.startArray();
+                        depth++;
+                    }
+                    case END_ARRAY -> {
+                        builder.endArray();
+                        depth--;
+                    }
+                    case FIELD_NAME -> builder.field(parser.currentName());
+                    case VALUE_STRING -> builder.value(parser.text());
+                    case VALUE_NUMBER -> builder.rawValue(parser.text());
+                    case VALUE_BOOLEAN -> builder.value(parser.booleanValue());
+                    case VALUE_NULL -> builder.nullValue();
+                    case VALUE_EMBEDDED_OBJECT -> throw new XContentParseException(
+                        parser.getTokenLocation(),
+                        "unexpected embedded value in a JSON source"
+                    );
+                }
+                token = depth > 0 ? parser.nextToken() : null;
+            } while (token != null);
             return BytesReference.bytes(builder);
         } catch (IOException | XContentParseException e) {
             // The type was found from the first token only, so a later syntax error is still possible. Keep the original bytes
-            // and let the write fail for this one document, as it would have without the re-encoding.
+            // and let the write fail for this one document, as it would have without the rewrite.
             return null;
         }
     }

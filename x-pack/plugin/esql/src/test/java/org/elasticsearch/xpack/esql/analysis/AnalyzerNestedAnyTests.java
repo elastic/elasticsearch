@@ -13,10 +13,14 @@ import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.esql.TestAnalyzer;
 import org.elasticsearch.xpack.esql.VersionMode;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
+import org.elasticsearch.xpack.esql.analysis.rules.BindNestedAny;
+import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.Literal;
+import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.TextEsField;
 import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
@@ -27,6 +31,7 @@ import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedAny;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Or;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
+import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.junit.Before;
 
@@ -66,6 +71,19 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
     @Override
     protected List<String> filteredWarnings() {
         return withDefaultLimitWarning(super.filteredWarnings());
+    }
+
+    /** Every node keeps its input, which is as wide as all the columns below it, so a long chain of commands must not ask for it. */
+    public void testNestedFieldReadsOfANodeWithoutNestedAnyDoNotReadItsInput() {
+        UnionAllOutputReferencesTests.CountingList output = new UnionAllOutputReferencesTests.CountingList(
+            UnionAllOutputReferencesTests.attributes(between(1, 100))
+        );
+        LogicalPlan relation = UnionAllOutputReferencesTests.relation("a", output);
+        Eval eval = new Eval(Source.EMPTY, relation, List.of(new Alias(Source.EMPTY, "x", Literal.TRUE)));
+        output.reads = 0;
+
+        assertThat(BindNestedAny.nestedFieldReads(eval), empty());
+        assertThat(output.reads, equalTo(0));
     }
 
     public void testWhereBindsToANestedPredicate() {

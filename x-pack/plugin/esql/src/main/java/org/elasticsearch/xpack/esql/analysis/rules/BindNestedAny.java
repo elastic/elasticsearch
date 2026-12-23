@@ -59,12 +59,12 @@ import java.util.SortedMap;
 public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalPlan, AnalyzerContext> {
     /**
      * The attributes that the {@code NESTED_ANY} calls of {@code plan} read from the nested objects, see {@link #isNestedFieldRead}.
+     * Only a plan with such a call is asked for its input: every node keeps that set, which is as wide as all the columns below it.
      */
     public static Set<NameId> nestedFieldReads(LogicalPlan plan) {
-        AttributeSet input = plan.inputSet();
         Set<NameId> reads = new HashSet<>();
         plan.forEachExpression(NestedAny.class, nested -> nested.body().forEachDown(FieldAttribute.class, field -> {
-            if (isNestedFieldRead(field, input)) {
+            if (isNestedFieldRead(field, plan.inputSet())) {
                 reads.add(field.id());
             }
         }));

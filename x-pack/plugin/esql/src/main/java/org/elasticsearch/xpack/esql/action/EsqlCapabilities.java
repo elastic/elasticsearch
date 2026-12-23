@@ -5594,6 +5594,12 @@ public class EsqlCapabilities {
         */
         NESTED_SEARCHES_CHILD_OF_COLUMN_TYPE(NESTED_EXPAND.isEnabled()),
 
+        /**
+         * {@code TS} {@code STATS} with two groupings of the same name, such as {@code BY pod = TO_UPPER(pod), pod}, keeps the last
+         * one with a shadow warning, like a regular {@code STATS}. It used to fail with "optimized incorrectly".
+         */
+        FIX_TS_STATS_DUPLICATE_GROUPING_NAMES,
+
         // Last capability should still have a comma for fewer merge conflicts when adding new ones :)
         // This comment prevents the semicolon from being on the previous capability when Spotless formats the file.
         ;

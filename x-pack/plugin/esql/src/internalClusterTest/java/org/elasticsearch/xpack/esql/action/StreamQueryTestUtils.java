@@ -452,9 +452,10 @@ public final class StreamQueryTestUtils {
      * Streams stored in the stream index, and reads of them over HTTP, for the integration tests of the stream endpoints. The tests of
      * {@code GET} and {@code DELETE} share it: they differ in what they do with the streams.
      * <p>
-     * A stream comes from {@link #createStream}, a {@link SystemIndexStreamWriter} that the test drives, or from {@link #postAndStore}, a
-     * real {@code POST /_query/stream} with {@code store: all}. The cluster needs real HTTP ({@code addMockHttpTransport} is
-     * {@code false}), and the cluster setting {@code BatchIndexingEnabled.BATCH_INDEXING} on.
+     * A stream comes from {@link #createStream}, a {@link SystemIndexStreamWriter} that the test drives, or from {@link #postAndStore},
+     * which runs a query the way the REST handler of {@code POST /_query/stream} does with {@code store: all}, through its response
+     * listener and without an HTTP request. The reads and deletes need real HTTP ({@code addMockHttpTransport} is {@code false}), and
+     * the cluster setting {@code BatchIndexingEnabled.BATCH_INDEXING} on.
      */
     public static final class StoredStreams {
 

@@ -40,8 +40,9 @@ import static org.elasticsearch.xpack.core.ClientHelper.ESQL_ORIGIN;
  * A stream that is still {@code RUNNING} when it is deleted, with force or after its writer failed, is only tombstoned, as it has no
  * number of pages yet: readers no longer find it, and the reaper of expired streams removes what is stored.
  * <p>
- * Unlike the async service, it does not turn every failure into a {@code 404}. A {@code 404} says that nothing is stored under the id
- * now: a delete that comes before the first write of the stream can be repeated.
+ * Unlike the async service, it does not turn every failure into a {@code 404}. Before the caller is known to be allowed, every failure
+ * of the check is a {@code 404}, so the caller learns nothing about the stream. After that, a {@code 404} says that nothing is stored
+ * under the id now, and other failures are passed on: a delete that comes before the first write of the stream can be repeated.
  */
 public class DeleteStreamResultsService {
 

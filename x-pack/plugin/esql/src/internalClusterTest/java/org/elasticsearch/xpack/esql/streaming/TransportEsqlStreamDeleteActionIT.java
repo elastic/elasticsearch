@@ -68,12 +68,13 @@ import static org.hamcrest.Matchers.nullValue;
 
 /**
  * Tests {@link TransportEsqlStreamDeleteAction} on three nodes, with security off, so every caller owns every stream. That the owner is
- * checked is tested in {@code DeleteStreamResultsServiceTests}, and with security on in {@code EsqlStreamSecurityIT}.
+ * checked is tested in {@code DeleteStreamResultsServiceIT}. With security on the action is not reachable yet, as
+ * {@code EsqlStreamSecurityIT} shows: that test comes with the {@code RBACEngine} change.
  * <ul>
  *   <li>Routing: the delete runs on the node of the stream task, and when that node has left the cluster it force deletes what is stored.
  *   Streams are stored directly and stream tasks are registered by hand.</li>
  *   <li>{@code DELETE /_query/stream/{id}} over HTTP, sent to every node, of streams that a test writes page by page and of one that a
- *   {@code POST /_query/stream} stored. These need real HTTP and the batch indexing setting, which {@link #setUpStreams} sets.</li>
+ *   stream query stored. These need real HTTP and the batch indexing setting, which {@link #setUpStreams} sets.</li>
  * </ul>
  */
 @ESIntegTestCase.ClusterScope(scope = TEST, numDataNodes = 3, numClientNodes = 0)
@@ -88,6 +89,7 @@ public class TransportEsqlStreamDeleteActionIT extends AbstractEsqlIntegTestCase
     public static void disableForReleaseBuilds() {
         assumeTrue("ES|QL streaming is not available in release builds yet", Build.current().isSnapshot());
         assumeTrue("requires batch indexing", BatchIndexingEnabled.FEATURE_FLAG.isEnabled());
+        assumeTrue("requires stored streams", EsqlStreamResultsIndexDescriptor.FEATURE_FLAG.isEnabled());
     }
 
     @Override

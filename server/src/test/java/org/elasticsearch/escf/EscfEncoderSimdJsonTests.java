@@ -956,7 +956,7 @@ public class EscfEncoderSimdJsonTests extends ESTestCase {
     private static List<String> numberTexts(EscfBatch batch) throws IOException {
         List<String> texts = new ArrayList<>();
         SourceRowXContentParser.SchemaNode tree = SourceRowXContentParser.buildSchemaTree(batch.schema());
-        try (SourceRowXContentParser parser = new SourceRowXContentParser(tree, batch.row(0))) {
+        try (SourceRowXContentParser parser = new SourceRowXContentParser(tree, batch.rowCursor().advanceTo(0))) {
             XContentParser.Token token;
             while ((token = parser.nextToken()) != null) {
                 if (token == XContentParser.Token.VALUE_NUMBER) {
@@ -1635,7 +1635,7 @@ public class EscfEncoderSimdJsonTests extends ESTestCase {
 
     private static Map<String, Object> reconstruct(EscfBatch batch, int row) throws IOException {
         try (XContentBuilder builder = JsonXContent.contentBuilder()) {
-            SourceRowToXContent.writeRow(batch.row(row), batch.schema(), builder);
+            SourceRowToXContent.writeRow(batch.rowCursor().advanceTo(row), batch.schema(), builder);
             return XContentHelper.convertToMap(BytesReference.bytes(builder), false, XContentType.JSON).v2();
         }
     }
@@ -1654,7 +1654,7 @@ public class EscfEncoderSimdJsonTests extends ESTestCase {
             encoder.addDocument(new BytesArray(json), XContentType.JSON, 0);
             try (EscfBatch batch = encoder.buildPartition(0)) {
                 int itemsCol = findColumn(batch, "items");
-                ArrayReader array = batch.row(0).getArrayValue(itemsCol);
+                ArrayReader array = batch.rowCursor().advanceTo(0).getArrayValue(itemsCol);
                 assertTrue(array.next());
                 KeyValueReader kv = array.nestedKeyValue();
                 List<String> keys = new ArrayList<>();

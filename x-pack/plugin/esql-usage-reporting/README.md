@@ -1,8 +1,8 @@
 # esql-usage-reporting
 
-Reports the CPU time of ES|QL queries over external sources (Data Federation) to the Elastic Usage API, so that it can be metered
-on hosted (ECH) deployments. Serverless has its own collector; this plugin is `STATEFUL_ONLY` and is not loaded when stateless is
-enabled, because two meters would count the same queries twice.
+Reports the CPU time of ES|QL queries over external sources (Data Federation) to the Elastic Usage API, so that it can be metered:
+on hosted (ECH) deployments, and to the usage store of the cluster on self-managed ones. Serverless has its own collector; this
+plugin is `STATEFUL_ONLY` and is not loaded when stateless is enabled, because two meters would count the same queries twice.
 
 ## Never active on Serverless
 
@@ -34,9 +34,9 @@ is a candidate for the local store. One INFO line, `usage-reporting sink-selecte
 chosen; no line carries a setting value.
 
 `enabled` keeps its meaning and its default (`false`): this rule changes no behaviour for a node that has not enabled the plugin.
-Known gap: a hosted node whose Cloud injection failed completely (no setting of the Usage API at all) is indistinguishable from a self-managed one, so the real `LocalSinkFactory` must itself refuse to report a store on a hosted deployment.
+Known gap: a hosted node whose Cloud injection failed completely (no setting of the Usage API at all) is indistinguishable from a self-managed one. `StoreLocalSinkFactory` does not refuse it: it reports a store whenever the feature flag of the store plugin is on.
 
-The publisher for the store exists but is not wired yet (`LocalSinkFactory` has no real implementation), so for now no node finds a store and rule 3 applies.
+The local store is found through the feature flag `metering_usage_store` of the `x-pack-metering-usage-store` plugin (`es.metering_usage_store_feature_flag_enabled`, on in snapshot builds, off in release builds). This plugin extends that plugin, so it does not load without it. `StoreLocalSinkFactory` builds `StoreUsagePublisher` with `ActionStoreWriter`, which calls the store's local-only action `StoreUsageAction` with the `metering` origin; a failure with status 429 or 503 is a retry of the whole batch; any other failure, and a wait that times out, is thrown and is a retry as well (logged as a warning from the first time). Record ids are the same as on hosted (`<usage type>:<node id>:<deployment id>:<drain time>`, with the node id in both places), and no `usage.sub_type` or metadata is sent.
 
 ## Activation
 
@@ -170,9 +170,9 @@ millisecond that each drain drops, and the usage recorded since the last drain.
 
 ## Status
 
-This is the skeleton: it creates the plugin, the settings, the listener and the interfaces of the collector, each with a no-op or
-simple implementation. Nothing is reported yet. The package javadoc describes the flow. Each following change replaces one factory
-method of `UsageComponents`:
+Everything is wired. What is not in this plugin: the usage store of Core/Infra persists nothing yet (its store is a no-op), so with the
+store sink the records reach the store's action and are then discarded. The package javadoc describes the flow. Each piece below
+has a factory method in `UsageComponents`; the store sink is built by `StoreLocalSinkFactory`:
 
 | Piece | Added by |
 |---|---|
@@ -182,3 +182,4 @@ method of `UsageComponents`:
 | `PendingStore` (bounded, oldest dropped first) | the store change |
 | `UsagePublisher` (HTTP over mutual TLS, failure classes, bad record isolation) | the publisher change |
 | fake Usage API and integration tests | the fake API change |
+| `StoreUsagePublisher`, `ActionStoreWriter`, `StoreLocalSinkFactory` (the local store sink) | the store sink change |

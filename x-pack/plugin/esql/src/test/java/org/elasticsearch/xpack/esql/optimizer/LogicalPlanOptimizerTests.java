@@ -97,6 +97,7 @@ import org.elasticsearch.xpack.esql.expression.function.scalar.string.ChangeCase
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.Concat;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.StartsWith;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.ToLower;
+import org.elasticsearch.xpack.esql.expression.function.scalar.string.ToUpper;
 import org.elasticsearch.xpack.esql.expression.function.vector.Knn;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.And;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Not;
@@ -7603,11 +7604,6 @@ public class LogicalPlanOptimizerTests extends AbstractLogicalPlanOptimizerTests
     }
 
     /**
-     * Regression for https://github.com/elastic/elasticsearch/issues/153507:
-     * a TS STATS aggregate alias that collides with a grouping key must be shadowed (grouping wins)
-     * when TranslateTimeSeriesAggregate builds the PackDims Project, matching non-TS STATS behavior.
-     */
-    /**
      * Grouping by a non-dimension TEXT field while dropping all aggregates must not change the output type to KEYWORD.
      */
     public void testMetricsTextGroupingKeepsTypeWhenAggregatesDropped() {
@@ -7616,6 +7612,9 @@ public class LogicalPlanOptimizerTests extends AbstractLogicalPlanOptimizerTests
         assertThat(plan.output().stream().map(Attribute::name).toList(), equalTo(List.of("event_log")));
     }
 
+    /**
+     * A TS STATS aggregate alias that collides with a grouping key must be shadowed (grouping wins), matching non-TS STATS behavior.
+     */
     public void testMetricsAggregateAliasCollidesWithGroupingKey() {
         assumeTrue(
             "Requires fix for TS STATS alias/grouping shadowing",
@@ -7625,6 +7624,153 @@ public class LogicalPlanOptimizerTests extends AbstractLogicalPlanOptimizerTests
 
         assertThat(plan.output().stream().map(Attribute::name).toList(), equalTo(List.of("pod")));
         assertWarnings("Line 1:16: Field 'pod' shadowed by field at line 1:60");
+    }
+
+    /**
+     * The last of two groupings of the same name wins in TS STATS, as in a regular STATS. Grouping by a dimension used to fail
+     * in the optimizer.
+     */
+    public void testMetricsDuplicateGroupingNamesOnDimension() {
+        LogicalPlan plan = planMetricsStatement("TS k8s | STATS m = max(rate(network.total_cost)) BY pod = TO_UPPER(pod), pod");
+
+        assertThat(plan.output().stream().map(Attribute::name).toList(), equalTo(List.of("m", "pod")));
+        assertFalse("the shadowed grouping is gone", containsExpression(plan, ToUpper.class));
+        assertWarnings("Line 1:53: Field 'pod' shadowed by field at line 1:74");
+    }
+
+    /**
+     * The order of the groupings decides which one wins.
+     */
+    public void testMetricsDuplicateGroupingNamesLastWins() {
+        LogicalPlan plan = planMetricsStatement("TS k8s | STATS m = max(rate(network.total_cost)) BY pod, pod = TO_UPPER(pod)");
+
+        assertThat(plan.output().stream().map(Attribute::name).toList(), equalTo(List.of("m", "pod")));
+        assertTrue("the last grouping is kept", containsExpression(plan, ToUpper.class));
+        assertWarnings("Line 1:53: Field 'pod' shadowed by field at line 1:58");
+    }
+
+    /**
+     * Without a dimension grouping the optimizer used to repair the plan, but the analyzer left a missing reference behind.
+     */
+    public void testMetricsDuplicateGroupingNamesOnNonDimension() {
+        LogicalPlan plan = planMetricsStatement(
+            "TS k8s | STATS m = max(rate(network.total_cost)) BY x = TO_UPPER(event), x = TO_LOWER(event)"
+        );
+
+        assertThat(plan.output().stream().map(Attribute::name).toList(), equalTo(List.of("m", "x")));
+        assertFalse("the shadowed grouping is gone", containsExpression(plan, ToUpper.class));
+        assertTrue("the last grouping is kept", containsExpression(plan, ToLower.class));
+        assertWarnings("Line 1:53: Field 'x' shadowed by field at line 1:74");
+    }
+
+    public void testMetricsDuplicateGroupingNamesOnDimensionAndNonDimension() {
+        LogicalPlan plan = planMetricsStatement("TS k8s | STATS m = max(rate(network.total_cost)) BY event = cluster, event, pod");
+
+        assertThat(plan.output().stream().map(Attribute::name).toList(), equalTo(List.of("m", "event", "pod")));
+        assertWarnings("Line 1:53: Field 'event' shadowed by field at line 1:70");
+    }
+
+    public void testMetricsDuplicateGroupingNamesOnUnmappedField() {
+        String mode = randomFrom("nullify", "load", "load_all");
+        String statement = "SET unmapped_fields=\""
+            + mode
+            + "\"; TS k8s | STATS m = max(rate(network.total_cost)) BY missing = "
+            + "TO_UPPER(missing), missing, cluster";
+        LogicalPlan plan = planMetricsStatement(statement);
+
+        assertThat(plan.output().stream().map(Attribute::name).toList(), equalTo(List.of("m", "missing", "cluster")));
+        assertFalse("the shadowed grouping is gone", containsExpression(plan, ToUpper.class));
+        int column = statement.indexOf("missing =") + 1;
+        int shadowingColumn = statement.indexOf("missing, cluster") + 1;
+        assertWarnings("Line 1:" + column + ": Field 'missing' shadowed by field at line 1:" + shadowingColumn);
+    }
+
+    public void testMetricsDuplicateGroupingNamesOnTwoDimensions() {
+        LogicalPlan plan = planMetricsStatement("TS k8s | STATS m = max(rate(network.total_cost)) BY x = cluster, x = pod");
+
+        assertThat(plan.output().stream().map(Attribute::name).toList(), equalTo(List.of("m", "x")));
+        List<String> firstPassFields = firstPass(plan).aggregates()
+            .stream()
+            .flatMap(aggregate -> aggregate.references().stream())
+            .map(Attribute::name)
+            .toList();
+        assertThat(firstPassFields, hasItem("pod"));
+        assertThat(firstPassFields, not(hasItem("cluster")));
+        assertWarnings("Line 1:53: Field 'x' shadowed by field at line 1:66");
+    }
+
+    public void testMetricsSameDimensionGroupedTwice() {
+        LogicalPlan plan = planMetricsStatement("TS k8s | STATS m = max(rate(network.total_cost)) BY pod, pod");
+
+        assertThat(plan.output().stream().map(Attribute::name).toList(), equalTo(List.of("m", "pod")));
+        assertWarnings("Line 1:53: Field 'pod' shadowed by field at line 1:58");
+    }
+
+    /**
+     * Only one time bucket is allowed. A shadowed one does not count.
+     */
+    public void testMetricsDuplicateGroupingNamesOnTimeBucket() {
+        LogicalPlan plan = planMetricsStatement("TS k8s | STATS m = max(rate(network.total_cost)) BY b = TBUCKET(1h), b = TBUCKET(5m)");
+
+        assertThat(plan.output().stream().map(Attribute::name).toList(), equalTo(List.of("m", "b")));
+        assertThat(firstPass(plan).timeBucket().buckets().fold(FoldContext.small()), equalTo(Duration.ofMinutes(5)));
+        assertWarnings("Line 1:53: Field 'b' shadowed by field at line 1:70");
+    }
+
+    /**
+     * A histogram {@code BUCKET} reads the per-series aggregation of an aggregate over the same field. It has to stay when a later
+     * aggregate shadows the output of that aggregate.
+     */
+    public void testMetricsHistogramBucketKeepsInputOfAggregateShadowedByAggregate() {
+        LogicalPlan plan = planMetricsStatement(
+            "TS exp_histo_sample | STATS x = COUNT(responseTime, b), x = COUNT(@timestamp) BY b = BUCKET(responseTime, 42)"
+        );
+
+        assertThat(plan.output().stream().map(Attribute::name).toList(), equalTo(List.of("x", "b")));
+        assertTrue("the histogram is merged per series", containsExpression(firstPass(plan), HistogramMergeOverTime.class));
+        assertWarnings("Line 1:29: Field 'x' shadowed by field at line 1:57");
+    }
+
+    /**
+     * Same as above, with the grouping itself shadowing the only aggregate over the histogram.
+     */
+    public void testMetricsHistogramBucketKeepsInputOfAggregateShadowedByGrouping() {
+        LogicalPlan plan = planMetricsStatement("TS exp_histo_sample | STATS b = COUNT(responseTime, b) BY b = BUCKET(responseTime, 42)");
+
+        assertThat(plan.output().stream().map(Attribute::name).toList(), equalTo(List.of("b")));
+        assertTrue("the histogram is merged per series", containsExpression(firstPass(plan), HistogramMergeOverTime.class));
+        assertWarnings("Line 1:29: Field 'b' shadowed by field at line 1:59");
+    }
+
+    /**
+     * A bare time-series aggregate groups by an implicit {@code _timeseries}, which the aggregates do not list. It still shadows an
+     * aggregate of the same name.
+     */
+    public void testMetricsImplicitTimeSeriesGroupingShadowsAggregate() {
+        LogicalPlan plan = planMetricsStatement("TS k8s | STATS _timeseries = rate(network.total_cost) BY TBUCKET(1h)");
+
+        assertThat(plan.output().stream().map(Attribute::name).toList(), equalTo(List.of("_timeseries", "TBUCKET(1h)")));
+        assertThat(plan.output().getFirst().dataType(), equalTo(KEYWORD));
+        assertWarnings("Line 1:16: Field '_timeseries' shadowed by field at line 1:10");
+    }
+
+    private static TimeSeriesAggregate firstPass(LogicalPlan plan) {
+        return plan.collect(TimeSeriesAggregate.class).getFirst();
+    }
+
+    /**
+     * Analyzes with {@code TestAnalyzer#statement}, which also checks that the analyzed plan is consistent, then optimizes.
+     */
+    private LogicalPlan planMetricsStatement(String statement) {
+        assumeTrue(
+            "Requires fix for TS STATS duplicate grouping names",
+            EsqlCapabilities.Cap.FIX_TS_STATS_DUPLICATE_GROUPING_NAMES.isEnabled()
+        );
+        return logicalOptimizerWithLatestVersion.optimize(metricsAnalyzer().statement(statement));
+    }
+
+    private static boolean containsExpression(LogicalPlan plan, Class<? extends Expression> type) {
+        return plan.anyMatch(p -> p.expressions().stream().anyMatch(e -> e.anyMatch(type::isInstance)));
     }
 
     /**

@@ -1,7 +1,0 @@
-area: ES|QL
-issues:
- - 169019
- - 169020
-pr: 169071
-summary: Reject a non-positive `esql.values_loading_jumbo_size`
-type: bug

@@ -27,23 +27,21 @@ const leafSteps = (steps: unknown): Step[] =>
     : [];
 
 // A dimension that is not a list is a placeholder the pipeline's generator fills in, such as $BWC_LIST.
-const matrixCombinations = (step: Step): Record<string, string>[] => {
+const matrixDimensions = (step: Step): [string, unknown[]][] => {
   const matrix = step.matrix;
-  if (matrix === undefined) {
-    return [{}];
-  }
   const setup: unknown = Array.isArray(matrix) ? { "": matrix } : isStep(matrix) ? matrix.setup : undefined;
   if (!isStep(setup)) {
-    return [{}];
+    return [];
   }
-  return Object.entries(setup).reduce<Record<string, string>[]>(
+  return Object.entries(setup).map(([dimension, values]) => [dimension, Array.isArray(values) ? values : [values]]);
+};
+
+const matrixCombinations = (step: Step): Record<string, string>[] =>
+  matrixDimensions(step).reduce<Record<string, string>[]>(
     (combinations, [dimension, values]) =>
-      combinations.flatMap((combination) =>
-        (Array.isArray(values) ? values : [values]).map((value) => ({ ...combination, [dimension]: String(value) })),
-      ),
+      combinations.flatMap((combination) => values.map((value) => ({ ...combination, [dimension]: String(value) }))),
     [{}],
   );
-};
 
 /** Each job of a step as JSON text, with its matrix values filled in. */
 const jobs = (step: Step): string[] =>
@@ -122,8 +120,10 @@ const pullRequestUsers = (pipelinesDir: string): { where: string; suite: Suite; 
   );
 };
 
-// Buildkite rejects a matrix step with more than 50 jobs, and some matrices grow with the part counts.
+// Buildkite rejects a matrix step with more than 50 jobs, or with more than 20 values in one dimension, and some
+// matrices grow with the part counts.
 const MAX_MATRIX_JOBS = 50;
+const MAX_MATRIX_DIMENSION_VALUES = 20;
 
 /** The jobs a matrix step makes: every combination of its dimensions, plus the adjustments that add one. */
 const matrixJobCount = (step: Step): number => {
@@ -132,7 +132,18 @@ const matrixJobCount = (step: Step): number => {
   return matrixCombinations(step).length + adjustments.filter((a) => isStep(a) && a.skip === undefined).length;
 };
 
-/** Every matrix step, in every pipeline as Buildkite gets it, that makes more jobs than Buildkite allows. */
+/** Why Buildkite would reject a matrix step: too many jobs, or too many values in a dimension. */
+const matrixLimitsExceeded = (step: Step): string[] => {
+  const jobCount = matrixJobCount(step);
+  return [
+    ...(jobCount > MAX_MATRIX_JOBS ? [`${jobCount} jobs`] : []),
+    ...matrixDimensions(step)
+      .filter(([, values]) => values.length > MAX_MATRIX_DIMENSION_VALUES)
+      .map(([dimension, values]) => `${values.length} ${dimension || "matrix"} values`),
+  ];
+};
+
+/** Every matrix step, in every pipeline as Buildkite gets it, that is over one of Buildkite's matrix limits. */
 const oversizedMatrices = (pipelinesDir: string, testPartsDir: string): string[] => {
   setTestPartsDir(testPartsDir);
   const pipelines = [
@@ -144,8 +155,11 @@ const oversizedMatrices = (pipelinesDir: string, testPartsDir: string): string[]
   ];
   return pipelines.flatMap(({ name, steps }) =>
     leafSteps(steps)
-      .filter((step) => step.matrix !== undefined && matrixJobCount(step) > MAX_MATRIX_JOBS)
-      .map((step) => `${name}: ${String(step.label ?? step.key)} (${matrixJobCount(step)} jobs)`),
+      .filter((step) => step.matrix !== undefined)
+      .flatMap((step) => {
+        const exceeded = matrixLimitsExceeded(step);
+        return exceeded.length > 0 ? [`${name}: ${String(step.label ?? step.key)} (${exceeded.join(", ")})`] : [];
+      }),
   );
 };
 
@@ -280,6 +294,14 @@ describe("CI parts", () => {
           expect.stringMatching(/^intake\.yml: .*bwc-snapshots \(\d+ jobs\)$/),
           expect.stringMatching(/^pull-request\/bwc-snapshots: .*bwc-snapshots \(\d+ jobs\)$/),
         ]),
+      );
+    });
+
+    // intake's check parts are one matrix dimension, which Buildkite caps at 20 values
+    test("a part count that makes a matrix dimension too long fails", () => {
+      setParts("check", 21);
+      expect(oversizedMatrices(PIPELINES, dir)).toEqual(
+        expect.arrayContaining([expect.stringMatching(/^intake\.yml: .*\(.*21 PART values\)$/)]),
       );
     });
   });

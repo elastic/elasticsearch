@@ -41,8 +41,10 @@ public final class EscfColumnTransforms {
         int count = offsets[array.docCount()];
         try (EscfColumnBuilder values = new EscfColumnBuilder(EscfColumnBuilder.CollisionPolicy.MERGE, recycler)) {
             values.lockScalar(EscfColumnKind.LONG);
+            EscfColumnCursor elements = child.cursor();
             for (int e = from; e < from + count; e++) {
-                values.addLong(child.getBooleanValue(e) ? 1L : 0L);
+                elements.advanceTo(e);
+                values.addLong(elements.booleanValue() ? 1L : 0L);
             }
             return EscfColumnData.ofArray(array.docCount(), array.validity, offsets, values.finish(count));
         }
@@ -106,17 +108,14 @@ public final class EscfColumnTransforms {
             return column.validity.cardinality() == 0; // sparse: no present rows
         }
         // Union column: visit only present rows; each carries its own type byte.
-        for (PresentDocIterator it = column.presentDocs();;) {
-            int row = it.nextDoc();
-            if (row == DocIdSetIterator.NO_MORE_DOCS) {
-                break;
-            }
-            byte type = column.typeByteForPresent(row);
+        final EscfColumnCursor rows = column.cursor();
+        while (rows.nextPresent()) {
+            byte type = rows.typeByte();
             if (type == SourceValueType.NULL) {
                 continue;
             }
             // next() returning true means the object has at least one entry.
-            if (type != SourceValueType.KEY_VALUE || column.getKeyValue(row).next()) {
+            if (type != SourceValueType.KEY_VALUE || rows.keyValue().next()) {
                 return false;
             }
         }
@@ -192,8 +191,7 @@ public final class EscfColumnTransforms {
 
     private static final class StringifyingCursor extends TypedUtf8Cursor {
 
-        private final EscfColumn column;
-        private final PresentDocIterator present;
+        private final EscfColumnCursor rows;
         private int currentDoc = -1;
         private BytesRef currentValue = null;
         // Stack of active array readers; grows on nested arrays, shrinks on exhaustion.
@@ -206,8 +204,7 @@ public final class EscfColumnTransforms {
         private double currentDouble;
 
         StringifyingCursor(EscfColumn column) {
-            this.column = column;
-            this.present = column.presentDocs();
+            this.rows = column.cursor();
         }
 
         @Override
@@ -232,10 +229,10 @@ public final class EscfColumnTransforms {
             if (arDepth > 0 && advanceArray()) {
                 return currentDoc;
             }
-            int doc;
-            while ((doc = present.nextDoc()) != DocIdSetIterator.NO_MORE_DOCS) {
+            while (rows.nextPresent()) {
+                final int doc = rows.row();
                 currentDoc = doc;
-                byte t = column.typeByteForPresent(doc);
+                byte t = rows.typeByte();
                 valueType = t;
                 switch (t) {
                     case SourceValueType.NULL -> {
@@ -251,27 +248,26 @@ public final class EscfColumnTransforms {
                         return doc;
                     }
                     case SourceValueType.LONG -> {
-                        currentLong = column.getLongValue(doc);
+                        currentLong = rows.longValue();
                         currentValue = new BytesRef(Long.toString(currentLong));
                         return doc;
                     }
                     case SourceValueType.DOUBLE, SourceValueType.DOUBLE_TEXT -> {
                         // A DOUBLE_TEXT row is a double that a union row stores with its spelling: report the double
                         valueType = SourceValueType.DOUBLE;
-                        currentDouble = column.getDoubleValue(doc);
-                        // A dense DOUBLE column renders the double, or returns its stored spelling when it has
-                        // one; a union row returns the spelling of a DOUBLE_TEXT row.
-                        currentValue = column.kind() == EscfColumnKind.DOUBLE || t == SourceValueType.DOUBLE_TEXT
-                            ? utf8(column.getStringValue(doc))
-                            : new BytesRef(Double.toString(currentDouble));
+                        currentDouble = rows.doubleValue();
+                        // The stored spelling when there is one (a dense DOUBLE column's or a DOUBLE_TEXT row's), else the
+                        // canonical rendering.
+                        currentValue = utf8(rows.stringValue());
                         return doc;
                     }
                     case SourceValueType.STRING -> {
-                        currentValue = column.getBinaryValue(doc);
+                        // A fresh ref rather than a reused scratch: this cursor's values are retainable whatever retainValues says
+                        currentValue = rows.binaryValue(new BytesRef());
                         return doc;
                     }
                     case SourceValueType.FIXED_ARRAY, SourceValueType.UNION_ARRAY -> {
-                        pushArray(column.getArrayValue(doc));
+                        pushArray(rows.arrayValue());
                         if (advanceArray()) {
                             return doc;
                         }

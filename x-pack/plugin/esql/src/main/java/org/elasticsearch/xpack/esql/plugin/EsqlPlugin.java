@@ -48,7 +48,6 @@ import org.elasticsearch.compute.operator.MetricsInfoOperator;
 import org.elasticsearch.compute.operator.MvExpandOperator;
 import org.elasticsearch.compute.operator.ParallelHashAggregationOperator;
 import org.elasticsearch.compute.operator.SampleOperator;
-import org.elasticsearch.compute.operator.StreamingPageOperator;
 import org.elasticsearch.compute.operator.TsInfoOperator;
 import org.elasticsearch.compute.operator.exchange.ExchangeService;
 import org.elasticsearch.compute.operator.exchange.ExchangeSinkOperator;
@@ -185,6 +184,7 @@ import org.elasticsearch.xpack.esql.enrich.EnrichLookupService;
 import org.elasticsearch.xpack.esql.enrich.LookupFromIndexOperator;
 import org.elasticsearch.xpack.esql.enrich.LookupFromIndexService;
 import org.elasticsearch.xpack.esql.enrich.StreamingLookupFromIndexOperator;
+import org.elasticsearch.xpack.esql.eql.EqlSourceOperatorStatus;
 import org.elasticsearch.xpack.esql.execution.PlanExecutor;
 import org.elasticsearch.xpack.esql.expression.ExpressionWritables;
 import org.elasticsearch.xpack.esql.expression.function.EsqlFunctionRegistry;
@@ -208,6 +208,7 @@ import org.elasticsearch.xpack.esql.session.IndexResolver;
 import org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor;
 import org.elasticsearch.xpack.esql.streaming.ShardRefresher;
 import org.elasticsearch.xpack.esql.streaming.StreamWriteNotifier;
+import org.elasticsearch.xpack.esql.streaming.StreamingPageOperator;
 import org.elasticsearch.xpack.esql.telemetry.StreamMetrics;
 import org.elasticsearch.xpack.esql.timeseries.TransportTsidPrefixHistogramAction;
 import org.elasticsearch.xpack.esql.view.DeleteViewAction;
@@ -615,6 +616,7 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
         AtomicInteger maxGlobExpansion = new AtomicInteger();
         AtomicInteger maxListedObjects = new AtomicInteger();
         AtomicInteger maxDirectoryListings = new AtomicInteger();
+        AtomicBoolean keyRangeSplitEnabled = new AtomicBoolean();
         var clusterSettings = services.clusterService().getClusterSettings();
         // initializeAndWatchIfRegistered seeds from node settings when federation is unregistered (the keys
         // are not in ClusterSettings then) and watches cluster state when they are. Resolution and split discovery
@@ -624,6 +626,7 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
         clusterSettings.initializeAndWatchIfRegistered(ExternalSourceSettings.MAX_GLOB_EXPANSION, maxGlobExpansion::set);
         clusterSettings.initializeAndWatchIfRegistered(ExternalSourceSettings.MAX_LISTED_OBJECTS, maxListedObjects::set);
         clusterSettings.initializeAndWatchIfRegistered(ExternalSourceSettings.MAX_DIRECTORY_LISTINGS, maxDirectoryListings::set);
+        clusterSettings.initializeAndWatchIfRegistered(ExternalSourceSettings.KEY_RANGE_SPLIT_ENABLED, keyRangeSplitEnabled::set);
         clusterSettings.initializeAndWatch(SHUTDOWN_ADMISSION_GATE_ENABLED, enabled -> shutdownAdmissionGateEnabled = enabled);
         if (federationRegistered) {
             clusterSettings.addSettingsUpdateConsumer(ExternalSourceCacheSettings.CACHE_ENABLED, cacheService::setEnabled);
@@ -638,7 +641,8 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
             maxDiscoveredFiles::get,
             maxGlobExpansion::get,
             maxListedObjects::get,
-            maxDirectoryListings::get
+            maxDirectoryListings::get,
+            keyRangeSplitEnabled::get
         );
 
         // Create DataSourceModule with all discovered plugins.
@@ -664,7 +668,14 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
             services.threadPool().executor(externalBlobStorePool()),
             listingService,
             // The live flag, not the yml value: setEnabled doubles as the cache's clear operation.
-            cacheService::isEnabled
+            cacheService::isEnabled,
+            services.nodeEnvironment(),
+            clusterSettings
+        );
+        cacheService.attachDiskByteCache(
+            dataSourceModule.diskByteCache(),
+            maxDiscoveredFiles::get,
+            services.threadPool().getThreadContext()
         );
 
         EsqlFunctionRegistry functionRegistry = new EsqlFunctionRegistry();
@@ -1199,6 +1210,7 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
         entries.add(TsInfoOperator.Status.ENTRY);
         entries.add(LinearScoreEvalOperator.Status.ENTRY);
         entries.add(MMROperator.Status.ENTRY);
+        entries.add(EqlSourceOperatorStatus.ENTRY);
 
         entries.add(FileSplit.ENTRY);
         entries.add(CoalescedSplit.ENTRY);

@@ -32,6 +32,7 @@ import org.elasticsearch.xcontent.XContentType;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -163,6 +164,11 @@ public class ColumnarTsidCalculatorTests extends ESTestCase {
                 BytesRef[] actual = ColumnarTsidCalculator.computeTsids(batch, strategy::matchesField, strategy.tsidLayout);
                 for (int i = 0; i < sources.size(); i++) {
                     assertEquals(strategy.buildTsid(XContentType.JSON, sources.get(i)), actual[i]);
+                }
+                // The slice starts with a missing field and an empty array before the next run of bits.
+                try (EscfBatch slice = (EscfBatch) batch.slice(1, batch.docCount())) {
+                    BytesRef[] sliced = ColumnarTsidCalculator.computeTsids(slice, strategy::matchesField, strategy.tsidLayout);
+                    assertArrayEquals(Arrays.copyOfRange(actual, 1, actual.length), sliced);
                 }
             }
         }

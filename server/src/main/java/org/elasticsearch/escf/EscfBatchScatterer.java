@@ -12,6 +12,7 @@ package org.elasticsearch.escf;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.IntsRef;
 import org.elasticsearch.common.recycler.Recycler;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
 
@@ -97,7 +98,7 @@ public final class EscfBatchScatterer implements Releasable {
         try {
             for (int c = 0; c < columnCount; c++) {
                 EscfColumn col = source.column(c);
-                scatterColumn(col, partitionIds, docCount, destCounts, destRow, c);
+                scatterColumn(col, partitionIds, destCounts, destRow, c);
             }
         } catch (Exception e) {
             releaseInFlight();
@@ -123,7 +124,7 @@ public final class EscfBatchScatterer implements Releasable {
         releaseInFlight();
     }
 
-    private void scatterColumn(EscfColumn col, int[] partitionIds, int docCount, int[] destCounts, int[] destRow, int columnIndex) {
+    private void scatterColumn(EscfColumn col, int[] partitionIds, int[] destCounts, int[] destRow, int columnIndex) {
         // Reset per-partition row counters for this column pass.
         Arrays.fill(destRow, 0, destCounts.length, 0);
 
@@ -141,13 +142,13 @@ public final class EscfBatchScatterer implements Releasable {
         byte kind = col.kind();
         switch (kind) {
             // Branch 1: bitset
-            case EscfColumnKind.BOOL -> scatterBool(col, partitionIds, docCount, destRow);
+            case EscfColumnKind.BOOL -> scatterBool(col, partitionIds, destRow);
             // Branch 2: fixed 64-bit words (LONG and DOUBLE share one loop via setRawFixed64)
-            case EscfColumnKind.LONG, EscfColumnKind.DOUBLE -> scatterFixed64(col, partitionIds, docCount, destRow);
-            case EscfColumnKind.ARRAY -> scatterArray((EscfArrayColumn) col, partitionIds, docCount, destRow);
+            case EscfColumnKind.LONG, EscfColumnKind.DOUBLE -> scatterFixed64((AbstractFixed64Column) col, partitionIds, destRow);
+            case EscfColumnKind.ARRAY -> scatterArray((EscfArrayColumn) col, partitionIds, destRow);
             // Branch 3: var-width byte ranges (STRING, BINARY, UNION)
-            case EscfColumnKind.STRING, EscfColumnKind.BINARY -> scatterVarWidth(col, partitionIds, docCount, destRow);
-            case EscfColumnKind.UNION -> scatterUnion((EscfUnionColumn) col, partitionIds, docCount, destRow);
+            case EscfColumnKind.STRING, EscfColumnKind.BINARY -> scatterVarWidth(col, partitionIds, destRow);
+            case EscfColumnKind.UNION -> scatterUnion((EscfUnionColumn) col, partitionIds, destRow);
             default -> throw new IllegalStateException("Unknown column kind: " + EscfColumnKind.name(kind));
         }
 
@@ -174,12 +175,12 @@ public final class EscfBatchScatterer implements Releasable {
         }
     }
 
-    private void scatterBool(EscfColumn col, int[] partitionIds, int docCount, int[] destRow) {
-        // EscfBoolColumn is a FixedBitSet — random access is cheaper than a cursor.
-        for (int row = 0; row < docCount; row++) {
-            int p = partitionIds[row];
-            if (col.isPresent(row)) {
-                builders[p].setBoolean(destRow[p], col.getBooleanValue(row));
+    private void scatterBool(EscfColumn col, int[] partitionIds, int[] destRow) {
+        EscfColumnCursor rows = col.cursor();
+        while (rows.next()) {
+            int p = partitionIds[rows.row()];
+            if (rows.isPresent()) {
+                builders[p].setBoolean(destRow[p], rows.booleanValue());
             }
             // Absent rows: fillGapTo in finish() will back-fill.
             destRow[p]++;
@@ -190,24 +191,24 @@ public final class EscfBatchScatterer implements Releasable {
      * Scatters a LONG or DOUBLE column. Both store raw 64-bit LE words, so they share a loop via
      * {@link EscfColumnBuilder#setRawFixed64} with no decode/re-encode; and a DOUBLE value's stored spelling, if any.
      */
-    private void scatterFixed64(EscfColumn col, int[] partitionIds, int docCount, int[] destRow) {
+    private void scatterFixed64(AbstractFixed64Column col, int[] partitionIds, int[] destRow) {
         byte kind = col.kind();
-        EscfDoubleColumn doubles = col instanceof EscfDoubleColumn d ? d : null;
-        var cursor = col.longCursor();
-        int nextPresentDoc = cursor.nextDoc();
-        for (int row = 0; row < docCount; row++) {
-            int p = partitionIds[row];
-            if (row == nextPresentDoc) {
-                BytesRef lexicalForm = doubles == null ? null : doubles.lexicalForm(row);
-                builders[p].setRawFixed64(destRow[p], kind, cursor.longValue(), lexicalForm);
-                nextPresentDoc = cursor.nextDoc();
+        // Every fixed-64 column's cursor is a Fixed64Cursor; a DOUBLE column's is a DoubleCursor, which also reads spellings.
+        AbstractFixed64Column.Fixed64Cursor rows = (AbstractFixed64Column.Fixed64Cursor) col.cursor();
+        EscfDoubleColumn.DoubleCursor spellings = rows instanceof EscfDoubleColumn.DoubleCursor doubles ? doubles : null;
+        BytesRef scratch = new BytesRef();
+        while (rows.next()) {
+            int p = partitionIds[rows.row()];
+            if (rows.isPresent()) {
+                BytesRef lexicalForm = spellings == null ? null : spellings.lexicalFormBytes(scratch);
+                builders[p].setRawFixed64(destRow[p], kind, rows.rawLong(), lexicalForm);
             }
             // Absent rows: fillGapTo in finish() will back-fill.
             destRow[p]++;
         }
     }
 
-    private void scatterArray(EscfArrayColumn col, int[] partitionIds, int docCount, int[] destRow) {
+    private void scatterArray(EscfArrayColumn col, int[] partitionIds, int[] destRow) {
         EscfColumn child = col.child();
         byte childKind = child.kind();
 
@@ -218,24 +219,27 @@ public final class EscfBatchScatterer implements Releasable {
         // The child is kept unsliced by sliceInternal, so skip the first offs[base] elements
         // (which belong to rows before this window's start).
         int startElem = offs[base];
+        EscfColumnCursor rows = col.cursor();
 
         switch (childKind) {
             case EscfColumnKind.LONG, EscfColumnKind.DOUBLE -> {
                 // Both LONG and DOUBLE: raw 64-bit words via appendFixedBits (no decode/re-encode). A DOUBLE element's stored
                 // spelling, if any, is looked up by its index in the unsliced child.
                 var childCursor = ((AbstractFixed64Column) child).longValuesCursor();
-                EscfDoubleColumn doubles = child instanceof EscfDoubleColumn d ? d : null;
-                if (docCount > 0 && startElem > 0) {
+                EscfColumnCursor spellings = spellingsCursor(child);
+                BytesRef scratch = new BytesRef();
+                if (startElem > 0) {
                     childCursor.skip(startElem);
                 }
                 int elem = startElem;
-                for (int row = 0; row < docCount; row++) {
+                while (rows.next()) {
+                    int row = rows.row();
                     int p = partitionIds[row];
                     int elemCount = offs[base + row + 1] - offs[base + row];
-                    if (col.isPresent(row)) {
+                    if (rows.isPresent()) {
                         builders[p].beginArray(destRow[p]);
                         for (int e = 0; e < elemCount; e++) {
-                            BytesRef lexicalForm = doubles == null ? null : doubles.lexicalForm(elem + e);
+                            BytesRef lexicalForm = lexicalForm(spellings, elem + e, scratch);
                             builders[p].appendFixedBits(childKind, childCursor.nextLong(), lexicalForm);
                         }
                         builders[p].endArray();
@@ -246,12 +250,15 @@ public final class EscfBatchScatterer implements Releasable {
                 }
             }
             case EscfColumnKind.BOOL -> {
-                for (int row = 0; row < docCount; row++) {
+                EscfColumnCursor elements = child.cursor();
+                while (rows.next()) {
+                    int row = rows.row();
                     int p = partitionIds[row];
-                    if (col.isPresent(row)) {
+                    if (rows.isPresent()) {
                         builders[p].beginArray(destRow[p]);
                         for (int e = offs[base + row]; e < offs[base + row + 1]; e++) {
-                            builders[p].appendBoolean(child.getBooleanValue(e));
+                            elements.advanceTo(e);
+                            builders[p].appendBoolean(elements.booleanValue());
                         }
                         builders[p].endArray();
                     }
@@ -260,15 +267,17 @@ public final class EscfBatchScatterer implements Releasable {
             }
             case EscfColumnKind.FLOAT -> {
                 // Raw 32-bit float bits via appendFloatBits, so the partitions keep the 4-byte child.
-                EscfFloatColumn floats = (EscfFloatColumn) child;
+                EscfFloatColumn.FloatCursor floats = new EscfFloatColumn.FloatCursor((EscfFloatColumn) child);
                 int elem = startElem;
-                for (int row = 0; row < docCount; row++) {
+                while (rows.next()) {
+                    int row = rows.row();
                     int p = partitionIds[row];
                     int elemCount = offs[base + row + 1] - offs[base + row];
-                    if (col.isPresent(row)) {
+                    if (rows.isPresent()) {
                         builders[p].beginArray(destRow[p]);
                         for (int e = 0; e < elemCount; e++) {
-                            builders[p].appendFloatBits(floats.rawBits(elem + e));
+                            floats.advanceTo(elem + e);
+                            builders[p].appendFloatBits(floats.rawBits());
                         }
                         builders[p].endArray();
                     }
@@ -279,13 +288,14 @@ public final class EscfBatchScatterer implements Releasable {
             case EscfColumnKind.STRING, EscfColumnKind.BINARY -> {
                 // Var-width children: opaque byte payloads via a dense cursor.
                 var childCursor = ((AbstractVarColumn) child).bytesRefValuesCursor(false);
-                if (docCount > 0 && startElem > 0) {
+                if (startElem > 0) {
                     childCursor.skip(startElem);
                 }
-                for (int row = 0; row < docCount; row++) {
+                while (rows.next()) {
+                    int row = rows.row();
                     int p = partitionIds[row];
                     int elemCount = offs[base + row + 1] - offs[base + row];
-                    if (col.isPresent(row)) {
+                    if (rows.isPresent()) {
                         builders[p].beginArray(destRow[p]);
                         if (childKind == EscfColumnKind.STRING) {
                             for (int e = 0; e < elemCount; e++) {
@@ -309,39 +319,56 @@ public final class EscfBatchScatterer implements Releasable {
         }
     }
 
-    /** Scatters a STRING or BINARY column via the sparse cursor; bytes are copied verbatim. */
-    private void scatterVarWidth(EscfColumn col, int[] partitionIds, int docCount, int[] destRow) {
+    /** Scatters a STRING or BINARY column; bytes are copied verbatim. */
+    private void scatterVarWidth(EscfColumn col, int[] partitionIds, int[] destRow) {
         boolean isString = col.kind() == EscfColumnKind.STRING;
-        var cursor = col.bytesRefCursor(false);
-        int nextPresentDoc = cursor.nextDoc();
-        for (int row = 0; row < docCount; row++) {
-            int p = partitionIds[row];
-            if (row == nextPresentDoc) {
-                BytesRef value = cursor.value();
+        EscfColumnCursor rows = col.cursor();
+        BytesRef scratch = new BytesRef();
+        while (rows.next()) {
+            int p = partitionIds[rows.row()];
+            if (rows.isPresent()) {
+                BytesRef value = rows.binaryValue(scratch);
                 if (isString) {
                     builders[p].setString(destRow[p], value);
                 } else {
                     builders[p].setBinary(destRow[p], value);
                 }
-                nextPresentDoc = cursor.nextDoc();
             }
             destRow[p]++;
         }
     }
 
-    private void scatterUnion(EscfUnionColumn col, int[] partitionIds, int docCount, int[] destRow) {
-        var cursor = col.bytesRefCursor(false);
-        int nextPresentDoc = cursor.nextDoc();
-        for (int row = 0; row < docCount; row++) {
-            int p = partitionIds[row];
-            if (row == nextPresentDoc) {
-                builders[p].addRawUnionRow(col.typeByteForPresent(row), cursor.value());
-                nextPresentDoc = cursor.nextDoc();
+    private void scatterUnion(EscfUnionColumn col, int[] partitionIds, int[] destRow) {
+        EscfColumnCursor rows = col.cursor();
+        BytesRef scratch = new BytesRef();
+        while (rows.next()) {
+            int p = partitionIds[rows.row()];
+            if (rows.isPresent()) {
+                builders[p].addRawUnionRow(rows.typeByte(), rows.binaryValue(scratch));
             } else {
                 builders[p].addAbsent();
             }
             destRow[p]++;
         }
+    }
+
+    /** A cursor over the stored spellings of {@code column} if it is a DOUBLE column that has some, {@code null} otherwise. */
+    @Nullable
+    private static EscfColumnCursor spellingsCursor(EscfColumn column) {
+        return column instanceof EscfDoubleColumn doubles ? doubles.lexicalFormsCursor() : null;
+    }
+
+    /**
+     * The stored spelling of {@code row}, read through {@code spellings} after moving it there, or {@code null} when the row has
+     * none. The returned ref may be {@code scratch} itself; the builders copy its bytes.
+     */
+    @Nullable
+    private static BytesRef lexicalForm(@Nullable EscfColumnCursor spellings, int row, BytesRef scratch) {
+        if (spellings == null) {
+            return null;
+        }
+        spellings.advanceTo(row);
+        return spellings.valueLength() > 0 ? spellings.binaryValue(scratch) : null;
     }
 
     private void releaseInFlight() {

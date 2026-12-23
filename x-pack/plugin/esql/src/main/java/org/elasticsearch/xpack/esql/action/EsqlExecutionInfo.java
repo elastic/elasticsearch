@@ -496,6 +496,10 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
             // local cluster is not skippable for now
             return false;
         }
+        if (writesInto) {
+            // INTO would write the rows of the other clusters, and leave a destination that silently lacks the rows of this one.
+            return false;
+        }
         return skipOnFailurePredicate.test(clusterAlias);
     }
 

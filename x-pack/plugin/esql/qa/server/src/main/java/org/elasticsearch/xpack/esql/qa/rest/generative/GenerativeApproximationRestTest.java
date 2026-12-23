@@ -17,6 +17,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.regex.Pattern;
 
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.APPROXIMATION_INLINE_STATS_V2;
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.APPROXIMATION_V7;
@@ -33,6 +34,8 @@ import static org.hamcrest.Matchers.equalTo;
  * approximation is only supported for queries containing STATS).
  */
 public abstract class GenerativeApproximationRestTest extends EsqlSpecTestCase {
+    private static final Pattern DESCRIBE = Pattern.compile("\\|\\s*DESCRIBE\\b", Pattern.CASE_INSENSITIVE);
+
     public GenerativeApproximationRestTest(
         String fileName,
         String groupName,
@@ -71,6 +74,10 @@ public abstract class GenerativeApproximationRestTest extends EsqlSpecTestCase {
         // Subqueries in approximation require the inline stats capability.
         if (testCase.requiredCapabilities.contains(SUBQUERY_IN_FROM_COMMAND.capabilityName())
             && APPROXIMATION_INLINE_STATS_V2.isEnabled() == false) {
+            return false;
+        }
+        // DESCRIBE lists the approximation columns as rows, see approximation.csv-spec.
+        if (DESCRIBE.matcher(testCase.query).find()) {
             return false;
         }
         // Dataset-backed specs need a registered dataset, which these clusters don't provision; the external-source suites cover them.

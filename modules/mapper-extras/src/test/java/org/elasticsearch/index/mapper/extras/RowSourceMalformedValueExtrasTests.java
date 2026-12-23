@@ -82,7 +82,11 @@ public class RowSourceMalformedValueExtrasTests extends MapperServiceTestCase {
         final Outcome fromJson = parse(mapper, new BytesSource(new BytesArray(json), XContentType.JSON, true));
         assertThat("rejected, from JSON: " + json, fromJson.error() != null, equalTo(expectRejected));
         try (EscfBatch batch = EscfEncoder.encode(List.of(new BytesArray(json)), XContentType.JSON)) {
-            final RowSource row = new RowSource(SourceRowXContentParser.buildSchemaTree(batch.schema()), batch.row(0), XContentType.JSON);
+            final RowSource row = new RowSource(
+                SourceRowXContentParser.buildSchemaTree(batch.schema()),
+                batch.rowCursor().advanceTo(0),
+                XContentType.JSON
+            );
             assertThat("the row source of " + json, parse(mapper, row), equalTo(fromJson));
         }
     }

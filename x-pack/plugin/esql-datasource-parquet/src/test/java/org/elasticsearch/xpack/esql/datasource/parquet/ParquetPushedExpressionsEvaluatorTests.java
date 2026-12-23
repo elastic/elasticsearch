@@ -16,6 +16,7 @@ import org.elasticsearch.common.util.LongArray;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BytesRefVector;
+import org.elasticsearch.compute.data.BytesRefVectorBlock;
 import org.elasticsearch.compute.data.ConstantDoubleVector;
 import org.elasticsearch.compute.data.ConstantIntVector;
 import org.elasticsearch.compute.data.ConstantLongVector;
@@ -68,6 +69,7 @@ import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Les
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.NotEquals;
 import org.junit.Before;
 
+import java.nio.charset.StandardCharsets;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -614,21 +616,31 @@ public class ParquetPushedExpressionsEvaluatorTests extends ESTestCase {
     }
 
     public void testOrWithOneArmUnevaluableReturnsNull() {
-        // When one arm of OR references a missing column, evaluateExpression returns null for that arm.
-        // The OR then returns null (conservative: all rows survive).
+        // When one arm of OR is unevaluable (keyword Range has no late-mat evaluator),
+        // evaluateExpression returns null for that arm, so the OR returns null (all rows survive).
         long[] values = { 10L, 20L, 30L };
         Block block = blockFactory.newLongArrayVector(values, values.length).asBlock();
-        // Only "x" is in blocks, "y" is missing
-        Map<String, Block> blocks = Map.of("x", block);
-        WordMask reusable = new WordMask();
+        try (var builder = blockFactory.newBytesRefBlockBuilder(3)) {
+            builder.appendBytesRef(new BytesRef("a")).appendBytesRef(new BytesRef("b")).appendBytesRef(new BytesRef("c"));
+            Block s = builder.build();
+            Map<String, Block> blocks = Map.of("x", block, "s", s);
+            WordMask reusable = new WordMask();
 
-        Expression left = new Equals(Source.EMPTY, attr("x", DataType.LONG), lit(10L, DataType.LONG), null);
-        Expression right = new Equals(Source.EMPTY, attr("y", DataType.LONG), lit(99L, DataType.LONG), null);
-        Expression or = new Or(Source.EMPTY, left, right);
+            Expression left = new Equals(Source.EMPTY, attr("x", DataType.LONG), lit(10L, DataType.LONG), null);
+            Expression right = new Range(
+                Source.EMPTY,
+                attr("s", DataType.KEYWORD),
+                lit(new BytesRef("a"), DataType.KEYWORD),
+                true,
+                lit(new BytesRef("z"), DataType.KEYWORD),
+                true,
+                ZoneOffset.UTC
+            );
+            Expression or = new Or(Source.EMPTY, left, right);
 
-        WordMask result = new ParquetPushedExpressions(List.of(or)).evaluateFilter(blocks, 3, reusable);
-        // null return = all rows survive
-        assertNull(result);
+            WordMask result = new ParquetPushedExpressions(List.of(or)).evaluateFilter(blocks, 3, reusable);
+            assertNull(result);
+        }
     }
 
     public void testNotInvertsMask() {
@@ -645,19 +657,30 @@ public class ParquetPushedExpressionsEvaluatorTests extends ESTestCase {
     }
 
     public void testNotOverPartialAndDoesNotDropRows() {
-        // NOT(a == 1 AND tag == "x") with only `a` decoded. Positive AND over-admits by
-        // dropping the missing arm; bitwise-negating that superset under-admits and
-        // compaction would drop surviving rows. evaluateFilter must return null (all survive).
+        // NOT(a == 1 AND s IN [a..z]) with unevaluable keyword Range: positive AND over-admits by
+        // dropping the unevaluable arm; bitwise-negating that superset would drop surviving rows.
         int[] values = { 1, 2, 3 };
         Block block = blockFactory.newIntArrayVector(values, values.length).asBlock();
-        Map<String, Block> blocks = Map.of("a", block);
+        try (var builder = blockFactory.newBytesRefBlockBuilder(3)) {
+            builder.appendBytesRef(new BytesRef("a")).appendBytesRef(new BytesRef("b")).appendBytesRef(new BytesRef("c"));
+            Block s = builder.build();
+            Map<String, Block> blocks = Map.of("a", block, "s", s);
 
-        Expression eqA = new Equals(Source.EMPTY, attr("a", DataType.INTEGER), lit(1, DataType.INTEGER), null);
-        Expression eqTag = new Equals(Source.EMPTY, attr("tag", DataType.KEYWORD), lit(new BytesRef("x"), DataType.KEYWORD), null);
-        Expression not = new Not(Source.EMPTY, new And(Source.EMPTY, eqA, eqTag));
+            Expression eqA = new Equals(Source.EMPTY, attr("a", DataType.INTEGER), lit(1, DataType.INTEGER), null);
+            Expression kwRange = new Range(
+                Source.EMPTY,
+                attr("s", DataType.KEYWORD),
+                lit(new BytesRef("a"), DataType.KEYWORD),
+                true,
+                lit(new BytesRef("z"), DataType.KEYWORD),
+                true,
+                ZoneOffset.UTC
+            );
+            Expression not = new Not(Source.EMPTY, new And(Source.EMPTY, eqA, kwRange));
 
-        WordMask result = new ParquetPushedExpressions(List.of(not)).evaluateFilter(blocks, 3, new WordMask());
-        assertNull(result);
+            WordMask result = new ParquetPushedExpressions(List.of(not)).evaluateFilter(blocks, 3, new WordMask());
+            assertNull(result);
+        }
     }
 
     public void testNotOverCompleteAndStillPrunes() {
@@ -693,15 +716,27 @@ public class ParquetPushedExpressionsEvaluatorTests extends ESTestCase {
     }
 
     public void testNotOverPartialOrKeepsNegatedEvaluableArm() {
-        // NOT(a == 1 OR tag == "x") with only `a`. Partial AND of Nots keeps Not(a==1).
+        // NOT(a == 1 OR kwRange) with unevaluable keyword Range: partial AND of Nots keeps Not(a==1).
         int[] values = { 1, 2, 3 };
         Block block = blockFactory.newIntArrayVector(values, values.length).asBlock();
-        Map<String, Block> blocks = Map.of("a", block);
+        try (var builder = blockFactory.newBytesRefBlockBuilder(3)) {
+            builder.appendBytesRef(new BytesRef("a")).appendBytesRef(new BytesRef("b")).appendBytesRef(new BytesRef("c"));
+            Block s = builder.build();
+            Map<String, Block> blocks = Map.of("a", block, "s", s);
 
-        Expression eqA = new Equals(Source.EMPTY, attr("a", DataType.INTEGER), lit(1, DataType.INTEGER), null);
-        Expression eqTag = new Equals(Source.EMPTY, attr("tag", DataType.KEYWORD), lit(new BytesRef("x"), DataType.KEYWORD), null);
-        Expression not = new Not(Source.EMPTY, new Or(Source.EMPTY, eqA, eqTag));
-        assertSurvivors(new ParquetPushedExpressions(List.of(not)), blocks, 3, new WordMask(), new int[] { 1, 2 });
+            Expression eqA = new Equals(Source.EMPTY, attr("a", DataType.INTEGER), lit(1, DataType.INTEGER), null);
+            Expression kwRange = new Range(
+                Source.EMPTY,
+                attr("s", DataType.KEYWORD),
+                lit(new BytesRef("a"), DataType.KEYWORD),
+                true,
+                lit(new BytesRef("z"), DataType.KEYWORD),
+                true,
+                ZoneOffset.UTC
+            );
+            Expression not = new Not(Source.EMPTY, new Or(Source.EMPTY, eqA, kwRange));
+            assertSurvivors(new ParquetPushedExpressions(List.of(not)), blocks, 3, new WordMask(), new int[] { 1, 2 });
+        }
     }
 
     public void testNotOverOrShortCircuitsWhenLeftNotIsEmpty() {
@@ -724,17 +759,29 @@ public class ParquetPushedExpressionsEvaluatorTests extends ESTestCase {
     }
 
     public void testNotNotOverPartialOrDoesNotDropRows() {
-        // NOT(NOT(a == 1 OR tag == "x")) ≡ a OR tag. Missing tag → all survive, not the
+        // NOT(NOT(a == 1 OR kwRange)) ≡ a OR kwRange. Unevaluable kwRange → all survive, not the
         // under-admit from bitwise-negating the over-admitting Not(Or) mask.
         int[] values = { 1, 2, 3 };
         Block block = blockFactory.newIntArrayVector(values, values.length).asBlock();
-        Map<String, Block> blocks = Map.of("a", block);
+        try (var builder = blockFactory.newBytesRefBlockBuilder(3)) {
+            builder.appendBytesRef(new BytesRef("a")).appendBytesRef(new BytesRef("b")).appendBytesRef(new BytesRef("c"));
+            Block s = builder.build();
+            Map<String, Block> blocks = Map.of("a", block, "s", s);
 
-        Expression eqA = new Equals(Source.EMPTY, attr("a", DataType.INTEGER), lit(1, DataType.INTEGER), null);
-        Expression eqTag = new Equals(Source.EMPTY, attr("tag", DataType.KEYWORD), lit(new BytesRef("x"), DataType.KEYWORD), null);
-        Expression notNot = new Not(Source.EMPTY, new Not(Source.EMPTY, new Or(Source.EMPTY, eqA, eqTag)));
-        WordMask result = new ParquetPushedExpressions(List.of(notNot)).evaluateFilter(blocks, 3, new WordMask());
-        assertNull(result);
+            Expression eqA = new Equals(Source.EMPTY, attr("a", DataType.INTEGER), lit(1, DataType.INTEGER), null);
+            Expression kwRange = new Range(
+                Source.EMPTY,
+                attr("s", DataType.KEYWORD),
+                lit(new BytesRef("a"), DataType.KEYWORD),
+                true,
+                lit(new BytesRef("z"), DataType.KEYWORD),
+                true,
+                ZoneOffset.UTC
+            );
+            Expression notNot = new Not(Source.EMPTY, new Not(Source.EMPTY, new Or(Source.EMPTY, eqA, kwRange)));
+            WordMask result = new ParquetPushedExpressions(List.of(notNot)).evaluateFilter(blocks, 3, new WordMask());
+            assertNull(result);
+        }
     }
 
     public void testNotOverAndWithUnevaluableKeywordRangeDoesNotDropRows() {
@@ -1608,15 +1655,18 @@ public class ParquetPushedExpressionsEvaluatorTests extends ESTestCase {
     }
 
     public void testMissingPredicateColumnNotInBlockMap() {
-        // When the block is completely absent from the map (null lookup), the evaluator
-        // returns null for that expression, meaning all rows survive (conservative).
+        // Absent physical columns are SQL-NULL across the whole batch, so both bare and negated
+        // scalar comparisons / IN return an empty (all-zero) survivor mask under TVL.
         Map<String, Block> blocks = new HashMap<>();
         WordMask reusable = new WordMask();
 
-        Expression expr = new GreaterThan(Source.EMPTY, attr("missing", DataType.LONG), lit(5L, DataType.LONG), null);
-        WordMask result = new ParquetPushedExpressions(List.of(expr)).evaluateFilter(blocks, 3, reusable);
-        // null return means all rows survive
-        assertNull(result);
+        Expression cmp = new GreaterThan(Source.EMPTY, attr("missing", DataType.LONG), lit(5L, DataType.LONG), null);
+        Expression in = new In(Source.EMPTY, attr("missing", DataType.LONG), List.of(lit(5L, DataType.LONG)));
+        for (Expression expr : List.of(cmp, new Not(Source.EMPTY, cmp), in, new Not(Source.EMPTY, in))) {
+            WordMask result = new ParquetPushedExpressions(List.of(expr)).evaluateFilter(blocks, 3, reusable);
+            assertNotNull("Missing column must not return all-survive null for " + expr, result);
+            assertTrue("Missing column must drop all rows for " + expr, result.isEmpty());
+        }
     }
 
     // ---- Test: evaluateFilter returns null when all rows survive ----
@@ -3539,6 +3589,191 @@ public class ParquetPushedExpressionsEvaluatorTests extends ESTestCase {
         }
         assertNotNull("Expected specific survivors but got null (all survive)", result);
         assertArrayEquals(expectedPositions, result.survivingPositions());
+    }
+
+    public void testYesNullMaskFailsClosedAssertionAndMissingColumnTvl() {
+        // Direct call with mismatched block type for a YES conjunct trips the fail-closed assertion
+        // rather than silently returning null (all-survive) without FilterExec — both standalone
+        // and as either arm of an exact AND alongside a valid non-empty sibling.
+        Expression yesIntEq = new Equals(Source.EMPTY, attr("a", DataType.INTEGER), lit(1, DataType.INTEGER), null);
+        Expression yesValidSibling = new GreaterThan(Source.EMPTY, attr("ok", DataType.INTEGER), lit(0, DataType.INTEGER), null);
+        try (
+            var builder = blockFactory.newBytesRefBlockBuilder(2);
+            Block validOk = blockFactory.newIntArrayVector(new int[] { 10, 20 }, 2).asBlock()
+        ) {
+            builder.appendBytesRef(new BytesRef("x")).appendBytesRef(new BytesRef("y"));
+            try (Block mismatched = builder.build()) {
+                expectThrows(
+                    AssertionError.class,
+                    () -> new ParquetPushedExpressions(List.of(yesIntEq)).evaluateFilter(Map.of("a", mismatched), 2, new WordMask())
+                );
+                Map<String, Block> mixedBlocks = Map.of("ok", validOk, "a", mismatched);
+                expectThrows(
+                    AssertionError.class,
+                    () -> new ParquetPushedExpressions(List.of(new And(Source.EMPTY, yesValidSibling, yesIntEq))).evaluateFilter(
+                        mixedBlocks,
+                        2,
+                        new WordMask()
+                    )
+                );
+                expectThrows(
+                    AssertionError.class,
+                    () -> new ParquetPushedExpressions(List.of(new And(Source.EMPTY, yesIntEq, yesValidSibling))).evaluateFilter(
+                        mixedBlocks,
+                        2,
+                        new WordMask()
+                    )
+                );
+            }
+        }
+
+        // Missing column under Or / Not(And) / Not(Or) preserves SQL TVL.
+        Block a = blockFactory.newIntArrayVector(new int[] { 1, 2, 3 }, 3).asBlock();
+        Map<String, Block> blocks = Map.of("a", a);
+        Expression eqA = new Equals(Source.EMPTY, attr("a", DataType.INTEGER), lit(1, DataType.INTEGER), null);
+        Expression missingTag = new Equals(Source.EMPTY, attr("missing", DataType.KEYWORD), lit(new BytesRef("x"), DataType.KEYWORD), null);
+
+        assertSurvivors(
+            new ParquetPushedExpressions(List.of(new Or(Source.EMPTY, eqA, missingTag))),
+            blocks,
+            3,
+            new WordMask(),
+            new int[] { 0 }
+        );
+        assertSurvivors(
+            new ParquetPushedExpressions(List.of(new Not(Source.EMPTY, new And(Source.EMPTY, eqA, missingTag)))),
+            blocks,
+            3,
+            new WordMask(),
+            new int[] { 1, 2 }
+        );
+        assertSurvivors(
+            new ParquetPushedExpressions(List.of(new Not(Source.EMPTY, new Or(Source.EMPTY, eqA, missingTag)))),
+            blocks,
+            3,
+            new WordMask(),
+            new int[] {}
+        );
+    }
+
+    public void testDirectPackedVectorMatchesScalarBlock() {
+        // Covers empty strings, exact length == needle length, len == needle - 1, multibyte UTF-8,
+        // overlapping affix boundary ("aXa"), and non-zero start offset with garbage guard bytes.
+        String[] values = {
+            "",
+            "ab",
+            "abc",
+            "abcd",
+            "aXa",
+            "aXmidXa",
+            "prefix-lit-suffix",
+            "prefix-no-suffix",
+            "préfix-çafé-süffix",
+            "café",
+            "x_y_z",
+            "a1b2c",
+            "a1b",
+            "app" };
+        int prefixGuard = 7;
+        int suffixGuard = 5;
+        int totalBytes = prefixGuard + suffixGuard;
+        byte[][] encoded = new byte[values.length][];
+        for (int i = 0; i < values.length; i++) {
+            encoded[i] = values[i].getBytes(StandardCharsets.UTF_8);
+            totalBytes += encoded[i].length;
+        }
+        byte[] packed = new byte[totalBytes];
+        Arrays.fill(packed, (byte) '!');
+        int[] offsets = new int[values.length + 1];
+        int cursor = prefixGuard;
+        for (int i = 0; i < values.length; i++) {
+            offsets[i] = cursor;
+            System.arraycopy(encoded[i], 0, packed, cursor, encoded[i].length);
+            cursor += encoded[i].length;
+        }
+        offsets[values.length] = cursor;
+
+        Attribute s = attr("s", DataType.KEYWORD);
+        List<Expression> predicates = List.of(
+            new StartsWith(Source.EMPTY, s, lit(new BytesRef("abc"), DataType.KEYWORD)),
+            new StartsWith(Source.EMPTY, s, lit(new BytesRef("préfix"), DataType.KEYWORD)),
+            new EndsWith(Source.EMPTY, s, lit(new BytesRef("abc"), DataType.KEYWORD)),
+            new EndsWith(Source.EMPTY, s, lit(new BytesRef("süffix"), DataType.KEYWORD)),
+            new Contains(Source.EMPTY, s, lit(new BytesRef("abc"), DataType.KEYWORD)),
+            new Contains(Source.EMPTY, s, lit(new BytesRef("çafé"), DataType.KEYWORD)),
+            new WildcardLike(Source.EMPTY, s, new WildcardPattern("*lit*")),
+            new WildcardLike(Source.EMPTY, s, new WildcardPattern("*café*")),
+            new WildcardLike(Source.EMPTY, s, new WildcardPattern("prefix*")),
+            new WildcardLike(Source.EMPTY, s, new WildcardPattern("*suffix")),
+            new WildcardLike(Source.EMPTY, s, new WildcardPattern("prefix*lit*suffix")),
+            new WildcardLike(Source.EMPTY, s, new WildcardPattern("a*aXa*a")),
+            new WildcardLike(Source.EMPTY, s, new WildcardPattern("a?b*c")),
+            new WildcardLike(Source.EMPTY, s, new WildcardPattern("*!*")),
+            new Equals(Source.EMPTY, s, lit(new BytesRef(""), DataType.KEYWORD), null),
+            new NotEquals(Source.EMPTY, s, lit(new BytesRef(""), DataType.KEYWORD), null),
+            new Equals(Source.EMPTY, s, lit(new BytesRef("abc"), DataType.KEYWORD), null),
+            new NotEquals(Source.EMPTY, s, lit(new BytesRef("abc"), DataType.KEYWORD), null),
+            new Equals(Source.EMPTY, s, lit(new BytesRef("café"), DataType.KEYWORD), null),
+            new NotEquals(Source.EMPTY, s, lit(new BytesRef("café"), DataType.KEYWORD), null),
+            new Equals(Source.EMPTY, s, lit(new BytesRef("missing"), DataType.KEYWORD), null)
+        );
+
+        int rowCount = values.length;
+        int[] gateValues = new int[rowCount];
+        for (int i = 0; i < rowCount; i++) {
+            gateValues[i] = i & 1;
+        }
+        Expression gate = new Equals(Source.EMPTY, attr("k", DataType.INTEGER), lit(0, DataType.INTEGER));
+
+        try (
+            var scalarBuilder = blockFactory.newBytesRefBlockBuilder(rowCount);
+            Block directBlock = blockFactory.newDirectBytesRefVector(packed, offsets, rowCount).asBlock();
+            Block gateBlock = blockFactory.newIntArrayVector(gateValues, rowCount).asBlock()
+        ) {
+            for (byte[] bytes : encoded) {
+                scalarBuilder.appendBytesRef(new BytesRef(bytes));
+            }
+            try (Block scalarBlock = scalarBuilder.build()) {
+                assertTrue(directBlock instanceof BytesRefVectorBlock);
+                Map<String, Block> scalarBlocks = Map.of("s", scalarBlock);
+                Map<String, Block> directBlocks = Map.of("s", directBlock);
+                Map<String, Block> scalarGated = Map.of("k", gateBlock, "s", scalarBlock);
+                Map<String, Block> directGated = Map.of("k", gateBlock, "s", directBlock);
+
+                for (Expression base : predicates) {
+                    for (Expression expr : List.of(base, new Not(Source.EMPTY, base))) {
+                        ParquetPushedExpressions pushed = new ParquetPushedExpressions(List.of(expr));
+                        WordMask scalarAll = pushed.evaluateFilter(scalarBlocks, rowCount, new WordMask());
+                        WordMask directAll = pushed.evaluateFilter(directBlocks, rowCount, new WordMask());
+                        assertArrayEquals(
+                            "expr=" + expr,
+                            toSurvivingPositions(scalarAll, rowCount),
+                            toSurvivingPositions(directAll, rowCount)
+                        );
+
+                        ParquetPushedExpressions gated = new ParquetPushedExpressions(List.of(gate, expr));
+                        WordMask scalarSparse = gated.evaluateFilter(scalarGated, rowCount, new WordMask());
+                        WordMask directSparse = gated.evaluateFilter(directGated, rowCount, new WordMask());
+                        assertArrayEquals(
+                            "sparse expr=" + expr,
+                            toSurvivingPositions(scalarSparse, rowCount),
+                            toSurvivingPositions(directSparse, rowCount)
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    private static int[] toSurvivingPositions(@Nullable WordMask mask, int rowCount) {
+        if (mask == null) {
+            int[] all = new int[rowCount];
+            for (int i = 0; i < rowCount; i++) {
+                all[i] = i;
+            }
+            return all;
+        }
+        return mask.survivingPositions();
     }
 
     private static Attribute attr(String name, DataType type) {

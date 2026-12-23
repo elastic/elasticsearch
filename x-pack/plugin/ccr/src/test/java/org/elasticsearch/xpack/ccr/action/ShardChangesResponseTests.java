@@ -9,6 +9,9 @@ package org.elasticsearch.xpack.ccr.action;
 import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.index.translog.Translog;
 import org.elasticsearch.test.AbstractWireSerializingTestCase;
+import org.elasticsearch.test.ESTestCase;
+
+import java.util.Arrays;
 
 public class ShardChangesResponseTests extends AbstractWireSerializingTestCase<ShardChangesAction.Response> {
 
@@ -39,7 +42,54 @@ public class ShardChangesResponseTests extends AbstractWireSerializingTestCase<S
 
     @Override
     protected ShardChangesAction.Response mutateInstance(ShardChangesAction.Response instance) {
-        return null;// TODO implement https://github.com/elastic/elasticsearch/issues/25929
+        long mappingVersion = instance.getMappingVersion();
+        long settingsVersion = instance.getSettingsVersion();
+        long aliasesVersion = instance.getAliasesVersion();
+        long globalCheckpoint = instance.getGlobalCheckpoint();
+        long maxSeqNo = instance.getMaxSeqNo();
+        long maxSeqNoOfUpdatesOrDeletes = instance.getMaxSeqNoOfUpdatesOrDeletes();
+        Translog.Operation[] operations = instance.getOperations();
+        long tookInMillis = instance.getTookInMillis();
+
+        switch (between(0, 7)) {
+            case 0 -> mappingVersion = randomValueOtherThan(mappingVersion, ESTestCase::randomNonNegativeLong);
+            case 1 -> settingsVersion = randomValueOtherThan(settingsVersion, ESTestCase::randomNonNegativeLong);
+            case 2 -> aliasesVersion = randomValueOtherThan(aliasesVersion, ESTestCase::randomNonNegativeLong);
+            case 3 -> globalCheckpoint = randomValueOtherThan(globalCheckpoint, ESTestCase::randomNonNegativeLong);
+            case 4 -> {
+                long currentGlobalCheckpoint = globalCheckpoint;
+                if (currentGlobalCheckpoint == Long.MAX_VALUE && maxSeqNo == Long.MAX_VALUE) {
+                    globalCheckpoint = randomValueOtherThan(globalCheckpoint, ESTestCase::randomNonNegativeLong);
+                } else {
+                    maxSeqNo = randomValueOtherThan(maxSeqNo, () -> randomLongBetween(currentGlobalCheckpoint, Long.MAX_VALUE));
+                }
+            }
+            case 5 -> maxSeqNoOfUpdatesOrDeletes = randomValueOtherThan(
+                maxSeqNoOfUpdatesOrDeletes,
+                () -> randomLongBetween(-1, Long.MAX_VALUE)
+            );
+            case 6 -> {
+                if (operations.length == 0 || randomBoolean()) {
+                    operations = Arrays.copyOf(operations, operations.length + 1);
+                    operations[operations.length - 1] = new Translog.NoOp(operations.length - 1, 0, "test");
+                } else {
+                    operations = Arrays.copyOf(operations, operations.length - 1);
+                }
+            }
+            case 7 -> tookInMillis = randomValueOtherThan(tookInMillis, ESTestCase::randomNonNegativeLong);
+            default -> throw new AssertionError("Illegal randomisation branch");
+        }
+
+        return new ShardChangesAction.Response(
+            mappingVersion,
+            settingsVersion,
+            aliasesVersion,
+            globalCheckpoint,
+            maxSeqNo,
+            maxSeqNoOfUpdatesOrDeletes,
+            operations,
+            tookInMillis
+        );
     }
 
     @Override

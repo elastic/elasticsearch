@@ -65,12 +65,26 @@ public class ResolveIndexResponseTests extends AbstractXContentSerializingTestCa
             dataStreams.add(createTestResolvedDataStreamInstance());
         }
 
-        return new Response(indices, aliases, dataStreams);
+        List<String> skippedClusters = randomList(0, 3, () -> randomAlphaOfLength(6));
+        return new Response(indices, aliases, dataStreams, null, skippedClusters);
     }
 
     @Override
     protected Response mutateInstance(Response instance) {
-        return null;// TODO implement https://github.com/elastic/elasticsearch/issues/25929
+        List<ResolvedIndex> indices = new ArrayList<>(instance.getIndices());
+        List<ResolvedAlias> aliases = new ArrayList<>(instance.getAliases());
+        List<ResolvedDataStream> dataStreams = new ArrayList<>(instance.getDataStreams());
+        List<String> skippedClusters = new ArrayList<>(instance.getSkippedClusters());
+
+        switch (between(0, 3)) {
+            case 0 -> indices.add(createTestResolvedIndexInstance());
+            case 1 -> aliases.add(createTestResolvedAliasInstance());
+            case 2 -> dataStreams.add(createTestResolvedDataStreamInstance());
+            case 3 -> skippedClusters.add(randomAlphaOfLength(6));
+            default -> throw new AssertionError("unreachable");
+        }
+
+        return new Response(indices, aliases, dataStreams, instance.getResolvedIndexExpressions(), skippedClusters);
     }
 
     private static ResolvedIndex createTestResolvedIndexInstance() {
@@ -119,7 +133,13 @@ public class ResolveIndexResponseTests extends AbstractXContentSerializingTestCa
     @SuppressWarnings("unchecked")
     private static final ConstructingObjectParser<Response, Void> RESPONSE_PARSER = new ConstructingObjectParser<>(
         "resolve_index_response",
-        args -> new Response((List<ResolvedIndex>) args[0], (List<ResolvedAlias>) args[1], (List<ResolvedDataStream>) args[2])
+        args -> new Response(
+            (List<ResolvedIndex>) args[0],
+            (List<ResolvedAlias>) args[1],
+            (List<ResolvedDataStream>) args[2],
+            null,
+            args[3] == null ? List.of() : (List<String>) args[3]
+        )
     );
     @SuppressWarnings("unchecked")
     private static final ConstructingObjectParser<ResolvedAlias, Void> ALIAS_PARSER = new ConstructingObjectParser<>(
@@ -147,6 +167,7 @@ public class ResolveIndexResponseTests extends AbstractXContentSerializingTestCa
             (p, c) -> dataStreamFromXContent(p),
             DATA_STREAMS_FIELD
         );
+        RESPONSE_PARSER.declareStringArray(ConstructingObjectParser.optionalConstructorArg(), Response.SKIPPED_CLUSTERS_FIELD);
         DATA_STREAM_PARSER.declareString(ConstructingObjectParser.constructorArg(), NAME_FIELD);
         DATA_STREAM_PARSER.declareStringArray(ConstructingObjectParser.constructorArg(), BACKING_INDICES_FIELD);
         DATA_STREAM_PARSER.declareString(ConstructingObjectParser.constructorArg(), TIMESTAMP_FIELD);

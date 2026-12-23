@@ -8,13 +8,19 @@
  */
 package org.elasticsearch.index.mapper;
 
+import org.apache.lucene.document.Document;
 import org.apache.lucene.document.InetAddressPoint;
+import org.apache.lucene.document.SortedSetDocValuesField;
+import org.apache.lucene.index.IndexReader;
+import org.apache.lucene.index.TermsEnum;
 import org.apache.lucene.search.BooleanClause.Occur;
 import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.ConstantScoreQuery;
 import org.apache.lucene.search.IndexOrDocValuesQuery;
 import org.apache.lucene.search.PointRangeQuery;
 import org.apache.lucene.search.Query;
+import org.apache.lucene.store.Directory;
+import org.apache.lucene.tests.index.RandomIndexWriter;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.lucene.search.Queries;
 import org.elasticsearch.common.network.InetAddresses;
@@ -494,5 +500,32 @@ public class IpFieldTypeTests extends FieldTypeTestCase {
             "2001:db8:0:0:0:0:2:7"
         ).build(MapperBuilderContext.root(false, false)).fieldType();
         assertEquals(List.of("2001:db8::2:7"), fetchSourceValue(nullValueMapper, null));
+    }
+
+    public void testGetTermsSearchAfterLiteralOnly() throws IOException {
+        MappedFieldType ft = new IpFieldMapper.IpFieldType("field");
+        try (Directory dir = newDirectory(); RandomIndexWriter writer = new RandomIndexWriter(random(), dir)) {
+            for (String ip : List.of("127.0.0.1", "127.0.0.2", "2001:db8::1", "2001:db8::2")) {
+                Document doc = new Document();
+                doc.add(new SortedSetDocValuesField("field", new BytesRef(InetAddressPoint.encode(InetAddresses.forString(ip)))));
+                writer.addDocument(doc);
+            }
+            try (IndexReader reader = writer.getReader()) {
+                TermsEnum ipv4After = ft.getTerms(reader, "", false, "127.0.0.1");
+                assertEquals("127.0.0.2", ft.valueForDisplay(ipv4After.next()));
+
+                TermsEnum ipv6After = ft.getTerms(reader, "2001:", false, "2001:db8::1");
+                assertEquals("2001:db8::2", ft.valueForDisplay(ipv6After.next()));
+                assertNull(ipv6After.next());
+
+                for (String invalid : List.of("localhost", "example.com", "")) {
+                    IllegalArgumentException e = expectThrows(
+                        IllegalArgumentException.class,
+                        () -> ft.getTerms(reader, randomBoolean() ? "" : "127.", false, invalid)
+                    );
+                    assertTrue(e.getMessage().contains("is not an IP string literal."));
+                }
+            }
+        }
     }
 }

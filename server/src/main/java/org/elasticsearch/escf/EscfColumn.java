@@ -148,11 +148,6 @@ public abstract class EscfColumn implements SliceableColumn {
         return pages.cursor();
     }
 
-    /** A forward-only iterator over this column's present (non-absent) doc ids. */
-    public final PresentDocIterator presentDocs() {
-        return new PresentDocIterator(validity, docCount);
-    }
-
     final boolean isAbsent(int row) {
         if (row < 0 || row >= docCount) {
             return true;
@@ -206,8 +201,13 @@ public abstract class EscfColumn implements SliceableColumn {
         if (isDense() == false) {
             return true;
         }
-        for (int d = 0; d < docCount; d++) {
-            if (isNull(d)) {
+        if (constantTypeByte != SourceValueType.NONE) {
+            // A column of a single type holds no nulls
+            return false;
+        }
+        final EscfColumnCursor rows = cursor();
+        while (rows.next()) {
+            if (rows.isNull()) {
                 return true;
             }
         }

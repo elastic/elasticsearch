@@ -1,0 +1,6 @@
+area: ES|QL
+issues:
+ - 138791
+pr: 171370
+summary: Identify the query clause whose intermediate results exceed the memory limit and report the required memory and configured limit
+type: bug

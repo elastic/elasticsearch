@@ -35,7 +35,9 @@ DECISION <name> = <question> [, <name> = <question>, ...]
     `subject` or `published = TO_STRING(year)`. A value that isn't a string is
     converted to one. A single input is sent as text. Several inputs are sent
     as a JSON object keyed by their names, with `null` for a missing value. A
-    row whose inputs are all `null` or empty gets `null` answers and isn't sent.
+    row with a `null` or blank single input, or with `null` for every one of
+    several inputs, gets `null` answers and isn't sent. With several inputs, a
+    row with empty strings is still sent.
 
 ## WITH options
 

@@ -32,6 +32,7 @@ import org.elasticsearch.common.io.stream.CountingStreamOutput;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.io.stream.Writeable;
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeUnit;
 import org.elasticsearch.common.xcontent.LoggingDeprecationHandler;
 import org.elasticsearch.common.xcontent.XContentHelper;
@@ -363,20 +364,35 @@ public class TermsQueryBuilder extends LeafQueryBuilder<TermsQueryBuilder> {
         );
     }
 
+    private static IllegalArgumentException tooManyLookupTermsException(long termsCount, int maxTermsCount) {
+        return new IllegalArgumentException(
+            "The number of terms ["
+                + termsCount
+                + "] fetched by the terms lookups of the request has exceeded "
+                + "the allowed maximum of ["
+                + maxTermsCount
+                + "]. "
+                + "This maximum can be set by changing the ["
+                + IndexSettings.MAX_TERMS_COUNT_SETTING.getKey()
+                + "] index level setting."
+        );
+    }
+
     /**
      * Resolves the {@code index.max_terms_count} limit to apply while rewriting on the coordinating node, which has no single
-     * index scope. The most permissive limit across the resolved local indices is returned so this early check never rejects a
-     * value list that a target shard would accept; each shard still enforces its own limit when the query is built. When no
-     * local index metadata is available, {@link Integer#MAX_VALUE} is returned, leaving enforcement to the shard-level check.
+     * index scope, to each lookup and to all the lookups of a request together. The most permissive limit across the resolved local
+     * indices is returned so this early check never rejects a value list that a target shard would accept; each shard still enforces
+     * its own limit when the query is built. When there is no local target index, such as for a search of remote indices only, the
+     * default of the setting is returned, since the lookups are still resolved and copied into the requests here.
      */
     private static int resolveMaxTermsCount(QueryRewriteContext context) {
         ResolvedIndices resolvedIndices = context.getResolvedIndices();
         if (resolvedIndices == null) {
-            return Integer.MAX_VALUE;
+            return IndexSettings.MAX_TERMS_COUNT_SETTING.getDefault(Settings.EMPTY);
         }
         Collection<IndexMetadata> localIndices = resolvedIndices.getConcreteLocalIndicesMetadata().values();
         if (localIndices.isEmpty()) {
-            return Integer.MAX_VALUE;
+            return IndexSettings.MAX_TERMS_COUNT_SETTING.getDefault(Settings.EMPTY);
         }
         int maxTermsCount = 0;
         for (IndexMetadata indexMetadata : localIndices) {
@@ -656,9 +672,18 @@ public class TermsQueryBuilder extends LeafQueryBuilder<TermsQueryBuilder> {
             return supplier.get() == null ? this : new TermsQueryBuilder(this.fieldName, supplier.get());
         } else if (this.termsLookup != null) {
             SetOnce<BinaryValues> supplier = new SetOnce<>();
+            int maxTermsCount = resolveMaxTermsCount(queryRewriteContext);
+            // Clauses that look up the same document share one fetch, but each keeps its own copy of the values in the rewritten
+            // query, so each counts them against the limit for all the lookups of the request.
             queryRewriteContext.registerUniqueAsyncAction(
-                new TermsLookupFetch(termsLookup, resolveMaxTermsCount(queryRewriteContext), queryRewriteContext.lookupReservation()),
-                supplier::set
+                new TermsLookupFetch(termsLookup, maxTermsCount, queryRewriteContext.lookupReservation()),
+                values -> {
+                    long lookupTermsCount = queryRewriteContext.addLookupTerms(values.size());
+                    if (lookupTermsCount > maxTermsCount) {
+                        throw tooManyLookupTermsException(lookupTermsCount, maxTermsCount);
+                    }
+                    supplier.set(values);
+                }
             );
             return new TermsQueryBuilder(this.fieldName, supplier::get);
         }

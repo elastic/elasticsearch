@@ -38,6 +38,7 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.IndexNotFoundException;
+import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.indices.TermsLookup;
 import org.elasticsearch.indices.breaker.CircuitBreakerService;
 import org.elasticsearch.indices.breaker.HierarchyCircuitBreakerService;
@@ -422,7 +423,15 @@ public class TermsLookupReservationIT extends ESIntegTestCase {
             .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 1)
             .put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0)
             .build();
-        assertAcked(prepareCreate(INDEX).setSettings(oneShard).setMapping("id", "type=keyword"));
+        // The lookups of some of these searches hold more values together than the default index.max_terms_count, so the limit is
+        // raised for them to reach the request breaker that they test.
+        assertAcked(
+            prepareCreate(INDEX).setSettings(
+                Settings.builder()
+                    .put(oneShard)
+                    .put(IndexSettings.MAX_TERMS_COUNT_SETTING.getKey(), 2 * LOOKUP_DOCS * VALUES_PER_LOOKUP_DOC)
+            ).setMapping("id", "type=keyword")
+        );
         assertAcked(prepareCreate(LOOKUP_INDEX).setSettings(oneShard).setMapping("ids", "type=keyword"));
         prepareIndex(INDEX).setId("1").setSource("id", "id-0").get();
         List<String> ids = IntStream.range(0, VALUES_PER_LOOKUP_DOC).mapToObj(i -> "id-" + i).toList();

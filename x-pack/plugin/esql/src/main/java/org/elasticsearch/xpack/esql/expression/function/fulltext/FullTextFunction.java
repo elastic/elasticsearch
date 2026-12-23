@@ -36,6 +36,7 @@ import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
+import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.TypeResolutions;
@@ -45,6 +46,7 @@ import org.elasticsearch.xpack.esql.core.tree.Node;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
+import org.elasticsearch.xpack.esql.core.util.CollectionUtils;
 import org.elasticsearch.xpack.esql.core.util.Holder;
 import org.elasticsearch.xpack.esql.evaluator.mapper.EvaluatorMapper;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.AggregateFunction;
@@ -52,8 +54,11 @@ import org.elasticsearch.xpack.esql.expression.function.aggregate.FilteredExpres
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.AbstractConvertFunction;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.AbstractNestedPredicate;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedChildSearchVerifier;
+import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
+import org.elasticsearch.xpack.esql.expression.predicate.logical.And;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.BinaryLogic;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Not;
+import org.elasticsearch.xpack.esql.expression.predicate.operator.arithmetic.Add;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.EsqlBinaryComparison;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.LucenePushdownPredicates;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
@@ -94,6 +99,7 @@ import org.elasticsearch.xpack.esql.planner.EsPhysicalOperationProviders;
 import org.elasticsearch.xpack.esql.planner.TranslatorHandler;
 import org.elasticsearch.xpack.esql.querydsl.query.TranslationAwareExpressionQuery;
 import org.elasticsearch.xpack.esql.score.ExpressionScoreMapper;
+import org.elasticsearch.xpack.esql.session.Configuration;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -1041,6 +1047,37 @@ public abstract class FullTextFunction extends Function
             }
         }
         return false;
+    }
+
+    /**
+     * Inside an {@code OR} or {@code NOT}, rewrites a {@code _score} that is ANDed with searches to {@code _score} plus
+     * their scores, which the filter would otherwise add only after it has run. Takes a top level conjunct and no
+     * {@code searches}, which it collects from each {@code AND} on the way down.
+     */
+    public static Expression withBranchScores(Expression expression, List<Expression> searches, Configuration configuration) {
+        if (expression.anyMatch(MetadataAttribute::isScoreAttribute) == false) {
+            return expression;
+        }
+        if (MetadataAttribute.isScoreAttribute(expression)) {
+            return searches.isEmpty()
+                ? expression
+                : new Add(expression.source(), expression, new Score(expression.source(), Predicates.combineAnd(searches)), configuration);
+        }
+        if (expression instanceof And and) {
+            // Each side of an AND sees the searches of the other side
+            List<Expression> searchesForLeft = includingSearchesOf(and.right(), searches);
+            List<Expression> searchesForRight = includingSearchesOf(and.left(), searches);
+            Expression left = withBranchScores(and.left(), searchesForLeft, configuration);
+            Expression right = withBranchScores(and.right(), searchesForRight, configuration);
+            return new And(and.source(), left, right);
+        }
+        return expression.replaceChildrenSameSize(
+            expression.children().stream().map(child -> withBranchScores(child, searches, configuration)).toList()
+        );
+    }
+
+    private static List<Expression> includingSearchesOf(Expression sibling, List<Expression> searches) {
+        return containsScoringSearch(sibling) ? CollectionUtils.combine(searches, sibling) : searches;
     }
 
     private IndexedByShardId<ShardConfig> toShardConfigs(IndexedByShardId<? extends EsPhysicalOperationProviders.ShardContext> contexts) {

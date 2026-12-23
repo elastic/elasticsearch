@@ -141,6 +141,7 @@ public class ExternalSourceCacheService implements Closeable {
     );
     @Nullable
     private volatile Runnable beforeSsdDecodeHandoffForTests;
+    private final LongAdder listingSpillsQueuedForTests = new LongAdder();
     private final long maxTotalBytes;
 
     /**
@@ -774,6 +775,11 @@ public class ExternalSourceCacheService implements Closeable {
         return new ListingDiskKey(key);
     }
 
+    // Visible for testing
+    long listingSpillsQueuedForTests() {
+        return listingSpillsQueuedForTests.sum();
+    }
+
     private boolean isDiskSpillActive() {
         return enabled && diskByteCache != null;
     }
@@ -1106,7 +1112,11 @@ public class ExternalSourceCacheService implements Closeable {
         if (cache == null) {
             return;
         }
-        tryEnqueueSpill(cache, notification.getKey(), entry, admittedGen, false);
+        ListingCacheKey key = notification.getKey();
+        if (entry.fromSsd() && cache.hasLiveSlotWithTicketAtLeast(new ListingDiskKey(key), entry.ticket())) {
+            return;
+        }
+        tryEnqueueSpill(cache, key, entry, admittedGen, false);
     }
 
     private boolean tryEnqueueSpill(
@@ -1173,8 +1183,11 @@ public class ExternalSourceCacheService implements Closeable {
             publishAction,
             sink -> CompactListingCodec.writeTo(entry.fileList(), sink::write)
         );
-        if (queued && freshPublish) {
-            pendingDiskTickets[p].put(key, ticket);
+        if (queued) {
+            listingSpillsQueuedForTests.increment();
+            if (freshPublish) {
+                pendingDiskTickets[p].put(key, ticket);
+            }
         }
         return queued;
     }

@@ -773,7 +773,7 @@ public class EscfColumnCursorTests extends ESTestCase {
 
             @Override
             public BytesRef binaryValue() {
-                return cursor.binaryValue(new BytesRef());
+                return cursor.binaryValue(new BytesRef(), randomBoolean());
             }
 
             @Override

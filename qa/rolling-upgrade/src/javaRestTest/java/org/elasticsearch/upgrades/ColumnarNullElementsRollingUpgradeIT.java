@@ -12,15 +12,19 @@ package org.elasticsearch.upgrades;
 import com.carrotsearch.randomizedtesting.annotations.Name;
 
 import org.elasticsearch.client.Request;
+import org.elasticsearch.client.Response;
 import org.elasticsearch.common.Strings;
+import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.test.rest.ObjectPath;
 
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.hamcrest.Matchers.anyOf;
 import static org.hamcrest.Matchers.equalTo;
@@ -160,20 +164,35 @@ public class ColumnarNullElementsRollingUpgradeIT extends AbstractRollingUpgrade
     }
 
     private static void assertDocuments(String index, boolean dropsNulls, String valuedId, String nullOnlyId) throws IOException {
-        assertValued(index + "/" + valuedId, dropsNulls, source(index, valuedId, null));
-        assertNullOnly(index + "/" + nullOnlyId, dropsNulls, source(index, nullOnlyId, null));
+        assertValued(index + "/" + valuedId, dropsNulls, source(index, valuedId));
+        assertNullOnly(index + "/" + nullOnlyId, dropsNulls, source(index, nullOnlyId));
     }
 
-    private static void assertValuedOnEveryCopy(String index, boolean dropsNulls, String id) throws IOException {
-        for (String node : nodesWithCopy(index, id)) {
-            assertValued(index + "/" + id + " on " + node, dropsNulls, source(index, id, node));
-        }
+    private void assertValuedOnEveryCopy(String index, boolean dropsNulls, String id) throws Exception {
+        readEveryCopy(index, id).forEach((node, source) -> assertValued(index + "/" + id + " on " + node, dropsNulls, source));
     }
 
-    private static void assertNullOnlyOnEveryCopy(String index, boolean dropsNulls, String id) throws IOException {
-        for (String node : nodesWithCopy(index, id)) {
-            assertNullOnly(index + "/" + id + " on " + node, dropsNulls, source(index, id, node));
-        }
+    private void assertNullOnlyOnEveryCopy(String index, boolean dropsNulls, String id) throws Exception {
+        readEveryCopy(index, id).forEach((node, source) -> assertNullOnly(index + "/" + id + " on " + node, dropsNulls, source));
+    }
+
+    /**
+     * Reads {@code id} from every copy of its shard. A shard can relocate at any time, so a copy listed by {@link #nodesWithCopy} may be
+     * gone when it is read. The listing and the reads are retried together then.
+     */
+    private Map<String, Map<String, Object>> readEveryCopy(String index, String id) throws Exception {
+        AtomicReference<Map<String, Map<String, Object>>> sources = new AtomicReference<>();
+        assertBusy(() -> {
+            Map<String, Map<String, Object>> byNode = new LinkedHashMap<>();
+            for (String node : nodesWithCopy(index, id)) {
+                Request request = new Request("GET", "/" + index + "/_doc/" + id);
+                request.addParameter("preference", "_only_nodes:" + node);
+                Response response = performRequestRaisingAssertionOnTransientStatus(request, RestStatus.BAD_REQUEST);
+                byNode.put(node, ObjectPath.evaluate(entityAsMap(response), "_source"));
+            }
+            sources.set(byNode);
+        });
+        return sources.get();
     }
 
     private static void assertValued(String label, boolean dropsNulls, Map<String, Object> source) {
@@ -225,12 +244,9 @@ public class ColumnarNullElementsRollingUpgradeIT extends AbstractRollingUpgrade
         return nodes;
     }
 
-    /** The source of {@code id}, read from the copy on {@code node}, or from any copy when it is null. */
-    private static Map<String, Object> source(String index, String id, String node) throws IOException {
+    /** The source of {@code id}, read from any copy. */
+    private static Map<String, Object> source(String index, String id) throws IOException {
         Request request = new Request("GET", "/" + index + "/_doc/" + id);
-        if (node != null) {
-            request.addParameter("preference", "_only_nodes:" + node);
-        }
         Map<String, Object> response = entityAsMap(client().performRequest(request));
         return ObjectPath.evaluate(response, "_source");
     }

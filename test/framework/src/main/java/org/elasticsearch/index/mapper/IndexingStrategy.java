@@ -29,6 +29,7 @@ import org.elasticsearch.index.engine.EngineBatch;
 import org.elasticsearch.plugins.internal.DocumentParsingProvider;
 import org.elasticsearch.plugins.internal.XContentMeteringParserDecorator;
 import org.elasticsearch.sourcebatch.MappedColumns;
+import org.elasticsearch.sourcebatch.SourceRowCursor;
 import org.elasticsearch.sourcebatch.SourceRowXContentParser;
 import org.elasticsearch.test.MockLog;
 import org.elasticsearch.transport.BytesRefRecycler;
@@ -155,10 +156,11 @@ public enum IndexingStrategy {
         String reason
     ) throws IOException {
         final SourceRowXContentParser.SchemaNode schemaTree = SourceRowXContentParser.buildSchemaTree(escfBatch.schema());
+        final SourceRowCursor rows = escfBatch.rowCursor();
         for (int i = 0; i < escfBatch.docCount(); i++) {
             final SourceToParse source = new SourceToParse(
                 "d" + (firstSeqNo + i),
-                new RowSource(schemaTree, escfBatch.row(i), XContentType.JSON),
+                new RowSource(schemaTree, rows.advanceTo(i), XContentType.JSON),
                 null,
                 Map.of(),
                 Map.of(),

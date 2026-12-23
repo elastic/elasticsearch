@@ -10424,6 +10424,40 @@ public class PhysicalPlanOptimizerTests extends ESTestCase {
         as(first.child(), ExchangeExec.class);
     }
 
+    public void testVectorFunctionsNotPushedInCoordinator() {
+        String query = """
+            from test_all
+            | sort long
+            | limit 10
+            | eval s = v_dot_product(dense_vector, [1.0, 2.0, 3.0])
+            | keep s
+            """;
+
+        PhysicalPlan plan = physicalPlan(query, testAllMapping);
+        PhysicalPlan optimized = testData.physicalOptimizer().optimize(plan);
+
+        // ProjectExec[[s{r}#6]]
+        var project = as(optimized, ProjectExec.class);
+        assertThat(Expressions.names(project.projections()), contains("s"));
+
+        // Eval uses DotProduct for calculating the value, not pushed down as a field extraction
+        var eval = as(project.child(), EvalExec.class);
+        assertThat(eval.fields(), hasSize(1));
+        var alias = eval.fields().get(0);
+        assertThat(alias.name(), equalTo("s"));
+        assertThat(alias.child(), instanceOf(DotProduct.class));
+
+        var topN = as(eval.child(), TopNExec.class);
+        // ExchangeExec has dense_vector instead of pushed down field extraction
+        var exchange = asRemoteExchange(topN.child());
+        assertThat(Expressions.names(exchange.output()), containsInAnyOrder("dense_vector", "long"));
+
+        var fragment = as(exchange.child(), FragmentExec.class);
+        var fragmentPlan = fragment.fragment();
+        var fragmentProject = as(fragmentPlan, Project.class);
+        assertThat(Expressions.names(fragmentProject.projections()), containsInAnyOrder("dense_vector", "long"));
+    }
+
     /** A vector function after a cut runs in the fragment of the data nodes, so the coordinator receives its result. */
     public void testVectorFunctionsAfterACutRunOnTheDataNodes() {
         String query = """
@@ -10435,7 +10469,12 @@ public class PhysicalPlanOptimizerTests extends ESTestCase {
             """;
 
         // the local TopN of the fragment is not serialized
-        PhysicalPlan plan = physicalPlan(query, testAllMapping, false);
+        QueryPragmas pragmas = new QueryPragmas(Settings.builder().put(QueryPragmas.EVALUATE_ON_DATA_NODES.getKey(), true).build());
+        var logicalOptimizer = new LogicalPlanOptimizer(
+            logicalOptimizerContext(configuration(pragmas), FoldContext.small(), testAllMapping.minimumVersion())
+        );
+        var logical = logicalOptimizer.optimize(testAllMapping.analyzer().analyze(TEST_PARSER.parseQuery(query)));
+        PhysicalPlan plan = mapper.map(new Versioned<>(logical, testAllMapping.minimumVersion()));
         PhysicalPlan optimized = testData.physicalOptimizer().optimize(plan);
 
         var project = as(optimized, ProjectExec.class);

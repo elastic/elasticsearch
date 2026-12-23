@@ -1,0 +1,6 @@
+Project[[long{f}#0, s{r}#1]]
+\_TopN[[Order[s{r}#1,DESC,FIRST], Order[long{f}#0,ASC,LAST]],10[INTEGER],false]
+  \_TopN[[Order[long{f}#0,DESC,FIRST]],100[INTEGER],false]
+    \_Eval[[COSINESIMILARITY(dense_vector{f}#2,[0.78354394, 0.089722395, 0.88437265][DENSE_VECTOR]) AS s#1]]
+      \_TopN[[Order[long{f}#0,DESC,FIRST]],100[INTEGER],true]
+        \_EsRelation[all_types][!alias_integer, boolean{f}#3, byte{f}#4, constant_keyword-foo{f}#5, date{f}#6, date_nanos{f}#7, dense_vector{f}#2, double{f}#8, float{f}#9, half_float{f}#10, integer{f}#11, ip{f}#12, keyword{f}#13, long{f}#0, scaled_float{f}#14, semantic_text{f}#15, short{f}#16, text{f}#17, unsigned_long{f}#18, version{f}#19, wildcard{f}#20]

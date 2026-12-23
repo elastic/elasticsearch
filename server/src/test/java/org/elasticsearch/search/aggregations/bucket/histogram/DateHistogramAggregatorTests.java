@@ -639,6 +639,22 @@ public class DateHistogramAggregatorTests extends DateHistogramAggregatorTestCas
         );
     }
 
+    public void testOneSidedRangeQueryOnEmptyIndex() throws IOException {
+        // A range that only bounds one side, e.g. from query_string "created:<2025-11-29", on an index without values.
+        // Neither the index nor the query give a complete range, so the rounding must not be prepared with an open bound.
+        Query upperBoundOnly = LongPoint.newRangeQuery(AGGREGABLE_DATE, Long.MIN_VALUE, asLong("2025-11-28T23:59:59.999Z"));
+        Query lowerBoundOnly = LongPoint.newRangeQuery(AGGREGABLE_DATE, asLong("2025-11-28T00:00:00.000Z"), Long.MAX_VALUE);
+        for (Query query : List.of(upperBoundOnly, lowerBoundOnly)) {
+            testSearchCase(
+                query,
+                List.of(),
+                aggregation -> aggregation.calendarInterval(DateHistogramInterval.DAY).field(AGGREGABLE_DATE),
+                histogram -> assertEquals(0, histogram.getBuckets().size()),
+                false
+            );
+        }
+    }
+
     public void testMinDocCount() throws IOException {
         Query query = LongPoint.newRangeQuery(SEARCHABLE_DATE, asLong("2017-02-01T00:00:00.000Z"), asLong("2017-02-01T00:00:30.000Z"));
         List<String> timestamps = Arrays.asList(

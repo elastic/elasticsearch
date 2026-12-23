@@ -190,7 +190,7 @@ public class NestedPredicateLuceneTests extends ESTestCase {
         AtomicInteger checks = new AtomicInteger();
         SearchStats counting = new SearchStats.UnsupportedSearchStats() {
             @Override
-            public boolean nestedQueriesAllowed() {
+            public boolean nestedQueriesAllowed(String path) {
                 return true;
             }
 
@@ -563,7 +563,7 @@ public class NestedPredicateLuceneTests extends ESTestCase {
         NestedPredicate predicate = analyzedPredicate("FROM ne_text | WHERE NESTED_ANY(MATCH(items.note, \"a\")) | LIMIT 10");
         SearchStats noDocValues = new SearchStats.UnsupportedSearchStats() {
             @Override
-            public boolean nestedQueriesAllowed() {
+            public boolean nestedQueriesAllowed(String path) {
                 return true;
             }
 
@@ -772,7 +772,7 @@ public class NestedPredicateLuceneTests extends ESTestCase {
     private static SearchStats stats(Map<String, DataType> queryable, boolean nestedQueriesAllowed) {
         return new SearchStats.UnsupportedSearchStats() {
             @Override
-            public boolean nestedQueriesAllowed() {
+            public boolean nestedQueriesAllowed(String path) {
                 return nestedQueriesAllowed;
             }
 
@@ -791,7 +791,7 @@ public class NestedPredicateLuceneTests extends ESTestCase {
     private static SearchStats statsSearchable(Map<String, DataType> searchable, Map<String, DataType> queryable) {
         return new SearchStats.UnsupportedSearchStats() {
             @Override
-            public boolean nestedQueriesAllowed() {
+            public boolean nestedQueriesAllowed(String path) {
                 return true;
             }
 

@@ -1804,9 +1804,26 @@ public class SearchContextStatsTests extends MapperServiceTestCase {
             }
         };
 
-        assertTrue(SearchContextStats.from(List.of(allowed)).nestedQueriesAllowed());
-        assertFalse(SearchContextStats.from(List.of(refused)).nestedQueriesAllowed());
-        assertFalse(SearchContextStats.from(List.of(allowed, refused)).nestedQueriesAllowed());
+        assertTrue(SearchContextStats.from(List.of(allowed)).nestedQueriesAllowed("items"));
+        assertFalse(SearchContextStats.from(List.of(refused)).nestedQueriesAllowed("items"));
+        assertFalse(SearchContextStats.from(List.of(allowed, refused)).nestedQueriesAllowed("items"));
+    }
+
+    /** A nested query at the top level joins the nested objects of a path under another nested object to the wrong documents. */
+    public void testNestedQueriesAreRefusedWhereAShardNestsThePathInsideAnotherNestedObject() throws IOException {
+        SearchExecutionContext top = statsContext("""
+            { "doc": { "properties": { "items": { "properties": {
+              "sub": { "type": "nested", "properties": { "v": { "type": "keyword" } } }
+            } } } } }""");
+        SearchExecutionContext inner = statsContext("""
+            { "doc": { "properties": { "items": { "type": "nested", "properties": {
+              "sub": { "type": "nested", "properties": { "v": { "type": "keyword" } } }
+            } } } } }""");
+
+        assertTrue(SearchContextStats.from(List.of(top)).nestedQueriesAllowed("items.sub"));
+        assertFalse(SearchContextStats.from(List.of(inner)).nestedQueriesAllowed("items.sub"));
+        assertFalse(SearchContextStats.from(List.of(top, inner)).nestedQueriesAllowed("items.sub"));
+        assertTrue(SearchContextStats.from(List.of(top, inner)).nestedQueriesAllowed("items"));
     }
 
     /** A runtime field under a nested path is read from the parent document, so a query on the child cannot match what is read. */

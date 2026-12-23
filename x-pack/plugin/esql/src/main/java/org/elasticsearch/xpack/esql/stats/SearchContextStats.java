@@ -271,9 +271,9 @@ public class SearchContextStats implements SearchStats {
     }
 
     @Override
-    public boolean nestedQueriesAllowed() {
+    public boolean nestedQueriesAllowed(String path) {
         for (SearchExecutionContext context : contexts) {
-            if (context.allowExpensiveQueries() == false) {
+            if (context.allowExpensiveQueries() == false || context.nestedLookup().hasNestedParent(path)) {
                 return false;
             }
         }

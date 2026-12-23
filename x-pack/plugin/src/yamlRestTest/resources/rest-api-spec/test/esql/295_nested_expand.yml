@@ -464,6 +464,149 @@ setup:
           query: 'FROM ne_scope_object, ne_scope_nested | WHERE NESTED_ANY(items.sub.v == "o")'
 
 ---
+"An object where another index nests reads no source-only field of the inner nested objects":
+  - requires:
+      test_runner_features: [capabilities, allowed_warnings_regex]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [nested_type_conflicts]
+      reason: "an object where another index nests is no conflict"
+  - do:
+      indices.create:
+        index: ne_scope_source_object
+        body:
+          mappings:
+            properties:
+              items:
+                type: nested
+                properties:
+                  sub:
+                    properties:
+                      v:
+                        type: keyword
+                        index: false
+                        doc_values: false
+  - do:
+      indices.create:
+        index: ne_scope_source_nested
+        body:
+          mappings:
+            properties:
+              items:
+                type: nested
+                properties:
+                  sub:
+                    type: nested
+                    properties:
+                      v:
+                        type: keyword
+                        index: false
+                        doc_values: false
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - { "index": { "_index": "ne_scope_source_object", "_id": "a" } }
+          - { "items": [ { "sub": { "v": "o" } } ] }
+          - { "index": { "_index": "ne_scope_source_nested", "_id": "b" } }
+          - { "items": [ { "sub": [ { "v": "n" } ] } ] }
+  # The _source of a nested object of items in ne_scope_source_nested holds the inner nested objects, which are not its fields
+  - do:
+      allowed_warnings_regex:
+        - "No limit defined, adding default limit of \\[.*\\]"
+      esql.query:
+        body:
+          query: 'FROM ne_scope_source_object, ne_scope_source_nested | NESTED_EXPAND items | KEEP items.sub.v | SORT items.sub.v'
+  - length: { values: 2 }
+  - match: { values.0: ["o"] }
+  - match: { values.1: [null] }
+
+---
+"A collection that another index nests inside another collection has no children there":
+  - requires:
+      test_runner_features: [capabilities, allowed_warnings_regex]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [nested_type_conflicts]
+      reason: "an object where another index nests is no conflict"
+  - do:
+      indices.create:
+        index: ne_depth_top
+        body:
+          mappings:
+            properties:
+              id:
+                type: keyword
+              items:
+                properties:
+                  sub:
+                    type: nested
+                    properties:
+                      v:
+                        type: keyword
+  - do:
+      indices.create:
+        index: ne_depth_inner
+        body:
+          mappings:
+            properties:
+              id:
+                type: keyword
+              items:
+                type: nested
+                properties:
+                  sub:
+                    type: nested
+                    properties:
+                      v:
+                        type: keyword
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - { "index": { "_index": "ne_depth_top", "_id": "a" } }
+          - { "id": "a", "items": { "sub": [ { "v": "t" } ] } }
+          - { "index": { "_index": "ne_depth_inner", "_id": "b" } }
+          - { "id": "b", "items": [ { "sub": [ { "v": "i" } ] } ] }
+  # In ne_depth_inner the nested objects of items.sub belong to those of items, not to the top-level documents
+  - do:
+      allowed_warnings_regex:
+        - "No limit defined, adding default limit of \\[.*\\]"
+      esql.query:
+        body:
+          query: 'FROM ne_depth_top, ne_depth_inner | NESTED_EXPAND items.sub | KEEP id, items.sub.v | SORT id'
+  - length: { values: 2 }
+  - match: { values.0: ["a", "t"] }
+  - match: { values.1: ["b", null] }
+  - do:
+      allowed_warnings_regex:
+        - "No limit defined, adding default limit of \\[.*\\]"
+      esql.query:
+        body:
+          query: 'FROM ne_depth_top, ne_depth_inner | WHERE NESTED_ANY(items.sub, true) | KEEP id | SORT id'
+  - length: { values: 1 }
+  - match: { values.0: ["a"] }
+  - do:
+      allowed_warnings_regex:
+        - "No limit defined, adding default limit of \\[.*\\]"
+      esql.query:
+        body:
+          query: 'FROM ne_depth_top, ne_depth_inner | WHERE NESTED_ANY(items.sub, items.sub.v == "i") | KEEP id'
+  - length: { values: 0 }
+  # A predicate Lucene cannot run is evaluated over the children read for each top-level document
+  - do:
+      allowed_warnings_regex:
+        - "No limit defined, adding default limit of \\[.*\\]"
+      esql.query:
+        body:
+          query: 'FROM ne_depth_top, ne_depth_inner | WHERE NESTED_ANY(items.sub, CONCAT(items.sub.v, "") == "i") | KEEP id'
+  - length: { values: 0 }
+
+---
 "A source-only runtime field under a nested name reads the parent's synthetic source":
   - requires:
       test_runner_features: [capabilities]

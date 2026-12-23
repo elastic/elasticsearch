@@ -87,11 +87,12 @@ public final class NestedChildren implements Releasable {
     /**
      * Reads the child fields {@code paths}, relative to the nested field {@code path}, as {@code types}. A field without doc
      * values reads the child's object from the parent's {@code _source}, as a top-level field reads its document's. A shard
-     * that does not map {@code path} as nested gives its parents no children, and one that does not map a field gives nulls
-     * for it. Each shard is only looked at once a page of its parents is read: a driver may get the factory after the
-     * shards of other drivers are released. The children load with the same {@code settings} as their parents. A shard that
-     * holds a field as a key of a {@code flattened} field converts its keyword values to the field's type with the field's
-     * {@code keyCasts} entry, and gives nulls without one.
+     * that does not map {@code path} as nested, or nests it inside another nested object, gives its parents no children, and one
+     * that does not map a field, or holds it in a nested object inside the children, gives nulls for it. Each shard is only
+     * looked at once a page of its parents is read: a driver may get the factory after the shards of other drivers are
+     * released. The children load with the same {@code settings} as their parents. A shard that holds a field as a key of a
+     * {@code flattened} field converts its keyword values to the field's type with the field's {@code keyCasts} entry, and
+     * gives nulls without one.
      */
     public static Factory factory(
         IndexedByShardId<? extends EsPhysicalOperationProviders.ShardContext> shardContexts,
@@ -109,7 +110,7 @@ public final class NestedChildren implements Releasable {
             }
             SearchExecutionContext context = ((EsPhysicalOperationProviders.DefaultShardContext) shard).executionContext();
             NestedObjectMapper nested = context.nestedLookup().getNestedMappers().get(path);
-            if (nested == null) {
+            if (nested == null || context.nestedLookup().hasNestedParent(path)) {
                 return new Shard(shard.searcher().getIndexReader(), null, null);
             }
             return new Shard(
@@ -138,6 +139,10 @@ public final class NestedChildren implements Releasable {
                 }
                 if (fieldType instanceof AbstractScriptFieldType) {
                     // A script field type, such as a runtime field, runs on the parent documents, so this shard has no such child
+                    return ValuesSourceReaderOperator.LOAD_CONSTANT_NULLS;
+                }
+                if (path.equals(context.executionContext().nestedLookup().getNestedParent(name)) == false) {
+                    // This shard holds the field in a nested object inside the children, which its _source would otherwise leak
                     return ValuesSourceReaderOperator.LOAD_CONSTANT_NULLS;
                 }
                 BlockLoader loader = context.nestedChildBlockLoader(

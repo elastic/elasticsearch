@@ -25,7 +25,9 @@ import static org.elasticsearch.xpack.kql.parser.KqlBaseParser.UNQUOTED_LITERAL;
 import static org.elasticsearch.xpack.kql.parser.KqlBaseParser.WILDCARD;
 import static org.elasticsearch.xpack.kql.parser.ParserUtils.escapeLuceneQueryString;
 import static org.elasticsearch.xpack.kql.parser.ParserUtils.extractText;
+import static org.elasticsearch.xpack.kql.parser.ParserUtils.extractWildcardPattern;
 import static org.elasticsearch.xpack.kql.parser.ParserUtils.hasWildcard;
+import static org.elasticsearch.xpack.kql.parser.ParserUtils.wildcardPatternToQueryString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -158,6 +160,63 @@ public class ParserUtilsTests extends ESTestCase {
         assertFalse(hasWildcard(parserRuleContext(literalNode("f\\*oo"))));
         assertFalse(hasWildcard(parserRuleContext(literalNode("\\*foo"))));
         assertFalse(hasWildcard(parserRuleContext(literalNode("foo\\*"))));
+
+        // Escaped character before an unescaped wildcard
+        assertTrue(hasWildcard(parserRuleContext(literalNode("C\\:WINDOWS*"))));
+        assertTrue(hasWildcard(parserRuleContext(literalNode("\\(foo*"))));
+        assertTrue(hasWildcard(parserRuleContext(literalNode("\\*foo*"))));
+        assertTrue(hasWildcard(parserRuleContext(literalNode("foo\\*bar*"))));
+
+        // Escaped backslash followed by a wildcard: the wildcard is not escaped
+        assertTrue(hasWildcard(parserRuleContext(literalNode("foo\\\\*"))));
+        assertTrue(hasWildcard(parserRuleContext(literalNode("\\\\*foo"))));
+        assertTrue(hasWildcard(parserRuleContext(literalNode("foo\\\\\\\\*"))));
+
+        // Escaped wildcard preceded by escaped backslash is still escaped
+        assertFalse(hasWildcard(parserRuleContext(literalNode("foo\\\\\\*"))));
+        assertFalse(hasWildcard(parserRuleContext(literalNode("C\\:WINDOWS\\*"))));
+
+        // Trailing lone backslash
+        assertFalse(hasWildcard(parserRuleContext(literalNode("foo\\"))));
+    }
+
+    public void testExtractWildcardPattern() {
+        // Unescaped wildcards are kept
+        assertThat(extractWildcardPattern(parserRuleContext(literalNode("foo*"))), equalTo("foo*"));
+        assertThat(extractWildcardPattern(parserRuleContext(List.of(wildcardNode()))), equalTo("*"));
+        assertThat(extractWildcardPattern(parserRuleContext(List.of(literalNode("foo"), wildcardNode()))), equalTo("foo *"));
+
+        // Escaped wildcards are literals
+        assertThat(extractWildcardPattern(parserRuleContext(literalNode("\\**"))), equalTo("\\**"));
+        assertThat(extractWildcardPattern(parserRuleContext(literalNode("*\\*"))), equalTo("*\\*"));
+        assertThat(extractWildcardPattern(parserRuleContext(literalNode("foo\\*bar*"))), equalTo("foo\\*bar*"));
+        assertThat(extractWildcardPattern(parserRuleContext(literalNode("\\u002a*"))), equalTo("\\**"));
+
+        // An escaped backslash does not escape the following wildcard
+        assertThat(extractWildcardPattern(parserRuleContext(literalNode("foo\\\\*"))), equalTo("foo\\\\*"));
+        assertThat(extractWildcardPattern(parserRuleContext(literalNode("foo\\\\\\**"))), equalTo("foo\\\\\\**"));
+
+        // Other escape sequences are unescaped
+        assertThat(extractWildcardPattern(parserRuleContext(literalNode("C\\:WINDOWS*"))), equalTo("C:WINDOWS*"));
+        assertThat(extractWildcardPattern(parserRuleContext(literalNode("\\not foo*"))), equalTo("not foo*"));
+        assertThat(extractWildcardPattern(parserRuleContext(literalNode("foo*\\u0041"))), equalTo("foo*A"));
+
+        // Single character wildcards are literals
+        assertThat(extractWildcardPattern(parserRuleContext(literalNode("fo?*"))), equalTo("fo\\?*"));
+
+        // Content of quoted strings is always literal
+        assertThat(extractWildcardPattern(parserRuleContext(quotedStringNode("a*b?c\\\\"))), equalTo("a\\*b\\?c\\\\"));
+    }
+
+    public void testWildcardPatternToQueryString() {
+        assertThat(wildcardPatternToQueryString("foo*"), equalTo("foo*"));
+        assertThat(wildcardPatternToQueryString("*foo*"), equalTo("*foo*"));
+        assertThat(wildcardPatternToQueryString("\\**"), equalTo("\\**"));
+        assertThat(wildcardPatternToQueryString("*\\*"), equalTo("*\\*"));
+        assertThat(wildcardPatternToQueryString("foo\\*bar*"), equalTo("foo\\*bar*"));
+        assertThat(wildcardPatternToQueryString("fo\\?*"), equalTo("fo\\?*"));
+        assertThat(wildcardPatternToQueryString("foo\\\\*"), equalTo("foo\\\\*"));
+        assertThat(wildcardPatternToQueryString("C:(foo)*"), equalTo("C\\:\\(foo\\)*"));
     }
 
     public void testUnquotedLiteralInvalidUnicodeCodeParsing() {

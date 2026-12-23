@@ -318,6 +318,17 @@ public class KqlParserFieldQueryTests extends AbstractKqlParserTestCase {
             assertQueryStringBuilder(parseKqlQuery(kqlFieldQuery(fieldName, "* foo bar")), fieldName, "* foo bar");
             assertQueryStringBuilder(parseKqlQuery(kqlFieldQuery(fieldName, "foo bar *")), fieldName, "foo bar *");
 
+            // Escaped characters before the wildcard
+            assertQueryStringBuilder(parseKqlQuery(kqlFieldQuery(fieldName, "C\\:WINDOWS*")), fieldName, "C\\:WINDOWS*");
+            assertQueryStringBuilder(parseKqlQuery(kqlFieldQuery(fieldName, "\\(foo\\)*")), fieldName, "\\(foo\\)*");
+            assertQueryStringBuilder(parseKqlQuery(kqlFieldQuery(fieldName, "foo\\\\*")), fieldName, "foo\\\\*");
+
+            // Escaped wildcards are literals and must stay escaped in the query string
+            assertQueryStringBuilder(parseKqlQuery(kqlFieldQuery(fieldName, "\\**")), fieldName, "\\**");
+            assertQueryStringBuilder(parseKqlQuery(kqlFieldQuery(fieldName, "*\\*")), fieldName, "*\\*");
+            assertQueryStringBuilder(parseKqlQuery(kqlFieldQuery(fieldName, "foo\\*bar*")), fieldName, "foo\\*bar*");
+            assertQueryStringBuilder(parseKqlQuery(kqlFieldQuery(fieldName, "fo* \\* bar")), fieldName, "fo* \\* bar");
+
             // Check Lucene query string special chars are escaped
             assertQueryStringBuilder(parseKqlQuery(kqlFieldQuery(fieldName, "foo*[bar]")), fieldName, "foo*\\[bar\\]");
             assertQueryStringBuilder(parseKqlQuery(kqlFieldQuery(fieldName, "+foo* -bar")), fieldName, "\\+foo* \\-bar");
@@ -337,6 +348,17 @@ public class KqlParserFieldQueryTests extends AbstractKqlParserTestCase {
         // Single word
         assertWildcardQueryBuilder(parseKqlQuery(kqlFieldQuery(KEYWORD_FIELD_NAME, "fo*")), KEYWORD_FIELD_NAME, "fo*");
 
+        // Escaped characters before the wildcard
+        assertWildcardQueryBuilder(parseKqlQuery(kqlFieldQuery(KEYWORD_FIELD_NAME, "C\\:WINDOWS*")), KEYWORD_FIELD_NAME, "C:WINDOWS*");
+        assertWildcardQueryBuilder(parseKqlQuery(kqlFieldQuery(KEYWORD_FIELD_NAME, "\\(foo\\)*")), KEYWORD_FIELD_NAME, "(foo)*");
+
+        // Escaped wildcards are literals and must stay escaped in the wildcard query
+        assertWildcardQueryBuilder(parseKqlQuery(kqlFieldQuery(KEYWORD_FIELD_NAME, "\\**")), KEYWORD_FIELD_NAME, "\\**");
+        assertWildcardQueryBuilder(parseKqlQuery(kqlFieldQuery(KEYWORD_FIELD_NAME, "*\\*")), KEYWORD_FIELD_NAME, "*\\*");
+        assertWildcardQueryBuilder(parseKqlQuery(kqlFieldQuery(KEYWORD_FIELD_NAME, "foo\\*bar*")), KEYWORD_FIELD_NAME, "foo\\*bar*");
+        // A literal question mark must not become a single character wildcard
+        assertWildcardQueryBuilder(parseKqlQuery(kqlFieldQuery(KEYWORD_FIELD_NAME, "fo*?bar")), KEYWORD_FIELD_NAME, "fo*\\?bar");
+
         // Multiple words
         assertWildcardQueryBuilder(parseKqlQuery(kqlFieldQuery(KEYWORD_FIELD_NAME, "fo* bar")), KEYWORD_FIELD_NAME, "fo* bar");
 
@@ -346,13 +368,13 @@ public class KqlParserFieldQueryTests extends AbstractKqlParserTestCase {
         assertWildcardQueryBuilder(parseKqlQuery(kqlFieldQuery(KEYWORD_FIELD_NAME, "\\not fo* bar")), KEYWORD_FIELD_NAME, "not fo* bar");
 
         // Escaped characters
-        assertWildcardQueryBuilder(parseKqlQuery(kqlFieldQuery(KEYWORD_FIELD_NAME, "fo* \\* bar")), KEYWORD_FIELD_NAME, "fo* * bar");
+        assertWildcardQueryBuilder(parseKqlQuery(kqlFieldQuery(KEYWORD_FIELD_NAME, "fo* \\* bar")), KEYWORD_FIELD_NAME, "fo* \\* bar");
         assertWildcardQueryBuilder(parseKqlQuery(kqlFieldQuery(KEYWORD_FIELD_NAME, "fo*\\(bar\\)")), KEYWORD_FIELD_NAME, "fo*(bar)");
         assertWildcardQueryBuilder(parseKqlQuery(kqlFieldQuery(KEYWORD_FIELD_NAME, "fo*\\{bar\\}")), KEYWORD_FIELD_NAME, "fo*{bar}");
         assertWildcardQueryBuilder(parseKqlQuery(kqlFieldQuery(KEYWORD_FIELD_NAME, "fo*\\:bar")), KEYWORD_FIELD_NAME, "fo*:bar");
         assertWildcardQueryBuilder(parseKqlQuery(kqlFieldQuery(KEYWORD_FIELD_NAME, "fo*\\<bar")), KEYWORD_FIELD_NAME, "fo*<bar");
         assertWildcardQueryBuilder(parseKqlQuery(kqlFieldQuery(KEYWORD_FIELD_NAME, "fo*\\>bar")), KEYWORD_FIELD_NAME, "fo*>bar");
-        assertWildcardQueryBuilder(parseKqlQuery(kqlFieldQuery(KEYWORD_FIELD_NAME, "fo* \\\\ bar")), KEYWORD_FIELD_NAME, "fo* \\ bar");
+        assertWildcardQueryBuilder(parseKqlQuery(kqlFieldQuery(KEYWORD_FIELD_NAME, "fo* \\\\ bar")), KEYWORD_FIELD_NAME, "fo* \\\\ bar");
         assertWildcardQueryBuilder(parseKqlQuery(kqlFieldQuery(KEYWORD_FIELD_NAME, "fo*\\\"bar\\\"")), KEYWORD_FIELD_NAME, "fo*\"bar\"");
 
         // Wrapping terms into parentheses

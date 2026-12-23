@@ -11,8 +11,9 @@ import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.util.Holder;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.Score;
-import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.AbstractNestedPredicate;
 import org.elasticsearch.xpack.esql.optimizer.LogicalOptimizerContext;
+import org.elasticsearch.xpack.esql.plan.logical.AbstractNestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.CompoundOutputEval;
 import org.elasticsearch.xpack.esql.plan.logical.Enrich;
@@ -22,7 +23,6 @@ import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.MergePlan;
 import org.elasticsearch.xpack.esql.plan.logical.MvExpand;
-import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.RegexExtract;
 import org.elasticsearch.xpack.esql.plan.logical.TsInfo;
@@ -55,14 +55,11 @@ public final class PushDownAndCombineLimits extends OptimizerRules.Parameterized
     @Override
     public LogicalPlan rule(Limit limit, LogicalOptimizerContext ctx) {
         if (limit.child() instanceof Limit childLimit) {
-            return combineLimits(limit, childLimit, ctx.foldCtx());
+            Limit combined = combineLimits(limit, childLimit, ctx.foldCtx());
+            // push it towards an inference command now, before PushDownInferencePlan moves the command below a SORT
+            return reachesInferencePlan(combined.child()) ? rule(combined, ctx) : combined;
         } else if (limit.child() instanceof UnaryPlan unary) {
-            if (unary instanceof Eval
-                || unary instanceof Project
-                || unary instanceof RegexExtract
-                || unary instanceof CompoundOutputEval<?>
-                || unary instanceof InferencePlan<?>
-                || unary instanceof Highlight) {
+            if (canPushThrough(unary)) {
                 if (false == local && unary instanceof Eval && evalAliasNeedsData((Eval) unary)) {
                     // do not push down the limit through an eval that needs data (e.g. a score function) during initial planning
                     return limit;
@@ -80,9 +77,9 @@ public final class PushDownAndCombineLimits extends OptimizerRules.Parameterized
                 // (we also have to preserve the LIMIT afterwards)
                 // To avoid repeating this infinitely, we have to set duplicated = true.
                 return duplicateLimitAsFirstGrandchild(limit, false);
-            } else if (unary instanceof NestedExpand) {
+            } else if (unary instanceof AbstractNestedExpand) {
                 // The copy under the expansion stays on the data node with the command. A coordinator limit would
-                // pull NESTED_EXPAND above the exchange, where it cannot read child documents.
+                // pull NESTED_EXPAND above the exchange, where it cannot read the nested objects.
                 return duplicateLimitAsFirstGrandchild(limit, true);
             } else if (unary instanceof Enrich enrich) {
                 if (enrich.mode() == Enrich.Mode.REMOTE) {
@@ -184,6 +181,25 @@ public final class PushDownAndCombineLimits extends OptimizerRules.Parameterized
         }
     }
 
+    private static boolean canPushThrough(UnaryPlan unary) {
+        return unary instanceof Eval
+            || unary instanceof Project
+            || unary instanceof RegexExtract
+            || unary instanceof CompoundOutputEval<?>
+            || unary instanceof InferencePlan<?>
+            || unary instanceof Highlight;
+    }
+
+    private static boolean reachesInferencePlan(LogicalPlan plan) {
+        while (plan instanceof UnaryPlan unary && canPushThrough(unary)) {
+            if (unary instanceof InferencePlan<?>) {
+                return true;
+            }
+            plan = unary.child();
+        }
+        return false;
+    }
+
     /**
      * Determines if the provided {@link Alias} expression depends on document data by traversing its expression tree.
      * Returns {@code true} if any child expression requires access to document-specific values, such as the {@link Score} function.
@@ -192,8 +208,8 @@ public final class PushDownAndCombineLimits extends OptimizerRules.Parameterized
     private boolean evalAliasNeedsData(Eval eval) {
         Holder<Boolean> needsData = new Holder<>(false);
         eval.forEachExpression(expr -> {
-            // A nested predicate reads the parent's child documents, which only the data node can do
-            if (expr instanceof Score || expr instanceof NestedPredicate) {
+            // A nested predicate reads the elements of each row, which only the data node can do
+            if (expr instanceof Score || expr instanceof AbstractNestedPredicate) {
                 needsData.set(true);
             }
         });
@@ -210,7 +226,7 @@ public final class PushDownAndCombineLimits extends OptimizerRules.Parameterized
         while (plan instanceof Aggregate == false) {
             if (plan instanceof Limit limit) {
                 return limit;
-            } else if (plan instanceof MvExpand || plan instanceof NestedExpand) {
+            } else if (plan instanceof MvExpand || plan instanceof AbstractNestedExpand) {
                 // the limit that applies to mv_expand shouldn't be changed
                 // ie "| limit 1 | mv_expand x | limit 20" where we want that last "limit" to apply on expand results
                 return null;

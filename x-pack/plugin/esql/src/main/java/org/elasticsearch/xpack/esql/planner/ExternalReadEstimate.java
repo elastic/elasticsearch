@@ -38,7 +38,7 @@ public final class ExternalReadEstimate {
      * Returns the estimated reader memory in bytes for {@code plan}, or {@code 0} when the plan
      * contains no {@link ExternalSourceExec} (for instance after stats-only metadata folding).
      */
-    public static long of(PhysicalPlan plan, QueryPragmas pragmas, Settings settings) {
+    public static long of(PhysicalPlan plan, QueryPragmas pragmas, Settings settings, boolean hasDynamicSplitSource) {
         int taskConcurrency = pragmas.taskConcurrency(settings);
         int pragmaPageSize = pragmas.pageSize();
         int maxConcurrentOpenSegments = pragmas.maxConcurrentOpenSegments();
@@ -61,7 +61,8 @@ public final class ExternalReadEstimate {
                 reducingExternalScan,
                 LocalExecutionPlanner.hasObservedExternalLimit(plan, source),
                 pageSize,
-                maxConcurrentOpenSegments
+                maxConcurrentOpenSegments,
+                hasDynamicSplitSource
             );
             long bufferBytes = (long) shape.instanceCount() * shape.bufferPages() * LocalExecutionPlanner.EXTERNAL_SOURCE_PAGE_BYTES_BUDGET;
             // Initial split count does not bound open segments: ParallelParsingCoordinator subdivides a single split

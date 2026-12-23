@@ -29,6 +29,8 @@ import org.elasticsearch.xcontent.ParseField;
 import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xcontent.ToXContentFragment;
 import org.elasticsearch.xcontent.XContentBuilder;
+import org.elasticsearch.xpack.esql.plugin.QuerySnapshot;
+import org.elasticsearch.xpack.esql.telemetry.QuerySourceCommand;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -142,6 +144,8 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
 
     // Project routing telemetry — coordinator-only, not serialized
     private transient ProjectRoutingRequestInfo projectRoutingInfo;
+    // coordinator only, not serialized
+    private transient volatile QuerySnapshot querySnapshot;
     /**
      * Request-breaker reservation for external-datasource planning. Coordinator-only, like the other transient
      * fields on this class: {@link #writeTo} does not write it and {@link #EsqlExecutionInfo(StreamInput)} does
@@ -155,6 +159,8 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
      * response, which is read back on another node, still shows the cost of the query in its profile.
      */
     private volatile boolean externalSource;
+    // Whether the query writes with INTO. Only read where the query is stopped, on the coordinator, so it is not sent anywhere.
+    private volatile boolean writesInto;
     /**
      * The cap on the CPU time of the query in nanoseconds, or {@code -1} for none: {@code esql.external.max_query_cpu_time} as it was
      * when the query started, so that the whole query is held to one value. Coordinator-only, not serialized.
@@ -172,6 +178,7 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
     // What the computes that failed did: a failure carries no DriverCompletionInfo, unlike a compute that succeeds. Created when
     // the first one is added, which is never for most queries.
     private final transient AtomicReference<DriverCompletionInfo.AtomicAccumulator> failedWork = new AtomicReference<>();
+    private transient volatile QuerySourceCommand sourceCommand = QuerySourceCommand.UNKNOWN;
     /**
      * The index expression each source pattern contributed to a cluster, one entry per pattern. {@link Cluster#getIndexExpression()}
      * joins them with commas for display, which loses where one pattern ends and the next starts. Exclusions only apply within
@@ -318,6 +325,15 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
         this.externalSource = true;
     }
 
+    public void markWritesInto() {
+        this.writesInto = true;
+    }
+
+    /** Whether the query writes with {@code INTO}, whose writes an async {@code STOP} ends without closing their exchange. */
+    public boolean writesInto() {
+        return writesInto;
+    }
+
     /** @return whether the analyzed plan contained an external relation, whether or not anything was scanned */
     public boolean externalSource() {
         return externalSource;
@@ -367,10 +383,31 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
             .accumulate(counters);
     }
 
+    /** What the query reads, or {@link QuerySourceCommand#UNKNOWN} if it failed before its sources were known. */
+    public QuerySourceCommand sourceCommand() {
+        return sourceCommand;
+    }
+
+    public void sourceCommand(QuerySourceCommand sourceCommand) {
+        this.sourceCommand = sourceCommand;
+    }
+
     /** @return the work added by {@link #addFailedWork}, which is nothing for a query that did not fail */
     public DriverCompletionInfo failedWork() {
         DriverCompletionInfo.AtomicAccumulator accumulator = failedWork.get();
         return accumulator == null ? DriverCompletionInfo.EMPTY : accumulator.finish();
+    }
+
+    /**
+     * The snapshot every execution of the query reads, or {@code null} if each reads the latest version of its indices.
+     */
+    @Nullable
+    public QuerySnapshot querySnapshot() {
+        return querySnapshot;
+    }
+
+    public void querySnapshot(QuerySnapshot querySnapshot) {
+        this.querySnapshot = querySnapshot;
     }
 
     /** Sets the cap on the CPU time of the query, in nanoseconds, or {@code -1} for none. Not serialized. */
@@ -468,6 +505,10 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
     public boolean shouldSkipOnFailure(String clusterAlias) {
         if (RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY.equals(clusterAlias)) {
             // local cluster is not skippable for now
+            return false;
+        }
+        if (writesInto) {
+            // INTO would write the rows of the other clusters, and leave a destination that silently lacks the rows of this one.
             return false;
         }
         return skipOnFailurePredicate.test(clusterAlias);
@@ -799,9 +840,8 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
 
     /**
      * Fires all registered stop hooks and returns {@code true} if at least one hook reported that it cut a
-     * live unit of work. Callers can use this to decide whether STOP truncated the query (and therefore
-     * the response should be flagged {@code is_partial=true}) or whether STOP merely raced with natural
-     * completion (in which case the response is honestly complete).
+     * live unit of work, in which case STOP truncated the query and the response is {@link #markPartial marked partial};
+     * otherwise STOP merely raced with natural completion (and the response is honestly complete).
      * <p>
      * No wrapping try/catch here: today's hooks are {@code Driver::runStopHooks} which delegates to
      * {@link org.elasticsearch.compute.operator.DriverContext#runStopHooks()}, and that already isolates
@@ -816,6 +856,9 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
         }
         if (anyCut) {
             stopCutLiveWork = true;
+            // marked here, as addStopHook does, not by the caller later: the cut driver may complete the query meanwhile.
+            // It still follows the cut, so the window is narrowed, not closed.
+            markPartial();
         }
         // Re-read after the loop: a concurrent {@link #addStopHook} can consume a one-shot
         // transition and set the sticky bit after the snapshot above.

@@ -18,6 +18,11 @@ import org.elasticsearch.plugins.ActionPlugin;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.MockLog;
+import org.elasticsearch.xpack.metering.usagestore.rest.RestGetUsageTotalsAction;
+import org.elasticsearch.xpack.metering.usagestore.rest.RestStoreUsageAction;
+import org.elasticsearch.xpack.metering.usagestore.storage.NoopUsageRecordStore;
+import org.elasticsearch.xpack.metering.usagestore.storage.UsageRecordStore;
+import org.elasticsearch.xpack.metering.usagestore.transport.GetUsageTotalsAction;
 
 import java.util.Collection;
 import java.util.List;
@@ -51,16 +56,16 @@ public class MeteringUsageStorePluginTests extends ESTestCase {
         assertThat(plugin.getSettings(), empty());
     }
 
-    public void testRegistersTheStoreUsageApiWithTheFeatureFlagOn() {
+    public void testRegistersTheUsageApisWithTheFeatureFlagOn() {
         MeteringUsageStorePlugin plugin = new MeteringUsageStorePlugin(true);
         assertThat(
             plugin.getActions().stream().map(handler -> handler.getAction()).toList(),
-            contains(sameInstance(StoreUsageAction.INSTANCE))
+            contains(sameInstance(StoreUsageAction.INSTANCE), sameInstance(GetUsageTotalsAction.INSTANCE))
         );
         ActionPlugin.RestHandlersServices services = new ActionPlugin.RestHandlersServices(Settings.EMPTY, null, null, null);
         assertThat(
             plugin.getRestHandlers(services, () -> DiscoveryNodes.EMPTY_NODES, feature -> true),
-            contains(instanceOf(RestStoreUsageAction.class))
+            contains(instanceOf(RestStoreUsageAction.class), instanceOf(RestGetUsageTotalsAction.class))
         );
     }
 

@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.plugin;
 
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.PlainActionFuture;
+import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.RunOnce;
 import org.elasticsearch.compute.data.Page;
@@ -27,11 +28,19 @@ import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo;
+import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
+import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.fetch.QueryFetchContexts;
+import org.elasticsearch.xpack.esql.fetch.QueryFetchScope;
 import org.elasticsearch.xpack.esql.plan.logical.local.EmptyLocalSupplier;
+import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
+import org.elasticsearch.xpack.esql.plan.physical.FetchExec;
 import org.elasticsearch.xpack.esql.plan.physical.LocalSourceExec;
 import org.elasticsearch.xpack.esql.plan.physical.MergeExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
+import org.elasticsearch.xpack.esql.planner.FetchOperatorProvider;
 import org.elasticsearch.xpack.esql.planner.PlannerSettings;
 import org.elasticsearch.xpack.esql.planner.SubPlan;
 import org.elasticsearch.xpack.esql.session.Configuration;
@@ -59,6 +68,7 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.sameInstance;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
@@ -440,7 +450,7 @@ public class SubPlansExecutorTests extends ESTestCase {
         assertTrue("root local exchange must be registered", exchangeService.sourceKeys().contains("test-session"));
 
         PlainActionFuture<Boolean> stopped = new PlainActionFuture<>();
-        exchangeService.finishSessionEarly(started.sessionId, stopped);
+        exchangeService.finishSessionEarly(started.sessionId, () -> {}, stopped);
         assertTrue("STOP must find and finish the root exchange", stopped.get(10, TimeUnit.SECONDS));
 
         started.future.get(10, TimeUnit.SECONDS);
@@ -465,13 +475,53 @@ public class SubPlansExecutorTests extends ESTestCase {
 
         started.execInfo.markAsStopped();
         PlainActionFuture<Boolean> stopped = new PlainActionFuture<>();
-        exchangeService.finishSessionEarly(started.sessionId, stopped);
+        exchangeService.finishSessionEarly(started.sessionId, () -> {}, stopped);
         assertTrue(stopped.get(10, TimeUnit.SECONDS));
 
         started.future.get(10, TimeUnit.SECONDS);
         assertEquals("queued leaves must not call executePlan after STOP", 1, leafDispatches.get());
         assertFalse("STOP is a graceful finish, not a failure", cancelled.get());
         assertBusy(() -> assertTrue("all exchanges must be deregistered after STOP", exchangeFullyEmpty()));
+    }
+
+    /**
+     * STOP marks the query stopped, then the running leaf completes on its own, so the queued leaves are skipped and the root exchange
+     * takes no more input before {@code finishSessionEarly} looks at it. The skipped leaves' rows are missing: the response is partial.
+     */
+    public void testStopThatSkipsQueuedLeavesMarksPartial() throws Exception {
+        List<ActionListener<DriverCompletionInfo>> roots = new ArrayList<>();
+        doAnswer(inv -> {
+            ComputeContext context = inv.getArgument(1);
+            context.exchangeSourceSupplier().get();
+            roots.add(inv.getArgument(6));
+            return null;
+        }).when(computeService).runCompute(any(), any(), any(), any(), any(), any(), any());
+        AtomicInteger dispatched = new AtomicInteger();
+        List<Runnable> leaves = new ArrayList<>();
+        doAnswer(inv -> {
+            dispatched.incrementAndGet();
+            ActionListener<Result> l = inv.getArgument(8);
+            Configuration cfg = inv.getArgument(4);
+            leaves.add(() -> l.onResponse(new Result(List.of(), List.of(), null, cfg, DriverCompletionInfo.EMPTY, null, null)));
+            return null;
+        }).when(computeService)
+            .executePlan(any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any());
+        StartedQuery started = startQuery(
+            oneMergeNLeaves(3),
+            new QueryPragmas(Settings.builder().put("branch_parallel_degree", 1).build())
+        );
+        assertEquals(1, dispatched.get());
+        // the order of TransportEsqlAsyncStopAction, with the running branch completing on its own in between
+        started.execInfo.markAsStopped();
+        leaves.get(0).run();
+        assertFalse(started.execInfo.runStopHooks());
+        PlainActionFuture<Boolean> stopped = new PlainActionFuture<>();
+        exchangeService.finishSessionEarly(started.sessionId, started.execInfo::markPartial, stopped);
+        stopped.get(10, TimeUnit.SECONDS);
+        roots.get(0).onResponse(DriverCompletionInfo.EMPTY);
+        started.future.get(10, TimeUnit.SECONDS);
+        assertEquals("two branches never ran", 1, dispatched.get());
+        assertTrue("STOP skipped two branches, so the response must be partial", started.execInfo.isPartial());
     }
 
     /**
@@ -494,6 +544,7 @@ public class SubPlansExecutorTests extends ESTestCase {
 
         started.future.get(10, TimeUnit.SECONDS);
         assertFalse("STOP is a graceful stop, not a failure", cancelled.get());
+        assertTrue("skipped branches make the response partial", execInfo.isPartial());
         verify(computeService, times(0)).runCompute(any(), any(), any(), any(), any(), any(), any());
         verify(computeService, times(0)).executePlan(
             any(),
@@ -647,6 +698,41 @@ public class SubPlansExecutorTests extends ESTestCase {
         assertFalse("LIMIT skip is a graceful finish, not a failure", cancelled.get());
         assertFalse("must skip via parent.exchange.isFinished(), not isStopped", started.execInfo.isStopped());
         assertTrue("root exchange must be deregistered after LIMIT skip", exchangeFullyEmpty());
+    }
+
+    /**
+     * The skip is owed to the finished parent exchange (a satisfied {@code LIMIT}), not to STOP, which only races it: the response is
+     * complete, not partial.
+     */
+    public void testStopAfterTheParentFinishedDoesNotMarkPartial() throws Exception {
+        AtomicReference<ExchangeSource> rootSource = new AtomicReference<>();
+        AtomicReference<ActionListener<DriverCompletionInfo>> root = new AtomicReference<>();
+        doAnswer(inv -> {
+            ComputeContext context = inv.getArgument(1);
+            rootSource.set(context.exchangeSourceSupplier().get());
+            root.set(inv.getArgument(6));
+            return null;
+        }).when(computeService).runCompute(any(), any(), any(), any(), any(), any(), any());
+        List<Runnable> leaves = new ArrayList<>();
+        doAnswer(inv -> {
+            ActionListener<Result> l = inv.getArgument(8);
+            Configuration cfg = inv.getArgument(4);
+            leaves.add(() -> l.onResponse(new Result(List.of(), List.of(), null, cfg, DriverCompletionInfo.EMPTY, null, null)));
+            return null;
+        }).when(computeService)
+            .executePlan(any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any());
+        StartedQuery started = startQuery(
+            oneMergeNLeaves(3),
+            new QueryPragmas(Settings.builder().put("branch_parallel_degree", 1).build())
+        );
+        assertEquals(1, leaves.size());
+        rootSource.get().finish();
+        started.execInfo.markAsStopped();
+        leaves.get(0).run();
+        assertEquals("queued leaves are skipped", 1, leaves.size());
+        root.get().onResponse(DriverCompletionInfo.EMPTY);
+        started.future.get(10, TimeUnit.SECONDS);
+        assertFalse("the parent finished first, so nothing STOP owed is missing", started.execInfo.isPartial());
     }
 
     /**
@@ -861,6 +947,38 @@ public class SubPlansExecutorTests extends ESTestCase {
 
         assertThat(segmentProfiles.keySet(), equalTo(Set.of("main.final", "subplan-0.merge", "subplan-1.merge")));
         segmentProfiles.forEach((desc, profile) -> assertNull("segment [" + desc + "] must have null profile", profile));
+    }
+
+    /**
+     * The root merge of a {@code FORK} fetches the rows of every branch from the readers of the query's snapshot. Its
+     * fetch tracks no contexts, since the snapshot frees its readers when the query ends.
+     */
+    public void testTheRootMergeFetchesFromTheQuerySnapshot() throws Exception {
+        FetchOperatorProvider rootFetch = (exec, docChannel) -> { throw new AssertionError("runCompute is stubbed and plans nothing"); };
+        AtomicReference<QueryFetchScope> scope = new AtomicReference<>();
+        when(computeService.fetchOperators(any())).thenAnswer(inv -> {
+            scope.set(inv.getArgument(0));
+            return rootFetch;
+        });
+        Map<String, FetchOperatorProvider> computeFetches = Collections.synchronizedMap(new HashMap<>());
+        doAnswer(inv -> {
+            ComputeContext context = inv.getArgument(1);
+            computeFetches.put(context.description(), context.fetchOperators());
+            ActionListener<DriverCompletionInfo> listener = inv.getArgument(6);
+            listener.onResponse(DriverCompletionInfo.EMPTY);
+            return null;
+        }).when(computeService).runCompute(any(), any(), any(), any(), any(), any(), any());
+        stubExecutePlanSuccess();
+        EsqlExecutionInfo execInfo = new EsqlExecutionInfo(s -> false, EsqlExecutionInfo.IncludeExecutionMetadata.NEVER);
+        execInfo.querySnapshot(new QuerySnapshot(new BytesArray("pit"), Map.of(), Map.of(), () -> () -> {}));
+        CancellableTask rootTask = new CancellableTask(1, "esql", "esql", "test", TaskId.EMPTY_TASK_ID, Map.of());
+
+        StartedQuery started = startQuery(forkThatFetches(3), new QueryPragmas(Settings.EMPTY), null, rootTask, execInfo);
+        started.future().get();
+
+        assertThat(computeFetches, equalTo(Map.of("main.final", rootFetch)));
+        assertThat(scope.get().rootTask(), sameInstance(rootTask));
+        assertThat("the snapshot frees its readers", scope.get().fetchContexts(), sameInstance(QueryFetchContexts.QUERY_SNAPSHOT));
     }
 
     // helpers
@@ -1185,6 +1303,16 @@ public class SubPlansExecutorTests extends ESTestCase {
             leaves.add(new SubPlan.Leaf(stub));
         }
         return new SubPlan.Merge(stub, leaves, MergeExec.Kind.UNION);
+    }
+
+    /**
+     * One merge with {@code n} leaves, which fetches after it merged their rows, like the root merge of a {@code FORK}.
+     */
+    private static SubPlan.Merge forkThatFetches(int n) {
+        SubPlan.Merge merge = oneMergeNLeaves(n);
+        Attribute doc = new FieldAttribute(Source.EMPTY, null, null, EsQueryExec.DOC_ID_FIELD.getName(), EsQueryExec.DOC_ID_FIELD);
+        PhysicalPlan fetch = new FetchExec(Source.EMPTY, merge.plan(), doc, List.of(), "idx", List.of("idx"), null);
+        return new SubPlan.Merge(fetch, merge.children(), MergeExec.Kind.UNION);
     }
 
     /**

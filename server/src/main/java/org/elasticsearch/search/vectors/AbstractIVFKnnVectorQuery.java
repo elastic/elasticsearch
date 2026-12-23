@@ -205,7 +205,11 @@ abstract class AbstractIVFKnnVectorQuery extends Query implements QueryProfilerP
         final boolean maySplit = maxParallelTasks > 1 && canSplitLeaves() && ContextIndexSearcher.ivfParallelScanEnabled(indexSearcher);
         // Sharing a cutoff only helps when more than one leaf, or the parts of a split leaf, can search. The parts of a leaf
         // gather the best hits of all of theirs: none under a part's own cutoff is among them, so sharing it changes no hit.
-        final SharedMinCompetitiveScore sharedScore = leavesWithField > 1 || maySplit ? new SharedMinCompetitiveScore() : null;
+        // Post-filter delegates share none, not even between the parts of a leaf: PostFilterKnnQuery reads the un-merged
+        // per-leaf candidates, and those below a cutoff shared between leaves depend on leaf timing.
+        final SharedMinCompetitiveScore sharedScore = (leavesWithField > 1 || maySplit) && postFilterDelegate == false
+            ? new SharedMinCompetitiveScore()
+            : null;
         // Also shared by the named slices a sliced query searches within a single leaf, so created even when only one
         // leaf has the field. Formats that do not transform the query, and byte queries, leave it unused, which costs
         // only this allocation.
@@ -270,7 +274,12 @@ abstract class AbstractIVFKnnVectorQuery extends Query implements QueryProfilerP
         // A post-filter delegate's pool is filtered before it is scored, so rescoring here would be thrown
         // away: PostFilterKnnQuery applies the exact pass afterwards through finalizeTopK instead.
         if (ivfQueryConfigResolver.isAutoCalibrate() && postFilterDelegate == false) {
-            return getAutoRescoreQuery(indexSearcher, approxTopN, k, mergeK);
+            Query rescoreQuery = getAutoRescoreQuery(indexSearcher, approxTopN, k, mergeK);
+            if (rescoreQuery != null) {
+                // The rescore query is never profiled, so count its exact comparisons here.
+                vectorOpsCount += topK.scoreDocs.length;
+            }
+            return rescoreQuery;
         }
         return approxTopN;
     }

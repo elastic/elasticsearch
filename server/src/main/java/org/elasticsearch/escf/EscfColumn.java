@@ -20,7 +20,6 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.plugins.internal.MeteringModel;
 import org.elasticsearch.sourcebatch.ArrayReader;
 import org.elasticsearch.sourcebatch.KeyValueReader;
-import org.elasticsearch.sourcebatch.SliceableColumn;
 import org.elasticsearch.sourcebatch.SourceValueType;
 import org.elasticsearch.xcontent.Text;
 
@@ -30,7 +29,7 @@ import org.elasticsearch.xcontent.Text;
  * the column's native, possibly-paged {@link BytesReference} (plus {@link IntsRef} offsets /
  * {@link BytesRef} type vector / {@link FixedBitSet} metadata).
  */
-public abstract class EscfColumn implements SliceableColumn {
+public abstract class EscfColumn {
 
     final int docCount;
 
@@ -40,7 +39,21 @@ public abstract class EscfColumn implements SliceableColumn {
      */
     final FixedBitSet validity;
 
-    EscfColumn(int docCount, FixedBitSet validity) {
+    /**
+     * The {@link SourceValueType} of every present row when the column's kind fixes it, or {@link SourceValueType#NONE} when the
+     * type differs from row to row (BOOL, UNION). Lets {@link EscfColumnCursor#typeByte()} answer without a virtual call.
+     */
+    final byte constantTypeByte;
+
+    /**
+     * The pages of the column's payload, gathered by the first {@link #dataCursor} and shared by every later one.
+     * We use this, as we need the ability to copy cursors into the data, which BytesRefIterator on BytesReference does not offer.
+     * Every column, slices included, gathers its own pages, as we assume a payload typically has few of them. Should that turn
+     * out otherwise, we should allow slicing {@link BytesReferenceCursor.Pages} directly, so slices share their parent's pages.
+     */
+    private BytesReferenceCursor.Pages dataPages;
+
+    EscfColumn(int docCount, FixedBitSet validity, byte constantTypeByte) {
         if (docCount >= DocIdSetIterator.NO_MORE_DOCS) {
             throw new IllegalArgumentException(
                 "docCount " + docCount + " must be less than DocIdSetIterator.NO_MORE_DOCS (" + DocIdSetIterator.NO_MORE_DOCS + ")"
@@ -49,6 +62,7 @@ public abstract class EscfColumn implements SliceableColumn {
         assert validity == null || validity.length() == docCount : "validity length " + validity.length() + " != docCount " + docCount;
         this.docCount = docCount;
         this.validity = validity;
+        this.constantTypeByte = constantTypeByte;
     }
 
     /** The column kind (see {@link EscfColumnKind}). */
@@ -110,9 +124,27 @@ public abstract class EscfColumn implements SliceableColumn {
         return docCount;
     }
 
-    /** A forward-only iterator over this column's present (non-absent) doc ids. */
-    public final PresentDocIterator presentDocs() {
-        return new PresentDocIterator(validity, docCount);
+    /** A forward-only cursor over this column's rows, positioned before the first one. */
+    public abstract EscfColumnCursor cursor();
+
+    /** The column's payload, or {@code null} for kinds whose values are not stored in one (BOOL, ARRAY). */
+    @Nullable
+    abstract BytesReference payload();
+
+    /**
+     * A new cursor over this column's {@link #payload()}: the pages it walks are gathered once per column. Two threads that make
+     * the first cursor at the same time may both gather them, which is harmless as {@link BytesReferenceCursor.Pages} is
+     * immutable.
+     */
+    final BytesReferenceCursor dataCursor() {
+        BytesReferenceCursor.Pages pages = dataPages;
+        if (pages == null) {
+            final BytesReference payload = payload();
+            assert payload != null : EscfColumnKind.name(kind()) + " columns have no payload";
+            pages = BytesReferenceCursor.Pages.of(payload);
+            dataPages = pages;
+        }
+        return pages.cursor();
     }
 
     final boolean isAbsent(int row) {
@@ -168,8 +200,13 @@ public abstract class EscfColumn implements SliceableColumn {
         if (isDense() == false) {
             return true;
         }
-        for (int d = 0; d < docCount; d++) {
-            if (isNull(d)) {
+        if (constantTypeByte != SourceValueType.NONE) {
+            // A column of a single type holds no nulls
+            return false;
+        }
+        final EscfColumnCursor rows = cursor();
+        while (rows.next()) {
+            if (rows.isNull()) {
                 return true;
             }
         }
@@ -256,7 +293,8 @@ public abstract class EscfColumn implements SliceableColumn {
     /**
      * Returns the string value at {@code row}. The column kind must be {@link EscfColumnKind#STRING} or
      * {@link EscfColumnKind#DOUBLE}; a DOUBLE column answers with the value's stored spelling when it has one and
-     * with its canonical {@code Double.toString} rendering otherwise.
+     * with its canonical {@code Double.toString} rendering otherwise. A union answers the same way for a row that is a
+     * double: with the spelling of a {@link org.elasticsearch.sourcebatch.SourceValueType#DOUBLE_TEXT} row.
      */
     public Text getStringValue(int row) {
         throw notA("string");
@@ -322,12 +360,13 @@ public abstract class EscfColumn implements SliceableColumn {
         return new IllegalStateException("Column kind=" + EscfColumnKind.name(kind()) + " has no " + what + " values");
     }
 
-    @Override
-    public final SliceableColumn slice(int from, int count) {
-        return sliceInternal(from, count);
-    }
-
-    abstract EscfColumn sliceInternal(int from, int count);
+    /**
+     * Returns a view over the rows from the one {@code from} stands on, or from the start of the column if it is {@code null}, up
+     * to, not including, the one {@code to} stands on, sharing this column's data. Both are cursors of this column that have moved
+     * onto a row or past the last one, and {@code from} is not past {@code to}, as {@link EscfColumnCursor#slice} ensures. Taking
+     * cursors rather than row numbers lets a kind cut its data where the cursors' decoding state is, without looking a row up.
+     */
+    abstract EscfColumn sliceInternal(@Nullable EscfColumnCursor from, EscfColumnCursor to);
 
     abstract EscfColumnData toColumnData();
 
@@ -338,24 +377,18 @@ public abstract class EscfColumn implements SliceableColumn {
      * all-present), preserving the invariant that a {@code null} validity means every document is present.
      */
     public static FixedBitSet windowValidity(FixedBitSet src, int base, int count) {
-        if (src == null) {
+        if (src == null || count == 0) {
             return null;
         }
-        FixedBitSet out = null;
-        for (int i = 0; i < count; i++) {
-            if (src.get(base + i)) {
-                if (out != null) {
-                    out.set(i);
-                }
-            } else {
-                if (out == null) {
-                    out = new FixedBitSet(count);
-                    out.set(0, i); // backfill all prior docs in the window as present
-                }
-                // leave bit[i] clear — this doc is absent
-            }
+        // Bits of the window past the end of src read as clear (absent).
+        int end = Math.min(base + count, src.length());
+        if (end - base == count && src.nextClearBit(base, end) >= end) {
+            return null;
         }
-        return out;
+        if (base >= end) {
+            return new FixedBitSet(count);
+        }
+        return copyWindow(src, base, count, end, 0);
     }
 
     /**
@@ -377,11 +410,19 @@ public abstract class EscfColumn implements SliceableColumn {
         if (first >= end) {
             return null;
         }
+        // Words of the window before the one holding its first set bit are all zero, so copying starts there.
+        return copyWindow(src, base, count, end, (first - base) >>> 6);
+    }
+
+    /**
+     * Copies bits {@code [base, end)} of {@code src} into a new {@code count}-bit set, re-indexed to start at zero, starting
+     * at word {@code fromWord} of the window; earlier words, and the bits from {@code end - base} on, are left clear.
+     * Requires {@code base < end <= min(base + count, src.length())}.
+     */
+    private static FixedBitSet copyWindow(FixedBitSet src, int base, int count, int end, int fromWord) {
         long[] srcWords = src.getBits();
         long[] words = new long[FixedBitSet.bits2words(count)];
         int srcBaseWord = base >>> 6;
-        // Words of the window before the one holding its first set bit are all zero, so copying starts there.
-        int fromWord = (first - base) >>> 6;
         int toWord = (end - base - 1) >>> 6;
         int shift = base & 63;
         if (shift == 0) {

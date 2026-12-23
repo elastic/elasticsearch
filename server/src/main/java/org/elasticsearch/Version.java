@@ -243,6 +243,7 @@ public class Version implements VersionId<Version>, ToXContentFragment {
     public static final Version V_8_19_25 = new Version(8_19_25_99);
     public static final Version V_8_19_26 = new Version(8_19_26_99);
     public static final Version V_8_19_27 = new Version(8_19_27_99);
+    public static final Version V_8_19_28 = new Version(8_19_28_99);
     public static final Version V_9_0_0 = new Version(9_00_00_99);
     public static final Version V_9_0_1 = new Version(9_00_01_99);
     public static final Version V_9_0_2 = new Version(9_00_02_99);
@@ -300,6 +301,8 @@ public class Version implements VersionId<Version>, ToXContentFragment {
     public static final Version V_9_5_6 = new Version(9_05_06_99);
     public static final Version V_9_5_7 = new Version(9_05_07_99);
     public static final Version V_9_5_8 = new Version(9_05_08_99);
+    public static final Version V_9_5_9 = new Version(9_05_09_99);
+    public static final Version V_9_5_10 = new Version(9_05_10_99);
     public static final Version V_9_6_0 = new Version(9_06_00_99);
     public static final Version V_9_6_1 = new Version(9_06_01_99);
     public static final Version V_9_7_0 = new Version(9_07_00_99);

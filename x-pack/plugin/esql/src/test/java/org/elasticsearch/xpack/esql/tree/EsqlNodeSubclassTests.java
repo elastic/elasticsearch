@@ -28,8 +28,10 @@ import org.elasticsearch.index.SliceSelection;
 import org.elasticsearch.index.query.MatchAllQueryBuilder;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.TermQueryBuilder;
+import org.elasticsearch.inference.DecisionQuestions;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.core.enrich.EnrichPolicy;
+import org.elasticsearch.xpack.esql.analysis.ColumnDescription;
 import org.elasticsearch.xpack.esql.core.capabilities.UnresolvedException;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeMap;
@@ -49,9 +51,11 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.tree.SourceTests;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
+import org.elasticsearch.xpack.esql.core.type.NestedEsField;
 import org.elasticsearch.xpack.esql.datasources.DeclaredReadSpec;
 import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
 import org.elasticsearch.xpack.esql.datasources.SchemaReconciliation;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.enrich.MatchConfig;
@@ -80,6 +84,7 @@ import org.elasticsearch.xpack.esql.plan.logical.Grok;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.UnionAll;
 import org.elasticsearch.xpack.esql.plan.logical.UnmappedFieldsPattern;
+import org.elasticsearch.xpack.esql.plan.logical.inference.DecisionTestUtils;
 import org.elasticsearch.xpack.esql.plan.logical.inference.DenseVector;
 import org.elasticsearch.xpack.esql.plan.logical.join.AntiJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.InlineJoin;
@@ -532,6 +537,9 @@ public class EsqlNodeSubclassTests<T extends B, B extends Node<B>> extends NodeS
         } else if (argClass == Grok.Parser.class) {
             // Grok.Parser is a record / final, cannot be mocked
             return Grok.pattern(Source.EMPTY, randomGrokPattern());
+        } else if (argClass == ColumnDescription.class) {
+            // ColumnDescription is a record, cannot be mocked
+            return new ColumnDescription(null, null, randomAlphaOfLength(5), null, List.of(), null, null, List.of(), List.of(), null);
         } else if (argClass == IntoOptions.class) {
             return randomIntoOptions();
         } else if (argClass == FileList.class) {
@@ -580,6 +588,9 @@ public class EsqlNodeSubclassTests<T extends B, B extends Node<B>> extends NodeS
                 DenseVector.OutputNaming.explicit(randomAlphaOfLength(5)),
                 DenseVector.OutputNaming.suffixed(randomAlphaOfLength(4))
             );
+        } else if (argClass == DecisionQuestions.class) {
+            // DecisionQuestions is a record and cannot be mocked.
+            return DecisionTestUtils.randomDecisionQuestions();
         } else if (argClass == ResolvingProject.Command.class) {
             return RESOLVING_PROJECT_COMMAND;
         } else if (argClass == AttributeSet.class) {
@@ -677,6 +688,18 @@ public class EsqlNodeSubclassTests<T extends B, B extends Node<B>> extends NodeS
         }
         if (argClass == EsField.class) {
             return randomEsField(4);
+        }
+        if (argClass == NestedEsField.class) {
+            return new NestedEsField(
+                new EsField(randomAlphaOfLength(5), DataType.NESTED, Map.of(), false, EsField.TimeSeriesFieldType.NONE),
+                Map.of(
+                    randomAlphaOfLength(5),
+                    new EsField(randomAlphaOfLength(5), DataType.KEYWORD, Map.of(), true, EsField.TimeSeriesFieldType.NONE)
+                )
+            );
+        }
+        if (argClass == DatasetField.class) {
+            return DatasetField.list(randomAlphaOfLength(5), randomBoolean(), DatasetField.value("e", randomFrom(DataType.types()), true));
         }
         if (argClass == EsIndex.class) {
             return randomEsIndex();

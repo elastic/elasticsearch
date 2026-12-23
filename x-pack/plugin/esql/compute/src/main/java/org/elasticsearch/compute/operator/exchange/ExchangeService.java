@@ -52,6 +52,7 @@ import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.transport.Transports;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -62,6 +63,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.function.BooleanSupplier;
 
 /**
  * {@link ExchangeService} is responsible for exchanging pages between exchange sinks and sources on the same or different nodes.
@@ -82,6 +84,7 @@ public final class ExchangeService extends AbstractLifecycleComponent {
     private static final String OPEN_EXCHANGE_ACTION_NAME_FOR_CCS = "cluster:internal:data/read/esql/open_exchange";
 
     public static final String BATCH_EXCHANGE_STATUS_ACTION_NAME = "internal:data/read/esql/batch_exchange_status";
+    public static final String STOP_SINK_INPUTS_ACTION_NAME = "internal:data/read/esql/exchange_stop_inputs";
 
     /**
      * The time interval for an exchange sink handler to be considered inactive and subsequently
@@ -149,6 +152,13 @@ public final class ExchangeService extends AbstractLifecycleComponent {
     private final Map<String, Long> fetchCancelledSinks = ConcurrentCollections.newConcurrentMap();
     private static final long SOURCES_FINISHED_REMEMBER_NANOS = TimeUnit.MINUTES.toNanos(5);
     private final Map<String, ExchangeSourceHandler> exchangeSources = ConcurrentCollections.newConcurrentMap();
+    /** The stop hooks of the drivers that fill a sink, by the id of its exchange, see {@link #addSinkStopHooks}. */
+    private final Map<String, List<BooleanSupplier>> sinkStopHooks = ConcurrentCollections.newConcurrentMap();
+    /**
+     * The exchanges whose sinks were asked to stop their inputs, until they finish, with whether that stopped a driver. A driver
+     * that was stopped is still running while its sink drains, so asking again answers the same.
+     */
+    private final Map<String, Boolean> stoppedSinks = ConcurrentCollections.newConcurrentMap();
     private final Map<String, LocalExchange> localExchanges = ConcurrentCollections.newConcurrentMap();
     // Registry for bidirectional batch exchange servers, keyed by serverToClientId
     private final Map<String, BidirectionalBatchExchangeServer> batchExchangeServers = ConcurrentCollections.newConcurrentMap();
@@ -226,6 +236,12 @@ public final class ExchangeService extends AbstractLifecycleComponent {
             new OpenExchangeRequestHandler(transportService)
         );
 
+        transportService.registerRequestHandler(
+            STOP_SINK_INPUTS_ACTION_NAME,
+            this.executor,
+            StopSinkInputsRequest::new,
+            (request, channel, task) -> channel.sendResponse(new StopSinkInputsResponse(stopSinkInputs(request.exchangeId)))
+        );
         // Register batch exchange status handler once (singleton pattern)
         // This handler routes requests to the appropriate server based on exchangeId
         transportService.registerRequestHandler(
@@ -377,6 +393,9 @@ public final class ExchangeService extends AbstractLifecycleComponent {
         if (unclaimedOpener != null) {
             logger.debug("removing exchange [{}]: the connection of its opener closed before it was claimed", exchangeId);
         }
+        stoppedSinks.remove(exchangeId);
+        // Their drivers remove them when they are done. This is for a compute that failed before it ran them.
+        sinkStopHooks.remove(exchangeId);
         if (sinkHandler == null) {
             return;
         }
@@ -578,24 +597,141 @@ public final class ExchangeService extends AbstractLifecycleComponent {
      * It is called by async/stop API and should be called on the node that coordinates the async request.
      * It will close all sources and return the results - unlike cancel, this does not discard the results.
      *
-     * @param listener receives {@code true} when an active exchange source was found and closed by this call,
-     *                 {@code false} when no session was registered (typically because the query already finished).
-     *                 Callers use this to distinguish "STOP actually interrupted execution" from "STOP was a no-op
-     *                 because the query had already completed".
+     * @param onInterrupt runs on the calling thread, before the finish, when the session's exchange still takes input: what
+     *                    the finish lets complete then observes its effect. Must be cheap and not throw.
+     * @param listener receives whether {@code onInterrupt} ran, i.e. whether the session was interrupted: {@code false} when
+     *                 no session was registered or its exchange took no more input (typically because the query was
+     *                 already completing).
      */
-    public void finishSessionEarly(String sessionId, ActionListener<Boolean> listener) {
+    public void finishSessionEarly(String sessionId, Runnable onInterrupt, ActionListener<Boolean> listener) {
         ExchangeSourceHandler exchangeSource = removeExchangeSourceHandler(sessionId);
         if (exchangeSource != null) {
-            exchangeSource.finishEarly(false, listener.map(v -> Boolean.TRUE));
+            boolean interrupted = interrupt(exchangeSource.noMoreInputs(), onInterrupt);
+            exchangeSource.finishEarly(false, listener.map(v -> interrupted));
             return;
         }
         LocalExchange localExchange = removeLocalExchange(sessionId);
         if (localExchange != null) {
+            boolean interrupted = interrupt(localExchange.noMoreInputs(), onInterrupt);
             localExchange.finish(false);
-            listener.onResponse(Boolean.TRUE);
+            listener.onResponse(interrupted);
             return;
         }
         listener.onResponse(Boolean.FALSE);
+    }
+
+    /** Pages already queued are still delivered after an early finish, so an exchange that takes no more input is not cut. */
+    private static boolean interrupt(boolean noMoreInputs, Runnable onInterrupt) {
+        if (noMoreInputs) {
+            return false;
+        }
+        onInterrupt.run();
+        return true;
+    }
+
+    /**
+     * Asks the nodes that feed the exchange source of {@code sessionId} to stop what feeds their sinks, and leaves the exchange
+     * open, so that the drivers which can stop on their own still deliver what they finish with, see {@link RemoteSink#stopInputs}.
+     *
+     * @param listener told whether any driver was stopped. If none was, the caller should {@link #finishSessionEarly}.
+     */
+    public void stopSessionInputs(String sessionId, ActionListener<Boolean> listener) {
+        ExchangeSourceHandler exchangeSource = exchangeSources.get(sessionId);
+        if (exchangeSource == null) {
+            listener.onResponse(false);
+            return;
+        }
+        exchangeSource.stopInputs(listener);
+    }
+
+    /**
+     * Registers the stop hooks of the drivers that fill the sink of {@code exchangeId} on this node, which run when the source of
+     * the exchange asks the sink to stop its inputs. If it already has, they run right away.
+     *
+     * @return removes the hooks, once their drivers are done
+     */
+    public Releasable addSinkStopHooks(String exchangeId, List<BooleanSupplier> hooks) {
+        sinkStopHooks.compute(exchangeId, (id, registered) -> {
+            List<BooleanSupplier> all = registered == null ? new ArrayList<>() : new ArrayList<>(registered);
+            all.addAll(hooks);
+            return all;
+        });
+        if (stoppedSinks.containsKey(exchangeId) && runStopHooks(hooks)) {
+            stoppedSinks.computeIfPresent(exchangeId, (id, stopped) -> true);
+        }
+        return () -> sinkStopHooks.computeIfPresent(exchangeId, (id, registered) -> {
+            List<BooleanSupplier> remaining = new ArrayList<>(registered);
+            remaining.removeAll(hooks);
+            return remaining.isEmpty() ? null : remaining;
+        });
+    }
+
+    /**
+     * Runs the stop hooks of the sink of {@code exchangeId}, and returns whether any of them stopped a driver, now or when the
+     * sink was asked before: such a driver is winding down, and its sink has to stay open for what it finishes with.
+     */
+    boolean stopSinkInputs(String exchangeId) {
+        if (sinks.containsKey(exchangeId) == false) {
+            return false;
+        }
+        // Recorded first, for the drivers that are not created yet
+        stoppedSinks.putIfAbsent(exchangeId, false);
+        List<BooleanSupplier> hooks = sinkStopHooks.get(exchangeId);
+        boolean stoppedNow = hooks != null && runStopHooks(hooks);
+        if (stoppedNow) {
+            stoppedSinks.computeIfPresent(exchangeId, (id, stopped) -> true);
+        }
+        // What the hooks said counts on its own: the driver that was stopped can finish its sink before the record is read back
+        boolean stopped = stoppedNow || stoppedSinks.getOrDefault(exchangeId, false);
+        if (sinks.containsKey(exchangeId) == false) {
+            // The sink finished in between, and its exchange was removed before this recorded the stop
+            stoppedSinks.remove(exchangeId);
+        }
+        return stopped;
+    }
+
+    private static boolean runStopHooks(List<BooleanSupplier> hooks) {
+        boolean stopped = false;
+        for (BooleanSupplier hook : hooks) {
+            stopped |= hook.getAsBoolean();
+        }
+        return stopped;
+    }
+
+    static final class StopSinkInputsRequest extends AbstractTransportRequest {
+        private final String exchangeId;
+
+        StopSinkInputsRequest(String exchangeId) {
+            this.exchangeId = exchangeId;
+        }
+
+        StopSinkInputsRequest(StreamInput in) throws IOException {
+            super(in);
+            this.exchangeId = in.readString();
+        }
+
+        @Override
+        public void writeTo(StreamOutput out) throws IOException {
+            super.writeTo(out);
+            out.writeString(exchangeId);
+        }
+    }
+
+    static final class StopSinkInputsResponse extends ActionResponse {
+        private final boolean stopped;
+
+        StopSinkInputsResponse(boolean stopped) {
+            this.stopped = stopped;
+        }
+
+        StopSinkInputsResponse(StreamInput in) throws IOException {
+            this.stopped = in.readBoolean();
+        }
+
+        @Override
+        public void writeTo(StreamOutput out) throws IOException {
+            out.writeBoolean(stopped);
+        }
     }
 
     static final class OpenExchangeRequest extends AbstractTransportRequest {
@@ -1013,6 +1149,22 @@ public final class ExchangeService extends AbstractLifecycleComponent {
                         return Releasables.assertOnce(() -> blockFactory.breaker().addWithoutBreaking(-uncovered));
                     }
                 }
+            );
+        }
+
+        @Override
+        public void stopInputs(ActionListener<Boolean> listener) {
+            transportService.sendChildRequest(
+                connection,
+                STOP_SINK_INPUTS_ACTION_NAME,
+                new StopSinkInputsRequest(exchangeId),
+                parentTask,
+                TransportRequestOptions.EMPTY,
+                new ActionListenerResponseHandler<>(
+                    listener.map(response -> response.stopped),
+                    StopSinkInputsResponse::new,
+                    responseExecutor
+                )
             );
         }
 

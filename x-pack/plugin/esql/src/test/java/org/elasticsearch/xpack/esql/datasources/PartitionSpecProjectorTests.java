@@ -131,7 +131,7 @@ public class PartitionSpecProjectorTests extends ESTestCase {
         Instant end = Instant.parse("2026-01-01T00:00:00Z");
         List<PartitionFilterHint> hints = List.of(hint("ts", Operator.GREATER_THAN_OR_EQUAL, start), hint("ts", Operator.LESS_THAN, end));
 
-        assertEquals(List.of(hint("year", Operator.IN, 2024, 2025)), spec.projectListingHints(hints));
+        assertEquals(List.of(PartitionFilterHint.specProjected("year", Operator.IN, List.of(2024, 2025))), spec.projectListingHints(hints));
     }
 
     public void testFifteenMinuteWindowEmitsOneValuePerGrain() {
@@ -217,7 +217,10 @@ public class PartitionSpecProjectorTests extends ESTestCase {
             hint("ts", Operator.GREATER_THAN_OR_EQUAL, start),
             hint("ts", Operator.LESS_THAN, end)
         );
-        assertEquals(List.of(hint("year", Operator.EQUALS, 2024), hint("year", Operator.IN, 2024, 2025)), spec.projectListingHints(hints));
+        assertEquals(
+            List.of(hint("year", Operator.EQUALS, 2024), PartitionFilterHint.specProjected("year", Operator.IN, List.of(2024, 2025))),
+            spec.projectListingHints(hints)
+        );
     }
 
     public void testEmptySpecIsIdentity() {
@@ -245,7 +248,10 @@ public class PartitionSpecProjectorTests extends ESTestCase {
         List<PartitionFilterHint> hints = List.of(hint("ts", Operator.GREATER_THAN_OR_EQUAL, start), hint("ts", Operator.LESS_THAN, end));
 
         assertEquals(hints, spec.projectListingHints(hints, Set.of("year")));
-        assertEquals(List.of(hint("yyy", Operator.IN, 2024)), spec.projectListingHints(hints, Set.of("yyy")));
+        assertEquals(
+            List.of(PartitionFilterHint.specProjected("yyy", Operator.IN, List.of(2024))),
+            spec.projectListingHints(hints, Set.of("yyy"))
+        );
 
         List<String> notices = new ArrayList<>();
         spec.emitListingNotices(Set.of("year"), hints, notices::add);
@@ -1199,6 +1205,181 @@ public class PartitionSpecProjectorTests extends ESTestCase {
             }
         }
         return kept;
+    }
+
+    public void testMinuteSubHourPruningAndBoundaries() {
+        PartitionSpec spec = PartitionSpec.parse(
+            "year(@timestamp), month(@timestamp), day(@timestamp), hour(@timestamp), minute(@timestamp)"
+        );
+        Instant start = Instant.parse("2026-10-13T14:00:00Z");
+        Instant endExclusive = Instant.parse("2026-10-13T14:15:00Z");
+        List<PartitionFilterHint> hints = List.of(
+            hint("@timestamp", Operator.GREATER_THAN_OR_EQUAL, start),
+            hint("@timestamp", Operator.LESS_THAN, endExclusive)
+        );
+        List<PartitionFilterHint> projected = spec.projectListingHints(hints);
+        assertEquals(List.of(2026), inValues(projected, "year"));
+        assertEquals(List.of(10), inValues(projected, "month"));
+        assertEquals(List.of(13), inValues(projected, "day"));
+        assertEquals(List.of(14), inValues(projected, "hour"));
+        assertEquals(List.of(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14), inValues(projected, "minute"));
+
+        // Exact exclusive upper bound excludes minute 15; +1ms and <= include minute 15.
+        FolderRangePredicate exclusivePred = spec.folderRangePredicate(hints);
+        assertNotNull(exclusivePred);
+        assertTrue(exclusivePred.mayContain(minuteBinding(2026, 10, 13, 14, "00")));
+        assertTrue(exclusivePred.mayContain(minuteBinding(2026, 10, 13, 14, "09")));
+        assertTrue(exclusivePred.mayContain(minuteBinding(2026, 10, 13, 14, "14")));
+        assertFalse(exclusivePred.mayContain(minuteBinding(2026, 10, 13, 14, "15")));
+
+        List<PartitionFilterHint> plusOneMs = List.of(
+            hint("@timestamp", Operator.GREATER_THAN_OR_EQUAL, start),
+            hint("@timestamp", Operator.LESS_THAN, Instant.parse("2026-10-13T14:15:00.001Z"))
+        );
+        assertTrue(inValues(spec.projectListingHints(plusOneMs), "minute").contains(15));
+        assertTrue(spec.folderRangePredicate(plusOneMs).mayContain(minuteBinding(2026, 10, 13, 14, "15")));
+
+        List<PartitionFilterHint> inclusive = List.of(
+            hint("@timestamp", Operator.GREATER_THAN_OR_EQUAL, start),
+            hint("@timestamp", Operator.LESS_THAN_OR_EQUAL, endExclusive)
+        );
+        assertTrue(inValues(spec.projectListingHints(inclusive), "minute").contains(15));
+        assertTrue(spec.folderRangePredicate(inclusive).mayContain(minuteBinding(2026, 10, 13, 14, "15")));
+
+        // Both epoch_second and epoch_millis numeric bounds project minutes accurately.
+        PartitionSpec epochSecSpec = PartitionSpec.parse(
+            "year(ts, epoch_second), month(ts, epoch_second), day(ts, epoch_second), hour(ts, epoch_second), minute(ts, epoch_second)"
+        );
+        List<PartitionFilterHint> secHints = List.of(
+            hint("ts", Operator.GREATER_THAN_OR_EQUAL, start.getEpochSecond()),
+            hint("ts", Operator.LESS_THAN, Instant.parse("2026-10-13T14:05:00Z").getEpochSecond())
+        );
+        assertEquals(List.of(0, 1, 2, 3, 4), inValues(epochSecSpec.projectListingHints(secHints), "minute"));
+
+        PartitionSpec epochMsSpec = PartitionSpec.parse(
+            "year(ts, epoch_millis), month(ts, epoch_millis), day(ts, epoch_millis), hour(ts, epoch_millis), minute(ts, epoch_millis)"
+        );
+        List<PartitionFilterHint> msHints = List.of(
+            hint("ts", Operator.GREATER_THAN_OR_EQUAL, start.toEpochMilli()),
+            hint("ts", Operator.LESS_THAN, Instant.parse("2026-10-13T14:05:00Z").toEpochMilli())
+        );
+        assertEquals(List.of(0, 1, 2, 3, 4), inValues(epochMsSpec.projectListingHints(msHints), "minute"));
+    }
+
+    public void testMinuteCrossHourAndYearRollover() {
+        PartitionSpec spec = PartitionSpec.parse("year(ts), month(ts), day(ts), hour(ts), minute(ts)");
+        List<PartitionFilterHint> crossHour = List.of(
+            hint("ts", Operator.GREATER_THAN_OR_EQUAL, Instant.parse("2026-10-13T14:55:00Z")),
+            hint("ts", Operator.LESS_THAN, Instant.parse("2026-10-13T15:05:00Z"))
+        );
+        List<PartitionFilterHint> projected = spec.projectListingHints(crossHour);
+        assertEquals(List.of(14, 15), inValues(projected, "hour"));
+        assertEquals(List.of(55, 56, 57, 58, 59, 0, 1, 2, 3, 4), inValues(projected, "minute"));
+
+        FolderRangePredicate crossHourPred = spec.folderRangePredicate(crossHour);
+        assertNotNull(crossHourPred);
+        assertFalse(crossHourPred.mayContain(minuteBinding(2026, 10, 13, 14, "00")));
+        assertFalse(crossHourPred.mayContain(minuteBinding(2026, 10, 13, 14, "04")));
+        assertTrue(crossHourPred.mayContain(minuteBinding(2026, 10, 13, 14, "55")));
+        assertTrue(crossHourPred.mayContain(minuteBinding(2026, 10, 13, 15, "04")));
+        assertFalse(crossHourPred.mayContain(minuteBinding(2026, 10, 13, 15, "55")));
+
+        List<PartitionFilterHint> yearRollover = List.of(
+            hint("ts", Operator.GREATER_THAN_OR_EQUAL, Instant.parse("2025-12-31T23:55:00Z")),
+            hint("ts", Operator.LESS_THAN, Instant.parse("2026-01-01T00:05:00Z"))
+        );
+        List<PartitionFilterHint> yearProjected = spec.projectListingHints(yearRollover);
+        assertEquals(List.of(2025, 2026), inValues(yearProjected, "year"));
+        assertEquals(List.of(12, 1), inValues(yearProjected, "month"));
+        assertEquals(List.of(31, 1), inValues(yearProjected, "day"));
+        assertEquals(List.of(23, 0), inValues(yearProjected, "hour"));
+        assertEquals(List.of(55, 56, 57, 58, 59, 0, 1, 2, 3, 4), inValues(yearProjected, "minute"));
+    }
+
+    public void testMinuteOverOneHourOmitsInButPrunesBoundaries() {
+        PartitionSpec spec = PartitionSpec.parse("year(ts), month(ts), day(ts), hour(ts), minute(ts)");
+        List<PartitionFilterHint> hints = List.of(
+            hint("ts", Operator.GREATER_THAN_OR_EQUAL, Instant.parse("2026-10-13T14:45:00Z")),
+            hint("ts", Operator.LESS_THAN, Instant.parse("2026-10-13T16:15:00Z"))
+        );
+        List<PartitionFilterHint> projected = spec.projectListingHints(hints);
+        assertEquals(List.of(14, 15, 16), inValues(projected, "hour"));
+        assertNull("60 distinct minutes saturates and omits minute IN", inValues(projected, "minute"));
+
+        FolderRangePredicate pred = spec.folderRangePredicate(hints);
+        assertNotNull(pred);
+        for (int m = 0; m < 60; m++) {
+            String mm = m < 10 ? "0" + m : Integer.toString(m);
+            assertEquals("14:" + mm, m >= 45, pred.mayContain(minuteBinding(2026, 10, 13, 14, mm)));
+            assertTrue("15:" + mm, pred.mayContain(minuteBinding(2026, 10, 13, 15, mm)));
+            assertEquals("16:" + mm, m < 15, pred.mayContain(minuteBinding(2026, 10, 13, 16, mm)));
+        }
+
+        // One-year range saturates cleanly without emitting minute IN.
+        List<PartitionFilterHint> oneYear = List.of(
+            hint("ts", Operator.GREATER_THAN_OR_EQUAL, Instant.parse("2025-01-01T00:00:00Z")),
+            hint("ts", Operator.LESS_THAN, Instant.parse("2026-01-01T00:00:00Z"))
+        );
+        assertNull(inValues(spec.projectListingHints(oneYear), "minute"));
+    }
+
+    public void testMinuteLagDisjunctsAndWarningsAndCacheIdentity() {
+        PartitionSpec withLag = PartitionSpec.parse("year(ts), month(ts), day(ts), hour(ts), minute(ts), lag(ts, 5m)");
+        List<PartitionFilterHint> window = List.of(
+            hint("ts", Operator.GREATER_THAN_OR_EQUAL, Instant.parse("2026-10-13T14:10:00Z")),
+            hint("ts", Operator.LESS_THAN, Instant.parse("2026-10-13T14:15:00Z"))
+        );
+        assertEquals(List.of(10, 11, 12, 13, 14, 15, 16, 17, 18, 19), inValues(withLag.projectListingHints(window), "minute"));
+
+        // Disjoint 5-minute windows prune the gap between them.
+        PartitionSpec spec = PartitionSpec.parse("year(ts), month(ts), day(ts), hour(ts), minute(ts)");
+        List<PartitionFilterHint> disjoint = List.of(
+            new PartitionFilterHint(
+                "ts",
+                Operator.RANGE,
+                List.of(
+                    new BoundRange(Instant.parse("2026-10-13T14:00:00Z"), true, Instant.parse("2026-10-13T14:05:00Z"), false),
+                    new BoundRange(Instant.parse("2026-10-13T14:20:00Z"), true, Instant.parse("2026-10-13T14:25:00Z"), false)
+                )
+            )
+        );
+        FolderRangePredicate disjointPred = spec.folderRangePredicate(disjoint);
+        assertTrue(disjointPred.mayContain(minuteBinding(2026, 10, 13, 14, "02")));
+        assertFalse(disjointPred.mayContain(minuteBinding(2026, 10, 13, 14, "12")));
+        assertTrue(disjointPred.mayContain(minuteBinding(2026, 10, 13, 14, "22")));
+
+        // Invalid minute values fail open.
+        assertTrue(disjointPred.mayContain(minuteBinding(2026, 10, 13, 14, "60")));
+        assertTrue(disjointPred.mayContain(minuteBinding(2026, 10, 13, 14, "-1")));
+        assertTrue(disjointPred.mayContain(minuteBinding(2026, 10, 13, 14, "abc")));
+
+        // Missing coarser hour key warns automatically via emitMissingCoarserGrain.
+        PartitionSpec missingHour = PartitionSpec.parse("year(ts), month(ts), day(ts), minute(ts)");
+        List<String> notices = new ArrayList<>();
+        missingHour.emitListingNotices(Set.of("year", "month", "day", "minute"), window, notices::add);
+        assertThat(notices, hasItem(containsString("needs a [hour]")));
+
+        // Cache identity quantizes to the UTC minute boundary.
+        var m1a = spec.folderRangePredicate(List.of(hint("ts", Operator.GREATER_THAN_OR_EQUAL, Instant.parse("2026-10-13T14:10:05Z"))));
+        var m1b = spec.folderRangePredicate(List.of(hint("ts", Operator.GREATER_THAN_OR_EQUAL, Instant.parse("2026-10-13T14:10:35Z"))));
+        var m2 = spec.folderRangePredicate(List.of(hint("ts", Operator.GREATER_THAN_OR_EQUAL, Instant.parse("2026-10-13T14:11:05Z"))));
+        assertEquals(m1a.identity(), m1b.identity());
+        assertNotEquals(m1a.identity(), m2.identity());
+    }
+
+    private static Map<String, String> minuteBinding(int year, int month, int day, int hour, String minute) {
+        return Map.of(
+            "year",
+            Integer.toString(year),
+            "month",
+            Integer.toString(month),
+            "day",
+            Integer.toString(day),
+            "hour",
+            Integer.toString(hour),
+            "minute",
+            minute
+        );
     }
 
     private static Map<String, String> hourBinding(int year, int month, int day, int hour) {

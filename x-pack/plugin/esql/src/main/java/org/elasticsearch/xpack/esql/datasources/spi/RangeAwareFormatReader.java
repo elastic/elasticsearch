@@ -154,6 +154,15 @@ public interface RangeAwareFormatReader extends FormatReader {
     }
 
     /**
+     * Returns at most {@code maxRanges} already-derived cached ranges, or {@code null} if the
+     * entire list is not available within that bound. Unlike {@link #cachedSplitRanges(StorageObject)},
+     * this opportunistic lookup must not derive ranges from a parsed footer on a cache miss.
+     */
+    default List<SplitRange> peekSplitRanges(StorageObject object, int maxRanges) {
+        return null;
+    }
+
+    /**
      * Reads only the row groups / stripes that fall within the given byte range.
      * The storage object must represent the full file (not a range-limited view),
      * because columnar formats need access to file-level metadata (e.g. footer).

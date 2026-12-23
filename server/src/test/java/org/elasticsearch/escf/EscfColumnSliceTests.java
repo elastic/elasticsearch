@@ -20,6 +20,8 @@ import org.elasticsearch.xcontent.XContentString;
 
 import java.nio.charset.StandardCharsets;
 
+import static org.elasticsearch.sourcebatch.SliceTestUtils.slice;
+
 public class EscfColumnSliceTests extends ESTestCase {
 
     public void testLongSliceReadsAndRoundTrip() {
@@ -33,7 +35,7 @@ public class EscfColumnSliceTests extends ESTestCase {
         EscfColumnData data = b.finish(5);
         EscfColumn col = EscfColumn.from(data);
 
-        EscfColumn slice = col.sliceInternal(1, 3);
+        EscfColumn slice = slice(col, 1, 4);
         assertEquals(3, slice.docCount);
 
         assertTrue("doc 0 of slice must be absent", slice.isAbsent(0));
@@ -61,7 +63,7 @@ public class EscfColumnSliceTests extends ESTestCase {
         b.addLong(400);
         EscfColumnData data = b.finish(4);
         EscfColumn col = EscfColumn.from(data);
-        EscfColumn slice = col.sliceInternal(2, 2);
+        EscfColumn slice = slice(col, 2, 4);
 
         assertNull("dense column slice has no validity bitset", sliceData(slice).validity());
         assertEquals(300L, slice.getLongValue(0));
@@ -77,7 +79,7 @@ public class EscfColumnSliceTests extends ESTestCase {
         b.addDouble(4.4);
         EscfColumnData data = b.finish(4);
         EscfColumn col = EscfColumn.from(data);
-        EscfColumn slice = col.sliceInternal(1, 2);
+        EscfColumn slice = slice(col, 1, 3);
 
         assertEquals(2, slice.docCount);
         assertEquals(2.2, slice.getDoubleValue(0), 0.0);
@@ -99,7 +101,7 @@ public class EscfColumnSliceTests extends ESTestCase {
         b.addDouble(3.3, lexicalForm("3.30"));
         b.addAbsent();
         EscfColumn col = EscfColumn.from(b.finish(4));
-        EscfColumn slice = col.sliceInternal(1, 3);
+        EscfColumn slice = slice(col, 1, 4);
 
         assertEquals(3, slice.docCount);
         assertEquals(SourceValueType.DOUBLE, slice.getTypeByte(0));
@@ -127,7 +129,7 @@ public class EscfColumnSliceTests extends ESTestCase {
         b.addString(utf8("bar"));
         EscfColumnData data = b.finish(4);
         EscfColumn col = EscfColumn.from(data);
-        EscfColumn slice = col.sliceInternal(1, 3);
+        EscfColumn slice = slice(col, 1, 4);
 
         assertEquals(3, slice.docCount);
         assertEquals("world", slice.getStringValue(0).string());
@@ -154,7 +156,7 @@ public class EscfColumnSliceTests extends ESTestCase {
         EscfColumnData colData = EscfColumnData.ofVarWidth(EscfColumnKind.BINARY, 3, null, offsets, data);
 
         EscfColumn col = EscfColumn.from(colData);
-        EscfColumn slice = col.sliceInternal(1, 2);
+        EscfColumn slice = slice(col, 1, 3);
 
         assertEquals(2, slice.docCount);
         assertBinaryEquals(new byte[] { 0x03, 0x04, 0x05 }, slice.getBinaryValue(0));
@@ -179,7 +181,7 @@ public class EscfColumnSliceTests extends ESTestCase {
         b.addBoolean(true);
         EscfColumnData data = b.finish(5);
         EscfColumn col = EscfColumn.from(data);
-        EscfColumn slice = col.sliceInternal(1, 3);
+        EscfColumn slice = slice(col, 1, 4);
 
         assertEquals(3, slice.docCount);
         assertTrue(slice.isAbsent(0));
@@ -205,7 +207,7 @@ public class EscfColumnSliceTests extends ESTestCase {
         b.addBoolean(false);
         EscfColumnData data = b.finish(3);
         EscfColumn col = EscfColumn.from(data);
-        EscfColumn slice = col.sliceInternal(0, 2);
+        EscfColumn slice = slice(col, 0, 2);
 
         assertFalse(slice.getBooleanValue(0));
         assertFalse(slice.getBooleanValue(1));
@@ -253,6 +255,50 @@ public class EscfColumnSliceTests extends ESTestCase {
         assertNull(EscfColumn.windowBitSet(null, 0, 10));
     }
 
+    /**
+     * Checks {@link EscfColumn#windowValidity} against a bit-by-bit window, for word-aligned and unaligned starts, for
+     * windows that stop before the end of the source and ones that run past it (where the tail reads as absent), and for
+     * every density from all-absent to all-present.
+     */
+    public void testWindowValidityMatchesBitByBit() {
+        for (int iter = 0; iter < 500; iter++) {
+            int srcLength = randomIntBetween(1, 600);
+            FixedBitSet src = new FixedBitSet(srcLength);
+            double density = randomFrom(0.0, 0.5, 0.99, 1.0);
+            for (int i = 0; i < srcLength; i++) {
+                if (randomDouble() < density) {
+                    src.set(i);
+                }
+            }
+            int base = randomBoolean() ? 64 * randomIntBetween(0, srcLength / 64) : randomIntBetween(0, srcLength);
+            int count = randomBoolean() ? randomIntBetween(0, srcLength - base) : randomIntBetween(0, srcLength + 200 - base);
+
+            FixedBitSet expected = null;
+            for (int i = 0; i < count; i++) {
+                if (base + i >= srcLength || src.get(base + i) == false) {
+                    expected = new FixedBitSet(count);
+                    for (int j = 0; j < count; j++) {
+                        if (base + j < srcLength && src.get(base + j)) {
+                            expected.set(j);
+                        }
+                    }
+                    break;
+                }
+            }
+
+            FixedBitSet actual = EscfColumn.windowValidity(src, base, count);
+            String msg = "srcLength=" + srcLength + " base=" + base + " count=" + count;
+            if (expected == null) {
+                assertNull(msg, actual);
+            } else {
+                assertNotNull(msg, actual);
+                assertEquals(msg, count, actual.length());
+                assertEquals(msg, expected, actual);
+            }
+        }
+        assertNull(EscfColumn.windowValidity(null, 0, 10));
+    }
+
     public void testArraySliceReadsAndRoundTrip() {
         // Build an ARRAY column directly:
         // 4 rows: [[1,2], [3], [], [4,5,6]]; child = LONG[1,2,3,4,5,6]
@@ -268,7 +314,7 @@ public class EscfColumnSliceTests extends ESTestCase {
         EscfColumnData colData = EscfColumnData.ofArray(4, null, rowOffsets, childData);
 
         EscfColumn col = EscfColumn.from(colData);
-        EscfColumn slice = col.sliceInternal(1, 3);
+        EscfColumn slice = slice(col, 1, 4);
 
         assertEquals(3, slice.docCount);
 
@@ -315,7 +361,7 @@ public class EscfColumnSliceTests extends ESTestCase {
         EscfColumn col = EscfColumn.from(data);
         assertEquals(EscfColumnKind.UNION, data.kind());
 
-        EscfColumn slice = col.sliceInternal(1, 3);
+        EscfColumn slice = slice(col, 1, 4);
         assertEquals(3, slice.docCount);
 
         assertEquals(SourceValueType.STRING, slice.getTypeByte(0));
@@ -349,7 +395,7 @@ public class EscfColumnSliceTests extends ESTestCase {
         assertTrue(col.isAbsent(3));
 
         // Slice [2, 4) → [3, absent]
-        EscfColumn slice = col.sliceInternal(2, 2);
+        EscfColumn slice = slice(col, 2, 4);
         assertFalse(slice.isAbsent(0));
         assertTrue(slice.isAbsent(1));
         assertEquals(3L, slice.getLongValue(0));

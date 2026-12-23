@@ -114,6 +114,30 @@ public class ClassificationStats implements AnalysisStats {
         return TYPE_VALUE;
     }
 
+    String getJobId() {
+        return jobId;
+    }
+
+    Instant getTimestamp() {
+        return timestamp;
+    }
+
+    int getIteration() {
+        return iteration;
+    }
+
+    Hyperparameters getHyperparameters() {
+        return hyperparameters;
+    }
+
+    TimingStats getTimingStats() {
+        return timingStats;
+    }
+
+    ValidationLoss getValidationLoss() {
+        return validationLoss;
+    }
+
     @Override
     public void writeTo(StreamOutput out) throws IOException {
         out.writeString(jobId);

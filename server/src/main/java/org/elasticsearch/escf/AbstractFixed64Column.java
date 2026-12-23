@@ -112,9 +112,9 @@ abstract class AbstractFixed64Column extends EscfColumn {
             }
             return;
         }
-        PresentDocIterator present = presentDocs();
-        for (int d = present.nextDoc(); d != DocIdSetIterator.NO_MORE_DOCS; d = present.nextDoc()) {
-            sizes[d] += Long.BYTES;
+        final EscfColumnCursor rows = cursor();
+        while (rows.nextPresent()) {
+            sizes[rows.row()] += Long.BYTES;
         }
     }
 
@@ -127,9 +127,9 @@ abstract class AbstractFixed64Column extends EscfColumn {
             }
             return;
         }
-        PresentDocIterator present = presentDocs();
-        for (int d = present.nextDoc(); d != DocIdSetIterator.NO_MORE_DOCS; d = present.nextDoc()) {
-            sizes[d] += numberBytes;
+        final EscfColumnCursor rows = cursor();
+        while (rows.nextPresent()) {
+            sizes[rows.row()] += numberBytes;
         }
     }
 
@@ -163,41 +163,27 @@ abstract class AbstractFixed64Column extends EscfColumn {
     }
 
     private static final class LongCursor extends LongTupleCursor {
-        private final PresentDocIterator present;
-        private final DenseLongValuesCursor values;
-        private int lastRow = -1;
-        private long currentValue;
+        private final Fixed64Cursor rows;
 
         LongCursor(AbstractFixed64Column column) {
-            this.present = column.presentDocs();
-            this.values = new DenseLongValuesCursor(column.docCount, column);
+            this.rows = (Fixed64Cursor) column.cursor();
         }
 
         @Override
         public int nextDoc() {
-            int doc = present.nextDoc();
-            if (doc == DocIdSetIterator.NO_MORE_DOCS) {
-                return doc;
-            }
-            int toSkip = doc - lastRow - 1;
-            if (toSkip > 0) {
-                values.skip(toSkip);
-            }
-            currentValue = values.nextLong();
-            lastRow = doc;
-            return doc;
+            return rows.nextPresent() ? rows.row() : DocIdSetIterator.NO_MORE_DOCS;
         }
 
         @Override
         public long longValue() {
-            return currentValue;
+            return rows.rawLong();
         }
     }
 
     /**
      * A forward-only, dense (no absent-row skipping) cursor over the raw 64-bit words of a
-     * {@link AbstractFixed64Column}. The caller is responsible for skipping absent rows; this cursor
-     * always advances exactly one word per call. See {@link LongCursor} for the sparse wrapper.
+     * {@link AbstractFixed64Column} without absent rows, for bulk reads and the elements of arrays. This cursor always advances
+     * exactly one word per call; {@link LongCursor} is the one that skips absent rows.
      */
     static final class DenseLongValuesCursor extends LongValuesCursor {
         private final BytesRefIterator iter;

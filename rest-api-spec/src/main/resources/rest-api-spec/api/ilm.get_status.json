@@ -1,7 +1,7 @@
 {
   "ilm.get_status": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-ilm-get-status",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-ilm-get-status",
       "description": "Get the ILM status"
     },
     "stability": "stable",

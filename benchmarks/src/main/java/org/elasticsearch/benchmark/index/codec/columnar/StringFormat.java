@@ -82,10 +82,18 @@ public enum StringFormat {
     ES819_BINARY,
     /** ES95 as {@code SORTED}, whose ordinals go through its own numeric codec rather than Lucene's. */
     ES95_SORTED,
-    /** ColumNAR with no dictionary: values in written order. */
+    /** ColumNAR with no dictionary and no plain skip index: values in written order. */
     COLUMNAR_PLAIN,
+    /** ColumNAR with no dictionary, which records the bounds of its chunks where they rule chunks out. */
+    COLUMNAR_PLAIN_ADAPTIVE,
     /** ColumNAR with no dictionary and the plain skip index on, as written for the primary field of an index sort. */
     COLUMNAR_PLAIN_BOUNDED,
+    /** ColumNAR with no dictionary and a Bloom filter per chunk at 6 bits a value. */
+    COLUMNAR_PLAIN_MEMBERSHIP_6,
+    /** ColumNAR with no dictionary and a Bloom filter per chunk at 10 bits a value. */
+    COLUMNAR_PLAIN_MEMBERSHIP_10,
+    /** ColumNAR with no dictionary and a Bloom filter per chunk at 16 bits a value. */
+    COLUMNAR_PLAIN_MEMBERSHIP_16,
     /** ColumNAR with a dictionary, an ordinal per document, and an exception stream. */
     COLUMNAR_DICTIONARY,
     /** ColumNAR as it ships: the shape is whichever the values earn under the default policy. */
@@ -95,7 +103,22 @@ public enum StringFormat {
     private static final String COLUMNAR_FILE = "string.cnd";
 
     boolean isColumnar() {
-        return this == COLUMNAR_PLAIN || this == COLUMNAR_PLAIN_BOUNDED || this == COLUMNAR_DICTIONARY || this == COLUMNAR;
+        return this == COLUMNAR_PLAIN
+            || this == COLUMNAR_PLAIN_ADAPTIVE
+            || this == COLUMNAR_PLAIN_BOUNDED
+            || membershipBits() > 0
+            || this == COLUMNAR_DICTIONARY
+            || this == COLUMNAR;
+    }
+
+    /** Bits a value the format spends on a filter of each chunk, or zero. */
+    int membershipBits() {
+        return switch (this) {
+            case COLUMNAR_PLAIN_MEMBERSHIP_6 -> 6;
+            case COLUMNAR_PLAIN_MEMBERSHIP_10 -> 10;
+            case COLUMNAR_PLAIN_MEMBERSHIP_16 -> 16;
+            default -> 0;
+        };
     }
 
     /** Writes the column and returns the bytes it occupies. */
@@ -156,6 +179,10 @@ public enum StringFormat {
         // any merge measured afterwards describing something else entirely.
         iwc.setMergePolicy(merge ? new LogByteSizeMergePolicy() : NoMergePolicy.INSTANCE);
         iwc.getMergePolicy().setNoCFSRatio(0.0);
+        // Only the explicit flushes below may end a segment. The default RAM buffer flushes on its own, which
+        // cuts the segments at other places than the ones asked for.
+        iwc.setMaxBufferedDocs(Integer.MAX_VALUE);
+        iwc.setRAMBufferSizeMB(IndexWriterConfig.DISABLE_AUTO_FLUSH);
         try (IndexWriter writer = new IndexWriter(directory, iwc)) {
             for (int i = 0; i < values.length; i++) {
                 writer.addDocument(document(values[i]));
@@ -211,6 +238,17 @@ public enum StringFormat {
         }
     }
 
+    /** The number of documents of each segment in the directory, in order. */
+    static int[] segmentDocs(Directory directory) throws IOException {
+        try (DirectoryReader reader = DirectoryReader.open(directory)) {
+            final int[] docs = new int[reader.leaves().size()];
+            for (int i = 0; i < docs.length; i++) {
+                docs[i] = reader.leaves().get(i).reader().maxDoc();
+            }
+            return docs;
+        }
+    }
+
     private Document document(BytesRef value) {
         final Document doc = new Document();
         if (isColumnar()) {
@@ -250,7 +288,8 @@ public enum StringFormat {
             // Enough for every shape here to name all of its values: a budget that stops short leaves a
             // dictionary most values escape, which measures the shortfall rather than the layout.
             case COLUMNAR_DICTIONARY -> new DictionaryPolicy(4 << 20, 0.0, Double.MAX_VALUE);
-            case COLUMNAR_PLAIN, COLUMNAR_PLAIN_BOUNDED -> DictionaryPolicy.NONE;
+            case COLUMNAR_PLAIN, COLUMNAR_PLAIN_ADAPTIVE, COLUMNAR_PLAIN_BOUNDED, COLUMNAR_PLAIN_MEMBERSHIP_6, COLUMNAR_PLAIN_MEMBERSHIP_10,
+                COLUMNAR_PLAIN_MEMBERSHIP_16 -> DictionaryPolicy.NONE;
             default -> throw new IllegalStateException("not a columnar format: " + this);
         };
     }
@@ -261,7 +300,8 @@ public enum StringFormat {
             case COLUMNAR -> ColumNARDocValuesFormat.DEFAULT_SUMMARY_POLICY;
             case COLUMNAR_DICTIONARY -> SummaryPolicy.sized(4 << 20);
             // Nothing is surveyed where no dictionary is allowed, so there is nothing to leave behind either.
-            case COLUMNAR_PLAIN, COLUMNAR_PLAIN_BOUNDED -> SummaryPolicy.NONE;
+            case COLUMNAR_PLAIN, COLUMNAR_PLAIN_ADAPTIVE, COLUMNAR_PLAIN_BOUNDED, COLUMNAR_PLAIN_MEMBERSHIP_6, COLUMNAR_PLAIN_MEMBERSHIP_10,
+                COLUMNAR_PLAIN_MEMBERSHIP_16 -> SummaryPolicy.NONE;
             default -> throw new IllegalStateException("not a columnar format: " + this);
         };
     }
@@ -274,20 +314,33 @@ public enum StringFormat {
             StringColumnOptionsSelector.always(
                 StringColumnOptions.DEFAULT.withPolicies(dictionaryPolicy(), summaryPolicy())
                     .withPlainSkipIndex(this == COLUMNAR_PLAIN_BOUNDED)
+                    .withChunkRanges(this == COLUMNAR_PLAIN_ADAPTIVE)
+                    .withMembershipFilter(membershipBits())
             ),
             FormatVersion.CURRENT
         );
     }
 
     /**
-     * Throws unless the column is plain and carries a skip index exactly when the format asks for one.
+     * Throws unless the column is plain and carries a skip index exactly when the format asks for one. A format that
+     * decides from the values may carry one or not.
      */
     void requirePlainLayout(Column column, int numDocs, boolean ordered) throws IOException {
         if (column.shape().startsWith("plain") == false) {
             throw new IllegalStateException(this + " produced a non-plain layout: " + column.shape());
         }
+        if (membershipBits() > 0) {
+            // A column that ascends writes no filters and one that descends does, so only a column out of order is checked.
+            final boolean hasFilters = column.skipIndexBytes() >= emptySkipIndexBytes() + MIN_PLAIN_BOUNDS_BYTES;
+            if (ordered == false && hasFilters == false) {
+                throw new IllegalStateException(
+                    this + " wrote a skip index of " + column.skipIndexBytes() + " bytes for " + numDocs + " documents: " + column.shape()
+                );
+            }
+            return;
+        }
         final boolean hasBounds = column.skipIndexBytes() >= emptySkipIndexBytes() + MIN_PLAIN_BOUNDS_BYTES;
-        if (hasBounds != (this == COLUMNAR_PLAIN_BOUNDED && ordered)) {
+        if (this != COLUMNAR_PLAIN_ADAPTIVE && hasBounds != (this == COLUMNAR_PLAIN_BOUNDED && ordered)) {
             throw new IllegalStateException(
                 this + " wrote a skip index of " + column.skipIndexBytes() + " bytes for " + numDocs + " documents: " + column.shape()
             );
@@ -317,7 +370,8 @@ public enum StringFormat {
             case ES819_SORTED -> new ES819TSDBDocValuesFormat();
             case ES819_BINARY -> new ES819TSDBDocValuesFormat(BinaryDVCompressionMode.COMPRESSED_ZSTD_LEVEL_1);
             case ES95_SORTED -> ES95TSDBDocValuesFormatFactory.create(false, false, false, null);
-            case COLUMNAR_PLAIN, COLUMNAR_PLAIN_BOUNDED, COLUMNAR_DICTIONARY, COLUMNAR -> columnarFormat();
+            case COLUMNAR_PLAIN, COLUMNAR_PLAIN_ADAPTIVE, COLUMNAR_PLAIN_BOUNDED, COLUMNAR_PLAIN_MEMBERSHIP_6, COLUMNAR_PLAIN_MEMBERSHIP_10,
+                COLUMNAR_PLAIN_MEMBERSHIP_16, COLUMNAR_DICTIONARY, COLUMNAR -> columnarFormat();
         };
         return new Elasticsearch96Codec() {
             @Override

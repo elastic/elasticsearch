@@ -1,7 +1,7 @@
 {
   "snapshot.repository_analyze": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-snapshot-repository-analyze",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-snapshot-repository-analyze",
       "description": "Analyze a snapshot repository"
     },
     "stability": "stable",

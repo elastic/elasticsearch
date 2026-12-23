@@ -18,19 +18,17 @@ import org.elasticsearch.action.fieldcaps.FieldCapabilitiesResponse;
 import org.elasticsearch.action.fieldcaps.IndexFieldCapabilities;
 import org.elasticsearch.action.fieldcaps.TransportFieldCapabilitiesAction;
 import org.elasticsearch.action.support.ActionFilters;
+import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.action.support.TransportAction;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.logging.HeaderWarning;
 import org.elasticsearch.common.logging.activity.QueryInterceptor;
-import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.common.xcontent.ChunkedToXContent;
 import org.elasticsearch.compute.operator.DriverCompletionInfo;
-import org.elasticsearch.compute.operator.PageStreamPublisher;
 import org.elasticsearch.compute.operator.PlanTimeProfile;
-import org.elasticsearch.compute.operator.StreamFooter;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.mapper.flattened.FlattenedFieldMapper;
 import org.elasticsearch.injection.guice.Inject;
@@ -43,7 +41,6 @@ import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.RemoteClusterService;
 import org.elasticsearch.transport.TransportService;
-import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xpack.core.ClientHelper;
 import org.elasticsearch.xpack.core.esql.QueryMetricsListener;
 import org.elasticsearch.xpack.esql.action.ColumnInfoImpl;
@@ -54,7 +51,9 @@ import org.elasticsearch.xpack.esql.action.EsqlStreamQueryRequest;
 import org.elasticsearch.xpack.esql.action.EsqlStreamQueryRequestTask;
 import org.elasticsearch.xpack.esql.action.QueryCost;
 import org.elasticsearch.xpack.esql.action.QueryCpuCap;
+import org.elasticsearch.xpack.esql.action.StreamFooter;
 import org.elasticsearch.xpack.esql.action.StreamHeader;
+import org.elasticsearch.xpack.esql.action.StreamedQueryStats;
 import org.elasticsearch.xpack.esql.analysis.AnalyzerSettings;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
@@ -79,7 +78,9 @@ import org.elasticsearch.xpack.esql.session.Configuration;
 import org.elasticsearch.xpack.esql.session.EsqlSession.PlanRunner;
 import org.elasticsearch.xpack.esql.session.IndexResolver;
 import org.elasticsearch.xpack.esql.session.Result;
+import org.elasticsearch.xpack.esql.session.SubPlanResultLimit;
 import org.elasticsearch.xpack.esql.session.Versioned;
+import org.elasticsearch.xpack.esql.streaming.PageStreamPublisher;
 import org.elasticsearch.xpack.esql.streaming.StreamId;
 import org.elasticsearch.xpack.esql.view.ViewResolver;
 
@@ -97,7 +98,6 @@ import java.util.Set;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
@@ -296,7 +296,7 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
         }));
         AtomicReference<Map<NameId, Map<String, Object>>> columnMetadataRef = new AtomicReference<>();
         DriverCompletionInfo.AtomicAccumulator completedWork = new DriverCompletionInfo.AtomicAccumulator();
-        BooleanSupplier isPartialSoFar = partialSoFar(executionInfo, completedWork);
+        Supplier<StreamedQueryStats> stats = statsSoFar(executionInfo, completedWork);
         // The stream is started from one of two places, depending on whether the query runs a plan that produces rows. What
         // does not depend on the place is bound here, once, so that neither place can leave out the owner of the stream.
         StreamStarter streamStarter = (columns, nullColumns, zoneId) -> startStream(
@@ -307,9 +307,9 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
             nullColumns,
             zoneId,
             streamTask(task).streamId(),
-            isPartialSoFar,
-            completedWork::warnings,
-            originHeaders
+            stats,
+            originHeaders,
+            streamTask(task)::onWriterCreated
         );
         // The metrics of the query are reported once, with the first outcome that is decided for it.
         AtomicBoolean metricsCollected = new AtomicBoolean();
@@ -329,7 +329,7 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
                 Configuration configuration,
                 FoldContext foldCtx,
                 PlanTimeProfile planTimeProfile,
-                ByteSizeValue maxResultSize,
+                SubPlanResultLimit resultLimit,
                 ActionListener<Result> resultListener
             ) {
                 if (QuerySettings.UNMAPPED_FIELDS.get(configuration.resolvedSettings()).loadsAllUnmappedFields()) {
@@ -345,7 +345,7 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
                         foldCtx,
                         executionInfo,
                         planTimeProfile,
-                        maxResultSize,
+                        resultLimit,
                         resultListener.map(r -> {
                             completedWork.accumulate(r.completionInfo());
                             return r;
@@ -382,7 +382,7 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
                             foldCtx,
                             executionInfo,
                             planTimeProfile,
-                            maxResultSize,
+                            resultLimit,
                             resultListener
                         );
                     } catch (Exception e) {
@@ -529,7 +529,7 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
                         executionInfo.isPartial(),
                         warnings,
                         result.completionInfo(),
-                        footerClusters(executionInfo),
+                        executionInfo,
                         null,
                         profile,
                         true,
@@ -602,13 +602,6 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
         return finalResult != null ? finalResult.completionInfo() : executionInfo.failedWork();
     }
 
-    static ToXContent footerClusters(EsqlExecutionInfo executionInfo) {
-        if (executionInfo.hasMetadataToReport() == false) {
-            return null;
-        }
-        return ChunkedToXContent.wrapAsToXContent(executionInfo);
-    }
-
     /**
      * The task of this action, which {@link EsqlStreamQueryRequest#createTask} creates. It holds the id of the stream.
      */
@@ -636,12 +629,12 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
         boolean[] nullColumns,
         ZoneId zoneId,
         StreamId streamId,
-        BooleanSupplier isPartial,
-        Supplier<Set<String>> completedWarnings,
-        Map<String, String> originHeaders
+        Supplier<StreamedQueryStats> stats,
+        Map<String, String> originHeaders,
+        Consumer<SubscribableListener<Void>> onWriterCreated
     ) {
         request.streamSubscriber()
-            .start(new StreamHeader(columns, nullColumns, zoneId, streamId, null, isPartial, completedWarnings, originHeaders), publisher);
+            .start(new StreamHeader(columns, nullColumns, zoneId, streamId, stats.get(), originHeaders, onWriterCreated), stats, publisher);
         Exception startFailure = publisher.failure();
         if (startFailure != null) {
             return startFailure;
@@ -970,12 +963,16 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
     }
 
     /**
-     * A live view of whether the query is partial so far: the execution info's flag, or work already completed by an earlier
-     * phase. This is the same condition {@link #failureFooter} reports, so a response that ends at a limit agrees with one that fails.
-     * The warnings that explain it travel alongside, as {@link DriverCompletionInfo.AtomicAccumulator#warnings()}.
+     * Snapshots of the query so far. It is partial if the execution info's flag is set, or if work already completed by an earlier
+     * phase is partial. This is the same condition {@link #failureFooter} reports, so a response that ends at a limit agrees with
+     * one that fails. The same snapshot has the warnings that explain it, from {@link DriverCompletionInfo.AtomicAccumulator#warnings()}.
      */
-    static BooleanSupplier partialSoFar(EsqlExecutionInfo executionInfo, DriverCompletionInfo.AtomicAccumulator completedWork) {
-        return () -> executionInfo.isPartial() || completedWork.partial();
+    static Supplier<StreamedQueryStats> statsSoFar(EsqlExecutionInfo executionInfo, DriverCompletionInfo.AtomicAccumulator completedWork) {
+        return () -> new StreamedQueryStats(
+            executionInfo.isPartial() || completedWork.partial(),
+            tookMillis(executionInfo),
+            List.copyOf(completedWork.warnings())
+        );
     }
 
     /**

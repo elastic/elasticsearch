@@ -34,6 +34,7 @@ import org.elasticsearch.xpack.esql.optimizer.rules.logical.InsertEmptyBucketsAf
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.LiteralsOnTheRight;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.MaterializeRelationClassAndName;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.PartiallyFoldCase;
+import org.elasticsearch.xpack.esql.optimizer.rules.logical.PostponeInjectiveConversionAboveAggregate;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.PropagateEmptyRelation;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.PropagateEquals;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.PropagateEvalFoldables;
@@ -90,6 +91,8 @@ import org.elasticsearch.xpack.esql.optimizer.rules.logical.ReplaceTrivialTypeCo
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.ReplaceTsInfoWithMetricsInfo;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.RewriteDateFunctionComparisons;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.RewriteSumOfExpressionPlusConstant;
+import org.elasticsearch.xpack.esql.optimizer.rules.logical.RewriteUngroupedMvCountValues;
+import org.elasticsearch.xpack.esql.optimizer.rules.logical.SearchExpandedChildrenByMappedName;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.SelectSlicesFromFilter;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.SetAsOptimized;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.SimplifyComparisonsArithmetics;
@@ -140,6 +143,13 @@ import java.util.List;
  */
 public class LogicalPlanOptimizer extends ParameterizedRuleExecutor<LogicalPlan, LogicalOptimizerContext> {
 
+    /** Once the filters are pushed through the renames, see {@link SearchExpandedChildrenByMappedName}. */
+    private static final Batch<LogicalPlan> SEARCH_EXPANDED_CHILDREN_BY_MAPPED_NAME = new Batch<>(
+        "Search Expanded Children By Mapped Name",
+        Limiter.ONCE,
+        new SearchExpandedChildrenByMappedName()
+    );
+
     private static final List<RuleExecutor.Batch<LogicalPlan>> RULES = List.of(
         substitutions(),
         operators(),
@@ -161,6 +171,7 @@ public class LogicalPlanOptimizer extends ParameterizedRuleExecutor<LogicalPlan,
         new Batch<>("Single Pass Time Series", Limiter.ONCE, new UseSinglePassTimeSeriesAggregate()),
         cleanup(),
         warnings(),
+        SEARCH_EXPANDED_CHILDREN_BY_MAPPED_NAME,
         // After every other rule, which treat the subquery of a JOIN as a query of its own.
         new Batch<>("Replace Subquery Joins", Limiter.ONCE, new ReplaceSubqueryJoinWithHashJoin()),
         // Last, so no other rule meets a Fetch, and the plan already has the cut and the commands the mapper splits it at.
@@ -175,6 +186,8 @@ public class LogicalPlanOptimizer extends ParameterizedRuleExecutor<LogicalPlan,
 
     private static final List<Batch<LogicalPlan>> POST_SUBSTITUTION_BATCHES = List.of(
         POST_SUBSTITUTION_FILTER_PUSHDOWN,
+        // The pushdown can carry a search through a rename again. On a search it already renamed, it changes nothing.
+        SEARCH_EXPANDED_CHILDREN_BY_MAPPED_NAME,
         new Batch<>("Set as Optimized", Limiter.ONCE, new SetAsOptimized())
     );
 
@@ -199,6 +212,24 @@ public class LogicalPlanOptimizer extends ParameterizedRuleExecutor<LogicalPlan,
         }
         optimized.setOptimized();
         return optimized;
+    }
+
+    /**
+     * Runs only {@link #substitutions()} on {@code plan}. {@code DESCRIBE} uses it to list the columns that
+     * approximation adds.
+     */
+    public static LogicalPlan substitute(LogicalPlan plan, LogicalOptimizerContext optimizerContext) {
+        var executor = new ParameterizedRuleExecutor<LogicalPlan, LogicalOptimizerContext>(optimizerContext) {
+            @Override
+            protected List<Batch<LogicalPlan>> batches() {
+                return List.of(substitutions());
+            }
+
+            LogicalPlan run(LogicalPlan input) {
+                return execute(input);
+            }
+        };
+        return executor.run(plan);
     }
 
     /**
@@ -303,6 +334,8 @@ public class LogicalPlanOptimizer extends ParameterizedRuleExecutor<LogicalPlan,
             new ReplaceAggregateNestedExpressionWithEval(false, false),
             // then extract nested aggs top-level
             new ReplaceAggregateAggExpressionWithEval(),
+            // rewrite ungrouped MV_COUNT(VALUES(x)) to two-stage STATS BY x | STATS COUNT(x)
+            new RewriteUngroupedMvCountValues(),
             // lastly replace surrogate functions
             new SubstituteSurrogateAggregations(),
             // re-executing the next two rules is a relic of when time series aggregates were translated after surrogate substitution
@@ -347,6 +380,7 @@ public class LogicalPlanOptimizer extends ParameterizedRuleExecutor<LogicalPlan,
             new ConstantFolding(),
             new ReplaceDeferredRegex(),
             new PruneRedundantAggregateGroupings(),
+            new PostponeInjectiveConversionAboveAggregate(),
             new ReplaceTsInfoWithMetricsInfo(),
             /* Then deduplicate aggregations
                We need this after the constant folding

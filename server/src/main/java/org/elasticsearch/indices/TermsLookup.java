@@ -20,7 +20,9 @@ import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentParser;
 
 import java.io.IOException;
+import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.ConcurrentHashMap;
 
 import static org.elasticsearch.xcontent.ConstructingObjectParser.constructorArg;
 
@@ -35,14 +37,22 @@ public class TermsLookup implements Writeable, ToXContentFragment {
     private String routing;
 
     public TermsLookup(String index, String id, String path) {
+        this(index, id, path, TermsQueryBuilder.NAME);
+    }
+
+    /**
+     * Creates a lookup for a query other than {@code terms}, such as {@code bitmap_terms}, which reads its input from a document
+     * in the same way. The query name is used only in validation messages; it is neither stored nor serialized.
+     */
+    public TermsLookup(String index, String id, String path, String queryName) {
         if (id == null) {
-            throw new IllegalArgumentException("[" + TermsQueryBuilder.NAME + "] query lookup element requires specifying the id.");
+            throw new IllegalArgumentException("[" + queryName + "] query lookup element requires specifying the id.");
         }
         if (path == null) {
-            throw new IllegalArgumentException("[" + TermsQueryBuilder.NAME + "] query lookup element requires specifying the path.");
+            throw new IllegalArgumentException("[" + queryName + "] query lookup element requires specifying the path.");
         }
         if (index == null) {
-            throw new IllegalArgumentException("[" + TermsQueryBuilder.NAME + "] query lookup element requires specifying the index.");
+            throw new IllegalArgumentException("[" + queryName + "] query lookup element requires specifying the index.");
         }
         this.index = index;
         this.id = id;
@@ -88,21 +98,41 @@ public class TermsLookup implements Writeable, ToXContentFragment {
         return this;
     }
 
-    private static final ConstructingObjectParser<TermsLookup, Void> PARSER = new ConstructingObjectParser<>("terms_lookup", args -> {
-        String index = (String) args[0];
-        String id = (String) args[1];
-        String path = (String) args[2];
-        return new TermsLookup(index, id, path);
-    });
-    static {
-        PARSER.declareString(constructorArg(), new ParseField("index"));
-        PARSER.declareString(constructorArg(), new ParseField("id"));
-        PARSER.declareString(constructorArg(), new ParseField("path"));
-        PARSER.declareString(TermsLookup::routing, new ParseField("routing"));
+    private static final ConstructingObjectParser<TermsLookup, Void> PARSER = createParser(TermsQueryBuilder.NAME);
+
+    /**
+     * Parsers for queries other than {@code terms}, keyed by query name. There is one per query that supports a lookup, so this
+     * stays small.
+     */
+    private static final Map<String, ConstructingObjectParser<TermsLookup, Void>> PARSERS_BY_QUERY_NAME = new ConcurrentHashMap<>();
+
+    private static ConstructingObjectParser<TermsLookup, Void> createParser(String queryName) {
+        ConstructingObjectParser<TermsLookup, Void> parser = new ConstructingObjectParser<>(queryName + "_lookup", args -> {
+            String index = (String) args[0];
+            String id = (String) args[1];
+            String path = (String) args[2];
+            return new TermsLookup(index, id, path, queryName);
+        });
+        parser.declareString(constructorArg(), new ParseField("index"));
+        parser.declareString(constructorArg(), new ParseField("id"));
+        parser.declareString(constructorArg(), new ParseField("path"));
+        parser.declareString(TermsLookup::routing, new ParseField("routing"));
+        return parser;
     }
 
     public static TermsLookup parseTermsLookup(XContentParser parser) throws IOException {
         return PARSER.parse(parser, null);
+    }
+
+    /**
+     * Parses a lookup for a query other than {@code terms}. The query name appears in parsing and validation messages in place
+     * of {@code terms}; it does not change what is parsed or serialized.
+     */
+    public static TermsLookup parseTermsLookup(XContentParser parser, String queryName) throws IOException {
+        if (TermsQueryBuilder.NAME.equals(queryName)) {
+            return parseTermsLookup(parser);
+        }
+        return PARSERS_BY_QUERY_NAME.computeIfAbsent(queryName, TermsLookup::createParser).parse(parser, null);
     }
 
     @Override

@@ -57,8 +57,9 @@ public class EsqlStreamQueryRequest extends EsqlQueryRequest {
     }
 
     /**
-     * Whether the stream keeps no pages ({@code store} {@code none}), so the rows go to the client as they are produced and the
-     * stream's own {@code max_rows} and {@code max_bytes} are the only bounds on them.
+     * Whether the query runs without an implicit {@code LIMIT}, because the rows go to the client as they are produced.
+     * A REST stream with {@code store} {@code none} is then bounded by its {@code max_rows} and {@code max_bytes}.
+     * An internal stream is bounded only by the {@code LIMIT} of the query and by the demand and cancellation of its listener.
      */
     @Override
     public boolean unlimitedResults() {

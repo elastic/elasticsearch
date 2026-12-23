@@ -122,7 +122,13 @@ public abstract class GenerativeRestTest extends ESRestTestCase implements Query
         GenerativeFeature.UNMAPPED_FIELDS_LOAD_ALL,
         Sets.union(
             UNMAPPED_FIELDS_LOAD_ERRORS,
-            Set.of("only supports the FROM, .* and subquery commands; \\[[^\\]]+\\] is not supported yet")
+            Set.of(
+                "only supports the FROM, .* and subquery commands; \\[[^\\]]+\\] is not supported yet",
+                // A wildcard DROP that matches the name "_unmapped_fields" (for example "*elds") keeps the column in the output, as
+                // DropGenerator expects, but hides that name from later commands, as it hides any unmapped name that it matches. The
+                // generator picks the column from the output, so a later command that names it fails with an unknown column.
+                "Unknown column \\[_unmapped_fields\\]"
+            )
         ),
         GenerativeFeature.PARQUET_DATASET,
         Set.of(
@@ -196,7 +202,7 @@ public abstract class GenerativeRestTest extends ESRestTestCase implements Query
         "(?:(?:\\[(?:KQL|QSTR|MATCH|MATCH_PHRASE|KNN)] function)|(?:\\[:\\] operator)) cannot be used after DEDUP",
         // Full-text functions mixed with lookup-side fields via OR cannot be pushed before LOOKUP JOIN _coordinator:
         "cannot be used in a WHERE clause that references both data-side and lookup-side fields after LOOKUP JOIN _coordinator:",
-        "sub-plan execution results too large",  // INLINE STATS limitations
+        "The intermediate results for \\[.*\\] do not fit in memory",
         // this comes from mapping-all-types.json and it gets occasionally picked up by full text functions
         "Inference endpoint not found \\[foo_inference_id\\]",
         // full-text functions are not allowed to match on fields that come from lookup indices
@@ -287,8 +293,9 @@ public abstract class GenerativeRestTest extends ESRestTestCase implements Query
         // Queries can time out in the test cluster (e.g. ip_location on non-IP values, wide
         // inline-stats schemas, CHANGE_POINT + LOOKUP JOIN). The timeout itself is a test
         // infrastructure limit; the query was valid ES|QL.
+        // The client formats the timeout with the default locale, so its digits and grouping separators vary.
         // https://github.com/elastic/elasticsearch/issues/158881
-        "\\d[\\d ,]*milliseconds timeout on connection.*"
+        "milliseconds timeout on connection"
     );
 
     /**
@@ -1871,7 +1878,7 @@ public abstract class GenerativeRestTest extends ESRestTestCase implements Query
     /**
      * Large datasets that the random queries shouldn't use, because they make the queries slow.
      */
-    private static final Set<String> EXCLUDED_DATASETS = Set.of("many_numbers", "many_series");
+    private static final Set<String> EXCLUDED_DATASETS = Set.of("few_series", "many_numbers", "many_series");
 
     protected List<String> availableIndices() throws IOException {
         List<String> indices = new ArrayList<>(

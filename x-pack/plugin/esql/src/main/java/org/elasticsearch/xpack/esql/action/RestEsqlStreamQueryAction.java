@@ -215,12 +215,16 @@ public class RestEsqlStreamQueryAction extends BaseRestHandler {
 
     private TimeValue resolveKeepAlive(@Nullable TimeValue requested) {
         TimeValue resolved = requested != null ? requested : defaultKeepAlive;
-        if (maxKeepAlive.millis() >= 0 && resolved.millis() > maxKeepAlive.millis()) {
+        checkMaxKeepAlive(resolved, maxKeepAlive);
+        return resolved;
+    }
+
+    public static void checkMaxKeepAlive(TimeValue keepAlive, TimeValue maxKeepAlive) {
+        if (maxKeepAlive.millis() >= 0 && keepAlive.millis() > maxKeepAlive.millis()) {
             throw new IllegalArgumentException(
-                "Keep alive for request (" + resolved + ") is too large. It must be less than or equal to (" + maxKeepAlive + ")."
+                "Keep alive for request (" + keepAlive + ") is too large. It must be less than or equal to (" + maxKeepAlive + ")."
             );
         }
-        return resolved;
     }
 
     static RestChannelConsumer streamingChannelConsumer(

@@ -12,10 +12,11 @@ import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.esql.SerializationTestUtils;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.DatasetFieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.DatasetNestedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 
@@ -92,7 +93,16 @@ public class NestedExpandSerializationTests extends AbstractLogicalPlanSerializa
 
     private static DatasetNestedExpand datasetExpand(LogicalPlan child) {
         DatasetField field = DatasetField.list("answers", true, DatasetField.struct("e", true, Map.of()));
-        DatasetFieldAttribute column = new DatasetFieldAttribute(Source.EMPTY, null, "answers", field, Nullability.TRUE, null, false);
+        DatasetNestedAttribute column = new DatasetNestedAttribute(
+            Source.EMPTY,
+            null,
+            "answers",
+            field,
+            "answers",
+            Nullability.TRUE,
+            null,
+            false
+        );
         return new DatasetNestedExpand(Source.EMPTY, child, column, List.of(), List.of());
     }
 
@@ -110,7 +120,7 @@ public class NestedExpandSerializationTests extends AbstractLogicalPlanSerializa
     public static NestedExpand analyzedExpand(String query) {
         assumeTrue("NESTED_EXPAND needs the nested feature flag", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
         List<NestedExpand> found = new ArrayList<>();
-        nestedAnalyzer(NestedExpand.VERSION).query(query).forEachDown(NestedExpand.class, found::add);
+        nestedAnalyzer(DataType.DataTypesTransportVersions.ESQL_NESTED_DATA_TYPE).query(query).forEachDown(NestedExpand.class, found::add);
         return found.getFirst();
     }
 

@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.datasource.parquet;
 
+import org.apache.lucene.document.InetAddressPoint;
 import org.apache.lucene.util.BytesRef;
 import org.apache.parquet.ParquetReadOptions;
 import org.apache.parquet.bytes.ByteBufferInputStream;
@@ -63,14 +64,18 @@ import org.elasticsearch.compute.data.Utf8Sanitizer;
 import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
+import org.elasticsearch.core.Releasables;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasource.parquet.ParquetBloomProbe.ProbeResult;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceSettings;
 import org.elasticsearch.xpack.esql.datasources.FormatNameResolver;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.SplitStats;
+import org.elasticsearch.xpack.esql.datasources.StorageRetryCancellation;
+import org.elasticsearch.xpack.esql.datasources.cache.ExternalByteCache;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalSourceCacheSettings;
 import org.elasticsearch.xpack.esql.datasources.cache.FooterByteCache;
 import org.elasticsearch.xpack.esql.datasources.cache.ParsedFooterCache;
@@ -90,6 +95,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.DirectReadBuffer;
 import org.elasticsearch.xpack.esql.datasources.spi.DynamicThreshold;
 import org.elasticsearch.xpack.esql.datasources.spi.DynamicThresholdAware;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
+import org.elasticsearch.xpack.esql.datasources.spi.ExpansionRequest;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalClientException;
 import org.elasticsearch.xpack.esql.datasources.spi.FilterPushdownSupport;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
@@ -124,6 +130,7 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.NavigableMap;
@@ -229,6 +236,9 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
     private final Map<String, String> declaredDateFormats;
     /** Physical names of declared-type columns (licensed to narrow toward their target); see {@link #withDeclaredTypeColumns}. */
     private final Set<String> declaredTypeColumns;
+    /** The list to expand, {@code null} for none; see {@link #withExpansion}. */
+    @Nullable
+    private final ExpansionRequest expansion;
     // Shared across all iterators created by this reader: holds lazy decompressor instances and
     // pays the per-codec init cost once. The factory is stateless across files/row groups.
     private final PlainCompressionCodecFactory codecFactory = new PlainCompressionCodecFactory();
@@ -243,6 +253,16 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
      * footer exceeds this window a second exact-range read is issued.
      */
     static final int FOOTER_TAIL_PREFETCH_BYTES = 64 * 1024;
+
+    /**
+     * Maximum object length for which {@link #readFooterFromStorage} issues a single whole-file
+     * {@code [0, length)} read instead of a {@link #FOOTER_TAIL_PREFETCH_BYTES} tail read. Files up
+     * to this size avoid a second GET when a small file carries a wide footer, while bounding any
+     * unused prefix below one {@code readTailDirect} chunk and the G1 humongous-object threshold.
+     * Deliberately wider than {@link #loadFooterAsync}'s {@link #FOOTER_TAIL_PREFETCH_BYTES} tail
+     * prefetch; larger files always read the 64 KiB tail first.
+     */
+    static final int SYNC_WHOLE_FILE_FOOTER_MAX_BYTES = 256 * 1024;
 
     /** The 4-byte magic that both opens and closes a (non-encrypted) Parquet file. */
     private static final byte[] PARQUET_MAGIC = { 'P', 'A', 'R', '1' };
@@ -300,6 +320,12 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         footerBytes.invalidateAll();
     }
 
+    /** Clears parsed footer and split caches while retaining {@link FooterByteCache}. Test isolation only. */
+    void clearParsedFootersForTests() {
+        parsedFooters.invalidateAll();
+        splitRanges.invalidateAll();
+    }
+
     /** Peeks a cached parsed footer. Test assertions only. */
     ParquetMetadata parsedFooterForTests(FooterByteCache.Key key) {
         ParsedParquetFooter footer = parsedFooters.get(key);
@@ -319,6 +345,18 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
     /** The footer byte cache shared by this reader and all readers derived from it. Test assertions only. */
     FooterByteCache footerByteCacheForTests() {
         return footerBytes;
+    }
+
+    @Override
+    public double maxCacheFillRatio() {
+        double max = fillRatio(footerBytes.weightBytes(), footerBytes.maxWeightBytes());
+        max = Math.max(max, fillRatio(parsedFooters.weightBytes(), parsedFooters.maxWeightBytes()));
+        max = Math.max(max, fillRatio(splitRanges.weightBytes(), splitRanges.maxWeightBytes()));
+        return max;
+    }
+
+    private static double fillRatio(long weightBytes, long maxWeightBytes) {
+        return maxWeightBytes > 0L ? (double) weightBytes / maxWeightBytes : 0.0;
     }
 
     /**
@@ -465,40 +503,23 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
      * rather than throwing. The returned descriptor carries {@code maxRepetitionLevel} so callers
      * can route flat vs list paths off of it.
      * <p>
-     * {@code columnName} may be a dotted struct-leaf path (e.g. {@code "event.action"}) — the
-     * same resolution rule as {@link #resolveFieldType} applies: literal top-level match wins
-     * over dotted-path traversal.
+     * {@code columnName} may be a dotted struct-leaf path (e.g. {@code "event.action"}), resolved
+     * like the projection does it ({@link ExpansionPlan#findColumn}), so both bind the same leaf.
      * <p>
      * Package-private because {@link ParquetColumnExtractor} is the only collaborator and we
      * deliberately keep this primitive-type mapping single-sourced — duplicating it in the
      * extractor risks subtle type drift the next time a logical type is added.
      */
     static ColumnInfo resolveColumnInfo(MessageType schema, String columnName) {
-        Type field = resolveFieldType(schema, columnName);
-        if (field == null) {
+        String[] fieldPath = ExpansionPlan.findColumn(schema, columnName);
+        if (fieldPath == null) {
             return null;
         }
-        DataType esqlType = convertParquetTypeToEsql(field);
+        DataType esqlType = convertParquetTypeToEsql(schema.getType(fieldPath));
         if (esqlType == DataType.UNSUPPORTED || esqlType == DataType.NULL) {
             return null;
         }
-        // For top-level columns (flat scalars, literal-dot names, LIST<primitive>) match the
-        // descriptor by first path segment. For dotted struct-leaf columns (e.g. "event.action")
-        // the first segment is the struct name, not the full dotted attribute name, so match by
-        // the full joined path instead.
-        boolean isTopLevel = schema.containsField(columnName);
-        ColumnDescriptor descriptor = null;
-        for (ColumnDescriptor desc : schema.getColumns()) {
-            String[] path = desc.getPath();
-            // Non-top-level names are matched against the flattener's logical leaf name (which stops
-            // at an enclosing LIST/MAP/VARIANT group) rather than the raw descriptor path, so a
-            // struct-nested list leaf (answers.text -> answers.text.list.element) resolves instead of
-            // returning null.
-            if (isTopLevel ? (path.length > 0 && path[0].equals(columnName)) : logicalLeafName(schema, path).equals(columnName)) {
-                descriptor = desc;
-                break;
-            }
-        }
+        ColumnDescriptor descriptor = firstLeaf(schema, fieldPath);
         if (descriptor == null) {
             return null;
         }
@@ -527,6 +548,20 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
      * share one node cap.
      */
     public ParquetFormatReader(Settings settings, BlockFactory blockFactory, @Nullable NodeByteBudget nodeByteBudget) {
+        this(settings, blockFactory, nodeByteBudget, null);
+    }
+
+    /**
+     * Production root with an optional {@link ExternalByteCache} (e.g., an SSD/disk cache); when
+     * non-null, {@link FooterByteCache} delegates raw footer bytes directly and admits zero bytes
+     * into JVM heap while {@link ParsedFooterCache} stays active.
+     */
+    public ParquetFormatReader(
+        Settings settings,
+        BlockFactory blockFactory,
+        @Nullable NodeByteBudget nodeByteBudget,
+        @Nullable ExternalByteCache externalByteCache
+    ) {
         this(
             blockFactory,
             FilterCompat.NOOP,
@@ -537,9 +572,10 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             null,
             Map.of(),
             Set.of(),
-            FooterByteCache.fromSettings(settings),
+            null,
+            FooterByteCache.fromSettings(settings, externalByteCache),
             ParsedFooterCache.fromSettings(settings, ParquetFormatReader::estimateParsedFooterWeightBytes),
-            ParsedFooterCache.fromSettings(settings, ParquetFormatReader::estimateSplitRangeWeightBytes),
+            ParsedFooterCache.fromSettingsWithoutInsertionTracking(settings, ParquetFormatReader::estimateSplitRangeWeightBytes),
             nodeByteBudget == null ? ParquetIoWatermark.forHeap() : new ParquetIoWatermark(nodeByteBudget),
             PoolingHeapByteBufferAllocator.forHeap(),
             MAX_FOOTER_READ_BYTES,
@@ -553,7 +589,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         this(Settings.EMPTY, blockFactory);
     }
 
-    // Test oracle: false selects the baseline iterator. Production uses the public ctor (always optimized).
+    // Test oracle: false selects the baseline iterator. Production uses the public ctor (optimized, see sharedReadPath).
     ParquetFormatReader(BlockFactory blockFactory, boolean optimizedReader) {
         this(
             blockFactory,
@@ -565,9 +601,10 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             null,
             Map.of(),
             Set.of(),
+            null,
             FooterByteCache.fromSettings(Settings.EMPTY),
             ParsedFooterCache.fromSettings(Settings.EMPTY, ParquetFormatReader::estimateParsedFooterWeightBytes),
-            ParsedFooterCache.fromSettings(Settings.EMPTY, ParquetFormatReader::estimateSplitRangeWeightBytes),
+            ParsedFooterCache.fromSettingsWithoutInsertionTracking(Settings.EMPTY, ParquetFormatReader::estimateSplitRangeWeightBytes),
             ParquetIoWatermark.forHeap(),
             PoolingHeapByteBufferAllocator.forHeap(),
             MAX_FOOTER_READ_BYTES,
@@ -591,9 +628,10 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             null,
             Map.of(),
             Set.of(),
+            null,
             FooterByteCache.fromSettings(Settings.EMPTY),
             ParsedFooterCache.fromSettings(Settings.EMPTY, ParquetFormatReader::estimateParsedFooterWeightBytes),
-            ParsedFooterCache.fromSettings(Settings.EMPTY, ParquetFormatReader::estimateSplitRangeWeightBytes),
+            ParsedFooterCache.fromSettingsWithoutInsertionTracking(Settings.EMPTY, ParquetFormatReader::estimateSplitRangeWeightBytes),
             ParquetIoWatermark.forHeap(),
             PoolingHeapByteBufferAllocator.forHeap(),
             maxFooterReadBytes,
@@ -616,6 +654,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         DynamicThreshold dynamicThreshold,
         Map<String, String> declaredDateFormats,
         Set<String> declaredTypeColumns,
+        @Nullable ExpansionRequest expansion,
         FooterByteCache footerBytes,
         ParsedFooterCache<ParsedParquetFooter> parsedFooters,
         ParsedFooterCache<CachedSplitRanges> splitRanges,
@@ -635,6 +674,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             dynamicThreshold,
             declaredDateFormats,
             declaredTypeColumns,
+            expansion,
             footerBytes,
             parsedFooters,
             splitRanges,
@@ -657,6 +697,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         DynamicThreshold dynamicThreshold,
         Map<String, String> declaredDateFormats,
         Set<String> declaredTypeColumns,
+        @Nullable ExpansionRequest expansion,
         FooterByteCache footerBytes,
         ParsedFooterCache<ParsedParquetFooter> parsedFooters,
         ParsedFooterCache<CachedSplitRanges> splitRanges,
@@ -677,6 +718,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         this.dynamicThreshold = dynamicThreshold;
         this.declaredDateFormats = declaredDateFormats;
         this.declaredTypeColumns = declaredTypeColumns;
+        this.expansion = expansion;
         this.footerBytes = footerBytes;
         this.parsedFooters = parsedFooters;
         this.splitRanges = splitRanges;
@@ -743,6 +785,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             dynamicThreshold,
             declaredDateFormats,
             declaredTypeColumns,
+            expansion,
             footerBytes,
             parsedFooters,
             splitRanges,
@@ -775,6 +818,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             dynamicThreshold,
             declaredDateFormats,
             declaredTypeColumns,
+            expansion,
             footerBytes,
             parsedFooters,
             splitRanges,
@@ -804,6 +848,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             dynamicThreshold,
             declaredDateFormats,
             declaredTypeColumns,
+            expansion,
             footerBytes,
             parsedFooters,
             splitRanges,
@@ -832,6 +877,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             dynamicThreshold,
             declaredDateFormats,
             declaredTypeColumns,
+            expansion,
             footerBytes,
             parsedFooters,
             splitRanges,
@@ -859,6 +905,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 dynamicThreshold,
                 declaredDateFormats,
                 declaredTypeColumns,
+                expansion,
                 footerBytes,
                 parsedFooters,
                 splitRanges,
@@ -880,6 +927,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 dynamicThreshold,
                 declaredDateFormats,
                 declaredTypeColumns,
+                expansion,
                 footerBytes,
                 parsedFooters,
                 splitRanges,
@@ -901,6 +949,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 dynamicThreshold,
                 declaredDateFormats,
                 declaredTypeColumns,
+                expansion,
                 footerBytes,
                 parsedFooters,
                 splitRanges,
@@ -933,6 +982,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             dynamicThreshold,
             declaredDateFormats,
             declaredTypeColumns,
+            expansion,
             footerBytes,
             parsedFooters,
             splitRanges,
@@ -956,6 +1006,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             threshold,
             declaredDateFormats,
             declaredTypeColumns,
+            expansion,
             footerBytes,
             parsedFooters,
             splitRanges,
@@ -989,6 +1040,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             dynamicThreshold,
             Map.copyOf(physicalNameToPattern),
             declaredTypeColumns,
+            expansion,
             footerBytes,
             parsedFooters,
             splitRanges,
@@ -1023,6 +1075,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             dynamicThreshold,
             declaredDateFormats,
             Set.copyOf(physicalDeclaredColumns),
+            expansion,
             footerBytes,
             parsedFooters,
             splitRanges,
@@ -1032,6 +1085,52 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             schemaMaxFields,
             externalIoThreads
         );
+    }
+
+    /**
+     * Only the optimized iterator expands; a read that would use the baseline one is refused. So is a read with a pushed
+     * filter or a sort's threshold on the list or a name below it, and one whose projection names the list or a field of its
+     * element that is not among the children to read.
+     */
+    @Override
+    public ParquetFormatReader withExpansion(List<DatasetField> columns) {
+        if (columns.isEmpty() && expansion == null) {
+            return this;
+        }
+        if (columns.size() > 1) {
+            List<String> names = columns.stream().map(DatasetField::name).toList();
+            throw new IllegalArgumentException("cannot expand [" + String.join(", ", names) + "]: only one column can be expanded");
+        }
+        return new ParquetFormatReader(
+            blockFactory,
+            pushedFilter,
+            pushedExpressions,
+            pruningExpressions,
+            forceBaselinePath,
+            optimizedReader,
+            dynamicThreshold,
+            declaredDateFormats,
+            declaredTypeColumns,
+            columns.isEmpty() ? null : ExpansionRequest.of(columns.getFirst()),
+            footerBytes,
+            parsedFooters,
+            splitRanges,
+            ioWatermark,
+            heapBufferPool,
+            maxFooterReadBytes,
+            schemaMaxFields,
+            externalIoThreads
+        );
+    }
+
+    /** Whether {@code column} is the expanded list or one of its children, which only an expanding read can produce. */
+    boolean isExpanded(String column) {
+        return expansion != null && expansion.produces(column);
+    }
+
+    /** Whether {@code column} is the expanded list or a name below it, which nothing but the expanding read can answer for. */
+    boolean isInExpandedList(String column) {
+        return expansion != null && expansion.covers(column);
     }
 
     @Override
@@ -1050,6 +1149,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             dynamicThreshold,
             declaredDateFormats,
             declaredTypeColumns,
+            expansion,
             footerBytes,
             parsedFooters,
             splitRanges,
@@ -1076,6 +1176,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             dynamicThreshold,
             declaredDateFormats,
             declaredTypeColumns,
+            expansion,
             footerBytes,
             parsedFooters,
             splitRanges,
@@ -1106,6 +1207,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             dynamicThreshold,
             declaredDateFormats,
             declaredTypeColumns,
+            expansion,
             footerBytes,
             parsedFooters,
             splitRanges,
@@ -1127,25 +1229,16 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
     }
 
     /**
-     * Parquet cannot drop rows once a filter is pushed into it. This restates the SPI default rather than
-     * relying on it: Parquet is the concrete reason the default is the conservative one, so the reasoning
-     * belongs where the decode paths it names live.
-     * <p>
-     * A pushed {@link ParquetPushedExpressions} turns on late materialization in
-     * {@link OptimizedParquetColumnIterator}, whose {@code nextWithLateMaterialization} /
-     * {@code nextTwoPhaseBatch} paths emit their pages without going through
-     * {@code ColumnarRowDropHelper#filterBlocks} — a coercion failure there would null the cell and keep
-     * the row. Only the {@code nextStandard} path drops. Returning {@code false} makes the planner keep
-     * the predicate in a {@code FilterExec} above the source for {@code skip_row} reads that declare
-     * column types, which routes every batch through {@code nextStandard}.
-     * <p>
-     * Lifting this restriction means teaching both filtered paths to translate their post-predicate
-     * positions back into batch coordinates before reporting them to the helper (see the "Coordinate
-     * spaces" note on {@code ColumnarRowDropHelper}).
+     * Parquet drops rows under a pushed filter. A pushed {@link ParquetPushedExpressions} turns on late
+     * materialization in {@link OptimizedParquetColumnIterator}, whose paths emit pages without going through
+     * {@code ColumnarRowDropHelper#filterBlocks}. Instead, under {@code skip_row} every column whose read can
+     * report a failed row is decoded in phase 1, over the whole batch, and the failed rows are cleared from the
+     * survivor mask before anything is compacted (see {@code OptimizedParquetColumnIterator#classifyPredicateColumns}).
+     * The baseline iterator drops rows on its own record-filter path.
      */
     @Override
     public boolean dropsRowsUnderPushedFilter() {
-        return false;
+        return true;
     }
 
     /**
@@ -1185,7 +1278,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         if (counters == null) {
             return;
         }
-        Set<String> predicateNames = pushedExpressions != null ? pushedExpressions.predicateColumnNames() : Set.of();
+        Set<String> predicateNames = pushedExpressions != null ? pushedExpressions.lateMaterializationColumnNames() : Set.of();
         boolean lateActive = useOptimized && pushedExpressions != null;
         for (DatasetField attr : projectedAttributes) {
             if (attr.dataType() == DataType.NULL || attr.dataType() == DataType.UNSUPPORTED) {
@@ -1405,7 +1498,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 decryptor.setFileCryptoMetaData(crypto.getEncryption_algorithm(), true, crypto.getKey_metadata());
                 metadata = converter.readParquetMetadata(in, options.getMetadataFilter(), decryptor, true, 0);
             }
-            return new ParsedParquetFooter(metadata, converter.exactness());
+            return new ParsedParquetFooter(metadata, converter.exactness(), footerStart);
         } finally {
             if (allocatedFooterBuffer != null) {
                 options.getAllocator().release(allocatedFooterBuffer);
@@ -1420,13 +1513,13 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
      * range, which would make getFooter() unusable for other splits.
      *
      * <p>Consults {@link #footerBytes} first (when {@code adapter} has a key covering the whole file);
-     * on a miss, reads {@code [0, length)} directly when the file fits in {@code adapter}'s window
-     * ({@link ParquetStorageObjectAdapter#fitsInWindow()}, storing it in {@link #footerBytes} only
-     * when {@code length <= FOOTER_TAIL_PREFETCH_BYTES}, matching {@code wholeFileIsFooter}), or
-     * otherwise reads {@link #FOOTER_TAIL_PREFETCH_BYTES} from EOF (with a second exact read only
-     * when {@code footer + 8 > tail}) and stores the read bytes (or the exact {@code footer + 8}
-     * slice when the tail exceeds {@link FooterByteCache#maxEntryBytes()} and the exact footer fits)
-     * via {@link FooterByteCache#put}. Direct reads allocate through
+     * on a miss, reads {@code [0, length)} directly when {@code length <= SYNC_WHOLE_FILE_FOOTER_MAX_BYTES}
+     * (storing the whole file in {@link #footerBytes} when {@code length <= FOOTER_TAIL_PREFETCH_BYTES},
+     * matching {@code wholeFileIsFooter}, or only the exact trailing {@code footer + 8} slice when
+     * {@code length > FOOTER_TAIL_PREFETCH_BYTES}), or otherwise reads {@link #FOOTER_TAIL_PREFETCH_BYTES}
+     * from EOF (with a second exact read only when {@code footer + 8 > tail}) and stores the read
+     * bytes (or the exact {@code footer + 8} slice when the tail exceeds {@link FooterByteCache#maxEntryBytes()}
+     * and the exact footer fits) via {@link FooterByteCache#put}. Direct reads allocate through
      * {@link ParquetIoWatermark#bufferFactory} so both the request breaker (with G1 region rounding)
      * and the node-wide {@link #ioWatermark} hold and release the buffer across read and parse. A
      * parsed hit reads nothing either way, so it never renews the byte entry; for a small object
@@ -1442,8 +1535,8 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
 
         byte[] cached = cacheable ? footerBytes.get(cacheKey) : null;
         boolean fromCache = cached != null && cached.length >= PARQUET_TRAILER_BYTES;
-        boolean fitsInWindow = adapter.fitsInWindow();
-        int tailLen = fitsInWindow ? (int) length : (int) Math.min(FOOTER_TAIL_PREFETCH_BYTES, length);
+        boolean wholeFileRead = length <= SYNC_WHOLE_FILE_FOOTER_MAX_BYTES;
+        int tailLen = wholeFileRead ? (int) length : (int) Math.min(FOOTER_TAIL_PREFETCH_BYTES, length);
 
         final long footerRegion;
         try (DirectReadBuffer tailBuffer = fromCache ? null : readTailDirect(object, length - tailLen, tailLen)) {
@@ -1458,8 +1551,9 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             }
             if (footerRegion <= availableTail.length) {
                 ParsedParquetFooter parsed = parseFooterForSync(object, length, availableTail);
-                if (cacheable && fromCache == false && (fitsInWindow == false || length <= FOOTER_TAIL_PREFETCH_BYTES)) {
-                    putFooterBytes(cacheKey, availableTail, (int) footerRegion);
+                if (cacheable && fromCache == false) {
+                    boolean exactSliceOnly = wholeFileRead && length > FOOTER_TAIL_PREFETCH_BYTES;
+                    putFooterBytes(cacheKey, availableTail, (int) footerRegion, exactSliceOnly);
                 }
                 return parsed;
             }
@@ -1467,9 +1561,9 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         return readExactAndParseFooter(object, length, cacheKey, cacheable, (int) footerRegion);
     }
 
-    private void putFooterBytes(FooterByteCache.Key cacheKey, byte[] availableTail, int exactLen) {
+    private void putFooterBytes(FooterByteCache.Key cacheKey, byte[] availableTail, int exactLen, boolean exactSliceOnly) {
         long maxEntry = footerBytes.maxEntryBytes();
-        if (availableTail.length <= maxEntry) {
+        if (exactSliceOnly == false && availableTail.length <= maxEntry) {
             footerBytes.put(cacheKey, availableTail);
         } else if (exactLen <= maxEntry) {
             footerBytes.put(cacheKey, Arrays.copyOfRange(availableTail, availableTail.length - exactLen, availableTail.length));
@@ -1678,7 +1772,9 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         validateFooterIntegrity(parquetSchema, footer.getBlocks());
         List<DatasetField> schema = convertParquetSchemaToAttributes(parquetSchema);
         SourceStatistics statistics = extractStatistics(footer.getBlocks(), schema, parquetSchema, parsed.exactness());
-        return new SimpleSourceMetadata(schema, formatName(), object.path().toString(), statistics, null);
+        Set<String> multivaluedColumns = collectMultivaluedColumns(parquetSchema, schema);
+        Map<String, Object> sourceMetadata = SourceStatisticsSerializer.stampMultivaluedColumns(Map.of(), multivaluedColumns);
+        return new SimpleSourceMetadata(schema, formatName(), object.path().toString(), statistics, null, sourceMetadata, null);
     }
 
     /**
@@ -1746,12 +1842,14 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         }
 
         parsedFooters.getOrLoadAsync(cacheKey, executor, flight -> {
-            byte[] cached = footerBytes.get(cacheKey);
+            // The byte cache can wait for another reader's in-flight load, even when overwriting an entry.
+            FooterByteCache.Key byteCacheKey = StorageRetryCancellation.isSpeculativeRead() ? null : cacheKey;
+            byte[] cached = byteCacheKey == null ? null : footerBytes.get(byteCacheKey);
             if (cached != null) {
                 completeFromAvailableTail(object, length, cacheKey, cached, TailSource.FOOTER_CACHE, executor, flight);
                 return;
             }
-            prefetchAndParseFooterAsync(object, length, cacheKey, executor, flight);
+            prefetchAndParseFooterAsync(object, length, byteCacheKey, executor, flight);
         }, listener);
     }
 
@@ -1783,10 +1881,13 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 }
                 transferred = true;
                 completeFromAvailableTail(object, length, cacheKey, tail, executor, listener);
-            } catch (Exception e) {
+            } catch (Throwable t) {
                 tail.close();
                 transferred = true;
-                listener.onFailure(e);
+                listener.onFailure(asExceptionFailure(t));
+                if (t instanceof Error err) {
+                    throw err;
+                }
             } finally {
                 if (transferred == false) {
                     tail.close();
@@ -1870,10 +1971,13 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             transferred = true;
             tail.close();
             readExactFooterAndParse(object, length, cacheKey, (int) footerRegion, executor, listener);
-        } catch (Exception e) {
+        } catch (Throwable t) {
             tail.close();
             transferred = true;
-            listener.onFailure(e);
+            listener.onFailure(asExceptionFailure(t));
+            if (t instanceof Error err) {
+                throw err;
+            }
         } finally {
             if (transferred == false) {
                 tail.close();
@@ -1936,10 +2040,13 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                     executor,
                     parsed
                 );
-            } catch (Exception e) {
+            } catch (Throwable t) {
                 footerBuf.close();
                 transferred = true;
-                parsed.onFailure(e);
+                parsed.onFailure(asExceptionFailure(t));
+                if (t instanceof Error err) {
+                    throw err;
+                }
             } finally {
                 if (transferred == false) {
                     footerBuf.close();
@@ -2026,6 +2133,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         ActionListener<ParsedParquetFooter> listener
     ) {
         ActionListener<ParsedParquetFooter> released = ActionListener.releaseBefore(release, listener);
+        AtomicBoolean delivered = new AtomicBoolean();
         try {
             executor.execute(() -> {
                 try {
@@ -2033,14 +2141,29 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                     if (tailSource == TailSource.STORAGE_READ && cacheKey != null) {
                         footerBytes.put(cacheKey, tailBytes);
                     }
+                    delivered.set(true);
                     released.onResponse(footer);
-                } catch (Exception e) {
-                    released.onFailure(e);
+                } catch (Throwable t) {
+                    if (delivered.compareAndSet(false, true)) {
+                        released.onFailure(asExceptionFailure(t));
+                    }
+                    if (t instanceof Error err) {
+                        throw err;
+                    }
                 }
             });
-        } catch (Exception e) {
-            released.onFailure(e);
+        } catch (Throwable t) {
+            if (delivered.compareAndSet(false, true)) {
+                released.onFailure(asExceptionFailure(t));
+            }
+            if (t instanceof Error err) {
+                throw err;
+            }
         }
+    }
+
+    private static Exception asExceptionFailure(Throwable t) {
+        return t instanceof Exception e ? e : new ElasticsearchException("parquet footer parse failed", t);
     }
 
     /**
@@ -2366,6 +2489,9 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                     // stats are never consumed, so skip those leaves entirely. See isMapOrVariantDescendedLeaf.
                     continue;
                 }
+                if (isShadowedLeaf(parquetSchema, path)) {
+                    continue;
+                }
                 if (desc != null && desc.getMaxRepetitionLevel() > 0 && isTopLevelListLeaf(parquetSchema, path)) {
                     // Top-level list column: its leaf null_count/min/max are element-level and don't
                     // answer row-level COUNT / IS NOT NULL. Publish only a size marker under the attribute
@@ -2417,15 +2543,21 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                         poisonedBounds.add(colName);
                         continue;
                     }
-                    Object minVal = normalizeStatValue(stats.genericGetMin(), pt);
-                    Object maxVal = normalizeStatValue(stats.genericGetMax(), pt);
+                    Object rawMin = stats.genericGetMin();
+                    Object rawMax = stats.genericGetMax();
+                    Object minVal = normalizeStatValue(rawMin, pt);
+                    Object maxVal = normalizeStatValue(rawMax, pt);
                     if (minVal == null || maxVal == null) {
                         poisonedTemporalStats.add(colName);
                     } else {
-                        // An inexact bound is a prefix (or an incremented prefix), not a value in the column.
-                        // Do not merge it: the true extremum may be more extreme, and the truncated bytes are
-                        // not a MIN/MAX answer.
-                        if (exactness.minInexact(rowGroupIndex, physicalColumn) || isUnservableMinBound(minVal, maxVal, pt)) {
+                        // An inexact bound, or a UTF-8 bound whose raw [min, max] range cannot prove
+                        // the endpoint survives Utf8Sanitizer.sanitize unchanged as the decoded extremum,
+                        // must not be merged (or a sibling row group could discard U+FFFD).
+                        // Row-group and page-index pruning read raw Statistics directly via
+                        // Utf8Sanitizer.isSafeForRawStatsPruning.
+                        if (exactness.minInexact(rowGroupIndex, physicalColumn)
+                            || isUnservableUtf8MinBound(rawMin, rawMax, minVal, maxVal, pt)
+                            || isUnservableMinBound(minVal, maxVal, pt)) {
                             poisonedMinBounds.add(colName);
                         } else {
                             mins.merge(colName, new Comparable[] { (Comparable) minVal }, (a, b) -> {
@@ -2437,7 +2569,9 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                                 return a;
                             });
                         }
-                        if (exactness.maxInexact(rowGroupIndex, physicalColumn) || isUnservableMaxBound(minVal, maxVal, pt)) {
+                        if (exactness.maxInexact(rowGroupIndex, physicalColumn)
+                            || isUnservableUtf8MaxBound(rawMin, rawMax, minVal, maxVal, pt)
+                            || isUnservableMaxBound(minVal, maxVal, pt)) {
                             poisonedMaxBounds.add(colName);
                         } else {
                             maxs.merge(colName, new Comparable[] { (Comparable) maxVal }, (a, b) -> {
@@ -2640,6 +2774,14 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 boundPhysicalPaths.put(name, ci.descriptor().getPath());
             }
         }
+        if (expansion != null) {
+            // A condition on a name below the list must not bind to a top-level column of the same dotted name, read or not.
+            for (String name : pruningExpressions.referencedColumnNames()) {
+                if (expansion.covers(name)) {
+                    boundPhysicalPaths.put(name, null);
+                }
+            }
+        }
         // Mirror validatePlannerTypesAgainstFile: any column whose file type is neither widening-compatible
         // with the planner's type nor a declared supported coercion will be null-filled (or dropped/failed
         // by validation), so footer pruning on its physical stats (e.g. IS NULL) must be declined.
@@ -2685,7 +2827,8 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             ioWatermark
         );
         long footerStartNanos = System.nanoTime();
-        ParquetFileReader reader = openParquetFileCached(object, parquetInputFile, readOptionsBuilder().build(), counters);
+        ParsedParquetFooter parsedFooter = loadFooter(object, parquetInputFile, counters);
+        ParquetFileReader reader = openParquetFile(object, parquetInputFile, readOptionsBuilder().build(), parsedFooter.metadata());
         if (counters != null) {
             counters.addFooterRead(System.nanoTime() - footerStartNanos, sizeOrZero(object), reader.getFooter().getBlocks().size());
         }
@@ -2701,7 +2844,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             // extractor scopes itself to the same set of row groups. {@link #readRange} below
             // threads the unranged footer separately so the extractor can address rows in the
             // file's full address space even on a range-restricted scan.
-            reader.getFooter(),
+            parsedFooter,
             // Full-file reads need no per-block file-global offset override — the iterator's
             // own row-group ordering already matches the file footer.
             null,
@@ -2715,7 +2858,8 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
 
     @Override
     public AggregatePushdownSupport aggregatePushdownSupport() {
-        return new ParquetAggregatePushdownSupport();
+        // The footer counts the rows of the file, and not the rows after expanding.
+        return expansion == null ? new ParquetAggregatePushdownSupport() : AggregatePushdownSupport.UNSUPPORTED;
     }
 
     @Override
@@ -2803,6 +2947,21 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             return null;
         }
         return loadSplitRanges(object, parsed);
+    }
+
+    @Override
+    public List<SplitRange> peekSplitRanges(StorageObject object, int maxRanges) {
+        final FooterByteCache.Key key;
+        try {
+            key = FooterByteCache.Key.keyFor(object);
+        } catch (IOException e) {
+            return null;
+        }
+        CachedSplitRanges cached = key == null ? null : splitRanges.get(key);
+        if (cached == null || cached.ranges.size() > maxRanges || cached.schemaMaxFields != schemaMaxFields) {
+            return null;
+        }
+        return stampTypes(cached.ranges, cached.fileColumnTypes);
     }
 
     /**
@@ -2968,6 +3127,9 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 // serialized stats. Mirrors extractStatistics.
                 continue;
             }
+            if (isShadowedLeaf(parquetSchema, path)) {
+                continue;
+            }
             if (desc != null && desc.getMaxRepetitionLevel() > 0 && isTopLevelListLeaf(parquetSchema, path)) {
                 // Top-level list column: size marker only under the attribute name (path[0]); the unknown
                 // null_count makes COUNT decline the footer fast path and scan. Mirrors extractStatistics.
@@ -3008,8 +3170,10 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             // split pruning and MIN/MAX never see it; the null count above is unaffected.
             if (colStats.hasNonNullValue() && hasUsableBounds(colStats, col.getPrimitiveType())) {
                 PrimitiveType pt = col.getPrimitiveType();
-                Object minVal = normalizeStatValue(colStats.genericGetMin(), pt);
-                Object maxVal = normalizeStatValue(colStats.genericGetMax(), pt);
+                Object rawMin = colStats.genericGetMin();
+                Object rawMax = colStats.genericGetMax();
+                Object minVal = normalizeStatValue(rawMin, pt);
+                Object maxVal = normalizeStatValue(rawMax, pt);
                 if (minVal == null || maxVal == null) {
                     // Out-of-range timestamp[us] stat: the scan nulls those values out, so the physical
                     // min/max and null count disagree with the scan. Drop min/max and the (already-published)
@@ -3020,13 +3184,21 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 } else {
                     // A flagged bound is a skip bound, not a MIN/MAX answer. The marker carries no value:
                     // a node that ignores the servable bit would otherwise serve the truncated string.
+                    // UTF-8 Binary bounds whose raw [min, max] range cannot prove exactness after
+                    // Utf8Sanitizer.sanitize (including malformed opposite endpoints or interior
+                    // malformed bytes) are flagged here too so folding row groups into a macro-split
+                    // cannot discard U+FFFD behind a sibling row group's extremum.
+                    // Row-group and page-index pruning read raw Statistics directly via
+                    // Utf8Sanitizer.isSafeForRawStatsPruning.
                     // A floating bound that is merely unservable still omits the key, as before.
-                    if (exactness.minInexact(rowGroupIndex, physicalColumn)) {
+                    if (exactness.minInexact(rowGroupIndex, physicalColumn)
+                        || isUnservableUtf8MinBound(rawMin, rawMax, minVal, maxVal, pt)) {
                         stats.put(SourceStatisticsSerializer.columnMinUnservableKey(colName), Boolean.TRUE);
                     } else if (isUnservableFloatingBound(minVal, pt) == false) {
                         stats.put(SourceStatisticsSerializer.columnMinKey(colName), minVal);
                     }
-                    if (exactness.maxInexact(rowGroupIndex, physicalColumn)) {
+                    if (exactness.maxInexact(rowGroupIndex, physicalColumn)
+                        || isUnservableUtf8MaxBound(rawMin, rawMax, minVal, maxVal, pt)) {
                         stats.put(SourceStatisticsSerializer.columnMaxUnservableKey(colName), Boolean.TRUE);
                     } else if (isUnservableFloatingBound(maxVal, pt) == false) {
                         stats.put(SourceStatisticsSerializer.columnMaxKey(colName), maxVal);
@@ -3211,6 +3383,64 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         return value;
     }
 
+    /**
+     * Returns {@code true} when a raw {@link Binary} column decoded as UTF-8 {@code String} cannot
+     * prove {@code rawMin} equals the true decoded minimum across all raw values in
+     * {@code [rawMin, rawMax]} after {@link Utf8Sanitizer#sanitize}. Reuses
+     * {@code normalizedMin}/{@code normalizedMax} (only {@code String} for UUID and UTF-8 string
+     * branches) to avoid re-decoding binary numeric stats such as {@code DECIMAL} or {@code FLOAT16}.
+     */
+    private static boolean isUnservableUtf8MinBound(
+        Object rawMin,
+        Object rawMax,
+        Object normalizedMin,
+        Object normalizedMax,
+        PrimitiveType primitiveType
+    ) {
+        if (isUtf8StringStat(rawMin, rawMax, normalizedMin, normalizedMax, primitiveType)) {
+            return Utf8Sanitizer.isExactRawMin(
+                new BytesRef(((Binary) rawMin).getBytes()),
+                new BytesRef(((Binary) rawMax).getBytes())
+            ) == false;
+        }
+        return false;
+    }
+
+    /**
+     * Returns {@code true} when a raw {@link Binary} column decoded as UTF-8 {@code String} cannot
+     * prove {@code rawMax} equals the true decoded maximum across all raw values in
+     * {@code [rawMin, rawMax]} after {@link Utf8Sanitizer#sanitize}.
+     */
+    private static boolean isUnservableUtf8MaxBound(
+        Object rawMin,
+        Object rawMax,
+        Object normalizedMin,
+        Object normalizedMax,
+        PrimitiveType primitiveType
+    ) {
+        if (isUtf8StringStat(rawMin, rawMax, normalizedMin, normalizedMax, primitiveType)) {
+            return Utf8Sanitizer.isExactRawMax(
+                new BytesRef(((Binary) rawMin).getBytes()),
+                new BytesRef(((Binary) rawMax).getBytes())
+            ) == false;
+        }
+        return false;
+    }
+
+    private static boolean isUtf8StringStat(
+        Object rawMin,
+        Object rawMax,
+        Object normalizedMin,
+        Object normalizedMax,
+        PrimitiveType primitiveType
+    ) {
+        return normalizedMin instanceof String
+            && normalizedMax instanceof String
+            && rawMin instanceof Binary
+            && rawMax instanceof Binary
+            && (primitiveType.getLogicalTypeAnnotation() instanceof LogicalTypeAnnotation.UUIDLogicalTypeAnnotation) == false;
+    }
+
     static List<SplitRange> coalesceRowGroupRanges(List<SplitRange> rowGroupRanges, long targetBytes) {
         if (rowGroupRanges == null || rowGroupRanges.size() <= 1) {
             return List.of();
@@ -3303,26 +3533,27 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         // ParquetFileReader.open with a range only retains blocks whose midpoint falls in the
         // range, making getFooter() unusable for other splits — so we must always derive the
         // range-filtered metadata from the unranged full footer via filterBlocksByRange.
-        ParquetMetadata fullFooter;
-        if (context.fileContext() instanceof ParquetMetadata cachedFooter) {
-            fullFooter = cachedFooter;
+        ParsedParquetFooter parsedFooter;
+        if (context.fileContext() instanceof ParsedParquetFooter cached) {
+            parsedFooter = cached;
         } else {
-            long footerStartNanos = System.nanoTime();
-            fullFooter = loadFooter(object, parquetInputFile, counters).metadata();
+            long t0 = System.nanoTime();
+            parsedFooter = loadFooter(object, parquetInputFile, counters);
             if (counters != null) {
-                counters.addFooterRead(System.nanoTime() - footerStartNanos, sizeOrZero(object), fullFooter.getBlocks().size());
+                counters.addFooterRead(System.nanoTime() - t0, sizeOrZero(object), parsedFooter.metadata().getBlocks().size());
             }
         }
-        context.setFileContext(fullFooter);
+        context.setFileContext(parsedFooter);
+        ParquetMetadata fullFooter = parsedFooter.metadata();
         ParquetMetadata rangeMetadata = filterBlocksByRange(fullFooter, rangeStart, rangeEnd);
         ParquetFileReader reader = openParquetFile(object, parquetInputFile, rangeOptions, rangeMetadata);
         // For range-restricted reads the iterator only sees a subset of the file's blocks, but
         // the deferred-extraction identities must remain file-global so the extractor can later
         // bind them to the full footer. Compute the per-range-block file-global offsets up front
-        // and hand them to the iterator (it ignores them when the projection has no
-        // {@code _rowPosition} column).
-        long[] rangeBlockGlobalOffsets = context.projectedColumns() != null
-            && context.projectedColumns().contains(ColumnExtractor.ROW_POSITION_COLUMN)
+        // and hand them to the iterator. It uses them for a projected {@code _rowPosition} column, and
+        // for an expansion to name the file row in a malformed-list failure.
+        long[] rangeBlockGlobalOffsets = expansion != null
+            || (context.projectedColumns() != null && context.projectedColumns().contains(ColumnExtractor.ROW_POSITION_COLUMN))
                 ? computeRangeBlockFileGlobalOffsets(fullFooter, rangeStart, rangeEnd)
                 : null;
         return buildIterator(
@@ -3341,7 +3572,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             // The deferred extractor scopes itself to the file's full footer rather than the
             // range-filtered subset, so the produced extractor can resolve any file-global
             // identity even one that lands outside this split's row groups.
-            fullFooter,
+            parsedFooter,
             rangeBlockGlobalOffsets,
             // fullFooter was resolved (and stashed into the context) above, so the re-open path
             // always reuses it rather than risk a re-parse through the no-footer overload.
@@ -3397,8 +3628,8 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
      * @param rangeBlockGlobalOffsets per-row-group file-global first-row offsets when the
      *                                iterator only sees a subset of the file's row groups
      *                                (range-restricted read with {@code _rowPosition} in the
-     *                                projection); {@code null} for full-file reads or when
-     *                                {@code _rowPosition} is not requested.
+     *                                projection, or with an expansion); {@code null} for full-file
+     *                                reads or when neither is requested.
      */
     private CloseableIterator<Page> buildIterator(
         StorageObject object,
@@ -3408,7 +3639,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         int batchSize,
         int rowLimit,
         List<DatasetField> resolvedAttributes,
-        ParquetMetadata fullFooter,
+        ParsedParquetFooter fullFooter,
         long[] rangeBlockGlobalOffsets,
         FilteredReopener reopener,
         ErrorPolicy errorPolicy,
@@ -3424,6 +3655,41 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             MessageType parquetSchema = fileMetaData.getSchema();
 
             boolean useOptimized = optimizedReader && forceBaselinePath == false;
+            String sharedPath = useOptimized ? sharedReadPath(parquetSchema, projectedColumns) : null;
+            if (sharedPath != null) {
+                // The baseline read tells the two leaves apart, but evaluates no pushed expressions (FilterExec only rechecks
+                // the non-YES ones), hands deferred extraction no ColumnExtractorProducer and, reading every column, would
+                // emit both same-named ones.
+                if (projectedColumns == null
+                    || projectedColumns.isEmpty()
+                    || expansion != null
+                    || projectedColumns.contains(ColumnExtractor.ROW_POSITION_COLUMN)
+                    || (pushedExpressions != null && pushedExpressions.evaluatedOnlyHere())) {
+                    throw new IllegalArgumentException(
+                        "Cannot read ["
+                            + sharedPath
+                            + "] from ["
+                            + safeObjectName(object.path())
+                            + "]: the file has two columns with that path"
+                    );
+                }
+                useOptimized = false;
+            }
+            ExpansionPlan.Resolved resolvedExpansion = ExpansionPlan.Resolved.NONE;
+            if (expansion != null) {
+                checkExpansion(useOptimized, projectedColumns);
+                String fileLocation = safeObjectName(object.path());
+                // Only the children that are projected are decoded: one that is asked for and not read cannot fail the read.
+                resolvedExpansion = ExpansionPlan.resolve(
+                    parquetSchema,
+                    expansion.reading(projectedColumns),
+                    fileLocation,
+                    declaredTypeColumns,
+                    declaredDateFormats
+                );
+                // Once for each split of the file, and the query is told through its warnings: not for the node's log.
+                resolvedExpansion.nullReasons().forEach(reason -> logger.debug("In [{}], {}", fileLocation, reason));
+            }
             ParquetPushedExpressions.TranslatedFilter translatedFilter = resolveFilterPredicate(object, parquetSchema);
             FilterPredicate filterPredicate = translatedFilter.predicate();
             if (filterPredicate != null) {
@@ -3447,13 +3713,22 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             List<DatasetField> attributes = resolvedAttributes != null && resolvedAttributes.isEmpty() == false
                 ? resolvedAttributes
                 : convertParquetSchemaToAttributes(parquetSchema);
-            List<DatasetField> projectedAttributes = buildProjectedAttributes(projectedColumns, attributes);
+            List<DatasetField> projectedAttributes = buildProjectedAttributes(
+                projectedColumns,
+                attributes,
+                parquetSchema,
+                resolvedAttributes == null || resolvedAttributes.isEmpty()
+            );
+            int outputColumnCount = (projectedColumns == null || (projectedColumns.isEmpty() && expansion == null))
+                ? attributes.size()
+                : projectedColumns.size();
+            boolean trimPredicateFallbackColumns = projectedAttributes.size() > outputColumnCount;
             MessageType projectedSchema = null;
             ColumnInfo[] columnInfos = null;
             FilterPredicate pruningPredicate = null;
             if (useOptimized && pruningExpressions != null) {
-                projectedSchema = buildProjectedSchema(parquetSchema, projectedAttributes);
-                columnInfos = buildColumnInfos(projectedSchema, projectedAttributes, declaredDateFormats);
+                projectedSchema = buildProjectedSchema(parquetSchema, projectedAttributes, resolvedExpansion.plan());
+                columnInfos = buildRowColumnInfos(projectedSchema, projectedAttributes);
                 pruningPredicate = resolvePruningPredicate(
                     object,
                     parquetSchema,
@@ -3471,14 +3746,18 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             // group metadata (masked by any resolved footer pruning predicate) and emit
             // row-count-only pages instead of building a column iterator over the entire file
             // schema. Skipped when a row-level query predicate is active (record filter,
-            // FilterPredicate, or {@link ParquetPushedExpressions}).
-            if (projectedColumns != null
+            // FilterPredicate, or {@link ParquetPushedExpressions}), or a list is expanded: the metadata counts
+            // rows before expanding.
+            if (resolvedExpansion.plan() == null
+                && projectedColumns != null
                 && projectedColumns.isEmpty()
                 && filterPredicate == null
                 && pushedExpressions == null
                 && FilterCompat.isFilteringRequired(recordFilter) == false) {
                 List<BlockMetaData> blocks = reader.getRowGroups();
                 boolean[] pruningSurvivors = computePruningSurvivors(reader, blocks, pruningPredicate);
+                // The count depends on the list even though no column of it is read. A file that gives no row has none to warn of.
+                warnReadsNull(safeObjectName(object.path()), nullReasonsWithRows(resolvedExpansion, blocks, pruningSurvivors), warningSink);
                 if (counters != null && pruningSurvivors != null) {
                     for (boolean kept : pruningSurvivors) {
                         counters.addRowGroupFiltered(kept);
@@ -3488,17 +3767,18 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             }
 
             if (projectedSchema == null) {
-                projectedSchema = buildProjectedSchema(parquetSchema, projectedAttributes);
+                projectedSchema = buildProjectedSchema(parquetSchema, projectedAttributes, resolvedExpansion.plan());
             }
             String createdBy = fileMetaData.getCreatedBy();
             boolean hasRecordFilter = forceBaselinePath || FilterCompat.isFilteringRequired(recordFilter);
             recordPerColumnMaterialization(projectedAttributes, useOptimized, counters);
             if (useOptimized) {
-                return createOptimizedIterator(
+                CloseableIterator<Page> iter = createOptimizedIterator(
                     reader,
                     projectedSchema,
                     projectedAttributes,
                     columnInfos,
+                    resolvedExpansion,
                     batchSize,
                     rowLimit,
                     createdBy,
@@ -3517,8 +3797,17 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                     sharedErrorBudget,
                     counters
                 );
+                if (trimPredicateFallbackColumns) {
+                    OptimizedParquetColumnIterator opci = iter instanceof OptimizedParquetColumnIterator direct ? direct
+                        : iter instanceof DeferredWarnProducer deferred ? deferred.delegate
+                        : null;
+                    if (opci != null) {
+                        opci.setOutputColumnCount(outputColumnCount);
+                    }
+                }
+                return iter;
             }
-            return new ParquetColumnIterator(
+            CloseableIterator<Page> iter = new ParquetColumnIterator(
                 reader,
                 projectedSchema,
                 projectedAttributes,
@@ -3537,6 +3826,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 warningSink,
                 sharedErrorBudget
             );
+            return trimPredicateFallbackColumns ? new ProjectedColumnIterator(iter, outputColumnCount) : iter;
         } catch (Throwable t) {
             reader.close();
             throw t;
@@ -3548,6 +3838,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         MessageType projectedSchema,
         List<DatasetField> projectedAttributes,
         @Nullable ColumnInfo[] precomputedColumnInfos,
+        ExpansionPlan.Resolved resolvedExpansion,
         int batchSize,
         int rowLimit,
         String createdBy,
@@ -3560,7 +3851,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         FilterCompat.Filter recordFilter,
         @Nullable FilterPredicate pruningPredicate,
         long[] rowGroupFirstRowGlobalOverride,
-        ParquetMetadata fullFooter,
+        ParsedParquetFooter fullFooter,
         ErrorPolicy errorPolicy,
         @Nullable Consumer<String> warningSink,
         @Nullable SharedErrorBudget sharedErrorBudget,
@@ -3576,8 +3867,8 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         boolean[] pruningSurvivors = computePruningSurvivors(reader, blocks, pruningPredicate);
         ColumnInfo[] columnInfos = precomputedColumnInfos != null
             ? precomputedColumnInfos
-            : buildColumnInfos(projectedSchema, projectedAttributes, declaredDateFormats);
-        String[] absentColumnWarnings = buildAbsentColumnWarnings(projectedAttributes, columnInfos);
+            : buildRowColumnInfos(projectedSchema, projectedAttributes);
+        String[] absentColumnWarnings = buildAbsentColumnWarnings(projectedAttributes, columnInfos, resolvedExpansion.childrenInFile());
         String fileLocation = safeObjectName(storageObject.path());
         String dropReason = validatePlannerTypesAgainstFile(
             logger,
@@ -3587,6 +3878,9 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             columnInfos,
             declaredTypeColumns,
             errorPolicy,
+            // A file that gives no row has no row whose list reads null, as on the read that needs no columns.
+            nullReasonsWithRows(resolvedExpansion, blocks, pruningSurvivors),
+            resolvedExpansion.unconvertible(),
             warningSink
         );
         if (dropReason != null) {
@@ -3624,10 +3918,15 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         // computeIndexColumnPaths). A full scan with no filter and no threshold consumes none of
         // them, so this emits zero index ranges. Unfiltered LIMIT additionally fetches OffsetIndex
         // for the first K covering row groups so prefix page ranges can clip first-window I/O.
+        // Only predicates whose ColumnIndexRowRangesComputer can narrow page ranges activate
+        // page-index filtering; standalone UDPs (e.g. IP/CIDR dictionary filters) always return
+        // RowRanges.all and skip ColumnIndex prefetch and page_index_used.
+        Set<String> pageRangeColumnPaths = ColumnIndexRowRangesComputer.pageRangeColumns(filterPredicate);
+        boolean pageRangeFilterActive = pageRangeColumnPaths.isEmpty() == false;
         boolean unfilteredLimit = unfilteredLimit(
             rowLimit,
             FilterCompat.isFilteringRequired(recordFilter),
-            filterPredicate != null,
+            pageRangeFilterActive,
             pushedExpressions != null,
             dynamicThreshold != null,
             // Keyed on the mode alone, matching ColumnarRowDropHelper#forPolicy, so this decision and the
@@ -3636,8 +3935,9 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         );
         IndexColumnPaths indexColumnPaths = computeIndexColumnPaths(
             FilterCompat.isFilteringRequired(recordFilter),
-            filterPredicate != null,
-            predicateColumnPaths,
+            pageRangeColumnPaths,
+            pushedExpressions != null,
+            pushedExpressions != null ? pushedExpressions.lateMaterializationColumnNames() : null,
             dynamicThreshold != null ? dynamicThreshold.columnName() : null,
             projectedSchema,
             unfilteredLimit ? rowLimit : NO_LIMIT
@@ -3648,10 +3948,12 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         // a small object, so re-seed it before either of them peeks the cache. See
         // ParquetStorageObjectAdapter#refillWholeFileFooter for why nothing else on this path would.
         adapter.refillWholeFileFooter();
-        boolean[] statsSurvivors = null;
+        MessageType fileSchema = reader.getFileMetaData().getSchema();
         boolean[] dictUseful = null;
         boolean[] bloomUseful = null;
         List<Set<String>> dictionaryColumns = null;
+        boolean[] statsSurvivors = null;
+        ParquetBloomProbe.Request selectiveBloom = null;
         // Footer-only STATISTICS, then preload dictionary/bloom only where those levels can still
         // drop a group. Dictionary pages are the columns DictionaryPruning selects: a range whose
         // bounds do not already decide the leaf, and a large dictionary. An exact bound that
@@ -3676,6 +3978,45 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             bloomUseful = new boolean[blocks.size()];
             dictionaryColumns = new ArrayList<>(Collections.nCopies(blocks.size(), Set.<String>of()));
             FilterLevelUsefulness.fill(filterPredicate, blocks, statsSurvivors, dictUseful, bloomUseful, dictionaryColumns);
+            long fs = fullFooter.footerStart();
+            var cands = fs > 0L
+                ? ParquetBloomProbe.extractCandidates(pushedExpressions, reader.getFileMetaData().getSchema(), declaredDateFormats)
+                : List.<ParquetBloomProbe.Candidate>of();
+            selectiveBloom = cands.isEmpty() ? null : new ParquetBloomProbe.Request(cands, filterPredicate, fs);
+        }
+        // String predicates that are not a FilterPredicate (and StartsWith, whose range AND is not
+        // tested per dictionary entry) need their own dictionary pages. Kept off DictionaryPruning's
+        // column set: that set is all-or-nothing per group, so a string page that was not fetched
+        // would skip the FilterPredicate probe too.
+        List<Set<String>> stringColumns = stringProbeColumns(
+            blocks,
+            fileSchema,
+            statsSurvivors != null ? statsSurvivors : pruningSurvivors
+        );
+        List<Set<String>> fetchDictionaryColumns = dictionaryColumns;
+        boolean[] fetchDictUseful = dictUseful;
+        if (stringColumns != null && dictionaryColumns != null) {
+            fetchDictionaryColumns = new ArrayList<>(blocks.size());
+            fetchDictUseful = Arrays.copyOf(dictUseful, dictUseful.length);
+            for (int i = 0; i < blocks.size(); i++) {
+                Set<String> extra = stringColumns.get(i);
+                if (extra.isEmpty()) {
+                    fetchDictionaryColumns.add(dictionaryColumns.get(i));
+                } else {
+                    Set<String> union = new HashSet<>(dictionaryColumns.get(i));
+                    union.addAll(extra);
+                    fetchDictionaryColumns.add(union);
+                    fetchDictUseful[i] = true;
+                }
+            }
+        } else if (stringColumns != null && filterPredicate == null) {
+            fetchDictionaryColumns = stringColumns;
+            fetchDictUseful = new boolean[blocks.size()];
+            for (int i = 0; i < blocks.size(); i++) {
+                fetchDictUseful[i] = stringColumns.get(i).isEmpty() == false;
+            }
+            // Nothing on this path reads a bloom page. A null mask would fetch every predicate column's.
+            bloomUseful = new boolean[blocks.size()];
         }
         PreloadedRowGroupMetadata preloadedMetadata = PreloadedRowGroupMetadata.preload(
             reader,
@@ -3689,16 +4030,23 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             footerBytes,
             QueryAdmission.DEFAULT_ACQUIRE_TIMEOUT_MS,
             externalIoThreads,
-            dictUseful,
+            fetchDictUseful,
             bloomUseful,
-            dictionaryColumns,
-            statsSurvivors != null ? statsSurvivors : pruningSurvivors
+            fetchDictionaryColumns,
+            statsSurvivors != null ? statsSurvivors : pruningSurvivors,
+            selectiveBloom
         );
         boolean metadataHandedOff = false;
         try {
             adapter.installPreWarmedChunks(preloadedMetadata.preWarmedChunks());
 
             boolean[] survivingRowGroups;
+            // Dictionary all-match proofs only feed the trivially-passes path, which needs the exact predicate.
+            DictionaryPruning.DictionaryAllMatch dictionaryAllMatch = filterPredicate != null
+                && allConjunctsExact
+                && pushedExpressions != null
+                    ? new DictionaryPruning.DictionaryAllMatch(new boolean[blocks.size()], temporalBoundsColumns, nonNegativeLongColumns)
+                    : null;
             try {
                 survivingRowGroups = computeSurvivingRowGroups(
                     reader,
@@ -3710,9 +4058,14 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                     dictionaryColumns,
                     pruningSurvivors,
                     preloadedMetadata.preWarmedChunks(),
+                    preloadedMetadata,
                     fileLocation,
                     counters,
-                    false
+                    false,
+                    fileSchema,
+                    pushedExpressions,
+                    stringColumns,
+                    dictionaryAllMatch
                 );
                 if (counters != null && survivingRowGroups != null) {
                     for (boolean kept : survivingRowGroups) {
@@ -3738,7 +4091,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             }
 
             RowRanges[] allRowRanges = null;
-            if (filterPredicate != null) {
+            if (pageRangeFilterActive) {
                 if (counters != null) {
                     counters.markPageIndexUsed();
                 }
@@ -3790,7 +4143,6 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             // YES-pushed predicates without a FilterPredicate translation and for RECHECK or
             // pruning-bound conjuncts whose residual evaluation would reject rows before projected
             // columns are coerced.
-            MessageType fileSchema = reader.getFileMetaData().getSchema();
             FilterPredicate triviallyPassesPredicate = filterPredicate != null && allConjunctsExact ? filterPredicate : null;
             Set<ColumnPath> triviallyPassesTemporalBounds = triviallyPassesPredicate != null ? temporalBoundsColumns : Set.of();
             Set<ColumnPath> triviallyPassesNonNegativeLongs = triviallyPassesPredicate != null ? nonNegativeLongColumns : Set.of();
@@ -3806,6 +4158,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 // Messages and logs are the only readers of the iterator's location, so it is redacted here.
                 safeObjectName(storageObject.path()),
                 columnInfos,
+                resolvedExpansion.plan(),
                 preloadedMetadata,
                 storageObject,
                 adapter,
@@ -3817,8 +4170,9 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 triviallyPassesPredicate,
                 triviallyPassesTemporalBounds,
                 triviallyPassesNonNegativeLongs,
+                dictionaryAllMatch != null ? dictionaryAllMatch.groups() : null,
                 this,
-                fullFooter,
+                fullFooter.metadata(),
                 dynamicThreshold,
                 resolveDynamicThresholdColumn(fileSchema, dynamicThreshold),
                 counters,
@@ -3849,19 +4203,21 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
     /**
      * Restricts page-index prefetch to the columns a plan actually consumes, so a full scan does not
      * pay for ColumnIndex/OffsetIndex bytes nothing reads. Index ranges are only used when a Parquet
-     * {@link FilterPredicate} drives {@code RowRanges} ({@code pageRangeFilterActive}), for the
-     * dynamic-threshold sort column, or for unfiltered {@code LIMIT} (OffsetIndex on projected
-     * columns so the first-window prefix can skip unread pages). Returns {@code null} sets
-     * (unrestricted, legacy behavior) when a filter is active but its predicate columns can't be
-     * enumerated ({@code predicateColumnPaths == null}). {@code unfilteredLimitBudget} is the
-     * unfiltered-LIMIT row budget; callers must pass {@link FormatReader#NO_LIMIT} for filtered,
-     * late-mat, and TopN limits so this does not fetch OffsetIndex bytes nothing reads.
+     * {@link FilterPredicate} narrows page ranges ({@code pageRangeColumnPaths}), for the
+     * dynamic-threshold sort column, for late-materialization clipping ({@code lateMaterializationActive}),
+     * or for unfiltered {@code LIMIT} (OffsetIndex on projected columns so the first-window prefix
+     * can skip unread pages). Returns {@code null} sets (unrestricted, legacy behavior) when a filter
+     * is active but its predicate columns can't be enumerated ({@code predicateColumnPaths == null}).
+     * {@code unfilteredLimitBudget} is the unfiltered-LIMIT row budget; callers must pass
+     * {@link FormatReader#NO_LIMIT} for filtered, late-mat, and TopN limits so this does not fetch
+     * OffsetIndex bytes nothing reads.
      */
     static IndexColumnPaths computeIndexColumnPaths(
         boolean filteringRequired,
-        boolean pageRangeFilterActive,
-        Set<String> predicateColumnPaths,
-        String thresholdColumn,
+        @Nullable Set<String> pageRangeColumnPaths,
+        boolean lateMaterializationActive,
+        @Nullable Set<String> predicateColumnPaths,
+        @Nullable String thresholdColumn,
         MessageType projectedSchema,
         int unfilteredLimitBudget
     ) {
@@ -3870,9 +4226,10 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         }
         Set<String> columnIndexPaths = new HashSet<>();
         Set<String> offsetIndexPaths = new HashSet<>();
-        if (pageRangeFilterActive && predicateColumnPaths != null) {
-            columnIndexPaths.addAll(predicateColumnPaths);
-            offsetIndexPaths.addAll(predicateColumnPaths);
+        boolean pageRangeFilterActive = pageRangeColumnPaths != null && pageRangeColumnPaths.isEmpty() == false;
+        if (pageRangeFilterActive) {
+            columnIndexPaths.addAll(pageRangeColumnPaths);
+            offsetIndexPaths.addAll(pageRangeColumnPaths);
         }
         if (thresholdColumn != null) {
             columnIndexPaths.add(thresholdColumn);
@@ -3885,6 +4242,17 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         if (pageRangeFilterActive || unfilteredLimitBudget != NO_LIMIT) {
             for (ColumnDescriptor descriptor : projectedSchema.getColumns()) {
                 offsetIndexPaths.add(String.join(".", descriptor.getPath()));
+            }
+        } else if (filteringRequired && lateMaterializationActive) {
+            // Two-phase late materialization clips/skips projection-only pages via OffsetIndex even
+            // when the filter cannot narrow page ranges via ColumnIndex (e.g. standalone IP/CIDR
+            // UDPs). Predicate columns still skip OffsetIndex here (omitted dict offsets use
+            // needOiForOmittedDict in PreloadedRowGroupMetadata).
+            for (ColumnDescriptor descriptor : projectedSchema.getColumns()) {
+                String path = String.join(".", descriptor.getPath());
+                if (predicateColumnPaths.contains(path) == false) {
+                    offsetIndexPaths.add(path);
+                }
             }
         }
         return new IndexColumnPaths(columnIndexPaths, offsetIndexPaths);
@@ -3949,18 +4317,50 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         return blocks.size();
     }
 
-    private static ColumnDescriptor resolveDynamicThresholdColumn(MessageType schema, DynamicThreshold dynamicThreshold) {
+    /**
+     * A dotted path this read uses (projected, filtered or sorted on) that two leaves share, like {@code s -> "x.y"} and
+     * {@code s -> x -> y}. The optimized read keys leaves, their page indexes and stats by that path, so it would mix them up.
+     */
+    @Nullable
+    private String sharedReadPath(MessageType schema, @Nullable List<String> projectedColumns) {
+        // Only an unfiltered read of no column takes the count-only path; a filtered one reads them all (buildProjectedAttributes).
+        boolean filtered = pushedExpressions != null || FilterCompat.isFilteringRequired(pushedFilter);
+        if (projectedColumns == null || (projectedColumns.isEmpty() && filtered)) {
+            return ExpansionPlan.sharedPath(schema.getColumns(), path -> true);
+        }
+        Set<String> used = new HashSet<>(projectedColumns);
+        if (pushedExpressions != null) {
+            used.addAll(pushedExpressions.predicateColumnNames());
+        }
+        if (dynamicThreshold != null) {
+            used.add(dynamicThreshold.columnName());
+        }
+        // Top-level literal fields (e.g. "a.b" vs struct a -> b) stay unambiguous in the optimized read:
+        // ExpansionPlan.findColumn picks the literal column, buildProjectedSchema projects only it, and
+        // PreloadedRowGroupMetadata keys ColumnIndex/OffsetIndex by exact ColumnPath (guarding string lookups
+        // with schema.containsField). Nested collisions like s -> "x.y" vs s -> x -> y still fall back/refuse.
+        return ExpansionPlan.sharedPath(
+            schema.getColumns(),
+            expansion == null ? path -> used.contains(path) && schema.containsField(path) == false : used::contains
+        );
+    }
+
+    static ColumnDescriptor resolveDynamicThresholdColumn(MessageType schema, DynamicThreshold dynamicThreshold) {
         if (dynamicThreshold == null) {
             return null;
         }
         String columnName = dynamicThreshold.columnName();
+        ColumnDescriptor dottedMatch = null;
         for (ColumnDescriptor descriptor : schema.getColumns()) {
             String[] path = descriptor.getPath();
-            if (String.join(".", path).equals(columnName) || (path.length == 1 && path[0].equals(columnName))) {
+            if (path.length == 1 && path[0].equals(columnName)) {
                 return descriptor;
             }
+            if (dottedMatch == null && String.join(".", path).equals(columnName)) {
+                dottedMatch = descriptor;
+            }
         }
-        return null;
+        return dottedMatch;
     }
 
     /**
@@ -4016,9 +4416,14 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             dictionaryColumns,
             null,
             preWarmedChunks,
+            null,
             fileLocation,
             counters,
-            true
+            true,
+            reader.getFileMetaData().getSchema(),
+            null,
+            null,
+            null
         );
     }
 
@@ -4063,14 +4468,30 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         @Nullable List<Set<String>> dictionaryColumns,
         @Nullable boolean[] pruningSurvivors,
         NavigableMap<Long, ColumnChunkPrefetcher.PrefetchedChunk> preWarmedChunks,
+        @Nullable PreloadedRowGroupMetadata preloadedMetadata,
         String fileLocation,
         @Nullable ParquetReaderCounters counters,
-        boolean recordRowGroupFiltered
+        boolean recordRowGroupFiltered,
+        MessageType fileSchema,
+        @Nullable ParquetPushedExpressions pushedExpressions,
+        @Nullable List<Set<String>> stringColumns,
+        @Nullable DictionaryPruning.DictionaryAllMatch dictionaryAllMatch
     ) {
         if (FilterCompat.isFilteringRequired(recordFilter) == false) {
-            return pruningSurvivors;
+            return stringDictionarySurvivors(
+                reader,
+                blocks,
+                pruningSurvivors,
+                preWarmedChunks,
+                recordRowGroupFiltered ? counters : null,
+                fileSchema,
+                pushedExpressions,
+                stringColumns
+            );
         }
         if (filterPredicate == null) {
+            // Legacy FilterCompat only. Pushed expressions set the record filter to NOOP when they
+            // do not translate, so a string probe never arrives here.
             return computeSurvivingRowGroupsWithoutPredicate(
                 reader,
                 blocks,
@@ -4099,8 +4520,15 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 if (bloomFilterLevelApplies(block, predicateColumnPaths, preWarmedChunks)) {
                     bloomCandidates.add(block);
                 } else {
-                    flags[i] = true;
-                    bloomSkipped++;
+                    ProbeResult selective = preloadedMetadata == null
+                        ? ProbeResult.NOT_APPLICABLE
+                        : preloadedMetadata.selectiveBloomResult(i);
+                    if (selective == ProbeResult.NOT_APPLICABLE) {
+                        flags[i] = true;
+                        bloomSkipped++;
+                    } else {
+                        flags[i] = selective != ProbeResult.DEFINITE_MISS;
+                    }
                 }
             }
             markSurvivors(blocks, filterRowGroups(ROW_GROUP_FILTER_LEVELS_BLOOM_ONLY, recordFilter, bloomCandidates, reader), flags);
@@ -4147,9 +4575,19 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             try (DictionaryPageReadStore dictionaries = reader.getDictionaryReader(blocks.get(i))) {
                 if (DictionaryPruning.canDrop(filterPredicate, blocks.get(i), dictionaries)) {
                     flags[i] = false;
+                } else if (dictionaryAllMatch != null) {
+                    // Same pages, already read: proving every row matches costs no further GET.
+                    dictionaryAllMatch.groups()[i] = DictionaryPruning.allMatch(
+                        filterPredicate,
+                        blocks.get(i),
+                        probeColumns,
+                        dictionaryAllMatch,
+                        dictionaries
+                    );
                 }
             }
         }
+        dropStringDictionaryMisses(flags, reader, blocks, preWarmedChunks, fileSchema, pushedExpressions, stringColumns);
         if (dictionarySkipped > 0) {
             logger.debug(
                 "Skipped DICTIONARY row-group filtering for [{}] of [{}] row groups in [{}]",
@@ -4250,6 +4688,93 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             counters.addRowGroupsBloomFilterSkipped(bloomSkipped);
         }
         return flags;
+    }
+
+    /**
+     * Row-group survival when there is no record filter. A string dictionary probe can still drop
+     * groups that footer pruning kept; otherwise {@code pruningSurvivors} is returned as is (possibly
+     * {@code null}, the iterator's "no filter" signal). {@code counters} is non-null only when this
+     * method is to record the per-group counts itself.
+     */
+    @Nullable
+    private static boolean[] stringDictionarySurvivors(
+        ParquetFileReader reader,
+        List<BlockMetaData> blocks,
+        @Nullable boolean[] pruningSurvivors,
+        NavigableMap<Long, ColumnChunkPrefetcher.PrefetchedChunk> preWarmedChunks,
+        @Nullable ParquetReaderCounters counters,
+        MessageType fileSchema,
+        @Nullable ParquetPushedExpressions pushedExpressions,
+        @Nullable List<Set<String>> stringColumns
+    ) {
+        // Null when no group has a probe column. Other files in the same query then report no
+        // row-group filter counts; only a file that can drop is counted.
+        if (stringColumns == null) {
+            return pruningSurvivors;
+        }
+        boolean[] flags = pruningSurvivors != null ? Arrays.copyOf(pruningSurvivors, pruningSurvivors.length) : new boolean[blocks.size()];
+        if (pruningSurvivors == null) {
+            Arrays.fill(flags, true);
+        }
+        dropStringDictionaryMisses(flags, reader, blocks, preWarmedChunks, fileSchema, pushedExpressions, stringColumns);
+        if (counters != null) {
+            for (boolean kept : flags) {
+                counters.addRowGroupFiltered(kept);
+            }
+        }
+        return flags;
+    }
+
+    /**
+     * Clears groups whose fully dictionary-encoded string column has no matching entry. Groups
+     * already rejected are left alone. A page that was not pre-warmed is not read. {@code stringColumns}
+     * is the set already chosen for preload, so this does not walk the expression again to decide
+     * whether a group has a probe.
+     */
+    private static void dropStringDictionaryMisses(
+        boolean[] flags,
+        ParquetFileReader reader,
+        List<BlockMetaData> blocks,
+        NavigableMap<Long, ColumnChunkPrefetcher.PrefetchedChunk> preWarmedChunks,
+        MessageType fileSchema,
+        @Nullable ParquetPushedExpressions pushedExpressions,
+        @Nullable List<Set<String>> stringColumns
+    ) {
+        if (pushedExpressions == null || stringColumns == null) {
+            return;
+        }
+        for (int i = 0; i < blocks.size(); i++) {
+            if (flags[i] == false || stringColumns.get(i).isEmpty()) {
+                continue;
+            }
+            final int group = i;
+            try (DictionaryPageReadStore dictionaries = reader.getDictionaryReader(blocks.get(group))) {
+                if (StringDictionaryPruning.canDrop(pushedExpressions, fileSchema, blocks.get(group), dictionaries, preWarmedChunks)) {
+                    flags[group] = false;
+                }
+            } catch (RuntimeException e) {
+                logger.debug(() -> Strings.format("string dictionary probe failed for row group [%s]", group), e);
+            }
+        }
+    }
+
+    @Nullable
+    private List<Set<String>> stringProbeColumns(List<BlockMetaData> blocks, MessageType fileSchema, @Nullable boolean[] survivors) {
+        if (pushedExpressions == null) {
+            return null;
+        }
+        List<Set<String>> columns = new ArrayList<>(blocks.size());
+        boolean any = false;
+        for (int i = 0; i < blocks.size(); i++) {
+            Set<String> probed = survivors != null && survivors[i] == false
+                ? Set.of()
+                : StringDictionaryPruning.columns(pushedExpressions, fileSchema, blocks.get(i));
+            if (probed.isEmpty() == false) {
+                any = true;
+            }
+            columns.add(probed);
+        }
+        return any ? columns : null;
     }
 
     private static List<BlockMetaData> filterRowGroups(
@@ -4379,17 +4904,79 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
     }
 
     /**
+     * Refuses what an expanding read would answer wrongly. A name below the list is taken for a field of an element by the
+     * name alone, as {@link ExpansionRequest#covers} says: what it means must not change with what a file happens to hold.
+     */
+    private void checkExpansion(boolean useOptimized, @Nullable List<String> projectedColumns) {
+        String list = expansion.column();
+        if (useOptimized == false) {
+            throw new IllegalStateException("the baseline Parquet iterator cannot expand [" + list + "]");
+        }
+        if (projectedColumns == null || projectedColumns.contains(list)) {
+            throw new IllegalStateException("[" + list + "] is expanded, so it cannot be read as a column");
+        }
+        for (String name : projectedColumns) {
+            if (expansion.covers(name) && expansion.produces(name) == false) {
+                throw new IllegalStateException(
+                    "[" + name + "] is a field of [" + list + "], which is expanded, and is not one of the fields to read"
+                );
+            }
+        }
+        if (pushedExpressions != null) {
+            for (String name : pushedExpressions.referencedColumnNames()) {
+                if (expansion.covers(name)) {
+                    throw new IllegalStateException("a filter on [" + name + "] cannot be pushed to a read that expands [" + list + "]");
+                }
+            }
+        }
+        if (pushedFilter instanceof FilterCompat.FilterPredicateCompat parquetFilter) {
+            for (ColumnPath column : FilterColumns.of(parquetFilter.getFilterPredicate())) {
+                if (expansion.covers(column.toDotString())) {
+                    throw new IllegalStateException(
+                        "a filter on [" + column.toDotString() + "] cannot be pushed to a read that expands [" + list + "]"
+                    );
+                }
+            }
+        } else if (FilterCompat.isFilteringRequired(pushedFilter)) {
+            // Its columns cannot be listed, so it cannot be shown to leave the list alone.
+            throw new IllegalStateException("a filter that is not a predicate cannot be pushed to a read that expands [" + list + "]");
+        }
+        if (dynamicThreshold != null) {
+            String name = dynamicThreshold.columnName();
+            if (expansion.covers(name)) {
+                throw new IllegalStateException(
+                    "a sort's threshold on [" + name + "] cannot be pushed to a read that expands [" + list + "]"
+                );
+            }
+        }
+    }
+
+    /** {@link #buildColumnInfos} for the columns outside the expanded list; a child's slot stays {@code null}. */
+    private ColumnInfo[] buildRowColumnInfos(MessageType projectedSchema, List<DatasetField> projectedAttributes) {
+        ColumnInfo[] columnInfos = buildColumnInfos(projectedSchema, projectedAttributes, declaredDateFormats);
+        for (int slot = 0; slot < columnInfos.length; slot++) {
+            if (isExpanded(projectedAttributes.get(slot).name())) {
+                columnInfos[slot] = null;
+            }
+        }
+        return columnInfos;
+    }
+
+    /**
      * Returns the names of declared columns that are absent from the file (null columnInfo) and
      * warrant an informational warning. Empty array when there is nothing to warn about.
      * Used by {@link DeferredWarnProducer} and {@link ParquetColumnIterator} to defer the warning
      * to the first page produced so that row-group-pruned files (zero rows) do not emit spurious
      * absent-column warnings.
      */
-    private static String[] buildAbsentColumnWarnings(List<DatasetField> attributes, ColumnInfo[] columnInfos) {
+    private static String[] buildAbsentColumnWarnings(List<DatasetField> attributes, ColumnInfo[] columnInfos, Set<String> childrenInFile) {
         List<String> names = null;
         for (int i = 0; i < columnInfos.length; i++) {
             if (columnInfos[i] == null) {
                 DatasetField attr = attributes.get(i);
+                if (childrenInFile.contains(attr.name())) {
+                    continue;
+                }
                 if (attr.dataType() != DataType.NULL
                     && attr.dataType() != DataType.UNSUPPORTED
                     && ColumnExtractor.ROW_POSITION_COLUMN.equals(attr.name()) == false) {
@@ -4498,44 +5085,111 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         }
     }
 
+    static Page trimPage(@Nullable Page page, int outputColumnCount) {
+        if (page == null || page.getBlockCount() <= outputColumnCount) {
+            return page;
+        }
+        int blockCount = page.getBlockCount();
+        Block[] trimmed = new Block[outputColumnCount];
+        for (int i = 0; i < outputColumnCount; i++) {
+            trimmed[i] = page.getBlock(i);
+        }
+        Throwable failure = null;
+        for (int i = outputColumnCount; i < blockCount; i++) {
+            try {
+                page.getBlock(i).close();
+            } catch (Throwable t) {
+                if (failure == null) {
+                    failure = t;
+                } else {
+                    failure.addSuppressed(t);
+                }
+            }
+        }
+        if (failure != null) {
+            Releasables.closeWhileHandlingException(trimmed);
+            if (failure instanceof RuntimeException re) {
+                throw re;
+            }
+            if (failure instanceof Error err) {
+                throw err;
+            }
+            throw new IllegalStateException(failure);
+        }
+        return new Page(page.getPositionCount(), trimmed);
+    }
+
+    /**
+     * Wraps a baseline {@link ParquetColumnIterator} to drop trailing predicate-only fallback
+     * blocks appended by {@link #buildProjectedAttributes}, closing dropped blocks cleanly.
+     */
+    private static final class ProjectedColumnIterator implements CloseableIterator<Page> {
+        private final CloseableIterator<Page> delegate;
+        private final int outputColumnCount;
+
+        ProjectedColumnIterator(CloseableIterator<Page> delegate, int outputColumnCount) {
+            this.delegate = delegate;
+            this.outputColumnCount = outputColumnCount;
+        }
+
+        @Override
+        public boolean hasNext() {
+            return delegate.hasNext();
+        }
+
+        @Override
+        public Page tryAdvance() {
+            return trimPage(delegate.tryAdvance(), outputColumnCount);
+        }
+
+        @Override
+        public Page next() {
+            return trimPage(delegate.next(), outputColumnCount);
+        }
+
+        @Override
+        public SubscribableListener<Void> waitForReady() {
+            return delegate.waitForReady();
+        }
+
+        @Override
+        public boolean isExhausted() {
+            return delegate.isExhausted();
+        }
+
+        @Override
+        public void revokeOvershootOnPark() {
+            delegate.revokeOvershootOnPark();
+        }
+
+        @Override
+        public void close() throws IOException {
+            delegate.close();
+        }
+    }
+
+    @Nullable
+    static OptimizedParquetColumnIterator unwrapOpciForTesting(CloseableIterator<Page> iter) {
+        if (iter instanceof OptimizedParquetColumnIterator opci) {
+            return opci;
+        }
+        if (iter instanceof DeferredWarnProducer deferred) {
+            return deferred.delegate;
+        }
+        return null;
+    }
+
     /** Formatter-free overload for callers with no declared date formats (tests, extractor paths). */
     static ColumnInfo[] buildColumnInfos(MessageType projectedSchema, List<DatasetField> attributes) {
         return buildColumnInfos(projectedSchema, attributes, Map.of());
     }
 
     /**
-     * Maps each projected attribute to its {@link ColumnInfo}. Resolution is path-aware:
-     * <ol>
-     *   <li>Exact match against a top-level field name in {@code projectedSchema} (preserves
-     *       files whose top-level fields literally contain a dot).</li>
-     *   <li>Otherwise, the attribute name is interpreted as a dotted path and looked up against
-     *       the full leaf paths of {@code projectedSchema}.</li>
-     * </ol>
-     * Top-level fields are recognised via {@link MessageType#containsField}; leaf paths are
-     * joined with {@code "."} (mirroring {@link ColumnChunkPrefetcher}'s prefetch key).
+     * Maps each projected attribute to its {@link ColumnInfo}, resolving the name like the projection does
+     * ({@link ExpansionPlan#findColumn}), so both pick the same leaf when field names contain dots.
      */
     static ColumnInfo[] buildColumnInfos(MessageType projectedSchema, List<DatasetField> attributes, Map<String, String> dateFormats) {
         ColumnInfo[] columnInfos = new ColumnInfo[attributes.size()];
-        // Per-top-level-field descriptors handle LIST<primitive> and other cases where the
-        // descriptor's first path segment is the user-visible field name. This map wins over
-        // the dotted-path map and is the only source of truth for literal-dot top-level names.
-        Map<String, ColumnDescriptor> descByTopLevel = new HashMap<>();
-        Map<String, ColumnDescriptor> descByDottedPath = new HashMap<>();
-        Set<String> topLevelNames = new HashSet<>();
-        for (Type field : projectedSchema.getFields()) {
-            topLevelNames.add(field.getName());
-        }
-        for (ColumnDescriptor desc : projectedSchema.getColumns()) {
-            String[] path = desc.getPath();
-            descByDottedPath.put(String.join(".", path), desc);
-            // A LIST/MAP/VARIANT leaf reached through a STRUCT (e.g. answers.text.list.element) is
-            // surfaced by the flattener at its parent dotted path (answers.text); register that logical
-            // name too so the attribute binds to its descriptor instead of being dropped as absent.
-            descByDottedPath.putIfAbsent(logicalLeafName(projectedSchema, path), desc);
-            if (path.length > 0 && topLevelNames.contains(path[0])) {
-                descByTopLevel.putIfAbsent(path[0], desc);
-            }
-        }
         for (int i = 0; i < attributes.size(); i++) {
             DatasetField attr = attributes.get(i);
             // Synthetic file-global row position. The iterator fills its slot from the row group
@@ -4548,10 +5202,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             if (attr.dataType() == DataType.NULL || attr.dataType() == DataType.UNSUPPORTED) {
                 continue;
             }
-            ColumnDescriptor desc = descByTopLevel.get(attr.name());
-            if (desc == null) {
-                desc = descByDottedPath.get(attr.name());
-            }
+            ColumnDescriptor desc = firstLeaf(projectedSchema, ExpansionPlan.findColumn(projectedSchema, attr.name()));
             if (desc != null) {
                 // Declared per-column date format, keyed by the physical name the reader sees (the attribute name at
                 // this point). Resolved once per iterator; consumed only by the string->datetime coerced decode.
@@ -4563,83 +5214,105 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         return columnInfos;
     }
 
-    private List<DatasetField> buildProjectedAttributes(List<String> projectedColumns, List<DatasetField> fileAttributes) {
-        if (projectedColumns == null || projectedColumns.isEmpty()) {
+    private List<DatasetField> buildProjectedAttributes(
+        List<String> projectedColumns,
+        List<DatasetField> fileAttributes,
+        MessageType fileSchema,
+        boolean inferredAttributes
+    ) {
+        // Without columns an expanding read still gives rows, so it reads none rather than all.
+        if ((projectedColumns == null || (projectedColumns.isEmpty() && expansion == null))
+            && (pushedExpressions == null || inferredAttributes)) {
             return fileAttributes;
         }
         Map<String, DatasetField> attributeMap = new HashMap<>();
         for (DatasetField attr : fileAttributes) {
             attributeMap.put(attr.name(), attr);
         }
+        if (expansion != null) {
+            attributeMap.putAll(expansion.children());
+        }
         List<DatasetField> result = new ArrayList<>();
-        Set<String> included = new HashSet<>(projectedColumns);
-        for (String columnName : projectedColumns) {
-            DatasetField attr = attributeMap.get(columnName);
-            if (attr == null) {
-                // The deferred-extraction synthetic column has no presence in the file's schema;
-                // the iterator materialises it. We must give it a real {@link DataType#LONG} so
-                // {@link #buildColumnInfos} routes it to {@link ColumnInfo#rowPosition()} instead
-                // of skipping it as an absent column. The row-position column is always materialised
-                // (non-nullable); an absent file column is always null at runtime (nullable).
-                boolean isRowPosition = ColumnExtractor.ROW_POSITION_COLUMN.equals(columnName);
-                DataType type = isRowPosition ? DataType.LONG : DataType.NULL;
-                attr = DatasetField.value(columnName, type, isRowPosition == false);
+        Set<String> included = new HashSet<>();
+        if (projectedColumns == null || (projectedColumns.isEmpty() && expansion == null)) {
+            for (DatasetField attr : fileAttributes) {
+                result.add(attr);
+                included.add(attr.name());
             }
-            result.add(attr);
+        } else {
+            included.addAll(projectedColumns);
+            for (String columnName : projectedColumns) {
+                DatasetField attr = attributeMap.get(columnName);
+                if (inferredAttributes) {
+                    DatasetField resolved = resolveInferredAttribute(fileSchema, columnName);
+                    if (resolved != null) {
+                        attr = resolved;
+                    }
+                }
+                if (attr == null) {
+                    // The deferred-extraction synthetic column has no presence in the file's schema;
+                    // the iterator materialises it. We must give it a real {@link DataType#LONG} so
+                    // {@link #buildColumnInfos} routes it to {@link ColumnInfo#rowPosition()} instead
+                    // of skipping it as an absent column. The row-position column is always materialised
+                    // (non-nullable); an absent file column is always null at runtime (nullable).
+                    boolean isRowPosition = ColumnExtractor.ROW_POSITION_COLUMN.equals(columnName);
+                    DataType type = isRowPosition ? DataType.LONG : DataType.NULL;
+                    attr = DatasetField.value(columnName, type, isRowPosition == false);
+                }
+                result.add(attr);
+            }
         }
         if (pushedExpressions != null) {
-            for (String predCol : pushedExpressions.predicateColumnNames()) {
-                if (included.contains(predCol) == false && attributeMap.containsKey(predCol)) {
-                    result.add(attributeMap.get(predCol));
-                    included.add(predCol);
+            Map<String, DataType> predTypes = pushedExpressions.predicateColumnTypes();
+            for (Map.Entry<String, DataType> entry : predTypes.entrySet()) {
+                String predCol = entry.getKey();
+                if (included.contains(predCol) == false) {
+                    DatasetField attr = attributeMap.get(predCol);
+                    if (attr == null && inferredAttributes == false) {
+                        // Resolve directly against fileSchema with literal-name-wins precedence at every level
+                        // (matching buildProjectedSchema / resolveFieldType via ExpansionPlan#findColumn) rather
+                        // than walking the whole footer last-wins, and preserve the predicate's planned DataType
+                        // so a widened predicate (e.g. LONG x >= 2147483648L over physical INT32 x) is decoded
+                        // at the predicate's type instead of narrowing back to INT32.
+                        attr = resolveLeafFallbackField(fileSchema, predCol, entry.getValue());
+                    }
+                    if (attr != null) {
+                        result.add(attr);
+                        included.add(predCol);
+                    }
                 }
             }
         }
         return result;
     }
 
-    private static MessageType buildProjectedSchema(MessageType fullSchema, List<DatasetField> projectedAttributes) {
-        // Resolve each attribute to a path of segments. Exact top-level match wins over
-        // dotted-path traversal so that literal-dot top-level field names keep resolving to
-        // themselves. Each entry maps the resolved top-level field name -> ordered, deduplicated
-        // child paths (each a list of segments below that top-level field; empty for a literal
-        // top-level match).
+    private static MessageType buildProjectedSchema(
+        MessageType fullSchema,
+        List<DatasetField> projectedAttributes,
+        @Nullable ExpansionPlan expansionPlan
+    ) {
+        // Resolve each attribute to its schema path (field names may contain dots at any level; see
+        // ExpansionPlan#findColumn). Each entry maps the resolved top-level field name -> ordered,
+        // deduplicated child paths (each the fields below that top-level field; empty for a top-level column).
         Map<String, LinkedHashMap<List<String>, Boolean>> topLevelToChildPaths = new LinkedHashMap<>();
         for (DatasetField attr : projectedAttributes) {
-            String name = attr.name();
-            if (fullSchema.containsField(name)) {
-                topLevelToChildPaths.computeIfAbsent(name, k -> new LinkedHashMap<>()).put(List.of(), Boolean.TRUE);
-                continue;
+            String[] path = ExpansionPlan.findColumn(fullSchema, attr.name());
+            if (path != null) {
+                topLevelToChildPaths.computeIfAbsent(path[0], k -> new LinkedHashMap<>())
+                    .put(List.of(Arrays.copyOfRange(path, 1, path.length)), Boolean.TRUE);
             }
-            // Try dotted-path traversal: walk prefixes from shortest to longest and stop at the
-            // first one that resolves to a STRUCT group whose remainder also matches. The literal
-            // top-level name already won above; here we only deal with synthetic dotted names.
-            // Walk dot positions directly with substring rather than splitting + re-joining each
-            // probe; the segments array is still computed once for the remainder.
-            String[] segments = name.split("\\.");
-            int dotIdx = name.indexOf('.');
-            int prefixLen = 1;
-            while (dotIdx >= 0) {
-                String topLevel = name.substring(0, dotIdx);
-                if (fullSchema.containsField(topLevel)) {
-                    Type field = fullSchema.getType(topLevel);
-                    if (field.isPrimitive()) {
-                        break;
-                    }
-                    List<String> remainder = List.of(Arrays.copyOfRange(segments, prefixLen, segments.length));
-                    if (groupContainsPath(field.asGroupType(), remainder, 0)) {
-                        topLevelToChildPaths.computeIfAbsent(topLevel, k -> new LinkedHashMap<>()).put(remainder, Boolean.TRUE);
-                        break;
-                    }
-                }
-                dotIdx = name.indexOf('.', dotIdx + 1);
-                prefixLen++;
+        }
+        if (expansionPlan != null) {
+            for (ColumnDescriptor leaf : expansionPlan.leaves()) {
+                List<String> path = List.of(leaf.getPath());
+                topLevelToChildPaths.computeIfAbsent(path.getFirst(), k -> new LinkedHashMap<>())
+                    .put(path.subList(1, path.size()), Boolean.TRUE);
             }
         }
         List<Type> projectedFields = new ArrayList<>();
         for (Map.Entry<String, LinkedHashMap<List<String>, Boolean>> entry : topLevelToChildPaths.entrySet()) {
             Type field = fullSchema.getType(entry.getKey());
-            // A literal top-level match (List.of()) reads the whole field.
+            // A top-level column (List.of()) reads the whole field.
             if (entry.getValue().containsKey(List.<String>of())) {
                 projectedFields.add(field);
                 continue;
@@ -4659,6 +5332,36 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
     }
 
     /**
+     * The leaf at {@code fieldPath}, or the first one below it for a group (answers.text -> answers.text.list.element);
+     * {@code null} for a {@code null} path.
+     */
+    private static ColumnDescriptor firstLeaf(MessageType schema, @Nullable String[] fieldPath) {
+        if (fieldPath == null) {
+            return null;
+        }
+        List<String> path = new ArrayList<>(Arrays.asList(fieldPath));
+        Type type = schema.getType(fieldPath);
+        while (type.isPrimitive() == false) {
+            GroupType group = type.asGroupType();
+            if (group.getFieldCount() == 0) {
+                return null;
+            }
+            type = group.getType(0);
+            path.add(type.getName());
+        }
+        return schema.getColumnDescription(path.toArray(String[]::new));
+    }
+
+    /**
+     * Whether reads bind another field under this leaf's column name ({@link #logicalLeafName}), like {@code x -> y} next to
+     * {@code "x.y"}: its stats would fold into that column's. A leaf that is not shadowed is the bound field or below it.
+     */
+    private static boolean isShadowedLeaf(MessageType schema, String[] path) {
+        String[] bound = ExpansionPlan.findColumn(schema, logicalLeafName(schema, path));
+        return bound != null && (bound.length > path.length || Arrays.equals(bound, 0, bound.length, path, 0, bound.length) == false);
+    }
+
+    /**
      * Returns the dotted attribute name at which the schema flattener ({@link #collectAttributes})
      * would surface the leaf reached by {@code descriptorPath}. It walks {@code schema} following
      * the descriptor's path segments and stops at the first enclosing {@code LIST}/{@code MAP}/
@@ -4669,12 +5372,11 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
      * {@code typed_value.*}). For a leaf reached only through plain {@code STRUCT} groups the full
      * descriptor path is returned unchanged.
      * <p>
-     * This is the invariant that lets {@link #buildColumnInfos} and {@link #resolveColumnInfo} bind a
-     * {@code struct<list<...>>} leaf: the attribute name is {@code answers.text} but the leaf column
-     * descriptor's raw path is {@code answers.text.list.element}. Keying on the raw path alone drops
-     * the column (silent all-null in the iterators, a hard error in the two-phase extractor). Being
-     * driven off the schema's logical annotations rather than a fixed suffix count keeps it correct
-     * across 2-level and 3-level {@code LIST} encodings and non-standard element/wrapper names.
+     * This is the invariant that lets the statistics producers publish a {@code struct<list<...>>} leaf
+     * under the attribute name ({@code answers.text}) rather than the raw descriptor path
+     * ({@code answers.text.list.element}), which the planner would never look up. Being driven off the
+     * schema's logical annotations rather than a fixed suffix count keeps it correct across 2-level and
+     * 3-level {@code LIST} encodings and non-standard element/wrapper names.
      */
     static String logicalLeafName(GroupType schema, String[] descriptorPath) {
         StringBuilder name = new StringBuilder();
@@ -4750,55 +5452,119 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
     }
 
     /**
-     * Resolves a (possibly dotted) attribute name to its {@link Type} in {@code fullSchema}.
-     * Literal top-level match wins over dotted-path traversal. Returns {@code null}
-     * when the name has no match.
+     * Resolves a (possibly dotted) attribute name to its {@link Type} in {@code fullSchema}, the same way
+     * {@link #buildProjectedSchema} does. Returns {@code null} when the name has no match.
      */
+    @Nullable
     private static Type resolveFieldType(MessageType fullSchema, String name) {
-        if (fullSchema.containsField(name)) {
-            return fullSchema.getType(name);
+        String[] path = ExpansionPlan.findColumn(fullSchema, name);
+        return path == null ? null : fullSchema.getType(path);
+    }
+
+    private record ResolvedLeafField(Type field, DataType fileDerivedType, boolean nullable, boolean multivalued) {}
+
+    /**
+     * Resolves a dotted or top-level leaf column using {@link ExpansionPlan#findColumn} (literal-name-wins
+     * precedence at every level), returning {@code null} for absent, non-leaf, too-deep, or
+     * {@link DataType#UNSUPPORTED} fields.
+     */
+    @Nullable
+    private static ResolvedLeafField resolveLeafField(MessageType fullSchema, String name) {
+        String[] path = ExpansionPlan.findColumn(fullSchema, name);
+        if (path == null || path.length > DatasetField.MAX_DEPTH) {
+            return null;
         }
-        String[] segments = name.split("\\.");
-        int dotIdx = name.indexOf('.');
-        int prefixLen = 1;
-        while (dotIdx >= 0) {
-            String topLevel = name.substring(0, dotIdx);
-            if (fullSchema.containsField(topLevel)) {
-                Type field = fullSchema.getType(topLevel);
-                for (int i = prefixLen; i < segments.length; i++) {
-                    if (field.isPrimitive()) {
-                        return null;
-                    }
-                    GroupType group = field.asGroupType();
-                    if (group.containsField(segments[i]) == false) {
-                        return null;
-                    }
-                    field = group.getType(segments[i]);
-                }
-                return field;
+        GroupType current = fullSchema;
+        boolean pathAllRequired = true;
+        boolean repeated = false;
+        Type field = null;
+        for (String segment : path) {
+            field = current.getType(segment);
+            pathAllRequired = pathAllRequired && field.isRepetition(Type.Repetition.REQUIRED);
+            repeated = repeated || single(field) == false;
+            if (field.isPrimitive() == false) {
+                current = field.asGroupType();
             }
-            dotIdx = name.indexOf('.', dotIdx + 1);
-            prefixLen++;
+        }
+        return leafFieldFromType(field, path.length, pathAllRequired == false, repeated);
+    }
+
+    @Nullable
+    private static ResolvedLeafField leafFieldFromType(Type field, int depth, boolean nullable, boolean repeated) {
+        if (depth > DatasetField.MAX_DEPTH) {
+            return null;
+        }
+        if (field.isPrimitive()) {
+            DataType fileDerivedType = convertParquetTypeToEsql(field);
+            if (fileDerivedType == DataType.UNSUPPORTED || fileDerivedType == DataType.NULL) {
+                return null;
+            }
+            return new ResolvedLeafField(field, fileDerivedType, nullable, repeated);
+        }
+        GroupType group = field.asGroupType();
+        Type element = listElement(group);
+        if (element != null && element.isPrimitive()) {
+            DataType fileDerivedType = convertGroupTypeToEsql(group);
+            if (fileDerivedType == DataType.UNSUPPORTED || fileDerivedType == DataType.NULL) {
+                return null;
+            }
+            return new ResolvedLeafField(field, fileDerivedType, nullable, true);
         }
         return null;
     }
 
-    private static boolean groupContainsPath(GroupType group, List<String> path, int idx) {
-        if (idx >= path.size()) {
-            return true;
+    @Nullable
+    private static DatasetField resolveLeafFallbackField(MessageType fullSchema, String name, @Nullable DataType preferredType) {
+        ResolvedLeafField resolved = resolveLeafField(fullSchema, name);
+        if (resolved == null) {
+            return null;
         }
-        String name = path.get(idx);
-        if (group.containsField(name) == false) {
-            return false;
+        DataType effectiveType = (preferredType != null && preferredType != DataType.NULL && preferredType != DataType.UNSUPPORTED)
+            ? preferredType
+            : resolved.fileDerivedType();
+        return DatasetField.value(name, effectiveType, resolved.nullable());
+    }
+
+    private static Set<String> collectMultivaluedColumns(MessageType parquetSchema, List<DatasetField> schema) {
+        Set<String> multivalued = new LinkedHashSet<>();
+        for (DatasetField field : schema) {
+            if (field.dataType() == DataType.UNSUPPORTED || field.dataType() == DataType.NULL) {
+                continue;
+            }
+            ResolvedLeafField resolved = resolveLeafField(parquetSchema, field.name());
+            if (resolved != null && resolved.multivalued()) {
+                multivalued.add(field.name());
+            }
         }
-        Type child = group.getType(name);
-        if (idx == path.size() - 1) {
-            return true;
+        return multivalued;
+    }
+
+    /**
+     * The inferred projected attribute for {@code name}, resolved through {@link ExpansionPlan#findColumn} so
+     * collisions like {@code "x.y"} vs {@code x -> y} use the same winning path for both binding and type.
+     */
+    @Nullable
+    private static DatasetField resolveInferredAttribute(MessageType fullSchema, String name) {
+        String[] path = ExpansionPlan.findColumn(fullSchema, name);
+        if (path == null) {
+            return null;
         }
-        if (child.isPrimitive()) {
-            return false;
+        return DatasetField.value(name, convertParquetTypeToEsql(fullSchema.getType(path)), isNullablePath(fullSchema, path));
+    }
+
+    /** Nullable iff any field on {@code path} is not REQUIRED. */
+    private static boolean isNullablePath(MessageType schema, String[] path) {
+        GroupType current = schema;
+        for (String segment : path) {
+            Type child = current.getType(segment);
+            if (child.isRepetition(Type.Repetition.REQUIRED) == false) {
+                return true;
+            }
+            if (child.isPrimitive() == false) {
+                current = child.asGroupType();
+            }
         }
-        return groupContainsPath(child.asGroupType(), path, idx + 1);
+        return false;
     }
 
     /**
@@ -4861,11 +5627,10 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
      * <p>Recursion is bounded by {@link DatasetField#MAX_DEPTH}; groups deeper than the cap
      * are emitted as a single UNSUPPORTED attribute; a column past the cap also logs a DEBUG line.
      *
-     * <p>Resolution rule for dotted projected names (see {@link #buildColumnInfos}): exact
-     * top-level match against the file schema is attempted first, then dotted-path traversal.
-     * This preserves files whose top-level field literally contains a dot — the ES|QL parser
-     * cannot distinguish {@code event.action} from {@code `event.action`} so we cannot
-     * disambiguate at parse time.
+     * <p>Resolution rule for dotted projected names ({@link ExpansionPlan#findColumn}): at every
+     * level a field named exactly the rest of the name wins over dotted-path traversal. This
+     * preserves fields whose own name contains a dot — the ES|QL parser cannot distinguish
+     * {@code event.action} from {@code `event.action`} so we cannot disambiguate at parse time.
      *
      * <p>Nullability follows Parquet repetition: a dotted leaf is non-nullable iff
      * every field on the path is {@link Type.Repetition#REQUIRED}. Anything else
@@ -5259,6 +6024,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
      * read, {@code null_field} nulls the column as above, and {@code skip_row} drops every row of the file, which the
      * caller does when this returns non-{@code null}.
      *
+     * @param otherNullDetails why other columns read null, reported together with the columns found here
      * @return under {@code skip_row}, why every row of the file must be dropped; otherwise {@code null}
      */
     @Nullable
@@ -5270,14 +6036,13 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         ColumnInfo[] columnInfos,
         Set<String> declaredTypeColumns,
         ErrorPolicy errorPolicy,
+        List<String> otherNullDetails,
+        List<ExpansionPlan.Unconvertible> unconvertibleChildren,
         @Nullable Consumer<String> warningSink
     ) {
         MessageType fullSchema = reader.getFileMetaData().getSchema();
-        // Reported once the loop is done, and only if no declared column drops the file's rows: a column of rows
-        // that never reach the page does not read null.
-        List<String> nullDetails = null;
-        SkipWarnings dropWarnings = null;
-        String dropReason = null;
+        List<String> nullDetails = new ArrayList<>(otherNullDetails);
+        List<ExpansionPlan.Unconvertible> unconvertible = new ArrayList<>();
         for (int i = 0; i < attributes.size(); i++) {
             if (columnInfos[i] == null) {
                 continue;
@@ -5293,42 +6058,62 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             DataType actualInFile = convertParquetTypeToEsql(resolved);
             // The lossy-narrowing coercion escape is reserved for DECLARED columns; an inferred target may only widen.
             boolean declared = declaredTypeColumns.contains(attr.name());
-            boolean declaredCoercible = declared && supportsParquetDeclaredCoercion(actualInFile, attr.dataType());
-            if (plannerTypeCompatibleWithFileDerivedType(attr.dataType(), actualInFile) == false && declaredCoercible == false) {
-                String outcome = "returning null";
-                if (declared && errorPolicy.isStrict()) {
-                    DeclaredTypeCoercions.onUncoercibleColumn(attr.name(), fileLocation, actualInFile, attr.dataType(), null);
-                } else if (declared && errorPolicy.mode() == ErrorPolicy.Mode.SKIP_ROW) {
-                    if (dropWarnings == null) {
-                        dropWarnings = new SkipWarnings(DeclaredTypeCoercions.uncoercibleColumnsDropSummary(fileLocation), warningSink);
-                    }
-                    DeclaredTypeCoercions.onUncoercibleColumn(attr.name(), fileLocation, actualInFile, attr.dataType(), dropWarnings);
-                    if (dropReason == null) {
-                        dropReason = DeclaredTypeCoercions.uncoercibleColumnDetail(attr.name(), actualInFile, attr.dataType());
-                    }
-                    outcome = "skipping the file's rows";
-                } else {
-                    if (nullDetails == null) {
-                        nullDetails = new ArrayList<>();
-                    }
-                    nullDetails.add(DeclaredTypeCoercions.uncoercibleColumnDetail(attr.name(), actualInFile, attr.dataType()));
-                }
-                logger.warn(
-                    "Column [{}] in [{}] is [{}] in the file, [{}] in the query; {}",
-                    attr.name(),
-                    fileLocation,
-                    actualInFile.typeName(),
-                    attr.dataType().typeName(),
-                    outcome
-                );
+            if (readableAs(attr.dataType(), actualInFile, declared) == false) {
+                unconvertible.add(new ExpansionPlan.Unconvertible(attr.name(), actualInFile, attr.dataType(), declared));
                 columnInfos[i] = null;
             }
         }
-        if (nullDetails != null && dropReason == null) {
-            SkipWarnings nullWarnings = new SkipWarnings(DeclaredTypeCoercions.uncoercibleColumnsNullSummary(fileLocation), warningSink);
-            nullDetails.forEach(nullWarnings::add);
+        // A child of an expanded list with a declared type follows the same rule as a column outside the list.
+        unconvertible.addAll(unconvertibleChildren);
+        SkipWarnings dropWarnings = null;
+        String dropReason = null;
+        for (ExpansionPlan.Unconvertible column : unconvertible) {
+            String outcome = "returning null";
+            if (column.declared() && errorPolicy.isStrict()) {
+                DeclaredTypeCoercions.onUncoercibleColumn(column.name(), fileLocation, column.inFile(), column.wanted(), null);
+            } else if (column.declared() && errorPolicy.mode() == ErrorPolicy.Mode.SKIP_ROW) {
+                if (dropWarnings == null) {
+                    dropWarnings = new SkipWarnings(DeclaredTypeCoercions.uncoercibleColumnsDropSummary(fileLocation), warningSink);
+                }
+                DeclaredTypeCoercions.onUncoercibleColumn(column.name(), fileLocation, column.inFile(), column.wanted(), dropWarnings);
+                if (dropReason == null) {
+                    dropReason = DeclaredTypeCoercions.uncoercibleColumnDetail(column.name(), column.inFile(), column.wanted());
+                }
+                outcome = "skipping the file's rows";
+            } else {
+                nullDetails.add(DeclaredTypeCoercions.uncoercibleColumnDetail(column.name(), column.inFile(), column.wanted()));
+            }
+            logger.warn(
+                "Column [{}] in [{}] is [{}] in the file, [{}] in the query; {}",
+                column.name(),
+                fileLocation,
+                column.inFile().typeName(),
+                column.wanted().typeName(),
+                outcome
+            );
+        }
+        // Only if no declared column drops the file's rows: a column of rows that never reach the page does not read null.
+        if (dropReason == null) {
+            warnReadsNull(fileLocation, nullDetails, warningSink);
         }
         return dropReason;
+    }
+
+    /** Why the list or a child reads null, for a file that gives rows; a file that gives none has no row to warn of. */
+    private static List<String> nullReasonsWithRows(
+        ExpansionPlan.Resolved expansion,
+        List<BlockMetaData> blocks,
+        @Nullable boolean[] pruningSurvivors
+    ) {
+        return expansion.nullReasons().isEmpty() || rowCount(blocks, pruningSurvivors) == 0 ? List.of() : expansion.nullReasons();
+    }
+
+    private static void warnReadsNull(String fileLocation, List<String> details, @Nullable Consumer<String> warningSink) {
+        if (details.isEmpty()) {
+            return;
+        }
+        SkipWarnings warnings = new SkipWarnings(DeclaredTypeCoercions.uncoercibleColumnsNullSummary(fileLocation), warningSink);
+        details.forEach(warnings::add);
     }
 
     /** The rows of every row group this reader covers: the whole file, or the row groups of its range. */
@@ -5357,6 +6142,15 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
     static boolean plannerTypeCompatibleWithFileDerivedType(DataType planner, DataType fileDerived) {
         DataType unified = EsqlDataTypeConverter.commonType(planner, fileDerived);
         return unified != null && unified.equals(planner);
+    }
+
+    /**
+     * Whether a column that the file has as {@code inFile} can be read as {@code wanted}: by widening, or, when the dataset
+     * declares the column's type, by any conversion a declared type allows. One rule for a column and for a child of an
+     * expanded list.
+     */
+    static boolean readableAs(DataType wanted, DataType inFile, boolean declared) {
+        return plannerTypeCompatibleWithFileDerivedType(wanted, inFile) || (declared && supportsParquetDeclaredCoercion(inFile, wanted));
     }
 
     /**
@@ -5533,7 +6327,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             reader.setRequestedSchema(projectedSchema);
 
             this.columnInfos = buildColumnInfos(projectedSchema, attributes, declaredDateFormats);
-            String[] absentWarnings = buildAbsentColumnWarnings(attributes, this.columnInfos);
+            String[] absentWarnings = buildAbsentColumnWarnings(attributes, this.columnInfos, Set.of());
             if (absentWarnings.length > 0 && warningSink != null) {
                 this.pendingAbsentWarnings = absentWarnings;
                 this.pendingAbsentWarnSink = warningSink;
@@ -5592,6 +6386,8 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 columnInfos,
                 declaredTypeColumns,
                 errorPolicy,
+                List.of(),
+                List.of(),
                 warningSink
             );
             if (dropReason != null) {
@@ -5623,7 +6419,16 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             }
         }
 
+        private void closePageColumnReaders() {
+            if (pageColumnReaders != null) {
+                PageColumnReader[] readers = pageColumnReaders;
+                pageColumnReaders = null;
+                Releasables.close(readers);
+            }
+        }
+
         private boolean advanceRowGroup() throws IOException {
+            closePageColumnReaders();
             if (rowGroup != null) {
                 rowsBeforeCurrentGroup += rowGroup.getRowCount();
                 rowGroup.close();
@@ -5928,9 +6733,11 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                     yield readLongColumn(cr, info.maxDefLevel(), rowsToRead, info.esqlType() == DataType.UNSIGNED_LONG);
                 }
                 case DOUBLE -> readDoubleColumn(cr, info, rowsToRead);
-                case KEYWORD, TEXT -> {
+                case KEYWORD, TEXT, IP -> {
                     long totalRows = rowGroup.getRowCount();
-                    long scaledHint = totalRows > 0 ? (columnUncompressedBytes[colIndex] * rowsToRead) / totalRows : 0L;
+                    long scaledHint = info.esqlType() == DataType.IP
+                        ? (long) rowsToRead * InetAddressPoint.BYTES
+                        : (totalRows > 0 ? (columnUncompressedBytes[colIndex] * rowsToRead) / totalRows : 0L);
                     yield readBytesRefColumn(cr, info, rowsToRead, scaledHint);
                 }
                 case DATETIME -> readDatetimeColumn(cr, info, rowsToRead, attributes.get(colIndex).name(), failedPositionSink);
@@ -6089,7 +6896,12 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         }
 
         private Block readBytesRefColumn(ColumnReader cr, ColumnInfo info, int rows, long byteHint) {
-            boolean isUuid = info.logicalType() instanceof LogicalTypeAnnotation.UUIDLogicalTypeAnnotation;
+            ParquetColumnDecoding.IpDecode ipDecode = info.esqlType() == DataType.IP
+                ? ParquetColumnDecoding.requireRawIpDecode(info)
+                : null;
+            boolean isUuid = ipDecode == null && info.logicalType() instanceof LogicalTypeAnnotation.UUIDLogicalTypeAnnotation;
+            byte[] dst16 = ipDecode != null ? new byte[InetAddressPoint.BYTES] : null;
+            BytesRef scratch = dst16 != null ? new BytesRef(dst16) : null;
             try (
                 var builder = byteHint > 0
                     ? blockFactory.newBytesRefBlockBuilder(rows, byteHint)
@@ -6098,11 +6910,16 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 for (int i = 0; i < rows; i++) {
                     if (info.maxDefLevel() > 0 && cr.getCurrentDefinitionLevel() < info.maxDefLevel()) {
                         builder.appendNull();
-                    } else if (isUuid) {
-                        byte[] bytes = cr.getBinary().getBytes();
-                        builder.appendBytesRef(new BytesRef(ParquetColumnDecoding.uuidText(bytes, 0, bytes.length)));
                     } else {
-                        builder.appendBytesRef(Utf8Sanitizer.sanitize(new BytesRef(cr.getBinary().getBytes())));
+                        byte[] bytes = cr.getBinary().getBytes();
+                        if (ipDecode != null) {
+                            ParquetColumnDecoding.encodeRawFlbaIp(ipDecode, bytes, 0, bytes.length, dst16);
+                            builder.appendBytesRef(scratch);
+                        } else if (isUuid) {
+                            builder.appendBytesRef(new BytesRef(ParquetColumnDecoding.uuidText(bytes, 0, bytes.length)));
+                        } else {
+                            builder.appendBytesRef(Utf8Sanitizer.sanitize(new BytesRef(bytes)));
+                        }
                     }
                     cr.consume();
                 }
@@ -6222,11 +7039,16 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         @Override
         public void close() throws IOException {
             try {
-                if (rowGroup != null) {
-                    rowGroup.close();
-                }
+                closePageColumnReaders();
             } finally {
-                reader.close();
+                try {
+                    if (rowGroup != null) {
+                        rowGroup.close();
+                        rowGroup = null;
+                    }
+                } finally {
+                    reader.close();
+                }
             }
         }
     }

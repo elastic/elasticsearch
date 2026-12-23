@@ -77,25 +77,21 @@ final class IndexNestedFields {
     /** The nearest nested object that {@code name} is under in this index, or {@code null} when none is. */
     @Nullable
     static String nestedObjectAbove(String name, Map<String, IndexFieldCapabilities> fields) {
-        int dot = name.lastIndexOf('.');
-        return dot < 0 ? null : pathFor(name.substring(0, dot), fields);
+        for (int end = name.lastIndexOf('.'); end > 0; end = name.lastIndexOf('.', end - 1)) {
+            String candidate = name.substring(0, end);
+            IndexFieldCapabilities field = fields.get(candidate);
+            if (field != null && isNested(field)) {
+                return candidate;
+            }
+        }
+        return null;
     }
 
     /** The nested object that is {@code name} or holds it in this index, or {@code null} when none does. */
     @Nullable
     private static String pathFor(String name, Map<String, IndexFieldCapabilities> fields) {
-        String candidate = name;
-        while (true) {
-            IndexFieldCapabilities field = fields.get(candidate);
-            if (field != null && isNested(field)) {
-                return candidate;
-            }
-            int dot = candidate.lastIndexOf('.');
-            if (dot < 0) {
-                return null;
-            }
-            candidate = candidate.substring(0, dot);
-        }
+        IndexFieldCapabilities field = fields.get(name);
+        return field != null && isNested(field) ? name : nestedObjectAbove(name, fields);
     }
 
     /**

@@ -14,18 +14,18 @@ import org.HdrHistogram.IntCountsHistogram;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.elasticsearch.cluster.ClusterInfo;
+import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.NodeSearchCapacity;
 import org.elasticsearch.cluster.NodeSearchLoadCalculator;
 import org.elasticsearch.cluster.SearchCopyDemand;
+import org.elasticsearch.cluster.SearchCopyDemandResolver;
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.routing.RoutingNode;
+import org.elasticsearch.cluster.routing.RoutingNodes;
 import org.elasticsearch.cluster.routing.ShardRouting;
-import org.elasticsearch.cluster.routing.allocation.decider.AllocationDeciders;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.component.Lifecycle;
-import org.elasticsearch.index.shard.ShardId;
-import org.elasticsearch.snapshots.SnapshotShardSizeInfo;
 import org.elasticsearch.telemetry.metric.DoubleAsyncMeasurement;
 import org.elasticsearch.telemetry.metric.DoubleWithAttributes;
 import org.elasticsearch.telemetry.metric.MeterRegistry;
@@ -122,18 +122,14 @@ public class SearchLoadUtilizationMetrics {
             return;
         }
 
-        final RoutingAllocation allocation = new ImmutableRoutingAllocation(
-            AllocationDeciders.EMPTY,
-            clusterService.state(),
-            clusterInfo,
-            SnapshotShardSizeInfo.EMPTY,
-            0L,
-            false
-        );
+        final ClusterState state = clusterService.state();
+        final RoutingNodes routingNodes = state.getRoutingNodes();
+        final Map<String, NodeSearchCapacity> capacities = clusterInfo.getNodeSearchCapacities();
+        final SearchCopyDemandResolver demandResolver = new SearchCopyDemandResolver(state.metadata(), clusterInfo);
         final Map<String, NodeSearchLoadCalculator.NodeLoad> nodeLoads = new NodeSearchLoadCalculator(
-            allocation.routingNodes(),
-            allocation.clusterInfo().getNodeSearchCapacities(),
-            allocation.searchCopyDemandResolver()
+            routingNodes,
+            capacities,
+            demandResolver
         ).calculate();
         final List<DoubleWithAttributes> cpuUtilization = new ArrayList<>();
         final List<DoubleWithAttributes> threadUtilization = new ArrayList<>();
@@ -149,11 +145,11 @@ public class SearchLoadUtilizationMetrics {
             if (load.utilCpu() == null) {
                 continue;
             }
-            final RoutingNode routingNode = allocation.routingNodes().node(entry.getKey());
+            final RoutingNode routingNode = routingNodes.node(entry.getKey());
             if (routingNode == null || routingNode.node() == null) {
                 continue;
             }
-            recordNode(allocation, routingNode, load, cpuUtilization, threadUtilization, copyShare);
+            recordNode(routingNode, load, capacities, demandResolver, cpuUtilization, threadUtilization, copyShare);
         }
         pendingCpuUtilization.set(cpuUtilization);
         pendingThreadUtilization.set(threadUtilization);
@@ -163,15 +159,16 @@ public class SearchLoadUtilizationMetrics {
     }
 
     private void recordNode(
-        RoutingAllocation allocation,
         RoutingNode routingNode,
         NodeSearchLoadCalculator.NodeLoad load,
+        Map<String, NodeSearchCapacity> capacities,
+        SearchCopyDemandResolver demandResolver,
         List<DoubleWithAttributes> cpuUtilization,
         List<DoubleWithAttributes> threadUtilization,
         List<DoubleWithAttributes>[] copyShare
     ) {
         final DiscoveryNode node = routingNode.node();
-        final NodeSearchCapacity capacity = allocation.clusterInfo().getNodeSearchCapacities().get(node.getId());
+        final NodeSearchCapacity capacity = capacities.get(node.getId());
         if (capacity == null) {
             return;
         }
@@ -179,7 +176,7 @@ public class SearchLoadUtilizationMetrics {
         try {
             for (ShardRouting shardRouting : routingNode) {
                 if (shardRouting.active() && shardRouting.role() == ShardRouting.Role.SEARCH_ONLY) {
-                    final SearchCopyDemand demand = chargedDemand(allocation, node.getId(), shardRouting.shardId());
+                    final SearchCopyDemand demand = demandResolver.resolve(node.getId(), shardRouting.shardId());
                     // The allocation thresholds are not applied. This is the copy's share of the capacity the node reported.
                     final double share = Math.max(
                         demand.cpuDemand() / capacity.nodeCompute(),
@@ -201,17 +198,6 @@ public class SearchLoadUtilizationMetrics {
         for (int i = 0; i < TRACKED_PERCENTILES.length; i++) {
             copyShare[i].add(new DoubleWithAttributes(copyShareHistogram.getValueAtPercentile(TRACKED_PERCENTILES[i]), attributes));
         }
-    }
-
-    /** The demand this copy reported on this node, or an equal share of the shard when it has not reported one. */
-    private static SearchCopyDemand chargedDemand(RoutingAllocation allocation, String nodeId, ShardId shardId) {
-        final SearchCopyDemand measured = allocation.clusterInfo()
-            .getSearchCopyDemands()
-            .get(new ClusterInfo.NodeAndShard(nodeId, shardId));
-        if (measured != null) {
-            return measured;
-        }
-        return allocation.searchCopyDemandResolver().perReplicaDemand(shardId);
     }
 
     private void recordCpuUtilization(DoubleAsyncMeasurement measurement) {

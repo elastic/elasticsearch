@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.analysis;
 
 import org.elasticsearch.TransportVersion;
+import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.esql.TestAnalyzer;
 import org.elasticsearch.xpack.esql.VersionMode;
@@ -341,6 +342,38 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
             "FROM ne | WHERE NESTED_ANY(items.parts.pn == \"a\")",
             containsString("NESTED_ANY supports one nesting level")
         );
+    }
+
+    /**
+     * A collection whose name is under another collection's is not nested in it where no index nests one in the other: here each is
+     * a collection of the top-level documents, so the predicate reads one nesting level, whether or not the other is a column.
+     */
+    public void testCollectionNamedUnderAnotherIndexsCollectionIsOneNestingLevel() {
+        TestAnalyzer analyzer = nestedAnalyzer().addIndex(
+            "ne_apart",
+            AnalyzerNestedExpandTests.resolution(
+                "ne_apart",
+                AnalyzerNestedExpandTests.index(
+                    "ne_apart_a",
+                    IndexMode.STANDARD,
+                    AnalyzerNestedExpandTests.field("items", "nested"),
+                    AnalyzerNestedExpandTests.field("items.qty", "long")
+                ),
+                AnalyzerNestedExpandTests.index(
+                    "ne_apart_b",
+                    IndexMode.STANDARD,
+                    AnalyzerNestedExpandTests.field("items", "object"),
+                    AnalyzerNestedExpandTests.field("items.sub", "nested"),
+                    AnalyzerNestedExpandTests.field("items.sub.v", "keyword")
+                )
+            )
+        );
+        for (String query : List.of(
+            "FROM ne_apart | WHERE NESTED_ANY(items.sub, items.sub.v == \"x\")",
+            "FROM ne_apart | KEEP items.sub | WHERE NESTED_ANY(items.sub, items.sub.v == \"x\")"
+        )) {
+            assertThat(query, predicate(analyzer.statement(query)).path(), equalTo("items.sub"));
+        }
     }
 
     public void testParentFieldInTheBodyIsRejected() {

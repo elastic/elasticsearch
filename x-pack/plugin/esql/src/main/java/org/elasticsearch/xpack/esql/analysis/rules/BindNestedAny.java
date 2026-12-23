@@ -284,7 +284,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
         String collection = collection(nested, input);
         Schema schema = Schema.of(input.output(), input.outputSet());
         Reads reads = readChildren(nested, body, collection, schema);
-        if (schema.paths().stream().anyMatch(path -> reads.path().startsWith(path + "."))) {
+        if (schema.innerPaths().contains(reads.path())) {
             throw error(nested, "NESTED_ANY supports one nesting level");
         }
         List<String> relativePaths = new ArrayList<>();
@@ -324,11 +324,11 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
 
     /**
      * What the collection columns of the input say of the fields of their nested objects: each field by its name in the index, the
-     * paths of the nested objects, and the columns of the input, which are no fields of the nested objects. A field whose owning
-     * documents differ across indices is a role conflict already, which reading it reports. The fields the predicate reads are bound by {@link #scope}, so this only describes
-     * them.
+     * paths of the nested objects inside the nested objects of a collection, and the columns of the input, which are no fields of the
+     * nested objects. A field whose owning documents differ across indices is a role conflict already, which reading it reports. The
+     * fields the predicate reads are bound by {@link #scope}, so this only describes them.
      */
-    private record Schema(Map<String, Child> byName, Set<String> paths, AttributeSet columns) {
+    private record Schema(Map<String, Child> byName, Set<String> innerPaths, AttributeSet columns) {
         static Schema of(List<Attribute> columns, AttributeSet columnSet) {
             Schema schema = new Schema(new HashMap<>(), new HashSet<>(), columnSet);
             for (Attribute column : columns) {
@@ -340,7 +340,6 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
         }
 
         private void addCollection(String path, NestedEsField collection) {
-            paths.add(path);
             addChildren(path, path, collection.children());
         }
 
@@ -355,6 +354,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
                 // Widened as the bound attribute is, see indexChild
                 byName.putIfAbsent(childName, new Child(field.withWidenedSmallNumeric(), path));
                 if (field instanceof NestedEsField inner) {
+                    innerPaths.add(childName);
                     addCollection(childName, inner);
                 }
                 addChildren(childName, path, field.getProperties());

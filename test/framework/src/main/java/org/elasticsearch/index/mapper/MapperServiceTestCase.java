@@ -947,6 +947,9 @@ public abstract class MapperServiceTestCase extends FieldTypeTestCase {
             }
 
             @Override
+            public void ensureNotCancelled() {}
+
+            @Override
             public CircuitBreaker breaker() {
                 return breaker;
             }

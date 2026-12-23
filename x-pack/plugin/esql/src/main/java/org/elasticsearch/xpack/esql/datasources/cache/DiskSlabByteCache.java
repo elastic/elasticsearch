@@ -1222,6 +1222,15 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
         return lease != null && closed.get() == false && index.get(lease.key) == lease.slot && isExpired(lease.slot) == false;
     }
 
+    /** Returns {@code true} if {@code key} is currently indexed, unexpired, and carries a ticket {@code >= ticket}. */
+    boolean hasLiveSlotWithTicketAtLeast(Object key, long ticket) {
+        if (key == null || ticket <= 0L || closed.get()) {
+            return false;
+        }
+        SlabSlot slot = index.get(key);
+        return slot != null && isExpired(slot) == false && slot.ticket >= ticket;
+    }
+
     /** Returns {@code true} if {@code key} is currently indexed, unexpired, and the cache is open. */
     boolean hasEntry(RangeKey key) {
         if (key == null || dataRing == null || closed.get()) {
@@ -2250,8 +2259,10 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
                 return false;
             }
             SlabSlot existing = index.get(task.key);
-            if (existing != null && task.ticket != 0L && existing.ticket > task.ticket) {
-                return false;
+            if (existing != null && task.ticket != 0L) {
+                if (existing.ticket > task.ticket || (existing.ticket == task.ticket && isExpired(existing) == false)) {
+                    return false;
+                }
             }
             if (index.size() >= maxEntries && existing == null) {
                 drops.incrementAndGet();
@@ -2667,7 +2678,7 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
 
     void awaitPendingWritesForTests(long timeoutMs) throws InterruptedException {
         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
-        while (pendingWriteBytes.get() > 0 && System.nanoTime() < deadline) {
+        while ((pendingWriteBytes.get() > 0 || pendingStreamingProducers() > 0) && System.nanoTime() < deadline) {
             Thread.sleep(5L);
         }
     }

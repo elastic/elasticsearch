@@ -515,6 +515,7 @@ public class CsvTestsDataLoader {
             "settings-histogram_time_series_index.json"
         ).withRequiredCapabilities(EsqlCapabilities.Cap.HISTOGRAM_RELEASE_VERSION),
         new TestDataset("many_numbers").withSetting("many_numbers-settings.json"),
+        new TestDataset("few_series").withSetting("few_series-settings.json").withGeneratedData(FewSeriesData::generate),
         new TestDataset("many_series").withSetting("many_series-settings.json").withGeneratedData(ManySeriesData::generate),
         new TestDataset("mmr_text_vector_keyword"),
         new TestDataset("json_logs"),
@@ -594,6 +595,7 @@ public class CsvTestsDataLoader {
         new ViewConfig("employees_not_rehired"),
         new ViewConfig("employees_all"),
         new ViewConfig("fillnull_employees", List.of(EsqlCapabilities.Cap.FILLNULL)),
+        new ViewConfig("eql_test_processes", List.of(EsqlCapabilities.Cap.EQL_COMMAND)),
         new ViewConfig("employees_extra"),
         new ViewConfig("employees_via_alias"),
         new ViewConfig("partial_mapping_view"),

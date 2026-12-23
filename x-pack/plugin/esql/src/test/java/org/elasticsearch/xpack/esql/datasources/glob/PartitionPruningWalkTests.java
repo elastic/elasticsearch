@@ -2544,4 +2544,75 @@ public class PartitionPruningWalkTests extends ESTestCase {
         );
         assertEquals(2, fullProvider.listChildrenRequests());
     }
+
+    public void testAwsWafMinuteTemplateAndCompositePruning() throws Exception {
+        PartitionSpec spec = PartitionSpec.parse(
+            "year(@timestamp), month(@timestamp), day(@timestamp), hour(@timestamp), minute(@timestamp)"
+        );
+        Instant start = Instant.parse("2026-10-13T14:00:00Z");
+        Instant end = Instant.parse("2026-10-13T14:10:00Z");
+        List<PartitionFilterHint> hints = spec.projectListingHints(
+            List.of(
+                new PartitionFilterHint("@timestamp", Operator.GREATER_THAN_OR_EQUAL, List.of(start)),
+                new PartitionFilterHint("@timestamp", Operator.LESS_THAN, List.of(end))
+            )
+        );
+        FolderRangePredicate pred = folderRange(List.of(window(start, end)), spec);
+
+        // AWS WAF layout with zero-padded minute folders.
+        List<StorageEntry> wafTree = List.of(
+            ListingWalkHarness.entry("s3://bucket/AWSLogs/123456/WAFLogs/us-east-1/my-acl/2026/10/13/14/00/a.log.gz"),
+            ListingWalkHarness.entry("s3://bucket/AWSLogs/123456/WAFLogs/us-east-1/my-acl/2026/10/13/14/09/b.log.gz"),
+            ListingWalkHarness.entry("s3://bucket/AWSLogs/123456/WAFLogs/us-east-1/my-acl/2026/10/13/14/10/c.log.gz"),
+            ListingWalkHarness.entry("s3://bucket/AWSLogs/123456/WAFLogs/us-east-1/my-acl/2026/10/13/15/00/d.log.gz")
+        );
+        ListingWalkHarness wafProvider = new ListingWalkHarness(wafTree);
+        PartitionPruningWalk.WalkResult wafResult = tryWalk(
+            wafProvider,
+            "s3://bucket/AWSLogs/123456/WAFLogs/us-east-1/my-acl/*/*/*/*/*/*.log.gz",
+            hints,
+            pred,
+            () -> false,
+            Integer.MAX_VALUE,
+            Integer.MAX_VALUE,
+            PartitionPruningWalk.DEFAULT_MAX_DIRECTORY_LISTINGS,
+            Integer.MAX_VALUE,
+            "{year}/{month}/{day}/{hour}/{minute}",
+            Map.of()
+        );
+        assertNotNull(wafResult);
+        assertEquals(
+            Set.of(
+                "s3://bucket/AWSLogs/123456/WAFLogs/us-east-1/my-acl/2026/10/13/14/00/a.log.gz",
+                "s3://bucket/AWSLogs/123456/WAFLogs/us-east-1/my-acl/2026/10/13/14/09/b.log.gz"
+            ),
+            Set.copyOf(pathsOf(wafResult))
+        );
+
+        // Composite template {year}-{month}-{day}/{hour}-{minute}.
+        List<StorageEntry> compositeTree = List.of(
+            ListingWalkHarness.entry("s3://bucket/logs/2026-10-13/14-00/a.log.gz"),
+            ListingWalkHarness.entry("s3://bucket/logs/2026-10-13/14-09/b.log.gz"),
+            ListingWalkHarness.entry("s3://bucket/logs/2026-10-13/14-10/c.log.gz")
+        );
+        ListingWalkHarness compositeProvider = new ListingWalkHarness(compositeTree);
+        PartitionPruningWalk.WalkResult compositeResult = tryWalk(
+            compositeProvider,
+            "s3://bucket/logs/*/*/*.log.gz",
+            List.of(),
+            pred,
+            () -> false,
+            Integer.MAX_VALUE,
+            Integer.MAX_VALUE,
+            PartitionPruningWalk.DEFAULT_MAX_DIRECTORY_LISTINGS,
+            Integer.MAX_VALUE,
+            "{year}-{month}-{day}/{hour}-{minute}",
+            Map.of()
+        );
+        assertNotNull(compositeResult);
+        assertEquals(
+            Set.of("s3://bucket/logs/2026-10-13/14-00/a.log.gz", "s3://bucket/logs/2026-10-13/14-09/b.log.gz"),
+            Set.copyOf(pathsOf(compositeResult))
+        );
+    }
 }

@@ -10,8 +10,6 @@ package org.elasticsearch.xpack.esql.telemetry;
 import org.elasticsearch.Build;
 import org.elasticsearch.common.metrics.CounterMetric;
 import org.elasticsearch.common.util.Maps;
-import org.elasticsearch.usage.DirectClient;
-import org.elasticsearch.usage.RestOrigin;
 import org.elasticsearch.xpack.core.watcher.common.stats.Counters;
 import org.elasticsearch.xpack.esql.expression.function.EsqlFunctionRegistry;
 import org.elasticsearch.xpack.esql.expression.function.FunctionDefinition;
@@ -47,8 +45,6 @@ public class Metrics {
     }
 
     protected static final String QUERIES_PREFIX = "queries.";
-    protected static final String REST_ORIGINS_PREFIX = "rest_origins.";
-    protected static final String DIRECT_CLIENTS_PREFIX = "direct_clients.";
     protected static final String SOURCE_COMMANDS_PREFIX = "source_commands.";
     protected static final String FEATURES_PREFIX = "features.";
     protected static final String SETTINGS_PREFIX = "settings.";
@@ -61,8 +57,6 @@ public class Metrics {
 
     // map that holds total/failed counters for each client type (rest, kibana)
     private final Map<QueryMetric, Map<OperationType, CounterMetric>> opsByTypeMetrics;
-    private final Map<RestOrigin, Map<OperationType, CounterMetric>> restOriginMetrics;
-    private final Map<DirectClient, Map<OperationType, CounterMetric>> directClientMetrics;
     private final Map<QuerySourceCommand, Map<OperationType, CounterMetric>> sourceCommandMetrics;
     // map that holds one counter per esql query "feature" (eval, sort, limit, where....)
     private final Map<FeatureMetric, CounterMetric> featuresMetrics;
@@ -104,8 +98,6 @@ public class Metrics {
         this.functionRegistry = functionRegistry.snapshotRegistry();
         this.classToFunctionName = initClassToFunctionType();
         opsByTypeMetrics = initOperationMetrics(QueryMetric.values());
-        restOriginMetrics = initOperationMetrics(RestOrigin.values());
-        directClientMetrics = initOperationMetrics(DirectClient.values());
         sourceCommandMetrics = initOperationMetrics(QuerySourceCommand.values());
 
         Map<FeatureMetric, CounterMetric> fMap = Maps.newLinkedHashMapWithExpectedSize(FeatureMetric.values().length);
@@ -182,43 +174,22 @@ public class Metrics {
     }
 
     /**
-     * Counts a query in both {@code queries.rest.total} and the {@code rest_origins} total of its {@code origin}.
+     * Increments the "total" counter for a metric
      * This method should be called only once per query.
      */
-    public void total(RestOrigin origin) {
-        inc(origin, OperationType.TOTAL);
+    public void total(QueryMetric metric) {
+        inc(metric, OperationType.TOTAL);
     }
 
     /**
-     * Counts a failed query in both {@code queries.rest.failed} and the {@code rest_origins} failures of its {@code origin}.
+     * Increments the "failed" counter for a metric
      */
-    public void failed(RestOrigin origin) {
-        inc(origin, OperationType.FAILED);
+    public void failed(QueryMetric metric) {
+        inc(metric, OperationType.FAILED);
     }
 
-    private void inc(RestOrigin origin, OperationType op) {
-        this.opsByTypeMetrics.get(QueryMetric.REST).get(op).inc();
-        this.restOriginMetrics.get(origin).get(op).inc();
-    }
-
-    /**
-     * Counts a started query under the client that sent it. Queries sent by Kibana are not counted.
-     */
-    public void incDirectClientTotal(RestOrigin origin, DirectClient client) {
-        incDirectClient(origin, client, OperationType.TOTAL);
-    }
-
-    /**
-     * Counts a failed query under the client that sent it. Queries sent by Kibana are not counted.
-     */
-    public void incDirectClientFailed(RestOrigin origin, DirectClient client) {
-        incDirectClient(origin, client, OperationType.FAILED);
-    }
-
-    private void incDirectClient(RestOrigin origin, DirectClient client, OperationType op) {
-        if (origin != RestOrigin.KIBANA) {
-            directClientMetrics.get(client).get(op).inc();
-        }
+    private void inc(QueryMetric metric, OperationType op) {
+        this.opsByTypeMetrics.get(metric).get(op).inc();
     }
 
     /**
@@ -311,18 +282,6 @@ public class Metrics {
 
                 counters.inc(QUERIES_PREFIX + metricName + "." + operationTypeName, metricCounter);
                 counters.inc(QUERIES_PREFIX + "_all." + operationTypeName, metricCounter);
-            }
-        }
-
-        for (Entry<RestOrigin, Map<OperationType, CounterMetric>> entry : restOriginMetrics.entrySet()) {
-            for (OperationType type : OperationType.values()) {
-                counters.inc(REST_ORIGINS_PREFIX + entry.getKey() + "." + type, entry.getValue().get(type).count());
-            }
-        }
-
-        for (Entry<DirectClient, Map<OperationType, CounterMetric>> entry : directClientMetrics.entrySet()) {
-            for (OperationType type : OperationType.values()) {
-                counters.inc(DIRECT_CLIENTS_PREFIX + entry.getKey() + "." + type, entry.getValue().get(type).count());
             }
         }
 

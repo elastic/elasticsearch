@@ -14,7 +14,7 @@ import org.elasticsearch.sourcebatch.SourceValueType;
 import java.util.function.Function;
 
 /**
- * Reads single numbers from an {@link EscfColumn} the way the x-content path does for a parser that requires
+ * Reads single numbers through an {@link EscfColumnCursor} the way the x-content path does for a parser that requires
  * {@code VALUE_NUMBER} and reads it with {@code longValue()} or {@code doubleValue()}: the scalar counterpart of
  * {@link EscfNumericArrayIterator}. Mappers that parse numbers that way get parity with their row path by construction.
  *
@@ -29,34 +29,34 @@ public final class EscfNumbers {
     private EscfNumbers() {}
 
     /**
-     * Reads document {@code row} as {@code XContentParser#longValue()} would: integers as they are, and fractional numbers
-     * truncated toward zero under the default coerce policy.
+     * Reads the document {@code cursor} is on as {@code XContentParser#longValue()} would: integers as they are, and fractional
+     * numbers truncated toward zero under the default coerce policy.
      */
-    public static long longValue(EscfColumn column, int row, Function<String, ? extends RuntimeException> onUnsupported) {
-        final byte type = column.getTypeByte(row);
+    public static long longValue(EscfColumnCursor cursor, Function<String, ? extends RuntimeException> onUnsupported) {
+        final byte type = cursor.typeByte();
         return switch (type) {
-            case SourceValueType.INT -> column.getIntValue(row);
-            case SourceValueType.LONG -> column.getLongValue(row);
+            case SourceValueType.INT -> cursor.intValue();
+            case SourceValueType.LONG -> cursor.longValue();
             case SourceValueType.FLOAT, SourceValueType.DOUBLE, SourceValueType.DOUBLE_TEXT -> {
-                final double d = type == SourceValueType.FLOAT ? column.getFloatValue(row) : column.getDoubleValue(row);
+                final double d = type == SourceValueType.FLOAT ? cursor.floatValue() : cursor.doubleValue();
                 if (isInLongRange(d) == false) {
-                    throw onUnsupported.apply("value [" + d + "] in document [" + row + "] is out of range for a long");
+                    throw onUnsupported.apply("value [" + d + "] in document [" + cursor.row() + "] is out of range for a long");
                 }
                 yield (long) d;
             }
-            default -> throw notANumber(row, type, onUnsupported);
+            default -> throw notANumber(cursor.row(), type, onUnsupported);
         };
     }
 
-    /** Reads document {@code row} as {@code XContentParser#doubleValue()} would. */
-    public static double doubleValue(EscfColumn column, int row, Function<String, ? extends RuntimeException> onUnsupported) {
-        final byte type = column.getTypeByte(row);
+    /** Reads the document {@code cursor} is on as {@code XContentParser#doubleValue()} would. */
+    public static double doubleValue(EscfColumnCursor cursor, Function<String, ? extends RuntimeException> onUnsupported) {
+        final byte type = cursor.typeByte();
         return switch (type) {
-            case SourceValueType.INT -> column.getIntValue(row);
-            case SourceValueType.LONG -> column.getLongValue(row);
-            case SourceValueType.FLOAT -> column.getFloatValue(row);
-            case SourceValueType.DOUBLE, SourceValueType.DOUBLE_TEXT -> column.getDoubleValue(row);
-            default -> throw notANumber(row, type, onUnsupported);
+            case SourceValueType.INT -> cursor.intValue();
+            case SourceValueType.LONG -> cursor.longValue();
+            case SourceValueType.FLOAT -> cursor.floatValue();
+            case SourceValueType.DOUBLE, SourceValueType.DOUBLE_TEXT -> cursor.doubleValue();
+            default -> throw notANumber(cursor.row(), type, onUnsupported);
         };
     }
 

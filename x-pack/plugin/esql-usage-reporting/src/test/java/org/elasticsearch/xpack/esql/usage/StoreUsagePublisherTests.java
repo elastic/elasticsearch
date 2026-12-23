@@ -28,7 +28,6 @@ import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
-import static org.hamcrest.Matchers.nullValue;
 
 /**
  * The tests use {@link FakeStoreWriter}, a scripted stand-in for the call to the store: the real one needs a node with the store
@@ -43,7 +42,7 @@ public class StoreUsagePublisherTests extends ESTestCase {
     private final FakeStoreWriter writer = new FakeStoreWriter();
     private final StoreUsagePublisher publisher = new StoreUsagePublisher(writer, TIMEOUT, "es-node-1", UsageReportingMetrics.noop());
 
-    public void testRecordsAreConvertedWithANullInstanceGroupId() {
+    public void testRecordsAreConverted() {
         UsageRecord record = record("es-node-1_usage_1", 1234, null);
         PublishResult result = publisher.publish(List.of(record));
 
@@ -55,7 +54,6 @@ public class StoreUsagePublisherTests extends ESTestCase {
         assertThat(written.id(), equalTo("es-node-1_usage_1"));
         assertThat(written.usageTimestamp(), equalTo(NOW));
         assertThat(written.quantityMillis(), equalTo(1234L));
-        assertThat(written.instanceGroupId(), nullValue());
         assertThat(writer.timeouts, contains(TIMEOUT));
     }
 

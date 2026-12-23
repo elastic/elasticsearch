@@ -21,7 +21,6 @@ import org.elasticsearch.action.fieldcaps.FieldCapabilitiesResponse;
 import org.elasticsearch.action.search.OpenPointInTimeRequest;
 import org.elasticsearch.action.search.ShardSearchFailure;
 import org.elasticsearch.action.support.ContextPreservingActionListener;
-import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.action.support.ThreadedActionListener;
 import org.elasticsearch.client.internal.Client;
@@ -282,10 +281,10 @@ public class EsqlSession {
         }
 
         /**
-         * @param maxResultSize limit on the result pages of an {@code INTERMEDIATE} plan that becomes a local relation, or
-         *                      {@code null} for no limit. The run should fail as soon as the pages exceed it, instead of
-         *                      reading its whole input first. A runner that ignores it still fails the query, because the session
-         *                      checks the complete result against the same limit.
+         * @param resultLimit limit on the result pages of an {@code INTERMEDIATE} plan that becomes a local relation, or
+         *                    {@code null} for no limit. The run should fail as soon as the pages exceed it, instead of
+         *                    reading its whole input first. A runner that ignores it still fails the query, because the session
+         *                    checks the complete result against the same limit.
          */
         void run(
             Role role,
@@ -293,7 +292,7 @@ public class EsqlSession {
             Configuration configuration,
             FoldContext foldContext,
             PlanTimeProfile planTimeProfile,
-            @Nullable ByteSizeValue maxResultSize,
+            @Nullable SubPlanResultLimit resultLimit,
             ActionListener<Result> listener
         );
 
@@ -854,17 +853,8 @@ public class EsqlSession {
 
         ZoneId timeZone = QuerySettings.TIME_ZONE.get(resolved);
         boolean hasInto = viewResolution.plan().anyMatch(Into.class::isInstance);
-        try {
-            VerificationException remoteSource = hasInto ? remoteSourceOfInto(viewResolution.plan()) : null;
-            if (remoteSource != null) {
-                listener.onFailure(remoteSource);
-                return;
-            }
-        } catch (Exception e) {
-            listener.onFailure(e);
-            return;
-        }
         if (hasInto) {
+            // Before the indices are resolved, so that a remote cluster that is unavailable fails the query and is not skipped.
             executionInfo.markWritesInto();
         }
         if (hasInto && request.allowPartialResultsRequested()) {
@@ -1246,13 +1236,13 @@ public class EsqlSession {
             : listener;
 
         PlanRunner executionRunner = explainContext != null
-            ? (role, plan, cfg, foldCtx, profile, maxResultSize, l) -> planRunner.run(
+            ? (role, plan, cfg, foldCtx, profile, resultLimit, l) -> planRunner.run(
                 PlanRunner.Role.INTERMEDIATE,
                 plan,
                 cfg,
                 foldCtx,
                 profile,
-                maxResultSize,
+                resultLimit,
                 l
             )
             : planRunner;
@@ -1780,7 +1770,7 @@ public class EsqlSession {
      * @param subPlan     the subplan that needs to be executed
      * @param onResult    callback that hands the subplan results to the plans that wait for them
      * @param cleanup     callback to release any resources hold by the subplan results
-     * @param maxResultSize limit enforced while the subplan runs, or {@code null} if its result does not become a local relation
+     * @param resultLimit limit enforced while the subplan runs, or {@code null} if its result does not become a local relation
      */
     private record SubPlanAndCallback(
         int phaseId,
@@ -1791,7 +1781,7 @@ public class EsqlSession {
         boolean isApproximationCalibration,
         String kind,
         Source origin,
-        @Nullable ByteSizeValue maxResultSize
+        @Nullable SubPlanResultLimit resultLimit
     ) {};
 
     /**
@@ -1804,6 +1794,7 @@ public class EsqlSession {
         // are resolved before outer ones that depend on them.
         SubPlans.SubPlan next = subPlans.next();
         if (next != null) {
+            var resultLimit = new SubPlanResultLimit(plannerSettings.intermediateLocalRelationMaxSize(), next.origin());
             AtomicReference<Page> localRelationPage = new AtomicReference<>();
             // The same subquery in other joins does not run again. Each of those joins gets a page of its own on the blocks of the
             // result, so that what one join does with its page leaves the others alone. The blocks go with the last page.
@@ -1814,6 +1805,7 @@ public class EsqlSession {
                     next.plan().source(),
                     result,
                     next.resultSentToDataNodes() ? sendableBlockFactory(blockFactory) : blockFactory,
+                    resultLimit,
                     next.checkCopiedResultSize()
                 );
                 // An IN subquery join may release this page eagerly (filter / empty paths) or swap
@@ -1858,7 +1850,7 @@ public class EsqlSession {
             }, () -> {
                 releaseLocalRelationBlocks(localRelationPage);
                 sharedPages.forEach(EsqlSession::releaseLocalRelationBlocks);
-            }, next.isSubqueryJoin(), false, next.kind(), next.origin(), plannerSettings.intermediateLocalRelationMaxSize());
+            }, next.isSubqueryJoin(), false, next.kind(), next.origin(), resultLimit);
         }
 
         LogicalPlan plan = next != null ? next.plan() : subPlans.mainPlan();
@@ -1959,7 +1951,7 @@ public class EsqlSession {
             configuration,
             foldContext,
             planTimeProfile,
-            subPlan.maxResultSize(),
+            subPlan.resultLimit(),
             listener.delegateFailureAndWrap((next, result) -> {
                 // Approximation subplans (to get the sample probability) may approximate internally to estimate
                 // the result count. This does not affect whether the final result is approximate or not.
@@ -2066,13 +2058,16 @@ public class EsqlSession {
      * checked against {@link PlannerSettings#INTERMEDIATE_LOCAL_RELATION_MAX_SIZE}. With {@code checkCopiedSize} the copied blocks are
      * checked too: copying expands ordinal and constant blocks, and a relation sent to every data node must stay within the limit.
      */
-    private LocalRelation resultToPlan(Source planSource, Result result, BlockFactory factory, boolean checkCopiedSize) {
+    static LocalRelation resultToPlan(
+        Source planSource,
+        Result result,
+        BlockFactory factory,
+        SubPlanResultLimit resultLimit,
+        boolean checkCopiedSize
+    ) {
         List<Attribute> schema = result.schema();
-        ByteSizeValue maxSize = plannerSettings.intermediateLocalRelationMaxSize();
-        LongFunction<String> tooLarge = actual -> "sub-plan execution results too large ["
-            + ByteSizeValue.ofBytes(actual)
-            + "] > "
-            + maxSize;
+        ByteSizeValue maxSize = resultLimit.maxSize();
+        LongFunction<String> tooLarge = actual -> resultLimit.exceededMessage(actual, false);
         Block[] blocks;
         if (checkCopiedSize) {
             blocks = fromPagesBelowSize(schema, result.pages(), factory, maxSize, tooLarge);
@@ -2087,7 +2082,7 @@ public class EsqlSession {
                 planSource,
                 page.getPositionCount(),
                 ByteSizeValue.ofBytes(page.ramBytesUsedByBlocks()),
-                plannerSettings.intermediateLocalRelationMaxSize(),
+                maxSize,
                 PlannerSettings.INTERMEDIATE_LOCAL_RELATION_MAX_SIZE.getKey()
             );
         }
@@ -2452,7 +2447,9 @@ public class EsqlSession {
         assert ThreadPool.assertCurrentThreadPool(ThreadPool.Names.SEARCH);
         assert planningCpu.isMeteringCurrentThread() : "analyzedPlanAfterDatasetResolution reached on an unmetered thread";
         // Classified here, where views and datasets are resolved but PROMQL is not yet translated into the same plan as TS.
-        planTelemetry.sourceCommand(QuerySourceCommand.of(rewritten));
+        QuerySourceCommand sourceCommand = QuerySourceCommand.of(rewritten);
+        planTelemetry.sourceCommand(sourceCommand);
+        executionInfo.sourceCommand(sourceCommand);
         // The time range that the query itself restricts each index pattern to prunes index resolution like the request filter
         // does, and next to it: both must match, and the query is often narrower than the time picker.
         Map<IndexPattern, QueryBuilder> queryTimeFilters = queryTimeFilters(
@@ -4180,29 +4177,6 @@ public class EsqlSession {
                 throw new VerificationException(List.of(Failure.fail(into, message, into.destination(), source.indexPattern())));
             }
         }
-    }
-
-    /**
-     * A remote cluster that is unavailable and can be skipped leaves no index to resolve, so planning can finish without analysis,
-     * and the verification of {@code INTO} never runs. This groups the index patterns as they were written by the cluster they
-     * target, as the resolution does, so that a remote that the query excludes, like {@code -remote:*}, is not a remote source.
-     * With cross-project search the verification stays the only check.
-     */
-    @Nullable
-    private VerificationException remoteSourceOfInto(LogicalPlan parsed) {
-        if (crossProjectModeDecider.crossProjectEnabled()) {
-            return null;
-        }
-        for (Into into : parsed.collect(Into.class)) {
-            for (UnresolvedRelation relation : into.child().collect(UnresolvedRelation.class)) {
-                String[] patterns = Strings.splitStringByCommaToArray(relation.indexPattern().indexPattern());
-                var clusters = indicesExpressionGrouper.groupIndices(IndicesOptions.DEFAULT, patterns, false).keySet();
-                if (clusters.stream().anyMatch(cluster -> RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY.equals(cluster) == false)) {
-                    return new VerificationException(List.of(Failure.fail(into, Into.UNSUPPORTED_SOURCE)));
-                }
-            }
-        }
-        return null;
     }
 
     private LogicalPlan optimizedPlan(LogicalPlan logicalPlan, LogicalPlanOptimizer logicalPlanOptimizer, PlanTimeProfile planTimeProfile) {

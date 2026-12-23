@@ -583,7 +583,8 @@ public class CsvTestsDataLoader {
         new InferenceConfig("test_dense_inference", TaskType.TEXT_EMBEDDING),
         new InferenceConfig("test_embedding_inference", TaskType.EMBEDDING),
         new InferenceConfig("test_reranker", TaskType.RERANK),
-        new InferenceConfig("test_completion", TaskType.COMPLETION)
+        new InferenceConfig("test_completion", TaskType.COMPLETION),
+        new InferenceConfig("test_decision", TaskType.DECISION)
     ).collect(toMap(InferenceConfig::id, Function.identity()));
 
     public static final Map<String, ViewConfig> VIEW_CONFIGS = Stream.of(
@@ -595,6 +596,7 @@ public class CsvTestsDataLoader {
         new ViewConfig("employees_not_rehired"),
         new ViewConfig("employees_all"),
         new ViewConfig("fillnull_employees", List.of(EsqlCapabilities.Cap.FILLNULL)),
+        new ViewConfig("eql_test_processes", List.of(EsqlCapabilities.Cap.EQL_COMMAND)),
         new ViewConfig("employees_extra"),
         new ViewConfig("employees_via_alias"),
         new ViewConfig("partial_mapping_view"),

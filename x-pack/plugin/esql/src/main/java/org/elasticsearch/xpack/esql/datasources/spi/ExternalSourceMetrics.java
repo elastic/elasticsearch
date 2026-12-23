@@ -14,7 +14,6 @@ import org.elasticsearch.telemetry.metric.LongCounter;
 import org.elasticsearch.telemetry.metric.LongHistogram;
 import org.elasticsearch.telemetry.metric.MeterRegistry;
 import org.elasticsearch.telemetry.metric.MetricAttributes;
-import org.elasticsearch.usage.RestOrigin;
 import org.elasticsearch.xpack.esql.datasources.spi.DataSourceTelemetryVocabulary.Type;
 
 import java.util.Arrays;
@@ -1200,11 +1199,12 @@ public final class ExternalSourceMetrics {
      * {@link #CLIENT_OTHER}. The header value itself is never returned.
      */
     public static String clientFromOrigin(@Nullable String origin) {
-        return switch (RestOrigin.fromHeader(origin)) {
-            case KIBANA -> CLIENT_KIBANA;
-            case NO_ORIGIN -> CLIENT_NONE;
-            case FLEET, LOGSTASH, OBSERVABILITY, CONNECTORS, ELASTIC_SYNTHETICS, CLOUD, UNKNOWN_ORIGIN -> CLIENT_OTHER;
-        };
+        if (origin == null || origin.isBlank()) {
+            return CLIENT_NONE;
+        }
+        String normalized = origin.strip().toLowerCase(Locale.ROOT);
+        boolean kibana = normalized.equals(CLIENT_KIBANA) || normalized.startsWith(CLIENT_KIBANA + "-");
+        return kibana ? CLIENT_KIBANA : CLIENT_OTHER;
     }
 
     /**

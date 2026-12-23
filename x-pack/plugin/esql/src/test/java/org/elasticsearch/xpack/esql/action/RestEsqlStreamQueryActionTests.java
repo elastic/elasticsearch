@@ -7,11 +7,6 @@
 
 package org.elasticsearch.xpack.esql.action;
 
-import org.elasticsearch.action.ActionListener;
-import org.elasticsearch.action.ActionRequest;
-import org.elasticsearch.action.ActionResponse;
-import org.elasticsearch.action.ActionType;
-import org.elasticsearch.cluster.project.TestProjectResolvers;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.settings.ClusterSettings;
@@ -19,17 +14,12 @@ import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.rest.RestRequest;
-import org.elasticsearch.tasks.CancellableTask;
-import org.elasticsearch.tasks.Task;
-import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.test.ClusterServiceUtils;
 import org.elasticsearch.test.ESTestCase;
-import org.elasticsearch.test.client.NoOpNodeClient;
 import org.elasticsearch.test.rest.FakeRestChannel;
 import org.elasticsearch.test.rest.FakeRestRequest;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
-import org.elasticsearch.usage.DirectClient;
 import org.elasticsearch.xcontent.NamedXContentRegistry;
 import org.elasticsearch.xcontent.XContentParseException;
 import org.elasticsearch.xcontent.XContentParser;
@@ -43,10 +33,8 @@ import org.junit.Before;
 import java.io.IOException;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 
 import static org.hamcrest.Matchers.allOf;
@@ -129,43 +117,6 @@ public class RestEsqlStreamQueryActionTests extends ESTestCase {
                 StreamMetrics.NOOP
             );
         });
-    }
-
-    public void testStreamQueryCarriesTheClientOfTheRequest() throws Exception {
-        String userAgent = "curl/8.7.1";
-        RestRequest request = new FakeRestRequest.Builder(NamedXContentRegistry.EMPTY).withHeaders(
-            new HashMap<>(Map.of("User-Agent", List.of(userAgent)))
-        ).withContent(new BytesArray("{\"query\": \"FROM idx\"}"), XContentType.JSON).build();
-        AtomicReference<ActionRequest> executed = new AtomicReference<>();
-        NoOpNodeClient client = new NoOpNodeClient(threadPool) {
-            @Override
-            public <Request extends ActionRequest, Response extends ActionResponse> Task executeAndReturnTask(
-                ActionType<Response> action,
-                Request actionRequest,
-                ActionListener<Response> listener
-            ) {
-                executed.set(actionRequest);
-                return new CancellableTask(1, "transport", action.name(), "", TaskId.EMPTY_TASK_ID, Map.of());
-            }
-
-            @Override
-            public String getLocalNodeId() {
-                return "node";
-            }
-        };
-        RestEsqlStreamQueryAction handlerWithProject = new RestEsqlStreamQueryAction(
-            new EsqlCapabilities.Builder(false).build(),
-            () -> true,
-            null,
-            null,
-            TestProjectResolvers.DEFAULT_PROJECT_ONLY,
-            clusterService,
-            StreamMetrics.NOOP
-        );
-
-        handlerWithProject.handleRequest(request, new FakeRestChannel(request, true), client);
-
-        assertThat(((EsqlQueryRequest) executed.get()).directClient(), equalTo(DirectClient.CURL));
     }
 
     public void testFormatMustBeNdjson() {

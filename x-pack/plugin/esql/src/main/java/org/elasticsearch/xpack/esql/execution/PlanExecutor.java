@@ -24,7 +24,6 @@ import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.telemetry.metric.MeterRegistry;
-import org.elasticsearch.usage.RestOrigin;
 import org.elasticsearch.usage.UsageService;
 import org.elasticsearch.xpack.core.esql.QueryMetricsListener;
 import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo;
@@ -63,6 +62,7 @@ import org.elasticsearch.xpack.esql.session.Versioned;
 import org.elasticsearch.xpack.esql.telemetry.Metrics;
 import org.elasticsearch.xpack.esql.telemetry.PlanTelemetry;
 import org.elasticsearch.xpack.esql.telemetry.PlanTelemetryManager;
+import org.elasticsearch.xpack.esql.telemetry.QueryMetric;
 import org.elasticsearch.xpack.esql.view.ViewResolver;
 
 import java.util.List;
@@ -345,7 +345,6 @@ public class PlanExecutor {
         // query (success, failure, cancellation) is attributed to the same client.
         final ThreadContext threadContext = services.transportService().getThreadPool().getThreadContext();
         final String client = clientOf(threadContext);
-        final RestOrigin restOrigin = RestOrigin.of(threadContext);
         // Resolution (glob expansion, footer reads, schema reconciliation) runs on the caller-supplied
         // executor rather than the SEARCH pool, so a wildcard external query cannot starve regular ES
         // searches or other ES|QL queries. The per-query multi-file metadata fan-out is bounded by
@@ -402,8 +401,8 @@ public class PlanExecutor {
         ActionListener<Versioned<Result>> executeListener = releasingListener;
 
         if (request.analyzeOnly() == false) {
-            metrics.total(restOrigin);
-            metrics.incDirectClientTotal(restOrigin, request.directClient());
+            QueryMetric clientId = QueryMetric.fromString("rest");
+            metrics.total(clientId);
             var begin = System.nanoTime();
             executeListener = wrap(
                 x -> onQuerySuccess(request, releasingListener, x, planTelemetry, services.usageService(), executionInfo, begin, client),
@@ -412,7 +411,7 @@ public class PlanExecutor {
                     session.planSnapshot().settings(),
                     releasingListener,
                     ex,
-                    restOrigin,
+                    clientId,
                     planTelemetry,
                     executionInfo,
                     begin,
@@ -446,15 +445,6 @@ public class PlanExecutor {
         return ActionListener.releaseBefore(reservation, listener);
     }
 
-    private void recordQuery(
-        EsqlQueryRequest request,
-        PlanTelemetry planTelemetry,
-        EsqlExecutionInfo executionInfo,
-        QueryMetricsListener.Outcome outcome
-    ) {
-        planTelemetryManager.recordQuery(planTelemetry, request.requestedTimeRange(), outcome, executionInfo.tookOrElapsed());
-    }
-
     private void onQuerySuccess(
         EsqlQueryRequest request,
         ActionListener<Versioned<Result>> listener,
@@ -467,7 +457,6 @@ public class PlanExecutor {
     ) {
         metrics.incSourceCommandSucceeded(planTelemetry.sourceCommand());
         planTelemetryManager.publish(planTelemetry, true);
-        recordQuery(request, planTelemetry, executionInfo, QueryMetricsListener.Outcome.SUCCESS);
         boolean partial = result != null && result.inner().completionInfo().partial();
         recordExternalSourceQuery(
             dataSourceModule.externalSourceMetrics(),
@@ -493,21 +482,19 @@ public class PlanExecutor {
         ResolvedSettings settings,
         ActionListener<Versioned<Result>> listener,
         Exception ex,
-        RestOrigin restOrigin,
+        QueryMetric clientId,
         PlanTelemetry planTelemetry,
         EsqlExecutionInfo executionInfo,
         long begin,
         String client,
         ExternalSourceResolver externalSourceResolver
     ) {
-        // The general ES|QL counters (metrics.total / metrics.failed) deliberately keep counting every query as "rest": changing
+        // The general ES|QL counters (metrics.total / metrics.failed, keyed by QueryMetric) deliberately stay on "rest": changing
         // them would alter dashboards outside the datasource telemetry. The external-source metrics split by client from the
-        // X-elastic-product-origin header with their own labels (see clientOf), so the two families can differ for the same query.
-        metrics.failed(restOrigin);
-        metrics.incDirectClientFailed(restOrigin, request.directClient());
+        // X-elastic-product-origin header instead (see clientOf), so the two families can differ for the same query.
+        metrics.failed(clientId);
         metrics.incSourceCommandFailed(planTelemetry.sourceCommand());
         planTelemetryManager.publish(planTelemetry, false);
-        recordQuery(request, planTelemetry, executionInfo, outcomeOf(ex));
         recordExternalSourceQuery(
             dataSourceModule.externalSourceMetrics(),
             queryLabels(client, planTelemetry),
@@ -611,6 +598,10 @@ public class PlanExecutor {
 
     public IndexResolver indexResolver() {
         return indexResolver;
+    }
+
+    public PlanTelemetryManager planTelemetryManager() {
+        return planTelemetryManager;
     }
 
     public Metrics metrics() {

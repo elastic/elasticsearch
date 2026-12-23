@@ -15,7 +15,9 @@ import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.StripeColumnScope;
 
+import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 
 /**
  * Cluster settings for ESQL external source caching.
@@ -414,6 +416,57 @@ public final class ExternalSourceCacheSettings {
         Setting.Property.NodeScope
     );
 
+    /**
+     * Fixed block size for aligned {@link DiskSlabByteCache.Kind#DATA} caching. Must be a power of
+     * two in {@code [1mb, 8mb]} (default {@code 2mb}).
+     */
+    public static final Setting<ByteSizeValue> DISK_CACHE_BLOCK_SIZE = new Setting<>(
+        "esql.external.cache.disk.block_size",
+        "2mb",
+        raw -> DiskSlabByteCache.parseBlockSize(raw, "esql.external.cache.disk.block_size"),
+        Setting.Property.NodeScope
+    );
+
+    /**
+     * Maximum interior cached-hole byte length bridged into a single backing-store range GET on a
+     * partial block hit ({@code 0b} disables bridging). Must be strictly less than
+     * {@link #DISK_CACHE_BLOCK_SIZE}.
+     */
+    public static final Setting<ByteSizeValue> DISK_CACHE_MAX_CACHED_HOLE_SIZE = new Setting<>(
+        "esql.external.cache.disk.max_cached_hole_size",
+        "1mb",
+        raw -> Setting.parseByteSize(
+            raw,
+            ByteSizeValue.ZERO,
+            ByteSizeValue.ofBytes(DiskSlabByteCache.MAX_BLOCK_SIZE_BYTES),
+            "esql.external.cache.disk.max_cached_hole_size"
+        ),
+        new Setting.Validator<>() {
+            @Override
+            public void validate(ByteSizeValue value) {}
+
+            @Override
+            public void validate(ByteSizeValue value, Map<Setting<?>, Object> settings) {
+                ByteSizeValue blockSize = (ByteSizeValue) settings.get(DISK_CACHE_BLOCK_SIZE);
+                if (blockSize != null && value.getBytes() >= blockSize.getBytes()) {
+                    throw new IllegalArgumentException(
+                        "esql.external.cache.disk.max_cached_hole_size ["
+                            + value.getStringRep()
+                            + "] must be strictly less than esql.external.cache.disk.block_size ["
+                            + blockSize.getStringRep()
+                            + "]"
+                    );
+                }
+            }
+
+            @Override
+            public Iterator<Setting<?>> settings() {
+                return List.<Setting<?>>of(DISK_CACHE_BLOCK_SIZE).iterator();
+            }
+        },
+        Setting.Property.NodeScope
+    );
+
     public static List<Setting<?>> settings() {
         return List.of(
             CACHE_SIZE,
@@ -438,7 +491,9 @@ public final class ExternalSourceCacheSettings {
             DISK_CACHE_ENABLED,
             DISK_CACHE_MAX_SIZE,
             DISK_CACHE_RANGE_READS_ENABLED,
-            DISK_CACHE_DATA_ADMISSION
+            DISK_CACHE_DATA_ADMISSION,
+            DISK_CACHE_BLOCK_SIZE,
+            DISK_CACHE_MAX_CACHED_HOLE_SIZE
         );
     }
 }

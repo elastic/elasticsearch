@@ -7,9 +7,12 @@
 
 package org.elasticsearch.xpack.esql.datasources.cache;
 
+import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.settings.SettingsModule;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.datasources.cache.DiskSlabByteCache.BlockKey;
 import org.elasticsearch.xpack.esql.datasources.cache.DiskSlabByteCache.DataAdmission;
 import org.elasticsearch.xpack.esql.datasources.cache.DiskSlabByteCache.Kind;
 import org.elasticsearch.xpack.esql.datasources.cache.DiskSlabByteCache.Layout;
@@ -31,6 +34,8 @@ import java.nio.channels.WritableByteChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.util.Arrays;
+import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -1257,6 +1262,125 @@ public class DiskSlabByteCacheTests extends ESTestCase {
         assertThrows(IllegalArgumentException.class, () -> DataAdmission.parse("invalid"));
         Settings s = Settings.builder().put(ExternalSourceCacheSettings.DISK_CACHE_DATA_ADMISSION.getKey(), "always").build();
         assertEquals("always", ExternalSourceCacheSettings.DISK_CACHE_DATA_ADMISSION.get(s));
+    }
+
+    public void testBlockAndHoleSettingsValidation() {
+        assertEquals(2L * 1024L * 1024L, ExternalSourceCacheSettings.DISK_CACHE_BLOCK_SIZE.get(Settings.EMPTY).getBytes());
+        assertEquals(1024L * 1024L, ExternalSourceCacheSettings.DISK_CACHE_MAX_CACHED_HOLE_SIZE.get(Settings.EMPTY).getBytes());
+
+        for (String valid : List.of("1mb", "2mb", "4mb", "8mb")) {
+            Settings s = Settings.builder()
+                .put(ExternalSourceCacheSettings.DISK_CACHE_BLOCK_SIZE.getKey(), valid)
+                .put(ExternalSourceCacheSettings.DISK_CACHE_MAX_CACHED_HOLE_SIZE.getKey(), "0b")
+                .build();
+            assertEquals(valid, ExternalSourceCacheSettings.DISK_CACHE_BLOCK_SIZE.get(s).getStringRep());
+        }
+        for (String invalid : List.of("512kb", "3mb", "16mb", "0b")) {
+            Settings s = Settings.builder().put(ExternalSourceCacheSettings.DISK_CACHE_BLOCK_SIZE.getKey(), invalid).build();
+            assertThrows(IllegalArgumentException.class, () -> ExternalSourceCacheSettings.DISK_CACHE_BLOCK_SIZE.get(s));
+        }
+
+        // Cross-setting validation: hole must be strictly < block_size.
+        Setting<?>[] settingsArray = ExternalSourceCacheSettings.settings().toArray(Setting<?>[]::new);
+        SettingsModule validModule = new SettingsModule(
+            Settings.builder()
+                .put(ExternalSourceCacheSettings.DISK_CACHE_BLOCK_SIZE.getKey(), "2mb")
+                .put(ExternalSourceCacheSettings.DISK_CACHE_MAX_CACHED_HOLE_SIZE.getKey(), "1mb")
+                .build(),
+            settingsArray
+        );
+        assertNotNull(validModule);
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> new SettingsModule(
+                Settings.builder()
+                    .put(ExternalSourceCacheSettings.DISK_CACHE_BLOCK_SIZE.getKey(), "1mb")
+                    .put(ExternalSourceCacheSettings.DISK_CACHE_MAX_CACHED_HOLE_SIZE.getKey(), "1mb")
+                    .build(),
+                settingsArray
+            )
+        );
+    }
+
+    public void testBlockKeyWriteDedupReadSliceIntoAndDoorkeeperDomainSeparation() throws Exception {
+        Path dir = createTempDir("disk-cache-block-key");
+        int blockSize = 4096;
+        StorageIdentity id = StorageIdentity.unique();
+        long fileLength = blockSize + 1000L; // block 0 = 4096, block 1 = 1000 (short EOF block)
+        BlockKey block0 = new BlockKey(id, "s3://b/f.parquet", "v1", fileLength, 0L);
+        BlockKey block1 = new BlockKey(id, "s3://b/f.parquet", "v1", fileLength, 1L);
+        byte[] data0 = randomByteArrayOfLength(blockSize);
+        byte[] data1 = randomByteArrayOfLength(1000);
+
+        try (
+            DiskSlabByteCache cache = new DiskSlabByteCache(
+                dir,
+                new Layout(64 * 1024, 2, 64 * 1024, 2, 4096, 1024),
+                16 * 1024,
+                512 * 1024,
+                1024,
+                DataAdmission.ALWAYS,
+                16,
+                32L * 1024L * 1024L,
+                TimeUnit.SECONDS.toNanos(5),
+                System::nanoTime,
+                Files::deleteIfExists,
+                path -> FileChannel.open(
+                    path,
+                    StandardOpenOption.CREATE,
+                    StandardOpenOption.TRUNCATE_EXISTING,
+                    StandardOpenOption.READ,
+                    StandardOpenOption.WRITE
+                ),
+                null,
+                blockSize,
+                1024
+            )
+        ) {
+            // Wrong length rejected before enqueueing.
+            assertFalse(cache.offerBlockAsync(block0, ByteBuffer.wrap(new byte[blockSize - 1])));
+            assertFalse(cache.offerBlockAsync(block1, ByteBuffer.wrap(new byte[blockSize])));
+
+            assertTrue(cache.offerBlockAsync(block0, ByteBuffer.wrap(data0)));
+            assertTrue(cache.offerBlockAsync(block1, ByteBuffer.wrap(data1)));
+            cache.awaitPendingWritesForTests(5_000);
+            assertEquals(0L, cache.pendingWriteBytes());
+            assertEquals(2L, cache.writes());
+
+            // Cheap write dedup skips already-indexed live block.
+            assertFalse(cache.offerBlockAsync(block0, ByteBuffer.wrap(data0)));
+            assertEquals(2L, cache.writes());
+
+            // Partial readSliceInto verifies full CRC32C and copies exact slice.
+            try (ReadLease lease = cache.tryAcquireRead(block0)) {
+                assertNotNull(lease);
+                ByteBuffer dst = ByteBuffer.allocate(500);
+                assertTrue(cache.readSliceInto(lease, 123, 500, dst));
+                dst.flip();
+                byte[] got = new byte[500];
+                dst.get(got);
+                assertArrayEquals(Arrays.copyOfRange(data0, 123, 623), got);
+            }
+            // Full readSliceInto on EOF short block.
+            try (ReadLease lease = cache.tryAcquireRead(block1)) {
+                assertNotNull(lease);
+                ByteBuffer dst = ByteBuffer.allocate(1000);
+                assertTrue(cache.readSliceInto(lease, 0, 1000, dst));
+                dst.flip();
+                byte[] got = new byte[1000];
+                dst.get(got);
+                assertArrayEquals(data1, got);
+            }
+        }
+
+        // Doorkeeper domain separation: admitting a RangeKey must not admit a BlockKey (first touch rejected).
+        RotatingBloomDoorkeeper dk = new RotatingBloomDoorkeeper();
+        RangeKey rk = new RangeKey(id, "s3://b/f.parquet", "v1", fileLength, 0L, blockSize);
+        BlockKey bk = new BlockKey(id, "s3://b/f.parquet", "v1", fileLength, 0L);
+        assertFalse(dk.shouldAdmit(rk));
+        assertTrue(dk.shouldAdmit(rk));
+        assertFalse(dk.shouldAdmit(bk));
+        assertTrue(dk.shouldAdmit(bk));
     }
 
     private static class InterceptingFileChannel extends FileChannel {

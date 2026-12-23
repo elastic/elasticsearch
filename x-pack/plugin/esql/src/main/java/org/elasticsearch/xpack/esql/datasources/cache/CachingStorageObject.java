@@ -14,6 +14,7 @@ import org.elasticsearch.core.Releasable;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.tasks.TaskCancelledException;
+import org.elasticsearch.xpack.esql.datasources.ExternalSourceSettings;
 import org.elasticsearch.xpack.esql.datasources.ResumeBypassingStorageObject;
 import org.elasticsearch.xpack.esql.datasources.StorageRetryCancellation;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectBufferFactory;
@@ -29,20 +30,27 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 
 /**
  * Decorates a {@link StorageObject} to serve immutable, versioned async range reads from
- * {@link DiskSlabByteCache} and asynchronously write back misses.
+ * {@link DiskSlabByteCache} using fixed file-offset-aligned blocks with a size-gated hybrid
+ * fallback to exact {@link DiskSlabByteCache.RangeKey} entries for small misses
+ * ({@code length < blockSize / 2}).
  *
  * <p><b>Fail-open bypass:</b> skips the cache when {@code version() == null}, the scheme is
- * {@code file}, {@code fileLength <= 0}, {@code length <= 0}, or {@code length > maxEntryBytes}.
+ * {@code file}, {@code fileLength <= 0}, {@code length <= 0}, or {@code length > Integer.MAX_VALUE}.
+ * Large reads exceeding {@link DiskSlabByteCache#maxEntryBytes()} are decomposed into fixed
+ * blocks and cached cleanly.
  */
 public final class CachingStorageObject implements StorageObject, ResumeBypassingStorageObject {
 
@@ -52,20 +60,31 @@ public final class CachingStorageObject implements StorageObject, ResumeBypassin
     private final DiskSlabByteCache cache;
     @Nullable
     private final ThreadContext threadContext;
+    private final int maxMissGetBytes;
 
     public CachingStorageObject(StorageObject delegate, DiskSlabByteCache cache) {
         this(delegate, cache, null);
     }
 
     public CachingStorageObject(StorageObject delegate, DiskSlabByteCache cache, @Nullable ThreadContext threadContext) {
+        this(
+            delegate,
+            cache,
+            threadContext,
+            BlockReadPlanner.alignMaxMissGetBytes(ExternalSourceSettings.BLOB_STORE_GET_SIZE_BYTES, cache.blockSizeBytes())
+        );
+    }
+
+    CachingStorageObject(StorageObject delegate, DiskSlabByteCache cache, @Nullable ThreadContext threadContext, int maxMissGetBytes) {
         this.delegate = Objects.requireNonNull(delegate, "delegate must not be null");
         this.cache = Objects.requireNonNull(cache, "cache must not be null");
         this.threadContext = threadContext;
+        this.maxMissGetBytes = BlockReadPlanner.alignMaxMissGetBytes(maxMissGetBytes, cache.blockSizeBytes());
     }
 
     /** Returns a copy wrapping {@code wrapper.apply(delegate)} so inner decorators stay below this cache layer. */
     public CachingStorageObject wrappingDelegate(UnaryOperator<StorageObject> wrapper) {
-        return new CachingStorageObject(wrapper.apply(delegate), cache, threadContext);
+        return new CachingStorageObject(wrapper.apply(delegate), cache, threadContext, maxMissGetBytes);
     }
 
     @Override
@@ -191,14 +210,61 @@ public final class CachingStorageObject implements StorageObject, ResumeBypassin
         ActionListener<DirectReadBuffer> listener,
         boolean barge
     ) {
-        DiskSlabByteCache.RangeKey key = tryBuildRangeKey(position, length);
-        if (key == null) {
+        if (cache.isDataRingEnabled() == false) {
             return delegate.startReadBytesAsync(position, length, factory, executor, listener, barge);
         }
+        FileContext ctx = tryResolveFileContext(position, length);
+        if (ctx == null) {
+            return delegate.startReadBytesAsync(position, length, factory, executor, listener, barge);
+        }
+        int blockSize = cache.blockSizeBytes();
+        long firstBlock = ctx.absOffset / blockSize;
+        long lastBlock = (ctx.absOffset + ctx.length - 1L) / blockSize;
+        int blockCount = Math.toIntExact(lastBlock - firstBlock + 1L);
+        boolean[] blockPresent = new boolean[blockCount];
+        for (int i = 0; i < blockCount; i++) {
+            blockPresent[i] = cache.hasBlockEntry(ctx.blockKey(firstBlock + i));
+        }
+
+        BlockReadPlanner.Plan plan = BlockReadPlanner.plan(
+            ctx.absOffset,
+            ctx.length,
+            ctx.fileLength,
+            ctx.viewStart,
+            ctx.viewEnd,
+            blockSize,
+            cache.maxCachedHoleBytes(),
+            maxMissGetBytes,
+            blockPresent
+        );
+
+        return switch (plan.mode()) {
+            case RANGE_FALLBACK -> handleRangeFallback(ctx, position, length, factory, executor, listener, barge);
+            case FULL_HIT -> serveFullBlockHit(ctx, plan, factory, executor, listener, barge);
+            case ALIGN_EXPAND_MISS -> serveAlignExpandMiss(ctx, plan, factory, executor, listener, barge);
+            case PARTIAL_HIT -> servePartialBlockHit(ctx, plan, factory, executor, listener, barge);
+        };
+    }
+
+    private Releasable handleRangeFallback(
+        FileContext ctx,
+        long position,
+        long length,
+        DirectBufferFactory factory,
+        Executor executor,
+        ActionListener<DirectReadBuffer> listener,
+        boolean barge
+    ) {
+        if (ctx.length > cache.maxEntryBytes()) {
+            cache.recordOversizedBypass();
+            return delegate.startReadBytesAsync(position, length, factory, executor, listener, barge);
+        }
+        DiskSlabByteCache.RangeKey key = ctx.rangeKey();
         if (cache.hasEntry(key)) {
+            cache.recordRangeFallbackHit();
             return serveFromCache(key, position, length, factory, executor, listener, barge);
         }
-        cache.recordMiss();
+        cache.recordRangeFallbackMiss();
         ActionListener<DirectReadBuffer> writeBackListener = new ActionListener<>() {
             @Override
             public void onResponse(DirectReadBuffer buf) {
@@ -219,6 +285,599 @@ public final class CachingStorageObject implements StorageObject, ResumeBypassin
             }
         };
         return delegate.startReadBytesAsync(position, length, factory, executor, writeBackListener, barge);
+    }
+
+    private Releasable serveAlignExpandMiss(
+        FileContext ctx,
+        BlockReadPlanner.Plan plan,
+        DirectBufferFactory factory,
+        Executor executor,
+        ActionListener<DirectReadBuffer> listener,
+        boolean barge
+    ) {
+        cache.recordBlockMiss(plan.alignExpandExtraBytes(), plan.bridgedHoleBytes());
+        // Zero-copy fast path for a single exact-fit aligned miss run.
+        if (plan.missRuns().size() == 1) {
+            BlockReadPlanner.MissRun run = plan.missRuns().get(0);
+            if (run.fetchAbsOffset() == ctx.absOffset && run.fetchLength() == ctx.length) {
+                ActionListener<DirectReadBuffer> writeBackListener = new ActionListener<>() {
+                    @Override
+                    public void onResponse(DirectReadBuffer buf) {
+                        try {
+                            ByteBuffer bb = buf.buffer();
+                            if (bb.remaining() == run.fetchLength()) {
+                                offerRunBlocks(ctx, run, bb);
+                            }
+                        } catch (RuntimeException e) {
+                            logger.debug("disk cache offerBlockAsync failed for [{}]", ctx.canonicalUri, e);
+                        }
+                        listener.onResponse(buf);
+                    }
+
+                    @Override
+                    public void onFailure(Exception e) {
+                        listener.onFailure(e);
+                    }
+                };
+                return delegate.startReadBytesAsync(
+                    run.fetchAbsOffset() - ctx.viewStart,
+                    run.fetchLength(),
+                    factory,
+                    executor,
+                    writeBackListener,
+                    barge
+                );
+            }
+        }
+        return executeScatterGather(ctx, List.of(), plan.missRuns(), factory, executor, listener, barge);
+    }
+
+    private Releasable servePartialBlockHit(
+        FileContext ctx,
+        BlockReadPlanner.Plan plan,
+        DirectBufferFactory factory,
+        Executor executor,
+        ActionListener<DirectReadBuffer> listener,
+        boolean barge
+    ) {
+        cache.recordBlockPartialHit(plan.alignExpandExtraBytes(), plan.bridgedHoleBytes());
+        return executeScatterGather(ctx, plan.hitBlocks(), plan.missRuns(), factory, executor, listener, barge);
+    }
+
+    private Releasable serveFullBlockHit(
+        FileContext ctx,
+        BlockReadPlanner.Plan plan,
+        DirectBufferFactory factory,
+        Executor executor,
+        ActionListener<DirectReadBuffer> listener,
+        boolean barge
+    ) {
+        cache.recordBlockHit();
+        AtomicBoolean cancelled = new AtomicBoolean();
+        AtomicBoolean startedOrAborted = new AtomicBoolean();
+        AtomicReference<Releasable> fallbackHandle = new AtomicReference<>(() -> {});
+        Supplier<ThreadContext.StoredContext> storedContext = threadContext == null ? null : threadContext.newRestorableContext(false);
+        StorageRetryCancellation.ContextSnapshot callerContext = StorageRetryCancellation.captureContext();
+        CacheInsertionObserver callerObserver = CacheInsertionObserver.current();
+        DiskSlabByteCache.ReadTask task = new DiskSlabByteCache.ReadTask() {
+            @Override
+            public void run() {
+                if (startedOrAborted.compareAndSet(false, true) == false) {
+                    return;
+                }
+                runUnder(storedContext, callerContext, callerObserver, () -> {
+                    if (cancelled.get()) {
+                        listener.onFailure(new TaskCancelledException("disk cache read cancelled"));
+                        return;
+                    }
+                    final DirectReadBuffer target;
+                    try {
+                        target = factory.allocateWritableWindow(ctx.length);
+                    } catch (Exception e) {
+                        listener.onFailure(e);
+                        return;
+                    }
+                    ByteBuffer targetBase = target.buffer().duplicate();
+                    List<BlockReadPlanner.HitBlock> missed = null;
+                    boolean drbClosed = false;
+                    try {
+                        for (BlockReadPlanner.HitBlock hb : plan.hitBlocks()) {
+                            if (cancelled.get()) {
+                                target.close();
+                                drbClosed = true;
+                                listener.onFailure(new TaskCancelledException("disk cache read cancelled"));
+                                return;
+                            }
+                            DiskSlabByteCache.ReadLease lease = cache.tryAcquireRead(ctx.blockKey(hb.blockIndex()));
+                            if (lease == null) {
+                                if (missed == null) {
+                                    missed = new ArrayList<>();
+                                }
+                                missed.add(hb);
+                                continue;
+                            }
+                            boolean ok = false;
+                            try {
+                                ByteBuffer dst = targetBase.duplicate();
+                                dst.position(hb.targetOffset()).limit(hb.targetOffset() + hb.sliceLength());
+                                ok = cache.readSliceInto(lease, hb.sliceOffset(), hb.sliceLength(), dst);
+                            } catch (Exception e) {
+                                logger.debug(
+                                    "disk cache readSliceInto threw for [{}#{}]; failing open",
+                                    ctx.canonicalUri,
+                                    hb.blockIndex(),
+                                    e
+                                );
+                            } finally {
+                                lease.close();
+                            }
+                            if (ok == false) {
+                                if (missed == null) {
+                                    missed = new ArrayList<>();
+                                }
+                                missed.add(hb);
+                            }
+                        }
+                    } catch (Error err) {
+                        if (drbClosed == false) {
+                            try {
+                                target.close();
+                            } catch (Throwable closeEx) {
+                                if (closeEx != err) {
+                                    err.addSuppressed(closeEx);
+                                }
+                            }
+                        }
+                        throw err;
+                    }
+                    if (missed == null) {
+                        boolean handedOff = false;
+                        try {
+                            target.buffer().position(0).limit(ctx.length);
+                            listener.onResponse(target);
+                            handedOff = true;
+                        } catch (Exception e) {
+                            if (handedOff == false) {
+                                try {
+                                    target.close();
+                                } catch (Exception closeEx) {
+                                    if (closeEx != e) {
+                                        e.addSuppressed(closeEx);
+                                    }
+                                }
+                            }
+                            throw e;
+                        }
+                        return;
+                    }
+                    // At least one block was evicted or failed CRC: fall back only the missing blocks into target.
+                    ScatterGatherState state = new ScatterGatherState(
+                        ctx,
+                        target,
+                        targetBase,
+                        factory,
+                        executor,
+                        listener,
+                        barge,
+                        storedContext,
+                        callerContext,
+                        callerObserver
+                    );
+                    if (cancelled.get()) {
+                        state.cancel();
+                        state.releaseDispatchRef();
+                        return;
+                    }
+                    fallbackHandle.set(state::cancel);
+                    try {
+                        for (BlockReadPlanner.HitBlock hb : missed) {
+                            state.startBlockFallback(hb);
+                        }
+                    } finally {
+                        state.releaseDispatchRef();
+                    }
+                    if (cancelled.get()) {
+                        state.cancel();
+                    }
+                });
+            }
+
+            @Override
+            public void abort() {
+                if (startedOrAborted.compareAndSet(false, true) == false) {
+                    return;
+                }
+                runUnder(storedContext, callerContext, callerObserver, () -> {
+                    if (cancelled.get()) {
+                        listener.onFailure(new TaskCancelledException("disk cache read cancelled"));
+                    } else {
+                        listener.onFailure(new IOException("disk cache closed"));
+                    }
+                });
+            }
+        };
+        try {
+            cache.submitRead(task);
+        } catch (RejectedExecutionException rejected) {
+            return delegate.startReadBytesAsync(ctx.absOffset - ctx.viewStart, ctx.length, factory, executor, listener, barge);
+        }
+        return () -> {
+            cancelled.set(true);
+            fallbackHandle.get().close();
+        };
+    }
+
+    private Releasable executeScatterGather(
+        FileContext ctx,
+        List<BlockReadPlanner.HitBlock> hitBlocks,
+        List<BlockReadPlanner.MissRun> missRuns,
+        DirectBufferFactory factory,
+        Executor executor,
+        ActionListener<DirectReadBuffer> listener,
+        boolean barge
+    ) {
+        final DirectReadBuffer target;
+        try {
+            target = factory.allocateWritableWindow(ctx.length);
+        } catch (Exception e) {
+            listener.onFailure(e);
+            return () -> {};
+        }
+        ByteBuffer targetBase = target.buffer().duplicate();
+        Supplier<ThreadContext.StoredContext> storedContext = threadContext == null ? null : threadContext.newRestorableContext(false);
+        StorageRetryCancellation.ContextSnapshot callerContext = StorageRetryCancellation.captureContext();
+        CacheInsertionObserver callerObserver = CacheInsertionObserver.current();
+
+        ScatterGatherState state = new ScatterGatherState(
+            ctx,
+            target,
+            targetBase,
+            factory,
+            executor,
+            listener,
+            barge,
+            storedContext,
+            callerContext,
+            callerObserver
+        );
+        try {
+            if (hitBlocks.isEmpty() == false) {
+                state.submitHitBlocks(hitBlocks);
+            }
+            for (BlockReadPlanner.MissRun run : missRuns) {
+                if (state.isAborted()) {
+                    break;
+                }
+                state.startMissRun(run);
+            }
+        } finally {
+            state.releaseDispatchRef();
+        }
+        return state::cancel;
+    }
+
+    private final class ScatterGatherState {
+        private final FileContext ctx;
+        private final DirectReadBuffer target;
+        private final ByteBuffer targetBase;
+        private final DirectBufferFactory factory;
+        private final Executor executor;
+        private final ActionListener<DirectReadBuffer> listener;
+        private final boolean barge;
+        @Nullable
+        private final Supplier<ThreadContext.StoredContext> storedContext;
+        private final StorageRetryCancellation.ContextSnapshot callerContext;
+        @Nullable
+        private final CacheInsertionObserver callerObserver;
+
+        // targetRefs starts at 1 for the dispatch owner; target.close() runs strictly when it reaches 0 and handedOff is false.
+        private final AtomicInteger targetRefs = new AtomicInteger(1);
+        // remainingOps starts at 1 for the dispatch owner so completion cannot fire until every op is registered.
+        private final AtomicInteger remainingOps = new AtomicInteger(1);
+        private final AtomicBoolean completed = new AtomicBoolean();
+        private final AtomicBoolean cancelled = new AtomicBoolean();
+        private final AtomicBoolean handedOff = new AtomicBoolean();
+        private final List<Releasable> handles = new ArrayList<>();
+
+        private ScatterGatherState(
+            FileContext ctx,
+            DirectReadBuffer target,
+            ByteBuffer targetBase,
+            DirectBufferFactory factory,
+            Executor executor,
+            ActionListener<DirectReadBuffer> listener,
+            boolean barge,
+            @Nullable Supplier<ThreadContext.StoredContext> storedContext,
+            StorageRetryCancellation.ContextSnapshot callerContext,
+            @Nullable CacheInsertionObserver callerObserver
+        ) {
+            this.ctx = ctx;
+            this.target = target;
+            this.targetBase = targetBase;
+            this.factory = factory;
+            this.executor = executor;
+            this.listener = listener;
+            this.barge = barge;
+            this.storedContext = storedContext;
+            this.callerContext = callerContext;
+            this.callerObserver = callerObserver;
+        }
+
+        private boolean isAborted() {
+            return cancelled.get() || completed.get();
+        }
+
+        private void registerHandle(Releasable handle) {
+            boolean cancelNow = false;
+            synchronized (handles) {
+                if (isAborted()) {
+                    cancelNow = true;
+                } else {
+                    handles.add(handle);
+                }
+            }
+            if (cancelNow) {
+                closeQuietly(handle);
+            }
+        }
+
+        private void cancelHandles() {
+            List<Releasable> toClose;
+            synchronized (handles) {
+                if (handles.isEmpty()) {
+                    return;
+                }
+                toClose = new ArrayList<>(handles);
+                handles.clear();
+            }
+            for (Releasable handle : toClose) {
+                closeQuietly(handle);
+            }
+        }
+
+        private void cancel() {
+            cancelled.set(true);
+            cancelHandles();
+            if (completed.compareAndSet(false, true)) {
+                listener.onFailure(new TaskCancelledException("disk cache read cancelled"));
+            }
+        }
+
+        private void beginOp() {
+            targetRefs.incrementAndGet();
+            remainingOps.incrementAndGet();
+        }
+
+        private void completeOp(@Nullable Exception failure) {
+            boolean shouldFail = false;
+            if (failure != null) {
+                cancelled.set(true);
+                cancelHandles();
+                shouldFail = completed.compareAndSet(false, true);
+            }
+            boolean decremented = false;
+            try {
+                if (shouldFail) {
+                    listener.onFailure(failure);
+                }
+                int remaining = remainingOps.decrementAndGet();
+                decremented = true;
+                boolean shouldDeliver = failure == null
+                    && remaining == 0
+                    && cancelled.get() == false
+                    && completed.compareAndSet(false, true);
+                if (shouldDeliver) {
+                    target.buffer().position(0).limit(ctx.length);
+                    listener.onResponse(target);
+                    handedOff.set(true);
+                }
+            } finally {
+                if (decremented == false) {
+                    remainingOps.decrementAndGet();
+                }
+                if (targetRefs.decrementAndGet() == 0 && handedOff.get() == false) {
+                    target.close();
+                }
+            }
+        }
+
+        private void releaseDispatchRef() {
+            completeOp(null);
+        }
+
+        private void submitHitBlocks(List<BlockReadPlanner.HitBlock> hitBlocks) {
+            beginOp();
+            AtomicBoolean startedOrAborted = new AtomicBoolean();
+            DiskSlabByteCache.ReadTask task = new DiskSlabByteCache.ReadTask() {
+                @Override
+                public void run() {
+                    if (startedOrAborted.compareAndSet(false, true) == false) {
+                        return;
+                    }
+                    runUnder(storedContext, callerContext, callerObserver, () -> {
+                        Exception failure = null;
+                        try {
+                            for (BlockReadPlanner.HitBlock hb : hitBlocks) {
+                                if (isAborted()) {
+                                    break;
+                                }
+                                DiskSlabByteCache.ReadLease lease = cache.tryAcquireRead(ctx.blockKey(hb.blockIndex()));
+                                if (lease == null) {
+                                    startBlockFallback(hb);
+                                    continue;
+                                }
+                                boolean ok = false;
+                                try {
+                                    ByteBuffer dst = targetBase.duplicate();
+                                    dst.position(hb.targetOffset()).limit(hb.targetOffset() + hb.sliceLength());
+                                    ok = cache.readSliceInto(lease, hb.sliceOffset(), hb.sliceLength(), dst);
+                                } catch (Exception e) {
+                                    logger.debug(
+                                        "disk cache readSliceInto threw for [{}#{}]; falling back",
+                                        ctx.canonicalUri,
+                                        hb.blockIndex(),
+                                        e
+                                    );
+                                } finally {
+                                    lease.close();
+                                }
+                                if (ok == false && isAborted() == false) {
+                                    startBlockFallback(hb);
+                                }
+                            }
+                        } catch (Exception e) {
+                            failure = e;
+                        } catch (Error err) {
+                            failure = new RuntimeException(err);
+                            throw err;
+                        } finally {
+                            completeOp(failure);
+                        }
+                    });
+                }
+
+                @Override
+                public void abort() {
+                    if (startedOrAborted.compareAndSet(false, true) == false) {
+                        return;
+                    }
+                    runUnder(
+                        storedContext,
+                        callerContext,
+                        callerObserver,
+                        () -> completeOp(
+                            cancelled.get() ? new TaskCancelledException("disk cache read cancelled") : new IOException("disk cache closed")
+                        )
+                    );
+                }
+            };
+            try {
+                cache.submitRead(task);
+            } catch (RejectedExecutionException rejected) {
+                try {
+                    for (BlockReadPlanner.HitBlock hb : hitBlocks) {
+                        if (isAborted()) {
+                            break;
+                        }
+                        startBlockFallback(hb);
+                    }
+                } finally {
+                    completeOp(null);
+                }
+            }
+        }
+
+        private void startBlockFallback(BlockReadPlanner.HitBlock hb) {
+            long alignedEnd = Math.min(ctx.fileLength, hb.blockFileOffset() + hb.expectedBlockLength());
+            long fetchStart = Math.max(hb.blockFileOffset(), ctx.viewStart);
+            long fetchEnd = Math.min(alignedEnd, ctx.viewEnd);
+            int fetchLen = Math.toIntExact(fetchEnd - fetchStart);
+            int overlapOffset = Math.toIntExact((hb.blockFileOffset() + hb.sliceOffset()) - fetchStart);
+            List<BlockReadPlanner.BlockSlice> toCache = (fetchStart == hb.blockFileOffset() && fetchEnd == alignedEnd)
+                ? List.of(new BlockReadPlanner.BlockSlice(hb.blockIndex(), 0, hb.expectedBlockLength()))
+                : List.of();
+            BlockReadPlanner.MissRun run = new BlockReadPlanner.MissRun(
+                fetchStart,
+                fetchLen,
+                overlapOffset,
+                hb.targetOffset(),
+                hb.sliceLength(),
+                toCache
+            );
+            startMissRun(run);
+        }
+
+        private void startMissRun(BlockReadPlanner.MissRun run) {
+            beginOp();
+            AtomicBoolean finished = new AtomicBoolean();
+            ActionListener<DirectReadBuffer> missListener = new ActionListener<>() {
+                @Override
+                public void onResponse(DirectReadBuffer missBuf) {
+                    if (finished.compareAndSet(false, true) == false) {
+                        missBuf.close();
+                        return;
+                    }
+                    Exception failure = null;
+                    try {
+                        ByteBuffer bb = missBuf.buffer();
+                        if (bb.remaining() != run.fetchLength()) {
+                            failure = new IOException(
+                                "short read from backing storage: expected [" + run.fetchLength() + "] bytes, got [" + bb.remaining() + "]"
+                            );
+                        } else if (isAborted() == false) {
+                            int startPos = bb.position();
+                            ByteBuffer src = bb.duplicate();
+                            src.position(startPos + run.bufferOverlapOffset())
+                                .limit(startPos + run.bufferOverlapOffset() + run.overlapLength());
+                            ByteBuffer dst = targetBase.duplicate();
+                            dst.position(run.targetOffset()).limit(run.targetOffset() + run.overlapLength());
+                            dst.put(src);
+                            try {
+                                offerRunBlocks(ctx, run, bb);
+                            } catch (RuntimeException e) {
+                                logger.debug("disk cache offerBlockAsync failed for [{}]", ctx.canonicalUri, e);
+                            }
+                        }
+                    } catch (Exception e) {
+                        failure = e;
+                    } catch (Error err) {
+                        failure = new RuntimeException(err);
+                        throw err;
+                    } finally {
+                        try {
+                            missBuf.close();
+                        } finally {
+                            completeOp(failure);
+                        }
+                    }
+                }
+
+                @Override
+                public void onFailure(Exception e) {
+                    if (finished.compareAndSet(false, true) == false) {
+                        return;
+                    }
+                    completeOp(e);
+                }
+            };
+            try {
+                Releasable handle = delegate.startReadBytesAsync(
+                    run.fetchAbsOffset() - ctx.viewStart,
+                    run.fetchLength(),
+                    factory,
+                    executor,
+                    missListener,
+                    barge
+                );
+                registerHandle(handle);
+            } catch (Exception e) {
+                if (finished.compareAndSet(false, true)) {
+                    completeOp(e);
+                }
+            } catch (Error err) {
+                if (finished.compareAndSet(false, true)) {
+                    completeOp(new RuntimeException(err));
+                }
+                throw err;
+            }
+        }
+    }
+
+    private void offerRunBlocks(FileContext ctx, BlockReadPlanner.MissRun run, ByteBuffer missBuffer) {
+        int basePos = missBuffer.position();
+        for (BlockReadPlanner.BlockSlice bs : run.blocksToCache()) {
+            ByteBuffer slice = missBuffer.duplicate();
+            slice.position(basePos + bs.bufferOffset()).limit(basePos + bs.bufferOffset() + bs.length());
+            cache.offerBlockAsync(ctx.blockKey(bs.blockIndex()), slice);
+        }
+    }
+
+    private static void closeQuietly(Releasable releasable) {
+        try {
+            releasable.close();
+        } catch (Exception e) {
+            logger.debug("failed to cancel in-flight disk cache fallback read", e);
+        }
     }
 
     private Releasable serveFromCache(
@@ -377,9 +1036,28 @@ public final class CachingStorageObject implements StorageObject, ResumeBypassin
         }
     }
 
+    private record FileContext(
+        StorageIdentity identity,
+        String canonicalUri,
+        String version,
+        long fileLength,
+        long absOffset,
+        int length,
+        long viewStart,
+        long viewEnd
+    ) {
+        DiskSlabByteCache.BlockKey blockKey(long blockIndex) {
+            return new DiskSlabByteCache.BlockKey(identity, canonicalUri, version, fileLength, blockIndex);
+        }
+
+        DiskSlabByteCache.RangeKey rangeKey() {
+            return new DiskSlabByteCache.RangeKey(identity, canonicalUri, version, fileLength, absOffset, length);
+        }
+    }
+
     @Nullable
-    private DiskSlabByteCache.RangeKey tryBuildRangeKey(long position, long length) {
-        if (position < 0 || length <= 0 || length > cache.maxEntryBytes()) {
+    private FileContext tryResolveFileContext(long position, long length) {
+        if (position < 0 || length <= 0 || length > Integer.MAX_VALUE) {
             return null;
         }
         StoragePath path = delegate.path();
@@ -394,7 +1072,8 @@ public final class CachingStorageObject implements StorageObject, ResumeBypassin
         if (identity == null) {
             return null;
         }
-        if (delegate.knownLength() <= 0) {
+        long knownLen = delegate.knownLength();
+        if (knownLen <= 0) {
             return null;
         }
         final long fileLength;
@@ -415,7 +1094,29 @@ public final class CachingStorageObject implements StorageObject, ResumeBypassin
         if (absOffset < 0) {
             return null;
         }
-        return new DiskSlabByteCache.RangeKey(identity, path.toString(), version, fileLength, absOffset, (int) length);
+        long reqEnd;
+        try {
+            reqEnd = Math.addExact(absOffset, length);
+        } catch (ArithmeticException e) {
+            return null;
+        }
+        if (reqEnd > fileLength) {
+            return null;
+        }
+        long viewStart = absOffset - position;
+        if (viewStart < 0) {
+            return null;
+        }
+        long viewEnd;
+        try {
+            viewEnd = Math.min(fileLength, Math.addExact(viewStart, knownLen));
+        } catch (ArithmeticException e) {
+            viewEnd = fileLength;
+        }
+        if (absOffset < viewStart || reqEnd > viewEnd) {
+            return null;
+        }
+        return new FileContext(identity, path.toString(), version, fileLength, absOffset, (int) length, viewStart, viewEnd);
     }
 
     @Override

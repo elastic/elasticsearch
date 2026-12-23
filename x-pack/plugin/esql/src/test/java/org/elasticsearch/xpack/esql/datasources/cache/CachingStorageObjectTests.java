@@ -115,7 +115,7 @@ public class CachingStorageObjectTests extends ESTestCase {
         }
     }
 
-    public void testVersionNullFileSchemeAndOversizedBypass() throws Exception {
+    public void testVersionNullFileSchemeAndUnknownLengthBypass() throws Exception {
         Path dir = createTempDir("caching-obj-bypass");
         byte[] content = randomByteArrayOfLength(8192);
         StorageIdentity id = StorageIdentity.unique();
@@ -130,10 +130,6 @@ public class CachingStorageObjectTests extends ESTestCase {
             FakeStorageObject localFile = new FakeStorageObject(id, "file:///tmp/local.parquet", content, "v1", content.length, 0L);
             readAsync(new CachingStorageObject(localFile, cache), 0, 512, Runnable::run);
 
-            // length > maxEntryBytes
-            FakeStorageObject bigRead = new FakeStorageObject(id, "s3://bucket/big.parquet", content, "v1", content.length, 0L);
-            readAsync(new CachingStorageObject(bigRead, cache), 0, 2048, Runnable::run);
-
             // unknown length (<= 0)
             FakeStorageObject unknownLen = new FakeStorageObject(id, "s3://bucket/unknown.parquet", content, "v1", READ_TO_END_LEN, 0L);
             readAsync(new CachingStorageObject(unknownLen, cache), 0, 512, Runnable::run);
@@ -143,6 +139,327 @@ public class CachingStorageObjectTests extends ESTestCase {
             assertEquals(0L, cache.misses());
             assertEquals(0L, cache.writes());
         }
+    }
+
+    public void testOversizedReadCachesViaBlocks() throws Exception {
+        Path dir = createTempDir("caching-obj-oversized-blocks");
+        int blockSize = 2048;
+        int maxEntry = 4096;
+        byte[] content = randomByteArrayOfLength(12 * 1024);
+        StorageIdentity id = StorageIdentity.unique();
+
+        try (DiskSlabByteCache cache = newBlockCache(dir, maxEntry, blockSize, 1024, DiskSlabByteCache.DataAdmission.ALWAYS)) {
+            FakeStorageObject delegate = new FakeStorageObject(id, "s3://bucket/big.parquet", content, "v1", content.length, 0L);
+            CachingStorageObject cached = new CachingStorageObject(delegate, cache, null, 2 * blockSize);
+
+            // 10 KiB > maxEntry (4 KiB): decomposed into 5 x 2 KiB blocks and cached cleanly.
+            byte[] first = readAsync(cached, 0, 10 * 1024, Runnable::run);
+            assertArrayEquals(Arrays.copyOfRange(content, 0, 10 * 1024), first);
+            cache.awaitPendingWritesForTests(5000);
+            assertEquals(0L, cache.oversizedBypasses());
+            assertEquals(1L, cache.blockMisses());
+            assertEquals(5L, cache.writes());
+            int readsAfterCold = delegate.reads.get();
+            assertEquals(3, readsAfterCold); // 4 KiB + 4 KiB + 2 KiB
+
+            byte[] second = readAsync(cached, 0, 10 * 1024, Runnable::run);
+            assertArrayEquals(first, second);
+            assertEquals(readsAfterCold, delegate.reads.get());
+            assertEquals(1L, cache.blockHits());
+        }
+    }
+
+    public void testCrossProjectionBlockReuseAndSmallReadGuard() throws Exception {
+        Path dir = createTempDir("caching-obj-cross-proj");
+        int blockSize = 4096;
+        byte[] content = randomByteArrayOfLength(16 * 1024);
+        StorageIdentity id = StorageIdentity.unique();
+
+        try (DiskSlabByteCache cache = newBlockCache(dir, 16 * 1024, blockSize, 1024, DiskSlabByteCache.DataAdmission.ALWAYS)) {
+            FakeStorageObject delegate = new FakeStorageObject(id, "s3://bucket/hits.parquet", content, "v1", content.length, 0L);
+            CachingStorageObject cached = new CachingStorageObject(delegate, cache, null, 4 * blockSize);
+
+            // Wide projection [0, 7300) aligns to [0, 8192) -> caches blocks 0 and 1.
+            byte[] wide = readAsync(cached, 0, 7300, Runnable::run);
+            assertArrayEquals(Arrays.copyOfRange(content, 0, 7300), wide);
+            cache.awaitPendingWritesForTests(5000);
+            assertEquals(1, delegate.reads.get());
+            assertEquals(8192L - 7300L, cache.alignExpandExtraBytes());
+
+            // Narrower projection [0, 3200) hits block 0 with zero backing reads.
+            byte[] narrow = readAsync(cached, 0, 3200, Runnable::run);
+            assertArrayEquals(Arrays.copyOfRange(content, 0, 3200), narrow);
+            assertEquals(1, delegate.reads.get());
+            assertEquals(1L, cache.blockHits());
+
+            // Small read inside populated block 1 [4100, 4600) hits block 1 for free.
+            byte[] smallHit = readAsync(cached, 4100, 500, Runnable::run);
+            assertArrayEquals(Arrays.copyOfRange(content, 4100, 4600), smallHit);
+            assertEquals(1, delegate.reads.get());
+            assertEquals(2L, cache.blockHits());
+
+            // Small cold miss in uncached block 3 [12_400, 12_900) (< B/2) uses exact RangeKey with 0 extra bytes.
+            long extraBefore = cache.alignExpandExtraBytes();
+            byte[] smallMiss = readAsync(cached, 12_400, 500, Runnable::run);
+            assertArrayEquals(Arrays.copyOfRange(content, 12_400, 12_900), smallMiss);
+            cache.awaitPendingWritesForTests(5000);
+            assertEquals(2, delegate.reads.get());
+            assertEquals(1L, cache.rangeFallbackMisses());
+            assertEquals(extraBefore, cache.alignExpandExtraBytes());
+
+            byte[] smallWarm = readAsync(cached, 12_400, 500, Runnable::run);
+            assertArrayEquals(smallMiss, smallWarm);
+            assertEquals(2, delegate.reads.get());
+            assertEquals(1L, cache.rangeFallbackHits());
+        }
+    }
+
+    public void testPartialHitTrimsSplitsAndRecoversFromCorruptBlock() throws Exception {
+        Path dir = createTempDir("caching-obj-partial-corrupt");
+        int blockSize = 4096;
+        byte[] content = randomByteArrayOfLength(4 * blockSize);
+        StorageIdentity id = StorageIdentity.unique();
+        AtomicInteger openBuffers = new AtomicInteger();
+        DirectBufferFactory trackingFactory = len -> {
+            openBuffers.incrementAndGet();
+            return new DirectReadBuffer(ByteBuffer.allocate(len), openBuffers::decrementAndGet);
+        };
+
+        try (DiskSlabByteCache cache = newBlockCache(dir, 16 * 1024, blockSize, 1024, DiskSlabByteCache.DataAdmission.ALWAYS)) {
+            FakeStorageObject delegate = new FakeStorageObject(id, "s3://bucket/partial.parquet", content, "v1", content.length, 0L);
+            CachingStorageObject cached = new CachingStorageObject(delegate, cache, null, 4 * blockSize);
+
+            // Populate block 0 and block 2 (leave blocks 1 and 3 empty).
+            assertArrayEquals(Arrays.copyOfRange(content, 0, blockSize), readAsync(cached, 0, blockSize, Runnable::run));
+            assertArrayEquals(
+                Arrays.copyOfRange(content, 2 * blockSize, 3 * blockSize),
+                readAsync(cached, 2 * blockSize, blockSize, Runnable::run)
+            );
+            cache.awaitPendingWritesForTests(5000);
+            assertEquals(2, delegate.reads.get());
+
+            // Corrupt the first byte of the data slab (block 0 payload).
+            Path dataSlab = cache.slabPathForTests(0);
+            assertNotNull(dataSlab);
+            try (FileChannel ch = FileChannel.open(dataSlab, StandardOpenOption.READ, StandardOpenOption.WRITE)) {
+                ByteBuffer one = ByteBuffer.allocate(1);
+                ch.read(one, 16);
+                one.flip();
+                one.put(0, (byte) (one.get(0) ^ 0xFF));
+                ch.write(one, 16);
+            }
+
+            // Read [0, 4*B): blocks 0 and 2 hit initially, 1 and 3 split across cached block 2.
+            // Block 0 fails CRC and transparently falls back to delegate without failing or leaking buffers.
+            CountDownLatch latch = new CountDownLatch(1);
+            AtomicReference<byte[]> out = new AtomicReference<>();
+            AtomicReference<Exception> err = new AtomicReference<>();
+            cached.readBytesAsync(0, 4 * blockSize, trackingFactory, Runnable::run, ActionListener.wrap(buf -> {
+                try {
+                    byte[] bytes = new byte[buf.buffer().remaining()];
+                    buf.buffer().get(bytes);
+                    out.set(bytes);
+                } finally {
+                    buf.close();
+                    latch.countDown();
+                }
+            }, e -> {
+                err.set(e);
+                latch.countDown();
+            }));
+            assertTrue(latch.await(5, TimeUnit.SECONDS));
+            assertNull(err.get());
+            assertArrayEquals(content, out.get());
+            assertEquals(0, openBuffers.get());
+            assertEquals(1L, cache.blockPartialHits());
+            assertEquals(1L, cache.corruptOrIoErrors());
+            assertEquals(0L, cache.bridgedHoleBytes());
+        }
+    }
+
+    public void testScatterGatherFailureAndCancellationReleaseAllBuffersAndCallListenerOnce() throws Exception {
+        Path dir = createTempDir("caching-obj-sg-cancel");
+        int blockSize = 4096;
+        byte[] content = randomByteArrayOfLength(4 * blockSize);
+        StorageIdentity id = StorageIdentity.unique();
+        AtomicInteger openBuffers = new AtomicInteger();
+        DirectBufferFactory trackingFactory = len -> {
+            openBuffers.incrementAndGet();
+            return new DirectReadBuffer(ByteBuffer.allocate(len), openBuffers::decrementAndGet);
+        };
+
+        try (DiskSlabByteCache cache = newBlockCache(dir, 16 * 1024, blockSize, 1024, DiskSlabByteCache.DataAdmission.ALWAYS)) {
+            AtomicInteger cancelledHandles = new AtomicInteger();
+            AtomicReference<ActionListener<DirectReadBuffer>> secondListener = new AtomicReference<>();
+            AtomicInteger callCount = new AtomicInteger();
+            StorageObject gatedDelegate = new FakeStorageObject(id, "s3://bucket/sg.parquet", content, "v1", content.length, 0L) {
+                @Override
+                public Releasable startReadBytesAsync(
+                    long position,
+                    long length,
+                    DirectBufferFactory factory,
+                    Executor executor,
+                    ActionListener<DirectReadBuffer> listener
+                ) {
+                    int n = callCount.incrementAndGet();
+                    if (n == 1) {
+                        // First miss GET fails immediately.
+                        listener.onFailure(new IOException("simulated S3 error"));
+                        return cancelledHandles::incrementAndGet;
+                    }
+                    // Second miss GET stays in flight until cancelled.
+                    secondListener.set(listener);
+                    return cancelledHandles::incrementAndGet;
+                }
+            };
+            // maxMissGet = blockSize -> 2-block read issues 2 concurrent miss GETs.
+            CachingStorageObject cached = new CachingStorageObject(gatedDelegate, cache, null, blockSize);
+            AtomicInteger listenerCalls = new AtomicInteger();
+            AtomicReference<Exception> failure = new AtomicReference<>();
+            cached.startReadBytesAsync(0, 2 * blockSize, trackingFactory, Runnable::run, ActionListener.wrap(buf -> {
+                buf.close();
+                listenerCalls.incrementAndGet();
+            }, e -> {
+                failure.set(e);
+                listenerCalls.incrementAndGet();
+            }));
+
+            assertEquals(1, listenerCalls.get());
+            assertTrue(failure.get() instanceof IOException);
+            assertEquals(0, openBuffers.get());
+
+            // Now test explicit cancellation while both miss GETs remain in flight.
+            callCount.set(0);
+            cancelledHandles.set(0);
+            listenerCalls.set(0);
+            failure.set(null);
+            List<ActionListener<DirectReadBuffer>> pendingListeners = new java.util.ArrayList<>();
+            StorageObject hangingDelegate = new FakeStorageObject(id, "s3://bucket/hang.parquet", content, "v1", content.length, 0L) {
+                @Override
+                public Releasable startReadBytesAsync(
+                    long position,
+                    long length,
+                    DirectBufferFactory factory,
+                    Executor executor,
+                    ActionListener<DirectReadBuffer> listener
+                ) {
+                    pendingListeners.add(listener);
+                    return cancelledHandles::incrementAndGet;
+                }
+            };
+            CachingStorageObject hangingCached = new CachingStorageObject(hangingDelegate, cache, null, blockSize);
+            Releasable cancel = hangingCached.startReadBytesAsync(
+                0,
+                2 * blockSize,
+                trackingFactory,
+                Runnable::run,
+                ActionListener.wrap(buf -> {
+                    buf.close();
+                    listenerCalls.incrementAndGet();
+                }, e -> {
+                    failure.set(e);
+                    listenerCalls.incrementAndGet();
+                })
+            );
+            assertEquals(2, pendingListeners.size());
+            cancel.close();
+            assertEquals(2, cancelledHandles.get());
+            assertEquals(1, listenerCalls.get());
+            // Target buffer stays alive until both in-flight ops complete, then frees cleanly with zero double-free.
+            for (ActionListener<DirectReadBuffer> pending : pendingListeners) {
+                pending.onFailure(new IOException("cancelled upstream"));
+            }
+            assertEquals(1, listenerCalls.get());
+            assertEquals(0, openBuffers.get());
+        }
+    }
+
+    public void testRangeViewClampsMissGetAndSkipsCachingClippedBlocks() throws Exception {
+        Path dir = createTempDir("caching-obj-range-view-clamp");
+        int blockSize = 4096;
+        byte[] full = randomByteArrayOfLength(3 * blockSize);
+        StorageIdentity id = StorageIdentity.unique();
+
+        try (DiskSlabByteCache cache = newBlockCache(dir, 16 * 1024, blockSize, 1024, DiskSlabByteCache.DataAdmission.ALWAYS)) {
+            AtomicReference<long[]> seenCall = new AtomicReference<>();
+            StorageObject base = new FakeStorageObject(id, "s3://bucket/view.parquet", full, "v1", full.length, 0L) {
+                @Override
+                public Releasable startReadBytesAsync(
+                    long position,
+                    long length,
+                    DirectBufferFactory factory,
+                    Executor executor,
+                    ActionListener<DirectReadBuffer> listener
+                ) {
+                    seenCall.set(new long[] { position, length });
+                    return super.startReadBytesAsync(position, length, factory, executor, listener);
+                }
+            };
+            // View covers [1000, 10000): mid block 0 through mid block 2, with full interior block 1.
+            long viewStart = 1000L;
+            long viewLen = 9000L;
+            StorageObject view = new FakeStorageObject(id, "s3://bucket/view.parquet", full, "v1", viewStart + viewLen, viewStart) {
+                @Override
+                public long lengthForFooterCacheKey() {
+                    return full.length;
+                }
+
+                @Override
+                public Releasable startReadBytesAsync(
+                    long position,
+                    long length,
+                    DirectBufferFactory factory,
+                    Executor executor,
+                    ActionListener<DirectReadBuffer> listener
+                ) {
+                    seenCall.set(new long[] { position, length });
+                    return super.startReadBytesAsync(position, length, factory, executor, listener);
+                }
+            };
+            assertNotNull(base);
+            CachingStorageObject cachedView = new CachingStorageObject(view, cache, null, 4 * blockSize);
+            byte[] got = readAsync(cachedView, 0, (int) viewLen, Runnable::run);
+            assertArrayEquals(Arrays.copyOfRange(full, (int) viewStart, (int) (viewStart + viewLen)), got);
+            assertArrayEquals(new long[] { 0L, viewLen }, seenCall.get());
+            cache.awaitPendingWritesForTests(5000);
+            // Only unclipped interior block 1 is cached.
+            assertEquals(1L, cache.writes());
+            assertFalse(cache.hasBlockEntry(new DiskSlabByteCache.BlockKey(id, "s3://bucket/view.parquet", "v1", full.length, 0L)));
+            assertTrue(cache.hasBlockEntry(new DiskSlabByteCache.BlockKey(id, "s3://bucket/view.parquet", "v1", full.length, 1L)));
+            assertFalse(cache.hasBlockEntry(new DiskSlabByteCache.BlockKey(id, "s3://bucket/view.parquet", "v1", full.length, 2L)));
+        }
+    }
+
+    private static DiskSlabByteCache newBlockCache(
+        Path dir,
+        long maxEntry,
+        int blockSize,
+        int maxCachedHoleBytes,
+        DiskSlabByteCache.DataAdmission admission
+    ) throws IOException {
+        return new DiskSlabByteCache(
+            dir,
+            new DiskSlabByteCache.Layout(64 * 1024, 2, 64 * 1024, 2, 4096, 1024),
+            maxEntry,
+            512 * 1024,
+            1024,
+            admission,
+            16,
+            32L * 1024L * 1024L,
+            TimeUnit.SECONDS.toNanos(5),
+            System::nanoTime,
+            Files::deleteIfExists,
+            path -> FileChannel.open(
+                path,
+                StandardOpenOption.CREATE,
+                StandardOpenOption.TRUNCATE_EXISTING,
+                StandardOpenOption.READ,
+                StandardOpenOption.WRITE
+            ),
+            null,
+            blockSize,
+            maxCachedHoleBytes
+        );
     }
 
     private static final long READ_TO_END_LEN = StorageObject.READ_TO_END;

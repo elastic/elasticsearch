@@ -11,7 +11,7 @@ setup:
 "Test use prohibited query inside role query":
 
   - do:
-      catch:  /terms query with terms lookup isn't supported as part of a role query/
+      catch:  /terms query with lookup isn't supported as part of a role query/
       security.put_role:
         name: "role"
         body:  >

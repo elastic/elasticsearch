@@ -35,7 +35,7 @@ import java.util.function.Supplier;
  *
  * GeoJson and WKT shape definitions are supported
  */
-public class GeoShapeQueryBuilder extends AbstractGeometryQueryBuilder<GeoShapeQueryBuilder> {
+public class GeoShapeQueryBuilder extends AbstractGeometryQueryBuilder<GeoShapeQueryBuilder> implements DocumentLookupQueryBuilder {
     public static final String NAME = "geo_shape";
     protected static final ParseField STRATEGY_FIELD = new ParseField("strategy");
 
@@ -76,6 +76,11 @@ public class GeoShapeQueryBuilder extends AbstractGeometryQueryBuilder<GeoShapeQ
      */
     public GeoShapeQueryBuilder(String fieldName, String indexedShapeId) {
         super(fieldName, indexedShapeId);
+    }
+
+    @Override
+    public boolean usesDocumentLookup() {
+        return indexedShapeId != null;
     }
 
     public GeoShapeQueryBuilder(StreamInput in) throws IOException {

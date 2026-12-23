@@ -62,7 +62,7 @@ import java.util.stream.IntStream;
 /**
  * A filter for a field based on several terms matching on any of them.
  */
-public class TermsQueryBuilder extends LeafQueryBuilder<TermsQueryBuilder> {
+public class TermsQueryBuilder extends LeafQueryBuilder<TermsQueryBuilder> implements DocumentLookupQueryBuilder {
     public static final String NAME = "terms";
 
     private final String fieldName;
@@ -228,6 +228,11 @@ public class TermsQueryBuilder extends LeafQueryBuilder<TermsQueryBuilder> {
 
     public TermsLookup termsLookup() {
         return this.termsLookup;
+    }
+
+    @Override
+    public boolean usesDocumentLookup() {
+        return termsLookup != null;
     }
 
     @Override

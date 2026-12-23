@@ -6,88 +6,14 @@ config:
 steps:
   - group: bwc-snapshots
     steps:
-      - label: "{{matrix.BWC_VERSION}} / Part 1 / bwc-snapshots"
-        key: "bwc-snapshots-part1"
-        command: .ci/scripts/run-gradle.sh -Dignore.tests.seed -Dtests.bwc.mode=auto v{{matrix.BWC_VERSION}}#bwcTestPart1
+      - label: "{{matrix.BWC_VERSION}} / Part {{matrix.PART}} / bwc-snapshots"
+        key: "bwc-snapshots"
+        command: .ci/scripts/run-gradle.sh -Dignore.tests.seed -Dtests.bwc.mode=auto v{{matrix.BWC_VERSION}}#bwcTestPart{{matrix.PART}}
         timeout_in_minutes: 300
         matrix:
           setup:
             BWC_VERSION: $SNAPSHOT_BWC_VERSIONS
-        agents:
-          provider: gcp
-          image: family/elasticsearch-ubuntu-2404
-          machineType: ${GCP_SPOT_16_MACHINE_TYPE?}
-          preemptible: true
-          spotZones: '${GCP_SPOT_16_ZONES?}'
-          diskType: ${GCP_SPOT_16_DISK_TYPE?}
-          buildDirectory: /dev/shm/bk
-      - label: "{{matrix.BWC_VERSION}} / Part 2 / bwc-snapshots"
-        key: "bwc-snapshots-part2"
-        command: .ci/scripts/run-gradle.sh -Dignore.tests.seed -Dtests.bwc.mode=auto v{{matrix.BWC_VERSION}}#bwcTestPart2
-        timeout_in_minutes: 300
-        matrix:
-          setup:
-            BWC_VERSION: $SNAPSHOT_BWC_VERSIONS
-        agents:
-          provider: gcp
-          image: family/elasticsearch-ubuntu-2404
-          machineType: ${GCP_SPOT_16_MACHINE_TYPE?}
-          preemptible: true
-          spotZones: '${GCP_SPOT_16_ZONES?}'
-          diskType: ${GCP_SPOT_16_DISK_TYPE?}
-          buildDirectory: /dev/shm/bk
-      - label: "{{matrix.BWC_VERSION}} / Part 3 / bwc-snapshots"
-        key: "bwc-snapshots-part3"
-        command: .ci/scripts/run-gradle.sh -Dignore.tests.seed -Dtests.bwc.mode=auto v{{matrix.BWC_VERSION}}#bwcTestPart3
-        timeout_in_minutes: 300
-        matrix:
-          setup:
-            BWC_VERSION: $SNAPSHOT_BWC_VERSIONS
-        agents:
-          provider: gcp
-          image: family/elasticsearch-ubuntu-2404
-          machineType: ${GCP_SPOT_16_MACHINE_TYPE?}
-          preemptible: true
-          spotZones: '${GCP_SPOT_16_ZONES?}'
-          diskType: ${GCP_SPOT_16_DISK_TYPE?}
-          buildDirectory: /dev/shm/bk
-      - label: "{{matrix.BWC_VERSION}} / Part 4 / bwc-snapshots"
-        key: "bwc-snapshots-part4"
-        command: .ci/scripts/run-gradle.sh -Dignore.tests.seed -Dtests.bwc.mode=auto v{{matrix.BWC_VERSION}}#bwcTestPart4
-        timeout_in_minutes: 300
-        matrix:
-          setup:
-            BWC_VERSION: $SNAPSHOT_BWC_VERSIONS
-        agents:
-          provider: gcp
-          image: family/elasticsearch-ubuntu-2404
-          machineType: ${GCP_SPOT_16_MACHINE_TYPE?}
-          preemptible: true
-          spotZones: '${GCP_SPOT_16_ZONES?}'
-          diskType: ${GCP_SPOT_16_DISK_TYPE?}
-          buildDirectory: /dev/shm/bk
-      - label: "{{matrix.BWC_VERSION}} / Part 5 / bwc-snapshots"
-        key: "bwc-snapshots-part5"
-        command: .ci/scripts/run-gradle.sh -Dignore.tests.seed -Dtests.bwc.mode=auto v{{matrix.BWC_VERSION}}#bwcTestPart5
-        timeout_in_minutes: 300
-        matrix:
-          setup:
-            BWC_VERSION: $SNAPSHOT_BWC_VERSIONS
-        agents:
-          provider: gcp
-          image: family/elasticsearch-ubuntu-2404
-          machineType: ${GCP_SPOT_16_MACHINE_TYPE?}
-          preemptible: true
-          spotZones: '${GCP_SPOT_16_ZONES?}'
-          diskType: ${GCP_SPOT_16_DISK_TYPE?}
-          buildDirectory: /dev/shm/bk
-      - label: "{{matrix.BWC_VERSION}} / Part 6 / bwc-snapshots"
-        key: "bwc-snapshots-part6"
-        command: .ci/scripts/run-gradle.sh -Dignore.tests.seed -Dtests.bwc.mode=auto v{{matrix.BWC_VERSION}}#bwcTestPart6
-        timeout_in_minutes: 300
-        matrix:
-          setup:
-            BWC_VERSION: $SNAPSHOT_BWC_VERSIONS
+            PART: $BWC_PARTS
         agents:
           provider: gcp
           image: family/elasticsearch-ubuntu-2404

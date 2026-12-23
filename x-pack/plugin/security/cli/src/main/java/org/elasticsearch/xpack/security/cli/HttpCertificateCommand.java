@@ -577,11 +577,8 @@ class HttpCertificateCommand extends EnvironmentAwareCommand {
         X509Certificate caCert
     ) throws IOException, GeneralSecurityException {
         final KeyStore keyStore = keyStoreFormat.newKeyStore();
-        if (caCert == null) {
-            keyStore.setKeyEntry("http", key, password, new Certificate[] { certificate });
-        } else {
-            // not every keystore format rebuilds the key entry's chain from other entries, so include the CA explicitly
-            keyStore.setKeyEntry("http", key, password, new Certificate[] { certificate, caCert });
+        keyStore.setKeyEntry("http", key, password, keyStoreFormat.keyEntryChain(certificate, caCert));
+        if (caCert != null) {
             keyStore.setCertificateEntry("ca", caCert);
         }
         try (ZipEntryStream entry = new ZipEntryStream(zip, name)) {

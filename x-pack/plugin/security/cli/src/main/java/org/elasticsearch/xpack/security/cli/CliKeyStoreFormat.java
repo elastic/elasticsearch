@@ -33,7 +33,7 @@ import java.util.function.Function;
  */
 final class CliKeyStoreFormat {
 
-    static final CliKeyStoreFormat PKCS12 = new CliKeyStoreFormat("PKCS12", "PKCS#12", ".p12", null, null);
+    static final CliKeyStoreFormat PKCS12 = new CliKeyStoreFormat("PKCS12", "PKCS#12", ".p12", null, null, true);
 
     static final String BC_FIPS_PROVIDER_NAME = "BCFIPS";
 
@@ -44,26 +44,29 @@ final class CliKeyStoreFormat {
     private final String settingsType;
     @Nullable
     private final Provider provider;
+    private final boolean rebuildsChain;
 
     private CliKeyStoreFormat(
         String type,
         String description,
         String extension,
         @Nullable String settingsType,
-        @Nullable Provider provider
+        @Nullable Provider provider,
+        boolean rebuildsChain
     ) {
         this.type = type;
         this.description = description;
         this.extension = extension;
         this.settingsType = settingsType;
         this.provider = provider;
+        this.rebuildsChain = rebuildsChain;
     }
 
     /**
      * The BCFKS format, as implemented by the given provider. The provider does not need to be registered with the JVM.
      */
     static CliKeyStoreFormat bcfks(Provider provider) {
-        return new CliKeyStoreFormat("BCFKS", "BCFKS", ".bcfks", "BCFKS", Objects.requireNonNull(provider));
+        return new CliKeyStoreFormat("BCFKS", "BCFKS", ".bcfks", "BCFKS", Objects.requireNonNull(provider), false);
     }
 
     /**
@@ -135,6 +138,22 @@ final class CliKeyStoreFormat {
             case "BCFKS" -> "BCFKS keystores can only be read by Java applications that use the Bouncy Castle FIPS provider.";
             default -> throw new IllegalStateException("unexpected keystore type [" + type + "]");
         };
+    }
+
+    /**
+     * The certificate chain to store with a private key whose certificate was issued by {@code caCertificate}.
+     * <p>
+     * PKCS#12 does not store a chain for a key. The JDK rebuilds it on load by following issuer names through the other certificates
+     * in the file, so for PKCS#12 only the key's own certificate is written, which keeps the files byte-for-byte compatible with
+     * what these tools have always produced. BCFKS returns the chain exactly as written, so the CA has to be part of it. Node
+     * enrollment finds the CA through the chains of the key entries, because trusted certificate entries have no chain.
+     *
+     * @param caCertificate The issuing CA certificate, or {@code null} if the certificate is self-signed or its CA is not stored.
+     */
+    Certificate[] keyEntryChain(Certificate certificate, @Nullable Certificate caCertificate) {
+        return rebuildsChain || caCertificate == null
+            ? new Certificate[] { certificate }
+            : new Certificate[] { certificate, caCertificate };
     }
 
     /**

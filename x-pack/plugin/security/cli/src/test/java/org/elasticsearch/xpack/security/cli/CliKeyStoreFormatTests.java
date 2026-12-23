@@ -10,12 +10,14 @@ import org.bouncycastle.jce.provider.BouncyCastleProvider;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.security.cli.bc.CertGenUtils;
 
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.Key;
 import java.security.KeyPair;
 import java.security.KeyStore;
+import java.security.PrivateKey;
 import java.security.Security;
 import java.security.cert.Certificate;
 import java.security.cert.X509Certificate;
@@ -24,8 +26,10 @@ import java.util.Map;
 import javax.security.auth.x500.X500Principal;
 
 import static org.hamcrest.Matchers.aMapWithSize;
+import static org.hamcrest.Matchers.arrayContaining;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.nullValue;
 import static org.hamcrest.Matchers.sameInstance;
 
@@ -97,6 +101,76 @@ public class CliKeyStoreFormatTests extends ESTestCase {
         assumeTrue("provider is already registered", Security.getProvider(provider.getName()) == null);
         assertWriteAndReadKeyPairs(CliKeyStoreFormat.bcfks(provider));
         assertThat(Security.getProvider(provider.getName()), nullValue());
+    }
+
+    public void testPkcs12KeyEntryChainIsOnlyTheCertificate() throws Exception {
+        final CaAndLeaf pki = newCaAndLeaf();
+        // the JDK rebuilds the chain from the other certificates in the file, so the files keep the layout they have always had
+        assertThat(CliKeyStoreFormat.PKCS12.keyEntryChain(pki.leaf, pki.ca), arrayContaining(pki.leaf));
+    }
+
+    public void testBcfksKeyEntryChainIncludesTheCa() throws Exception {
+        final CaAndLeaf pki = newCaAndLeaf();
+        // BCFKS returns the chain exactly as written, and node enrollment finds the CA through the chains of the key entries
+        assertThat(bcfks().keyEntryChain(pki.leaf, pki.ca), arrayContaining(pki.leaf, pki.ca));
+    }
+
+    public void testKeyEntryChainWithoutCaIsOnlyTheCertificate() throws Exception {
+        final CaAndLeaf pki = newCaAndLeaf();
+        assertThat(CliKeyStoreFormat.PKCS12.keyEntryChain(pki.leaf, null), arrayContaining(pki.leaf));
+        assertThat(bcfks().keyEntryChain(pki.leaf, null), arrayContaining(pki.leaf));
+    }
+
+    public void testPkcs12KeepsCaEntryAndChainAfterReload() throws Exception {
+        assertCaEntryAndChainAfterReload(CliKeyStoreFormat.PKCS12);
+    }
+
+    public void testBcfksKeepsCaEntryAndChainAfterReload() throws Exception {
+        assertCaEntryAndChainAfterReload(bcfks());
+    }
+
+    /**
+     * Whichever way the format arrives at it, a keystore written the way the tools write it holds a trusted {@code ca} entry and a key
+     * entry whose chain is the certificate followed by its CA once it has been loaded again.
+     */
+    private void assertCaEntryAndChainAfterReload(CliKeyStoreFormat format) throws Exception {
+        final CaAndLeaf pki = newCaAndLeaf();
+        final char[] password = "keystore-password".toCharArray();
+
+        final KeyStore written = format.newKeyStore();
+        written.setKeyEntry("node", pki.leafKey, password, format.keyEntryChain(pki.leaf, pki.ca));
+        written.setCertificateEntry("ca", pki.ca);
+        final Path path = createTempDir().resolve("test" + format.extension());
+        try (OutputStream out = Files.newOutputStream(path)) {
+            written.store(out, password);
+        }
+
+        final KeyStore loaded = format.newKeyStore();
+        try (InputStream in = Files.newInputStream(path)) {
+            loaded.load(in, password);
+        }
+        assertThat(loaded.size(), equalTo(2));
+        assertThat(loaded.isKeyEntry("node"), is(true));
+        assertThat(loaded.isCertificateEntry("ca"), is(true));
+        assertThat(loaded.getCertificate("ca"), equalTo(pki.ca));
+        assertThat(loaded.getCertificateChain("node"), arrayContaining(pki.leaf, pki.ca));
+    }
+
+    private record CaAndLeaf(X509Certificate ca, X509Certificate leaf, PrivateKey leafKey) {}
+
+    private static CaAndLeaf newCaAndLeaf() throws Exception {
+        final KeyPair caKeyPair = CertGenUtils.generateKeyPair(2048);
+        final X509Certificate ca = CertGenUtils.generateCACertificate(new X500Principal("CN=Test CA"), caKeyPair, 30, null);
+        final KeyPair leafKeyPair = CertGenUtils.generateKeyPair(2048);
+        final X509Certificate leaf = CertGenUtils.generateSignedCertificate(
+            new X500Principal("CN=node"),
+            null,
+            leafKeyPair,
+            ca,
+            caKeyPair.getPrivate(),
+            30
+        );
+        return new CaAndLeaf(ca, leaf, leafKeyPair.getPrivate());
     }
 
     static CliKeyStoreFormat bcfks() {

@@ -1,0 +1,5 @@
+steps:
+  - label: x
+    matrix:
+      setup:
+        PART: $OTHER_PARTS

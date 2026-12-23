@@ -220,7 +220,18 @@ public abstract class EscfColumnCursor {
      * memory, or a copy of their own for a value that spans pages, so they must not be modified but can be held on to as long as
      * the column lives.
      */
-    public BytesRef binaryValue(BytesRef scratch) {
+    public final BytesRef binaryValue(BytesRef scratch) {
+        return binaryValue(scratch, true);
+    }
+
+    /**
+     * As {@link #binaryValue(BytesRef)}, for callers that may not need to hold on to the bytes.
+     *
+     * @param retainValues {@code false} if the caller is done with the bytes before it reads another value from this cursor: a value
+     *                     that spans pages then goes into a buffer the cursor reuses rather than into a new array. {@code true}
+     *                     gives the guarantee of {@link #binaryValue(BytesRef)}.
+     */
+    public BytesRef binaryValue(BytesRef scratch, boolean retainValues) {
         throw notA("binary");
     }
 

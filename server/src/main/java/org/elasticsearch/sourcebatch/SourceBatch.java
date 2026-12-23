@@ -17,6 +17,8 @@ import org.elasticsearch.plugins.internal.MeteringModel;
 /**
  * An immutable, format-agnostic batch of source documents carrying a shared {@link SourceSchema}.
  *
+ * <p>Rows are read front to back through a {@link #rowCursor()}.
+ *
  * <p>Batches are {@link Releasable}; callers that own the batch must close it exactly once when done.
  * Slices produced by {@link #slice(int, int)} do not own the underlying buffers and their
  * {@link #close()} is a no-op.
@@ -38,23 +40,20 @@ public interface SourceBatch extends Releasable, Accountable {
      */
     BytesReference data();
 
-    /**
-     * Returns a reader for row {@code docIndex}.
-     *
-     * @throws IndexOutOfBoundsException if {@code docIndex} is out of {@code [0, docCount())}.
-     */
-    SourceRow row(int docIndex);
+    /** Returns a forward-only {@link SourceRowCursor} over the rows of this batch, standing before the first one. */
+    SourceRowCursor rowCursor();
 
     /**
      * Returns {@link SourceRow#sizeInBytes()} of every row, indexed by row, computed for the whole batch at
-     * once. The default sizes the rows one at a time through {@link #row(int)}, which touches every column
+     * once. The default sizes the rows one at a time through a {@link #rowCursor()}, which touches every column
      * for every document; a column-major implementation overrides it to touch each column once, which is
      * what the batch indexing path needs when it sizes every document of a batch.
      */
     default int[] rowSizesInBytes() {
         final int[] sizes = new int[docCount()];
+        final SourceRowCursor rows = rowCursor();
         for (int d = 0; d < sizes.length; d++) {
-            sizes[d] = row(d).sizeInBytes();
+            sizes[d] = rows.advanceTo(d).sizeInBytes();
         }
         return sizes;
     }

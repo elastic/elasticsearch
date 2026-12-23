@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 171436
+summary: Spill large external listings to local disk cache
+type: enhancement

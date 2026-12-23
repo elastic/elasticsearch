@@ -140,6 +140,41 @@ public class ActiveReadersTests extends ESTestCase {
         assertEquals(0, activeReaders.relocationMapSize());
     }
 
+    public void testRelocatedReaderIsFoundByItsIdWhateverTheSession() {
+        final String sessionId = UUIDs.randomBase64UUID();
+        ActiveReaders activeReaders = new ActiveReaders(sessionId);
+
+        String idSession = randomBoolean() ? sessionId : UUIDs.randomBase64UUID();
+        long originalKey = randomLongBetween(1, 1000);
+        ShardSearchContextId id = new ShardSearchContextId(idSession, originalKey, UUIDs.randomBase64UUID());
+        long relocatedKey = originalKey + randomLongBetween(1, 1000);
+        activeReaders.generateRelocationMapping(id, relocatedKey);
+        ReaderContext relocated = createRandomReaderContext(new ShardSearchContextId(sessionId, relocatedKey, id.getSearcherId()));
+        activeReaders.putRelocatedReader(relocatedKey, relocated);
+
+        assertSame(relocated, activeReaders.get(id));
+        assertSame(relocated, activeReaders.remove(id));
+        assertEquals(0, activeReaders.size());
+        assertEquals(0, activeReaders.relocationMapSize());
+        assertNull(activeReaders.get(id));
+        assertNull(activeReaders.remove(id));
+    }
+
+    public void testRelocationMappingWithoutReaderDoesNotHideLocalReader() {
+        final String sessionId = UUIDs.randomBase64UUID();
+        ActiveReaders activeReaders = new ActiveReaders(sessionId);
+
+        ShardSearchContextId id = new ShardSearchContextId(sessionId, randomLongBetween(1, 1000));
+        activeReaders.generateRelocationMapping(id, id.getId() + 1);
+        ReaderContext local = createRandomReaderContext(id);
+        activeReaders.put(local);
+
+        assertSame(local, activeReaders.get(id));
+        assertSame(local, activeReaders.remove(id));
+        assertEquals(0, activeReaders.size());
+        assertEquals(0, activeReaders.relocationMapSize());
+    }
+
     private static ReaderContext createRandomReaderContext(ShardSearchContextId id) {
         IndexShard mockShard = Mockito.mock(IndexShard.class);
         ThreadPool mockThreadPool = Mockito.mock(ThreadPool.class);

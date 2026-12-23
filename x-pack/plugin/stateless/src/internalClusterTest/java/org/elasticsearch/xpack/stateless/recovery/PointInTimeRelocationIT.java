@@ -30,6 +30,7 @@ import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.env.NodeEnvironment;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.shard.ShardId;
@@ -1248,6 +1249,70 @@ public class PointInTimeRelocationIT extends AbstractStatelessPluginIntegTestCas
             closePointInTime(updatedPitId[0]);
         }
         assertEquals(0L, searchServiceB.getActivePITContexts());
+    }
+
+    /// Reproduces a leak of a PIT context, and of the store it references, when the PIT's shard relocates back to the node
+    /// that opened the PIT (A -> B -> A).
+    ///
+    /// The PIT context id carries A's session id. When the shard comes back to A, the handoff re-creates the context on A
+    /// under a fresh local key plus a relocation mapping, but A looks up and removes ids with its own session id by their
+    /// numeric id only. The reaper can then never free that context, so when the shard leaves A again, A keeps a store
+    /// reference and the shard lock forever, and the shard can't be allocated back to A.
+    public void testPitRelocatedBackToOriginNodeIsReleased() throws Exception {
+        startMasterAndIndexNode(nodeSettings);
+        final var searchNodeA = startSearchNode(nodeSettings);
+        final var searchNodeB = startSearchNode(nodeSettings);
+
+        final var indexName = randomIdentifier();
+        createIndex(indexName, indexSettings(1, 1).put("index.routing.allocation.exclude._name", searchNodeB).build());
+        ensureGreen(indexName);
+        final int numDocs = randomIntBetween(1, 50);
+        indexDocs(indexName, numDocs);
+        flushAndRefresh(indexName);
+        final var shardId = new ShardId(resolveIndex(indexName), 0);
+
+        final var searchServiceA = internalCluster().getInstance(SearchService.class, searchNodeA);
+        final var searchServiceB = internalCluster().getInstance(SearchService.class, searchNodeB);
+        final var nodeEnvironmentA = internalCluster().getInstance(NodeEnvironment.class, searchNodeA);
+
+        // Open the PIT on A, its context id carries A's session id.
+        final var pitId = openPointInTime(indexName, TimeValue.timeValueMinutes(5)).getPointInTimeId();
+        assertEquals(1L, searchServiceA.getActivePITContexts());
+
+        logger.info("--> relocating the search shard from [{}] to [{}]", searchNodeA, searchNodeB);
+        updateIndexSettings(Settings.builder().put("index.routing.allocation.exclude._name", searchNodeA), indexName);
+        ensureGreen(indexName);
+        assertBusy(() -> {
+            assertEquals(1L, searchServiceB.getActivePITContexts());
+            assertEquals(0L, searchServiceA.getActivePITContexts());
+        });
+
+        logger.info("--> relocating the search shard back from [{}] to [{}]", searchNodeB, searchNodeA);
+        updateIndexSettings(Settings.builder().put("index.routing.allocation.exclude._name", searchNodeB), indexName);
+        ensureGreen(indexName);
+        assertBusy(() -> {
+            assertEquals(1L, searchServiceA.getActivePITContexts());
+            assertEquals(0L, searchServiceB.getActivePITContexts());
+        });
+
+        logger.info("--> relocating the search shard from [{}] to [{}] again", searchNodeA, searchNodeB);
+        updateIndexSettings(Settings.builder().put("index.routing.allocation.exclude._name", searchNodeA), indexName);
+        ensureGreen(indexName);
+        assertBusy(() -> assertEquals(1L, searchServiceB.getActivePITContexts()));
+
+        // The PIT context on A is marked as relocating when the shard closes, so the reaper should free it within a few
+        // seconds, which releases the store and the shard lock.
+        assertBusy(() -> {
+            assertEquals("PIT contexts left on " + searchNodeA, 0L, searchServiceA.getActivePITContexts());
+            assertThat("shards still locked on " + searchNodeA, nodeEnvironmentA.lockedShards(), not(hasItem(shardId)));
+        }, 30, TimeUnit.SECONDS);
+
+        final var updatedPitId = new AtomicReference<BytesReference>();
+        assertResponse(prepareSearch().setPointInTime(new PointInTimeBuilder(pitId)), resp -> {
+            assertHitCount(resp, numDocs);
+            updatedPitId.set(resp.pointInTimeId());
+        });
+        assertClosePit(updatedPitId.get(), 1);
     }
 
     /**

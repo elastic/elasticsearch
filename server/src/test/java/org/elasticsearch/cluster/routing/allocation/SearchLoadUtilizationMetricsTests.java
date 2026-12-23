@@ -256,6 +256,47 @@ public class SearchLoadUtilizationMetricsTests extends ESTestCase {
         }
     }
 
+    /**
+     * A search copy whose share of the node's capacity is negligible should be recorded as zero. The node's utilization
+     * should still count that copy's demand.
+     */
+    public void testNegligibleMetricRecordedAsZero() {
+        final double negligibleShare = 0.01d;
+        final int replicas = randomIntBetween(1, 4);
+        final IndexMetadata index = indexMetadata(1, replicas);
+        final Node searchNode = node();
+        final Node indexNode = node();
+        final NodeSearchCapacity capacity = new NodeSearchCapacity(randomDoubleBetween(1d, 16d, true), randomDoubleBetween(1d, 16d, true));
+        final double cpuShare = negligibleShare * randomDoubleBetween(0.05d, 0.5d, true);
+        final double threadShare = negligibleShare * randomDoubleBetween(0.05d, 0.5d, true);
+        final double cpuDemand = capacity.nodeCompute() * cpuShare;
+        final double threadDemand = capacity.threadBudget() * threadShare;
+        final ShardId shardId = new ShardId(index.getIndex(), 0);
+        final ClusterInfo info = ClusterInfo.builder()
+            .searchCopyDemands(Map.of(new ClusterInfo.NodeAndShard(searchNode.id, shardId), new SearchCopyDemand(cpuDemand, threadDemand)))
+            .nodeSearchCapacities(Map.of(searchNode.id, capacity))
+            .perShardDemands(Map.of(shardId, new SearchCopyDemand(cpuDemand * replicas, threadDemand * replicas)))
+            .build();
+        final ClusterState state = clusterState(
+            index,
+            List.of(searchNode),
+            indexNode,
+            buildPrimary(index, 0, indexNode.id),
+            buildSearchCopy(index, 0, searchNode.id, STARTED)
+        );
+
+        publish(state, info);
+
+        assertUtilization(searchNode, cpuDemand / capacity.nodeCompute(), threadDemand / capacity.threadBudget());
+        for (int percentile : PERCENTILES) {
+            assertThat(
+                measurementForNode(measurements(Strings.format(COPY_SHARE_DISTRIBUTION_METRIC_NAME, percentile)), searchNode.id)
+                    .getDouble(),
+                equalTo(0d)
+            );
+        }
+    }
+
     public void testSecondCollectionWithoutNewClusterInfoRecordsNothing() {
         final Reading reading = oneMeasuredCopy();
         publish(reading.state(), reading.info());

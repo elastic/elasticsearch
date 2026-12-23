@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.optimizer.rules.physical.local;
 
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.compute.aggregation.AggregatorMode;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.IndexMode;
@@ -54,6 +55,7 @@ import org.elasticsearch.xpack.esql.plan.physical.LookupJoinExec;
 import org.elasticsearch.xpack.esql.plan.physical.MergeExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 import org.elasticsearch.xpack.esql.plan.physical.RegexExtractExec;
+import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 import org.elasticsearch.xpack.esql.session.Configuration;
 import org.elasticsearch.xpack.esql.stats.SearchStats;
 import org.junit.Before;
@@ -777,6 +779,51 @@ public class PushExpressionsToFieldLoadTests extends AbstractLocalPhysicalPlanOp
             return false;
         }));
         assertNotNull("Should find EvalExec with pushed LENGTH for 'fieldLength'", evalExec);
+    }
+
+    // ---- Vector similarity below the cut ----
+
+    public void testSimilarityAfterASortReadsTheLoader() {
+        PhysicalPlan plan = afterCutPlanner().plan("""
+            FROM test_all
+            | SORT integer DESC
+            | LIMIT 10
+            | EVAL score = V_DOT_PRODUCT(dense_vector, [1.0, 2.0, 3.0])
+            | KEEP score
+            """);
+
+        assertThat(findPushedFields(plan, "dense_vector", BlockLoaderFunctionConfig.Function.V_DOT_PRODUCT), hasSize(1));
+        assertThat(findExtracted(plan, "dense_vector"), is(empty()));
+        assertNoSimilarityEvaluator(plan);
+    }
+
+    public void testSimilarityInAFilterAfterALimitReadsTheLoader() {
+        PhysicalPlan plan = afterCutPlanner().plan("""
+            FROM test_all
+            | SORT integer DESC
+            | LIMIT 10
+            | WHERE V_DOT_PRODUCT(dense_vector, [1.0, 2.0, 3.0]) > 0
+            | KEEP integer
+            """);
+
+        assertThat(findPushedFields(plan, "dense_vector", BlockLoaderFunctionConfig.Function.V_DOT_PRODUCT), hasSize(1));
+        assertThat(findExtracted(plan, "dense_vector"), is(empty()));
+        assertNoSimilarityEvaluator(plan);
+    }
+
+    private TestPlannerOptimizer afterCutPlanner() {
+        Configuration onDataNodes = EsqlTestUtils.configuration(
+            new QueryPragmas(Settings.builder().put(QueryPragmas.EVALUATE_ON_DATA_NODES.getKey(), true).build())
+        );
+        Analyzer analyzer = EsqlTestUtils.analyzer()
+            .configuration(onDataNodes)
+            .addIndex("test_all", "mapping-all-types.json")
+            .buildAnalyzer();
+        return new TestPlannerOptimizer(onDataNodes, analyzer);
+    }
+
+    private static void assertNoSimilarityEvaluator(PhysicalPlan plan) {
+        plan.forEachExpressionDown(DotProduct.class, e -> fail("the similarity is evaluated instead of being read by the loader"));
     }
 
     // ---- NESTED_ANY test ----

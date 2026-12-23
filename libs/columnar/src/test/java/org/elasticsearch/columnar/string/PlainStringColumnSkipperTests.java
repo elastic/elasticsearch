@@ -21,6 +21,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 import java.util.NavigableSet;
+import java.util.Objects;
 import java.util.Set;
 import java.util.TreeSet;
 
@@ -227,6 +228,52 @@ public class PlainStringColumnSkipperTests extends ColumnarStringTestCase {
             } else {
                 assertEquals(0, held.get());
             }
+        }
+    }
+
+    private static BytesRef[][] withoutNullSlots(BytesRef[][] docSlots) {
+        final BytesRef[][] withoutNulls = new BytesRef[docSlots.length][];
+        for (int doc = 0; doc < docSlots.length; doc++) {
+            withoutNulls[doc] = docSlots[doc] == null
+                ? null
+                : Arrays.stream(docSlots[doc]).filter(Objects::nonNull).toArray(BytesRef[]::new);
+        }
+        return withoutNulls;
+    }
+
+    public void testValuesLongerThanAChunkAreCopiedWithoutBeingHeld() throws IOException {
+        final int chunkBytes = 4096;
+        final BytesRef[][] docSlots = new BytesRef[between(32, 64)][];
+        for (int doc = 0; doc < docSlots.length; doc++) {
+            final String value = String.format(Locale.ROOT, "%04d", docSlots.length - doc) + "x".repeat(chunkBytes);
+            docSlots[doc] = new BytesRef[] { new BytesRef(value) };
+        }
+        final StringColumnOptions options = plain(false, sizes(128, chunkBytes)).withChunkRanges(true);
+        final Counter held = new Counter();
+        withColumn(docSlots, () -> new HoldingProbe(cursor(docSlots), held), options, (metadata, reader) -> {
+            assertNull(((StringColumnMetadata.Plain) metadata).chunkRanges());
+            assertEquals(List.of(0), StringMatchOracle.matched(reader.matchTerm(docSlots[0][0])));
+        });
+        assertEquals(0, held.get());
+    }
+
+    public void testBoundsAreKeptUpToTheTargetChunkSizeAndNotBeyondIt() throws IOException {
+        final int chunkBytes = 4096;
+        for (int length : new int[] { chunkBytes - 1, chunkBytes, chunkBytes + 1 }) {
+            final BytesRef[][] docSlots = new BytesRef[between(32, 64)][];
+            for (int doc = 0; doc < docSlots.length; doc++) {
+                docSlots[doc] = new BytesRef[] {
+                    new BytesRef(String.format(Locale.ROOT, "%04d", docSlots.length - doc) + "x".repeat(length - 4)) };
+            }
+            final StringColumnOptions options = plain(false, sizes(128, chunkBytes)).withChunkRanges(true);
+            withColumn(docSlots, options, (metadata, reader) -> {
+                final StringColumnMetadata.Plain.Skipper bounds = ((StringColumnMetadata.Plain) metadata).chunkRanges();
+                if (length <= chunkBytes) {
+                    assertNotNull("a value of " + length + " bytes fits a chunk of " + chunkBytes, bounds);
+                } else {
+                    assertNull("a value of " + length + " bytes does not fit a chunk of " + chunkBytes, bounds);
+                }
+            });
         }
     }
 
@@ -599,7 +646,8 @@ public class PlainStringColumnSkipperTests extends ColumnarStringTestCase {
     static StringColumnOptions plain(boolean bounded, StringColumnOptions.Sizes sizes) {
         return StringColumnOptions.DEFAULT.withPolicies(DictionaryPolicy.NONE, SummaryPolicy.NONE)
             .withSizes(sizes)
-            .withPlainSkipIndex(bounded);
+            .withPlainSkipIndex(bounded)
+            .withChunkRanges(false);
     }
 
     static StringColumnOptions dictionary(StringColumnOptions.Sizes sizes) {

@@ -33,9 +33,9 @@ import java.util.Objects;
  * identity. An account without a full name keeps the fixed name it has always had, so that nothing that already reads
  * the value sees it change.
  * <p>
- * The description and the initials are carried for the clients that read the account. Neither means anything to
- * Elasticsearch, and a user has no field for either, so both are deliberately kept out of the {@link User}, which is
- * what authorization and audit see. The same goes for the
+ * The description, the initials and the color are carried for the clients that read the account. None of them means
+ * anything to Elasticsearch, and a user has no field for any of them, so all three are deliberately kept out of the
+ * {@link User}, which is what authorization and audit see. The same goes for the
  * attribution: who created the account and who last replaced it, and when. Each of those is {@code null} when the
  * document does not record it, which is the case for the updating author until the account is first replaced and
  * for the creating author of an account written before attribution was recorded.
@@ -49,9 +49,10 @@ final class UserManagedServiceAccount implements ServiceAccount {
      * <p>
      * Version 2 added the {@code creator}, {@code creation_time}, {@code updated_by} and {@code update_time} fields.
      * Version 3 added the optional {@code full_name} and {@code initials} fields.
+     * Version 4 added the optional {@code color} field.
      */
     record Version(int version) implements VersionId<Version> {
-        static final Version CURRENT = new Version(3);
+        static final Version CURRENT = new Version(4);
 
         @Override
         public int id() {
@@ -69,6 +70,8 @@ final class UserManagedServiceAccount implements ServiceAccount {
     @Nullable
     private final String initials;
     @Nullable
+    private final String color;
+    @Nullable
     private final ServiceAccountAuthor createdBy;
     @Nullable
     private final Instant createdAt;
@@ -84,9 +87,10 @@ final class UserManagedServiceAccount implements ServiceAccount {
         boolean enabled,
         @Nullable String description,
         @Nullable String fullName,
-        @Nullable String initials
+        @Nullable String initials,
+        @Nullable String color
     ) {
-        this(id, roles, enabled, description, fullName, initials, null, null, null, null);
+        this(id, roles, enabled, description, fullName, initials, color, null, null, null, null);
     }
 
     UserManagedServiceAccount(
@@ -96,6 +100,7 @@ final class UserManagedServiceAccount implements ServiceAccount {
         @Nullable String description,
         @Nullable String fullName,
         @Nullable String initials,
+        @Nullable String color,
         @Nullable ServiceAccountAuthor createdBy,
         @Nullable Instant createdAt,
         @Nullable ServiceAccountAuthor updatedBy,
@@ -107,6 +112,7 @@ final class UserManagedServiceAccount implements ServiceAccount {
         this.description = description;
         this.fullName = fullName;
         this.initials = initials;
+        this.color = color;
         this.createdBy = createdBy;
         this.createdAt = createdAt;
         this.updatedBy = updatedBy;
@@ -155,6 +161,11 @@ final class UserManagedServiceAccount implements ServiceAccount {
     }
 
     @Nullable
+    String color() {
+        return color;
+    }
+
+    @Nullable
     ServiceAccountAuthor createdBy() {
         return createdBy;
     }
@@ -188,6 +199,8 @@ final class UserManagedServiceAccount implements ServiceAccount {
             + fullName
             + ", initials="
             + initials
+            + ", color="
+            + color
             + ", createdBy="
             + createdBy
             + ", createdAt="

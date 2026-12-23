@@ -436,11 +436,14 @@ public final class IntoPageWriter {
      * statistics of the rows those wrote. What reaches this writer after a stop is also not what the query was asked to store,
      * such as an aggregation over the rows that were read by then.
      *
-     * @return whether this cut a write that was still taking pages
+     * <p>A write that has taken all its pages counts as cut too while its bulks have not settled, as the caller has to wait for
+     * their statistics.
+     *
+     * @return whether this cut a write that had not settled
      */
     private boolean stop() {
         synchronized (this) {
-            if (stopped || finished) {
+            if (stopped || (finished && sink.settled)) {
                 return false;
             }
             stopped = true;

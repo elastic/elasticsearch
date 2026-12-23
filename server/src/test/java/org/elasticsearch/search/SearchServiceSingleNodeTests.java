@@ -3775,6 +3775,54 @@ public class SearchServiceSingleNodeTests extends ESSingleNodeTestCase {
         assertThat(breaker.getUsed(), equalTo(usedBeforeSearch));
     }
 
+    /**
+     * A result served from the shard request cache must release its aggregation context like an executed one does, and not
+     * keep it, with the searcher and reader behind it, until the result is released.
+     */
+    public void testRequestCacheHitReleasesAggregationContext() throws Exception {
+        createIndex("index");
+        prepareIndex("index").setId("1").setSource("field", "value").setRefreshPolicy(IMMEDIATE).get();
+
+        SearchService service = getInstanceFromNode(SearchService.class);
+        CircuitBreaker breaker = getInstanceFromNode(CircuitBreakerService.class).getBreaker(CircuitBreaker.REQUEST);
+        IndexShard indexShard = getInstanceFromNode(IndicesService.class).indexServiceSafe(resolveIndex("index")).getShard(0);
+
+        SearchRequest searchRequest = new SearchRequest().allowPartialSearchResults(true).requestCache(true);
+        searchRequest.source(new SearchSourceBuilder().size(0).aggregation(AggregationBuilders.terms("terms").field("field.keyword")));
+        // More than one shard in the search, like the batched query phase sends, so the query phase returns a plain query result
+        // and does not fetch in the same round trip.
+        ShardSearchRequest request = new ShardSearchRequest(
+            OriginalIndices.NONE,
+            searchRequest,
+            indexShard.shardId(),
+            0,
+            2,
+            AliasFilter.EMPTY,
+            1.0f,
+            -1,
+            null
+        );
+
+        long usedBeforeSearch = breaker.getUsed();
+        // The first search executes the query phase and fills the cache, the second one is served from the cache.
+        for (long expectedHits = 0; expectedHits <= 1; expectedHits++) {
+            PlainActionFuture<Long> future = new PlainActionFuture<>();
+            service.executeQueryPhase(
+                request,
+                new SearchShardTask(123L, "", "", "", null, emptyMap()),
+                // The aggregation context preallocates bytes on the request breaker, so a context the result still holds shows
+                // up as breaker usage.
+                future.delegateFailure((l, r) -> l.onResponse(breaker.getUsed()))
+            );
+            assertThat(
+                "breaker usage while the result is held, cache hit [" + (expectedHits == 1) + "]",
+                future.get(),
+                equalTo(usedBeforeSearch)
+            );
+            assertThat(indexShard.requestCache().stats().getHitCount(), equalTo(expectedHits));
+        }
+    }
+
     public void testWaitOnRefreshFailsWithRefreshesDisabled() {
         createIndex("index", Settings.builder().put("index.refresh_interval", "-1").build());
         final SearchService service = getInstanceFromNode(SearchService.class);
@@ -4220,6 +4268,53 @@ public class SearchServiceSingleNodeTests extends ESSingleNodeTestCase {
             assertThat(relocated.indexShard().shardId(), equalTo(shardA.shardId()));
         } finally {
             searchService.freeReaderContext(relocated.id());
+        }
+    }
+
+    /// Reproduces a reader context leak when a PIT relocates back to the node that opened it (A -> B -> A).
+    ///
+    /// The PIT is opened on this node, so its context id carries this node's session id. When the shard relocates away, the
+    /// context is reaped here. When the shard relocates back, the handoff re-creates the context with
+    /// [SearchService#createAndPutRelocatedPitContext] using the original id. That stores the context under a fresh local
+    /// key plus a relocation mapping, but lookups and removals of an id with the local session id ignore the relocation mapping.
+    /// The context can then never be freed (not by an explicit close, the reaper, or index removal), and it keeps a store
+    /// reference, so the shard lock is never released.
+    public void testRelocatedPitContextBackToOriginNodeCanBeFreed() {
+        final var searchService = getInstanceFromNode(SearchService.class);
+        final var indexService = createIndex("index", Settings.builder().put("index.refresh_interval", -1).build());
+        final var shard = indexService.getShard(0);
+
+        // The PIT is opened on this node, its id has this node's session id.
+        final var contextId = openReaderContext(searchService, shard.shardId());
+        assertEquals(1, searchService.getActivePITContexts());
+
+        // The shard relocates away, the source context is marked relocating and the reaper frees it.
+        assertTrue(searchService.freeReaderContext(contextId));
+        assertEquals(0, searchService.getActiveContexts());
+        final int storeRefsWithoutPit = shard.store().refCount();
+
+        // The shard relocates back, the PIT handoff re-creates the context with the original id.
+        final var relocated = searchService.createAndPutRelocatedPitContext(
+            contextId,
+            indexService,
+            shard,
+            shard.acquireExternalSearcherSupplier(SplitShardCountSummary.IRRELEVANT),
+            TimeValue.timeValueMinutes(1).millis(),
+            null,
+            SplitShardCountSummary.IRRELEVANT
+        );
+        try {
+            assertEquals(contextId, relocated.id());
+            assertEquals(1, searchService.getActivePITContexts());
+            assertThat("the relocated context holds a store reference", shard.store().refCount(), greaterThan(storeRefsWithoutPit));
+
+            // Closing the PIT, the reaper, and index removal all free the context by its id.
+            assertTrue("freeing the PIT id should free the relocated context", searchService.freeReaderContext(contextId));
+            assertEquals(0, searchService.getActiveContexts());
+            assertEquals(storeRefsWithoutPit, shard.store().refCount());
+        } finally {
+            // Release the leaked store reference, otherwise the test cluster can't close the shard.
+            relocated.close();
         }
     }
 

@@ -9,6 +9,7 @@
 
 package org.elasticsearch.index.codec.tsdb.pipeline.numeric.stages;
 
+import org.elasticsearch.index.codec.tsdb.pipeline.EncodingContext;
 import org.elasticsearch.index.codec.tsdb.pipeline.StageId;
 
 import java.io.IOException;
@@ -39,6 +40,47 @@ public class OffsetCodecStageTests extends AbstractTransformStageTestCase {
         }
 
         assertStageSkipped(OffsetCodecStage.INSTANCE, values, blockSize);
+    }
+
+    public void testAppliesWhenNegativeMinSmallRelativeToMax() {
+        final int blockSize = randomBlockSize();
+        final long[] values = new long[blockSize];
+        values[0] = -5;
+        values[1] = 123;
+        for (int i = 2; i < blockSize; i++) {
+            values[i] = randomLongBetween(-5, 123);
+        }
+        final long[] original = values.clone();
+
+        final EncodingContext context = createEncodingContext(blockSize);
+        OffsetCodecStage.INSTANCE.encode(values, blockSize, context);
+
+        assertTrue(context.isStageApplied(0));
+        for (int i = 0; i < blockSize; i++) {
+            assertEquals(original[i] + 5, values[i]);
+        }
+    }
+
+    public void testRoundTripMixedSign() throws IOException {
+        for (int iter = 0; iter < 10; iter++) {
+            final int blockSize = randomBlockSize();
+            final long max = randomLongBetween(4, 1L << 40);
+            // NOTE: cover both sides of the former |min| < max >>> 2 skip boundary.
+            final long absMin = randomBoolean() ? randomLongBetween(1, Math.max(1, (max >>> 2) - 1)) : randomLongBetween(max >>> 2, max);
+            final long min = -absMin;
+            final long[] values = new long[blockSize];
+            values[0] = min;
+            values[1] = max;
+            for (int i = 2; i < blockSize; i++) {
+                values[i] = randomLongBetween(min, max);
+            }
+
+            final EncodingContext context = createEncodingContext(blockSize);
+            OffsetCodecStage.INSTANCE.encode(values.clone(), blockSize, context);
+            assertTrue("offset must be applied for min=" + min + " max=" + max, context.isStageApplied(0));
+
+            assertTransformRoundTrip(OffsetCodecStage.INSTANCE, values);
+        }
     }
 
     public void testSkipsOnOverflow() {

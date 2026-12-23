@@ -267,6 +267,29 @@ public class EsqlCCSUtilsTests extends ESTestCase {
             assertThat(e.getCause().getMessage(), containsString("unable to connect"));
         }
 
+        // a cluster that can be skipped is unavailable for a query that writes with INTO, throws an Exception that names INTO
+        {
+            EsqlExecutionInfo executionInfo = new EsqlExecutionInfo(
+                clusterAlias -> Objects.equals(clusterAlias, REMOTE1_ALIAS),
+                EsqlExecutionInfo.IncludeExecutionMetadata.CCS_ONLY
+            );
+            executionInfo.markWritesInto();
+            executionInfo.swapCluster(
+                REMOTE1_ALIAS,
+                (k, v) -> createEsqlExecutionInfoCluster(REMOTE1_ALIAS, "*", EsqlExecutionInfo.Cluster.Status.RUNNING)
+            );
+
+            var failure = new FieldCapabilitiesFailure(new String[] { "logs-a" }, new NoSeedNodeLeftException("unable to connect"));
+            RemoteTransportException e = expectThrows(
+                RemoteTransportException.class,
+                () -> EsqlCCSUtils.updateExecutionInfoWithUnavailableClusters(executionInfo, Map.of(REMOTE1_ALIAS, List.of(failure)))
+            );
+            assertThat(
+                e.getDetailedMessage(),
+                containsString("Remote cluster [remote1] is not available, and INTO does not skip a remote cluster")
+            );
+        }
+
         // all clusters available, no Clusters in ExecutionInfo should be modified
         {
             EsqlExecutionInfo executionInfo = createEsqlExecutionInfo(true);

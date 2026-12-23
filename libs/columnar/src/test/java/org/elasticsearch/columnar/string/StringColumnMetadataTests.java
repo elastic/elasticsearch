@@ -454,7 +454,7 @@ public class StringColumnMetadataTests extends ColumnarStringTestCase {
                 new StringColumnMetadata.Plain.Skipper(kind, 0, 1, 1),
                 new StringColumnMetadata.Plain.Skipper(kind, 8, 1, 1)
             );
-            expectThrows(AssertionError.class, () -> written(with, FormatVersion.CURRENT));
+            expectThrows(IllegalStateException.class, () -> written(with, FormatVersion.CURRENT));
         });
     }
 
@@ -467,7 +467,7 @@ public class StringColumnMetadataTests extends ColumnarStringTestCase {
                 regions[i] = new StringColumnMetadata.Plain.Skipper((byte) i, 8L * i, 1, 1);
             }
             final StringColumnMetadata with = plainOf(column).withSkippers(regions);
-            expectThrows(AssertionError.class, () -> written(with, FormatVersion.CURRENT));
+            expectThrows(IllegalStateException.class, () -> written(with, FormatVersion.CURRENT));
         });
     }
 

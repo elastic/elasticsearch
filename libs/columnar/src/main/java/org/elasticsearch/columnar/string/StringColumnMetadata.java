@@ -438,8 +438,12 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
             values.writeTo(out, formatVersion);
             out.writeByte((byte) (valuesWorthNaming ? 1 : 0));
             if (formatVersion.onOrAfter(FormatVersion.VERSION_PLAIN_SKIP_LIST)) {
-                assert skippers.length <= MAX_SKIPPERS : "too many plain skippers [" + skippers.length + "]";
-                assert distinctKinds(skippers) : "a plain skip kind is recorded twice";
+                if (skippers.length > MAX_SKIPPERS) {
+                    throw new IllegalStateException("too many plain skippers [" + skippers.length + "]");
+                }
+                if (distinctKinds(skippers) == false) {
+                    throw new IllegalStateException("a plain skip kind is recorded twice");
+                }
                 out.writeVInt(skippers.length);
                 for (Skipper skipper : skippers) {
                     skipper.writeTo(out);

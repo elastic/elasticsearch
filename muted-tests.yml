@@ -309,12 +309,6 @@ tests:
   - :x-pack:plugin:sql:qa:server:single-node:javaRestTest
   method: testNestedFieldsHierarchy
   issue: https://github.com/elastic/elasticsearch/issues/165099
-- class: org.elasticsearch.xpack.esql.qa.mixed.EsqlClientYamlIT
-  tasks:
-  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.6.0#yamlRestTest
-  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.6.1#yamlRestTest
-  method: test {yaml=esql/40_tsdb/PromQL time range params as range selector duration}
-  issue: https://github.com/elastic/elasticsearch/issues/165214
 - class: org.elasticsearch.xpack.esql.action.ComputeExecutorIT
   tasks:
   - :x-pack:plugin:esql:internalClusterTest
@@ -390,32 +384,11 @@ tests:
   - :x-pack:plugin:downsample:internalClusterTest
   method: testDataStreamLifecycleMultiRoundDownsampleNodeRestart
   issue: https://github.com/elastic/elasticsearch/issues/168818
-- class: org.elasticsearch.backwards.MixedClusterClientYamlTestSuiteIT
-  tasks:
-  - :qa:mixed-cluster:v9.5.8#yamlRestTest
-  - :qa:mixed-cluster:v9.5.9#yamlRestTest
-  - :qa:mixed-cluster:v9.6.0#yamlRestTest
-  - :qa:mixed-cluster:v9.6.1#yamlRestTest
-  method: "test {yaml=mapping/90_columnar_ignore_dynamic_beyond_limit/columnar: dynamic field beyond the limit is dropped and recorded in _ignored with
-    ignore_dynamic_beyond_limit}"
-  issue: https://github.com/elastic/elasticsearch/issues/167785
 - class: org.elasticsearch.xpack.stateless.StatelessRealTimeGetIT
   tasks:
   - :x-pack:plugin:stateless:internalClusterTest
   method: testStress
   issue: https://github.com/elastic/elasticsearch/issues/166620
-- class: org.elasticsearch.multiproject.test.CoreWithMultipleProjectsClientYamlTestSuiteIT
-  tasks:
-  - :x-pack:qa:multi-project:core-rest-tests-with-multiple-projects:yamlRestTest
-  method: "test {yaml=mapping/90_columnar_ignore_dynamic_beyond_limit/columnar: dynamic field beyond the limit is dropped and recorded in _ignored with
-    ignore_dynamic_beyond_limit}"
-  issue: https://github.com/elastic/elasticsearch/issues/169047
-- class: org.elasticsearch.smoketest.SmokeTestMultiNodeClientYamlTestSuiteIT
-  tasks:
-  - :qa:smoke-test-multinode:yamlRestTest
-  method: "test {yaml=mapping/90_columnar_ignore_dynamic_beyond_limit/columnar: dynamic field beyond the limit is dropped and recorded in _ignored with
-    ignore_dynamic_beyond_limit}"
-  issue: https://github.com/elastic/elasticsearch/issues/169144
 - class: org.elasticsearch.datastreams.TSDBSyntheticIdsIT
   tasks:
   - :modules:data-streams:internalClusterTest
@@ -426,11 +399,6 @@ tests:
   - :x-pack:plugin:yamlRestTest
   method: test {yaml=esql/281_unmapped_load_subqueries_views/load warns when a view's output null-fills a field the view would have loaded}
   issue: https://github.com/elastic/elasticsearch/issues/169200
-- class: org.elasticsearch.xpack.esql.action.IntoIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: testRefreshFalseLeavesRowsInvisibleUntilRefreshed
-  issue: https://github.com/elastic/elasticsearch/issues/169324
 - class: org.elasticsearch.index.codec.vectors.ES814HnswScalarQuantizedVectorsFormatTests
   tasks:
   - :server:test
@@ -499,11 +467,6 @@ tests:
   - :x-pack:plugin:otel-data:javaRestTest
   method: testKillSwitchBypassesBatchIndexing
   issue: https://github.com/elastic/elasticsearch/issues/170310
-- class: org.elasticsearch.xpack.stateless.StatelessHollowIndexShardsIT
-  tasks:
-  - :x-pack:plugin:stateless:internalClusterTest
-  method: testStressWithRelocationFailures
-  issue: https://github.com/elastic/elasticsearch/issues/170470
 - class: org.elasticsearch.upgrades.UpgradeXpackClusterClientYamlTestSuiteIT
   tasks:
   - :x-pack:qa:rolling-upgrade:v9.7.0#yamlBwcTest
@@ -519,11 +482,6 @@ tests:
   - :x-pack:plugin:slm:javaRestTest
   method: testStartStopStatus
   issue: https://github.com/elastic/elasticsearch/issues/170740
-- class: org.elasticsearch.xpack.searchablesnapshots.heappressure.PartiallyMountedRequestCacheHitHeapPressureIT
-  tasks:
-  - :x-pack:plugin:searchable-snapshots:heapPressureTest
-  method: testHeldRequestCacheHitsDoNotKillTheDataNode
-  issue: https://github.com/elastic/elasticsearch/issues/170726
 - class: org.elasticsearch.indices.breaker.HierarchyCircuitBreakerServiceTests
   tasks:
   - :server:test
@@ -554,28 +512,18 @@ tests:
   - :server:internalClusterTest
   method: testRandomDirectoryIOExceptions
   issue: https://github.com/elastic/elasticsearch/issues/171247
-- class: org.elasticsearch.xpack.esql.action.IntoTypesIT
+- class: org.elasticsearch.xpack.esql.qa.single_node.CrossIndexModeGenerativeIT
   tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: testEveryTypeIsWrittenTwiceToADynamicDestination
-  issue: https://github.com/elastic/elasticsearch/issues/171285
-- class: org.elasticsearch.xpack.esql.CsvFillNullIT
+  - :x-pack:plugin:esql:qa:server:single-node:javaRestTest
+  method: test
+  issue: https://github.com/elastic/elasticsearch/issues/170178
+- class: org.elasticsearch.upgrades.ColumnarNullElementsRollingUpgradeIT
   tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: test {csv-spec:exemplars.metricOnlyInDataStreamWithoutExemplars}
-  issue: https://github.com/elastic/elasticsearch/issues/171355
-- class: org.elasticsearch.xpack.esql.action.ExternalPagedReducerMultiNodeIT
+  - :qa:rolling-upgrade:v9.6.1#bwcTest
+  method: testNullElements {upgradedNodes=3}
+  issue: https://github.com/elastic/elasticsearch/issues/171515
+- class: org.elasticsearch.xpack.security.authc.esnative.ReservedRealmElasticAutoconfigIntegTests
   tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: testFirstPageReservationReleasedOnCancelBeforeInitialHandoff
-  issue: https://github.com/elastic/elasticsearch/issues/171379
-- class: org.elasticsearch.xpack.esql.datasources.FileSplitProviderPagedListingTests
-  tasks:
-  - :x-pack:plugin:esql:test
-  method: testMultiPagePrefixReleasesPagerAfterFinalCachedSliceSoLiveTailFits
-  issue: https://github.com/elastic/elasticsearch/issues/171390
-- class: org.elasticsearch.compute.operator.ParallelHashAggregationOperatorTests
-  tasks:
-  - :x-pack:plugin:esql:compute:test
-  method: testBytesRefPromotionClosesOriginBeforeWorkersConsume
-  issue: https://github.com/elastic/elasticsearch/issues/171366
+  - :x-pack:plugin:security:internalClusterTest
+  method: testAutoconfigSucceedsAfterPromotionFailure
+  issue: https://github.com/elastic/elasticsearch/issues/171538

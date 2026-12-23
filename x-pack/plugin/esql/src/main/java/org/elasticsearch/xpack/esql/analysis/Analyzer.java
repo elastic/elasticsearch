@@ -64,6 +64,7 @@ import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.ExternalMetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
+import org.elasticsearch.xpack.esql.core.expression.IndexNestedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.MapExpression;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
@@ -88,6 +89,7 @@ import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.InvalidMappedTsField;
 import org.elasticsearch.xpack.esql.core.type.MissingEsField;
 import org.elasticsearch.xpack.esql.core.type.MultiTypeEsField;
+import org.elasticsearch.xpack.esql.core.type.NestedEsField;
 import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
 import org.elasticsearch.xpack.esql.core.type.PotentiallyUnmappedKeywordEsField;
 import org.elasticsearch.xpack.esql.core.type.PotentiallyUnmappedSingleTypeEsField;
@@ -236,6 +238,7 @@ import org.elasticsearch.xpack.esql.plan.logical.ViewShadowRelation;
 import org.elasticsearch.xpack.esql.plan.logical.fuse.Fuse;
 import org.elasticsearch.xpack.esql.plan.logical.fuse.FuseScoreEval;
 import org.elasticsearch.xpack.esql.plan.logical.inference.Completion;
+import org.elasticsearch.xpack.esql.plan.logical.inference.Decision;
 import org.elasticsearch.xpack.esql.plan.logical.inference.DenseVector;
 import org.elasticsearch.xpack.esql.plan.logical.inference.InferencePlan;
 import org.elasticsearch.xpack.esql.plan.logical.inference.Rerank;
@@ -854,9 +857,8 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
      *     Public for testing.
      * </p>
      * The parent of nested objects is a column of the nested type whose field is a {@code NestedEsField}, which carries its
-     * children, see {@code NestedAttribute#of}.
-     * TODO: One path. The nested commands still read the children of an index from the private nested schema. They should find
-     * the column as they find a dataset's list.
+     * children, see {@code NestedAttribute#of}. The nested commands find the collection by that column, as they find a dataset's
+     * list.
      */
     public static List<Attribute> mappingAsAttributes(Source source, Map<String, EsField> mapping) {
         var list = new ArrayList<Attribute>();
@@ -1286,7 +1288,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
      * fully-typed {@link EqlRelation}. Two independent facts fix the output schema:
      * <ul>
      *   <li>The result mode (event / sequence / sample) the parser derived from the EQL query string. Sequence and sample
-     *       queries prepend the synthetics {@code _sequence}, {@code _sequence_stage} and {@code join_keys}.</li>
+     *       queries prepend the synthetics {@code _sequence}, {@code _sequence_stage} and {@code _join_keys}.</li>
      *   <li>The index pattern's field-caps mapping — resolved through the SAME shared path {@code FROM} uses
      *       ({@code IndexResolver} / {@link Analyzer#mappingAsAttributes}), carried in {@link AnalyzerContext#indexResolution()}
      *       keyed by the pattern — becomes one typed column per mapped field. Mapped types the converter cannot extract
@@ -2081,6 +2083,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 case FillNull f -> resolveFillNull(f, context);
                 case Fuse fuse -> resolveFuse(fuse, childrenOutput);
                 case Rerank r -> resolveRerank(r, childrenOutput, context, readChildren);
+                case Decision d -> resolveDecision(d, childrenOutput, context, readChildren);
                 case Row row -> resolveRow(row);
                 case MMR mmr -> resolveMMR(mmr, childrenOutput);
                 case DenseVector e -> resolveDenseVector(e, childrenOutput);
@@ -2148,94 +2151,69 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 return expand;
             }
             NamedExpression target = expand.target();
+            String name = target.name();
+            Attribute column = CollectionColumnBoundary.column(childrenOutput, name);
+            // An index's collection is found through its column, which a node without the nested type gives as unsupported. That
+            // type is newer than the command, so this also covers the nodes that cannot run it.
+            if (column instanceof DatasetNestedAttribute == false
+                && context.minimumVersion().supports(DataType.DataTypesTransportVersions.ESQL_NESTED_DATA_TYPE) == false
+                && CollectionColumnBoundary.mapsACollection(expand.child())) {
+                throw nestedExpandError(target, "NESTED_EXPAND requires all nodes to support the nested type");
+            }
             // The plan can only run if every node can read and serialize the command
             if (context.minimumVersion().supports(NestedExpand.VERSION) == false) {
                 throw nestedExpandError(target, "NESTED_EXPAND requires all nodes to support nested expansion");
             }
-            String name = target.name();
-            for (Attribute attribute : childrenOutput) {
-                if (attribute instanceof DatasetNestedAttribute column && column.name().equals(name)) {
-                    return expandDatasetColumn(expand, column);
-                }
+            if (column instanceof DatasetNestedAttribute dataset) {
+                return expandDatasetColumn(expand, dataset);
             }
-            String rootName = NestedScopeField.PREFIX + name;
-            FieldAttribute root = null;
-            Set<String> collections = new HashSet<>();
-            for (Attribute attribute : childrenOutput) {
-                if (attribute instanceof FieldAttribute field
-                    && field.field() instanceof NestedScopeField scope
-                    && scope.kind() == NestedScopeField.Kind.COLLECTION) {
-                    collections.add(scope.path());
-                    if (field.name().equals(rootName)) {
-                        root = field;
-                    }
-                }
-            }
-            if (root == null) {
-                if (readsDataset(expand.child())) {
-                    checkNotADatasetColumn(expand, childrenOutput);
-                }
-                if (childrenOutput.stream().anyMatch(a -> inNestedPath(a.name(), name) || inNestedPath(a.name(), rootName))) {
-                    throw nestedExpandError(target, "NESTED_EXPAND requires a mapped nested field, not [" + name + "]");
-                }
-                return resolveExpressions(expand, childrenOutput);
-            }
-            NestedScopeField scope = (NestedScopeField) root.field();
-            if (scope.conflict() != null) {
-                throw nestedExpandError(target, "NESTED_EXPAND cannot read [" + name + "]: " + scope.conflict());
-            }
-            String path = scope.path();
-            if (NestedRowChecks.fromLookupIndex(expand.child(), root.id())) {
+            if (column != null && NestedRowChecks.collectionOfALookupIndex(expand.child(), column)) {
                 throw nestedExpandError(
                     target,
                     "NESTED_EXPAND cannot read [" + name + "] from a LOOKUP JOIN index; that index's documents are not the rows being read"
                 );
             }
-            if (childrenOutput.stream()
-                .anyMatch(a -> a.synthetic() == false && a.name().equals(path) && CollectionColumnBoundary.isMappedParent(a) == false)) {
-                throw nestedExpandError(target, "NESTED_EXPAND cannot use [" + path + "]: a column of that name replaces it here");
+            IndexNestedAttribute collection = column == null ? null : NestedRowChecks.collectionOfTheRows(expand.child(), column);
+            if (collection == null) {
+                if (readsDataset(expand.child())) {
+                    checkNotADatasetColumn(expand, childrenOutput);
+                }
+                failForAMappedName(expand, column, childrenOutput);
+                return resolveExpressions(expand, childrenOutput);
             }
-            if (collections.stream().anyMatch(parent -> path.startsWith(parent + "."))) {
-                throw nestedExpandError(target, "NESTED_EXPAND supports one nesting level");
-            }
-            // The collection is still found by its mapped name, so its column must still be there under that name: a RENAME or a DROP
-            // of the column takes the collection away too.
-            if (childrenOutput.stream().noneMatch(a -> a.name().equals(path) && CollectionColumnBoundary.isMappedParent(a))) {
-                throw nestedExpandError(target, "NESTED_EXPAND requires a mapped nested field, not [" + name + "]");
+            String path = collection.fieldPath();
+            NestedScopeField scope = collection.field().scope();
+            if (scope != null && scope.conflict() != null) {
+                throw nestedExpandError(target, "NESTED_EXPAND cannot read [" + name + "]: " + scope.conflict());
             }
             checkNestedExpandReadsInputRows(expand.child(), target, "nested documents");
-            List<FieldAttribute> children = new ArrayList<>();
-            for (Attribute attribute : childrenOutput) {
-                if (attribute instanceof FieldAttribute field
-                    && field.field() instanceof NestedScopeField child
-                    && inNestedPath(field.name(), rootName)) {
-                    // A child that another index nests under a different path carries a conflict: one path is read for all indices
-                    if (child.conflict() != null) {
-                        String publicName = field.name().substring(NestedScopeField.PREFIX.length());
-                        throw nestedExpandError(target, "NESTED_EXPAND cannot read [" + publicName + "]: " + child.conflict());
-                    }
-                    if (child.kind() == NestedScopeField.Kind.VALUE && child.path().equals(path)) {
-                        children.add(field);
-                    }
-                }
+            if (scope != null) {
+                failForAConflict(target, path, scope);
             }
-            children.sort(Comparator.comparing(FieldAttribute::name));
             List<Attribute> expanded = new ArrayList<>();
             List<String> paths = new ArrayList<>();
-            Map<String, FieldAttribute> runtimeParents = runtimeFieldsOfTheParent(childrenOutput, scope, expand.child());
-            for (FieldAttribute child : children) {
-                String relative = child.name().substring(NestedScopeField.PREFIX.length() + path.length() + 1);
-                String childName = path + "." + relative;
+            Map<String, FieldAttribute> runtimeParents = scope == null
+                ? Map.of()
+                : runtimeFieldsOfTheParent(childrenOutput, scope, expand.child());
+            boolean copy = NestedRowChecks.isACopy(expand.child(), collection);
+            for (Map.Entry<String, List<EsField>> child : collection.childFields().entrySet()) {
+                assert child.getValue().size() == 1 : "a child of an index's collection is one field: " + child;
+                EsField field = child.getValue().getFirst();
+                // A collection inside the collection is not expanded
+                if (field instanceof NestedEsField) {
+                    continue;
+                }
+                String relative = child.getKey();
+                // A key of a flattened child is there because the query names it, which may be a column other than this copy.
+                // TODO: read the keys the query names through this copy once a name has a scope, see #171053
+                if (copy && isUnderFlattenedField(collection.field(), relative)) {
+                    continue;
+                }
+                String childName = name + "." + relative;
                 String parentName = childName.substring(0, childName.lastIndexOf('.'));
-                FieldAttribute expandedChild = FieldAttribute.ofMappedField(
-                    expand.source(),
-                    parentName,
-                    childName,
-                    ((NestedScopeField) child.field()).leaf(),
-                    false
-                );
+                FieldAttribute expandedChild = FieldAttribute.ofMappedField(expand.source(), parentName, childName, field, false);
                 paths.add(relative);
-                FieldAttribute parentField = runtimeParents.get(childName);
+                FieldAttribute parentField = runtimeParents.get(path + "." + relative);
                 if (parentField == null) {
                     expanded.add(expandedChild);
                     continue;
@@ -2252,6 +2230,69 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 expanded.add(new UnsupportedAttribute(expand.source(), childName, new UnsupportedEsField(childName, types), message));
             }
             return new NestedExpand(expand.source(), expand.child(), null, path, expanded, paths);
+        }
+
+        /**
+         * Whether the child {@code relative} of {@code collection} is under a child that is {@code flattened}, in any index, as a key
+         * of it is.
+         */
+        private static boolean isUnderFlattenedField(NestedEsField collection, String relative) {
+            for (int dot = relative.indexOf('.'); dot > 0; dot = relative.indexOf('.', dot + 1)) {
+                NestedScopeField ancestor = collection.scopeOf(relative.substring(0, dot));
+                if (ancestor != null
+                    && (ancestor.getDataType() == DataType.FLATTENED
+                        || (ancestor.leaf() instanceof TypeConflictedField conflict && conflict.types().contains(DataType.FLATTENED)))) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /**
+         * Fails for a field below {@code field}, the private nested schema of the collection {@code path} or of an object under it,
+         * that another index nests under a different path: one path is read for all indices.
+         */
+        private static void failForAConflict(NamedExpression target, String path, EsField field) {
+            for (Map.Entry<String, EsField> entry : field.getProperties().entrySet()) {
+                String mappedName = path + "." + entry.getKey();
+                if (entry.getValue() instanceof NestedScopeField child && child.conflict() != null) {
+                    throw nestedExpandError(target, "NESTED_EXPAND cannot read [" + mappedName + "]: " + child.conflict());
+                }
+                failForAConflict(target, mappedName, entry.getValue());
+            }
+        }
+
+        /**
+         * Fails for a name that no collection column of the input has but that an index maps as a collection, saying why it cannot be
+         * expanded here: another column of that name replaces it, the indices disagree on it, or it is inside another collection.
+         * A name that is no collection at all is left to the other checks.
+         * <p>
+         * TODO: This reads the private nested schema in the relation output, which goes away with elastic/esql-planning#3239.
+         */
+        private static void failForAMappedName(NestedExpand expand, @Nullable Attribute column, List<Attribute> childrenOutput) {
+            NamedExpression target = expand.target();
+            String name = target.name();
+            NestedScopeField mapped = CollectionColumnBoundary.mappedCollection(expand.child(), name);
+            if (mapped != null) {
+                String path = mapped.path();
+                for (int dot = path.indexOf('.'); dot > 0; dot = path.indexOf('.', dot + 1)) {
+                    if (CollectionColumnBoundary.mappedCollection(expand.child(), path.substring(0, dot)) != null) {
+                        throw nestedExpandError(target, "NESTED_EXPAND supports one nesting level");
+                    }
+                }
+                if (column != null
+                    && column instanceof FieldAttribute == false
+                    && CollectionColumnBoundary.isCollectionColumn(column) == false) {
+                    throw nestedExpandError(target, "NESTED_EXPAND cannot use [" + name + "]: a column of that name replaces it here");
+                }
+                if (mapped.conflict() != null) {
+                    throw nestedExpandError(target, "NESTED_EXPAND cannot read [" + name + "]: " + mapped.conflict());
+                }
+            }
+            String rootName = NestedScopeField.PREFIX + name;
+            if (childrenOutput.stream().anyMatch(a -> inNestedPath(a.name(), name) || inNestedPath(a.name(), rootName))) {
+                throw nestedExpandError(target, "NESTED_EXPAND requires a mapped nested field, not [" + name + "]");
+            }
         }
 
         /** Fails for a column that is not a list of structs or has lost its field, and for a name that has columns below it. */
@@ -3388,6 +3429,27 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 case MergePlan mergePlan when mergeCanSurface != null -> mergeCanSurface.test(mergePlan);
                 case null, default -> false;
             };
+        }
+
+        /** The inputs are sent as text, so a non-string one is converted to a string. */
+        private LogicalPlan resolveDecision(
+            Decision decision,
+            List<Attribute> childrenOutput,
+            AnalyzerContext context,
+            boolean readChildren
+        ) {
+            List<Alias> newFields = new ArrayList<>(decision.inputFields().size());
+            for (Alias field : decision.inputFields()) {
+                Alias resolved = (Alias) field.transformUp(
+                    UnresolvedAttribute.class,
+                    ua -> orChildRead(resolveAttribute(ua, childrenOutput), ua, childrenOutput, readChildren)
+                );
+                if (resolved.resolved() && DataType.isString(resolved.dataType()) == false) {
+                    resolved = resolved.replaceChild(new ToString(resolved.child().source(), resolved.child(), context.configuration()));
+                }
+                newFields.add(resolved);
+            }
+            return decision.withInputFields(newFields);
         }
 
         private LogicalPlan resolveRerank(Rerank rerank, List<Attribute> childrenOutput, AnalyzerContext context, boolean readChildren) {

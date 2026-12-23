@@ -25,7 +25,7 @@ import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.hash.MurmurHash3;
 import org.elasticsearch.common.hash.MurmurHash3.Hash128;
 import org.elasticsearch.common.util.ByteUtils;
-import org.elasticsearch.escf.EscfLongColumn;
+import org.elasticsearch.escf.EscfColumnCursor;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.fielddata.FieldDataContext;
 import org.elasticsearch.index.fielddata.IndexFieldData;
@@ -342,16 +342,16 @@ public class TsidExtractingIdFieldMapper extends IdFieldMapper {
         final String indexName = context.indexSettings().getIndexMetadata().getIndex().getName();
         final BytesRef[] derivedUids = new BytesRef[docCount];
 
-        final EscfLongColumn timestamps = context.timestamps();
+        final EscfColumnCursor timestamps = context.timestamps().cursor();
         for (int d = 0; d < docCount; d++) {
             final BytesRef tsid = tsids[d];
             assert tsid != null : "_tsid must not be null for doc [" + d + "]";
-            if (timestamps.isPresent(d) == false) {
+            if (timestamps.next() == false || timestamps.isPresent() == false) {
                 throw new IllegalArgumentException(
                     "data stream timestamp field [" + DataStreamTimestampFieldMapper.DEFAULT_PATH + "] is missing"
                 );
             }
-            final long timestamp = timestamps.longValueAt(d);
+            final long timestamp = timestamps.longValue();
 
             final BytesRef routingBytes = routings != null ? routings[d] : null;
             if (routingBytes == null) {

@@ -67,6 +67,11 @@ public final class InvalidMappedField extends TypeConflictedField {
     }
 
     @Override
+    public EsField withProperties(Map<String, EsField> newProperties) {
+        return new InvalidMappedField(getName(), newProperties, typesToIndices, isPotentiallyUnmapped, getTimeSeriesFieldType());
+    }
+
+    @Override
     Map<String, Sample> samples() {
         // Preserve typesToIndices' own iteration order so the rendered error lists types in the order they were discovered (which the
         // production resolver supplies as a TreeMap, but tests may supply in a deliberate insertion order).

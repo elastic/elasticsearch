@@ -47,9 +47,13 @@ gradlePlugin {
       id = 'elasticsearch.component-metadata-rules'
       implementationClass = 'org.elasticsearch.gradle.internal.dependencies.rules.ComponentMetadataRulesPlugin'
     }
-    projectBuildDirs {
-      id = 'elasticsearch.project-build-dirs'
-      implementationClass = 'org.elasticsearch.gradle.internal.precommit.ProjectBuildDirsSettingsPlugin'
+    projectDirectories {
+      id = 'elasticsearch.project-directories'
+      implementationClass = 'org.elasticsearch.gradle.internal.ProjectDirectoriesSettingsPlugin'
+    }
+    dependenciesReport {
+      id = 'elasticsearch.dependencies-report'
+      implementationClass = 'org.elasticsearch.gradle.internal.DependenciesReportPlugin'
     }
     distro {
       id = 'elasticsearch.distro'

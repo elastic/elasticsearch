@@ -941,3 +941,90 @@ c:long | b:double
 0      | 70.0
 21     | null
 ;
+
+
+Empty buckets on null field
+required_capability_coordinator: bucket_include_empty_buckets
+required_capability_coordinator: fn_bucket_include_empty_buckets_null_field
+
+FROM employees
+| EVAL x = null
+| STATS c = COUNT(*) BY b = BUCKET(x, 10, 0, 100, {"include_empty_buckets": true})
+;
+
+c:long | b:null
+100    | null
+;
+
+
+Empty buckets on unmapped field
+required_capability: optional_fields_nullify_tech_preview
+required_capability_coordinator: bucket_include_empty_buckets
+required_capability_coordinator: fn_bucket_include_empty_buckets_null_field
+
+SET unmapped_fields="nullify"\;
+FROM employees
+| STATS c = COUNT(*) BY b = BUCKET(does_not_exist, 20, "1985-01-01T00:00:00Z", "1986-01-01T00:00:00Z", {"include_empty_buckets": true})
+;
+
+c:long | b:null
+100    | null
+;
+
+
+Empty buckets on null field next to a date bucket
+required_capability_coordinator: bucket_include_empty_buckets
+required_capability_coordinator: fn_bucket_include_empty_buckets_null_field
+
+FROM employees
+| WHERE hire_date >= "1985-01-01T00:00:00Z" AND hire_date < "1986-01-01T00:00:00Z"
+| EVAL x = null
+| STATS c = COUNT(*)
+  BY month = BUCKET(hire_date, 20, "1985-01-01T00:00:00Z", "1986-01-01T00:00:00Z", {"include_empty_buckets": true}),
+     b = BUCKET(x, 10, 0, 100, {"include_empty_buckets": true})
+;
+
+c:long | month:date               | b:null
+0      | 1985-01-01T00:00:00.000Z | null
+2      | 1985-02-01T00:00:00.000Z | null
+0      | 1985-03-01T00:00:00.000Z | null
+0      | 1985-04-01T00:00:00.000Z | null
+1      | 1985-05-01T00:00:00.000Z | null
+0      | 1985-06-01T00:00:00.000Z | null
+1      | 1985-07-01T00:00:00.000Z | null
+0      | 1985-08-01T00:00:00.000Z | null
+1      | 1985-09-01T00:00:00.000Z | null
+2      | 1985-10-01T00:00:00.000Z | null
+4      | 1985-11-01T00:00:00.000Z | null
+0      | 1985-12-01T00:00:00.000Z | null
+;
+
+
+No empty buckets on null field next to a date bucket without input
+required_capability_coordinator: bucket_include_empty_buckets
+required_capability_coordinator: fn_bucket_include_empty_buckets_null_field
+
+FROM employees
+| WHERE hire_date < "1900-01-01T00:00:00Z"
+| EVAL x = null
+| STATS c = COUNT(*)
+  BY month = BUCKET(hire_date, 4, "2000-01-01T00:00:00Z", "2000-05-01T00:00:00Z", {"include_empty_buckets": true}),
+     b = BUCKET(x, 10, 0, 100, {"include_empty_buckets": true})
+;
+
+c:long | month:date | b:null
+;
+
+
+Empty time buckets on null timestamp
+required_capability_coordinator: bucket_include_empty_buckets
+required_capability_coordinator: fn_bucket_include_empty_buckets_null_field
+
+FROM employees
+| EVAL @timestamp = null
+| STATS c = COUNT(*) BY b = TBUCKET(6, "2024-05-10T00:00:00Z", "2024-05-10T00:30:00Z", {"include_empty_buckets": true})
+;
+
+c:long | b:null
+100    | null
+;

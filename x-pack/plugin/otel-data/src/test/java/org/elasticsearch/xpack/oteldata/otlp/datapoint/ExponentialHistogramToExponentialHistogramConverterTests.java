@@ -87,7 +87,7 @@ public class ExponentialHistogramToExponentialHistogramConverterTests extends ES
             columnarWriter.accept(batchBuilder, batchBuilder.getMetricSubSchema(metricName, ExponentialHistogramEscfSchema.FACTORY));
             batchBuilder.commitRow();
             try (EscfBatch batch = batchBuilder.build(); XContentBuilder rowBuilder = JsonXContent.contentBuilder()) {
-                SourceRowToXContent.writeRow(batch.row(0), batch.schema(), rowBuilder);
+                SourceRowToXContent.writeRow(batch.rowCursor().advanceTo(0), batch.schema(), rowBuilder);
                 Map<String, Object> row = XContentHelper.convertToMap(BytesReference.bytes(rowBuilder), true, XContentType.JSON).v2();
                 // the row holds a single metric object under metrics, as rendered from the columns
                 @SuppressWarnings("unchecked")

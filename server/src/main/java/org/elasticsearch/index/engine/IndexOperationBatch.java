@@ -31,6 +31,7 @@ import org.elasticsearch.plugins.internal.XContentMeteringParserDecorator;
 import org.elasticsearch.sourcebatch.MappedColumns;
 import org.elasticsearch.sourcebatch.SourceBatch;
 import org.elasticsearch.sourcebatch.SourceRow;
+import org.elasticsearch.sourcebatch.SourceRowCursor;
 import org.elasticsearch.sourcebatch.SourceRowToXContent;
 import org.elasticsearch.sourcebatch.SourceRowXContentParser;
 import org.elasticsearch.xcontent.XContentBuilder;
@@ -949,10 +950,11 @@ public final class IndexOperationBatch {
             try (SourceBatch sourceBatch = EscfBatch.parse(batchData, () -> {})) {
                 final int docCount = checkRowCount(sourceBatch);
                 final SourceRowXContentParser.SchemaNode schemaTree = SourceRowXContentParser.buildSchemaTree(sourceBatch.schema());
+                final SourceRowCursor rows = sourceBatch.rowCursor();
                 final List<Translog.Operation> out = new ArrayList<>(operationCount());
                 for (int i = 0; i < docCount; i++) {
                     switch (rowStatuses[i]) {
-                        case ROW_INDEXED -> out.add(toIndex(sourceBatch, schemaTree, i));
+                        case ROW_INDEXED -> out.add(toIndex(rows, schemaTree, i));
                         case ROW_NO_OP -> out.add(new Translog.NoOp(seqNos[i], primaryTerm, noOpReasons[i]));
                         case ROW_PREFLIGHT_ERROR -> {
                             // never consumed a seqNo; nothing to replay
@@ -980,7 +982,7 @@ public final class IndexOperationBatch {
             try (SourceBatch sourceBatch = EscfBatch.parse(batchData, () -> {})) {
                 checkRowCount(sourceBatch);
                 final SourceRowXContentParser.SchemaNode schemaTree = SourceRowXContentParser.buildSchemaTree(sourceBatch.schema());
-                return toIndex(sourceBatch, schemaTree, rowIndex);
+                return toIndex(sourceBatch.rowCursor(), schemaTree, rowIndex);
             }
         }
 
@@ -994,8 +996,8 @@ public final class IndexOperationBatch {
             return docCount;
         }
 
-        private Translog.Index toIndex(SourceBatch sourceBatch, SourceRowXContentParser.SchemaNode schemaTree, int i) throws IOException {
-            final SourceRow row = sourceBatch.row(i);
+        private Translog.Index toIndex(SourceRowCursor rows, SourceRowXContentParser.SchemaNode schemaTree, int i) throws IOException {
+            final SourceRow row = rows.advanceTo(i);
             final BytesReference source;
             try (XContentBuilder builder = XContentBuilder.builder(contentTypes[i].xContent())) {
                 SourceRowToXContent.writeRowFromSchema(row, schemaTree, builder);

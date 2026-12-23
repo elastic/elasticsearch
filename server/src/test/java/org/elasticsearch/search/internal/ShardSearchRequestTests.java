@@ -47,11 +47,13 @@ import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
 
+import static org.elasticsearch.common.bytes.BytesReferenceTestUtils.equalBytes;
 import static org.elasticsearch.index.query.AbstractQueryBuilder.parseTopLevelQuery;
 import static org.elasticsearch.index.query.QueryBuilders.termQuery;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.nullValue;
 import static org.hamcrest.Matchers.sameInstance;
 
@@ -274,5 +276,21 @@ public class ShardSearchRequestTests extends AbstractSearchTestCase {
         out.setTransportVersion(TransportVersions.V_8_3_0);
         Exception e = expectThrows(IllegalArgumentException.class, () -> shardRequest.writeTo(out));
         assertEquals(e.getMessage(), "force_synthetic_source is not supported before 8.4.0");
+    }
+
+    /**
+     * The key is the SHA-256 digest of what the request and its differentiator write, so what the differentiator writes changes it.
+     */
+    public void testCacheKeyDigestsWhatIsWritten() throws IOException {
+        ShardSearchRequest request = createShardSearchRequest();
+        var key = request.cacheKey(null);
+        assertThat(key.length(), equalTo(32));
+        assertThat(request.cacheKey(null), equalBytes(key));
+        assertThat(request.cacheKey((r, out) -> {}), equalBytes(key));
+
+        String written = randomAlphaOfLength(10);
+        var differentiated = request.cacheKey((r, out) -> out.writeString(written));
+        assertThat(differentiated, not(equalBytes(key)));
+        assertThat(request.cacheKey((r, out) -> out.writeString(written)), equalBytes(differentiated));
     }
 }

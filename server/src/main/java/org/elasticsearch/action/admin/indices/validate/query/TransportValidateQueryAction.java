@@ -30,6 +30,7 @@ import org.elasticsearch.common.Randomness;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.index.query.ParsedQuery;
+import org.elasticsearch.index.query.QueryRewriteContext;
 import org.elasticsearch.index.query.QueryShardException;
 import org.elasticsearch.index.query.Rewriteable;
 import org.elasticsearch.indices.IndexClosedException;
@@ -96,17 +97,19 @@ public class TransportValidateQueryAction extends TransportBroadcastAction<
             request.nowInMillis
         );
 
+        final QueryRewriteContext rewriteContext = searchService.getRewriteContext(timeProvider, resolvedIndices, null);
+        final ActionListener<ValidateQueryResponse> responseListener = rewriteContext.holdLookupsUntilCompleted(listener);
         ActionListener<org.elasticsearch.index.query.QueryBuilder> rewriteListener = ActionListener.wrap(rewrittenQuery -> {
             request.query(rewrittenQuery);
-            super.doExecute(task, request, listener);
+            super.doExecute(task, request, responseListener);
         }, ex -> {
             if (ex instanceof IndexNotFoundException || ex instanceof IndexClosedException) {
-                listener.onFailure(ex);
+                responseListener.onFailure(ex);
                 return;
             }
             List<QueryExplanation> explanations = new ArrayList<>();
             explanations.add(new QueryExplanation(null, QueryExplanation.RANDOM_SHARD, false, null, ex.getMessage()));
-            listener.onResponse(
+            responseListener.onResponse(
                 new ValidateQueryResponse(
                     false,
                     explanations,
@@ -124,7 +127,7 @@ public class TransportValidateQueryAction extends TransportBroadcastAction<
         } else {
             Rewriteable.rewriteAndFetch(
                 request.query(),
-                searchService.getRewriteContext(timeProvider, resolvedIndices, null),
+                rewriteContext,
                 transportService.getThreadPool().executor(ThreadPool.Names.SEARCH),
                 rewriteListener
             );

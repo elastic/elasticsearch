@@ -23,8 +23,7 @@ import org.elasticsearch.common.CheckedBiConsumer;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
-import org.elasticsearch.common.hash.MessageDigests;
-import org.elasticsearch.common.io.stream.BytesStreamOutput;
+import org.elasticsearch.common.io.stream.PositionTrackingOutputStreamStreamOutput;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.core.CheckedFunction;
@@ -54,7 +53,12 @@ import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.transport.TransportRequest;
 
+import java.io.BufferedOutputStream;
 import java.io.IOException;
+import java.io.OutputStream;
+import java.security.DigestOutputStream;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -513,8 +517,6 @@ public class ShardSearchRequest extends TransportRequest implements IndicesReque
         this.canReturnNullResponseIfMatchNoDocs = value;
     }
 
-    private static final ThreadLocal<BytesStreamOutput> scratch = ThreadLocal.withInitial(BytesStreamOutput::new);
-
     /**
      * Returns a non-null value if this request should execute using a specific point-in-time reader;
      * otherwise, using the most up to date point-in-time reader.
@@ -538,19 +540,38 @@ public class ShardSearchRequest extends TransportRequest implements IndicesReque
         return waitForCheckpointsTimeout;
     }
 
+    /** The size of the buffer that {@link #cacheKey} hashes the request through. */
+    private static final int CACHE_KEY_BUFFER_BYTES = 1024;
+
     /**
-     * Returns the cache key for this shard search request, based on its content
+     * Returns the cache key for this shard search request, based on its content. The content is hashed as it is written, through a
+     * small buffer, so the request is never held in memory as a whole. A request can be large, such as one that carries the values of
+     * terms lookups once for every clause.
      */
     public BytesReference cacheKey(CheckedBiConsumer<ShardSearchRequest, StreamOutput, IOException> differentiator) throws IOException {
-        BytesStreamOutput out = scratch.get();
-        try {
+        MessageDigest digest = newSha256Digest();
+        try (
+            StreamOutput out = new PositionTrackingOutputStreamStreamOutput(
+                new BufferedOutputStream(new DigestOutputStream(OutputStream.nullOutputStream(), digest), CACHE_KEY_BUFFER_BYTES)
+            )
+        ) {
             this.innerWriteTo(out, true);
             if (differentiator != null) {
                 differentiator.accept(this, out);
             }
-            return new BytesArray(MessageDigests.digest(out.bytes(), MessageDigests.sha256()));
-        } finally {
-            out.reset();
+        }
+        return new BytesArray(digest.digest());
+    }
+
+    /**
+     * Returns a new SHA-256 digest. The thread local one of {@code MessageDigests.sha256()} is reset each time it is taken, which
+     * anything that the request writes could do while the request is being hashed.
+     */
+    private static MessageDigest newSha256Digest() {
+        try {
+            return MessageDigest.getInstance("SHA-256");
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("unexpected exception creating MessageDigest instance for [SHA-256]", e);
         }
     }
 

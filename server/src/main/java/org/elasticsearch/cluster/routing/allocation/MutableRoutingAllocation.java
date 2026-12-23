@@ -18,6 +18,7 @@ import org.elasticsearch.cluster.routing.MoveReason;
 import org.elasticsearch.cluster.routing.RoutingChangesObserver;
 import org.elasticsearch.cluster.routing.RoutingNodes;
 import org.elasticsearch.cluster.routing.ShardRouting;
+import org.elasticsearch.cluster.routing.ShardRoutingState;
 import org.elasticsearch.cluster.routing.allocation.decider.AllocationDeciders;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.snapshots.RestoreService;
@@ -76,6 +77,7 @@ final class MutableRoutingAllocation extends RoutingAllocation {
             restoreInProgressUpdater,
             resizeSourceIndexUpdater,
             new MaxWriteLoadProportionCacheInvalidator(),
+            new SearchLoadCalculationObserver(),
             changesObserver
         );
     }
@@ -139,9 +141,10 @@ final class MutableRoutingAllocation extends RoutingAllocation {
         assert searchCopyDemandResolver().sourceMetricsAreUnchanged(clusterInfo)
             : "simulated cluster info must not change the search copy demands or per-shard demands";
         this.clusterInfo = clusterInfo;
-        // The proportions are derived from the RoutingNodes and the ClusterInfo,
+        // The proportions and the search load calculation are derived from the RoutingNodes and the ClusterInfo,
         // so they must be recomputed for the new ClusterInfo.
         invalidateNodeMaxShardWriteLoadProportion();
+        invalidateSearchLoadCalculation();
     }
 
     /**
@@ -202,8 +205,8 @@ final class MutableRoutingAllocation extends RoutingAllocation {
     }
 
     /**
-     * Whenever a shard moves in or out of {@link org.elasticsearch.cluster.routing.ShardRoutingState#STARTED}, we invalidate any
-     * cached max write-load proportion values for the affected node(s)
+     * Whenever a shard moves in or out of {@link ShardRoutingState#STARTED}, we invalidate any
+     * cached max write-load proportion values for the affected node(s).
      * <p>
      * Note that there are other transitions which would affect this number
      * (e.g., shard failures, relocation failures), but they don't occur in
@@ -219,6 +222,17 @@ final class MutableRoutingAllocation extends RoutingAllocation {
         @Override
         public void relocationStarted(ShardRouting startedShard, ShardRouting targetRelocatingShard, MoveReason reason) {
             invalidateNodeMaxShardWriteLoadProportion(startedShard.currentNodeId());
+        }
+    }
+
+    /**
+     * Updates the cached search load calculation when a shard starts
+     */
+    private class SearchLoadCalculationObserver implements RoutingChangesObserver {
+
+        @Override
+        public void shardStarted(ShardRouting initializingShard, ShardRouting startedShard) {
+            onSearchCopyStarted(initializingShard);
         }
     }
 }

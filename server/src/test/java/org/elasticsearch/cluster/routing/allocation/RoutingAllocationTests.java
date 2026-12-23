@@ -14,10 +14,20 @@ import org.elasticsearch.cluster.ClusterInfo;
 import org.elasticsearch.cluster.ClusterName;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.DiskUsage;
+import org.elasticsearch.cluster.NodeSearchCapacity;
+import org.elasticsearch.cluster.NodeSearchLoadCalculator;
 import org.elasticsearch.cluster.SearchCopyDemand;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.Metadata;
 import org.elasticsearch.cluster.metadata.ProjectId;
+import org.elasticsearch.cluster.node.DiscoveryNodeRole;
+import org.elasticsearch.cluster.node.DiscoveryNodeUtils;
+import org.elasticsearch.cluster.node.DiscoveryNodes;
+import org.elasticsearch.cluster.routing.IndexRoutingTable;
+import org.elasticsearch.cluster.routing.MoveReason;
+import org.elasticsearch.cluster.routing.RecoveryPriority;
+import org.elasticsearch.cluster.routing.RoutingNode;
+import org.elasticsearch.cluster.routing.RoutingTable;
 import org.elasticsearch.cluster.routing.ShardRouting;
 import org.elasticsearch.cluster.routing.allocation.decider.Decision;
 import org.elasticsearch.index.IndexVersion;
@@ -25,8 +35,12 @@ import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.test.ESTestCase;
 
 import java.util.Map;
+import java.util.Set;
 import java.util.function.UnaryOperator;
 
+import static org.elasticsearch.cluster.routing.ShardRoutingState.INITIALIZING;
+import static org.elasticsearch.cluster.routing.ShardRoutingState.STARTED;
+import static org.elasticsearch.cluster.routing.TestShardRouting.shardRoutingBuilder;
 import static org.hamcrest.CoreMatchers.equalTo;
 
 public class RoutingAllocationTests extends ESTestCase {
@@ -184,6 +198,105 @@ public class RoutingAllocationTests extends ESTestCase {
         expectThrows(AssertionError.class, () -> routingAllocation.setInlineShardStarter(UnaryOperator.identity()));
     }
 
+    /**
+     * Replacing the simulated cluster info with a new capacity drops the cached search load. The charge stays the measured demand,
+     * and utilization is that demand divided by the new capacity.
+     */
+    public void testSimulatedClusterInfoReplacesSearchLoad() {
+        final String searchNodeId = randomIdentifier();
+        final String indexNodeId = randomValueOtherThan(searchNodeId, ESTestCase::randomIdentifier);
+        final IndexMetadata index = indexWithReplicas(1, 1);
+        final ShardId shardId = new ShardId(index.getIndex(), 0);
+        final double cpuDemand = randomDoubleBetween(0.2d, 2d, true);
+        final double threadDemand = randomDoubleBetween(0.05d, 0.5d, true);
+        final SearchCopyDemand searchCopyDemand = new SearchCopyDemand(cpuDemand, threadDemand);
+        final NodeSearchCapacity capacityBefore = randomCapacity();
+        final double cpuCapacityAfter = randomValueOtherThan(capacityBefore.nodeCompute(), () -> randomDoubleBetween(1d, 8d, true));
+        final NodeSearchCapacity capacityAfter = new NodeSearchCapacity(cpuCapacityAfter, capacityBefore.threadBudget());
+        final RoutingAllocation allocation = searchAllocation(
+            searchNodeId,
+            indexNodeId,
+            index,
+            clusterInfoWithMeasurement(searchNodeId, shardId, searchCopyDemand, capacityBefore),
+            searchCopy(index, searchNodeId, STARTED)
+        ).mutableCloneForSimulation();
+
+        final NodeSearchLoadCalculator.NodeLoad searchLoadBeforeClusterInfoChange = allocation.searchNodeLoad(searchNodeId);
+        assertThat(searchLoadBeforeClusterInfoChange.cpuCharge(), equalTo(cpuDemand));
+        assertThat(searchLoadBeforeClusterInfoChange.utilCpu(), equalTo(cpuDemand / capacityBefore.nodeCompute()));
+        assertNotNull(allocation.searchLoadCalculation);
+
+        allocation.setSimulatedClusterInfo(clusterInfoWithMeasurement(searchNodeId, shardId, searchCopyDemand, capacityAfter));
+
+        assertNull(allocation.searchLoadCalculation);
+        final NodeSearchLoadCalculator.NodeLoad searchLoadAfterClusterInfoChange = allocation.searchNodeLoad(searchNodeId);
+        assertThat(searchLoadAfterClusterInfoChange.cpuCharge(), equalTo(cpuDemand));
+        assertThat(searchLoadAfterClusterInfoChange.threadCharge(), equalTo(threadDemand));
+        assertThat(searchLoadAfterClusterInfoChange.utilCpu(), equalTo(cpuDemand / cpuCapacityAfter));
+    }
+
+    /**
+     * Starting a search copy should update the cached calculation in place.
+     * Starting a relocation should keep the cache, and the source node should stay charged.
+     * Starting the relocation target keeps that calculation, clears the source, and charges the target once.
+     */
+    public void testSearchLoadOnStartAndRelocation() {
+        final String sourceSearchNodeId = randomIdentifier();
+        final String targetSearchNodeId = randomValueOtherThan(sourceSearchNodeId, ESTestCase::randomIdentifier);
+        final String indexNodeId = randomValueOtherThanMany(
+            Set.of(sourceSearchNodeId, targetSearchNodeId)::contains,
+            ESTestCase::randomIdentifier
+        );
+        final IndexMetadata index = indexWithReplicas(1, 1);
+        final ShardId shardId = new ShardId(index.getIndex(), 0);
+        final double measuredCpuDemand = randomDoubleBetween(0.2d, 2d, true);
+        final double measuredThreadDemand = randomDoubleBetween(0.05d, 0.5d, true);
+        final SearchCopyDemand measuredSearchCopyDemand = new SearchCopyDemand(measuredCpuDemand, measuredThreadDemand);
+        final MutableRoutingAllocation allocation = (MutableRoutingAllocation) searchAllocation(
+            sourceSearchNodeId,
+            indexNodeId,
+            index,
+            clusterInfoWithMeasurement(sourceSearchNodeId, shardId, measuredSearchCopyDemand, randomCapacity()),
+            searchCopy(index, sourceSearchNodeId, INITIALIZING),
+            targetSearchNodeId
+        );
+
+        assertNull(allocation.searchNodeLoad(sourceSearchNodeId));
+        final NodeSearchLoadCalculator.IncrementalRoutingNodeSearchLoadCalculation searchLoadCalculationBeforeShardStart =
+            allocation.searchLoadCalculation;
+        assertNotNull(searchLoadCalculationBeforeShardStart);
+
+        final RoutingNode sourceRoutingNode = allocation.routingNodes().node(sourceSearchNodeId);
+        allocation.routingNodes().startShard(sourceRoutingNode.getByShardId(shardId), allocation.changes(), 0L);
+
+        assertSame(searchLoadCalculationBeforeShardStart, allocation.searchLoadCalculation);
+        assertThat(allocation.searchNodeLoad(sourceSearchNodeId).cpuCharge(), equalTo(measuredCpuDemand));
+        assertThat(allocation.searchNodeLoad(sourceSearchNodeId).threadCharge(), equalTo(measuredThreadDemand));
+
+        allocation.routingNodes()
+            .relocateShard(
+                allocation.routingNodes().node(sourceSearchNodeId).getByShardId(shardId),
+                targetSearchNodeId,
+                0L,
+                MoveReason.CANNOT_REMAIN,
+                allocation.changes(),
+                RecoveryPriority.RELOCATION_CAN_REMAIN_NO
+            );
+
+        assertSame(searchLoadCalculationBeforeShardStart, allocation.searchLoadCalculation);
+        assertThat(allocation.searchNodeLoad(sourceSearchNodeId).cpuCharge(), equalTo(measuredCpuDemand));
+        assertThat(allocation.searchNodeLoad(sourceSearchNodeId).threadCharge(), equalTo(measuredThreadDemand));
+        assertNull(allocation.searchNodeLoad(targetSearchNodeId));
+
+        allocation.routingNodes()
+            .startShard(allocation.routingNodes().node(targetSearchNodeId).getByShardId(shardId), allocation.changes(), 0L);
+
+        assertSame(searchLoadCalculationBeforeShardStart, allocation.searchLoadCalculation);
+        assertNull(allocation.searchNodeLoad(sourceSearchNodeId));
+        assertThat(allocation.searchNodeLoad(targetSearchNodeId).cpuCharge(), equalTo(measuredCpuDemand));
+        assertThat(allocation.searchNodeLoad(targetSearchNodeId).threadCharge(), equalTo(measuredThreadDemand));
+    }
+
     public void testInlineShardStarterCannotBeSetOnImmutableAllocation() {
         final var routingAllocation = TestRoutingAllocationFactory.forClusterState(
             ClusterStateCreationUtils.state(randomIdentifier(), 1, 1)
@@ -197,6 +310,58 @@ public class RoutingAllocationTests extends ESTestCase {
             .clusterInfo(ClusterInfo.builder().shardWriteLoads(clusterInfoWriteLoads).build())
             .build();
         assertThat(routingAllocation.maxShardWriteLoadProportionForNode(node0), equalTo(expected));
+    }
+
+    private static RoutingAllocation searchAllocation(
+        String searchNodeId,
+        String indexNodeId,
+        IndexMetadata index,
+        ClusterInfo clusterInfo,
+        ShardRouting searchCopy,
+        String... extraSearchNodeIds
+    ) {
+        final DiscoveryNodes.Builder nodes = DiscoveryNodes.builder()
+            .add(DiscoveryNodeUtils.builder(searchNodeId).name(searchNodeId).roles(Set.of(DiscoveryNodeRole.SEARCH_ROLE)).build())
+            .add(DiscoveryNodeUtils.builder(indexNodeId).name(indexNodeId).roles(Set.of(DiscoveryNodeRole.INDEX_ROLE)).build());
+        for (String extraSearchNodeId : extraSearchNodeIds) {
+            nodes.add(
+                DiscoveryNodeUtils.builder(extraSearchNodeId).name(extraSearchNodeId).roles(Set.of(DiscoveryNodeRole.SEARCH_ROLE)).build()
+            );
+        }
+        final IndexRoutingTable indexRouting = IndexRoutingTable.builder(index.getIndex())
+            .addShard(
+                shardRoutingBuilder(new ShardId(index.getIndex(), 0), indexNodeId, true, STARTED).withRole(ShardRouting.Role.INDEX_ONLY)
+                    .build()
+            )
+            .addShard(searchCopy)
+            .build();
+        final ClusterState state = ClusterState.builder(ClusterName.DEFAULT)
+            .nodes(nodes.build())
+            .metadata(Metadata.builder().put(index, false))
+            .routingTable(RoutingTable.builder().add(indexRouting))
+            .build();
+        return TestRoutingAllocationFactory.forClusterState(state).clusterInfo(clusterInfo).mutable();
+    }
+
+    private static ShardRouting searchCopy(IndexMetadata index, String nodeId, org.elasticsearch.cluster.routing.ShardRoutingState state) {
+        return shardRoutingBuilder(new ShardId(index.getIndex(), 0), nodeId, false, state).withRole(ShardRouting.Role.SEARCH_ONLY).build();
+    }
+
+    private static ClusterInfo clusterInfoWithMeasurement(
+        String nodeId,
+        ShardId shardId,
+        SearchCopyDemand measuredSearchCopyDemand,
+        NodeSearchCapacity capacity
+    ) {
+        return ClusterInfo.builder()
+            .searchCopyDemands(Map.of(new ClusterInfo.NodeAndShard(nodeId, shardId), measuredSearchCopyDemand))
+            .nodeSearchCapacities(Map.of(nodeId, capacity))
+            .perShardDemands(Map.of(shardId, measuredSearchCopyDemand))
+            .build();
+    }
+
+    private static NodeSearchCapacity randomCapacity() {
+        return new NodeSearchCapacity(randomDoubleBetween(1d, 8d, true), randomDoubleBetween(1d, 8d, true));
     }
 
     private static IndexMetadata indexWithReplicas(int shards, int replicas) {

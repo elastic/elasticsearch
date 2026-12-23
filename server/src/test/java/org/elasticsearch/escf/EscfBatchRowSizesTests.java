@@ -29,6 +29,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.function.Supplier;
 
+import static org.elasticsearch.sourcebatch.SliceTestUtils.slice;
 import static org.hamcrest.Matchers.equalTo;
 
 /**
@@ -128,7 +129,7 @@ public class EscfBatchRowSizesTests extends ESTestCase {
                 for (int s = 0; s < 5; s++) {
                     final int from = randomIntBetween(0, docCount);
                     final int to = randomIntBetween(from, docCount);
-                    final SourceBatch slice = batch.slice(from, to);
+                    final SourceBatch slice = slice(batch, from, to);
                     assertSizesMatchOracle((EscfBatch) slice, sources.subList(from, to));
                     assertThat(
                         "slice [" + from + ", " + to + ")",
@@ -185,7 +186,7 @@ public class EscfBatchRowSizesTests extends ESTestCase {
             assertSizesMatchOracle(batch, sources);
             final int from = randomIntBetween(0, docCount / 2);
             final int to = randomIntBetween(from, docCount);
-            assertSizesMatchOracle((EscfBatch) batch.slice(from, to), sources.subList(from, to));
+            assertSizesMatchOracle((EscfBatch) slice(batch, from, to), sources.subList(from, to));
         }
     }
 

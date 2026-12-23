@@ -24,7 +24,6 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.atomic.AtomicReference;
 
 import static org.hamcrest.Matchers.anyOf;
 import static org.hamcrest.Matchers.equalTo;
@@ -181,18 +180,17 @@ public class ColumnarNullElementsRollingUpgradeIT extends AbstractRollingUpgrade
      * gone when it is read. The listing and the reads are retried together then.
      */
     private Map<String, Map<String, Object>> readEveryCopy(String index, String id) throws Exception {
-        AtomicReference<Map<String, Map<String, Object>>> sources = new AtomicReference<>();
+        Map<String, Map<String, Object>> sources = new LinkedHashMap<>();
         assertBusy(() -> {
-            Map<String, Map<String, Object>> byNode = new LinkedHashMap<>();
+            sources.clear();
             for (String node : nodesWithCopy(index, id)) {
                 Request request = new Request("GET", "/" + index + "/_doc/" + id);
                 request.addParameter("preference", "_only_nodes:" + node);
                 Response response = performRequestRaisingAssertionOnTransientStatus(request, RestStatus.BAD_REQUEST);
-                byNode.put(node, ObjectPath.evaluate(entityAsMap(response), "_source"));
+                sources.put(node, ObjectPath.evaluate(entityAsMap(response), "_source"));
             }
-            sources.set(byNode);
         });
-        return sources.get();
+        return sources;
     }
 
     private static void assertValued(String label, boolean dropsNulls, Map<String, Object> source) {

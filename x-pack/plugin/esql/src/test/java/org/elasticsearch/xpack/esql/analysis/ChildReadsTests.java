@@ -17,9 +17,6 @@ import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.expression.UnresolvedAttribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.expression.function.scalar.map.ChildRead;
@@ -266,30 +263,26 @@ public class ChildReadsTests extends ESTestCase {
     /**
      * A name under a grouping that is not resolved yet waits for the grouping, as it does under an {@code EVAL} field: the grouping
      * {@code a.copy} is a map once {@code nope} is nullified, and the most specific map answers {@code a.copy.host}.
-     * <p>
-     * TODO: the aggregate does not wait and reads from {@code a}. It has to read from the grouping {@code a.copy}.
      */
     public void testAnAggregateUnderAGroupingThatIsNotResolvedYet() {
         LogicalPlan plan = flat().statement(
             "SET unmapped_fields=\"nullify\"; FROM flat | RENAME attrs AS a | STATS v = VALUES(a.copy.host) BY a.copy = COALESCE(nope, a)"
         );
         ChildRead read = singleRead(plan);
-        // TODO: should be [a.copy] and [host]
-        assertThat(mapOf(read).name(), equalTo("a"));
-        assertThat(read.path(), equalTo("copy.host"));
+        assertThat(mapOf(read).name(), equalTo("a.copy"));
+        assertThat(read.path(), equalTo("host"));
     }
 
     /**
      * Renaming a name to itself leaves it what it was, here an unmapped field that is no map, so the name under it is unmapped too.
-     * <p>
-     * TODO: the name under it stays an unknown column, as the renamed name counts as not resolved yet. Both have to be unmapped
-     * fields of the index.
+     * The renaming itself does nothing and does not read {@code a}, so only {@code a.host} becomes a field of the index.
      */
     public void testANameUnderAnUnmappedNameThatIsRenamedToItself() {
         for (String mode : UNMAPPED_MODES) {
             String set = "SET unmapped_fields=\"" + mode + "\"; ";
-            // TODO: should analyze, with [a] and [a.host] as fields of [plain]
-            flat().statementError(set + "FROM plain | RENAME a AS a, a.host AS h", containsString("Unknown column [a.host]"));
+            LogicalPlan plan = flat().statement(set + "FROM plain | RENAME a AS a, a.host AS h");
+            assertThat(mode, relationFields(plan, "plain"), hasItem("a.host"));
+            assertThat(mode, reads(plan), empty());
         }
     }
 
@@ -421,6 +414,19 @@ public class ChildReadsTests extends ESTestCase {
     }
 
     /**
+     * The same name is a child or not by where it is in the command: the first [a.host] is renamed before [a] is the map, so it is
+     * an unmapped field, and the second one after, so it is a child, which a RENAME does not take.
+     */
+    public void testTheSameNameBeforeAndAfterTheRenamingOfAMap() {
+        for (String mode : List.of("nullify", "load")) {
+            flat().statementError(
+                "SET unmapped_fields=\"" + mode + "\"; FROM keyed | RENAME attrs.host AS x, attrs AS a, a.host AS y",
+                containsString("Unknown column [a.host]")
+            );
+        }
+    }
+
+    /**
      * A grouping with a name of its own is what that name means in the aggregates, also where the name could be a child.
      */
     public void testStatsGroupingAliasComesBeforeAChild() {
@@ -513,6 +519,25 @@ public class ChildReadsTests extends ESTestCase {
             "FROM flat | RENAME attrs AS a | INLINE STATS v = VALUES(a.host) BY a = id",
             containsString("Unknown column [a.host]")
         );
+    }
+
+    /**
+     * The copy of a grouping that an {@code INLINE STATS} has in its aggregates is the grouping also for {@code unmapped_fields}: the
+     * name in it is a child of the map of the input, and neither nullified nor loaded, although the grouping has the name of the map.
+     */
+    public void testInlineStatsGroupingWithTheNameOfTheMapUnderUnmappedFields() {
+        for (String mode : UNMAPPED_MODES) {
+            LogicalPlan plan = flat().statement(
+                "SET unmapped_fields=\"" + mode + "\"; FROM flat | INLINE STATS c = MAX(attrs) BY attrs = attrs.host"
+            );
+            List<ChildRead> reads = reads(plan);
+            assertThat(mode, reads, hasSize(2));
+            for (ChildRead read : reads) {
+                assertThat(mode, mapOf(read).dataType(), equalTo(DataType.FLATTENED));
+                assertThat(mode, read.path(), equalTo("host"));
+            }
+            assertThat(mode, relationFields(plan, "flat"), not(hasItem("attrs.host")));
+        }
     }
 
     public void testTheMostSpecificMapAnswers() {
@@ -612,26 +637,6 @@ public class ChildReadsTests extends ESTestCase {
                 }
             }
         }
-    }
-
-    /**
-     * What a name is under a name that is not resolved yet is not known, so it may be a child until then.
-     */
-    public void testANameUnderANameThatIsNotResolvedYetMayBeAChild() {
-        UnresolvedAttribute name = new UnresolvedAttribute(Source.EMPTY, "a.host");
-        Attribute map = new ReferenceAttribute(Source.EMPTY, "a", DataType.FLATTENED);
-        Attribute keyword = new ReferenceAttribute(Source.EMPTY, "a", DataType.KEYWORD);
-        assertThat(ChildReads.mayBeChild(name, List.of(map)), equalTo(true));
-        assertThat(ChildReads.mayBeChild(name, List.of(keyword)), equalTo(false));
-        assertThat(ChildReads.mayBeChild(name, List.of()), equalTo(false));
-        assertThat(ChildReads.mayBeChild(name, List.of(new UnresolvedAttribute(Source.EMPTY, "a"))), equalTo(true));
-        assertThat(ChildReads.mayBeChild(name, List.of(map, new UnresolvedAttribute(Source.EMPTY, "a.host"))), equalTo(true));
-        // A column of that name comes first
-        assertThat(
-            ChildReads.mayBeChild(name, List.of(map, new ReferenceAttribute(Source.EMPTY, "a.host", DataType.KEYWORD))),
-            equalTo(false)
-        );
-        assertThat(ChildReads.mapColumn(name, List.of(new UnresolvedAttribute(Source.EMPTY, "a"))), equalTo(null));
     }
 
     /**

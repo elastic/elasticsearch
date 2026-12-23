@@ -81,6 +81,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.hamcrest.Matchers.greaterThan;
 
@@ -202,7 +203,7 @@ public class KeyRangeListingEndToEndTests extends ESTestCase {
             assertEquals(1_000, result.fileCount());
             assertTrue("exceeding maxFiles during warm-start must set truncated=true", result.isTruncated());
             assertEquals("warm-start truncation must issue 0 range calls", 0, provider.rangeCalls());
-            assertEquals("should stop at page 2 once >1000 matches seen", 2, provider.pageCalls());
+            assertEquals("should stop at page 1 once 1000 matches seen", 1, provider.pageCalls());
         }
     }
 
@@ -310,6 +311,7 @@ public class KeyRangeListingEndToEndTests extends ESTestCase {
         CountingStorageProvider parallelProvider = new CountingStorageProvider(parallelRaw);
         AtomicLong netReserved = new AtomicLong();
         AtomicLong refundedBytes = new AtomicLong();
+        CountDownLatch trailingReserved = new CountDownLatch(1);
         PlanningMemory trackingMemory = new PlanningMemory() {
             @Override
             public void reserve(long bytes) {
@@ -319,6 +321,7 @@ public class KeyRangeListingEndToEndTests extends ESTestCase {
             @Override
             public Releasable reservePage(long bytes) {
                 netReserved.addAndGet(bytes);
+                trailingReserved.countDown();
                 AtomicBoolean closed = new AtomicBoolean();
                 return () -> {
                     if (closed.compareAndSet(false, true)) {
@@ -329,8 +332,72 @@ public class KeyRangeListingEndToEndTests extends ESTestCase {
             }
         };
 
+        // Ensure one trailing slice finishes and reserves a page lease before R0 satisfies maxFiles,
+        // without letting all remaining slices drain ahead of cancellation.
+        AtomicReference<String> warmLastPath = new AtomicReference<>();
+        AtomicReference<String> reservingTrailingBound = new AtomicReference<>();
+        StorageProvider coordinatedParallel = new DelegatingStorageProvider() {
+            @Override
+            protected StorageProvider delegate() {
+                return parallelProvider;
+            }
+
+            @Override
+            public StorageProvider.ListingPage listObjectsPage(StoragePath dir, String namePrefix, boolean recursive, String token)
+                throws IOException {
+                StorageProvider.ListingPage page = super.listObjectsPage(dir, namePrefix, recursive, token);
+                if (page != null && page.entries().isEmpty() == false) {
+                    warmLastPath.set(page.entries().get(page.entries().size() - 1).path().toString());
+                }
+                return page;
+            }
+
+            @Override
+            public StorageProvider.ListingPage listObjectsRangePage(
+                StoragePath dir,
+                String namePrefix,
+                boolean recursive,
+                String startAfter,
+                String endInclusive,
+                int maxKeys,
+                String token
+            ) throws IOException {
+                String last = warmLastPath.get();
+                if (maxKeys != 1 && last != null && startAfter != null) {
+                    boolean isR0 = last.endsWith("/" + startAfter);
+                    if (isR0) {
+                        try {
+                            trailingReserved.await(5, TimeUnit.SECONDS);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                        return super.listObjectsRangePage(dir, namePrefix, recursive, startAfter, endInclusive, maxKeys, token);
+                    }
+                    reservingTrailingBound.compareAndSet(null, startAfter);
+                    if (startAfter.equals(reservingTrailingBound.get()) == false) {
+                        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                        while (System.nanoTime() < deadline) {
+                            if (StorageRetryCancellation.isCancelled()) {
+                                throw new TaskCancelledException(StorageRetryCancellation.CANCELLED_MESSAGE);
+                            }
+                            try {
+                                Thread.sleep(5L);
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                                throw new TaskCancelledException(StorageRetryCancellation.CANCELLED_MESSAGE);
+                            }
+                        }
+                    }
+                }
+                return super.listObjectsRangePage(dir, namePrefix, recursive, startAfter, endInclusive, maxKeys, token);
+            }
+
+            @Override
+            public void close() {}
+        };
+
         FileList parallelResult = expandWithKeyRangeFlag(
-            parallelProvider,
+            coordinatedParallel,
             sparseHit,
             new ListingExtents(maxFiles),
             tightListedLimit,
@@ -399,6 +466,7 @@ public class KeyRangeListingEndToEndTests extends ESTestCase {
         AtomicLong netReserved = new AtomicLong();
         AtomicLong pageReserved = new AtomicLong();
         AtomicLong refundedBytes = new AtomicLong();
+        CountDownLatch sliceReserved = new CountDownLatch(1);
         PlanningMemory trackingMemory = new PlanningMemory() {
             @Override
             public void reserve(long bytes) {
@@ -409,6 +477,7 @@ public class KeyRangeListingEndToEndTests extends ESTestCase {
             public Releasable reservePage(long bytes) {
                 netReserved.addAndGet(bytes);
                 pageReserved.addAndGet(bytes);
+                sliceReserved.countDown();
                 AtomicBoolean closed = new AtomicBoolean();
                 return () -> {
                     if (closed.compareAndSet(false, true)) {
@@ -419,10 +488,21 @@ public class KeyRangeListingEndToEndTests extends ESTestCase {
             }
         };
         AtomicBoolean injectedFailure = new AtomicBoolean();
+        AtomicReference<String> warmLastPath = new AtomicReference<>();
         StorageProvider flaky = new DelegatingStorageProvider() {
             @Override
             protected StorageProvider delegate() {
                 return parallelRaw;
+            }
+
+            @Override
+            public StorageProvider.ListingPage listObjectsPage(StoragePath dir, String namePrefix, boolean recursive, String token)
+                throws IOException {
+                StorageProvider.ListingPage page = super.listObjectsPage(dir, namePrefix, recursive, token);
+                if (page != null && page.entries().isEmpty() == false) {
+                    warmLastPath.set(page.entries().get(page.entries().size() - 1).path().toString());
+                }
+                return page;
             }
 
             @Override
@@ -435,6 +515,14 @@ public class KeyRangeListingEndToEndTests extends ESTestCase {
                 int maxKeys,
                 String token
             ) throws IOException {
+                String last = warmLastPath.get();
+                if (maxKeys != 1 && last != null && startAfter != null && last.endsWith("/" + startAfter)) {
+                    try {
+                        sliceReserved.await(5, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
                 if (maxKeys != 1 && pageReserved.get() > 0L && injectedFailure.compareAndSet(false, true)) {
                     throw new KeyRangeUnsupportedException("reject after slice reserved page");
                 }
@@ -524,10 +612,21 @@ public class KeyRangeListingEndToEndTests extends ESTestCase {
         CountDownLatch trailingEntered = new CountDownLatch(1);
         AtomicBoolean parkedTrailing = new AtomicBoolean();
         AtomicBoolean sawSliceCancel = new AtomicBoolean();
+        AtomicReference<String> warmLastPath = new AtomicReference<>();
         StorageProvider throttledTrailing = new DelegatingStorageProvider() {
             @Override
             protected StorageProvider delegate() {
                 return raw;
+            }
+
+            @Override
+            public StorageProvider.ListingPage listObjectsPage(StoragePath dir, String namePrefix, boolean recursive, String token)
+                throws IOException {
+                StorageProvider.ListingPage page = super.listObjectsPage(dir, namePrefix, recursive, token);
+                if (page != null && page.entries().isEmpty() == false) {
+                    warmLastPath.set(page.entries().get(page.entries().size() - 1).path().toString());
+                }
+                return page;
             }
 
             @Override
@@ -540,8 +639,10 @@ public class KeyRangeListingEndToEndTests extends ESTestCase {
                 int maxKeys,
                 String token
             ) throws IOException {
-                if (maxKeys != 1 && startAfter != null) {
-                    if (startAfter.compareTo("mlhd/8") >= 0 && parkedTrailing.compareAndSet(false, true)) {
+                String last = warmLastPath.get();
+                if (maxKeys != 1 && last != null && startAfter != null) {
+                    boolean isR0 = last.endsWith("/" + startAfter);
+                    if (isR0 == false && parkedTrailing.compareAndSet(false, true)) {
                         trailingEntered.countDown();
                         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
                         while (System.nanoTime() < deadline) {
@@ -558,9 +659,9 @@ public class KeyRangeListingEndToEndTests extends ESTestCase {
                         }
                         throw new AssertionError("trailing slice retry scope was never cancelled after prefix satisfied");
                     }
-                    if (startAfter.compareTo("mlhd/3") < 0) {
+                    if (isR0) {
                         try {
-                            trailingEntered.await(1, TimeUnit.SECONDS);
+                            trailingEntered.await(5, TimeUnit.SECONDS);
                         } catch (InterruptedException e) {
                             Thread.currentThread().interrupt();
                         }

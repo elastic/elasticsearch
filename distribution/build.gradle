@@ -10,6 +10,7 @@
 
 import org.elasticsearch.gradle.VersionProperties
 import org.elasticsearch.gradle.internal.NoticeTask
+import org.elasticsearch.gradle.internal.ProjectDirectoriesService
 import org.elasticsearch.gradle.internal.distribution.BundledJdkPlatforms
 import org.elasticsearch.gradle.internal.test.ClusterFeaturesMetadataPlugin
 

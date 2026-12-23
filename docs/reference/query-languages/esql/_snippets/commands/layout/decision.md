@@ -75,9 +75,9 @@ rows that reach it. Filter, sort, or [`SAMPLE`](/reference/query-languages/esql/
 the rows before the command, and limit them with `LIMIT`.
 
 `DECISION` processes at most `esql.command.decision.limit` rows, `1000` by
-default. Rows past the limit are dropped from the results, without a warning.
-To choose which rows are processed, filter, sort, or sample them before
-`DECISION`. A smaller `LIMIT` in the query lowers the cap, even when it comes
+default. Rows past the limit are dropped from the results, without a warning,
+so an aggregation after `DECISION` only sees the rows that remain. To choose
+which rows are processed, filter, sort, or sample them before `DECISION`. A smaller `LIMIT` in the query lowers the cap, even when it comes
 after the command. A larger one doesn't raise it.
 
 If an inference request fails, the query doesn't fail. The rows in that request

@@ -403,11 +403,6 @@ tests:
   - :libs:columnar:test
   method: testPageSmallerThanTheDictionary
   issue: https://github.com/elastic/elasticsearch/issues/169924
-- class: org.elasticsearch.xpack.slm.SnapshotLifecycleRestIT
-  tasks:
-  - :x-pack:plugin:slm:javaRestTest
-  method: testPolicyManualExecution
-  issue: https://github.com/elastic/elasticsearch/issues/169983
 - class: org.elasticsearch.xpack.security.transport.netty4.SecurityNetty4HttpServerTransportTlsHandshakeThrottleTests
   tasks:
   - :x-pack:plugin:security:test
@@ -443,11 +438,6 @@ tests:
   - :x-pack:plugin:stateless:internalClusterTest
   method: testMultiTermVectorsApiRealtimeGet
   issue: https://github.com/elastic/elasticsearch/issues/171147
-- class: org.elasticsearch.xpack.slm.SnapshotLifecycleRestIT
-  tasks:
-  - :x-pack:plugin:slm:javaRestTest
-  method: testFullPolicySnapshot
-  issue: https://github.com/elastic/elasticsearch/issues/171200
 - class: org.elasticsearch.xpack.esql.action.TimeSeriesIT
   tasks:
   - :x-pack:plugin:esql:internalClusterTest

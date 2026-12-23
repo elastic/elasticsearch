@@ -1,6 +1,6 @@
 version: 9.5.9
-released: false
-generated: 2026-12-18T00:05:37.802234078Z
+released: true
+generated: 2026-12-22T13:34:42.526318711Z
 changelogs:
   - pr: 3330
     summary: Fix out of bounds write in CQuantileSketch::reduceWithSuppliedCosts

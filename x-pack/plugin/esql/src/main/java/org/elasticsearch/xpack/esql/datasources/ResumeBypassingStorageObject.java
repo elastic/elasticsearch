@@ -20,7 +20,7 @@ import java.util.function.Function;
  * mirrors {@link StorageObject#abortStream(InputStream)}: each layer unwraps its own stream and hands the inner
  * one to its delegate, so the bypass works whatever order the decorators are stacked in.
  */
-interface ResumeBypassingStorageObject {
+public interface ResumeBypassingStorageObject {
 
     /**
      * Returns a stream that reads the rest of {@code stream}, an instance this object returned, without resuming

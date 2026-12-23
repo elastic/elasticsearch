@@ -82,14 +82,17 @@ import static org.elasticsearch.xpack.core.ClientHelper.ESQL_ORIGIN;
 import static org.elasticsearch.xpack.core.security.authc.support.UsernamePasswordToken.basicAuthHeaderValue;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.INDEX;
+import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_EXPIRATION_TIME_FIELD;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_HEADERS;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_ID_FIELD;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasKey;
 import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.nullValue;
 
@@ -388,6 +391,38 @@ public class EsqlStreamSecurityIT extends SecurityIntegTestCase {
         assertThat(listener.failure, nullValue());
     }
 
+    public void testKeepAliveChangesTheStreamOfItsOwnerOnly() throws Exception {
+        int docCount = indexDocs();
+        String streamId = storeStream(Map.of("Authorization", basicAuthHeaderValue(USER_1, PASSWORD)));
+        storedHeaders(streamId);
+        long stored = storedExpiration(streamId);
+
+        // a user with the same role is not the owner: not found, and not changed
+        ResponseException notOwner = expectThrows(ResponseException.class, () -> getStream(USER_2, Map.of(), streamId, "2d"));
+        assertThat(notOwner.getResponse().getStatusLine().getStatusCode(), equalTo(404));
+        assertThat(storedExpiration(streamId), equalTo(stored));
+
+        // a user that is not authorized for the action
+        ResponseException unauthorized = expectThrows(ResponseException.class, () -> getStream(RUN_AS_USER, Map.of(), streamId, "2d"));
+        assertThat(unauthorized.getResponse().getStatusLine().getStatusCode(), equalTo(403));
+        assertThat(storedExpiration(streamId), equalTo(stored));
+
+        // the owner, who has no privilege on the stream index: the update is made by the node, after it has checked the owner
+        long start = System.currentTimeMillis();
+        assertBusy(() -> assertReadsEveryRow(getStream(USER_1, Map.of(), streamId, "2d"), streamId, docCount));
+        long extended = storedExpiration(streamId);
+        assertThat(extended, greaterThan(start + TimeValue.timeValueDays(1).millis()));
+        assertThat(extended, lessThanOrEqualTo(System.currentTimeMillis() + TimeValue.timeValueDays(2).millis()));
+
+        // run-as is the owner too
+        assertReadsEveryRow(
+            getStream(RUN_AS_USER, Map.of(AuthenticationServiceField.RUN_AS_USER_HEADER, USER_1), streamId, "4d"),
+            streamId,
+            docCount
+        );
+        assertThat(storedExpiration(streamId), greaterThan(start + TimeValue.timeValueDays(3).millis()));
+    }
+
     public void testGetOfAStreamStartedAsRunAs() throws Exception {
         int docCount = indexDocs();
         String streamId = storeStream(
@@ -570,12 +605,27 @@ public class EsqlStreamSecurityIT extends SecurityIntegTestCase {
     }
 
     private static Response getStream(String user, Map<String, String> extraHeaders, String streamId) throws IOException {
+        return getStream(user, extraHeaders, streamId, null);
+    }
+
+    private static Response getStream(String user, Map<String, String> extraHeaders, String streamId, @Nullable String keepAlive)
+        throws IOException {
         Request request = new Request("GET", "/_query/stream/" + streamId);
+        if (keepAlive != null) {
+            request.addParameter("keep_alive", keepAlive);
+        }
         RequestOptions.Builder options = RequestOptions.DEFAULT.toBuilder()
             .addHeader("Authorization", basicAuthHeaderValue(user, PASSWORD));
         extraHeaders.forEach(options::addHeader);
         request.setOptions(options);
         return getRestClient().performRequest(request);
+    }
+
+    private static long storedExpiration(String streamId) {
+        Client storeClient = new OriginSettingClient(internalCluster().getInstance(Client.class), ESQL_ORIGIN);
+        var metadata = storeClient.prepareGet(INDEX, streamId).setRouting(streamId).get();
+        assertTrue("the metadata document of [" + streamId + "] must exist", metadata.isExists());
+        return ((Number) metadata.getSourceAsMap().get(STREAM_EXPIRATION_TIME_FIELD)).longValue();
     }
 
     /**

@@ -44,8 +44,8 @@ The command requires two parameters:
 * The join condition. Can be one of the following:
    * A single field name
    * A comma-separated list of field names {applies_to}`stack: ga 9.2+`
-   * An expression with one or more join conditions linked by `AND`. {applies_to}`stack: preview 9.2+` {applies_to}`serverless: preview`
-   * An expression that includes [Full Text Functions](/reference/query-languages/esql/functions-operators/search-functions.md) and other Lucene pushable functions applied to fields from the lookup index {applies_to}`stack: preview 9.3+` {applies_to}`serverless: preview`
+   * An expression with one or more join conditions linked by `AND`. {applies_to}`stack: preview 9.2-9.5, ga 9.6+` {applies_to}`serverless: ga`
+   * An expression that includes [Full Text Functions](/reference/query-languages/esql/functions-operators/search-functions.md) and other Lucene pushable functions applied to fields from the lookup index {applies_to}`stack: preview 9.3-9.5, ga 9.6+` {applies_to}`serverless: ga`
 
 ```esql
 LOOKUP JOIN <lookup_index> ON <field_name>  # Join on a single field
@@ -268,9 +268,9 @@ The following are the current limitations with `LOOKUP JOIN`:
 * Indices in [`lookup` mode](/reference/elasticsearch/index-settings/index-modules.md#index-mode-setting) are always single-sharded.
 * {applies_to}`{"stack": "preview 9.6+, experimental =9.5", "serverless": "preview"}` The lookup target can't be an [{{esql}} Data Federation dataset](/reference/query-languages/esql/esql-data-federation-datasets.md). A dataset can be the source of the query that runs `LOOKUP JOIN`.
 * Cross cluster search is unsupported in versions prior to `9.2.0`. Both source and lookup indices must be local for these versions.
-* Currently, only matching on equality is supported.
 * In Stack versions `9.0-9.1`,`LOOKUP JOIN` can only use a single match field and a single index. Wildcards are not supported.
   * Aliases, datemath, and datastreams are supported, as long as the index pattern matches a single concrete index {applies_to}`stack: ga 9.1.0`.
 * The name of the match field in `LOOKUP JOIN lu_idx ON match_field` must match an existing field in the query. This may require `RENAME`s or `EVAL`s to achieve.
+  * {applies_to}`stack: preview 9.2-9.5, ga 9.6+` {applies_to}`serverless: ga` To match fields with different names, use a join expression such as `ON left_field == lookup_field` instead.
 * The query will circuit break if there are too many matching documents in the lookup index, or if the documents are too large. More precisely, `LOOKUP JOIN` works in batches of, normally, about 10,000 rows; a large amount of heap space is needed if the matching documents from the lookup index for a batch are multiple megabytes or larger. This is roughly the same as for `ENRICH`.
 * Cross-cluster or cross-project `LOOKUP JOIN` cannot be used after a command that runs on the querying cluster. This includes all pipeline-breaking commands — `STATS`, `INLINE STATS`, `SORT`, `LIMIT`, `TS_INFO`, and `METRICS_INFO` among them — and any command that only ever runs on the querying cluster, such as `CHANGE_POINT`, `FORK`, `FUSE`, `RERANK`, `COMPLETION`, `MMR`, and coordinator-side `ENRICH`. Use the [`_coordinator:` prefix](#coordinator-mode) to avoid this restriction.

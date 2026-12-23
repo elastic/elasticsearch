@@ -32,7 +32,6 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.mocksocket.MockHttpServer;
-import org.elasticsearch.repositories.RepositoriesMetrics;
 import org.elasticsearch.test.ClusterServiceUtils;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.fixture.HttpHeaderParser;
@@ -78,6 +77,8 @@ public abstract class AbstractAzureServerTestCase extends ESTestCase {
     protected HttpServer secondaryHttpServer;
     protected boolean serverlessMode;
     protected ThreadPool threadPool;
+    /** The metrics of every blob store this test builds. */
+    protected AzureRepositoriesMetrics repositoriesMetrics = AzureRepositoriesMetrics.NOOP;
     private AzureClientProvider clientProvider;
     private ClusterService clusterService;
 
@@ -240,7 +241,7 @@ public abstract class AbstractAzureServerTestCase extends ESTestCase {
                 repositoryMetadata,
                 service,
                 BigArrays.NON_RECYCLING_INSTANCE,
-                RepositoriesMetrics.NOOP,
+                repositoriesMetrics,
                 dataAccessTier,
                 metadataAccessTier
             )

@@ -46,7 +46,6 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.mocksocket.MockHttpServer;
-import org.elasticsearch.repositories.RepositoriesMetrics;
 import org.elasticsearch.repositories.blobstore.AbstractBlobContainerRetriesTestCase;
 import org.elasticsearch.rest.RequestParams;
 import org.elasticsearch.rest.RestStatus;
@@ -945,7 +944,7 @@ public class AzureBlobContainerRetriesTests extends AbstractBlobContainerRetries
                 repositoryMetadata,
                 service,
                 BigArrays.NON_RECYCLING_INSTANCE,
-                RepositoriesMetrics.NOOP,
+                AzureRepositoriesMetrics.NOOP,
                 null,
                 null
             )

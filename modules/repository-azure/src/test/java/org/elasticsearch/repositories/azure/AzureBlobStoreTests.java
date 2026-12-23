@@ -19,7 +19,6 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeUnit;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.core.Nullable;
-import org.elasticsearch.repositories.RepositoriesMetrics;
 import org.elasticsearch.test.ESTestCase;
 
 import java.util.List;
@@ -160,7 +159,7 @@ public class AzureBlobStoreTests extends ESTestCase {
             metadata,
             service,
             BigArrays.NON_RECYCLING_INSTANCE,
-            RepositoriesMetrics.NOOP,
+            AzureRepositoriesMetrics.NOOP,
             dataAccessTier,
             metadataAccessTier
         );

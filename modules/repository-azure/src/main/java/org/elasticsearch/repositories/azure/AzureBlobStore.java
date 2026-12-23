@@ -92,6 +92,7 @@ import org.elasticsearch.repositories.RepositoriesMetrics;
 import org.elasticsearch.repositories.azure.AzureRepository.Repository;
 import org.elasticsearch.repositories.blobstore.ChunkedBlobOutputStream;
 import org.elasticsearch.rest.RestStatus;
+import org.elasticsearch.telemetry.metric.LongCounter;
 import org.elasticsearch.threadpool.ThreadPool;
 
 import java.io.FilterInputStream;
@@ -163,6 +164,7 @@ public class AzureBlobStore implements BlobStore {
     private final TimeValue copyPollInterval;
 
     private final RequestMetricsRecorder requestMetricsRecorder;
+    private final LongCounter uploadCrc64Failures;
     private final AzureClientProvider.RequestMetricsHandler requestMetricsHandler;
 
     private final AccessTier dataAccessTier;
@@ -173,7 +175,7 @@ public class AzureBlobStore implements BlobStore {
         RepositoryMetadata metadata,
         AzureStorageService service,
         BigArrays bigArrays,
-        RepositoriesMetrics repositoriesMetrics,
+        AzureRepositoriesMetrics repositoriesMetrics,
         String dataAccessTier,
         String metadataAccessTier
     ) {
@@ -182,7 +184,8 @@ public class AzureBlobStore implements BlobStore {
         this.clientName = Repository.CLIENT_NAME.get(metadata.settings());
         this.service = service;
         this.bigArrays = bigArrays;
-        this.requestMetricsRecorder = new RequestMetricsRecorder(repositoriesMetrics);
+        this.requestMetricsRecorder = new RequestMetricsRecorder(repositoriesMetrics.common());
+        this.uploadCrc64Failures = repositoriesMetrics.uploadCrc64FailureCounter();
         this.repositoryMetadata = metadata;
         // locationMode is set per repository, not per client
         this.locationMode = Repository.LOCATION_MODE_SETTING.get(metadata.settings());
@@ -671,7 +674,7 @@ public class AzureBlobStore implements BlobStore {
         return List.copyOf(list);
     }
 
-    private static Mono<String> stageBlock(
+    private Mono<String> stageBlock(
         BlockBlobAsyncClient asyncClient,
         String blobName,
         MultiPart multiPart,
@@ -1078,7 +1081,7 @@ public class AzureBlobStore implements BlobStore {
      * block list is only committed after each of its blocks has been checked.
      */
     @SuppressForbidden(reason = "the one Put Block, checked by sendChecked")
-    private static Mono<Void> stageBlockChecked(BlockBlobAsyncClient client, String blobName, String blockId, UploadBody body) {
+    private Mono<Void> stageBlockChecked(BlockBlobAsyncClient client, String blobName, String blockId, UploadBody body) {
         return sendChecked(
             blobName,
             "block [" + blockId + "]",
@@ -1092,7 +1095,7 @@ public class AzureBlobStore implements BlobStore {
      * memory carries its CRC-64 in the request, so Azure refuses to store anything else. For every body, Azure must also return the
      * CRC-64 it computed, and it must match ours.
      */
-    private static <T extends Response<?>> Mono<T> sendChecked(String blobName, String what, UploadBody body, Mono<T> request) {
+    private <T extends Response<?>> Mono<T> sendChecked(String blobName, String what, UploadBody body, Mono<T> request) {
         final Mono<T> sent = body.crcBeforeSending() == null
             ? request
             // only for this request: the policy adds these headers to every request that uses this context
@@ -1104,7 +1107,7 @@ public class AzureBlobStore implements BlobStore {
             )
                 .onErrorMap(
                     e -> e instanceof BlobStorageException bse && CRC64_MISMATCH.equals(bse.getErrorCode()),
-                    e -> uploadCheckFailed(blobName, what, "Azure rejected our CRC-64 [" + body.crcBeforeSending() + "]", e)
+                    e -> uploadCheckFailed(blobName, what, "rejected", "Azure rejected our CRC-64 [" + body.crcBeforeSending() + "]", e)
                 );
         return sent.handle((response, sink) -> {
             try {
@@ -1116,29 +1119,43 @@ public class AzureBlobStore implements BlobStore {
         });
     }
 
-    private static void checkCrc(String blobName, String what, UploadBody body, Response<?> response) throws IOException {
+    private void checkCrc(String blobName, String what, UploadBody body, Response<?> response) throws IOException {
         final String azureCrc = response.getHeaders().getValue(X_MS_CONTENT_CRC64);
         final String ourCrc;
         try {
             ourCrc = Crc64.toBase64(body.crcOfRead().get());
         } catch (IOException e) {
-            throw uploadCheckFailed(blobName, what, e.getMessage(), e);
+            throw uploadCheckFailed(blobName, what, "read", e.getMessage(), e);
         }
         if (azureCrc == null) {
-            throw uploadCheckFailed(blobName, what, format("we read bytes with CRC-64 [%s] but Azure returned no CRC-64", ourCrc), null);
+            throw uploadCheckFailed(
+                blobName,
+                what,
+                "missing",
+                format("we read bytes with CRC-64 [%s] but Azure returned no CRC-64", ourCrc),
+                null
+            );
         }
         if (ourCrc.equals(azureCrc) == false) {
-            throw uploadCheckFailed(blobName, what, format("we read bytes with CRC-64 [%s] but Azure stored [%s]", ourCrc, azureCrc), null);
+            throw uploadCheckFailed(
+                blobName,
+                what,
+                "mismatch",
+                format("we read bytes with CRC-64 [%s] but Azure stored [%s]", ourCrc, azureCrc),
+                null
+            );
         }
     }
 
     /**
      * Returns the exception for an upload where Azure did not store exactly the bytes we read. It also logs a warning on purpose, even
-     * though the caller may log the failure again, so that every CRC-64 failure can be found in the logs with the same message.
+     * though the caller may log the failure again, so that every CRC-64 failure can be found in the logs with the same message. And it
+     * counts the failure, because a retry by the caller may hide it otherwise.
      */
-    private static IOException uploadCheckFailed(String blobName, String what, String detail, @Nullable Throwable cause) {
+    private IOException uploadCheckFailed(String blobName, String what, String reason, String detail, @Nullable Throwable cause) {
         final String message = format("%s of blob [%s] failed its CRC-64 check: %s", what, blobName, detail);
         logger.warn("{}", message);
+        uploadCrc64Failures.incrementBy(1, Map.of(AzureRepositoriesMetrics.CRC64_FAILURE_REASON, reason));
         return new IOException(message, cause);
     }
 
@@ -1662,7 +1679,7 @@ public class AzureBlobStore implements BlobStore {
         }
     }
 
-    private static BytesReference innerCompareAndExchangeRegister(
+    private BytesReference innerCompareAndExchangeRegister(
         String containerPath,
         String blobKey,
         BlobClient blobClient,
@@ -1737,7 +1754,7 @@ public class AzureBlobStore implements BlobStore {
      * the SDK's single-upload threshold, so this is one Put Blob, and the header goes on that request only.
      */
     @SuppressForbidden(reason = "register values are a few bytes in memory, sent with their CRC-64 so that Azure checks them")
-    private static void uploadRegisterBlob(BytesReference blobContents, BlobClient blobClient, BlobRequestConditions requestConditions)
+    private void uploadRegisterBlob(BytesReference blobContents, BlobClient blobClient, BlobRequestConditions requestConditions)
         throws IOException {
         assert blobContents.length() <= BlobContainerUtils.MAX_REGISTER_CONTENT_LENGTH : blobContents.length();
         final String crc = Crc64.toBase64(Crc64.of(blobContents));
@@ -1750,7 +1767,7 @@ public class AzureBlobStore implements BlobStore {
             );
         } catch (BlobStorageException e) {
             if (CRC64_MISMATCH.equals(e.getErrorCode())) {
-                throw uploadCheckFailed(blobClient.getBlobName(), "register", "Azure rejected our CRC-64 [" + crc + "]", e);
+                throw uploadCheckFailed(blobClient.getBlobName(), "register", "rejected", "Azure rejected our CRC-64 [" + crc + "]", e);
             }
             throw e;
         }

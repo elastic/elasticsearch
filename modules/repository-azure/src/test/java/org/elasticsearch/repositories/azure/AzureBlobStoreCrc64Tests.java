@@ -23,19 +23,27 @@ import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.Streams;
 import org.elasticsearch.common.unit.ByteSizeUnit;
 import org.elasticsearch.core.SuppressForbidden;
+import org.elasticsearch.repositories.RepositoriesMetrics;
 import org.elasticsearch.rest.RestStatus;
+import org.elasticsearch.telemetry.InstrumentType;
+import org.elasticsearch.telemetry.Measurement;
+import org.elasticsearch.telemetry.RecordingMeterRegistry;
 import org.junit.Before;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.IntFunction;
 
 import static org.elasticsearch.repositories.blobstore.BlobStoreTestUtil.randomPurpose;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.oneOf;
 
 /**
  * Corrupts upload bodies on their way to the Azure fixture, as elastic/elasticsearch#159805 did. It sends one 64 KB buffer twice and
@@ -63,6 +71,7 @@ public class AzureBlobStoreCrc64Tests extends AbstractAzureServerTestCase {
         WRONG_CRC_HEADER
     }
 
+    private final RecordingMeterRegistry meterRegistry = new RecordingMeterRegistry();
     private AzureHttpHandler handler;
     private final Map<String, AtomicInteger> attempts = new ConcurrentHashMap<>();
     /** The fault for the n-th attempt (counting from 1) of every Put Block or Put Blob request. */
@@ -70,6 +79,7 @@ public class AzureBlobStoreCrc64Tests extends AbstractAzureServerTestCase {
 
     @Before
     public void createHandler() {
+        repositoriesMetrics = new AzureRepositoriesMetrics(new RepositoriesMetrics(meterRegistry));
         handler = new AzureHttpHandler(ACCOUNT, CONTAINER, null, MockAzureBlobStore.LeaseExpiryPredicate.NEVER_EXPIRE);
         httpServer.createContext("/", handler).getFilters().add(new FaultInjectingFilter());
     }
@@ -153,6 +163,8 @@ public class AzureBlobStoreCrc64Tests extends AbstractAzureServerTestCase {
         final Write write = randomValueOtherThan(Write.STREAM, () -> randomFrom(Write.values()));
         assertCrcCheckFailed(() -> write.write(container, randomBlobBytes()));
         assertBlobIs(container, previous);
+        // a body in memory sends its CRC-64, so Azure rejects it; a streamed body is stored, and its CRC-64 is compared
+        assertFailuresCounted("rejected", "mismatch");
     }
 
     public void testCorruptedNonAtomicStreamWriteFails() {
@@ -160,6 +172,7 @@ public class AzureBlobStoreCrc64Tests extends AbstractAzureServerTestCase {
         final BlobContainer container = createBlobContainer(between(1, 3));
         faults = randomCorruption();
         assertCrcCheckFailed(() -> Write.STREAM.write(container, randomBlobBytes()));
+        assertFailuresCounted("mismatch");
     }
 
     public void testRetryAfterFailedAttemptSucceeds() throws IOException {
@@ -169,6 +182,7 @@ public class AzureBlobStoreCrc64Tests extends AbstractAzureServerTestCase {
         final byte[] data = randomBlobBytes();
         randomFrom(Write.values()).write(container, data);
         assertBlobIs(container, data);
+        assertThat(failureMeasurements(), empty());
     }
 
     public void testUploadWithoutMatchingResponseCrcFails() {
@@ -176,6 +190,7 @@ public class AzureBlobStoreCrc64Tests extends AbstractAzureServerTestCase {
         final BlobContainer container = createBlobContainer(between(1, 3));
         faults = attempt -> randomFrom(Fault.NO_CRC_HEADER, Fault.WRONG_CRC_HEADER);
         assertCrcCheckFailed(() -> randomFrom(Write.values()).write(container, randomBlobBytes()));
+        assertFailuresCounted("missing", "mismatch");
     }
 
     public void testCorruptedRegisterUploadIsNotStored() {
@@ -190,6 +205,7 @@ public class AzureBlobStoreCrc64Tests extends AbstractAzureServerTestCase {
         faults = attempt -> Fault.CORRUPT;
         final BytesReference updated = new BytesArray(randomByteArrayOfLength(between(1, 32)));
         assertCrcCheckFailed(expectThrows(Exception.class, () -> compareAndExchangeRegister(container, key, previous, updated)));
+        assertFailuresCounted("rejected");
         faults = attempt -> Fault.NONE;
         final PlainActionFuture<OptionalBytesReference> current = new PlainActionFuture<>();
         container.getRegister(randomPurpose(), key, current);
@@ -234,6 +250,20 @@ public class AzureBlobStoreCrc64Tests extends AbstractAzureServerTestCase {
         final PlainActionFuture<OptionalBytesReference> witness = new PlainActionFuture<>();
         container.compareAndExchangeRegister(randomPurpose(), key, expected, updated, witness);
         return witness.actionGet().bytesReference();
+    }
+
+    private List<Measurement> failureMeasurements() {
+        return meterRegistry.getRecorder()
+            .getMeasurements(InstrumentType.LONG_COUNTER, AzureRepositoriesMetrics.METRIC_UPLOAD_CRC64_FAILURES_TOTAL);
+    }
+
+    /** Checks that the failed checks were counted, each with one of {@code reasons}. */
+    private void assertFailuresCounted(String... reasons) {
+        final List<Measurement> measurements = failureMeasurements();
+        assertThat(measurements, not(empty()));
+        for (Measurement measurement : measurements) {
+            assertThat(measurement.attributes().get(AzureRepositoriesMetrics.CRC64_FAILURE_REASON), oneOf((Object[]) reasons));
+        }
     }
 
     private static void assertCrcCheckFailed(ThrowingRunnable upload) {

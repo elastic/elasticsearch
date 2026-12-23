@@ -87,6 +87,10 @@ public class ShardSearchRequest extends TransportRequest implements IndicesReque
     private final long nowInMillis;
     private final boolean allowPartialSearchResults;
     private final OriginalIndices originalIndices;
+    // Set by the coordinator to signal that it supports rebuilding the ShardSearchRequest in between phases
+    // from its own data, so data nodes should omit it in their shard results.
+    // Required to handle CCS bw compatibility with proxy connections.
+    private final boolean enableShardResultsSkipRequest;
 
     private boolean canReturnNullResponseIfMatchNoDocs;
     private SearchSortValuesAndFormats bottomSortValues;
@@ -106,6 +110,10 @@ public class ShardSearchRequest extends TransportRequest implements IndicesReque
      * enabling synthetic source natively in the index.
      */
     private final boolean forceSyntheticSource;
+
+    public static final TransportVersion SHARD_RESULTS_SKIP_SHARD_SEARCH_REQUEST = TransportVersion.fromName(
+        "shard_results_skip_shard_search_request"
+    );
 
     public ShardSearchRequest(
         OriginalIndices originalIndices,
@@ -129,7 +137,8 @@ public class ShardSearchRequest extends TransportRequest implements IndicesReque
             nowInMillis,
             clusterAlias,
             null,
-            null
+            null,
+            true
         );
     }
 
@@ -144,7 +153,8 @@ public class ShardSearchRequest extends TransportRequest implements IndicesReque
         long nowInMillis,
         @Nullable String clusterAlias,
         ShardSearchContextId readerId,
-        TimeValue keepAlive
+        TimeValue keepAlive,
+        boolean enableShardResultsSkipRequest
     ) {
         this(
             originalIndices,
@@ -164,7 +174,8 @@ public class ShardSearchRequest extends TransportRequest implements IndicesReque
             keepAlive,
             computeWaitForCheckpoint(searchRequest.getWaitForCheckpoints(), shardId, shardRequestIndex),
             searchRequest.getWaitForCheckpointsTimeout(),
-            searchRequest.isForceSyntheticSource()
+            searchRequest.isForceSyntheticSource(),
+            enableShardResultsSkipRequest
         );
         // If allowPartialSearchResults is unset (ie null), the cluster-level default should have been substituted
         // at this stage. Any NPEs in the above are therefore an error in request preparation logic.
@@ -209,7 +220,8 @@ public class ShardSearchRequest extends TransportRequest implements IndicesReque
             null,
             SequenceNumbers.UNASSIGNED_SEQ_NO,
             SearchService.NO_TIMEOUT,
-            false
+            false,
+            true
         );
     }
 
@@ -232,7 +244,8 @@ public class ShardSearchRequest extends TransportRequest implements IndicesReque
         TimeValue keepAlive,
         long waitForCheckpoint,
         TimeValue waitForCheckpointsTimeout,
-        boolean forceSyntheticSource
+        boolean forceSyntheticSource,
+        boolean enableShardResultsSkipRequest
     ) {
         this.shardId = shardId;
         this.shardRequestIndex = shardRequestIndex;
@@ -254,6 +267,7 @@ public class ShardSearchRequest extends TransportRequest implements IndicesReque
         this.waitForCheckpoint = waitForCheckpoint;
         this.waitForCheckpointsTimeout = waitForCheckpointsTimeout;
         this.forceSyntheticSource = forceSyntheticSource;
+        this.enableShardResultsSkipRequest = enableShardResultsSkipRequest;
     }
 
     @SuppressWarnings("this-escape")
@@ -279,6 +293,7 @@ public class ShardSearchRequest extends TransportRequest implements IndicesReque
         this.waitForCheckpoint = clone.waitForCheckpoint;
         this.waitForCheckpointsTimeout = clone.waitForCheckpointsTimeout;
         this.forceSyntheticSource = clone.forceSyntheticSource;
+        this.enableShardResultsSkipRequest = clone.enableShardResultsSkipRequest;
     }
 
     public ShardSearchRequest(StreamInput in) throws IOException {
@@ -328,6 +343,17 @@ public class ShardSearchRequest extends TransportRequest implements IndicesReque
         clusterAlias = in.readOptionalString();
         allowPartialSearchResults = in.readBoolean();
         canReturnNullResponseIfMatchNoDocs = in.readBoolean();
+        if (in.getTransportVersion().supports(SHARD_RESULTS_SKIP_SHARD_SEARCH_REQUEST)) {
+            // Data nodes adapt their response, hence skip including the shard search request in their results whenever possible,
+            // depending on the version of the coordinating node. This can't be a simple version check though, because it needs
+            // to account for the cross-cluster scenario where the shard request / response is proxied via a node that supports
+            // the feature back to a coordinating node that does not. The version of the channel that the data node writes the
+            // response back to supports the feature, but the coordinating node that originated the request did not set the flag
+            // if it is on an older version that does not support rebuilding the shard search request from its own data.
+            enableShardResultsSkipRequest = in.readBoolean();
+        } else {
+            enableShardResultsSkipRequest = false;
+        }
         bottomSortValues = in.readOptionalWriteable(SearchSortValuesAndFormats::new);
         readerId = in.readOptionalWriteable(ShardSearchContextId::new);
         keepAlive = in.readOptionalTimeValue();
@@ -391,6 +417,9 @@ public class ShardSearchRequest extends TransportRequest implements IndicesReque
         out.writeBoolean(allowPartialSearchResults);
         if (asKey == false) {
             out.writeBoolean(canReturnNullResponseIfMatchNoDocs);
+            if (out.getTransportVersion().supports(SHARD_RESULTS_SKIP_SHARD_SEARCH_REQUEST)) {
+                out.writeBoolean(enableShardResultsSkipRequest);
+            }
             out.writeOptionalWriteable(bottomSortValues);
             out.writeOptionalWriteable(readerId);
             out.writeOptionalTimeValue(keepAlive);
@@ -515,6 +544,10 @@ public class ShardSearchRequest extends TransportRequest implements IndicesReque
 
     public void canReturnNullResponseIfMatchNoDocs(boolean value) {
         this.canReturnNullResponseIfMatchNoDocs = value;
+    }
+
+    public boolean enableShardResultsSkipRequest() {
+        return enableShardResultsSkipRequest;
     }
 
     /**

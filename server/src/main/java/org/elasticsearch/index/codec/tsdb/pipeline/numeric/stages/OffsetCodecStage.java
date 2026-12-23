@@ -73,9 +73,8 @@ public final class OffsetCodecStage implements NumericCodecStage {
         if (min == 0) {
             return;
         }
-        // NOTE: skip when a positive minimum is small relative to the maximum: removing it saves at
-        // most two bits per value. A negative minimum is always removed, because bit-packing a
-        // negative value costs 64 bits per value. Matches ES819's TSDBDocValuesEncoder#removeOffset.
+        // NOTE: skip a small positive minimum: removing it saves at most one bit per value. Always remove
+        // a negative minimum: bit-packing a negative value costs 64 bits. Matches ES819 removeOffset.
         if (min > 0 && min < (max >>> 2)) {
             return;
         }

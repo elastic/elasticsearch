@@ -214,10 +214,8 @@ public final class StringColumnWriter {
         final StringColumnValues values = cursors.get();
         // NOTE: bounds take every value whole, and a merge must not hold a value longer than a chunk.
         final boolean valuesFitAChunk = totals.maxLength() <= sizes.plainChunks().targetBytes();
-        final boolean chunkRanges = options.chunkRangesEnabled() && options.enablePlainSkipIndex() == false && valuesFitAChunk;
         final PlainWritePlan plan = PlainWritePlan.of(
-            plainSkipKind(options),
-            chunkRanges,
+            plainSkipKinds(options, valuesFitAChunk),
             skipIndex != null,
             values.streamsValues(),
             values.mayBeSorted()
@@ -242,8 +240,8 @@ public final class StringColumnWriter {
         );
         long nulls = 0;
         long valueAddress = 0;
-        final PlainSkipWriters skipWriters = PlainSkipWriters.open(plan, options, directory, context, outputs.data().getName(), numValues);
-        final PlainSkipWriters.Regions regions;
+        final PlainSkipWriters skipWriters = PlainSkipWriters.open(plan, directory, context, outputs.data().getName(), numValues);
+        final StringColumnMetadata.Plain.Skipper[] skippers;
         boolean finished = false;
         try {
             if (plan.streamsValues()) {
@@ -339,8 +337,8 @@ public final class StringColumnWriter {
             written = stream.finish();
             valuesWorthNaming = dictionaryPolicy.enabled() == false || stream.runs() * StringColumnReader.MIN_PAGE_REPEAT <= numValues;
             addressing = slots.finish(valueAddress);
-            regions = skipWriters == null
-                ? new PlainSkipWriters.Regions(null, null)
+            skippers = skipWriters == null
+                ? StringColumnMetadata.Plain.NO_SKIPPERS
                 : skipWriters.finish(skipIndex, sorted && SlotAddressing.NONE.equals(addressing));
             finished = true;
         } finally {
@@ -379,7 +377,7 @@ public final class StringColumnWriter {
                 written,
                 sorted,
                 valuesWorthNaming
-            ).withSkipper(regions.skipper()).withChunkRanges(regions.chunkRanges()),
+            ).withSkippers(skippers),
             vocabulary,
             summaryPolicy,
             numValues - numNullSlots,
@@ -390,15 +388,23 @@ public final class StringColumnWriter {
     }
 
     /**
-     * The kind of the skip region of a plain column that serves terms and order, or null for none. A column that asks
-     * for the separators of a column in term order gets them, and no filters; any other gets the filters of its chunks if it
-     * asks for them. The bounds of the chunks, which serve range and prefix queries, are a region of their own.
+     * The kinds of skip region a plain column is written with. A column that asks for the separators of a column in term
+     * order gets them, and nothing else. Any other gets the filters of its chunks if it asks for them, and the bounds of its
+     * chunks if it asks for them and each value fits a chunk.
      */
-    private static PlainSkipKind plainSkipKind(StringColumnOptions options) {
+    private static PlainSkipKind[] plainSkipKinds(StringColumnOptions options, boolean valuesFitAChunk) {
         if (options.enablePlainSkipIndex()) {
-            return PlainSkipKind.forWriting();
+            return new PlainSkipKind[] { PlainSkipKind.forWriting() };
         }
-        return options.membershipBitsPerValue() > 0 ? BloomSkip.forWriting(options.membershipBitsPerValue()) : null;
+        final PlainSkipKind filters = options.membershipBitsPerValue() > 0 ? BloomSkip.forWriting(options.membershipBitsPerValue()) : null;
+        final PlainSkipKind bounds = options.chunkRangesEnabled() && valuesFitAChunk ? ChunkRangeSkip.INSTANCE : null;
+        if (filters != null && bounds != null) {
+            return new PlainSkipKind[] { filters, bounds };
+        }
+        if (filters != null || bounds != null) {
+            return new PlainSkipKind[] { filters != null ? filters : bounds };
+        }
+        return PlainWritePlan.NO_KINDS;
     }
 
     /**

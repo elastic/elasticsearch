@@ -20,6 +20,8 @@ import org.elasticsearch.columnar.substrate.DiskSpans;
 import org.elasticsearch.columnar.substrate.MonotonicWriter;
 
 import java.io.IOException;
+import java.util.Arrays;
+import java.util.Objects;
 
 /**
  * Describes a string column — single- or multi-valued. Slots are addressed by value address in the order
@@ -170,11 +172,9 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
      *                          it: values that did not cover enough of the column to earn one do not repeat
      *                          enough for a page to earn one either. A column written under no dictionary
      *                          policy was never surveyed, and leaves the page to decide as it always has
-     * @param skipper      where the skip region that serves terms and order is in the skip-index file: the separators
-     *                     of a column in term order, or the Bloom filters of its chunks; null for a column that records
-     *                     none
-     * @param chunkRanges  where the bounds of the values each chunk owns are in the skip-index file, which serve range
-     *                     and prefix queries; null for a column that records none
+     * @param skippers     where the skip regions are in the skip-index file, at most one of each kind: the separators of a
+     *                     column in term order, or the Bloom filters and the bounds of its chunks; empty for a column that
+     *                     records none
      */
     record Plain(
         ColumnIteratorMetadata iterator,
@@ -188,10 +188,14 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
         PlainValues.Metadata values,
         boolean valuesSorted,
         boolean valuesWorthNaming,
-        Skipper skipper,
-        Skipper chunkRanges,
+        Skipper[] skippers,
         Summary summary
     ) implements StringColumnMetadata {
+
+        /** Most regions a column holds: one of each kind, so a count above it is corrupt. */
+        static final int MAX_SKIPPERS = 4;
+
+        static final Skipper[] NO_SKIPPERS = new Skipper[0];
 
         /**
          * Where the skip-index region of a column is: {@code kind} is the id of the {@link PlainSkipKind} that wrote it and
@@ -252,7 +256,37 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
             }
         }
 
-        public Plain withSkipper(Skipper skipper) {
+        /**
+         * Reads the regions of a column. From {@link FormatVersion#VERSION_PLAIN_CHUNK_RANGES} they are a count followed by
+         * the regions; before it, one optional region.
+         */
+        static Skipper[] readSkippers(DataInput in, long numValues, FormatVersion formatVersion) throws IOException {
+            if (formatVersion.onOrAfter(FormatVersion.VERSION_PLAIN_CHUNK_RANGES)) {
+                final int count = in.readVInt();
+                if (count < 0 || count > MAX_SKIPPERS) {
+                    throw new CorruptIndexException("invalid number of plain skippers [" + count + "]", in);
+                }
+                final Skipper[] skippers = new Skipper[count];
+                for (int i = 0; i < count; i++) {
+                    final Skipper skipper = Skipper.readFrom(in, numValues);
+                    for (int read = 0; read < i; read++) {
+                        if (skippers[read].kind() == skipper.kind()) {
+                            throw new CorruptIndexException("plain skip kind [" + skipper.kind() + "] recorded twice", in);
+                        }
+                    }
+                    skippers[i] = skipper;
+                }
+                return skippers;
+            }
+            if (formatVersion.onOrAfter(FormatVersion.VERSION_SKIP_INDEX_PLAIN)) {
+                final Skipper skipper = Skipper.readOptionally(in, numValues, formatVersion);
+                return skipper == null ? NO_SKIPPERS : new Skipper[] { skipper };
+            }
+            return NO_SKIPPERS;
+        }
+
+        /** Takes the array over: the caller does not change it afterwards. */
+        public Plain withSkippers(Skipper... skippers) {
             return new Plain(
                 iterator,
                 numDocsWithField,
@@ -265,34 +299,85 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
                 values,
                 valuesSorted,
                 valuesWorthNaming,
-                skipper,
-                chunkRanges,
+                skippers,
                 summary
             );
         }
 
-        public Plain withChunkRanges(Skipper chunkRanges) {
-            return new Plain(
-                iterator,
-                numDocsWithField,
-                numValues,
-                numNullSlots,
-                valueBytes,
-                minLength,
-                maxLength,
-                addressing,
-                values,
-                valuesSorted,
-                valuesWorthNaming,
-                skipper,
-                chunkRanges,
-                summary
-            );
+        /** The region that serves terms and order: the first that is not the bounds of the chunks, or null. */
+        public Skipper skipper() {
+            for (Skipper skipper : skippers) {
+                if (skipper.kind() != ChunkRangeSkip.ID) {
+                    return skipper;
+                }
+            }
+            return null;
+        }
+
+        /** The region that bounds the chunks, which serves range and prefix queries, or null. */
+        public Skipper chunkRanges() {
+            for (Skipper skipper : skippers) {
+                if (skipper.kind() == ChunkRangeSkip.ID) {
+                    return skipper;
+                }
+            }
+            return null;
         }
 
         @Override
         public StringColumnLayout layout() {
             return StringColumnLayout.PLAIN;
+        }
+
+        // A record compares an array component by identity, so these compare the skippers by content.
+        @Override
+        public boolean equals(Object o) {
+            return o instanceof Plain other
+                && numDocsWithField == other.numDocsWithField
+                && numValues == other.numValues
+                && numNullSlots == other.numNullSlots
+                && valueBytes == other.valueBytes
+                && minLength == other.minLength
+                && maxLength == other.maxLength
+                && valuesSorted == other.valuesSorted
+                && valuesWorthNaming == other.valuesWorthNaming
+                && Objects.equals(iterator, other.iterator)
+                && Objects.equals(addressing, other.addressing)
+                && Objects.equals(values, other.values)
+                && Arrays.equals(skippers, other.skippers)
+                && Objects.equals(summary, other.summary);
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(
+                iterator,
+                numDocsWithField,
+                numValues,
+                numNullSlots,
+                valueBytes,
+                minLength,
+                maxLength,
+                addressing,
+                values,
+                valuesSorted,
+                valuesWorthNaming,
+                Arrays.hashCode(skippers),
+                summary
+            );
+        }
+
+        @Override
+        public String toString() {
+            return "Plain[numDocsWithField="
+                + numDocsWithField
+                + ", numValues="
+                + numValues
+                + ", valueBytes="
+                + valueBytes
+                + ", skippers="
+                + Arrays.toString(skippers)
+                + "]";
         }
 
         @Override
@@ -309,8 +394,7 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
                 values,
                 valuesSorted,
                 valuesWorthNaming,
-                skipper,
-                chunkRanges,
+                skippers,
                 summary
             );
         }
@@ -319,29 +403,28 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
         public void writeBody(DataOutput out, FormatVersion formatVersion) throws IOException {
             values.writeTo(out, formatVersion);
             out.writeByte((byte) (valuesWorthNaming ? 1 : 0));
-            if (formatVersion.onOrAfter(FormatVersion.VERSION_SKIP_INDEX_PLAIN)) {
-                if (skipper == null) {
-                    out.writeByte(Skipper.NONE);
-                } else if (formatVersion.onOrAfter(skipper.since())) {
+            if (formatVersion.onOrAfter(FormatVersion.VERSION_PLAIN_CHUNK_RANGES)) {
+                out.writeVInt(skippers.length);
+                for (Skipper skipper : skippers) {
                     skipper.writeTo(out);
-                } else {
+                }
+            } else if (formatVersion.onOrAfter(FormatVersion.VERSION_SKIP_INDEX_PLAIN)) {
+                if (skippers.length > 1) {
                     throw new IllegalStateException(
-                        "format version [" + formatVersion.version() + "] cannot hold the plain skip kind [" + skipper.kind() + "]"
+                        "format version [" + formatVersion.version() + "] holds one plain skipper, got [" + skippers.length + "]"
                     );
                 }
-            } else if (skipper != null) {
-                throw new IllegalStateException("format version [" + formatVersion.version() + "] has no room for a plain skipper");
-            }
-            if (formatVersion.onOrAfter(FormatVersion.VERSION_PLAIN_CHUNK_RANGES)) {
-                if (chunkRanges == null) {
+                if (skippers.length == 0) {
                     out.writeByte(Skipper.NONE);
+                } else if (formatVersion.onOrAfter(skippers[0].since())) {
+                    skippers[0].writeTo(out);
                 } else {
-                    chunkRanges.writeTo(out);
+                    throw new IllegalStateException(
+                        "format version [" + formatVersion.version() + "] cannot hold the plain skip kind [" + skippers[0].kind() + "]"
+                    );
                 }
-            } else if (chunkRanges != null) {
-                throw new IllegalStateException(
-                    "format version [" + formatVersion.version() + "] cannot hold the bounds of the chunks of a plain column"
-                );
+            } else if (skippers.length > 0) {
+                throw new IllegalStateException("format version [" + formatVersion.version() + "] has no room for a plain skipper");
             }
         }
     }
@@ -501,8 +584,7 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
             values,
             valuesSorted,
             valuesWorthNaming,
-            null,
-            null,
+            Plain.NO_SKIPPERS,
             null
         );
     }
@@ -564,11 +646,8 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
         switch (this) {
             case Plain plain -> {
                 plain.values().addSpans(spans);
-                if (plain.skipper() != null) {
-                    spans.add(DiskSpans.File.SKIP, plain.skipper().dataOffset(), plain.skipper().regionLength());
-                }
-                if (plain.chunkRanges() != null) {
-                    spans.add(DiskSpans.File.SKIP, plain.chunkRanges().dataOffset(), plain.chunkRanges().regionLength());
+                for (Plain.Skipper skipper : plain.skippers()) {
+                    spans.add(DiskSpans.File.SKIP, skipper.dataOffset(), skipper.regionLength());
                 }
             }
             case Dictionary dictionary -> {
@@ -637,8 +716,8 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
      * {@link org.elasticsearch.columnar.substrate.ColumnarCodecUtil#checkHeader}. Fields added in a later
      * layout version are gated on it:
      * <pre>{@code
-     * if (formatVersion.onOrAfter(FormatVersion.VERSION_SKIP_INDEX_PLAIN)) {
-     *     skipper = Plain.Skipper.readOptionally(in, numValues, formatVersion);
+     * if (formatVersion.onOrAfter(FormatVersion.VERSION_PLAIN_CHUNK_RANGES)) {
+     *     skippers = Plain.readSkippers(in, numValues, formatVersion);
      * }
      * }</pre>
      */
@@ -660,24 +739,7 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
             case PLAIN -> {
                 final PlainValues.Metadata values = PlainValues.Metadata.readFrom(in, formatVersion);
                 final boolean valuesWorthNaming = in.readByte() != 0;
-                final Plain.Skipper skipper = formatVersion.onOrAfter(FormatVersion.VERSION_SKIP_INDEX_PLAIN)
-                    ? Plain.Skipper.readOptionally(in, values.numValues(), formatVersion)
-                    : null;
-                if (skipper != null && skipper.kind() == ChunkRangeSkip.ID) {
-                    throw new CorruptIndexException(
-                        "the skip region that serves terms and order of a plain column has the skip kind [" + skipper.kind() + "]",
-                        in
-                    );
-                }
-                final Plain.Skipper chunkRanges = formatVersion.onOrAfter(FormatVersion.VERSION_PLAIN_CHUNK_RANGES)
-                    ? Plain.Skipper.readOptionally(in, values.numValues(), formatVersion)
-                    : null;
-                if (chunkRanges != null && chunkRanges.kind() != ChunkRangeSkip.ID) {
-                    throw new CorruptIndexException(
-                        "the bounds of the chunks of a plain column have the skip kind [" + chunkRanges.kind() + "]",
-                        in
-                    );
-                }
+                final Plain.Skipper[] skippers = Plain.readSkippers(in, values.numValues(), formatVersion);
                 yield plain(
                     iterator,
                     numDocsWithField,
@@ -690,7 +752,7 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
                     values,
                     valuesSorted,
                     valuesWorthNaming
-                ).withSkipper(skipper).withChunkRanges(chunkRanges);
+                ).withSkippers(skippers);
             }
             case DICTIONARY -> {
                 final int dictionarySize = in.readVInt();

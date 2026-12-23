@@ -201,7 +201,7 @@ public class StringColumnMetadataTests extends ColumnarStringTestCase {
     public void testABaselinePlainColumnEndsWhereTheNextFieldBegins() throws IOException {
         final BytesRef[] docValues = uniqueValues(between(50, 400));
         withColumnWithSummary(docValues, (written, reader) -> {
-            final StringColumnMetadata metadata = plainOf(written).withSkipper(null);
+            final StringColumnMetadata metadata = plainOf(written).withSkippers();
             assertEquals(StringColumnLayout.PLAIN, metadata.layout());
             assertTrue("the column recorded a summary that follows its body", metadata.hasSummary());
             final long sentinel = randomLong();
@@ -225,7 +225,7 @@ public class StringColumnMetadataTests extends ColumnarStringTestCase {
     public void testVersionOneAddsOnlyTheSkipperKindByte() throws IOException {
         final BytesRef[] docValues = uniqueValues(between(50, 400));
         withColumn(singleValued(docValues), NO_SUMMARY, (column, reader) -> {
-            final StringColumnMetadata metadata = plainOf(column).withSkipper(null);
+            final StringColumnMetadata metadata = plainOf(column).withSkippers();
             assertFalse(metadata.hasSummary());
             final byte[] baseline = written(metadata, FormatVersion.BASELINE);
             final byte[] current = written(metadata, FormatVersion.VERSION_SKIP_INDEX_PLAIN);
@@ -292,9 +292,9 @@ public class StringColumnMetadataTests extends ColumnarStringTestCase {
                 between(1, docValues.length),
                 randomLongBetween(0, 1L << 30)
             );
-            final StringColumnMetadata with = plainOf(metadata).withSkipper(skipper);
-            assertEquals(skipper, plainOf(roundTrip(with, docValues.length)).skipper());
-            assertNull(plainOf(roundTrip(plainOf(metadata).withSkipper(null), docValues.length)).skipper());
+            final StringColumnMetadata with = plainOf(metadata).withSkippers(skipper);
+            assertArrayEquals(new StringColumnMetadata.Plain.Skipper[] { skipper }, plainOf(roundTrip(with, docValues.length)).skippers());
+            assertNull(plainOf(roundTrip(plainOf(metadata).withSkippers(), docValues.length)).skipper());
             assertSameSummary(metadata.summary(), roundTrip(with, docValues.length).summary());
         });
     }
@@ -302,14 +302,14 @@ public class StringColumnMetadataTests extends ColumnarStringTestCase {
     public void testTheBaselineLayoutHasNoRoomForAPlainSkipper() throws IOException {
         final BytesRef[] docValues = uniqueValues(between(50, 400));
         withColumnWithSummary(docValues, (metadata, reader) -> {
-            final StringColumnMetadata with = plainOf(metadata).withSkipper(
+            final StringColumnMetadata with = plainOf(metadata).withSkippers(
                 new StringColumnMetadata.Plain.Skipper(SortedSeparatorsSkip.ID, 0, 1, 1)
             );
             expectThrows(IllegalStateException.class, () -> written(with, FormatVersion.BASELINE));
         });
     }
 
-    public void testTheBoundsOfChunksRoundTripBesideTheRegionThatServesTerms() throws IOException {
+    public void testTheRegionsOfAPlainColumnRoundTripInOrder() throws IOException {
         final BytesRef[] docValues = uniqueValues(between(50, 400));
         withColumnWithSummary(docValues, (metadata, reader) -> {
             final StringColumnMetadata.Plain.Skipper ranges = new StringColumnMetadata.Plain.Skipper(
@@ -324,43 +324,67 @@ public class StringColumnMetadataTests extends ColumnarStringTestCase {
                 between(1, docValues.length),
                 randomLongBetween(0, 1L << 30)
             );
-            for (StringColumnMetadata.Plain.Skipper first : new StringColumnMetadata.Plain.Skipper[] { null, filters }) {
-                final StringColumnMetadata with = plainOf(metadata).withSkipper(first).withChunkRanges(ranges);
-                final StringColumnMetadata read = roundTrip(with, docValues.length);
-                assertEquals(first, plainOf(read).skipper());
-                assertEquals(ranges, plainOf(read).chunkRanges());
+            for (StringColumnMetadata.Plain.Skipper[] skippers : new StringColumnMetadata.Plain.Skipper[][] {
+                {},
+                { filters },
+                { ranges },
+                { filters, ranges },
+                { ranges, filters } }) {
+                final StringColumnMetadata read = roundTrip(plainOf(metadata).withSkippers(skippers), docValues.length);
+                assertArrayEquals(skippers, plainOf(read).skippers());
                 assertSameSummary(metadata.summary(), read.summary());
             }
         });
     }
 
-    public void testTheSlotOfTheBoundsOfChunksHoldsNothingElse() throws IOException {
+    public void testTheLookupsByKindFindTheRegionThatServesTermsAndTheBounds() throws IOException {
         final BytesRef[] docValues = uniqueValues(between(50, 400));
         withColumn(singleValued(docValues), NO_SUMMARY, (column, reader) -> {
-            final StringColumnMetadata with = plainOf(column).withChunkRanges(
-                new StringColumnMetadata.Plain.Skipper(randomFrom(SortedSeparatorsSkip.ID, BloomSkip.ID), 0, 1, 1)
-            );
-            final byte[] current = written(with, FormatVersion.CURRENT);
-            final CorruptIndexException e = expectThrows(
-                CorruptIndexException.class,
-                () -> StringColumnMetadata.readFrom(new ByteArrayDataInput(current), docValues.length, FormatVersion.CURRENT)
-            );
-            assertThat(e.getMessage(), containsString("the bounds of the chunks of a plain column have the skip kind"));
+            final StringColumnMetadata.Plain.Skipper ranges = new StringColumnMetadata.Plain.Skipper(ChunkRangeSkip.ID, 0, 1, 1);
+            final StringColumnMetadata.Plain.Skipper filters = new StringColumnMetadata.Plain.Skipper(BloomSkip.ID, 0, 1, 1);
+            final StringColumnMetadata.Plain with = plainOf(column).withSkippers(ranges, filters);
+            assertEquals(filters, with.skipper());
+            assertEquals(ranges, with.chunkRanges());
+            assertNull(plainOf(column).withSkippers(ranges).skipper());
+            assertNull(plainOf(column).withSkippers(filters).chunkRanges());
         });
     }
 
-    public void testTheSlotThatServesTermsCannotHoldTheBoundsOfChunks() throws IOException {
+    public void testAKindRecordedTwiceIsCorrupt() throws IOException {
         final BytesRef[] docValues = uniqueValues(between(50, 400));
         withColumn(singleValued(docValues), NO_SUMMARY, (column, reader) -> {
-            final StringColumnMetadata with = plainOf(column).withSkipper(
-                new StringColumnMetadata.Plain.Skipper(ChunkRangeSkip.ID, 0, 1, 1)
+            final byte kind = randomFrom(SortedSeparatorsSkip.ID, BloomSkip.ID, ChunkRangeSkip.ID);
+            final StringColumnMetadata with = plainOf(column).withSkippers(
+                new StringColumnMetadata.Plain.Skipper(kind, 0, 1, 1),
+                new StringColumnMetadata.Plain.Skipper(kind, 8, 1, 1)
             );
             final byte[] current = written(with, FormatVersion.CURRENT);
             final CorruptIndexException e = expectThrows(
                 CorruptIndexException.class,
                 () -> StringColumnMetadata.readFrom(new ByteArrayDataInput(current), docValues.length, FormatVersion.CURRENT)
             );
-            assertThat(e.getMessage(), containsString("the skip region that serves terms and order of a plain column has the skip kind"));
+            assertThat(e.getMessage(), containsString("recorded twice"));
+        });
+    }
+
+    public void testATooLargeRegionCountIsCorrupt() throws IOException {
+        final BytesRef[] docValues = uniqueValues(between(50, 400));
+        withColumn(singleValued(docValues), NO_SUMMARY, (column, reader) -> {
+            final StringColumnMetadata metadata = plainOf(column).withSkippers();
+            final byte[] current = written(metadata, FormatVersion.CURRENT);
+            final byte[] one = written(
+                plainOf(column).withSkippers(new StringColumnMetadata.Plain.Skipper(BloomSkip.ID, 0, 1, 1)),
+                FormatVersion.CURRENT
+            );
+            // The count is the first byte that differs.
+            final int count = Arrays.mismatch(current, one);
+            assertEquals(0, current[count]);
+            current[count] = (byte) (StringColumnMetadata.Plain.MAX_SKIPPERS + 1);
+            final CorruptIndexException e = expectThrows(
+                CorruptIndexException.class,
+                () -> StringColumnMetadata.readFrom(new ByteArrayDataInput(current), docValues.length, FormatVersion.CURRENT)
+            );
+            assertThat(e.getMessage(), containsString("invalid number of plain skippers"));
         });
     }
 
@@ -368,7 +392,7 @@ public class StringColumnMetadataTests extends ColumnarStringTestCase {
         final BytesRef[] docValues = uniqueValues(between(50, 400));
         withColumn(singleValued(docValues), NO_SUMMARY, (column, reader) -> {
             final int entries = randomFrom(0, -1, docValues.length + 1);
-            final StringColumnMetadata with = plainOf(column).withSkipper(
+            final StringColumnMetadata with = plainOf(column).withSkippers(
                 new StringColumnMetadata.Plain.Skipper(BloomSkip.ID, 0, entries, 1)
             );
             final byte[] current = written(with, FormatVersion.CURRENT);
@@ -380,27 +404,32 @@ public class StringColumnMetadataTests extends ColumnarStringTestCase {
         });
     }
 
-    public void testAnOlderLayoutHoldsNoChunkRanges() throws IOException {
+    public void testAnOlderLayoutHoldsNoChunkRangesAndOneRegionAtMost() throws IOException {
         final BytesRef[] docValues = uniqueValues(between(50, 400));
         withColumn(singleValued(docValues), NO_SUMMARY, (metadata, reader) -> {
-            final StringColumnMetadata with = plainOf(metadata).withChunkRanges(
-                new StringColumnMetadata.Plain.Skipper(ChunkRangeSkip.ID, 0, 1, 1)
-            );
+            final StringColumnMetadata.Plain.Skipper ranges = new StringColumnMetadata.Plain.Skipper(ChunkRangeSkip.ID, 0, 1, 1);
+            final StringColumnMetadata.Plain.Skipper filters = new StringColumnMetadata.Plain.Skipper(BloomSkip.ID, 0, 1, 1);
             final FormatVersion older = randomFrom(
                 FormatVersion.VERSION_SKIP_INDEX_PLAIN,
                 FormatVersion.VERSION_VALUES_LENGTH,
                 FormatVersion.VERSION_NO_NULL_SLOTS,
                 FormatVersion.VERSION_MEMBERSHIP_FILTER
             );
-            expectThrows(IllegalStateException.class, () -> written(with, older));
-            assertEquals(plainOf(with).chunkRanges(), plainOf(roundTrip(with, docValues.length)).chunkRanges());
+            final StringColumnMetadata withRanges = plainOf(metadata).withSkippers(ranges);
+            expectThrows(IllegalStateException.class, () -> written(withRanges, older));
+            final StringColumnMetadata withBoth = plainOf(metadata).withSkippers(filters, ranges);
+            expectThrows(IllegalStateException.class, () -> written(withBoth, older));
+            assertArrayEquals(
+                new StringColumnMetadata.Plain.Skipper[] { ranges },
+                plainOf(roundTrip(withRanges, docValues.length)).skippers()
+            );
         });
     }
 
     public void testAnUnknownSkipperKindIsCorrupt() throws IOException {
         final BytesRef[] docValues = uniqueValues(between(50, 400));
         withColumn(singleValued(docValues), NO_SUMMARY, (column, reader) -> {
-            final StringColumnMetadata metadata = plainOf(column).withSkipper(null);
+            final StringColumnMetadata metadata = plainOf(column).withSkippers();
             assertFalse(metadata.hasSummary());
             final byte[] current = written(metadata, FormatVersion.VERSION_SKIP_INDEX_PLAIN);
             final int presence = presenceOffset(written(metadata, FormatVersion.BASELINE));

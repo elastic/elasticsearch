@@ -81,8 +81,8 @@ public record FormatVersion(int version) {
     public static final FormatVersion VERSION_MEMBERSHIP_FILTER = new FormatVersion(4);
 
     /**
-     * The metadata of a plain string column has a second skipper slot, for the bounds of each chunk of a column that is
-     * not in order. A {@link #VERSION_MEMBERSHIP_FILTER} reader does not read that field.
+     * The metadata of a plain string column holds a list of skip regions in place of one optional region, so a column may
+     * record the bounds of its chunks beside the Bloom filters. A {@link #VERSION_MEMBERSHIP_FILTER} reader does not read it.
      */
     public static final FormatVersion VERSION_PLAIN_CHUNK_RANGES = new FormatVersion(5);
 

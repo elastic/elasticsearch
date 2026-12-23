@@ -16,88 +16,74 @@ import org.apache.lucene.util.IOUtils;
 
 import java.io.Closeable;
 import java.io.IOException;
+import java.util.Arrays;
 
 /**
- * The writers of the skip regions of one plain column: the one that serves terms and order, and the one that bounds the
- * chunks. Both take the same slots, so the column is read once.
+ * The writers of the skip regions of one plain column. They take the same slots, so the column is read once.
  */
 final class PlainSkipWriters implements Closeable {
 
-    /** Where the regions went, each null where the column records none. */
-    record Regions(StringColumnMetadata.Plain.Skipper skipper, StringColumnMetadata.Plain.Skipper chunkRanges) {}
+    private final PlainSkipKind.Writer[] writers;
 
-    private final PlainSkipKind.Writer region;
-    private final ChunkRangeWriter chunkRanges;
-
-    private PlainSkipWriters(PlainSkipKind.Writer region, ChunkRangeWriter chunkRanges) {
-        this.region = region;
-        this.chunkRanges = chunkRanges;
+    private PlainSkipWriters(PlainSkipKind.Writer[] writers) {
+        this.writers = writers;
     }
 
     /** The writers the plan asks for, or null if it asks for none. */
-    static PlainSkipWriters open(
-        PlainWritePlan plan,
-        StringColumnOptions options,
-        Directory directory,
-        IOContext context,
-        String dataName,
-        long numValues
-    ) throws IOException {
+    static PlainSkipWriters open(PlainWritePlan plan, Directory directory, IOContext context, String dataName, long numValues)
+        throws IOException {
         if (plan.capturesValues() == false) {
             return null;
         }
-        PlainSkipKind.Writer region = null;
-        ChunkRangeWriter chunkRanges = null;
+        final PlainSkipKind.Writer[] writers = new PlainSkipKind.Writer[plan.skipKinds().length];
         try {
-            if (plan.skipKind() != null) {
-                region = plan.skipKind().newWriter(directory, context, dataName, numValues);
-            }
-            if (plan.chunkRanges()) {
-                chunkRanges = new ChunkRangeWriter(directory, context, dataName, numValues);
+            for (int i = 0; i < writers.length; i++) {
+                writers[i] = plan.skipKinds()[i].newWriter(directory, context, dataName, numValues);
             }
         } catch (IOException | RuntimeException e) {
-            IOUtils.closeWhileHandlingException(region, chunkRanges);
+            IOUtils.closeWhileHandlingException(writers);
             throw e;
         }
-        return new PlainSkipWriters(region, chunkRanges);
+        return new PlainSkipWriters(writers);
     }
 
     void add(long address, int doc, int chunk, BytesRef value, boolean repeat) throws IOException {
-        if (region != null) {
-            region.add(address, doc, chunk, value, repeat);
-        }
-        if (chunkRanges != null) {
-            chunkRanges.add(address, doc, chunk, value, repeat);
+        for (int i = 0; i < writers.length; i++) {
+            writers[i].add(address, doc, chunk, value, repeat);
         }
     }
 
     void addRepeat(long address, int doc, int chunk, BytesRef previous) throws IOException {
-        if (region != null) {
-            region.addRepeat(address, doc, chunk, previous);
-        }
-        if (chunkRanges != null) {
-            chunkRanges.addRepeat(address, doc, chunk, previous);
+        for (int i = 0; i < writers.length; i++) {
+            writers[i].addRepeat(address, doc, chunk, previous);
         }
     }
 
     /** Whether the values taken so far are in ascending order. */
     boolean ascending() {
-        return region != null ? region.ascending() : chunkRanges.ascending();
+        return writers[0].ascending();
     }
 
     /**
-     * Appends the regions to {@code skipIndex}, the one that serves terms and order first.
+     * Appends the regions to {@code skipIndex} in the order of the plan.
      *
      * @param searchBisects whether a search can bisect the column, so its order serves it and it needs no bounds
+     * @return where each region went; a kind that records none for this column is left out
      */
-    Regions finish(IndexOutput skipIndex, boolean searchBisects) throws IOException {
-        final StringColumnMetadata.Plain.Skipper skipper = region == null ? null : region.finish(skipIndex);
-        final StringColumnMetadata.Plain.Skipper ranges = chunkRanges == null ? null : chunkRanges.finish(skipIndex, searchBisects);
-        return new Regions(skipper, ranges);
+    StringColumnMetadata.Plain.Skipper[] finish(IndexOutput skipIndex, boolean searchBisects) throws IOException {
+        final StringColumnMetadata.Plain.Skipper[] skippers = new StringColumnMetadata.Plain.Skipper[writers.length];
+        int count = 0;
+        for (PlainSkipKind.Writer writer : writers) {
+            final StringColumnMetadata.Plain.Skipper skipper = writer.finish(skipIndex, searchBisects);
+            if (skipper != null) {
+                skippers[count++] = skipper;
+            }
+        }
+        return count == skippers.length ? skippers : Arrays.copyOf(skippers, count);
     }
 
     @Override
     public void close() throws IOException {
-        IOUtils.close(region, chunkRanges);
+        IOUtils.close(writers);
     }
 }

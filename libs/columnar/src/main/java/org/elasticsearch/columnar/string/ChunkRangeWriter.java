@@ -117,7 +117,8 @@ final class ChunkRangeWriter implements PlainSkipKind.Writer {
      *
      * @param searchBisects whether a search can bisect the column, which the caller knows once every slot has arrived
      */
-    StringColumnMetadata.Plain.Skipper finish(IndexOutput skipIndex, boolean searchBisects) throws IOException {
+    @Override
+    public StringColumnMetadata.Plain.Skipper finish(IndexOutput skipIndex, boolean searchBisects) throws IOException {
         slots.requireAll(numValues);
         sealEntry();
         try {

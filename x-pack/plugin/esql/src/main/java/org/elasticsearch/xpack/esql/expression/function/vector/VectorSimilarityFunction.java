@@ -30,6 +30,7 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.evaluator.mapper.EvaluatorMapper;
 import org.elasticsearch.xpack.esql.expression.function.blockloader.BlockLoaderExpression;
+import org.elasticsearch.xpack.esql.expression.function.blockloader.EvaluatedOnDataNodes;
 import org.elasticsearch.xpack.esql.stats.SearchStats;
 
 import java.io.IOException;
@@ -50,6 +51,7 @@ public abstract class VectorSimilarityFunction extends BinaryScalarFunction
         EvaluatorMapper,
         VectorFunction,
         BlockLoaderExpression,
+        EvaluatedOnDataNodes,
         AnyNullIsNull {
 
     protected VectorSimilarityFunction(Source source, Expression left, Expression right) {

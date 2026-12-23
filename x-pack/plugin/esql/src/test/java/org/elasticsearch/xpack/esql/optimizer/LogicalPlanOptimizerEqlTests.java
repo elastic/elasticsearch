@@ -186,35 +186,35 @@ public class LogicalPlanOptimizerEqlTests extends ESTestCase {
     public void testScoreOfAMatchOnAnEqlColumnFails() {
         assertOptimizationFails(
             "EQL eql_test \"process where true\" | EVAL s = SCORE(MATCH(name, \"cmd\"))",
-            "[MATCH] function inside [SCORE] cannot be used after EQL when it targets an indexed field"
+            "[MATCH] function cannot be used after EQL when it targets an indexed field"
         );
     }
 
     public void testScoreOfAMatchOnARenamedEqlColumnFails() {
         assertOptimizationFails(
             "EQL eql_test \"process where true\" | RENAME name AS n | EVAL s = SCORE(MATCH(n, \"cmd\"))",
-            "[MATCH] function inside [SCORE] cannot be used after EQL when it targets an indexed field"
+            "[MATCH] function cannot be used after EQL when it targets an indexed field"
         );
     }
 
     public void testScoreOfAMatchOnACopiedEqlColumnFails() {
         assertOptimizationFails(
             "EQL eql_test \"process where true\" | EVAL n = name | EVAL s = SCORE(MATCH(n, \"cmd\")) | KEEP s",
-            "[MATCH] function inside [SCORE] cannot be used after EQL when it targets an indexed field"
+            "[MATCH] function cannot be used after EQL when it targets an indexed field"
         );
     }
 
     public void testScoreOfAQueryStringAfterEqlFails() {
         assertOptimizationFails(
             "EQL eql_test \"process where true\" | EVAL s = SCORE(QSTR(\"name:cmd\"))",
-            "[QSTR] function inside [SCORE] cannot be used after EQL"
+            "[QSTR] function cannot be used after EQL"
         );
     }
 
     public void testScoreInAForkBranchAfterEqlFails() {
         assertOptimizationFails(
             "EQL eql_test \"process where true\" | FORK (EVAL s = SCORE(MATCH(name, \"cmd\"))) (KEEP pid)",
-            "[MATCH] function inside [SCORE] cannot be used after EQL when it targets an indexed field"
+            "[MATCH] function cannot be used after EQL when it targets an indexed field"
         );
     }
 

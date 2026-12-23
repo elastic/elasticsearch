@@ -1133,7 +1133,7 @@ public abstract class FullTextFunction extends Function
                 failures.add(
                     fail(
                         this,
-                        "[{}] {} inside [SCORE] cannot be used after EQL{}",
+                        "[{}] {} cannot be used after EQL{}",
                         functionName(),
                         functionType(),
                         supportsRuntimeSearch() ? " when it targets an indexed field" : ""

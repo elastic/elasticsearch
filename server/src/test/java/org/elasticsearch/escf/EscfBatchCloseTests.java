@@ -14,6 +14,7 @@ import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.MockBytesRefRecycler;
 import org.elasticsearch.plugins.internal.MeteringModel;
 import org.elasticsearch.sourcebatch.SourceRow;
+import org.elasticsearch.sourcebatch.SourceRowCursor;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xcontent.XContentType;
 
@@ -61,11 +62,12 @@ public class EscfBatchCloseTests extends ESTestCase {
         try (MockBytesRefRecycler recycler = new MockBytesRefRecycler()) {
             EscfBatch batch = encode(recycler, between(1, 20));
             assertThat(recycler.activePageCount(), greaterThan(0));
-            SourceRow row = batch.row(between(0, batch.docCount() - 1));
+            SourceRowCursor rows = batch.rowCursor();
+            SourceRow row = rows.advanceTo(between(0, batch.docCount() - 1));
 
             batch.close();
             assertThat(recycler.activePageCount(), equalTo(0));
-            assertReadsTripAssertion(batch, row, "batch already closed");
+            assertReadsTripAssertion(batch, rows, row, "batch already closed");
         }
     }
 
@@ -75,12 +77,14 @@ public class EscfBatchCloseTests extends ESTestCase {
             EscfBatch batch = encode(recycler, between(2, 20));
             EscfBatch slice = randomSlice(batch);
             EscfBatch sliceOfSlice = randomSlice(slice);
-            SourceRow sliceRow = slice.row(between(0, slice.docCount() - 1));
-            SourceRow sliceOfSliceRow = sliceOfSlice.row(between(0, sliceOfSlice.docCount() - 1));
+            SourceRowCursor sliceRows = slice.rowCursor();
+            SourceRow sliceRow = sliceRows.advanceTo(between(0, slice.docCount() - 1));
+            SourceRowCursor sliceOfSliceRows = sliceOfSlice.rowCursor();
+            SourceRow sliceOfSliceRow = sliceOfSliceRows.advanceTo(between(0, sliceOfSlice.docCount() - 1));
 
             batch.close();
-            assertReadsTripAssertion(slice, sliceRow, "slice read after its batch closed");
-            assertReadsTripAssertion(sliceOfSlice, sliceOfSliceRow, "slice read after its batch closed");
+            assertReadsTripAssertion(slice, sliceRows, sliceRow, "slice read after its batch closed");
+            assertReadsTripAssertion(sliceOfSlice, sliceOfSliceRows, sliceOfSliceRow, "slice read after its batch closed");
         }
     }
 
@@ -88,15 +92,17 @@ public class EscfBatchCloseTests extends ESTestCase {
         try (MockBytesRefRecycler recycler = new MockBytesRefRecycler()) {
             EscfBatch batch = encode(recycler, between(1, 20));
             batch.slice(0, batch.docCount()).close();
-            assertNotNull(batch.row(batch.docCount() - 1));
+            assertNotNull(batch.rowCursor().advanceTo(batch.docCount() - 1));
             assertNotNull(batch.data());
             batch.close();
         }
     }
 
-    /** Asserts that every read of {@code batch}, and of {@code row} taken from it before the close, trips {@code message}. */
-    private static void assertReadsTripAssertion(EscfBatch batch, SourceRow row, String message) {
-        assertTrips(message, () -> batch.row(0));
+    /** Asserts that every read of {@code batch}, and of {@code rows} and {@code row} taken from it before the close, trips {@code message}. */
+    private static void assertReadsTripAssertion(EscfBatch batch, SourceRowCursor rows, SourceRow row, String message) {
+        assertTrips(message, batch::rowCursor);
+        assertTrips(message, () -> rows.advanceTo(batch.docCount() - 1));
+        assertTrips(message, rows::copy);
         assertTrips(message, () -> batch.column(0));
         assertTrips(message, () -> batch.isEmptyObjectColumn(0));
         assertTrips(message, batch::data);

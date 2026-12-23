@@ -9,8 +9,10 @@ package org.elasticsearch.xpack.esql.optimizer.rules.physical.local;
 
 import org.apache.lucene.search.join.ScoreMode;
 import org.elasticsearch.TransportVersion;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.mapper.blockloader.BlockLoaderFunctionConfig;
+import org.elasticsearch.index.query.BoolQueryBuilder;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.xpack.esql.capabilities.TranslationAware.FinishedTranslatable;
@@ -19,8 +21,10 @@ import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
+import org.elasticsearch.xpack.esql.core.querydsl.query.ExistsQuery;
 import org.elasticsearch.xpack.esql.core.querydsl.query.MatchAll;
 import org.elasticsearch.xpack.esql.core.querydsl.query.NestedQuery;
+import org.elasticsearch.xpack.esql.core.querydsl.query.NotQuery;
 import org.elasticsearch.xpack.esql.core.querydsl.query.Query;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.Queries;
@@ -28,6 +32,7 @@ import org.elasticsearch.xpack.esql.expression.function.fulltext.SingleFieldFull
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
 import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Not;
+import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.EsqlBinaryComparison;
 import org.elasticsearch.xpack.esql.optimizer.LocalPhysicalOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.PhysicalOptimizerRules;
 import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
@@ -56,9 +61,10 @@ import static org.elasticsearch.xpack.esql.planner.TranslatorHandler.TRANSLATOR_
  * every shard are pushed; with any left out the query is a superset and the predicate is still evaluated, and with none pushed
  * the predicate stays in memory. A {@code true} predicate, as in {@code NESTED_ANY(items, true)}, matches any child document.
  * {@code NOT NESTED_ANY(<predicate>)} is pushed as {@code NOT nested(<predicate>)} only when the translation is exact: negating
- * a superset would drop parents that match. Even then it is a superset of the parents the negation keeps unless the predicate is
- * never {@code null}, because a parent with a {@code null} child and no {@code true} one is {@code null}, not {@code false}, so
- * the negation stays in the filter to be evaluated over the children.
+ * a superset would drop parents that match. Even then it is a superset of the parents the negation keeps, because a parent with
+ * a {@code null} child and no {@code true} one is {@code null}, not {@code false}, so the negation stays in the filter to be
+ * evaluated over the children. It leaves the filter when the predicate is never {@code null}, or when a second nested query
+ * finds the parents with a {@code null} child, which are then excluded too.
  */
 public final class PushNestedPredicateToSource extends PhysicalOptimizerRules.ParameterizedOptimizerRule<
     FilterExec,
@@ -98,18 +104,26 @@ public final class PushNestedPredicateToSource extends PhysicalOptimizerRules.Pa
         if (translation == null) {
             return null;
         }
-        if (negated && translation.exact() == false) {
+        if (negated == false) {
+            return new Pushed(translation.query(), translation.translatable().finish() == FinishedTranslatable.YES);
+        }
+        if (translation.exact() == false) {
             return null;
         }
-        return new Pushed(
-            negated ? QueryBuilders.boolQuery().mustNot(translation.query()) : translation.query(),
-            negated ? predicate.nullable() == Nullability.FALSE : translation.translatable().finish() == FinishedTranslatable.YES
-        );
+        BoolQueryBuilder noTrueChild = QueryBuilders.boolQuery().mustNot(translation.query());
+        if (predicate.nullable() == Nullability.FALSE) {
+            return new Pushed(noTrueChild, true);
+        }
+        if (translation.unknown() != null) {
+            return new Pushed(noTrueChild.mustNot(translation.unknown()), true);
+        }
+        return new Pushed(noTrueChild, false);
     }
 
     /**
      * The nested query for {@code predicate}, and how well it translates, or {@code null} when it cannot be a query on every
-     * shard here. {@link Translation#exact} says the query matches exactly the parents the predicate does.
+     * shard here. {@link Translation#exact} says the query matches exactly the parents the predicate does, and
+     * {@link Translation#unknown}, when not {@code null}, exactly the parents with a child the predicate is {@code null} for.
      */
     static Translation translate(NestedPredicate predicate, LucenePushdownPredicates children, SearchStats stats) {
         if (stats.nestedQueriesAllowed() == false) {
@@ -140,13 +154,34 @@ public final class PushNestedPredicateToSource extends PhysicalOptimizerRules.Pa
             ? new MatchAll(predicate.source())
             : TRANSLATOR_HANDLER.asQuery(children, Predicates.combineAnd(pushable));
         QueryBuilder nested = new NestedQuery(predicate.source(), predicate.path(), child, ScoreMode.None).toQueryBuilder();
-        return new Translation(nested, translatable);
+        Translation translation = new Translation(nested, translatable, null);
+        return translation.exact() ? new Translation(nested, translatable, unknownChildren(predicate, pushable, stats)) : translation;
     }
 
-    record Translation(QueryBuilder query, Translatable translatable) {
+    record Translation(QueryBuilder query, Translatable translatable, @Nullable QueryBuilder unknown) {
         boolean exact() {
             return translatable == Translatable.YES || translatable == Translatable.YES_BUT_RECHECK_NEGATED;
         }
+    }
+
+    /**
+     * The nested query for the parents with a child the predicate is {@code null} for, or {@code null} when Lucene cannot find
+     * those children. It can when the body compares a child field with a constant, the only comparison that translates, which is
+     * {@code null} only for a child without the field or with several values of it, and no child on these shards has several
+     * values of it: then a child is {@code null} exactly when it lacks the field. {@code pushed} are the conjuncts of an exact
+     * translation, over the child fields as {@link NestedPredicate#childConjuncts} names them.
+     */
+    @Nullable
+    private static QueryBuilder unknownChildren(NestedPredicate predicate, List<Expression> pushed, SearchStats stats) {
+        if (pushed.size() == 1
+            && pushed.getFirst() instanceof EsqlBinaryComparison comparison
+            && comparison.left() instanceof FieldAttribute field
+            && comparison.right() instanceof Literal
+            && stats.nestedFieldIsSingleValued(field.fieldName())) {
+            Query missing = new NotQuery(predicate.source(), new ExistsQuery(predicate.source(), field.fieldName().string()));
+            return new NestedQuery(predicate.source(), predicate.path(), missing, ScoreMode.None).toQueryBuilder();
+        }
+        return null;
     }
 
     /** The scan below row-preserving steps, if a filter there keeps the same rows; not once a limit is pushed into it. */

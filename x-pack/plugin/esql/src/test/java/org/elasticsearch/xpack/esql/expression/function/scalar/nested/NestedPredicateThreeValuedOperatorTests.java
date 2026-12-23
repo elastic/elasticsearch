@@ -28,7 +28,7 @@ import static org.hamcrest.Matchers.equalTo;
  * includes a parent without children.
  */
 public class NestedPredicateThreeValuedOperatorTests extends NestedPredicateOperatorTestCase {
-    private static final ReferenceAttribute SCORE = new ReferenceAttribute(
+    static final ReferenceAttribute SCORE = new ReferenceAttribute(
         Source.EMPTY,
         null,
         "items.score",

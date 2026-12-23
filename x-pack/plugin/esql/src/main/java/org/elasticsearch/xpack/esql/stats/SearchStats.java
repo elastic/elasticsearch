@@ -49,6 +49,14 @@ public interface SearchStats {
     }
 
     /**
+     * Whether no child document on any shard here has several values of {@code field}, a child of a nested object.
+     * {@link #isSingleValue} answers {@code true} for these, since ES|QL does not extract them as columns.
+     */
+    default boolean nestedFieldIsSingleValued(FieldName field) {
+        return false;
+    }
+
+    /**
      * Whether every shard here accepts {@code nested} queries. Lucene's nested query is refused where
      * {@code search.allow_expensive_queries} is {@code false}, so a predicate may only become one when this holds.
      */

@@ -1910,6 +1910,55 @@ public class SearchContextStatsTests extends MapperServiceTestCase {
         assertFalse(SearchContextStats.from(List.of(mapped, missingField)).nestedFieldIsSearchableAs(field, DataType.TEXT));
     }
 
+    public void testNestedChildWithOneValuePerChildIsSingleValued() throws IOException {
+        assertTrue(nestedChildIsSingleValued(List.of(List.of(List.of(1L), List.of(2L)))));
+    }
+
+    public void testNestedChildWithSeveralValuesInOneChildIsNotSingleValued() throws IOException {
+        assertFalse(nestedChildIsSingleValued(List.of(List.of(List.of(1L), List.of(2L, 3L)))));
+    }
+
+    /** One shard with a child of several values is enough, whichever shard it is, since the query runs on all of them. */
+    public void testNestedChildWithSeveralValuesInOneChildOfOneShardIsNotSingleValued() throws IOException {
+        List<List<Long>> singleValued = List.of(List.of(1L), List.of(2L));
+        List<List<Long>> multivalued = List.of(List.of(3L), List.of(4L, 5L));
+        assertFalse(nestedChildIsSingleValued(List.of(singleValued, multivalued)));
+        assertFalse(nestedChildIsSingleValued(List.of(multivalued, singleValued)));
+    }
+
+    /**
+     * Indexes a shard per entry of {@code shards}, with one Lucene document per child of a nested {@code items.qty} holding the
+     * given values, and asks the stats of all the shards about it.
+     */
+    private boolean nestedChildIsSingleValued(List<List<List<Long>>> shards) throws IOException {
+        List<Closeable> toClose = new ArrayList<>();
+        try {
+            List<SearchExecutionContext> contexts = new ArrayList<>();
+            for (List<List<Long>> children : shards) {
+                MapperService mapperService = createMapperService("""
+                    { "doc": { "properties": { "items": { "type": "nested", "properties": { "qty": { "type": "long" } } } } } }""");
+                Directory dir = newDirectory();
+                IndexReader reader;
+                try (RandomIndexWriter writer = new RandomIndexWriter(random(), dir)) {
+                    for (List<Long> values : children) {
+                        writer.addDocument(
+                            values.stream().map(value -> (IndexableField) new LongField("items.qty", value, Field.Store.NO)).toList()
+                        );
+                    }
+                    writer.forceMerge(1);
+                    reader = writer.getReader();
+                }
+                toClose.add(reader);
+                toClose.add(mapperService);
+                toClose.add(dir);
+                contexts.add(createSearchExecutionContext(mapperService, newSearcher(reader)));
+            }
+            return SearchContextStats.from(contexts).nestedFieldIsSingleValued(new FieldAttribute.FieldName("items.qty"));
+        } finally {
+            IOUtils.close(toClose);
+        }
+    }
+
     private static boolean isQueryable(SearchExecutionContext context, String field, DataType type) {
         return SearchContextStats.isQueryable(context, field, type, false);
     }

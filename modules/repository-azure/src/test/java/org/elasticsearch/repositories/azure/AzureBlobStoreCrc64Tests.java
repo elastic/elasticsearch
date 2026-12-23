@@ -11,7 +11,12 @@ package org.elasticsearch.repositories.azure;
 
 import fixture.azure.AzureHttpHandler;
 import fixture.azure.MockAzureBlobStore;
+import reactor.core.Exceptions;
+import reactor.core.publisher.Mono;
 
+import com.azure.core.http.HttpHeaders;
+import com.azure.core.http.rest.Response;
+import com.azure.core.http.rest.SimpleResponse;
 import com.sun.net.httpserver.Filter;
 import com.sun.net.httpserver.HttpExchange;
 
@@ -40,8 +45,11 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.IntFunction;
 
 import static org.elasticsearch.repositories.blobstore.BlobStoreTestUtil.randomPurpose;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.oneOf;
 
@@ -210,6 +218,32 @@ public class AzureBlobStoreCrc64Tests extends AbstractAzureServerTestCase {
         final PlainActionFuture<OptionalBytesReference> current = new PlainActionFuture<>();
         container.getRegister(randomPurpose(), key, current);
         assertThat(current.actionGet().bytesReference(), equalTo(previous));
+    }
+
+    public void testBodyNotReadInFullIsCounted() {
+        // Azure answered, but our body did not read exactly its length. A stream that ends early fails the request instead, and
+        // AttemptScopedStream stops reads by an abandoned attempt, so we cannot make this happen reliably over the wire. This test calls
+        // the check directly, with an answer that carries the right CRC-64 for the whole body.
+        final AzureBlobStore blobStore = ((AzureBlobContainer) createBlobContainer(between(1, 3))).getBlobStore();
+        final byte[] data = randomBlobBytes();
+        final AzureBlobStore.UploadBody body = AzureBlobStore.markedStreamBody(new ByteArrayInputStream(data), data.length);
+        body.flux().take(1).blockLast(); // only the first buffer is read
+        final HttpHeaders headers = new HttpHeaders().set(
+            AzureHttpHandler.X_MS_CONTENT_CRC64,
+            AzureHttpHandler.contentCrc64(new BytesArray(data))
+        );
+        final Mono<Response<Void>> answer = Mono.just(new SimpleResponse<>(null, RestStatus.CREATED.getStatus(), headers, null));
+
+        final Throwable e = Exceptions.unwrap(
+            expectThrows(RuntimeException.class, () -> blobStore.sendChecked(BLOB_NAME, "upload", body, answer).block())
+        );
+        assertThat(e, instanceOf(IOException.class));
+        assertThat(e.getMessage(), containsString("failed its CRC-64 check"));
+        assertThat(e.getMessage(), containsString("expected " + data.length));
+        final List<Measurement> measurements = failureMeasurements();
+        assertThat(measurements, hasSize(1));
+        assertEquals(1L, measurements.get(0).getLong());
+        assertEquals("read", measurements.get(0).attributes().get(AzureRepositoriesMetrics.CRC64_FAILURE_REASON));
     }
 
     /** Either every attempt is corrupted, or the first is clean but fails, so the client sends the body again, corrupted. */

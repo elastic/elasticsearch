@@ -1095,7 +1095,8 @@ public class AzureBlobStore implements BlobStore {
      * memory carries its CRC-64 in the request, so Azure refuses to store anything else. For every body, Azure must also return the
      * CRC-64 it computed, and it must match ours.
      */
-    private <T extends Response<?>> Mono<T> sendChecked(String blobName, String what, UploadBody body, Mono<T> request) {
+    // package-private for testing
+    <T extends Response<?>> Mono<T> sendChecked(String blobName, String what, UploadBody body, Mono<T> request) {
         final Mono<T> sent = body.crcBeforeSending() == null
             ? request
             // only for this request: the policy adds these headers to every request that uses this context

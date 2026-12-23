@@ -471,7 +471,7 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
         this.executorSelector = executorSelector;
         this.tracer = tracer;
         this.taskManager = taskManager;
-        this.freeContextExecutor = buildFreeContextExecutor(threadPool);
+        this.freeContextExecutor = buildFreeContextExecutor(threadPool, settings);
         this.onlinePrewarmingService = onlinePrewarmingService;
         TimeValue keepAliveInterval = KEEPALIVE_INTERVAL_SETTING.get(settings);
         setKeepAlives(DEFAULT_KEEPALIVE_SETTING.get(settings), MAX_KEEPALIVE_SETTING.get(settings));
@@ -767,15 +767,24 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
     }
 
     /**
-     * Frees reader contexts on the generic pool, one at a time, since freeing may do IO. The {@code free_context} handlers and the
-     * cleanup of cancelled requests share it, so that together they stay within that limit.
+     * Frees reader contexts on the generic pool, at most half as many at once as there are processors, since freeing may do IO. The
+     * {@code free_context} handlers and the cleanup of cancelled requests share it, so that together they stay within that limit.
      */
     public Executor getFreeContextExecutor() {
         return freeContextExecutor;
     }
 
-    private static Executor buildFreeContextExecutor(ThreadPool threadPool) {
-        final ThrottledTaskRunner throttledTaskRunner = new ThrottledTaskRunner("free_context", 1, threadPool.generic());
+    // package-private for testing
+    static int freeContextConcurrency(Settings settings) {
+        return Math.max(1, EsExecutors.allocatedProcessors(settings) / 2);
+    }
+
+    private static Executor buildFreeContextExecutor(ThreadPool threadPool, Settings settings) {
+        final ThrottledTaskRunner throttledTaskRunner = new ThrottledTaskRunner(
+            "free_context",
+            freeContextConcurrency(settings),
+            threadPool.generic()
+        );
         return r -> throttledTaskRunner.enqueueTask(new ActionListener<>() {
             @Override
             public void onResponse(Releasable releasable) {

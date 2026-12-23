@@ -1,4 +1,4 @@
-# This file is auto-generated. See .buildkite/pipelines/periodic-fwc.template.yml
+# Buildkite uploads this through periodic-fwc.yml.sh, which fills in its version and part lists. See .buildkite/scripts/pipelines/render.ts
 steps:
   - label: "{{matrix.FWC_VERSION}} / fwc"
     command: .ci/scripts/run-gradle.sh --continue -Dbwc.checkout.align=true v$$FWC_VERSION#fwcTest -Dtests.bwc.snapshot=false
@@ -10,6 +10,6 @@ steps:
       buildDirectory: /dev/shm/bk
     matrix:
       setup:
-        FWC_VERSION: ["9.5.0", "9.5.1", "9.5.2", "9.5.3", "9.5.4", "9.5.5", "9.5.6", "9.5.7", "9.5.8", "9.5.9"]
+        FWC_VERSION: $FWC_LIST
     env:
       FWC_VERSION: "{{matrix.FWC_VERSION}}"

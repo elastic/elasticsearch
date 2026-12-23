@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, test } from "vitest";
 
-import { generatePipelines } from "./pipeline.ts";
+import { generatePipelines, setTestPartsDir } from "./pipeline.ts";
+import { expandPartPlaceholders } from "../ci-parts/parts.ts";
 import { setBwcVersionsPath, setSnapshotBwcVersionsPath } from "./bwc-versions.ts";
 import { setBranchesJson } from "./later-branches.ts";
 
@@ -8,6 +9,8 @@ describe("generatePipelines", () => {
   beforeEach(() => {
     setBwcVersionsPath(`${import.meta.dirname}/mocks/bwcVersions`);
     setSnapshotBwcVersionsPath(`${import.meta.dirname}/mocks/snapshotBwcVersions`);
+    // check: 3 parts, bwc: 2, bc-upgrade: 4
+    setTestPartsDir(`${import.meta.dirname}/mocks/test-parts`);
 
     setBranchesJson({
       branches: [
@@ -136,7 +139,7 @@ describe("generatePipelines", () => {
     const steps = laterBranchBwcSteps("9.5");
 
     expect(steps?.pipeline.steps?.[0].steps?.[0].matrix).toEqual({
-      setup: { LATER_BRANCH: ["main"], PART: ["1", "2", "3", "4", "5", "6"] },
+      setup: { LATER_BRANCH: ["main"], PART: ["1", "2"] },
     });
   });
 
@@ -144,7 +147,7 @@ describe("generatePipelines", () => {
     const steps = laterBranchBwcSteps("9.4");
 
     expect(steps?.pipeline.steps?.[0].steps?.[0].matrix).toEqual({
-      setup: { LATER_BRANCH: ["9.5", "main"], PART: ["1", "2", "3", "4", "5", "6"] },
+      setup: { LATER_BRANCH: ["9.5", "main"], PART: ["1", "2"] },
     });
   });
 
@@ -171,5 +174,61 @@ describe("generatePipelines", () => {
 
   test("should not include a pipeline when no changed file is in an included region", () => {
     expect(anyIncludedRegionPipeline(["build.gradle"])).toBeUndefined();
+  });
+
+  describe("CI parts", () => {
+    const partsPipelines = () => generatePipelines(`${import.meta.dirname}/mocks/pipelines-parts`, ["build.gradle"]);
+    const partsPipeline = (name: string) => partsPipelines().find((pipeline) => pipeline.name === name);
+
+    test("should expand a part-N template into one pipeline per check part", () => {
+      process.env["GITHUB_PR_LABELS"] = "test-arm";
+
+      const pipelines = partsPipelines();
+      expect(pipelines.map((pipeline) => pipeline.name).filter((name) => /^part-\d/.test(name))).toEqual([
+        "part-1",
+        "part-1-arm",
+        "part-2",
+        "part-2-arm",
+        "part-3",
+        "part-3-arm",
+      ]);
+      expect(partsPipeline("part-2")?.pipeline.steps).toEqual([
+        expect.objectContaining({ label: "part-2", command: ".ci/scripts/run-gradle.sh checkPart2" }),
+      ]);
+      expect(partsPipeline("part-3-arm")?.pipeline.steps).toEqual([
+        expect.objectContaining({ label: "part-3-arm", command: ".ci/scripts/run-gradle.sh checkPart3" }),
+      ]);
+    });
+
+    test("should keep the config of a part-N template in each of its pipelines", () => {
+      expect(partsPipelines().map((pipeline) => pipeline.name)).not.toContain("part-1-arm");
+    });
+
+    test("should trigger one part pipeline by its own name", () => {
+      process.env["GITHUB_PR_TRIGGER_COMMENT"] = "run elasticsearch-ci/part-2";
+
+      expect(partsPipelines().map((pipeline) => pipeline.name)).toEqual(["part-2"]);
+    });
+
+    test("should expand a part task list item among other list items", () => {
+      expect(partsPipeline("mixed-tasks")?.pipeline.steps?.[0].matrix).toEqual({
+        setup: { GRADLE_TASK: ["checkPart1", "checkPart2", "checkPart3", "checkRestCompat"] },
+      });
+    });
+
+    test("should expand part number placeholders of each suite", () => {
+      const steps = partsPipeline("part-matrices")?.pipeline.steps;
+
+      expect(steps?.map((step) => step.matrix)).toEqual([
+        { setup: { BWC_VERSION: ["7.17.14", "8.10.3", "8.11.0"], PART: ["1", "2"] } },
+        { setup: { PART: ["1", "2", "3"] } },
+        { setup: { PART: ["1", "2", "3", "4"] } },
+      ]);
+    });
+
+    test("should reject an unknown part task list", () => {
+      // bwc part tasks need a version, so there is no list of them
+      expect(() => expandPartPlaceholders("tasks:\n  - $BWC_PART_TASKS\n")).toThrow(/BWC_PART_TASKS/);
+    });
   });
 });

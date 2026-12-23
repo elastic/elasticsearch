@@ -5559,6 +5559,12 @@ public class EsqlCapabilities {
         NO_FIELDS_ON_DATA_NODE,
 
         /**
+         * Triple-quoted string literals ({@code """..."""}) may contain raw {@code \r} and {@code \n} characters.
+         * See <a href="https://github.com/elastic/esql-planning/issues/3097">esql-planning#3097</a>.
+         */
+        MULTILINE_TRIPLE_QUOTED_STRINGS,
+
+        /**
          * A scored {@code AND} adds the score of its searches only for the rows where it is true, so a false or null
          * {@code AND} no longer adds a score to a row that an enclosing {@code OR} keeps through its other side.
          */
@@ -5572,11 +5578,17 @@ public class EsqlCapabilities {
         DROP_NO_FIELDS_WITH_OTHER_COLUMNS,
 
         /**
-         * A full-text function over a child of {@code NESTED_ANY} or {@code NESTED_EXPAND} is refused where a shard holds the child
-         * as another type than its column, such as a {@code long} child that a shard holds as a key of a {@code flattened} field.
-         * {@code NESTED_EXPAND} searches a key of a {@code keyword} column, which it refused before. Nodes without this behave
-         * differently, so a mixed cluster must not run tests of the new behavior.
+         * {@code STATS} can aggregate the original column after {@code MV_EXPAND} expands a copy of it.
+         * See https://github.com/elastic/elasticsearch/issues/170921.
          */
+        FIX_STATS_AFTER_MV_EXPAND_POTENTIAL_CYCLE,
+
+        /**
+        * A full-text function over a child of {@code NESTED_ANY} or {@code NESTED_EXPAND} is refused where a shard holds the child
+        * as another type than its column, such as a {@code long} child that a shard holds as a key of a {@code flattened} field.
+        * {@code NESTED_EXPAND} searches a key of a {@code keyword} column, which it refused before. Nodes without this behave
+        * differently, so a mixed cluster must not run tests of the new behavior.
+        */
         NESTED_SEARCHES_CHILD_OF_COLUMN_TYPE(NESTED_EXPAND.isEnabled()),
 
         // Last capability should still have a comma for fewer merge conflicts when adding new ones :)

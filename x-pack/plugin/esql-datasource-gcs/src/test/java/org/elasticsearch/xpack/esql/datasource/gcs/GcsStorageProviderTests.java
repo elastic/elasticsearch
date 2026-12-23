@@ -20,13 +20,20 @@ import org.elasticsearch.common.ValidationException;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.workloadidentity.spi.WorkloadIdentityIssuerClient;
 import org.elasticsearch.workloadidentity.spi.WorkloadIdentityRegistry;
+import org.elasticsearch.xpack.esql.datasources.StorageIterator;
+import org.elasticsearch.xpack.esql.datasources.spi.ExternalUnavailableException;
 import org.elasticsearch.xpack.esql.datasources.spi.FileDataSourceConfiguration.AuthMode;
+import org.elasticsearch.xpack.esql.datasources.spi.InvalidListingContinuationException;
+import org.elasticsearch.xpack.esql.datasources.spi.KeyRangeUnsupportedException;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageChildren;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
+import org.elasticsearch.xpack.esql.datasources.spi.StorageProvider.ListingPage;
 import org.elasticsearch.xpack.esql.datasources.spi.TestConnectionNotSupportedException;
 import org.junit.After;
+import org.mockito.ArgumentCaptor;
 
 import java.io.IOException;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 
@@ -35,6 +42,8 @@ import static org.hamcrest.Matchers.instanceOf;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 /**
@@ -300,6 +309,192 @@ public class GcsStorageProviderTests extends ESTestCase {
         assertNull(provider.listChildren(StoragePath.of("gs://bucket/data"), 2));
     }
 
+    /** Server-side {@code namePrefix} narrows the {@link Storage.BlobListOption#prefix} sent to GCS. */
+    @SuppressWarnings("unchecked")
+    public void testListObjectsWithNamePrefixNarrowsServerSidePrefix() throws IOException {
+        for (boolean recursive : new boolean[] { true, false }) {
+            Blob entry = blob("data/part-000.parquet", 42);
+            Page<Blob> page = mock(Page.class);
+            when(page.getValues()).thenReturn(List.of(entry));
+            when(page.hasNextPage()).thenReturn(false);
+            Storage storage = mock(Storage.class);
+            when(storage.list(eq("bucket"), any(Storage.BlobListOption[].class))).thenReturn(page);
+            GcsStorageProvider provider = new GcsStorageProvider(storage);
+
+            try (StorageIterator it = provider.listObjects(StoragePath.of("gs://bucket/data"), "part-", recursive)) {
+                assertTrue(it.hasNext());
+                assertEquals("gs://bucket/data/part-000.parquet", it.next().path().toString());
+                assertFalse(it.hasNext());
+            }
+
+            ArgumentCaptor<Storage.BlobListOption[]> optionsCaptor = ArgumentCaptor.forClass(Storage.BlobListOption[].class);
+            verify(storage).list(eq("bucket"), optionsCaptor.capture());
+            List<Storage.BlobListOption> captured = Arrays.asList(optionsCaptor.getValue());
+            assertTrue("expected prefix data/part- in " + captured, captured.contains(Storage.BlobListOption.prefix("data/part-")));
+            assertEquals(
+                "currentDirectory() must match !recursive in " + captured,
+                recursive == false,
+                captured.contains(Storage.BlobListOption.currentDirectory())
+            );
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    public void testListObjectsPageUsesPageTokenAndSkipsMarkers() throws IOException {
+        Blob marker = blob("data/sub/", 0);
+        Blob file = blob("data/part-000.parquet", 12);
+        Page<Blob> page = mock(Page.class);
+        when(page.getValues()).thenReturn(List.of(marker, file));
+        when(page.hasNextPage()).thenReturn(true);
+        when(page.getNextPageToken()).thenReturn("tok-next");
+        Storage storage = mock(Storage.class);
+        when(storage.list(eq("bucket"), any(Storage.BlobListOption[].class))).thenReturn(page);
+
+        GcsStorageProvider provider = new GcsStorageProvider(storage);
+        ListingPage result = provider.listObjectsPage(StoragePath.of("gs://bucket/data"), "part-", false, "tok-in");
+
+        assertEquals(List.of("gs://bucket/data/part-000.parquet"), result.entries().stream().map(e -> e.path().toString()).toList());
+        assertEquals("tok-next", result.nextToken());
+
+        ArgumentCaptor<Storage.BlobListOption[]> captor = ArgumentCaptor.forClass(Storage.BlobListOption[].class);
+        verify(storage).list(eq("bucket"), captor.capture());
+        List<Storage.BlobListOption> opts = Arrays.asList(captor.getValue());
+        assertTrue(opts.contains(Storage.BlobListOption.prefix("data/part-")));
+        assertTrue(opts.contains(Storage.BlobListOption.currentDirectory()));
+        assertTrue(opts.contains(Storage.BlobListOption.pageToken("tok-in")));
+    }
+
+    @SuppressWarnings("unchecked")
+    public void testListObjectsRangePageUsesStartOffsetWithoutEndOffsetAndTrimsTwoSided() throws IOException {
+        Blob equalStart = blob("data/k-\uE000", 1);
+        Blob bmp = blob("data/k-\uFFFF", 2);
+        Blob linearB = blob("data/k-\uD800\uDC00", 3);
+        Blob pastEnd = blob("data/k-\uD83D\uDE00", 4);
+        Page<Blob> page = mock(Page.class);
+        when(page.getValues()).thenReturn(List.of(equalStart, bmp, linearB, pastEnd));
+        when(page.hasNextPage()).thenReturn(true);
+        when(page.getNextPageToken()).thenReturn("tok-more");
+        Storage storage = mock(Storage.class);
+        when(storage.list(eq("bucket"), any(Storage.BlobListOption[].class))).thenReturn(page);
+
+        GcsStorageProvider provider = new GcsStorageProvider(storage);
+        assertTrue(provider.supportsKeyRangeListing());
+        ListingPage result = provider.listObjectsRangePage(
+            StoragePath.of("gs://bucket/data"),
+            "k-",
+            true,
+            "data/k-\uE000",
+            "data/k-\uD800\uDC00",
+            7,
+            null
+        );
+
+        assertEquals(
+            List.of("gs://bucket/data/k-\uFFFF", "gs://bucket/data/k-\uD800\uDC00"),
+            result.entries().stream().map(e -> e.path().toString()).toList()
+        );
+        assertNull("nextToken must clear once a key > endInclusive is seen", result.nextToken());
+
+        ArgumentCaptor<Storage.BlobListOption[]> captor = ArgumentCaptor.forClass(Storage.BlobListOption[].class);
+        verify(storage).list(eq("bucket"), captor.capture());
+        List<Storage.BlobListOption> opts = Arrays.asList(captor.getValue());
+        assertTrue(opts.contains(Storage.BlobListOption.prefix("data/k-")));
+        assertTrue(opts.contains(Storage.BlobListOption.startOffset("data/k-\uE000")));
+        assertTrue(opts.contains(Storage.BlobListOption.pageSize(7)));
+        assertFalse(opts.contains(Storage.BlobListOption.currentDirectory()));
+        assertFalse("must never send endOffset: " + opts, opts.stream().anyMatch(o -> o.toString().contains("endOffset")));
+    }
+
+    @SuppressWarnings("unchecked")
+    public void testListObjectsRangePageSendsCurrentDirectoryWhenNonRecursive() throws IOException {
+        Blob item = blob("data/p-2", 5);
+        Page<Blob> page = mock(Page.class);
+        when(page.getValues()).thenReturn(List.of(item));
+        when(page.hasNextPage()).thenReturn(false);
+        Storage storage = mock(Storage.class);
+        when(storage.list(eq("bucket"), any(Storage.BlobListOption[].class))).thenReturn(page);
+
+        GcsStorageProvider provider = new GcsStorageProvider(storage);
+        ListingPage result = provider.listObjectsRangePage(StoragePath.of("gs://bucket/data"), "p-", false, "data/p-1", null, 0, null);
+
+        assertEquals(List.of("gs://bucket/data/p-2"), result.entries().stream().map(e -> e.path().toString()).toList());
+        ArgumentCaptor<Storage.BlobListOption[]> captor = ArgumentCaptor.forClass(Storage.BlobListOption[].class);
+        verify(storage).list(eq("bucket"), captor.capture());
+        List<Storage.BlobListOption> opts = Arrays.asList(captor.getValue());
+        assertTrue(opts.contains(Storage.BlobListOption.currentDirectory()));
+        assertTrue(opts.contains(Storage.BlobListOption.startOffset("data/p-1")));
+    }
+
+    @SuppressWarnings("unchecked")
+    public void testListObjectsRangePageSendsStartOffsetOnContinuationPage() throws IOException {
+        Blob item = blob("data/p-2", 5);
+        Page<Blob> page = mock(Page.class);
+        when(page.getValues()).thenReturn(List.of(item));
+        when(page.hasNextPage()).thenReturn(false);
+        Storage storage = mock(Storage.class);
+        when(storage.list(eq("bucket"), any(Storage.BlobListOption[].class))).thenReturn(page);
+
+        GcsStorageProvider provider = new GcsStorageProvider(storage);
+        ListingPage result = provider.listObjectsRangePage(StoragePath.of("gs://bucket/data"), "p-", true, "data/p-1", null, 0, "tok-2");
+
+        assertEquals(List.of("gs://bucket/data/p-2"), result.entries().stream().map(e -> e.path().toString()).toList());
+        assertNull(result.nextToken());
+
+        ArgumentCaptor<Storage.BlobListOption[]> captor = ArgumentCaptor.forClass(Storage.BlobListOption[].class);
+        verify(storage).list(eq("bucket"), captor.capture());
+        List<Storage.BlobListOption> opts = Arrays.asList(captor.getValue());
+        assertTrue(opts.contains(Storage.BlobListOption.startOffset("data/p-1")));
+        assertTrue(opts.contains(Storage.BlobListOption.pageToken("tok-2")));
+        assertFalse(opts.stream().anyMatch(o -> o.toString().contains("pageSize")));
+    }
+
+    @SuppressWarnings("unchecked")
+    public void testListObjectsRangePageThrowsWhenStartOffsetIgnored() {
+        Blob before = blob("data/p-0", 1);
+        Page<Blob> page = mock(Page.class);
+        when(page.getValues()).thenReturn(List.of(before));
+        when(page.hasNextPage()).thenReturn(false);
+        Storage storage = mock(Storage.class);
+        when(storage.list(eq("bucket"), any(Storage.BlobListOption[].class))).thenReturn(page);
+
+        GcsStorageProvider provider = new GcsStorageProvider(storage);
+        expectThrows(
+            KeyRangeUnsupportedException.class,
+            () -> provider.listObjectsRangePage(StoragePath.of("gs://bucket/data"), "p-", true, "data/p-1", null, 10, null)
+        );
+    }
+
+    public void testListObjectsRangePageReturnsEmptyWithoutListForEmptyOrReversedBounds() throws IOException {
+        Storage storage = mock(Storage.class);
+        GcsStorageProvider provider = new GcsStorageProvider(storage);
+
+        ListingPage equalBounds = provider.listObjectsRangePage(
+            StoragePath.of("gs://bucket/data"),
+            "p-",
+            true,
+            "data/p-1",
+            "data/p-1",
+            10,
+            null
+        );
+        assertEquals(List.of(), equalBounds.entries());
+        assertNull(equalBounds.nextToken());
+
+        ListingPage reversedBounds = provider.listObjectsRangePage(
+            StoragePath.of("gs://bucket/data"),
+            "p-",
+            true,
+            "data/p-2",
+            "data/p-1",
+            10,
+            "tok-ignored"
+        );
+        assertEquals(List.of(), reversedBounds.entries());
+        assertNull(reversedBounds.nextToken());
+
+        verifyNoInteractions(storage);
+    }
+
     public void testTestConnectionAnonymousIsUntestable() {
         GcsConfiguration config = GcsConfiguration.fromFields(null, null, null, null, "anonymous");
         GcsStorageProvider provider = new GcsStorageProvider(config, null);
@@ -316,6 +511,66 @@ public class GcsStorageProviderTests extends ESTestCase {
         TestConnectionNotSupportedException ex = expectThrows(TestConnectionNotSupportedException.class, provider::testConnection);
         assertThat(ex.getMessage(), containsString("403"));
         assertThat(ex.userReason(), containsString("dataset"));
+    }
+
+    public void testPagedListingErrorTranslation() {
+        StoragePath dir = StoragePath.of("gs://bucket/data");
+
+        // 503 and 429 translate to ExternalUnavailableException on both page and range calls.
+        Storage storage503 = mock(Storage.class);
+        when(storage503.list(eq("bucket"), any(Storage.BlobListOption[].class))).thenThrow(new StorageException(503, "Unavailable"));
+        GcsStorageProvider provider503 = new GcsStorageProvider(storage503);
+        ExternalUnavailableException ex503 = expectThrows(
+            ExternalUnavailableException.class,
+            () -> provider503.listObjectsPage(dir, "", true, null)
+        );
+        assertTrue(ex503.throttling());
+        expectThrows(ExternalUnavailableException.class, () -> provider503.listObjectsRangePage(dir, "", true, "data/a", null, 10, null));
+
+        Storage storage429 = mock(Storage.class);
+        when(storage429.list(eq("bucket"), any(Storage.BlobListOption[].class))).thenThrow(new StorageException(429, "Rate limited"));
+        GcsStorageProvider provider429 = new GcsStorageProvider(storage429);
+        ExternalUnavailableException ex429 = expectThrows(
+            ExternalUnavailableException.class,
+            () -> provider429.listObjectsPage(dir, "", true, "tok")
+        );
+        assertTrue(ex429.throttling());
+
+        // 500 is retryable but not throttling.
+        Storage storage500 = mock(Storage.class);
+        when(storage500.list(eq("bucket"), any(Storage.BlobListOption[].class))).thenThrow(new StorageException(500, "Internal error"));
+        GcsStorageProvider provider500 = new GcsStorageProvider(storage500);
+        ExternalUnavailableException ex500 = expectThrows(
+            ExternalUnavailableException.class,
+            () -> provider500.listObjectsPage(dir, "", true, null)
+        );
+        assertFalse(ex500.throttling());
+
+        // 400 with continuation token translates to InvalidListingContinuationException (never KeyRangeUnsupportedException).
+        Storage storage400Tok = mock(Storage.class);
+        when(storage400Tok.list(eq("bucket"), any(Storage.BlobListOption[].class))).thenThrow(new StorageException(400, "Bad token"));
+        GcsStorageProvider provider400Tok = new GcsStorageProvider(storage400Tok);
+        expectThrows(InvalidListingContinuationException.class, () -> provider400Tok.listObjectsPage(dir, "", true, "expired-tok"));
+        expectThrows(
+            InvalidListingContinuationException.class,
+            () -> provider400Tok.listObjectsRangePage(dir, "", true, "data/a", null, 10, "expired-tok")
+        );
+
+        // 400 / 501 without token on range calls translate to KeyRangeUnsupportedException.
+        Storage storage400NoTok = mock(Storage.class);
+        when(storage400NoTok.list(eq("bucket"), any(Storage.BlobListOption[].class))).thenThrow(new StorageException(400, "Bad param"));
+        GcsStorageProvider provider400NoTok = new GcsStorageProvider(storage400NoTok);
+        expectThrows(
+            KeyRangeUnsupportedException.class,
+            () -> provider400NoTok.listObjectsRangePage(dir, "", true, "data/a", null, 10, null)
+        );
+
+        // 403 carries the storage.objects.list permission hint.
+        Storage storage403 = mock(Storage.class);
+        when(storage403.list(eq("bucket"), any(Storage.BlobListOption[].class))).thenThrow(new StorageException(403, "Forbidden"));
+        GcsStorageProvider provider403 = new GcsStorageProvider(storage403);
+        IOException ex403 = expectThrows(IOException.class, () -> provider403.listObjectsPage(dir, "", true, null));
+        assertThat(ex403.getMessage(), containsString("storage.objects.list permission"));
     }
 
 }

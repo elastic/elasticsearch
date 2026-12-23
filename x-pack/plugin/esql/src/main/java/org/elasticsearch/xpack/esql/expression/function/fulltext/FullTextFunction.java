@@ -448,15 +448,12 @@ public abstract class FullTextFunction extends Function
     }
 
     private static void checkScoreFunction(LogicalPlan plan, Failures failures, Score scoreFunction) {
-        boolean searchesAnIndex = scoreFunction.anyMatch(e -> e instanceof FullTextFunction ftf && ftf.isRuntimeSearch() == false);
         checkCommandsBeforeExpression(
             plan,
             plan,
             scoreFunction.canonical(),
             Score.class,
-            lp -> (lp instanceof Limit == false)
-                && (lp instanceof Aggregate == false)
-                && (searchesAnIndex == false || lp instanceof EqlRelation == false),
+            lp -> (lp instanceof Limit == false) && (lp instanceof Aggregate == false),
             m -> "[" + m.functionName() + "] function",
             failures
         );
@@ -1129,6 +1126,20 @@ public abstract class FullTextFunction extends Function
                 // the filters left in the aggregate functions are the ones the aggregation evaluates
                 checkFullTextFunctionsInAggFilters(agg, failures, false);
             }
+            // Checked here and not on the analyzed plan, where a renamed column hides the field the optimizer then searches.
+            if (isRuntimeSearch() == false
+                && isInScoreInCurrentNode(logicalPlan, this)
+                && IndependentSubqueryJoin.anyMatchInMainScope(logicalPlan, p -> p instanceof EqlRelation)) {
+                failures.add(
+                    fail(
+                        this,
+                        "[{}] {} inside [SCORE] cannot be used after EQL{}",
+                        functionName(),
+                        functionType(),
+                        supportsRuntimeSearch() ? " when it targets an indexed field" : ""
+                    )
+                );
+            }
             if (logicalPlan instanceof Filter f) {
                 checkFullTextFunctionsInFilter(f, failures, true);
                 // After optimization, if a coordinator-executed join still sits anywhere beneath this filter
@@ -1184,6 +1195,10 @@ public abstract class FullTextFunction extends Function
      */
     private static boolean isInCurrentNode(LogicalPlan plan, FullTextFunction function) {
         return plan.expressions().stream().anyMatch(e -> e.anyMatch(c -> c == function));
+    }
+
+    private static boolean isInScoreInCurrentNode(LogicalPlan plan, FullTextFunction function) {
+        return plan.expressions().stream().anyMatch(e -> e.anyMatch(s -> s instanceof Score score && score.anyMatch(c -> c == function)));
     }
 
     /**

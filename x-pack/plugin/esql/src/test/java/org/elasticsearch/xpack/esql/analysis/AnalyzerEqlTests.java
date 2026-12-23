@@ -581,27 +581,14 @@ public class AnalyzerEqlTests extends ESTestCase {
         }
     }
 
-    public void testFullTextFunctionOnAnEqlColumnFailsInScoreAndAggregateFilter() {
+    public void testFullTextFunctionOnAnEqlColumnFailsInAnAggregateFilter() {
         assumeTrue("requires EQL command support", EsqlCapabilities.Cap.EQL_COMMAND.isEnabled());
 
-        analyzer().addIndex(INDEX, "mapping-eql_test.json")
-            .error(
-                "EQL eql_test \"process where true\" | EVAL s = SCORE(MATCH(name, \"cmd\"))",
-                containsString("[SCORE] function cannot be used after EQL")
-            );
         analyzer().addIndex(INDEX, "mapping-eql_test.json")
             .error(
                 "EQL eql_test \"process where true\" | STATS c = COUNT(*) WHERE MATCH(name, \"cmd\")",
                 containsString("[MATCH] function cannot be used after EQL when it targets an indexed field")
             );
-    }
-
-    public void testScoreOfARuntimeSearchAfterEqlIsAllowed() {
-        assumeTrue("requires EQL command support", EsqlCapabilities.Cap.EQL_COMMAND.isEnabled());
-
-        analyze(
-            "EQL eql_test \"process where true\" | EVAL n = TO_TEXT(name) | WHERE MATCH(n, \"cmd\") | EVAL s = SCORE(MATCH(n, \"cmd\"))"
-        );
     }
 
     public void testLoadAllNamesTheEqlCommand() {

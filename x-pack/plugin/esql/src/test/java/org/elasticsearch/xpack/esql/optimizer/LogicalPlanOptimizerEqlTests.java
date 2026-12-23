@@ -13,6 +13,7 @@ import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.analysis.Analyzer;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
+import org.elasticsearch.xpack.esql.expression.function.fulltext.Match;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.PushLimitIntoEqlRelation;
 import org.elasticsearch.xpack.esql.plan.logical.EqlRelation;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
@@ -176,19 +177,101 @@ public class LogicalPlanOptimizerEqlTests extends ESTestCase {
     }
 
     public void testMatchPushedIntoTheEqlBranchOfAUnionFails() {
-        assumeTrue("requires EQL command support", EsqlCapabilities.Cap.EQL_COMMAND.isEnabled());
-        VerificationException e = expectThrows(
-            VerificationException.class,
-            () -> optimizer().addIndex("eql_test", "mapping-eql_test.json")
-                .coordinatorPlan("FROM eql_test, (EQL eql_test \"process where true\") | WHERE MATCH(name, \"cmd\")")
+        assertOptimizationFails(
+            "FROM eql_test, (EQL eql_test \"process where true\") | WHERE MATCH(name, \"cmd\")",
+            "[MATCH] function cannot be used after EQL eql_test \"process where true\""
         );
-        assertThat(e.getMessage(), containsString("[MATCH] function cannot be used after EQL eql_test \"process where true\""));
+    }
+
+    public void testScoreOfAMatchOnAnEqlColumnFails() {
+        assertOptimizationFails(
+            "EQL eql_test \"process where true\" | EVAL s = SCORE(MATCH(name, \"cmd\"))",
+            "[MATCH] function inside [SCORE] cannot be used after EQL when it targets an indexed field"
+        );
+    }
+
+    public void testScoreOfAMatchOnARenamedEqlColumnFails() {
+        assertOptimizationFails(
+            "EQL eql_test \"process where true\" | RENAME name AS n | EVAL s = SCORE(MATCH(n, \"cmd\"))",
+            "[MATCH] function inside [SCORE] cannot be used after EQL when it targets an indexed field"
+        );
+    }
+
+    public void testScoreOfAMatchOnACopiedEqlColumnFails() {
+        assertOptimizationFails(
+            "EQL eql_test \"process where true\" | EVAL n = name | EVAL s = SCORE(MATCH(n, \"cmd\")) | KEEP s",
+            "[MATCH] function inside [SCORE] cannot be used after EQL when it targets an indexed field"
+        );
+    }
+
+    public void testScoreOfAQueryStringAfterEqlFails() {
+        assertOptimizationFails(
+            "EQL eql_test \"process where true\" | EVAL s = SCORE(QSTR(\"name:cmd\"))",
+            "[QSTR] function inside [SCORE] cannot be used after EQL"
+        );
+    }
+
+    public void testScoreInAForkBranchAfterEqlFails() {
+        assertOptimizationFails(
+            "EQL eql_test \"process where true\" | FORK (EVAL s = SCORE(MATCH(name, \"cmd\"))) (KEEP pid)",
+            "[MATCH] function inside [SCORE] cannot be used after EQL when it targets an indexed field"
+        );
+    }
+
+    public void testMatchOnARenamedEqlColumnFails() {
+        assertOptimizationFails(
+            "EQL eql_test \"process where true\" | RENAME name AS n | WHERE MATCH(n, \"cmd\")",
+            "[MATCH] function cannot be used after EQL when it targets an indexed field"
+        );
+    }
+
+    public void testScoreOfARuntimeSearchAfterEqlIsAllowed() {
+        assertThat(
+            runtimeSearches(
+                "EQL eql_test \"process where true\" | EVAL n = TO_TEXT(name) | WHERE MATCH(n, \"cmd\") | EVAL s = SCORE(MATCH(n, \"cmd\"))"
+            ),
+            contains(true, true)
+        );
+    }
+
+    public void testScoreOfACopiedEqlColumnWithoutAProjectionIsARuntimeSearch() {
+        assertThat(
+            runtimeSearches("EQL eql_test \"process where true\" | EVAL n = name | EVAL s = SCORE(MATCH(n, \"cmd\"))"),
+            contains(true)
+        );
     }
 
     public void testMatchOnTheOuterIndexBesideAnEqlInSubqueryIsAllowed() {
+        assertThat(
+            runtimeSearches("FROM eql_test | WHERE pid IN (EQL eql_test \"process where true\" | KEEP pid) AND MATCH(name, \"cmd\")"),
+            contains(false)
+        );
+    }
+
+    public void testScoreOnTheOuterIndexBesideAnEqlInSubqueryIsAllowed() {
+        assertThat(
+            runtimeSearches(
+                "FROM eql_test | WHERE pid IN (EQL eql_test \"process where true\" | KEEP pid) | EVAL s = SCORE(MATCH(name, \"cmd\"))"
+            ),
+            contains(false)
+        );
+    }
+
+    private static List<Boolean> runtimeSearches(String query) {
         assumeTrue("requires EQL command support", EsqlCapabilities.Cap.EQL_COMMAND.isEnabled());
-        optimizer().addIndex("eql_test", "mapping-eql_test.json")
-            .coordinatorPlan("FROM eql_test | WHERE pid IN (EQL eql_test \"process where true\" | KEEP pid) AND MATCH(name, \"cmd\")");
+        LogicalPlan optimized = optimizer().addIndex("eql_test", "mapping-eql_test.json").coordinatorPlan(query);
+        List<Boolean> runtime = new ArrayList<>();
+        optimized.forEachExpressionDown(Match.class, match -> runtime.add(match.isRuntimeSearch()));
+        return runtime;
+    }
+
+    private static void assertOptimizationFails(String query, String error) {
+        assumeTrue("requires EQL command support", EsqlCapabilities.Cap.EQL_COMMAND.isEnabled());
+        VerificationException e = expectThrows(
+            VerificationException.class,
+            () -> optimizer().addIndex("eql_test", "mapping-eql_test.json").coordinatorPlan(query)
+        );
+        assertThat(e.getMessage(), containsString(error));
     }
 
     private static List<EqlRelation> relations(String query) {

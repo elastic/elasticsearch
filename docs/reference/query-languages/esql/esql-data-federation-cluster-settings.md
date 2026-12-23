@@ -360,6 +360,14 @@ $$$esql-external-cache-disk-data-admission$$$
     - **Default:** `second_touch`
     - **Valid values:** `second_touch` (admits a range after a second access via a rotating 256 KiB Bloom doorkeeper), `always` (case-insensitive)
 
+$$$esql-external-cache-disk-block-size$$$
+
+`esql.external.cache.disk.block_size` {applies_to}`stack: preview 9.7+`
+:   ([Static](docs-content://deploy-manage/stack-settings.md#static-cluster-setting)) Fixed block size for aligned data caching in the node-local disk byte cache. Requires a node restart. Only whole-file views use block alignment; sub-file range views and full misses smaller than half a block fall back to exact range keys.
+
+    - **Default:** `2mb`
+    - **Valid values:** `1mb`, `2mb`, `4mb` (powers of two)
+
 :::{note}
 :applies_to: stack: preview 9.6+
 The `esql.source.cache.*` keys are accepted as deprecated fallbacks and emit a deprecation warning. You can set them in `elasticsearch.yml`, but you can't update them through the cluster settings API. Use the `esql.external.cache.*` keys for new configuration.

@@ -416,7 +416,9 @@ public final class ExternalSourceCacheSettings {
 
     /**
      * Fixed block size for aligned {@link DiskSlabByteCache.Kind#DATA} caching. Must be a power of
-     * two in {@code [1mb, 4mb]} (default {@code 2mb}).
+     * two ({@code 1mb}, {@code 2mb}, or {@code 4mb}; default {@code 2mb}). Only whole-file views
+     * use block alignment; sub-file range views and full misses smaller than half a block fall
+     * back to exact {@link DiskSlabByteCache.RangeKey} entries.
      */
     public static final Setting<ByteSizeValue> DISK_CACHE_BLOCK_SIZE = new Setting<>(
         "esql.external.cache.disk.block_size",

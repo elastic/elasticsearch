@@ -62,7 +62,7 @@ DECISION <name> = <question> [, <name> = <question>, ...]
 you can filter, sort, or aggregate on the answers like any other column:
 
 ```esql
-| DECISION urgent = PREDICATE("Is this urgent?") ON subject WITH { "inference_id": "my-endpoint" }
+| DECISION urgent = PREDICATE("Is this urgent?") ON subject WITH { "inference_id": ".jina-decision-v1_decision" }
 | WHERE urgent > 0.9
 ```
 
@@ -81,11 +81,14 @@ get `null` answers, and the query returns a warning.
 
 ### Inference endpoints
 
-`DECISION` needs an inference endpoint with the `decision` task type, such as
-a decision endpoint on the
-[Elastic Inference Service (EIS)](docs-content://explore-analyze/elastic-inference/eis.md).
-`DECISION` sends the questions with each request, so the endpoint doesn't need
-stored questions.
+`DECISION` needs an inference endpoint with the `decision` task type. On the
+[Elastic Inference Service (EIS)](docs-content://explore-analyze/elastic-inference/eis.md#decision-on-eis),
+the preconfigured `.jina-decision-v1_decision` endpoint answers text questions.
+You can also create your own decision endpoint. `DECISION` sends the questions
+with each request, so the endpoint doesn't need stored questions.
+
+On hosted and self-managed deployments, calling an inference endpoint requires
+an [Enterprise subscription](https://www.elastic.co/subscriptions).
 
 In a [cross-cluster query](/reference/query-languages/esql/esql-cross-clusters.md#ccq-inference-endpoints),
 `DECISION` runs on the cluster that receives the query. The inference endpoint

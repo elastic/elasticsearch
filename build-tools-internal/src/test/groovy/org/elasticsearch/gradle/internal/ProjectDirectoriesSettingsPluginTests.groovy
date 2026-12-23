@@ -34,6 +34,12 @@ class ProjectDirectoriesSettingsPluginTests extends AbstractProjectBuilderPlugin
         dirs == [":": rootDir, ":modules": new File(rootDir, "modules"), ":modules:a": new File(rootDir, "modules/a")]
     }
 
+    def "buildDirs maps conventional build directories to project paths"() {
+        expect:
+        ProjectDirectoriesService.buildDirs([":": new File("/r"), ":a": new File("/r/a")]) ==
+            [(new File("/r/build")): ":", (new File("/r/a/build")): ":a"]
+    }
+
     def "parentPath resolves the parent project path"() {
         expect:
         ProjectDirectoriesService.parentPath(path) == parent

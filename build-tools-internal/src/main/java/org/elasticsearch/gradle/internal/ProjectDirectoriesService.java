@@ -16,12 +16,14 @@ import org.gradle.api.services.BuildServiceParameters;
 
 import java.io.File;
 import java.util.Collection;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
 
 /**
- * Shared build service holding a snapshot of every project's path and directory.
+ * Shared build service holding a snapshot of project metadata (path, project directory and conventional build
+ * directory) for every project.
  *
  * <p>Aggregator projects (distribution, docs, the root project) need to know which projects exist, for example
  * "all children of {@code :modules}", without walking live {@link Project} instances, which isolated projects
@@ -29,7 +31,7 @@ import java.util.TreeMap;
  * so aggregators can derive dependency declarations and file inputs from paths alone.
  *
  * <p>Builds that do not apply {@code elasticsearch.project-directories} (for example serverless TestKit builds)
- * must not call {@link #of(Project)}.
+ * must not call {@link #of(Project)}; optional consumers should look the service up by {@link #NAME} instead.
  */
 public abstract class ProjectDirectoriesService implements BuildService<ProjectDirectoriesService.Params> {
 
@@ -54,6 +56,20 @@ public abstract class ProjectDirectoriesService implements BuildService<ProjectD
     /** All project paths including the root path {@code :}, sorted. */
     public List<String> getProjectPaths() {
         return List.copyOf(projectDirs.keySet());
+    }
+
+    /**
+     * Conventional {@code <projectDir>/build} directories keyed to project paths. Relocated build directories are not
+     * known at settings time, so this only serves label lookups, e.g. naming the owner of a file under a build directory.
+     */
+    public Map<File, String> getProjectBuildDirs() {
+        return buildDirs(projectDirs);
+    }
+
+    static Map<File, String> buildDirs(Map<String, File> projectDirs) {
+        Map<File, String> buildDirs = new LinkedHashMap<>();
+        projectDirs.forEach((path, dir) -> buildDirs.put(new File(dir, "build"), path));
+        return buildDirs;
     }
 
     /** The project directory of the project with the given path. */

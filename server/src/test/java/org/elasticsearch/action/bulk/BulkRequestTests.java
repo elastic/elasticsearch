@@ -24,7 +24,7 @@ import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.script.Script;
 import org.elasticsearch.sourcebatch.SourceBatch;
-import org.elasticsearch.sourcebatch.SourceRow;
+import org.elasticsearch.sourcebatch.SourceRowCursor;
 import org.elasticsearch.sourcebatch.SourceSchema;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xcontent.XContentBuilder;
@@ -601,7 +601,7 @@ public class BulkRequestTests extends ESTestCase {
         }
 
         @Override
-        public SourceRow row(int docIndex) {
+        public SourceRowCursor rowCursor() {
             throw new UnsupportedOperationException();
         }
 

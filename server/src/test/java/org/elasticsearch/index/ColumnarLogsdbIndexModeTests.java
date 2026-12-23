@@ -17,8 +17,10 @@ import org.elasticsearch.index.mapper.MapperService;
 import org.elasticsearch.index.mapper.SourceFieldMapper;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.TransportVersionUtils;
+import org.elasticsearch.test.index.IndexVersionUtils;
 
 import java.io.IOException;
+import java.util.List;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
@@ -214,15 +216,94 @@ public class ColumnarLogsdbIndexModeTests extends ESTestCase {
         assertFalse(FieldMapper.IGNORE_MALFORMED_SETTING.get(settings));
     }
 
-    public void testIgnoreDynamicBeyondLimitDefaultsToTrue() {
+    public void testIgnoreDynamicBeyondLimitDefaultsToFalse() {
         Settings settings = IndexSettingsTests.newIndexMeta("test", buildSettings()).getSettings();
+        assertFalse(MapperService.INDEX_MAPPING_IGNORE_DYNAMIC_BEYOND_LIMIT_SETTING.get(settings));
+    }
+
+    public void testIgnoreDynamicBeyondLimitDefaultsToTrueOnOldVersion() {
+        Settings settings = IndexSettingsTests.newIndexMeta(
+            "test",
+            buildSettings(),
+            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_IGNORES_DYNAMIC_BEYOND_LIMIT)
+        ).getSettings();
         assertTrue(MapperService.INDEX_MAPPING_IGNORE_DYNAMIC_BEYOND_LIMIT_SETTING.get(settings));
     }
 
-    public void testIgnoreDynamicBeyondLimitDefaultsToFalseOnOldVersion() {
+    public void testIgnoreDynamicBeyondLimitDefaultsToFalseOnOlderVersion() {
         Settings settings = IndexSettingsTests.newIndexMeta("test", buildSettings(), IndexVersions.ENABLE_IGNORE_ABOVE_LOGSDB)
             .getSettings();
         assertFalse(MapperService.INDEX_MAPPING_IGNORE_DYNAMIC_BEYOND_LIMIT_SETTING.get(settings));
+    }
+
+    public void testExplicitIgnoreDynamicBeyondLimitIsIgnored() {
+        Settings settings = Settings.builder()
+            .put(buildSettings())
+            .put(MapperService.INDEX_MAPPING_IGNORE_DYNAMIC_BEYOND_LIMIT_SETTING.getKey(), true)
+            .build();
+        IndexSettings indexSettings = new IndexSettings(IndexSettingsTests.newIndexMeta("test", settings), Settings.EMPTY);
+        assertFalse(indexSettings.isIgnoreDynamicFieldsBeyondLimit());
+    }
+
+    public void testExplicitIgnoreDynamicBeyondLimitHonoredOnOldVersion() {
+        Settings settings = Settings.builder()
+            .put(buildSettings())
+            .put(MapperService.INDEX_MAPPING_IGNORE_DYNAMIC_BEYOND_LIMIT_SETTING.getKey(), true)
+            .build();
+        IndexVersion oldVersion = IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_IGNORES_DYNAMIC_BEYOND_LIMIT);
+        IndexSettings indexSettings = new IndexSettings(IndexSettingsTests.newIndexMeta("test", settings, oldVersion), Settings.EMPTY);
+        assertTrue(indexSettings.isIgnoreDynamicFieldsBeyondLimit());
+    }
+
+    public void testIgnoreDynamicBeyondLimitUpdateToTrueIsRejected() {
+        for (IndexMode mode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
+            Settings base = Settings.builder().put(IndexSettings.MODE.getKey(), mode.getName()).build();
+            IndexSettings indexSettings = new IndexSettings(IndexSettingsTests.newIndexMeta("test", base), Settings.EMPTY);
+            IllegalArgumentException e = expectThrows(
+                IllegalArgumentException.class,
+                () -> indexSettings.updateIndexMetadata(IndexSettingsTests.newIndexMeta("test", withIgnoreDynamicBeyondLimit(base, true)))
+            );
+            assertThat(e.getCause().getMessage(), containsString("can't be set to [true] on a columnar index"));
+            assertFalse(indexSettings.isIgnoreDynamicFieldsBeyondLimit());
+        }
+    }
+
+    public void testIgnoreDynamicBeyondLimitUpdateToFalseIsAccepted() {
+        Settings base = Settings.builder()
+            .put(buildSettings())
+            .put(MapperService.INDEX_MAPPING_IGNORE_DYNAMIC_BEYOND_LIMIT_SETTING.getKey(), true)
+            .build();
+        IndexVersion oldVersion = IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_IGNORES_DYNAMIC_BEYOND_LIMIT);
+        IndexSettings indexSettings = new IndexSettings(IndexSettingsTests.newIndexMeta("test", base, oldVersion), Settings.EMPTY);
+        assertTrue(indexSettings.isIgnoreDynamicFieldsBeyondLimit());
+        indexSettings.updateIndexMetadata(
+            IndexSettingsTests.newIndexMeta("test", withIgnoreDynamicBeyondLimit(buildSettings(), false), oldVersion)
+        );
+        assertFalse(indexSettings.isIgnoreDynamicFieldsBeyondLimit());
+    }
+
+    public void testIgnoreDynamicBeyondLimitUpdateToTrueIsAcceptedOnOldVersion() {
+        IndexVersion oldVersion = IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_IGNORES_DYNAMIC_BEYOND_LIMIT);
+        IndexSettings indexSettings = new IndexSettings(
+            IndexSettingsTests.newIndexMeta("test", buildSettings(), oldVersion),
+            Settings.EMPTY
+        );
+        indexSettings.updateIndexMetadata(
+            IndexSettingsTests.newIndexMeta("test", withIgnoreDynamicBeyondLimit(buildSettings(), true), oldVersion)
+        );
+        assertTrue(indexSettings.isIgnoreDynamicFieldsBeyondLimit());
+    }
+
+    public void testIgnoreDynamicBeyondLimitUpdateToTrueIsAcceptedOutsideStrictColumnarModes() {
+        Settings base = Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.LOGSDB.getName()).build();
+        IndexSettings indexSettings = new IndexSettings(IndexSettingsTests.newIndexMeta("test", base), Settings.EMPTY);
+        indexSettings.updateIndexMetadata(IndexSettingsTests.newIndexMeta("test", withIgnoreDynamicBeyondLimit(base, false)));
+        indexSettings.updateIndexMetadata(IndexSettingsTests.newIndexMeta("test", withIgnoreDynamicBeyondLimit(base, true)));
+        assertTrue(indexSettings.isIgnoreDynamicFieldsBeyondLimit());
+    }
+
+    private static Settings withIgnoreDynamicBeyondLimit(Settings base, boolean value) {
+        return Settings.builder().put(base).put(MapperService.INDEX_MAPPING_IGNORE_DYNAMIC_BEYOND_LIMIT_SETTING.getKey(), value).build();
     }
 
     public void testIndexDisabledByDefault() {

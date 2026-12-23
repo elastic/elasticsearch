@@ -605,6 +605,19 @@ public class LogicalPlanOptimizerSubqueryJoinGoldenTests extends GoldenTestCase 
     }
 
     /**
+     * The search on the converted subquery column stays above the join and adds to the main query's {@code _score} there, so the
+     * {@code _score} filter stays above the join with it to see that score.
+     */
+    public void testScoreFilterStaysAboveJoinWithSearchOnSubqueryColumn() {
+        runGoldenTest("""
+            FROM employees METADATA _score
+            | EVAL language_code = languages
+            | LEFT OUTER JOIN (FROM languages) ON language_code
+            | WHERE MATCH(TO_TEXT(language_name), "French") AND _score > 0
+            """, STAGES);
+    }
+
+    /**
      * A column that {@code FILLNULL} fills holds computed values, which are searched row by row as well.
      */
     public void testFullTextFunctionOnFilledSubqueryColumn() {

@@ -16,7 +16,6 @@ import org.elasticsearch.xpack.encryption.spi.EncryptionService;
 import org.elasticsearch.xpack.esql.datasources.DataSourceCapabilities;
 import org.elasticsearch.xpack.esql.datasources.DataSourceCredentials;
 import org.elasticsearch.xpack.esql.datasources.DataSourceModule;
-import org.elasticsearch.xpack.esql.datasources.TestConnectionResult;
 import org.elasticsearch.xpack.esql.datasources.spi.Configured;
 import org.elasticsearch.xpack.esql.datasources.spi.Connector;
 import org.elasticsearch.xpack.esql.datasources.spi.ConnectorFactory;
@@ -34,7 +33,6 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 
-import static org.hamcrest.Matchers.instanceOf;
 import static org.mockito.Mockito.mock;
 
 /**
@@ -264,8 +262,7 @@ public class TestDataSourceConnectionTests extends ESTestCase {
         };
 
         try (DataSourceModule module = buildModule(plugin)) {
-            TestConnectionResult result = module.testConnection("flight", Map.of());
-            assertThat(result, instanceOf(TestConnectionResult.Success.class));
+            module.testConnection("flight", Map.of());
         }
 
         assertTrue("connector must have been opened", opened.get());
@@ -309,21 +306,18 @@ public class TestDataSourceConnectionTests extends ESTestCase {
         };
 
         try (DataSourceModule module = buildModule(plugin)) {
-            TestConnectionResult result = module.testConnection("flight", Map.of());
-            assertThat(result, instanceOf(TestConnectionResult.Failure.class));
-            assertEquals("auth failure", ((TestConnectionResult.Failure) result).error());
+            RuntimeException e = expectThrows(RuntimeException.class, () -> module.testConnection("flight", Map.of()));
+            assertEquals("auth failure", e.getMessage());
         } catch (IOException e) {
             fail("unexpected IOException from module close: " + e.getMessage());
         }
     }
 
-    public void testModuleTestConnectionReturnsUntestableForFormatType() {
+    public void testModuleTestConnectionSucceedsForFormatType() {
         // The "file" type is always registered by DataSourceModule via the built-in FileSourceFactory
-        // (a non-connector ExternalSourceFactory). It has no probe, so testConnection returns UNTESTABLE —
-        // the type is valid, it simply cannot be probed.
+        // (a non-connector ExternalSourceFactory). It has no probe, so testConnection succeeds without doing anything.
         try (DataSourceModule module = buildModule(new DataSourcePlugin() {})) {
-            TestConnectionResult result = module.testConnection("file", Map.of());
-            assertThat(result, instanceOf(TestConnectionResult.Untestable.class));
+            module.testConnection("file", Map.of());
         } catch (IOException e) {
             fail("unexpected IOException from module close: " + e.getMessage());
         }
@@ -363,8 +357,7 @@ public class TestDataSourceConnectionTests extends ESTestCase {
         };
 
         try (DataSourceModule module = buildModule(plugin)) {
-            TestConnectionResult result = module.testConnection("test-storage", Map.of());
-            assertThat(result, instanceOf(TestConnectionResult.Success.class));
+            module.testConnection("test-storage", Map.of());
         }
 
         assertTrue("factory testConnection must have been invoked", probed.get());
@@ -396,8 +389,7 @@ public class TestDataSourceConnectionTests extends ESTestCase {
         };
 
         try (DataSourceModule module = buildModule(plugin)) {
-            TestConnectionResult result = module.testConnection("logical", Map.of());
-            assertThat(result, instanceOf(TestConnectionResult.Success.class));
+            module.testConnection("logical", Map.of());
         }
 
         assertTrue("factory testConnection must have been invoked via type-to-scheme mapping", probed.get());

@@ -12,6 +12,7 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
+import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.datasources.StorageRetryCancellation;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectBufferFactory;
@@ -1172,6 +1173,57 @@ public class CachingStorageObjectTests extends ESTestCase {
             } finally {
                 release.countDown();
             }
+        }
+    }
+
+    public void testScatterGatherOriginalFailureNotMaskedBySiblingCancel() throws Exception {
+        Path dir = createTempDir("caching-obj-failure-cas");
+        int blockSize = 4096;
+        byte[] content = randomByteArrayOfLength(4 * blockSize);
+        StorageIdentity id = StorageIdentity.unique();
+        IOException rootCause = new IOException("real storage boom");
+
+        try (DiskSlabByteCache cache = newBlockCache(dir, 16 * 1024, blockSize, DiskSlabByteCache.DataAdmission.ALWAYS)) {
+            AtomicReference<ActionListener<DirectReadBuffer>> run0Listener = new AtomicReference<>();
+            AtomicReference<ActionListener<DirectReadBuffer>> run1Listener = new AtomicReference<>();
+            AtomicInteger callCount = new AtomicInteger();
+            FakeStorageObject delegate = new FakeStorageObject(id, "s3://bucket/fail-cas.parquet", content, "v1", content.length, 0L) {
+                @Override
+                public Releasable startReadBytesAsync(
+                    long position,
+                    long length,
+                    DirectBufferFactory factory,
+                    Executor executor,
+                    ActionListener<DirectReadBuffer> listener
+                ) {
+                    int call = callCount.getAndIncrement();
+                    if (call == 0) {
+                        run0Listener.set(listener);
+                        return () -> {};
+                    }
+                    run1Listener.set(listener);
+                    // Simulate a sibling handle that synchronously invokes cancellation on close.
+                    return () -> listener.onFailure(new TaskCancelledException("sibling cancelled"));
+                }
+            };
+            // maxMissGetBytes = blockSize forces [0, 2 * blockSize) into 2 separate miss runs.
+            CachingStorageObject cached = new CachingStorageObject(delegate, cache, null, blockSize);
+            AtomicReference<Exception> seenFailure = new AtomicReference<>();
+            AtomicInteger failures = new AtomicInteger();
+            cached.startReadBytesAsync(0, 2 * blockSize, HEAP_FACTORY, Runnable::run, ActionListener.wrap(buf -> {
+                buf.close();
+                fail("expected failure");
+            }, e -> {
+                failures.incrementAndGet();
+                seenFailure.set(e);
+            }));
+            assertEquals(2, callCount.get());
+            assertNotNull(run0Listener.get());
+            assertNotNull(run1Listener.get());
+
+            run0Listener.get().onFailure(rootCause);
+            assertEquals(1, failures.get());
+            assertSame("original failure must not be masked by synchronous sibling cancel", rootCause, seenFailure.get());
         }
     }
 

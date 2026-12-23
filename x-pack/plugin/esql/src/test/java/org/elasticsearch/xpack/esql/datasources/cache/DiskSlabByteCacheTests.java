@@ -21,6 +21,8 @@ import org.elasticsearch.xpack.esql.datasources.cache.DiskSlabByteCache.ReadLeas
 import org.elasticsearch.xpack.esql.datasources.cache.DiskSlabByteCache.RotatingBloomDoorkeeper;
 import org.elasticsearch.xpack.esql.datasources.cache.DiskSlabByteCache.SlabChannelFactory;
 import org.elasticsearch.xpack.esql.datasources.cache.DiskSlabByteCache.VerifiedChunkReader;
+import org.elasticsearch.xpack.esql.datasources.spi.DirectBufferFactory;
+import org.elasticsearch.xpack.esql.datasources.spi.DirectReadBuffer;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageIdentity;
 
 import java.io.IOException;
@@ -1336,26 +1338,46 @@ public class DiskSlabByteCacheTests extends ESTestCase {
             assertFalse(cache.offerBlockAsync(block0, ByteBuffer.wrap(data0)));
             assertEquals(2L, cache.writes());
 
-            // Partial readSliceInto verifies full CRC32C and copies exact slice.
+            // Partial readSliceInto verifies full CRC32C via breaker-tracked scratchFactory and releases buffer.
+            AtomicInteger scratchAllocations = new AtomicInteger();
+            AtomicInteger openScratchBuffers = new AtomicInteger();
+            DirectBufferFactory trackingFactory = len -> {
+                scratchAllocations.incrementAndGet();
+                openScratchBuffers.incrementAndGet();
+                return new DirectReadBuffer(ByteBuffer.allocate(len), openScratchBuffers::decrementAndGet);
+            };
             try (ReadLease lease = cache.tryAcquireRead(block0)) {
                 assertNotNull(lease);
                 ByteBuffer dst = ByteBuffer.allocate(500);
-                assertTrue(cache.readSliceInto(lease, 123, 500, dst));
+                assertTrue(cache.readSliceInto(lease, 123, 500, dst, trackingFactory));
                 dst.flip();
                 byte[] got = new byte[500];
                 dst.get(got);
                 assertArrayEquals(Arrays.copyOfRange(data0, 123, 623), got);
             }
-            // Full readSliceInto on EOF short block.
+            assertEquals(1, scratchAllocations.get());
+            assertEquals(0, openScratchBuffers.get());
+
+            // Scratch allocation IOException fails open without evicting or marking the slot corrupt.
+            DirectBufferFactory failingFactory = len -> { throw new IOException("scratch oom"); };
+            try (ReadLease lease = cache.tryAcquireRead(block0)) {
+                assertNotNull(lease);
+                assertFalse(cache.readSliceInto(lease, 123, 500, ByteBuffer.allocate(500), failingFactory));
+            }
+            assertTrue("slot must stay valid after scratch allocation failure", cache.hasBlockEntry(block0));
+
+            // Full readSliceInto on EOF short block delegates directly to readInto (zero scratch allocation).
             try (ReadLease lease = cache.tryAcquireRead(block1)) {
                 assertNotNull(lease);
                 ByteBuffer dst = ByteBuffer.allocate(1000);
-                assertTrue(cache.readSliceInto(lease, 0, 1000, dst));
+                assertTrue(cache.readSliceInto(lease, 0, 1000, dst, trackingFactory));
                 dst.flip();
                 byte[] got = new byte[1000];
                 dst.get(got);
                 assertArrayEquals(data1, got);
             }
+            assertEquals(1, scratchAllocations.get());
+            assertEquals(0, openScratchBuffers.get());
         }
 
         // Doorkeeper domain separation: admitting a RangeKey must not admit a BlockKey (first touch rejected).

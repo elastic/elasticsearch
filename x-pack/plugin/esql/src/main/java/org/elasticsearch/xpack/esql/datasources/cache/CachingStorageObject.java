@@ -416,7 +416,7 @@ public final class CachingStorageObject implements StorageObject, ResumeBypassin
                             try {
                                 ByteBuffer dst = targetBase.duplicate();
                                 dst.position(hb.targetOffset()).limit(hb.targetOffset() + hb.sliceLength());
-                                ok = cache.readSliceInto(lease, hb.sliceOffset(), hb.sliceLength(), dst);
+                                ok = cache.readSliceInto(lease, hb.sliceOffset(), hb.sliceLength(), dst, factory);
                             } catch (Exception e) {
                                 logger.debug(
                                     "disk cache readSliceInto threw for [{}#{}]; failing open",
@@ -653,8 +653,9 @@ public final class CachingStorageObject implements StorageObject, ResumeBypassin
 
         private void cancel() {
             cancelled.set(true);
+            boolean shouldFail = completed.compareAndSet(false, true);
             cancelHandles();
-            if (completed.compareAndSet(false, true)) {
+            if (shouldFail) {
                 listener.onFailure(new TaskCancelledException("disk cache read cancelled"));
             }
         }
@@ -685,9 +686,9 @@ public final class CachingStorageObject implements StorageObject, ResumeBypassin
         private void completeOp(@Nullable Exception failure) {
             boolean shouldFail = false;
             if (failure != null) {
+                shouldFail = completed.compareAndSet(false, true);
                 cancelled.set(true);
                 cancelHandles();
-                shouldFail = completed.compareAndSet(false, true);
             }
             boolean decremented = false;
             try {
@@ -742,7 +743,7 @@ public final class CachingStorageObject implements StorageObject, ResumeBypassin
                                 try {
                                     ByteBuffer dst = targetBase.duplicate();
                                     dst.position(hb.targetOffset()).limit(hb.targetOffset() + hb.sliceLength());
-                                    ok = cache.readSliceInto(lease, hb.sliceOffset(), hb.sliceLength(), dst);
+                                    ok = cache.readSliceInto(lease, hb.sliceOffset(), hb.sliceLength(), dst, factory);
                                 } catch (Exception e) {
                                     logger.debug(
                                         "disk cache readSliceInto threw for [{}#{}]; falling back",

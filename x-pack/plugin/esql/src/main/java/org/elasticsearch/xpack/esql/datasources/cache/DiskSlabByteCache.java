@@ -19,6 +19,8 @@ import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
+import org.elasticsearch.xpack.esql.datasources.spi.DirectBufferFactory;
+import org.elasticsearch.xpack.esql.datasources.spi.DirectReadBuffer;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageIdentity;
 
 import java.io.Closeable;
@@ -894,7 +896,6 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
     private final int maxEntries;
     private final long maxPendingWriteBytes;
     private final int blockSizeBytes;
-    private final ArrayBlockingQueue<ByteBuffer> readScratchPool;
     private final int queueCapacity;
     private final int maxPendingStreamingProducers;
     private final long maxPendingStreamingHeapBytes;
@@ -1305,7 +1306,6 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
         wipeExistingSlabs(this.cacheDir, this.slabDeleter);
 
         this.readThreads = Math.max(2, Math.min(16, Runtime.getRuntime().availableProcessors()));
-        this.readScratchPool = new ArrayBlockingQueue<>(Math.min(this.readThreads, 4));
         AtomicInteger readThreadId = new AtomicInteger();
         this.readExecutor = EsExecutors.newFixed("esql-disk-cache-reader", this.readThreads, DEFAULT_READ_QUEUE_CAPACITY, r -> {
             Thread t = new Thread(r, "esql-disk-cache-reader-" + readThreadId.incrementAndGet());
@@ -1873,9 +1873,11 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
     /**
      * Reads {@code [sliceOffset, sliceOffset + sliceLength)} from a {@link ReadLease} after
      * verifying {@link CRC32C} over the full stored slot. Full-block reads delegate straight to
-     * {@link #readInto(ReadLease, ByteBuffer)} with zero extra allocation or copy.
+     * {@link #readInto(ReadLease, ByteBuffer)} with zero extra allocation or copy. Partial-slice
+     * scratch buffers are allocated and released strictly through {@code scratchFactory} so all
+     * memory stays breaker-tracked (zero untracked direct buffers).
      */
-    public boolean readSliceInto(ReadLease lease, int sliceOffset, int sliceLength, ByteBuffer dst) {
+    public boolean readSliceInto(ReadLease lease, int sliceOffset, int sliceLength, ByteBuffer dst, DirectBufferFactory scratchFactory) {
         int expectedLen = lease.slot.length;
         if (sliceOffset < 0 || sliceLength < 0 || sliceLength > expectedLen || sliceOffset > expectedLen - sliceLength) {
             throw new IllegalArgumentException(
@@ -1898,17 +1900,24 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
             );
             return false;
         }
-        boolean pooled = expectedLen == blockSizeBytes;
-        ByteBuffer scratch = acquireReadScratch(expectedLen, pooled);
+        final DirectReadBuffer scratchBuf;
         try {
-            scratch.clear().limit(expectedLen);
+            scratchBuf = scratchFactory.allocate(expectedLen);
+        } catch (IOException e) {
+            logger.debug("disk cache scratch allocation failed for slot [{}@{}]; failing open", lease.slot.slabId, lease.slot.offset, e);
+            return false;
+        }
+        try (scratchBuf) {
+            ByteBuffer scratch = scratchBuf.buffer().duplicate();
+            scratch.limit(scratch.position() + expectedLen);
+            int scratchStart = scratch.position();
             long fileOffset = lease.slot.offset;
             int read = Channels.readFromFileChannel(lease.slab.channel, fileOffset, scratch);
             if (read != expectedLen) {
                 handleCorruptOrIoError(lease, "short read at offset [" + fileOffset + "]: got " + read + " of " + expectedLen);
                 return false;
             }
-            scratch.flip();
+            scratch.position(scratchStart).limit(scratchStart + expectedLen);
             int actualCrc = computeCrc32c(scratch.duplicate());
             if (actualCrc != lease.slot.crc32c) {
                 handleCorruptOrIoError(
@@ -1925,7 +1934,7 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
                 return false;
             }
             if (sliceLength > 0) {
-                scratch.position(sliceOffset).limit(sliceOffset + sliceLength);
+                scratch.position(scratchStart + sliceOffset).limit(scratchStart + sliceOffset + sliceLength);
                 dst.put(scratch);
             }
             lease.slot.hit = true;
@@ -1934,25 +1943,6 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
         } catch (IOException e) {
             handleCorruptOrIoError(lease, e.getMessage());
             return false;
-        } finally {
-            releaseReadScratch(scratch, pooled);
-        }
-    }
-
-    private ByteBuffer acquireReadScratch(int length, boolean pooled) {
-        if (pooled) {
-            ByteBuffer reused = readScratchPool.poll();
-            if (reused != null && reused.capacity() == blockSizeBytes) {
-                return reused;
-            }
-        }
-        return ByteBuffer.allocateDirect(length);
-    }
-
-    private void releaseReadScratch(ByteBuffer scratch, boolean pooled) {
-        if (pooled && closed.get() == false && scratch.capacity() == blockSizeBytes) {
-            scratch.clear();
-            readScratchPool.offer(scratch);
         }
     }
 
@@ -2955,7 +2945,6 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
         }
         inFlightFooters.forEach((key, future) -> future.completeExceptionally(new IOException("disk cache closed")));
         inFlightFooters.clear();
-        readScratchPool.clear();
     }
 
     // === Telemetry & test inspection ===

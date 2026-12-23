@@ -11,6 +11,8 @@ import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.tasks.TaskCancelledException;
+import org.elasticsearch.xpack.esql.datasources.cache.CachingStorageObject;
+import org.elasticsearch.xpack.esql.datasources.cache.CachingStorageProvider;
 import org.elasticsearch.xpack.esql.datasources.cache.StorageProviderCache;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalPlanningIo;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageChildren;
@@ -57,6 +59,11 @@ public final class BudgetedStorageProvider extends DelegatingStorageProvider {
         };
     }
 
+    @Nullable
+    static FileSplitProvider.WarmingGate currentGate() {
+        return CURRENT_GATE.get();
+    }
+
     public static <T> ActionListener<T> inheritGate(ActionListener<T> listener) {
         FileSplitProvider.WarmingGate callerGate = CURRENT_GATE.get();
         return new ActionListener<>() {
@@ -88,6 +95,9 @@ public final class BudgetedStorageProvider extends DelegatingStorageProvider {
         if (provider instanceof BudgetedStorageProvider) {
             return provider;
         }
+        if (provider instanceof CachingStorageProvider caching) {
+            return caching.wrappingDelegate(inner -> wrapDirect(inner, gate));
+        }
         if (provider instanceof RetryableStorageProvider retryable) {
             return retryable.wrappingDelegate(inner -> wrapDirect(inner, gate), true);
         }
@@ -97,6 +107,9 @@ public final class BudgetedStorageProvider extends DelegatingStorageProvider {
     static StorageObject wrapObject(StorageObject object, @Nullable FileSplitProvider.WarmingGate gate) {
         if (object == null || gate == null || object instanceof BudgetedStorageObject) {
             return object;
+        }
+        if (object instanceof CachingStorageObject caching) {
+            return caching.wrappingDelegate(inner -> wrapObject(inner, gate));
         }
         if (object instanceof RetryableStorageObject retryable) {
             return retryable.wrappingDelegate(inner -> wrapObject(inner, gate), true);
@@ -147,6 +160,24 @@ public final class BudgetedStorageProvider extends DelegatingStorageProvider {
     @Override
     public ListingPage listObjectsPage(StoragePath dir, String namePrefix, boolean recursive, @Nullable String token) throws IOException {
         return runAttempt(1, () -> delegate.listObjectsPage(dir, namePrefix, recursive, token), true);
+    }
+
+    @Override
+    @Nullable
+    public ListingPage listObjectsRangePage(
+        StoragePath dir,
+        String namePrefix,
+        boolean recursive,
+        String startAfter,
+        @Nullable String endInclusive,
+        int maxKeys,
+        @Nullable String token
+    ) throws IOException {
+        return runAttempt(
+            1,
+            () -> delegate.listObjectsRangePage(dir, namePrefix, recursive, startAfter, endInclusive, maxKeys, token),
+            true
+        );
     }
 
     @Override

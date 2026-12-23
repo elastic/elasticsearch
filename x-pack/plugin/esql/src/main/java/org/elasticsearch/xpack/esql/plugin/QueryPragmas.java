@@ -150,16 +150,16 @@ public final class QueryPragmas implements Writeable {
 
     /**
      * Controls how external source queries are distributed across nodes.
-     * Valid values: "adaptive" (default), "coordinator_only", "round_robin".
+     * Valid values: "adaptive" (default), "adaptive_affinity", "coordinator_only", "round_robin", "weighted_round_robin".
      */
     public static final Setting<String> EXTERNAL_DISTRIBUTION = Setting.simpleString("external_distribution", "adaptive");
 
     /**
-     * Snapshot-only. When true, a reducing plan ({@code STATS}, {@code SORT}/{@code TopN},
-     * {@code LIMIT BY}) that is guaranteed to scan on the coordinator lists one page at a time
-     * instead of the whole glob. Default false; LIMIT-only paging does not need this.
+     * When true (default), a reducing plan ({@code STATS}, {@code SORT}/{@code TopN},
+     * {@code LIMIT BY}) that is eligible for paged listing lists one page at a time instead of
+     * the whole glob. Set to {@code false} to force eager full listing.
      */
-    public static final Setting<Boolean> EXTERNAL_PAGED_REDUCERS = Setting.boolSetting("external_paged_reducers", false);
+    public static final Setting<Boolean> EXTERNAL_PAGED_REDUCERS = Setting.boolSetting("external_paged_reducers", true);
 
     /**
      * Query-level override for the IN subquery hash join threshold.
@@ -544,11 +544,11 @@ public final class QueryPragmas implements Writeable {
     }
 
     /**
-     * Whether coordinator-only reducing plans should page the listing. Snapshot-only;
-     * always false in a release build even if the setting is present.
+     * Whether eligible reducing plans should page the listing. Enabled by default; set
+     * {@code external_paged_reducers} to {@code false} to force eager full listing.
      */
     public boolean externalPagedReducers() {
-        return Build.current().isSnapshot() && EXTERNAL_PAGED_REDUCERS.get(settings);
+        return EXTERNAL_PAGED_REDUCERS.get(settings);
     }
 
     /**

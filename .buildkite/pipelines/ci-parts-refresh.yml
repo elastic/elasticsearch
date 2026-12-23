@@ -1,0 +1,16 @@
+# Weekly: regenerates the CI part assignments in .ci/test-parts, part counts included, from the last week of pull
+# request part jobs and opens or updates one pull request (branch ci-parts/auto-rebalance) for a person to review.
+# See .ci/test-parts/README.md.
+steps:
+  - label: ":balance_scale: Rebalance CI parts"
+    command: .buildkite/scripts/ci-parts/refresh.sh
+    timeout_in_minutes: 45
+    env:
+      DRY_RUN: "${DRY_RUN:-false}"
+    agents:
+      provider: gcp
+      image: family/elasticsearch-ubuntu-2404
+      machineType: n4-standard-8
+      diskSizeGb: 100
+    artifact_paths:
+      - build/ci-parts-refresh/*

@@ -32,6 +32,7 @@ import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.VersionMode;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.analysis.rules.ResolveHighlightIndexKey;
+import org.elasticsearch.xpack.esql.approximation.ApproximationSettings;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.AnalyzedTextExpression;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
@@ -148,12 +149,14 @@ import org.elasticsearch.xpack.esql.plan.logical.UriParts;
 import org.elasticsearch.xpack.esql.plan.logical.UserAgent;
 import org.elasticsearch.xpack.esql.plan.logical.fuse.FuseScoreEval;
 import org.elasticsearch.xpack.esql.plan.logical.inference.Completion;
+import org.elasticsearch.xpack.esql.plan.logical.inference.Decision;
 import org.elasticsearch.xpack.esql.plan.logical.inference.DenseVector;
 import org.elasticsearch.xpack.esql.plan.logical.inference.Rerank;
 import org.elasticsearch.xpack.esql.plan.logical.join.AntiJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.LookupJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.MarkJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.SemiJoin;
+import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 import org.elasticsearch.xpack.esql.session.Configuration;
 import org.elasticsearch.xpack.esql.session.ConfigurationBuilder;
 import org.elasticsearch.xpack.esql.session.ExemplarsSettings;
@@ -1506,6 +1509,17 @@ public class AnalyzerTests extends AnalyzerTestCase {
         }
     }
 
+    public void testImplicitLimitOnDescribeWithApproximation() {
+        String query = "from test | stats c = count() | describe";
+        var analyzer = basic().configuration(
+            configuration(query).withSetting(QuerySettings.APPROXIMATION, new ApproximationSettings(10000, 0.9))
+        );
+        var limit = as(analyzer.query(query), Limit.class);
+        // c, its confidence interval and whether it is certified
+        assertThat(as(limit.limit(), Literal.class).value(), equalTo(3));
+        assertThat(as(limit.child(), LocalRelation.class).supplier().get().getPositionCount(), equalTo(3));
+    }
+
     public void testImplicitLimitAfterDescribeAddingRows() {
         for (String query : List.of("from test | describe | mv_expand unit", "from test | describe | stats c = count(*) by unit")) {
             var limit = as(basic().query(query), Limit.class);
@@ -1513,12 +1527,23 @@ public class AnalyzerTests extends AnalyzerTestCase {
         }
     }
 
-    public void testImplicitMaxLimitAfterDescribeAndLimit() {
+    /**
+     * The implicit limit of DESCRIBE goes above the user's LIMIT, which stays, also when streaming with no other implicit limit.
+     */
+    public void testImplicitLimitOnDescribeAndLimit() {
+        int columns = basic().query("from test | limit 0").output().size();
         for (int explicit : List.of(1, MAX_LIMIT + 1)) {
-            var limit = as(basic().query("from test | describe | sort name | limit " + explicit), Limit.class);
-            assertThat(as(limit.limit(), Literal.class).value(), equalTo(MAX_LIMIT));
-            limit = as(limit.child(), Limit.class);
-            assertThat(as(limit.limit(), Literal.class).value(), equalTo(explicit));
+            for (String query : List.of(
+                "from test | describe | limit " + explicit,
+                "from test | describe | sort name | limit " + explicit
+            )) {
+                for (TestAnalyzer analyzer : List.of(basic(), withUnlimitedResults(basic(), query))) {
+                    var limit = as(analyzer.query(query), Limit.class);
+                    assertThat(query, as(limit.limit(), Literal.class).value(), equalTo(columns));
+                    limit = as(limit.child(), Limit.class);
+                    assertThat(query, as(limit.limit(), Literal.class).value(), equalTo(explicit));
+                }
+            }
         }
     }
 
@@ -5309,6 +5334,80 @@ public class AnalyzerTests extends AnalyzerTestCase {
             FROM books METADATA _score
             | RERANK rerank_score = 42 ON title WITH { "inference_id" : "reranking-inference-id" }
             """, containsString("query must be a valid string in RERANK, found [42]"));
+    }
+
+    public void testResolveDecision() {
+        assumeTrue("DECISION command required", EsqlCapabilities.Cap.DECISION_COMMAND.isEnabled());
+        LogicalPlan plan = decisionBooks().query("""
+            FROM books
+            | DECISION fiction = PREDICATE("Is this fiction?"), era = CHOICE("Which era?", ["old", "new"])
+              ON title, year WITH { "inference_id" : "decision-inference-id", "confidence": true }
+            """);
+
+        Decision decision = as(as(plan, Limit.class).child(), Decision.class);
+        assertThat(decision.inferenceId(), equalTo(string("decision-inference-id")));
+        assertThat(decision.inputFields().stream().map(f -> f.child().dataType()).toList(), contains(DataType.TEXT, DataType.KEYWORD));
+        List<String> output = Expressions.names(decision.output());
+        assertThat(output.subList(output.size() - 3, output.size()), contains("fiction", "era", "era_confidence"));
+    }
+
+    public void testResolveDecisionNonStringInputsAreConvertedToString() {
+        assumeTrue("DECISION command required", EsqlCapabilities.Cap.DECISION_COMMAND.isEnabled());
+        for (String inputs : List.of("year", "title, year")) {
+            LogicalPlan plan = decisionBooks().query(
+                "FROM books | DECISION recent = PREDICATE(\"Is this recent?\") ON "
+                    + inputs
+                    + " WITH { \"inference_id\" : \"decision-inference-id\" }"
+            );
+
+            Decision decision = as(as(plan, Limit.class).child(), Decision.class);
+            as(decision.inputFields().getLast().child(), ToString.class);
+        }
+    }
+
+    public void testResolveDecisionInvalidTaskType() {
+        assumeTrue("DECISION command required", EsqlCapabilities.Cap.DECISION_COMMAND.isEnabled());
+        decisionBooks().error(
+            """
+                FROM books
+                | DECISION p = PREDICATE("P?") ON title WITH { "inference_id" : "completion-inference-id" }
+                """,
+            containsString("cannot use inference endpoint [completion-inference-id] with task type [completion] within a Decision command.")
+        );
+    }
+
+    public void testDecisionConfidenceColumnNameClash() {
+        assumeTrue("DECISION command required", EsqlCapabilities.Cap.DECISION_COMMAND.isEnabled());
+        String with = " WITH { \"inference_id\" : \"decision-inference-id\", \"confidence\" : true }";
+        decisionBooks().error(
+            "FROM books | DECISION era = CHOICE(\"Era?\", [\"old\", \"new\"]), era_confidence = PREDICATE(\"Sure?\") ON title" + with,
+            containsString("DECISION confidence column [era_confidence] has the same name as question [era_confidence]")
+        );
+        decisionBooks().error(
+            "FROM books | EVAL era_confidence = 1 | DECISION era = SCORE(\"Era?\", [\"old\", \"new\"]) ON title" + with,
+            containsString("DECISION confidence column [era_confidence] has the same name as an existing column; rename that column")
+        );
+        // Without the option there is no confidence column, so nothing clashes
+        decisionBooks().query("""
+            FROM books
+            | EVAL era_confidence = 1
+            | DECISION era = CHOICE("Era?", ["old", "new"]) ON title WITH { "inference_id" : "decision-inference-id" }
+            """);
+    }
+
+    /**
+     * A single input that only resolves after implicit casting is not converted to a string, so it is rejected.
+     */
+    public void testDecisionSingleInputMustBeString() {
+        assumeTrue("DECISION command required", EsqlCapabilities.Cap.DECISION_COMMAND.isEnabled());
+        decisionBooks().error("""
+            FROM books
+            | DECISION p = PREDICATE("P?") ON d = "2024-01-01" + 1 day WITH { "inference_id" : "decision-inference-id" }
+            """, containsString("DECISION input [d] must be a string, found [datetime]; use TO_STRING"));
+    }
+
+    private TestAnalyzer decisionBooks() {
+        return books().minimumTransportVersion(minimumVersionAtLeast(Decision.ESQL_DECISION_COMMAND));
     }
 
     public void testResolveCompletionInferenceId() {

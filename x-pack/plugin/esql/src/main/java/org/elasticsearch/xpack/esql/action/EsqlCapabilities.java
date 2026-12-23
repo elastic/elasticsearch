@@ -3220,7 +3220,7 @@ public class EsqlCapabilities {
          * _id, _source}). Adds the requested provenance columns, pulled from the EQL response envelope. Snapshot-only,
          * gated together with {@link #EQL_COMMAND}.
          */
-        EQL_COMMAND_METADATA(Build.current().isSnapshot()),
+        EQL_COMMAND_METADATA(EQL_COMMAND.isEnabled()),
 
         /**
          * The EQL source command honours {@code SET unmapped_fields} (NULLIFY / LOAD) for fields referenced by
@@ -3229,7 +3229,7 @@ public class EsqlCapabilities {
          * {@code PotentiallyUnmappedKeywordEsField} regardless of the setting), matching {@code FROM}. Snapshot-only,
          * gated together with {@link #EQL_COMMAND}.
          */
-        EQL_COMMAND_UNMAPPED_FIELDS(Build.current().isSnapshot()),
+        EQL_COMMAND_UNMAPPED_FIELDS(EQL_COMMAND.isEnabled()),
 
         /**
          * The EQL source command is legal as a subquery source: {@code FROM (EQL idx "..." | ...)} and
@@ -3243,29 +3243,34 @@ public class EsqlCapabilities {
          * ({@code EQL ... | FORK (...) (...)}) and as a view body ({@code FROM <view-with-eql-body>}) need no
          * grammar change and are covered by {@link #EQL_COMMAND} alone.
          */
-        EQL_IN_SUBQUERY(Build.current().isSnapshot()),
+        EQL_IN_SUBQUERY(EQL_COMMAND.isEnabled()),
 
         /**
          * The EQL source command honours the request {@code filter}. Snapshot-only, gated together with {@link #EQL_COMMAND}.
          */
-        EQL_COMMAND_REQUEST_FILTER(Build.current().isSnapshot()),
+        EQL_COMMAND_REQUEST_FILTER(EQL_COMMAND.isEnabled()),
 
         /**
          * LOOKUP JOIN after the EQL source command resolves its lookup index on the local cluster. Fixes #166162.
          */
-        EQL_COMMAND_LOOKUP_JOIN(Build.current().isSnapshot()),
+        EQL_COMMAND_LOOKUP_JOIN(EQL_COMMAND.isEnabled()),
 
         /**
          * The EQL source command takes its number of matches only from {@code WITH {"size"}} (EQL's default of 10, with a warning when
          * used) and {@code LIMIT} only trims rows. Snapshot-only, gated together with {@link #EQL_COMMAND}. Added in #165563.
          */
-        EQL_COMMAND_SIZE_INDEPENDENT_OF_LIMIT(Build.current().isSnapshot()),
+        EQL_COMMAND_SIZE_INDEPENDENT_OF_LIMIT(EQL_COMMAND.isEnabled()),
 
         /**
          * EQL source command errors give positions in both queries, a view named as its target is rejected pointing to {@code FROM},
          * and its synthetic columns shadow mapped fields of the same name, with a warning. Part of #165570.
          */
-        EQL_COMMAND_ERRORS_AND_SHADOWED_FIELDS(Build.current().isSnapshot()),
+        EQL_COMMAND_ERRORS_AND_SHADOWED_FIELDS(EQL_COMMAND.isEnabled()),
+
+        /**
+         * The join-keys column of an EQL sequence or sample is named {@code _join_keys}. Added in #171347.
+         */
+        EQL_COMMAND_UNDERSCORE_JOIN_KEYS(EQL_COMMAND.isEnabled()),
 
         /**
          * Support for the EXTERNAL command (datasource access).
@@ -4137,6 +4142,9 @@ public class EsqlCapabilities {
          * Support for the {@code DEDUP} command, which removes duplicate rows from the result set.
          */
         DEDUP_COMMAND,
+
+        /** Support for the {@code DECISION} command. */
+        DECISION_COMMAND,
 
         /**
          * Support for VALUES with date_range type.
@@ -5067,6 +5075,15 @@ public class EsqlCapabilities {
         RUNTIME_SCORE_FIX,
 
         /**
+         * A {@code _score} predicate combined using {@code AND} with a search that stays above a {@code LOOKUP JOIN}, a
+         * {@code JOIN} on a subquery or an {@code INLINE STATS} grouped by {@code _score}, such as a runtime {@code MATCH}, stays
+         * above the join with that search and sees its score, rather than being pushed below the join where it sees the score from
+         * before it. Adjacent {@code WHERE}s are combined that way, so the {@code _score} predicate can be in an earlier or a
+         * later {@code WHERE} than the search.
+         */
+        FIX_SCORE_PREDICATE_PUSHED_BELOW_JOIN,
+
+        /**
          * A column declared {@code date} over a Parquet column the file renders {@code date_nanos} decodes straight
          * to milliseconds. The read this widens is {@code TIMESTAMP(MICROS)}: older nodes scaled to nanoseconds
          * first, so a value outside 1677-09-21 .. 2262-04-11 answered {@code null} although {@code date} covers it.
@@ -5199,6 +5216,12 @@ public class EsqlCapabilities {
         DESCRIBE_INTERVAL,
 
         /**
+         * With approximation on, {@code DESCRIBE} reports the columns that approximation adds, with {@code origin: approximation}
+         * and the {@code approximation.type} and {@code approximation.column} columns.
+         */
+        DESCRIBE_APPROXIMATION_COLUMNS,
+
+        /**
          * Fixes a bug in the planner where {@code TS} queries failed with an {@link IllegalStateException} when an aggregation
          * with a filter combined several aggregate functions, such as {@code max(...) - min(...) WHERE ...}.
          */
@@ -5269,6 +5292,13 @@ public class EsqlCapabilities {
          * {@code NESTED_ANY}. Reading it as a value is an error, and the result shows it as an unsupported column of nulls.
          */
         NESTED_COLLECTION_COLUMN(NESTED_EXPAND.isEnabled()),
+
+        /**
+         * {@code NESTED_EXPAND} and {@code NESTED_ANY} read an index's nested collection through its column under any name: an
+         * {@code EVAL} copy, a {@code RENAME} or a {@code KEEP} of it. Inside {@code NESTED_ANY} a name under the collection is a
+         * field of its nested objects, whatever other columns are called.
+         */
+        NESTED_COLLECTION_REFERENCE(NESTED_EXPAND.isEnabled()),
 
         /**
          * A full-text function over a child of {@code NESTED_EXPAND} searches, and scores, the child documents with the mapping of the
@@ -5410,12 +5440,6 @@ public class EsqlCapabilities {
         UNION_TYPES_CONVERSION_WITH_BASE,
 
         /**
-         * The usage information for ESQL has a {@code rest_origins} section that splits {@code queries.rest} by the Elastic
-         * product in the {@code X-elastic-product-origin} header.
-         */
-        USAGE_REST_ORIGINS,
-
-        /**
          * A warning when a query names a new column with a leading {@code _}, e.g. {@code EVAL _x = 1}, and when a view
          * definition that does so is stored. Such names are reserved for internal columns like {@code _index}, {@code _score}
          * or {@code _fork}. Only the test of the warning itself requires this: other tests allow the warning, so they keep
@@ -5514,11 +5538,6 @@ public class EsqlCapabilities {
         FORK_COUNTER_NULL_FILL,
 
         /**
-         * The usage information for ESQL has a {@code direct_clients} section. It does not count queries sent by Kibana.
-         */
-        USAGE_DIRECT_CLIENTS,
-
-        /**
          * A filter on {@code METADATA _score} ({@code ==}, {@code !=} or {@code IN}) was pushed to Lucene as a query on a
          * nonexistent {@code _score} field, so the pushed query never reflected the actual scores. A sort on a metadata
          * field other than {@code _score}, next to a pushable {@code EVAL} alias such as {@code ST_DISTANCE}, was pushed as a
@@ -5541,6 +5560,12 @@ public class EsqlCapabilities {
         NO_FIELDS_ON_DATA_NODE,
 
         /**
+         * Triple-quoted string literals ({@code """..."""}) may contain raw {@code \r} and {@code \n} characters.
+         * See <a href="https://github.com/elastic/esql-planning/issues/3097">esql-planning#3097</a>.
+         */
+        MULTILINE_TRIPLE_QUOTED_STRINGS,
+
+        /**
          * A scored {@code AND} adds the score of its searches only for the rows where it is true, so a false or null
          * {@code AND} no longer adds a score to a row that an enclosing {@code OR} keeps through its other side.
          */
@@ -5552,6 +5577,26 @@ public class EsqlCapabilities {
          * See https://github.com/elastic/elasticsearch/pull/162662.
          */
         DROP_NO_FIELDS_WITH_OTHER_COLUMNS,
+
+        /**
+         * {@code STATS} can aggregate the original column after {@code MV_EXPAND} expands a copy of it.
+         * See https://github.com/elastic/elasticsearch/issues/170921.
+         */
+        FIX_STATS_AFTER_MV_EXPAND_POTENTIAL_CYCLE,
+
+        /**
+        * A full-text function over a child of {@code NESTED_ANY} or {@code NESTED_EXPAND} is refused where a shard holds the child
+        * as another type than its column, such as a {@code long} child that a shard holds as a key of a {@code flattened} field.
+        * {@code NESTED_EXPAND} searches a key of a {@code keyword} column, which it refused before. Nodes without this behave
+        * differently, so a mixed cluster must not run tests of the new behavior.
+        */
+        NESTED_SEARCHES_CHILD_OF_COLUMN_TYPE(NESTED_EXPAND.isEnabled()),
+
+        /**
+         * {@code TS} {@code STATS} with two groupings of the same name, such as {@code BY pod = TO_UPPER(pod), pod}, keeps the last
+         * one with a shadow warning, like a regular {@code STATS}. It used to fail with "optimized incorrectly".
+         */
+        FIX_TS_STATS_DUPLICATE_GROUPING_NAMES,
 
         // Last capability should still have a comma for fewer merge conflicts when adding new ones :)
         // This comment prevents the semicolon from being on the previous capability when Spotless formats the file.

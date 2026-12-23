@@ -7,7 +7,6 @@
 
 package org.elasticsearch.xpack.esql.session;
 
-import org.elasticsearch.Build;
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
@@ -27,6 +26,7 @@ import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.compute.data.BlockFactoryProvider;
 import org.elasticsearch.compute.data.BlockUtils;
@@ -180,6 +180,7 @@ import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.sameInstance;
+import static org.hamcrest.Matchers.startsWith;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 
@@ -1475,14 +1476,13 @@ public class EsqlSessionTests extends ESTestCase {
             List.of()
         );
 
-        assertFalse("default configuration disables external_paged_reducers", captureExternalResolve(plan, path).externalPagedReducers());
+        assertTrue("default configuration enables external_paged_reducers", captureExternalResolve(plan, path).externalPagedReducers());
 
-        QueryPragmas pagedPragmas = new QueryPragmas(Settings.builder().put(QueryPragmas.EXTERNAL_PAGED_REDUCERS.getKey(), true).build());
-        Configuration pagedCfg = EsqlTestUtils.configuration(pagedPragmas, "", TEST_PARSER.createStatement("FROM test"));
-        assertEquals(
-            "preAnalyzeExternalSources must forward pragmas().externalPagedReducers()",
-            Build.current().isSnapshot(),
-            captureExternalResolve(plan, path, null, pagedCfg).externalPagedReducers()
+        QueryPragmas eagerPragmas = new QueryPragmas(Settings.builder().put(QueryPragmas.EXTERNAL_PAGED_REDUCERS.getKey(), false).build());
+        Configuration eagerCfg = EsqlTestUtils.configuration(eagerPragmas, "", TEST_PARSER.createStatement("FROM test"));
+        assertFalse(
+            "preAnalyzeExternalSources must forward pragmas().externalPagedReducers()=false",
+            captureExternalResolve(plan, path, null, eagerCfg).externalPagedReducers()
         );
     }
 
@@ -2016,6 +2016,38 @@ public class EsqlSessionTests extends ESTestCase {
         assertThat(executionInfo.dataSources(), containsInAnyOrder("s3_main", "gcs_web"));
     }
 
+    public void testOversizedCopiedResultIdentifiesTheJoin() {
+        var factory = TestBlockFactory.getNonBreakingInstance();
+        var origin = new Source(2, 2, "INNER JOIN (FROM other | KEEP id) ON id");
+        var limit = new SubPlanResultLimit(ByteSizeValue.ofKb(1), origin);
+        try (
+            Page first = new Page(factory.newConstantIntBlockWith(1, 1000));
+            Page second = new Page(factory.newConstantIntBlockWith(2, 1000))
+        ) {
+            assertTrue(first.ramBytesUsedByBlocks() + second.ramBytesUsedByBlocks() < limit.maxSize().getBytes());
+            var result = new Result(
+                List.of(getFieldAttribute("id", DataType.INTEGER)),
+                List.of(first, second),
+                null,
+                TEST_CFG,
+                DriverCompletionInfo.EMPTY,
+                null,
+                null
+            );
+            var e = expectThrows(
+                IllegalArgumentException.class,
+                () -> EsqlSession.resultToPlan(new Source(2, 27, "KEEP id"), result, factory, limit, true)
+            );
+            assertThat(
+                e.getMessage(),
+                startsWith(
+                    "line 2:3: The intermediate results for [INNER JOIN (FROM other | KEEP id) ON id] do not fit in memory. They require ["
+                )
+            );
+            assertThat(e.getMessage(), containsString("[esql.intermediate_local_relation_max_size] limits them to [1kb]"));
+        }
+    }
+
     /**
      * Two sibling IN subqueries over an aliased {@code Project} execute their dependency-free subplans
      * without running the post-substitution pass, then invoke it exactly once on the completed main plan.
@@ -2331,7 +2363,8 @@ public class EsqlSessionTests extends ESTestCase {
                     (indicesOptions, indexExpressions, returnLocalAll) -> Map.of(),
                     ProjectMetadata.builder(ProjectId.DEFAULT).build(),
                     PlannerSettings.DEFAULTS,
-                    services
+                    services,
+                    null
                 ) {
                     @Override
                     PlanningCpuTracker planningCpu() {

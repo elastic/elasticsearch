@@ -148,11 +148,6 @@ public abstract class EscfColumn implements SliceableColumn {
         return pages.cursor();
     }
 
-    /** A forward-only iterator over this column's present (non-absent) doc ids. */
-    public final PresentDocIterator presentDocs() {
-        return new PresentDocIterator(validity, docCount);
-    }
-
     final boolean isAbsent(int row) {
         if (row < 0 || row >= docCount) {
             return true;

@@ -22,6 +22,7 @@ import org.elasticsearch.index.mapper.RowSource;
 import org.elasticsearch.index.mapper.SourceToParse;
 import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.plugins.internal.XContentMeteringParserDecorator;
+import org.elasticsearch.sourcebatch.SourceRowCursor;
 import org.elasticsearch.sourcebatch.SourceRowXContentParser;
 
 import java.io.IOException;
@@ -59,6 +60,7 @@ public final class RowIndexer {
         SourceRowXContentParser.SchemaNode schemaTree = kind == RowSourceKind.BATCH_ROW
             ? SourceRowXContentParser.buildSchemaTree(request.batch().schema())
             : null;
+        SourceRowCursor rows = kind == RowSourceKind.BATCH_ROW ? request.batch().rowCursor() : null;
         long relativeTimeInNanos = System.nanoTime();
         int size = request.size();
         for (int i = 0; i < size; i++) {
@@ -66,7 +68,7 @@ public final class RowIndexer {
             DocumentSource source = switch (kind) {
                 case BATCH_ROW -> new RowSource(
                     schemaTree,
-                    request.batch().row(indexRequest.indexSource().rowIndex()),
+                    rows.advanceTo(indexRequest.indexSource().rowIndex()),
                     indexRequest.getContentType()
                 );
                 case JSON -> new BytesSource(request.json()[i], indexRequest.getContentType(), indexRequest.getIncludeSourceOnError());

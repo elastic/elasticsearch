@@ -370,6 +370,8 @@ public class MetadataIndexTemplateService {
         // it directly on the transport thread. Instead, we should fork to a different threadpool (management/generic).
         validateComponentTemplateMappings(finalComponentTemplate.template(), indicesService, name);
         validate(name, finalComponentTemplate.template(), List.of(), null);
+        Settings componentSettings = finalComponentTemplate.template().settings();
+        warnIgnoreDynamicBeyondLimitIgnored("component template", name, componentSettings, componentSettings);
 
         ProjectMetadata projectWithComponentTemplateAdded = ProjectMetadata.builder(project).put(name, finalComponentTemplate).build();
         // Validate all composable index templates that use this component template
@@ -832,6 +834,13 @@ public class MetadataIndexTemplateService {
             finalSettings.put(finalTemplate.settings());
         }
 
+        warnIgnoreDynamicBeyondLimitIgnored(
+            "index template",
+            name,
+            finalTemplate == null ? null : finalTemplate.settings(),
+            finalSettings.build()
+        );
+
         var templateToValidate = indexTemplate.toBuilder().template(Template.builder(finalTemplate).settings(finalSettings)).build();
 
         validate(name, templateToValidate, additionalSettings);
@@ -858,6 +867,34 @@ public class MetadataIndexTemplateService {
                     + (indexTemplate.composedOf().size() > 0 ? "with component templates " + indexTemplate.composedOf() + " " : "")
                     + "is invalid",
                 e
+            );
+        }
+    }
+
+    /**
+     * Warns if the template itself sets {@code ignore_dynamic_beyond_limit: true} and the resolved mode is strictly columnar, where it is
+     * ignored. Only the template's own settings count, so built-in components like {@code logs@settings} don't trigger it.
+     */
+    private static void warnIgnoreDynamicBeyondLimitIgnored(
+        String type,
+        String name,
+        @Nullable Settings ownSettings,
+        Settings resolvedSettings
+    ) {
+        String key = MapperService.INDEX_MAPPING_IGNORE_DYNAMIC_BEYOND_LIMIT_SETTING.getKey();
+        if (ownSettings == null || ownSettings.getAsBoolean(key, false) == false) {
+            return;
+        }
+        IndexMode mode = IndexMode.fromIndexSettingsWithoutValidation(resolvedSettings);
+        if (MapperService.isIgnoreDynamicBeyondLimitIgnored(mode, IndexVersion.current())) {
+            deprecationLogger.warn(
+                DeprecationCategory.TEMPLATES,
+                "ignore_dynamic_beyond_limit_ignored_in_columnar_template",
+                "[{}: true] in {} [{}] is ignored in columnar index modes, because fields beyond the limit can't be kept in _source. "
+                    + "Documents that exceed the limit are rejected instead.",
+                key,
+                type,
+                name
             );
         }
     }

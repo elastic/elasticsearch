@@ -659,7 +659,8 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
         nestedAnalyzer().error(
             "FROM ne_rt_mix | EVAL o = items | WHERE NESTED_ANY(o, o.calc == 1)",
             containsString(
-                "Cannot use field [o.calc]: it is a field of nested [items] in [ne_rt_mix_b] and of the top-level documents in [ne_rt_mix_a]"
+                "Cannot use field [o.calc]: it is a field of nested [items] in [ne_rt_mix_b] "
+                    + "and of the top-level documents in [ne_rt_mix_a]"
             )
         );
     }
@@ -718,7 +719,8 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
             nestedAnalyzer().error(
                 query,
                 containsString(
-                    "Cannot use field [items.calc]: it is a field of nested [items] in [ne_rt_mix_b] and of the top-level documents in [ne_rt_mix_a]"
+                    "Cannot use field [items.calc]: it is a field of nested [items] in [ne_rt_mix_b] "
+                        + "and of the top-level documents in [ne_rt_mix_a]"
                 )
             );
         }
@@ -735,7 +737,8 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
         nestedAnalyzer().error(
             "FROM ne_rt_cross | WHERE NESTED_ANY(items.a == 1 AND items.b == 2) | KEEP id",
             containsString(
-                "Cannot use field [items.a]: it is a field of nested [items] in [ne_rt_cross_b] and of the top-level documents in [ne_rt_cross_a]"
+                "Cannot use field [items.a]: it is a field of nested [items] in [ne_rt_cross_b] "
+                    + "and of the top-level documents in [ne_rt_cross_a]"
             )
         );
     }
@@ -779,7 +782,8 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
         nestedAnalyzer().error(
             "FROM ne_rt_mix | EVAL items.calc = 1 | WHERE NESTED_ANY(items.calc == 1)",
             containsString(
-                "Cannot use field [items.calc]: it is a field of nested [items] in [ne_rt_mix_b] and of the top-level documents in [ne_rt_mix_a]"
+                "Cannot use field [items.calc]: it is a field of nested [items] in [ne_rt_mix_b] "
+                    + "and of the top-level documents in [ne_rt_mix_a]"
             )
         );
     }

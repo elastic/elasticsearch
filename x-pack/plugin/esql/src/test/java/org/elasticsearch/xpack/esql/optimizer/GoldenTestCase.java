@@ -145,13 +145,6 @@ public abstract class GoldenTestCase extends ESTestCase {
     private static final Pattern RANDOMIZED_RUNNER_SUFFIX_AT_END = Pattern.compile("(?:\\s+\\{[^}]*\\})+$");
 
     /**
-     * Fixed sample probability that is used for all query approximation plans.
-     * Normally it would be determined from subplan execution, but those are
-     * not supported in the golden tests.
-     */
-    private static final double SAMPLE_PROBABILITY = 0.0123456789;
-
-    /**
      * {@code {current}} checks the newest version range at {@link TransportVersion#current()}; {@code {historical}} checks
      * every range at a random defined version inside it. Two fixed values so muting one never disarms the other.
      * See GoldenTestsReadme.MD.
@@ -276,6 +269,7 @@ public abstract class GoldenTestCase extends ESTestCase {
         private QueryBuilder requestFilter;
         private Map<String, String> views = Map.of();
         private boolean singleConcreteIndex;
+        private Double sampleProbability;
         private EsqlFlags flags = EsqlFlags.withFetchPhase(EsqlFlags.FetchPhaseMode.DISABLED);
 
         private TestBuilder(
@@ -444,6 +438,16 @@ public abstract class GoldenTestCase extends ESTestCase {
 
         public TestBuilder singleConcreteIndex() {
             this.singleConcreteIndex = true;
+            return this;
+        }
+
+        /**
+         * Sets the sample probability of the sampled aggregates of a query approximation plan. It's required for a query
+         * that is approximated: normally it would be determined from subplan execution, but that isn't supported in the
+         * golden tests. With a FORK, it has to be below 1.0.
+         */
+        public TestBuilder sampleProbability(double sampleProbability) {
+            this.sampleProbability = sampleProbability;
             return this;
         }
 
@@ -652,6 +656,7 @@ public abstract class GoldenTestCase extends ESTestCase {
                 requestFilter,
                 views,
                 singleConcreteIndex,
+                sampleProbability,
                 flags
             );
         }
@@ -802,6 +807,7 @@ public abstract class GoldenTestCase extends ESTestCase {
         QueryBuilder requestFilter,
         Map<String, String> views,
         boolean singleConcreteIndex,
+        Double sampleProbability,
         EsqlFlags flags
     ) {
 
@@ -908,12 +914,16 @@ public abstract class GoldenTestCase extends ESTestCase {
                 // `SampleProbabilityPlaceholder`s. After subplan execution, these are replaced
                 // by literal sample probabilities. This is required for physical plan
                 // optimization. Since subplan execution is not done in the golden tests,
-                // manually replace the placeholders instead by a fixed value.
+                // manually replace the placeholders instead by the values of the test.
                 for (SampledAggregate aggregate : logicallyOptimized.collect(SampledAggregate.class)) {
+                    assertNotNull(
+                        "an approximated query needs a sample probability (see TestBuilder#sampleProbability)",
+                        sampleProbability
+                    );
                     logicallyOptimized = SampleProbability.substitute(
                         logicallyOptimized,
                         aggregate.sampleProbability(),
-                        SAMPLE_PROBABILITY,
+                        sampleProbability,
                         false
                     );
                 }

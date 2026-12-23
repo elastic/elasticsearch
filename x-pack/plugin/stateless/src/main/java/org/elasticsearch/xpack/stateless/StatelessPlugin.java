@@ -164,6 +164,7 @@ import org.elasticsearch.xpack.stateless.cache.BlobCacheManifestService;
 import org.elasticsearch.xpack.stateless.cache.DefaultEvictionPolicyFactory;
 import org.elasticsearch.xpack.stateless.cache.DefaultWarmingRatioProviderFactory;
 import org.elasticsearch.xpack.stateless.cache.EvictionPolicyFactory;
+import org.elasticsearch.xpack.stateless.cache.MergeBlobRegionPrefetchRunner;
 import org.elasticsearch.xpack.stateless.cache.SearchCommitPrefetcher;
 import org.elasticsearch.xpack.stateless.cache.SearchCommitPrefetcherDynamicSettings;
 import org.elasticsearch.xpack.stateless.cache.SearchCommitPrefetcherMetrics;
@@ -397,6 +398,7 @@ public class StatelessPlugin extends Plugin
     private final SetOnce<ReshardIndexService> reshardIndexService = new SetOnce<>();
     private final SetOnce<ClusterService> clusterService = new SetOnce<>();
     private final SetOnce<SearchCommitPrefetcher.PrefetchExecutor> prefetchExecutor = new SetOnce<>();
+    private final SetOnce<MergeBlobRegionPrefetchRunner> mergeBlobRegionPrefetchRunner = new SetOnce<>();
     private final SetOnce<BCCHeaderReadExecutor> bccHeaderReadExecutor = new SetOnce<>();
     private final SetOnce<SearchCommitPrefetcherDynamicSettings> prefetchingDynamicSettings = new SetOnce<>();
     private final SetOnce<IndexEngineDynamicSettings> indexEngineDynamicSettings = new SetOnce<>();
@@ -1081,7 +1083,16 @@ public class StatelessPlugin extends Plugin
         components.add(pitRelocationService);
 
         if (hasSearchRole) {
-            setAndGet(this.prefetchExecutor, new SearchCommitPrefetcher.PrefetchExecutor(threadPool));
+            setAndGet(this.prefetchExecutor, new SearchCommitPrefetcher.PrefetchExecutor(threadPool, meterRegistry));
+            setAndGet(
+                this.mergeBlobRegionPrefetchRunner,
+                new MergeBlobRegionPrefetchRunner(
+                    this.prefetchExecutor.get(),
+                    this.prefetchExecutor.get().maxRunningTasks(),
+                    threadPool,
+                    meterRegistry
+                )
+            );
             // it is imperative that we do not listen for dynamic settings updates within the prefetcher itself because the prefetcher is
             // created whenever we create the search engine and it might miss the settings that were updated before the node was started.
             // also note that we create one search engine per index so we could end up with many instances of settings listeners.
@@ -1804,6 +1815,7 @@ public class StatelessPlugin extends Plugin
                     sharedBlobCacheService.get(),
                     clusterService.get().getClusterSettings(),
                     prefetchExecutor.get(),
+                    mergeBlobRegionPrefetchRunner.get(),
                     prefetchingDynamicSettings.get(),
                     readerHeapBreaker.get(),
                     readerHeapMetrics.get(),

@@ -64,6 +64,7 @@ import org.elasticsearch.useragent.api.UserAgentParserRegistry;
 import org.elasticsearch.xpack.encryption.spi.EncryptionService;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.VerificationException;
+import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo;
 import org.elasticsearch.xpack.esql.action.EsqlQueryRequest;
 import org.elasticsearch.xpack.esql.action.EsqlResolveFieldsAction;
@@ -1007,6 +1008,7 @@ public class PlanExecutorMetricsTests extends ESTestCase {
     }
 
     public void testExplainDoesNotCountIndexModes() throws Exception {
+        assumeTrue("Requires EXPLAIN capability", EsqlCapabilities.Cap.EXPLAIN.isEnabled());
         IndexResolver indexResolver = new IndexResolver(mockClient(Map.of("logs-a", IndexMode.LOGSDB)), () -> true);
         try (
             DataSourceModule dataSourceModule = makeDataSourceModule();

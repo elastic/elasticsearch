@@ -391,8 +391,13 @@ public class CcrRollingUpgradeIT extends AbstractMultiClusterUpgradeTestCase {
     }
 
     private static void assertTotalHitCount(final String index, final int expectedTotalHits, final RestClient client) throws Exception {
-        assertOK(client.performRequest(new Request("POST", "/" + index + "/_refresh")));
-        assertBusy(() -> verifyTotalHitCount(index, expectedTotalHits, client));
+        // The refresh must be inside the retry: follower indices are created asynchronously by auto-follow, so the index may not exist yet
+        assertBusy(() -> {
+            final Request refreshRequest = new Request("POST", "/" + index + "/_refresh");
+            setIgnoredErrorResponseCodes(refreshRequest, RestStatus.NOT_FOUND); // trip the assertOK (i.e. retry) rather than throwing
+            assertOK(client.performRequest(refreshRequest));
+            verifyTotalHitCount(index, expectedTotalHits, client);
+        });
     }
 
     private static void verifyTotalHitCount(final String index, final int expectedTotalHits, final RestClient client) throws IOException {

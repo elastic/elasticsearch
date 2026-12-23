@@ -54,8 +54,7 @@ DECISION <name> = <question> [, <name> = <question>, ...]
 
 `timeout`
 :   (Optional) Timeout for each inference request (for example, `"30s"`). It
-    applies to each request, not to the whole query. If not specified, the
-    default inference timeout applies.
+    applies to each request, not to the whole query. Defaults to 30 seconds.
 
 ## Description
 
@@ -74,6 +73,12 @@ same input.
 `DECISION` sends one request per row, so the cost grows with the number of
 rows that reach it. Filter, sort, or [`SAMPLE`](/reference/query-languages/esql/commands/sample.md)
 the rows before the command, and limit them with `LIMIT`.
+
+`DECISION` processes at most `esql.command.decision.limit` rows, `1000` by
+default. Rows past the limit are dropped from the results, without a warning.
+To choose which rows are processed, filter, sort, or sample them before
+`DECISION`. A smaller `LIMIT` in the query lowers the cap, even when it comes
+after the command. A larger one doesn't raise it.
 
 If an inference request fails, the query doesn't fail. The rows in that request
 get `null` answers, and the query returns a warning.

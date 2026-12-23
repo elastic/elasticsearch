@@ -182,3 +182,60 @@ books:long | audience:keyword
 10         | adults
 10         | children
 ;
+
+
+a column called decision needs no quotes
+required_capability: decision_command
+
+ROW decision = "approved"
+| DECISION decision = PREDICATE("Is this positive?") ON decision WITH { "inference_id" : "test_decision" }
+| EVAL decision = ROUND(decision, 2)
+;
+
+decision:double
+0.08
+;
+
+
+decision after decision
+required_capability: decision_command
+
+ROW ticket = "Charged twice"
+| DECISION complaint = PREDICATE("Is the customer complaining?") ON ticket WITH { "inference_id" : "test_decision" }
+| DECISION team = CHOICE("Which team?", ["billing", "shipping"]) ON ticket, complaint WITH { "inference_id" : "test_decision" }
+| KEEP ticket, complaint, team
+;
+
+ticket:keyword | complaint:double | team:keyword
+Charged twice  | 0.81             | shipping
+;
+
+
+non string input is converted
+required_capability: decision_command
+
+ROW year = 2024
+| DECISION recent = PREDICATE("Is this recent?") ON year WITH { "inference_id" : "test_decision" }
+;
+
+year:integer | recent:double
+2024         | 0.96
+;
+
+
+limit after a filter on the answers is not pushed below decision
+required_capability: decision_command
+
+FROM employees
+| WHERE emp_no <= 10005
+| KEEP emp_no, first_name
+| SORT emp_no
+| DECISION senior = PREDICATE("Is this a senior engineer?") ON first_name WITH { "inference_id" : "test_decision" }
+| WHERE senior < 0.9
+| LIMIT 1
+| KEEP emp_no, senior
+;
+
+emp_no:integer | senior:double
+10003          | 0.88
+;

@@ -119,12 +119,13 @@ public class SampleProbability {
     }
 
     /**
-     * Substitutes the given {@link PlaceHolder} in the approximation plan
-     * by the actual sample probability. If the sample probability is 1.0, the
-     * SampledAggregate is also replaced by a regular Aggregate, a SampledTimeSeriesAggregate
-     * by a regular TimeSeriesAggregate, and the confidence interval by a trivial one.
+     * Substitutes the given {@link PlaceHolder} in the approximation plan by the actual probability.
      * <p>
-     * In a query with a merge (FORK), each branch has its own placeholder. If a sampled aggregate in a branch
+     * A sampled aggregate with a probability of 1.0 is replaced by a regular Aggregate, and a sampled
+     * time-series aggregate with a probability of 1.0 by a regular TimeSeriesAggregate. When nothing is
+     * sampled anymore, the confidence intervals are replaced by trivial ones.
+     * <p>
+     * In a query with a merge (FORK), each branch has its own placeholders. If a sampled aggregate in a branch
      * gets a probability of 1.0, the confidence intervals are kept: they're after the merge, and the other
      * branches may be sampled. Instead, the bucket values are set to the (non-sampled) aggregate value in that
      * branch.
@@ -135,15 +136,13 @@ public class SampleProbability {
         logicalPlan = logicalPlan.transformExpressionsDown(PlaceHolder.class, prob -> prob.equals(placeHolder) ? literal : prob);
 
         if (sampleProbability == 1.0) {
-            // The sampled time-series aggregate before the aggregate doesn't sample by itself.
             logicalPlan = logicalPlan.transformDown(
                 SampledAggregate.class,
-                aggregate -> ONE.equals(aggregate.sampleProbability())
-                    ? replaceSampledAggregate(aggregate).transformDown(
-                        SampledTimeSeriesAggregate.class,
-                        SampledTimeSeriesAggregate::withoutSampling
-                    )
-                    : aggregate
+                aggregate -> ONE.equals(aggregate.sampleProbability()) ? replaceSampledAggregate(aggregate) : aggregate
+            );
+            logicalPlan = logicalPlan.transformDown(
+                SampledTimeSeriesAggregate.class,
+                tsAgg -> ONE.equals(tsAgg.sampleProbability()) ? tsAgg.withoutSampling() : tsAgg
             );
             if (isForkBranch) {
                 // The buckets of the branch have the (non-sampled) aggregate value.
@@ -172,6 +171,8 @@ public class SampleProbability {
             logicalPlan = new PruneColumns().apply(logicalPlan);
         }
 
+        // TODO: when points are sampled, the confidence intervals don't capture the error of sampling points:
+        // their buckets are by time series, and without sampling time series, they're trivial.
         logicalPlan.setOptimized();
         return logicalPlan;
     }

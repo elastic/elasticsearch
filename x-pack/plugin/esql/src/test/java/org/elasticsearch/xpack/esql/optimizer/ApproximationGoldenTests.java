@@ -151,7 +151,11 @@ public class ApproximationGoldenTests extends GoldenTestCase {
             SET approximation={"rows": 10000};
             TS many_series
               | STATS s = SUM(RATE(requests)), a = AVG(LAST_OVER_TIME(value)) BY group, TBUCKET(1 hour)
-            """).stages(STAGES).since(ESQL_APPROXIMATION_TIME_SERIES).sampleProbability(SAMPLE_PROBABILITY).run();
+            """).stages(STAGES)
+            .since(ESQL_APPROXIMATION_TIME_SERIES)
+            .sampleProbability(SAMPLE_PROBABILITY)
+            .timeseriesSampleProbability(1.0)
+            .run();
     }
 
     /**
@@ -164,7 +168,12 @@ public class ApproximationGoldenTests extends GoldenTestCase {
             SET approximation={"rows": 10000};
             TS many_series
               | STATS s = SUM(RATE(requests)), a = AVG(LAST_OVER_TIME(value)) BY group, TBUCKET(1 hour)
-            """).stages(STAGES).since(ESQL_APPROXIMATION_TIME_SERIES).singleConcreteIndex().sampleProbability(SAMPLE_PROBABILITY).run();
+            """).stages(STAGES)
+            .since(ESQL_APPROXIMATION_TIME_SERIES)
+            .singleConcreteIndex()
+            .sampleProbability(SAMPLE_PROBABILITY)
+            .timeseriesSampleProbability(1.0)
+            .run();
     }
 
     // Regression for local-stage pruning of _fork sort key — see PruneConstantSortKeysFromOrderBy.

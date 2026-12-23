@@ -33,6 +33,7 @@ import org.elasticsearch.xpack.esql.plan.logical.LeafPlan;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.MergePlan;
 import org.elasticsearch.xpack.esql.plan.logical.SampledAggregate;
+import org.elasticsearch.xpack.esql.plan.logical.SampledTimeSeriesAggregate;
 import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesAggregate;
 import org.elasticsearch.xpack.esql.plan.logical.UnaryPlan;
 import org.elasticsearch.xpack.esql.plan.logical.join.InlineJoin;
@@ -213,6 +214,11 @@ public class Approximation implements ApproximationDriver {
      * (leaving the placeholders of the other branches untouched).
      */
     LogicalPlan substitute(LogicalPlan plan, double sampleProbability) {
+        for (SampledTimeSeriesAggregate tsAgg : logicalPlan.collect(SampledTimeSeriesAggregate.class)) {
+            // The sample probability of the time-series aggregate is 1.0, so whole time series are sampled.
+            // TODO: add sampling within large time series
+            plan = SampleProbability.substitute(plan, tsAgg.sampleProbability(), 1.0, isForkBranch);
+        }
         for (SampledAggregate aggregate : logicalPlan.collect(SampledAggregate.class)) {
             plan = SampleProbability.substitute(plan, aggregate.sampleProbability(), sampleProbability, isForkBranch);
         }

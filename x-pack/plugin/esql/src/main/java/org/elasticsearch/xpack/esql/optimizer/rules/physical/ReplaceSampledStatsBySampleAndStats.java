@@ -161,13 +161,15 @@ public class ReplaceSampledStatsBySampleAndStats extends PhysicalOptimizerRules.
      */
     private PhysicalPlan addSample(PhysicalPlan plan, Expression sampleProbability, long seed, @Nullable Attribute tsid) {
         return switch (plan) {
-            case SampledTimeSeriesAggregateExec tsAgg -> {
+            case TimeSeriesAggregateExec tsAgg -> {
                 // The data node phase of a time-series aggregate samples the same time series as its coordinator phase.
                 assert tsid == null || tsid.equals(tsAgg.tsid()) : "time-series aggregate phases that sample different time series";
-                yield tsAgg.withoutSampling().replaceChild(addSample(tsAgg.child(), sampleProbability, seed, tsAgg.tsid()));
+                // A time-series aggregate that doesn't sample points is a regular one already (see SampleProbability).
+                TimeSeriesAggregateExec regular = tsAgg instanceof SampledTimeSeriesAggregateExec sampled
+                    ? sampled.withoutSampling()
+                    : tsAgg;
+                yield regular.replaceChild(addSample(tsAgg.child(), sampleProbability, seed, tsAgg.tsid()));
             }
-            // A time-series aggregate below a sampled aggregate is always sampled (see ApproximationPlan).
-            case TimeSeriesAggregateExec ignored -> throw new IllegalStateException("time-series aggregate isn't sampled");
             case FragmentExec fragment -> fragment.withFragment(addSample(fragment.fragment(), sampleProbability, seed, tsid));
             // For join: add sampling to the left branch, which is the larger index.
             case LookupJoinExec lookupJoin -> lookupJoin.replaceChildren(
@@ -188,13 +190,13 @@ public class ReplaceSampledStatsBySampleAndStats extends PhysicalOptimizerRules.
 
     private LogicalPlan addSample(LogicalPlan plan, Expression sampleProbability, long seed, @Nullable Attribute tsid) {
         return switch (plan) {
-            case SampledTimeSeriesAggregate tsAgg -> {
+            case TimeSeriesAggregate tsAgg -> {
                 // The data node phase of a time-series aggregate samples the same time series as its coordinator phase.
                 assert tsid == null || tsid.equals(tsAgg.tsid()) : "time-series aggregate phases that sample different time series";
-                yield tsAgg.withoutSampling().replaceChild(addSample(tsAgg.child(), sampleProbability, seed, tsAgg.tsid()));
+                // A time-series aggregate that doesn't sample points is a regular one already (see SampleProbability).
+                TimeSeriesAggregate regular = tsAgg instanceof SampledTimeSeriesAggregate sampled ? sampled.withoutSampling() : tsAgg;
+                yield regular.replaceChild(addSample(tsAgg.child(), sampleProbability, seed, tsAgg.tsid()));
             }
-            // A time-series aggregate below a sampled aggregate is always sampled (see ApproximationPlan).
-            case TimeSeriesAggregate ignored -> throw new IllegalStateException("time-series aggregate isn't sampled");
             // For join: add sampling to the left branch, which is the larger index.
             case Join join -> join.replaceLeft(addSample(join.left(), sampleProbability, seed, tsid));
             case UnaryPlan unary -> unary.replaceChild(addSample(unary.child(), sampleProbability, seed, tsid));

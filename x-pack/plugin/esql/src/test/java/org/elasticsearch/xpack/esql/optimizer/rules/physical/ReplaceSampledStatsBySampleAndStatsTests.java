@@ -316,26 +316,6 @@ public class ReplaceSampledStatsBySampleAndStatsTests extends ESTestCase {
         assertCorrectedWith(result, probability);
     }
 
-    public void testReplace_timeSeries_rejectsUnsampledTimeSeriesAggregate() {
-        // A time-series aggregate below a sampled aggregate is always a SampledTimeSeriesAggregateExec. Sampling rows
-        // below a regular one would change the value of each time series, so a regular one is a planning bug.
-        TimeSeriesAggregateExec timeSeriesAggregate = new TimeSeriesAggregateExec(
-            Source.EMPTY,
-            esQueryExec(),
-            List.of(tsid()),
-            List.of(tsid()),
-            AggregatorMode.FINAL,
-            List.of(),
-            null,
-            null
-        );
-        Alias count = countApproximateAlias(Literal.keyword(Source.EMPTY, "*"));
-        SampledAggregateExec sampledAgg = sampledAggregate(timeSeriesAggregate, List.of(count), List.of(), AggregatorMode.SINGLE, 0.5);
-
-        IllegalStateException e = expectThrows(IllegalStateException.class, () -> applyRule(sampledAgg));
-        assertThat(e.getMessage(), equalTo("time-series aggregate isn't sampled"));
-    }
-
     private static MetadataAttribute tsid() {
         return new MetadataAttribute(Source.EMPTY, MetadataAttribute.TSID_FIELD, DataType.TSID_DATA_TYPE, false);
     }

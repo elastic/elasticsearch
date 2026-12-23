@@ -545,7 +545,7 @@ public class FillNull extends UnaryPlan implements TelemetryAware, PostAnalysisV
      * The targeted columns that were left unchanged - whatever the reason: the type has no default under
      * {@code DEFAULT}, the value's type is incompatible, the value is out of range for the column, a string could not be
      * parsed into it, the column is {@code null}-typed, or it is an {@link UnsupportedAttribute} that a {@code *} swept up and that is
-     * not {@link UnsupportedAttribute#isAlwaysNull() always null}. {@code FILLNULL} never fails over any of these; they are all
+     * not {@link Attribute#isAlwaysNull() always null}. {@code FILLNULL} never fails over any of these; they are all
      * reported by {@code WarnUnfillableFillNull}, so this list is what it warns about. Only meaningful once the node is
      * resolved.
      */
@@ -564,7 +564,7 @@ public class FillNull extends UnaryPlan implements TelemetryAware, PostAnalysisV
                     continue;
                 }
                 // An unsupported column that is always null holds nothing a fill would replace, so nothing was left unfilled.
-                if (attr instanceof UnsupportedAttribute unsupported && unsupported.isAlwaysNull()) {
+                if (attr.isAlwaysNull()) {
                     continue;
                 }
                 if ((attr.resolved() || attr instanceof UnsupportedAttribute) && filled.contains(attr.name()) == false) {

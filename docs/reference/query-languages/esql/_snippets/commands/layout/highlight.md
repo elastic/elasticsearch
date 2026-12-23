@@ -1,8 +1,3 @@
-```yaml {applies_to}
-stack: ga 9.6+
-serverless: ga
-```
-
 The `HIGHLIGHT` [processing command](/reference/query-languages/esql/commands/processing-commands.md)
 extracts and highlights matching text snippets from one or more fields based on a
 full-text query. Matching terms are wrapped in highlight tags, bringing the

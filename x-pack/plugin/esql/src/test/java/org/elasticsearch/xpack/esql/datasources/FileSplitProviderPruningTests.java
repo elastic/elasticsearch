@@ -257,6 +257,7 @@ public class FileSplitProviderPruningTests extends ESTestCase {
                 Settings.EMPTY,
                 null,
                 listingService,
+                null,
                 null
             );
 
@@ -288,6 +289,7 @@ public class FileSplitProviderPruningTests extends ESTestCase {
                 Settings.EMPTY,
                 null,
                 new DatasetListingService(Settings.EMPTY, null, null, null, null),
+                null,
                 null
             );
             Map<String, Object> ffwConfig = Map.of("schema_resolution", "first_file_wins");

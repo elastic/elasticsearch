@@ -76,6 +76,10 @@ Units are configured at registration time of the metric.
 combinations of attribute values. Beyond that, new combinations are merged into a single series with the
 `otel.metric.overflow: true` attribute, losing their attribute values.
 
+Each attribute also multiplies the series every node exports. To keep this bounded, a group of metrics can declare its
+attributes and their values in a `MetricAttributeSchema` and check what it records against it, as the search and ES|QL
+query metrics do.
+
 It is not always straight forward to decide if something should be part of the metric name or an attribute (dimension) of that metric.  As a rule of thumb:
 - any aggregation across any dimensions of a metric should be meaningful, and
 - meaningful aggregations should be possible without having to aggregate over different metrics.

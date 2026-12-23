@@ -115,22 +115,13 @@ tasks.named('prepareDraSnapshotMavenAggregation').configure {
  * */
 
 
-class StepExpansion {
-  String templatePath
-  List<Version> versions
-  String variable
-}
-
-class ListExpansion {
-  List<Version> versions
-  String variable
-}
-
 // Filters out intermediate patch releases to reduce the load of CI testing
 def filterIntermediatePatches = { List<Version> versions ->
   versions.groupBy { "${it.major}.${it.minor}" }.values().collect { it.max() }
 }
 
+// Writes the version lists CI tests against. Pipelines read them when they are uploaded (see
+// .buildkite/scripts/pipelines/render.ts and .buildkite/scripts/pull-request), so no pipeline file is generated here.
 tasks.register("updateCIBwcVersions") {
   // resolve files via a captured directory; calling project.file() from closures at execution time is unsupported by the configuration cache
   def projectDir = layout.projectDirectory
@@ -140,112 +131,26 @@ tasks.register("updateCIBwcVersions") {
   def released = project.buildParams.bwcVersions.released
   def currentMajor = VersionProperties.elasticsearchVersion.major
   def currentMinor = VersionProperties.elasticsearchVersion.minor
-  def writeVersions = { File file, List<Version> versions ->
+  def writeVersions = { File file, String key, List<Version> versions ->
     file.text = ""
-    file << "BWC_VERSION:\n"
+    file << "${key}:\n"
     versions.each {
       file << "  - \"$it\"\n"
     }
   }
 
-  def writeBuildkitePipeline = { String outputFilePath,
-                                 String pipelineTemplatePath,
-                                 List<ListExpansion> listExpansions,
-                                 List<StepExpansion> stepExpansions = [] ->
-    def outputFile = projectDir.file(outputFilePath).asFile
-    def pipelineTemplate = projectDir.file(pipelineTemplatePath).asFile
-
-    def pipeline = pipelineTemplate.text
-
-    listExpansions.each { expansion ->
-      def listString = "[" + expansion.versions.collect { "\"${it}\"" }.join(", ") + "]"
-      pipeline = pipeline.replaceAll('\\$' + expansion.variable, listString)
-    }
-
-    stepExpansions.each { expansion ->
-      def steps = ""
-      expansion.versions.each {
-        steps += "\n" + projectDir.file(expansion.templatePath).asFile.text.replaceAll('\\$BWC_VERSION', it.toString())
-      }
-      pipeline = pipeline.replaceAll(' *\\$' + expansion.variable, steps)
-    }
-
-    outputFile.text = "# This file is auto-generated. See ${pipelineTemplatePath}\n" + pipeline
-  }
-
-  // Writes a Buildkite pipelime from a template, and replaces a variable with an array of versions
-  // Useful for writing a list of versions in a matrix configuration
-  def expandList = { String outputFilePath, String pipelineTemplatePath, String variable, List<Version> versions ->
-    writeBuildkitePipeline(outputFilePath, pipelineTemplatePath, [new ListExpansion(versions: versions, variable: variable)])
-  }
-
-  // Writes a Buildkite pipeline from a template, and replaces $BWC_STEPS with a list of steps, one for each version
-  // Useful when you need to configure more versions than are allowed in a matrix configuration
-  def expandBwcSteps = { String outputFilePath, String pipelineTemplatePath, String stepTemplatePath, List<Version> versions ->
-    writeBuildkitePipeline(
-      outputFilePath,
-      pipelineTemplatePath,
-      [],
-      [new StepExpansion(templatePath: stepTemplatePath, versions: versions, variable: "BWC_STEPS")]
-    )
-  }
-
   doLast {
-    writeVersions(projectDir.file(".ci/bwcVersions").asFile, filterIntermediatePatches(indexCompatible))
-    writeVersions(projectDir.file(".ci/snapshotBwcVersions").asFile, filterIntermediatePatches(unreleasedIndexCompatible))
-    expandList(
-      ".buildkite/pipelines/lucene-snapshot/run-tests.yml",
-      ".buildkite/pipelines/lucene-snapshot/run-tests.template.yml",
-      "BWC_LIST",
+    writeVersions(projectDir.file(".ci/bwcVersions").asFile, "BWC_VERSION", filterIntermediatePatches(indexCompatible))
+    writeVersions(
+      projectDir.file(".ci/snapshotBwcVersions").asFile,
+      "BWC_VERSION",
       filterIntermediatePatches(unreleasedIndexCompatible)
     )
-    expandList(
-      ".buildkite/pipelines/intake.yml",
-      ".buildkite/pipelines/intake.template.yml",
-      "BWC_LIST",
-      filterIntermediatePatches(unreleasedIndexCompatible)
-    )
-    expandList(
-      ".buildkite/pipelines/periodic-fwc.yml",
-      ".buildkite/pipelines/periodic-fwc.template.yml",
-      "FWC_LIST",
+    // forward compatibility tests run against the released patches of this branch's own minor
+    writeVersions(
+      projectDir.file(".ci/fwcVersions").asFile,
+      "FWC_VERSION",
       released.findAll { it.major == currentMajor && it.minor == currentMinor }
-    )
-    writeBuildkitePipeline(
-      ".buildkite/pipelines/periodic.yml",
-      ".buildkite/pipelines/periodic.template.yml",
-      [
-        new ListExpansion(versions: filterIntermediatePatches(unreleasedIndexCompatible), variable: "BWC_LIST"),
-      ],
-      [
-        new StepExpansion(
-          templatePath: ".buildkite/pipelines/periodic.bwc.template.yml",
-          versions: filterIntermediatePatches(indexCompatible),
-          variable: "BWC_STEPS"
-        ),
-      ]
-    )
-
-    writeBuildkitePipeline(
-      ".buildkite/pipelines/periodic-java-ea.yml",
-      ".buildkite/pipelines/periodic-java-ea.template.yml",
-      [
-        new ListExpansion(versions: filterIntermediatePatches(unreleasedIndexCompatible), variable: "BWC_LIST"),
-      ],
-      [
-        new StepExpansion(
-          templatePath: ".buildkite/pipelines/periodic-java-ea.bwc.template.yml",
-          versions: filterIntermediatePatches(indexCompatible),
-          variable: "BWC_STEPS"
-        ),
-      ]
-    )
-
-    expandBwcSteps(
-      ".buildkite/pipelines/periodic-packaging.yml",
-      ".buildkite/pipelines/periodic-packaging.template.yml",
-      ".buildkite/pipelines/periodic-packaging.bwc.template.yml",
-      filterIntermediatePatches(indexCompatible)
     )
   }
 }
@@ -462,15 +367,10 @@ allprojects {
     }
   }
 
-  project.afterEvaluate {
-    // Ensure similar tasks in dependent projects run first. The projectsEvaluated here is
-    // important because, while dependencies.all will pickup future dependencies,
-    // it is not necessarily true that the task exists in both projects at the time
-    // the dependency is added.
-    if (project.path == ':test:framework') {
-      // :test:framework:test cannot run before and after :server:test
-      return
-    }
+  // Ensure similar tasks in dependent projects run first. tasks.matching(...).configureEach is lazy, so tasks
+  // registered later are still picked up and no afterEvaluate is needed.
+  // :test:framework:test cannot run before and after :server:test
+  if (project.path != ':test:framework') {
     tasks.matching { it.name.equals('integTest') }.configureEach { integTestTask ->
       integTestTask.mustRunAfter tasks.matching { it.name.equals("test") }
     }

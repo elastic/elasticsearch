@@ -9,10 +9,15 @@
 
 package org.elasticsearch.index.query;
 
+import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.queries.intervals.FilteredIntervalsSource;
 import org.apache.lucene.queries.intervals.IntervalIterator;
+import org.apache.lucene.queries.intervals.IntervalMatchesIterator;
 import org.apache.lucene.queries.intervals.Intervals;
 import org.apache.lucene.queries.intervals.IntervalsSource;
+import org.apache.lucene.search.MatchesIterator;
+import org.apache.lucene.search.Query;
+import org.apache.lucene.search.QueryVisitor;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.ParsingException;
@@ -41,6 +46,7 @@ import org.elasticsearch.xcontent.XContentParser;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -80,7 +86,7 @@ public abstract class IntervalsSourceProvider implements NamedWriteable, ToXCont
      * each alternative. That is only safe where nothing needs the other intervals, so we only group where every
      * enclosing source up to the query is an {@code any_of} or an {@code all_of} without a filter whose sub-sources
      * all split into fixed-width pieces, see {@link Combine#getSizedSource}. Everywhere else, e.g. in a filter, in
-     * a phrase or under {@code max_gaps} next to a sub-source with a variable width, next to an equal sub-source, or
+     * a phrase or in a combination of alternatives with one of variable width, next to an equal sub-source, or
      * in a filtered source, we build the source without grouping, as before. Lucene 11 groups in all of these places
      * and can lose or gain matches there.
      * <p>
@@ -110,16 +116,31 @@ public abstract class IntervalsSourceProvider implements NamedWriteable, ToXCont
      *   {@link Disjunction#groupByWidth}, builds the same source without grouping, for where grouping is not safe. It
      *   reuses the sources already built for the alternatives, and is only called where needed, since building some
      *   sources without grouping can fail with too many disjunctions to expand. {@code null} if nothing is grouped.</li>
+     *   <li>{@code pieces}: for a disjunction that does not split into fixed-width pieces only, its alternatives
+     *   separated into those that do and those that do not, so that an enclosing combination can keep the former
+     *   grouped where they are not combined with the latter, see {@link Combine#getSizedSource}. {@code null} if
+     *   there is nothing to keep grouped.</li>
      * </ul>
      * See {@link #getSizedSource}.
      */
-    record SizedSource(IntervalsSource source, int width, boolean fixedPieces, @Nullable Supplier<IntervalsSource> ungroupedSupplier) {
+    record SizedSource(
+        IntervalsSource source,
+        int width,
+        boolean fixedPieces,
+        @Nullable Supplier<IntervalsSource> ungroupedSupplier,
+        @Nullable PiecesByWidth pieces
+    ) {
         static final int VARIABLE_WIDTH = -1;
 
         SizedSource {
             Objects.requireNonNull(source);
             assert width > 0 || width == VARIABLE_WIDTH : width;
             assert width == VARIABLE_WIDTH || fixedPieces : "a fixed-width source is a fixed-width piece";
+            assert pieces == null || fixedPieces == false : "only a source with variable-width pieces is split";
+        }
+
+        SizedSource(IntervalsSource source, int width, boolean fixedPieces, @Nullable Supplier<IntervalsSource> ungroupedSupplier) {
+            this(source, width, fixedPieces, ungroupedSupplier, null);
         }
 
         SizedSource(IntervalsSource source, int width) {
@@ -158,6 +179,90 @@ public abstract class IntervalsSourceProvider implements NamedWriteable, ToXCont
                 ungrouped.add(source.ungrouped());
             }
             return ungrouped;
+        }
+    }
+
+    /**
+     * The alternatives of a disjunction, separated by whether they split into fixed-width pieces. Each part is built
+     * as a disjunction that Lucene pulls up into the same pieces as the disjunction of all alternatives, so the
+     * alternatives themselves are not expanded.
+     *
+     * @param fixed    the alternatives that split into fixed-width pieces, grouped by width
+     * @param variable the other alternatives; none of them can match a single position, so that Lucene does not
+     *                 merge any of their pieces with the single-position pieces of {@code fixed}
+     */
+    record PiecesByWidth(SizedSource fixed, List<SizedSource> variable) {
+        IntervalsSource fixedSource(boolean grouped) {
+            return withoutExpanding(grouped ? fixed.source() : fixed.ungrouped());
+        }
+
+        /**
+         * Built without grouping, and only where needed, since that can fail with too many disjunctions to expand.
+         */
+        IntervalsSource variableSource() {
+            return withoutExpanding(Intervals.or(SizedSource.ungrouped(variable)));
+        }
+    }
+
+    /**
+     * Lucene pulls up a disjunction into its alternatives, but does not expand the disjunctions within them. A
+     * disjunction of a single alternative, e.g. after removing equal ones, is that alternative, which would be
+     * expanded, so this wraps it, unless it is itself a disjunction of alternatives.
+     */
+    static IntervalsSource withoutExpanding(IntervalsSource disjunction) {
+        IntervalsSource wrapped = new UnexpandedIntervalsSource(disjunction);
+        // Intervals.or flattens a disjunction into its alternatives
+        return Intervals.or(disjunction, wrapped).pullUpDisjunctions().size() > 2 ? disjunction : wrapped;
+    }
+
+    /**
+     * Wraps a source and overrides pullUpDisjunctions so that it is always seen as a single disjunct.
+     */
+    private static class UnexpandedIntervalsSource extends IntervalsSource {
+        private final IntervalsSource in;
+
+        UnexpandedIntervalsSource(IntervalsSource in) {
+            this.in = in;
+        }
+
+        @Override
+        public IntervalIterator intervals(String field, LeafReaderContext ctx) throws IOException {
+            return in.intervals(field, ctx);
+        }
+
+        @Override
+        public IntervalMatchesIterator matches(String field, LeafReaderContext ctx, int doc) throws IOException {
+            return in.matches(field, ctx, doc);
+        }
+
+        @Override
+        public void visit(String field, QueryVisitor visitor) {
+            in.visit(field, visitor);
+        }
+
+        @Override
+        public int minExtent() {
+            return in.minExtent();
+        }
+
+        @Override
+        public Collection<IntervalsSource> pullUpDisjunctions() {
+            return List.of(this);
+        }
+
+        @Override
+        public boolean equals(Object other) {
+            return other instanceof UnexpandedIntervalsSource that && in.equals(that.in);
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(UnexpandedIntervalsSource.class, in);
+        }
+
+        @Override
+        public String toString() {
+            return "UNEXPANDED(" + in + ")";
         }
     }
 
@@ -208,12 +313,14 @@ public abstract class IntervalsSourceProvider implements NamedWriteable, ToXCont
                 return Regexp.fromXContent(parser);
             case "range":
                 return Range.fromXContent(parser);
+            case "between":
+                return Between.fromXContent(parser);
         }
         throw new ParsingException(
             parser.getTokenLocation(),
             "Unknown interval type ["
                 + parser.currentName()
-                + "], expecting one of [match, any_of, all_of, prefix, wildcard, regexp, range]"
+                + "], expecting one of [match, any_of, all_of, prefix, wildcard, regexp, range, between]"
         );
     }
 
@@ -517,8 +624,31 @@ public abstract class IntervalsSourceProvider implements NamedWriteable, ToXCont
                 source,
                 width,
                 fixedPieces,
-                SizedSource.ungroupedSupplier(grouped, () -> Intervals.or(SizedSource.ungrouped(alternatives)))
+                SizedSource.ungroupedSupplier(grouped, () -> Intervals.or(SizedSource.ungrouped(alternatives))),
+                fixedPieces ? null : piecesByWidth(alternatives)
             );
+        }
+
+        /**
+         * Separates alternatives that split into fixed-width pieces from the others, if none of the latter can match a
+         * single position.
+         */
+        private static PiecesByWidth piecesByWidth(List<SizedSource> alternatives) {
+            List<SizedSource> fixed = new ArrayList<>(alternatives.size());
+            List<SizedSource> variable = new ArrayList<>();
+            for (SizedSource alternative : alternatives) {
+                if (alternative.fixedPieces()) {
+                    fixed.add(alternative);
+                } else if (alternative.source().minExtent() > 1) {
+                    variable.add(alternative);
+                } else {
+                    return null;
+                }
+            }
+            if (fixed.isEmpty() || variable.isEmpty()) {
+                return null;
+            }
+            return new PiecesByWidth(groupByWidth(fixed), variable);
         }
 
         @Override
@@ -636,7 +766,9 @@ public abstract class IntervalsSourceProvider implements NamedWriteable, ToXCont
          * {@code max_gaps: 2} over {@code any_of("a a", "b b")}, {@code c} and an ordered {@code e}...{@code f},
          * {@code [3,10]} has 3 gaps and hides {@code [0,10]}, which has 2. A filter needs all intervals of what it
          * filters. In these cases we build the sub-sources without grouping, as before. An enclosing combination makes
-         * the same decision about this one, which only reports fixed-width pieces if it is a block.
+         * the same decision about this one, which only reports fixed-width pieces if it is a block. Under
+         * {@code max_gaps}, this only applies to the combinations of alternatives that contain a variable-width piece,
+         * and the others stay grouped, see {@link #combineByPieceWidth}.
          * <p>
          * An ordered or unordered combination also builds its sub-sources without grouping if any of them are equal
          * without grouping, see {@link #equalUngroupedSubSources}. Lucene 11 groups in all of these cases.
@@ -654,10 +786,22 @@ public abstract class IntervalsSourceProvider implements NamedWriteable, ToXCont
                 IntervalsSource source = IntervalBuilder.combineSources(SizedSource.ungrouped(sized), maxGaps, ordered);
                 return SizedSource.variable(filter.filter(source, ctx, fieldType));
             }
-            boolean isBlock = sized.size() == 1 || (ordered && maxGaps == 0);
+            if (sized.size() == 1) {
+                // builds the sub-source unchanged
+                return sized.get(0);
+            }
+            boolean isBlock = ordered && maxGaps == 0;
             if (sized.size() > 1) {
                 List<IntervalsSource> ungroupedSubSources = null;
                 if (fixedPieces == false) {
+                    IntervalsSource byPieceWidth = isBlock || maxGaps < 0 ? null : combineByPieceWidth(sized, maxGaps, ordered);
+                    if (byPieceWidth != null) {
+                        Supplier<IntervalsSource> ungrouped = SizedSource.ungroupedSupplier(
+                            true,
+                            () -> IntervalBuilder.combineSources(SizedSource.ungrouped(sized), maxGaps, ordered)
+                        );
+                        return new SizedSource(byPieceWidth, SizedSource.VARIABLE_WIDTH, false, ungrouped);
+                    }
                     ungroupedSubSources = SizedSource.ungrouped(sized);
                 } else if (isBlock == false) {
                     ungroupedSubSources = equalUngroupedSubSources(sized);
@@ -693,6 +837,70 @@ public abstract class IntervalsSourceProvider implements NamedWriteable, ToXCont
                 return new SizedSource(source, SizedSource.VARIABLE_WIDTH, fixedPieces, ungrouped);
             }
             return new SizedSource(source, (int) width, true, ungrouped);
+        }
+
+        /**
+         * Builds a {@code max_gaps} combination of sub-sources that do not all split into fixed-width pieces as one
+         * combination of the alternatives that do, kept grouped, and others that expand every combination with a
+         * variable-width piece, as Lucene 11 does. Lucene expands each of these into the pieces it would have
+         * expanded the combination of the ungrouped sub-sources into, except that the pieces of the first one keep
+         * their groups. Returns {@code null} if that keeps nothing grouped or could change which sub-sources Lucene
+         * treats as equal, see {@link #equalUngroupedSubSources}.
+         * <p>
+         * With sub-sources {@code F1|V1} and {@code F2|V2}, where {@code F} are the alternatives that split into
+         * fixed-width pieces and {@code V} the others, this builds {@code F1 F2} grouped, {@code V1 (F2|V2)} and
+         * {@code F1 V2} ungrouped. Without this, a single variable-width alternative expands every group of every
+         * sub-source, and the number of pieces goes from the product of the number of widths back to the product of
+         * the number of alternatives.
+         * <p>
+         * Only a {@code max_gaps} combination expands its disjunctions when it is built. Others keep the
+         * disjunctions, and only the minimal intervals over all their alternatives, unless an enclosing source
+         * expands them, so they are built as one combination as before.
+         */
+        static IntervalsSource combineByPieceWidth(List<SizedSource> sized, int maxGaps, boolean ordered) {
+            boolean grouped = false;
+            for (SizedSource sub : sized) {
+                if (sub.fixedPieces() == false && sub.pieces() == null) {
+                    // every combination contains a variable-width piece of this sub-source
+                    return null;
+                }
+                grouped |= sub.fixedPieces() ? sub.grouped() : sub.pieces().fixed().grouped();
+            }
+            if (grouped == false) {
+                return null;
+            }
+            List<IntervalsSource> fixedGrouped = new ArrayList<>(sized.size());
+            List<IntervalsSource> fixedUngrouped = new ArrayList<>(sized.size());
+            for (SizedSource sub : sized) {
+                fixedGrouped.add(sub.fixedPieces() ? sub.source() : sub.pieces().fixedSource(true));
+                fixedUngrouped.add(sub.fixedPieces() ? sub.ungrouped() : sub.pieces().fixedSource(false));
+            }
+            List<IntervalsSource> ungrouped = SizedSource.ungrouped(sized);
+            if (hasEqual(ungrouped) || hasEqual(fixedGrouped) || hasEqual(fixedUngrouped)) {
+                return null;
+            }
+            List<IntervalsSource> combinations = new ArrayList<>();
+            combinations.add(IntervalBuilder.combineSources(fixedGrouped, maxGaps, ordered));
+            // the combinations whose first variable-width piece comes from the i-th sub-source
+            for (int i = 0; i < sized.size(); i++) {
+                SizedSource sub = sized.get(i);
+                if (sub.fixedPieces()) {
+                    continue;
+                }
+                List<IntervalsSource> subSources = new ArrayList<>(sized.size());
+                subSources.addAll(fixedUngrouped.subList(0, i));
+                subSources.add(sub.pieces().variableSource());
+                subSources.addAll(ungrouped.subList(i + 1, sized.size()));
+                if (hasEqual(subSources)) {
+                    return null;
+                }
+                combinations.add(IntervalBuilder.combineSources(subSources, maxGaps, ordered));
+            }
+            return Intervals.or(combinations);
+        }
+
+        private static boolean hasEqual(List<IntervalsSource> sources) {
+            return new HashSet<>(sources).size() < sources.size();
         }
 
         /**
@@ -1552,6 +1760,426 @@ public abstract class IntervalsSourceProvider implements NamedWriteable, ToXCont
 
         String getUseField() {
             return useField;
+        }
+    }
+
+    /**
+     * Keeps the matches of a sub-rule that lie between two positions of the field, for example to find terms or phrases near
+     * the start of a field, such as the first words of a title.
+     * <p>
+     * A match is kept if it starts at or after {@code start_position} and ends before {@code end_position}. Positions are
+     * counted from the start of the field: for a field with multiple values, they keep counting across values.
+     */
+    public static class Between extends IntervalsSourceProvider implements VersionedNamedWriteable {
+
+        public static final String NAME = "between";
+
+        static final TransportVersion INTERVALS_BETWEEN_RULE = TransportVersion.fromName("intervals_between_rule");
+
+        private static final ParseField START_POSITION_FIELD = new ParseField("start_position");
+        private static final ParseField END_POSITION_FIELD = new ParseField("end_position");
+        private static final ParseField INTERVALS_FIELD = new ParseField("intervals");
+
+        private final IntervalsSourceProvider source;
+        private final Integer startPosition;
+        private final Integer endPosition;
+
+        /**
+         * @param startPosition the first position a match may start at, or {@code null} for the start of the field
+         * @param endPosition the position a match must end before, or {@code null} for no limit
+         */
+        public Between(IntervalsSourceProvider source, @Nullable Integer startPosition, @Nullable Integer endPosition) {
+            this.source = Objects.requireNonNull(source, "[" + NAME + "] requires [" + INTERVALS_FIELD.getPreferredName() + "]");
+            if (startPosition == null && endPosition == null) {
+                throw new IllegalArgumentException(
+                    "["
+                        + NAME
+                        + "] requires at least one of ["
+                        + START_POSITION_FIELD.getPreferredName()
+                        + "] and ["
+                        + END_POSITION_FIELD.getPreferredName()
+                        + "]"
+                );
+            }
+            checkNotNegative(START_POSITION_FIELD, startPosition);
+            checkNotNegative(END_POSITION_FIELD, endPosition);
+            if (startPosition != null && endPosition != null && endPosition < startPosition) {
+                throw new IllegalArgumentException(
+                    "["
+                        + END_POSITION_FIELD.getPreferredName()
+                        + "] of the ["
+                        + NAME
+                        + "] rule must be >= ["
+                        + START_POSITION_FIELD.getPreferredName()
+                        + "], got ["
+                        + endPosition
+                        + "] and ["
+                        + startPosition
+                        + "]"
+                );
+            }
+            this.startPosition = startPosition;
+            this.endPosition = endPosition;
+        }
+
+        private static void checkNotNegative(ParseField field, Integer value) {
+            if (value != null && value < 0) {
+                throw new IllegalArgumentException(
+                    "[" + field.getPreferredName() + "] of the [" + NAME + "] rule must be >= 0, got [" + value + "]"
+                );
+            }
+        }
+
+        public Between(StreamInput in) throws IOException {
+            this.source = in.readNamedWriteable(IntervalsSourceProvider.class);
+            this.startPosition = in.readOptionalVInt();
+            this.endPosition = in.readOptionalVInt();
+        }
+
+        @Override
+        public IntervalsSource getSource(SearchExecutionContext context, TextFamilyFieldType fieldType) throws IOException {
+            // the filter needs all intervals of its source, so it does not group alternatives, see getUngroupedSource
+            return new BetweenIntervalsSource(
+                source.getUngroupedSource(context, fieldType),
+                startPosition == null ? 0 : startPosition,
+                endPosition == null ? Integer.MAX_VALUE : endPosition
+            );
+        }
+
+        @Override
+        public void extractFields(Set<String> fields) {
+            source.extractFields(fields);
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) return true;
+            if (o == null || getClass() != o.getClass()) return false;
+            Between that = (Between) o;
+            return Objects.equals(startPosition, that.startPosition)
+                && Objects.equals(endPosition, that.endPosition)
+                && Objects.equals(source, that.source);
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(source, startPosition, endPosition);
+        }
+
+        @Override
+        public String getWriteableName() {
+            return NAME;
+        }
+
+        @Override
+        public TransportVersion getMinimalSupportedVersion() {
+            return INTERVALS_BETWEEN_RULE;
+        }
+
+        @Override
+        public void writeTo(StreamOutput out) throws IOException {
+            if (out.getTransportVersion().supports(INTERVALS_BETWEEN_RULE) == false) {
+                throw new IllegalArgumentException(
+                    "the [" + NAME + "] intervals rule is not supported by all nodes of the cluster, upgrade them to use it"
+                );
+            }
+            out.writeNamedWriteable(source);
+            out.writeOptionalVInt(startPosition);
+            out.writeOptionalVInt(endPosition);
+        }
+
+        @Override
+        public XContentBuilder toXContent(XContentBuilder builder, Params params) throws IOException {
+            builder.startObject(NAME);
+            if (startPosition != null) {
+                builder.field(START_POSITION_FIELD.getPreferredName(), startPosition);
+            }
+            if (endPosition != null) {
+                builder.field(END_POSITION_FIELD.getPreferredName(), endPosition);
+            }
+            builder.startObject(INTERVALS_FIELD.getPreferredName());
+            source.toXContent(builder, params);
+            builder.endObject();
+            return builder.endObject();
+        }
+
+        private static final ConstructingObjectParser<Between, Void> PARSER = new ConstructingObjectParser<>(
+            NAME,
+            args -> new Between((IntervalsSourceProvider) args[0], (Integer) args[1], (Integer) args[2])
+        );
+        static {
+            PARSER.declareObject(constructorArg(), (p, c) -> IntervalsSourceProvider.parseInnerIntervals(p), INTERVALS_FIELD);
+            PARSER.declareInt(optionalConstructorArg(), START_POSITION_FIELD);
+            PARSER.declareInt(optionalConstructorArg(), END_POSITION_FIELD);
+        }
+
+        public static Between fromXContent(XContentParser parser) throws IOException {
+            return PARSER.parse(parser, null);
+        }
+
+        IntervalsSourceProvider getIntervals() {
+            return source;
+        }
+
+        Integer getStartPosition() {
+            return startPosition;
+        }
+
+        Integer getEndPosition() {
+            return endPosition;
+        }
+    }
+
+    /**
+     * Keeps the intervals of a source that start at or after {@code start} and end before {@code end}, see {@link Between}.
+     */
+    static class BetweenIntervalsSource extends IntervalsSource {
+
+        private final IntervalsSource in;
+        private final int start;
+        private final int end;
+
+        BetweenIntervalsSource(IntervalsSource in, int start, int end) {
+            this.in = Objects.requireNonNull(in);
+            this.start = start;
+            this.end = end;
+        }
+
+        @Override
+        public IntervalIterator intervals(String field, LeafReaderContext ctx) throws IOException {
+            IntervalIterator it = in.intervals(field, ctx);
+            return it == null ? null : new BetweenIntervalIterator(it, start, end);
+        }
+
+        @Override
+        public IntervalMatchesIterator matches(String field, LeafReaderContext ctx, int doc) throws IOException {
+            IntervalMatchesIterator mi = in.matches(field, ctx, doc);
+            if (mi == null) {
+                return null;
+            }
+            BetweenIntervalMatchesIterator between = new BetweenIntervalMatchesIterator(mi, start, end);
+            // a source returns null for a document without matches
+            return between.advanceToNextMatch() ? between : null;
+        }
+
+        /**
+         * Pulls the alternatives of a disjunction in the source up through this source, so that an enclosing ordered,
+         * unordered or {@code max_gaps} source can combine each of them. Otherwise the disjunction only returns its
+         * minimal intervals, and an interval of one alternative can hide the longer interval of another that the
+         * enclosing source needs: in {@code a b c}, {@code a} hides {@code a b} that is next to {@code c}.
+         */
+        @Override
+        public Collection<IntervalsSource> pullUpDisjunctions() {
+            Collection<IntervalsSource> inner = in.pullUpDisjunctions();
+            if (inner.size() == 1) {
+                return List.of(this);
+            }
+            List<IntervalsSource> pulledUp = new ArrayList<>(inner.size());
+            for (IntervalsSource source : inner) {
+                pulledUp.add(new BetweenIntervalsSource(source, start, end));
+            }
+            return pulledUp;
+        }
+
+        @Override
+        public void visit(String field, QueryVisitor visitor) {
+            in.visit(field, visitor);
+        }
+
+        @Override
+        public int minExtent() {
+            return in.minExtent();
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) return true;
+            if (o == null || getClass() != o.getClass()) return false;
+            BetweenIntervalsSource that = (BetweenIntervalsSource) o;
+            return start == that.start && end == that.end && in.equals(that.in);
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(in, start, end);
+        }
+
+        @Override
+        public String toString() {
+            return "BETWEEN/" + start + "/" + end + "(" + in + ")";
+        }
+    }
+
+    /**
+     * Returns the intervals of an iterator that start at or after {@code start} and end before {@code end}. Intervals come in
+     * order of their start, so it moves on to the next document as soon as an interval starts at or after {@code end}, rather
+     * than reading all the intervals of the document.
+     */
+    private static class BetweenIntervalIterator extends IntervalIterator {
+
+        private final IntervalIterator in;
+        private final int start;
+        private final int end;
+        private boolean exhausted;
+
+        BetweenIntervalIterator(IntervalIterator in, int start, int end) {
+            this.in = in;
+            this.start = start;
+            this.end = end;
+        }
+
+        @Override
+        public int start() {
+            return exhausted ? NO_MORE_INTERVALS : in.start();
+        }
+
+        @Override
+        public int end() {
+            return exhausted ? NO_MORE_INTERVALS : in.end();
+        }
+
+        @Override
+        public int gaps() {
+            return in.gaps();
+        }
+
+        @Override
+        public int width() {
+            // an enclosing source counts the positions of an interval outside of its width as gaps
+            return in.width();
+        }
+
+        @Override
+        public int nextInterval() throws IOException {
+            if (exhausted) {
+                return NO_MORE_INTERVALS;
+            }
+            int intervalStart;
+            while ((intervalStart = in.nextInterval()) != NO_MORE_INTERVALS && intervalStart < end) {
+                if (intervalStart >= start && in.end() < end) {
+                    return intervalStart;
+                }
+            }
+            exhausted = true;
+            return NO_MORE_INTERVALS;
+        }
+
+        @Override
+        public float matchCost() {
+            return in.matchCost();
+        }
+
+        @Override
+        public int docID() {
+            return in.docID();
+        }
+
+        @Override
+        public int nextDoc() throws IOException {
+            exhausted = false;
+            return in.nextDoc();
+        }
+
+        @Override
+        public int advance(int target) throws IOException {
+            exhausted = false;
+            return in.advance(target);
+        }
+
+        @Override
+        public long cost() {
+            return in.cost();
+        }
+    }
+
+    /**
+     * Returns the matches of a matches iterator that start at or after {@code start} and end before {@code end}. Like
+     * {@link BetweenIntervalIterator}, it stops at the first match that starts at or after {@code end}.
+     */
+    private static class BetweenIntervalMatchesIterator implements IntervalMatchesIterator {
+
+        private final IntervalMatchesIterator in;
+        private final int start;
+        private final int end;
+        private boolean exhausted;
+        // whether the iterator is already on the match that the next call to next() returns
+        private boolean positioned;
+
+        BetweenIntervalMatchesIterator(IntervalMatchesIterator in, int start, int end) {
+            this.in = in;
+            this.start = start;
+            this.end = end;
+        }
+
+        /**
+         * Moves to the next match between {@code start} and {@code end}, and returns whether there is one. The next call to
+         * {@link #next()} returns this match.
+         */
+        boolean advanceToNextMatch() throws IOException {
+            positioned = moveToNextMatch();
+            return positioned;
+        }
+
+        private boolean moveToNextMatch() throws IOException {
+            if (exhausted) {
+                return false;
+            }
+            while (in.next() && in.startPosition() < end) {
+                if (in.startPosition() >= start && in.endPosition() < end) {
+                    return true;
+                }
+            }
+            exhausted = true;
+            return false;
+        }
+
+        @Override
+        public boolean next() throws IOException {
+            if (positioned) {
+                positioned = false;
+                return true;
+            }
+            return moveToNextMatch();
+        }
+
+        @Override
+        public int startPosition() {
+            return in.startPosition();
+        }
+
+        @Override
+        public int endPosition() {
+            return in.endPosition();
+        }
+
+        @Override
+        public int startOffset() throws IOException {
+            return in.startOffset();
+        }
+
+        @Override
+        public int endOffset() throws IOException {
+            return in.endOffset();
+        }
+
+        @Override
+        public MatchesIterator getSubMatches() throws IOException {
+            return in.getSubMatches();
+        }
+
+        @Override
+        public Query getQuery() {
+            return in.getQuery();
+        }
+
+        @Override
+        public int gaps() {
+            return in.gaps();
+        }
+
+        @Override
+        public int width() {
+            return in.width();
         }
     }
 

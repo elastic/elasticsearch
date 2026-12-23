@@ -73,6 +73,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.FilterPushdownSupport;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
+import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
@@ -101,6 +102,7 @@ import org.elasticsearch.xpack.esql.optimizer.ExternalOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.LocalPhysicalOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.PruneColumns;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushFiltersToSource;
+import org.elasticsearch.xpack.esql.parser.ParsingException;
 import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
@@ -135,8 +137,10 @@ import java.util.function.IntFunction;
 import java.util.function.Predicate;
 import java.util.stream.IntStream;
 
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasItems;
 import static org.hamcrest.Matchers.lessThan;
 
@@ -2722,12 +2726,23 @@ public class TwoPhaseReaderTests extends ESTestCase {
         FormatReadContext context,
         @Nullable Consumer<CloseableIterator<Page>> beforeIterate
     ) throws IOException {
+        return readAllPagesWithContext(reader, obj, context, beforeIterate, Integer.MAX_VALUE);
+    }
+
+    /** Pulls at most {@code maxPages}, as a driver whose downstream {@code LIMIT} is met stops pulling. */
+    private List<Page> readAllPagesWithContext(
+        ParquetFormatReader reader,
+        StorageObject obj,
+        FormatReadContext context,
+        @Nullable Consumer<CloseableIterator<Page>> beforeIterate,
+        int maxPages
+    ) throws IOException {
         List<Page> pages = new ArrayList<>();
         try (CloseableIterator<Page> it = reader.read(obj, context)) {
             if (beforeIterate != null) {
                 beforeIterate.accept(it);
             }
-            while (it.hasNext()) {
+            while (pages.size() < maxPages && it.hasNext()) {
                 pages.add(it.next());
             }
             return pages;
@@ -4658,7 +4673,8 @@ public class TwoPhaseReaderTests extends ESTestCase {
         );
         try {
             assertEquals(0L, iterRef.get().rowGroupsWithTrivialFilter());
-            assertEquals(rowCount, pages.stream().mapToInt(Page::getPositionCount).sum());
+            // ts >= baseMillis is YES and ts is null-filled for this drifted file, so SQL NULL >= x = UNKNOWN drops all rows.
+            assertEquals(0, pages.stream().mapToInt(Page::getPositionCount).sum());
             assertFalse(warnings.isEmpty());
         } finally {
             pages.forEach(Page::releaseBlocks);
@@ -4752,6 +4768,204 @@ public class TwoPhaseReaderTests extends ESTestCase {
                 assertEquals(what, 0L, breaker.getUsed());
             }
         }
+    }
+
+    private static final int SKIP_ROW_ROWS = 9_000;
+    private static final int SKIP_ROW_RG_ROWS = 3_000;
+
+    /** Rows whose declared-long {@code x} is unparseable: every 7th, plus the whole second batch of 500. */
+    private static boolean skipRowBadX(int row) {
+        return row % 7 == 0 || (row >= 500 && row < 1_000);
+    }
+
+    /** Every 3rd row, but none in the third row group, which the statistics then prune. */
+    private static boolean skipRowKeep(int row) {
+        return row % 3 == 0 && row < 2 * SKIP_ROW_RG_ROWS;
+    }
+
+    private static long skipRowBadXBefore(int end) {
+        return IntStream.range(0, end).filter(TwoPhaseReaderTests::skipRowBadX).count();
+    }
+
+    private byte[] buildSkipRowFixture() throws IOException {
+        MessageType schema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.INT64)
+            .named("keep")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("x")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("label")
+            .named("skip_row_pushdown_schema");
+        return buildThreeRgStagedFixture(schema, SKIP_ROW_ROWS, SKIP_ROW_RG_ROWS, 500, null, i -> {
+            Group g = new SimpleGroupFactory(schema).newGroup();
+            g.add("keep", skipRowKeep(i) ? 1L : 0L);
+            g.add("x", skipRowBadX(i) ? "bad_" + i : String.valueOf(i));
+            g.add("label", "p".repeat(512) + "_" + i);
+            return g;
+        });
+    }
+
+    /**
+     * Reads the skip_row fixture with {@code keep == 1} pushed and {@code x} declared as long (it is a string in the
+     * file), returning the {@code x} values read. {@code x} is projection-only, so without the reclassification of
+     * fallible columns its failures would be reported over survivors, or not at all.
+     */
+    private List<Long> readSkipRowPushed(
+        byte[] data,
+        boolean nativeAsync,
+        ErrorPolicy policy,
+        int rowLimit,
+        AtomicReference<OptimizedParquetColumnIterator> iterRef
+    ) throws IOException {
+        return readSkipRowPushed(data, nativeAsync, policy, rowLimit, iterRef, Integer.MAX_VALUE);
+    }
+
+    private List<Long> readSkipRowPushed(
+        byte[] data,
+        boolean nativeAsync,
+        ErrorPolicy policy,
+        int rowLimit,
+        AtomicReference<OptimizedParquetColumnIterator> iterRef,
+        int maxPages
+    ) throws IOException {
+        ReferenceAttribute keepAttr = new ReferenceAttribute(Source.EMPTY, "keep", DataType.LONG);
+        List<Attribute> schemaAttrs = List.of(
+            keepAttr,
+            new ReferenceAttribute(Source.EMPTY, "x", DataType.LONG),
+            new ReferenceAttribute(Source.EMPTY, "label", DataType.KEYWORD)
+        );
+        ParquetFormatReader reader = (ParquetFormatReader) new ParquetFormatReader(blockFactory, true).withPushedFilter(
+            new ParquetPushedExpressions(List.of(new Equals(Source.EMPTY, keepAttr, longLiteral(1L), null)))
+        ).withDeclaredTypeColumns(Set.of("x"));
+        assertTrue(reader.dropsRowsUnderPushedFilter());
+        FormatReadContext context = FormatReadContext.builder()
+            .projectedColumns(List.of("keep", "x", "label"))
+            .readSchema(ExternalSchema.fieldsOf(schemaAttrs))
+            .batchSize(500)
+            .errorPolicy(policy)
+            .informationalWarningSink(msg -> {})
+            .rowLimit(rowLimit)
+            .build();
+        List<Page> pages = readAllPagesWithContext(
+            reader,
+            new CountingStorageObject(data, nativeAsync),
+            context,
+            it -> iterRef.set((OptimizedParquetColumnIterator) it),
+            maxPages
+        );
+        List<Long> xs = new ArrayList<>();
+        try {
+            for (Page page : pages) {
+                LongBlock x = page.getBlock(1);
+                for (int p = 0; p < page.getPositionCount(); p++) {
+                    assertFalse("a dropped row must not survive as a null cell", x.isNull(p));
+                    xs.add(x.getLong(x.getFirstValueIndex(p)));
+                }
+            }
+        } finally {
+            pages.forEach(Page::releaseBlocks);
+        }
+        return xs;
+    }
+
+    private static List<Long> expectedSkipRowX(int limit) {
+        List<Long> expected = new ArrayList<>();
+        for (int i = 0; i < SKIP_ROW_ROWS && expected.size() < limit; i++) {
+            if (skipRowKeep(i) && skipRowBadX(i) == false) {
+                expected.add((long) i);
+            }
+        }
+        return expected;
+    }
+
+    /**
+     * Under {@code skip_row} a pushed filter must return exactly the rows the unpushed read would: those that pass
+     * the filter and whose declared-type column parses. Single-phase late materialization and two-phase, with
+     * failures in the middle of a batch, a whole failed batch, and failures on rows the filter rejects anyway.
+     */
+    public void testSkipRowPushedFilterDropsFailedRows() throws Exception {
+        byte[] data = buildSkipRowFixture();
+        for (boolean nativeAsync : new boolean[] { false, true }) {
+            AtomicReference<OptimizedParquetColumnIterator> iterRef = new AtomicReference<>();
+            List<Long> xs = readSkipRowPushed(data, nativeAsync, ErrorPolicy.LENIENT, FormatReader.NO_LIMIT, iterRef);
+            assertEquals("nativeAsync=" + nativeAsync, expectedSkipRowX(Integer.MAX_VALUE), xs);
+            OptimizedParquetColumnIterator it = iterRef.get();
+            long twoPhaseRowGroups = it.twoPhaseRowGroupsWithPageSkipping() + it.twoPhaseRowGroupsFullProjectionFetch() + it
+                .twoPhaseRowGroupsAllFiltered();
+            assertEquals("two-phase only with native async storage", nativeAsync, twoPhaseRowGroups > 0);
+        }
+    }
+
+    /** A {@code LIMIT} counts surviving rows: bad rows must not eat into it, whatever phase 1 stopped on. */
+    public void testSkipRowPushedFilterLimitCountsSurvivors() throws Exception {
+        byte[] data = buildSkipRowFixture();
+        for (boolean nativeAsync : new boolean[] { false, true }) {
+            for (int limit : new int[] { 1, 50, 700 }) {
+                List<Long> xs = readSkipRowPushed(data, nativeAsync, ErrorPolicy.LENIENT, limit, new AtomicReference<>());
+                assertEquals("nativeAsync=" + nativeAsync + " limit=" + limit, expectedSkipRowX(limit), xs);
+            }
+        }
+    }
+
+    /**
+     * Every failed row the reader reaches is charged to {@code max_errors} once, including those the filter rejects
+     * too; the bad rows in the pruned third row group are never decoded, so never charged. The budget is exactly the
+     * bad-row count of the first two row groups, and one less trips it.
+     */
+    public void testSkipRowPushedFilterChargesDroppedRowsToBudget() throws Exception {
+        byte[] data = buildSkipRowFixture();
+        long bad = skipRowBadXBefore(2 * SKIP_ROW_RG_ROWS);
+        for (boolean nativeAsync : new boolean[] { false, true }) {
+            String what = "nativeAsync=" + nativeAsync;
+            List<Long> xs = readSkipRowPushed(
+                data,
+                nativeAsync,
+                new ErrorPolicy(bad, false),
+                FormatReader.NO_LIMIT,
+                new AtomicReference<>()
+            );
+            assertEquals(what, expectedSkipRowX(Integer.MAX_VALUE), xs);
+            ParsingException e = expectThrows(
+                ParsingException.class,
+                () -> readSkipRowPushed(data, nativeAsync, new ErrorPolicy(bad - 1, false), FormatReader.NO_LIMIT, new AtomicReference<>())
+            );
+            assertThat(what, e.getMessage(), containsString("dropped rows"));
+        }
+    }
+
+    /**
+     * Under {@code skip_row} a query {@code LIMIT} does not reach the reader ({@code sourceReaderRowLimit} is
+     * {@code NO_LIMIT}): the driver stops pulling pages once it is met, and only the bad rows decoded by then are
+     * charged. Single-phase decodes one batch per page; two-phase decodes phase 1 over the whole row group before its
+     * first page. So a {@code LIMIT 50} met by the first page is charged the first batch's bad rows, or the first row
+     * group's, never those of the rest of the file.
+     */
+    public void testSkipRowPushedFilterQueryLimitChargesDecodedRowsOnly() throws Exception {
+        byte[] data = buildSkipRowFixture();
+        ErrorPolicy firstBatch = new ErrorPolicy(skipRowBadXBefore(500), false);
+        ErrorPolicy firstRowGroup = new ErrorPolicy(skipRowBadXBefore(SKIP_ROW_RG_ROWS), false);
+        for (boolean nativeAsync : new boolean[] { false, true }) {
+            String what = "nativeAsync=" + nativeAsync;
+            ErrorPolicy enough = nativeAsync ? firstRowGroup : firstBatch;
+            List<Long> xs = readSkipRowPushed(data, nativeAsync, enough, FormatReader.NO_LIMIT, new AtomicReference<>(), 1);
+            assertThat(what, xs.size(), greaterThanOrEqualTo(50));
+            assertEquals(what, expectedSkipRowX(xs.size()), xs);
+            // The whole read needs more than the first row group's; two-phase's first page needs all of those.
+            assertSkipRowBudgetTrips(data, nativeAsync, firstRowGroup, Integer.MAX_VALUE);
+            if (nativeAsync) {
+                assertSkipRowBudgetTrips(data, true, firstBatch, 1);
+            }
+        }
+    }
+
+    private void assertSkipRowBudgetTrips(byte[] data, boolean nativeAsync, ErrorPolicy policy, int maxPages) {
+        ParsingException e = expectThrows(
+            ParsingException.class,
+            () -> readSkipRowPushed(data, nativeAsync, policy, FormatReader.NO_LIMIT, new AtomicReference<>(), maxPages)
+        );
+        assertThat("nativeAsync=" + nativeAsync, e.getMessage(), containsString("dropped rows"));
     }
 
     private static Literal longLiteral(long value) {
@@ -4876,7 +5090,7 @@ public class TwoPhaseReaderTests extends ESTestCase {
             null,
             FoldContext.small(),
             null,
-            new ExternalOptimizerContext(registry)
+            new ExternalOptimizerContext(registry, false)
         );
         ExternalSourceExec sourceExec = new ExternalSourceExec(
             Source.EMPTY,
@@ -4889,8 +5103,8 @@ public class TwoPhaseReaderTests extends ESTestCase {
             null
         );
         PhysicalPlan pushedPlan = new PushFiltersToSource().apply(new FilterExec(Source.EMPTY, sourceExec, filter), optCtx);
-        assertTrue("RECHECK IN must retain FilterExec", pushedPlan instanceof FilterExec);
-        ExternalSourceExec plannedSource = (ExternalSourceExec) ((FilterExec) pushedPlan).child();
+        assertTrue("YES IN must drop FilterExec", pushedPlan instanceof ExternalSourceExec);
+        ExternalSourceExec plannedSource = (ExternalSourceExec) pushedPlan;
         List<String> plannedColumns = plannedSource.output().stream().map(Attribute::name).toList();
         assertEquals(List.of("code", "payload"), plannedColumns);
 
@@ -4920,6 +5134,104 @@ public class TwoPhaseReaderTests extends ESTestCase {
         } finally {
             asyncPages.forEach(Page::releaseBlocks);
         }
+    }
+
+    /**
+     * {@code code IN (10, 20, 30, 99)} over row groups whose dictionaries hold only 10, 20 and 30: statistics cannot
+     * prove a multi-value {@code IN}, the dictionaries read for pruning do, so those groups skip phase 1. The last
+     * group also holds 40 and is filtered as before. A nullable copy proves nothing, nor does a first group whose
+     * dictionary overflows into plain pages holding values outside the list. Rows match with the proof off.
+     */
+    public void testNonContiguousInCoveringTheDictionaryTriviallyPasses() throws Exception {
+        for (String shape : List.of("dictionary", "nullable", "mixed")) {
+            boolean nullable = shape.equals("nullable");
+            boolean mixed = shape.equals("mixed");
+            Types.MessageTypeBuilder builder = Types.buildMessage();
+            MessageType schema = (nullable
+                ? builder.optional(PrimitiveType.PrimitiveTypeName.INT32)
+                : builder.required(PrimitiveType.PrimitiveTypeName.INT32)).named("code")
+                .required(PrimitiveType.PrimitiveTypeName.BINARY)
+                .as(LogicalTypeAnnotation.stringType())
+                .named("payload")
+                .named("dictionary_all_match");
+            int rowsPerGroup = 256;
+            List<Integer> expectedCodes = new ArrayList<>();
+            List<String> expectedPayloads = new ArrayList<>();
+            byte[] data = buildDictionaryParquet(schema, 3 * rowsPerGroup, rowsPerGroup, i -> {
+                Group g = new SimpleGroupFactory(schema).newGroup();
+                String payload = "p".repeat(64) + "_" + i;
+                if (nullable && i % 50 == 0) {
+                    return g.append("payload", payload);
+                }
+                // mixed: two dictionary pages of 10/20/30, then distinct values that overflow the dictionary into plain
+                int code = mixed && i >= rowsPerGroup / 2 && i < rowsPerGroup ? 1000 + i
+                    : i < 2 * rowsPerGroup ? 10 * (1 + i % 3)
+                    : 10 * (1 + i % 4);
+                if (code == 10 || code == 20 || code == 30) {
+                    expectedCodes.add(code);
+                    expectedPayloads.add(payload);
+                }
+                return g.append("code", code).append("payload", payload);
+            });
+            assertEquals(List.of(256L, 256L, 256L), readRowGroupCounts(data));
+            assertEquals(mixed, chunkEncodings(data, "code").contains(Encoding.PLAIN));
+            ReferenceAttribute codeAttr = new ReferenceAttribute(Source.EMPTY, "code", DataType.INTEGER);
+            Expression filter = new In(
+                Source.EMPTY,
+                codeAttr,
+                List.of(
+                    new Literal(Source.EMPTY, 10, DataType.INTEGER),
+                    new Literal(Source.EMPTY, 20, DataType.INTEGER),
+                    new Literal(Source.EMPTY, 30, DataType.INTEGER),
+                    new Literal(Source.EMPTY, 99, DataType.INTEGER)
+                )
+            );
+            FormatReadContext ctx = FormatReadContext.builder().batchSize(512).projectedColumns(List.of("code", "payload")).build();
+            for (boolean proofOff : List.of(false, true)) {
+                DictionaryPruning.allMatchDisabledForTests.set(proofOff);
+                AtomicReference<OptimizedParquetColumnIterator> iter = new AtomicReference<>();
+                List<Page> pages;
+                try {
+                    pages = readAllPagesWithContext(
+                        new ParquetFormatReader(blockFactory, true).withPushedFilter(new ParquetPushedExpressions(List.of(filter))),
+                        new CountingStorageObject(data, true),
+                        ctx,
+                        it -> iter.set((OptimizedParquetColumnIterator) it)
+                    );
+                } finally {
+                    DictionaryPruning.allMatchDisabledForTests.remove();
+                }
+                try {
+                    String mode = shape + ", proofOff=" + proofOff;
+                    assertEquals(mode, nullable || proofOff ? 0L : mixed ? 1L : 2L, iter.get().rowGroupsWithTrivialFilter());
+                    assertEquals(mode, expectedCodes, intCodesInOrder(pages));
+                    assertEquals(mode, expectedPayloads, labelsInOrder(pages));
+                } finally {
+                    pages.forEach(Page::releaseBlocks);
+                }
+            }
+        }
+    }
+
+    /** Dictionary-encoded, {@code rowsPerGroup} rows per row group; small pages and dictionaries, to force plain fallback. */
+    private byte[] buildDictionaryParquet(MessageType schema, int rowCount, int rowsPerGroup, IntFunction<Group> rowFactory)
+        throws IOException {
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        try (
+            ParquetWriter<Group> writer = ExampleParquetWriter.builder(buildOutputFile(baos))
+                .withType(schema)
+                .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
+                .withRowGroupRowCountLimit(rowsPerGroup)
+                .withPageRowCountLimit(64)
+                .withDictionaryPageSize(64)
+                .withConf(new PlainParquetConfiguration())
+                .build()
+        ) {
+            for (int i = 0; i < rowCount; i++) {
+                writer.write(rowFactory.apply(i));
+            }
+        }
+        return baos.toByteArray();
     }
 
     public void testContiguousSignedIntInDoesNotTriviallyPassWhenNullsPresent() throws Exception {

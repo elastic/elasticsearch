@@ -30,7 +30,6 @@ import org.elasticsearch.cluster.node.DiscoveryNodes;
 import org.elasticsearch.cluster.project.ProjectResolver;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.logging.HeaderWarning;
-import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.Maps;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
@@ -48,7 +47,6 @@ import org.elasticsearch.compute.operator.Driver;
 import org.elasticsearch.compute.operator.DriverCompletionInfo;
 import org.elasticsearch.compute.operator.DriverTaskRunner;
 import org.elasticsearch.compute.operator.FailureCollector;
-import org.elasticsearch.compute.operator.PageStreamPublisher;
 import org.elasticsearch.compute.operator.PlanTimeProfile;
 import org.elasticsearch.compute.operator.ThreadCpuTimer;
 import org.elasticsearch.compute.operator.exchange.ExchangeService;
@@ -88,6 +86,7 @@ import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.useragent.api.UserAgentParserRegistry;
 import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo;
 import org.elasticsearch.xpack.esql.action.EsqlQueryAction;
+import org.elasticsearch.xpack.esql.action.EsqlQueryProfile;
 import org.elasticsearch.xpack.esql.action.EsqlQueryTask;
 import org.elasticsearch.xpack.esql.action.ExternalPlanningReservation;
 import org.elasticsearch.xpack.esql.action.QueryCpuCap;
@@ -97,12 +96,16 @@ import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.tree.Node;
 import org.elasticsearch.xpack.esql.core.tree.NodeStringMapper;
 import org.elasticsearch.xpack.esql.core.util.Holder;
+import org.elasticsearch.xpack.esql.datasources.DynamicSplitSourceRef;
 import org.elasticsearch.xpack.esql.datasources.ExternalIoExecutors;
+import org.elasticsearch.xpack.esql.datasources.ExternalSliceQueue;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceSettings;
+import org.elasticsearch.xpack.esql.datasources.FileSplitProvider;
 import org.elasticsearch.xpack.esql.datasources.FormatReaderRegistry;
 import org.elasticsearch.xpack.esql.datasources.ListingContinuation;
 import org.elasticsearch.xpack.esql.datasources.OperatorFactoryRegistry;
 import org.elasticsearch.xpack.esql.datasources.Phase2Reservation;
+import org.elasticsearch.xpack.esql.datasources.RendezvousSplitAssigner;
 import org.elasticsearch.xpack.esql.datasources.SchemaReconciliation;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.SplitCoalescer;
@@ -119,6 +122,7 @@ import org.elasticsearch.xpack.esql.enrich.EnrichLookupService;
 import org.elasticsearch.xpack.esql.enrich.LookupFromIndexService;
 import org.elasticsearch.xpack.esql.fetch.FetchContextTracker;
 import org.elasticsearch.xpack.esql.fetch.FetchService;
+import org.elasticsearch.xpack.esql.fetch.QueryFetchContexts;
 import org.elasticsearch.xpack.esql.fetch.QueryFetchScope;
 import org.elasticsearch.xpack.esql.inference.InferenceService;
 import org.elasticsearch.xpack.esql.optimizer.LocalPhysicalOptimizerContext;
@@ -129,19 +133,26 @@ import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
+import org.elasticsearch.xpack.esql.plan.logical.LimitBy;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.MetricsInfo;
+import org.elasticsearch.xpack.esql.plan.logical.TopN;
+import org.elasticsearch.xpack.esql.plan.logical.TopNBy;
 import org.elasticsearch.xpack.esql.plan.logical.TsInfo;
+import org.elasticsearch.xpack.esql.plan.physical.AggregateExec;
 import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExchangeExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExchangeSinkExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExchangeSourceExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExternalSourceExec;
+import org.elasticsearch.xpack.esql.plan.physical.FetchExec;
 import org.elasticsearch.xpack.esql.plan.physical.FragmentExec;
+import org.elasticsearch.xpack.esql.plan.physical.LimitByExec;
 import org.elasticsearch.xpack.esql.plan.physical.LimitExec;
 import org.elasticsearch.xpack.esql.plan.physical.OutputExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 import org.elasticsearch.xpack.esql.plan.physical.StreamingOutputExec;
+import org.elasticsearch.xpack.esql.plan.physical.TopNByExec;
 import org.elasticsearch.xpack.esql.plan.physical.TopNExec;
 import org.elasticsearch.xpack.esql.planner.EsPhysicalOperationProviders;
 import org.elasticsearch.xpack.esql.planner.ExplainPlanTransformer;
@@ -153,8 +164,10 @@ import org.elasticsearch.xpack.esql.planner.SubPlan;
 import org.elasticsearch.xpack.esql.session.Configuration;
 import org.elasticsearch.xpack.esql.session.EsqlCCSUtils;
 import org.elasticsearch.xpack.esql.session.Result;
+import org.elasticsearch.xpack.esql.session.SubPlanResultLimit;
 import org.elasticsearch.xpack.esql.stats.SearchContextStats;
 import org.elasticsearch.xpack.esql.stats.SearchStats;
+import org.elasticsearch.xpack.esql.streaming.PageStreamPublisher;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -167,6 +180,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
@@ -225,6 +239,7 @@ public class ComputeService {
     public static final String REDUCE_DESCRIPTION = "node_reduce";
     public static final String DATA_ACTION_NAME = EsqlQueryAction.NAME + "/data";
     public static final String CLUSTER_ACTION_NAME = EsqlQueryAction.NAME + "/cluster";
+    public static final String NEXT_EXTERNAL_SPLITS_ACTION_NAME = "internal:data/read/esql/external/next_splits";
     static final String LOCAL_CLUSTER = RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY;
 
     /**
@@ -277,7 +292,7 @@ public class ComputeService {
         @Nullable TaskLoadAttribution.Target computeLoad,
         QueryLoad queryLoad
     ) {
-        return computeLoadTargets(description, queryId, computeLoad, queryLoad, DatasetLoad::new);
+        return computeLoadTargets(description, queryId, computeLoad, queryLoad, DatasetLoad::new, null);
     }
 
     /** Test seam allowing tests to supply a recording target factory per dataset. */
@@ -288,8 +303,24 @@ public class ComputeService {
         QueryLoad queryLoad,
         BiFunction<ProjectId, Set<String>, TaskLoadAttribution.Target> datasetTargetFactory
     ) {
+        return computeLoadTargets(description, queryId, computeLoad, queryLoad, datasetTargetFactory, null);
+    }
+
+    private static ComputeLoadTargets computeLoadTargets(
+        String description,
+        @Nullable TaskId queryId,
+        @Nullable TaskLoadAttribution.Target computeLoad,
+        QueryLoad queryLoad,
+        BiFunction<ProjectId, Set<String>, TaskLoadAttribution.Target> datasetTargetFactory,
+        @Nullable LocalExecutionPlanner.RemoteSplitSource remoteSplitSource
+    ) {
         if (computeLoad == null) {
-            return new ComputeLoadTargets(null, null, null, new LocalExecutionPlanner.ExternalComputeContext(queryId, null, null));
+            return new ComputeLoadTargets(
+                null,
+                null,
+                null,
+                new LocalExecutionPlanner.ExternalComputeContext(queryId, null, null, Map.of(), remoteSplitSource)
+            );
         }
         if (DATA_DESCRIPTION.equals(description) == false && computeLoad instanceof DatasetLoad datasetLoad) {
             TaskLoadAttribution.Target coordinatorWorkerTarget = queryLoad.charging(CoordinatorLoad.INSTANCE);
@@ -304,7 +335,7 @@ public class ComputeService {
                 CoordinatorLoad.INSTANCE,
                 coordinatorWorkerTarget,
                 queryLoad,
-                LocalExecutionPlanner.ExternalComputeContext.perDataset(queryId, perDataset, fallback)
+                new LocalExecutionPlanner.ExternalComputeContext(queryId, fallback, fallback, perDataset, remoteSplitSource)
             );
         }
         TaskLoadAttribution.Target outsideDrivers = queryLoad.charging(computeLoad);
@@ -312,7 +343,7 @@ public class ComputeService {
             computeLoad,
             outsideDrivers,
             queryLoad,
-            new LocalExecutionPlanner.ExternalComputeContext(queryId, outsideDrivers, outsideDrivers)
+            new LocalExecutionPlanner.ExternalComputeContext(queryId, outsideDrivers, outsideDrivers, Map.of(), remoteSplitSource)
         );
     }
 
@@ -382,6 +413,7 @@ public class ComputeService {
     private final ClusterService clusterService;
     private final ProjectResolver projectResolver;
     private final AtomicLong childSessionIdGenerator = new AtomicLong();
+    private final ExternalSplitBrokerRegistry externalSplitBrokerRegistry = new ExternalSplitBrokerRegistry();
     private final DataNodeComputeHandler dataNodeComputeHandler;
     private final ClusterComputeHandler clusterComputeHandler;
     private final ExchangeService exchangeService;
@@ -404,6 +436,8 @@ public class ComputeService {
      * of a cluster agrees on once a settings update is applied.
      */
     private volatile long maxQueryCpuNanos = -1;
+    /** {@link ExternalSourceSettings#DISTRIBUTION_AFFINITY_ENABLED}, tracked live for A/B toggling. */
+    private volatile boolean distributionAffinityEnabled;
 
     @SuppressWarnings("this-escape")
     public ComputeService(
@@ -455,6 +489,11 @@ public class ComputeService {
                 ExternalSourceSettings.MAX_QUERY_CPU_TIME,
                 cap -> maxQueryCpuNanos = cap.nanos() > 0 ? cap.nanos() : -1
             );
+        this.clusterService.getClusterSettings()
+            .initializeAndWatchIfRegistered(
+                ExternalSourceSettings.DISTRIBUTION_AFFINITY_ENABLED,
+                enabled -> distributionAffinityEnabled = enabled
+            );
         this.dataNodeComputeHandler = new DataNodeComputeHandler(
             this,
             clusterService,
@@ -488,6 +527,20 @@ public class ComputeService {
         );
         this.fetchService.registerHandlers();
         this.searchTransportService = searchTransportService;
+        transportService.registerRequestHandler(
+            NEXT_EXTERNAL_SPLITS_ACTION_NAME,
+            searchExecutor,
+            NextExternalSplitsRequest::new,
+            (request, channel, task) -> externalSplitBrokerRegistry.handleRequest(request, channel, task)
+        );
+    }
+
+    ExternalSplitBrokerRegistry externalSplitBrokerRegistry() {
+        return externalSplitBrokerRegistry;
+    }
+
+    DataNodeComputeHandler dataNodeComputeHandler() {
+        return dataNodeComputeHandler;
     }
 
     /** The minimum transport version of the nodes that may read the splits planned here. */
@@ -609,6 +662,12 @@ public class ComputeService {
                 isCancelled
             );
             try (var ignored = activatePlanningIo(execInfo)) {
+                DiscoveryNodes nodes = clusterService.state().nodes();
+                DiscoveryNode localNode = clusterService.localNode();
+                QueryPragmas pragmas = configuration.pragmas();
+                boolean multiNodePaged = multiNodePagedReducer(plan, pragmas, nodes, localNode, formatReaderRegistry, plannedFor);
+                boolean allowSpeculativeLookAhead = multiNodePaged == false;
+                boolean pagedListing = requestPagedListing(plan, pragmas, nodes, localNode, formatReaderRegistry, plannedFor);
                 SplitDiscoveryPhase.resolveExternalSplitsWithStatsAsync(
                     plan,
                     operatorFactoryRegistry.sourceFactories(),
@@ -617,23 +676,22 @@ public class ComputeService {
                     List.of(),
                     FormatReader.NO_LIMIT,
                     discoveryMemory(run),
-                    configuration.pragmas().taskConcurrency(clusterService.getSettings()),
+                    pragmas.taskConcurrency(clusterService.getSettings()),
                     plannedFor,
                     false,
-                    requestPagedListing(
-                        plan,
-                        configuration.pragmas(),
-                        clusterService.state().nodes(),
-                        clusterService.localNode(),
-                        formatReaderRegistry
-                    ),
+                    pagedListing,
                     ExternalDistributionStrategy.hasReducingOperator(plan),
+                    allowSpeculativeLookAhead,
                     ioExecutor,
                     ActionListener.wrap(result -> {
                         try {
                             recordExternalScanStats(execInfo, result);
                             l.onResponse(
-                                coalesceSplits(stampReducingContinuations(plan, result.plan()), () -> externalCoalesceFloor(configuration))
+                                coalesceSplits(
+                                    stampReducingContinuations(plan, result.plan()),
+                                    () -> externalCoalesceFloor(configuration),
+                                    () -> externalAffinityNodeIds(configuration)
+                                )
                             );
                         } catch (TaskCancelledException e) {
                             SplitDiscoveryPhase.closeContinuations(result.plan());
@@ -677,6 +735,14 @@ public class ComputeService {
      */
     private static void recordExternalScanStats(EsqlExecutionInfo execInfo, SplitDiscoveryPhase.Result result) {
         raiseDiscoveryWarnings(result);
+        if (execInfo != null && result.hasExternalScan()) {
+            execInfo.queryProfile()
+                .recordExternalListingMode(
+                    result.usedPagedListing()
+                        ? EsqlQueryProfile.ExternalListingMode.PAGED_LOCAL
+                        : EsqlQueryProfile.ExternalListingMode.EAGER
+                );
+        }
         if (execInfo != null && result.splitsScanned() > 0) {
             execInfo.queryProfile().addExternalScanStats(result.filesScanned(), result.splitsScanned(), result.bytesPlanned());
         }
@@ -702,11 +768,16 @@ public class ComputeService {
      * majority of queries carry no external source that needs coalescing at all.
      */
     static PhysicalPlan coalesceSplits(PhysicalPlan plan, IntSupplier minGroupCount) {
+        return coalesceSplits(plan, minGroupCount, List::of);
+    }
+
+    static PhysicalPlan coalesceSplits(PhysicalPlan plan, IntSupplier minGroupCount, Supplier<List<String>> affinityNodeIds) {
         boolean limitOnly = hasLimit(plan) && ExternalDistributionStrategy.hasReducingOperator(plan) == false;
         // externalCoalesceFloor never returns less than one, so zero is a safe "not yet resolved" marker.
         int[] resolvedFloor = new int[1];
+        List<List<String>> resolvedAffinity = new ArrayList<>(1);
         return plan.transformUp(ExternalSourceExec.class, exec -> {
-            if (limitOnly && exec.listingContinuation() != null) {
+            if (exec.listingContinuation() != null && (limitOnly || exec.listingContinuation().reducing())) {
                 return exec;
             }
             List<ExternalSplit> splits = exec.splits();
@@ -715,9 +786,26 @@ public class ComputeService {
             }
             if (resolvedFloor[0] == 0) {
                 resolvedFloor[0] = minGroupCount.getAsInt();
+                resolvedAffinity.add(affinityNodeIds.get());
             }
-            return exec.withSplits(SplitCoalescer.coalesce(splits, resolvedFloor[0]));
+            return exec.withSplits(SplitCoalescer.coalesce(splits, resolvedFloor[0], resolvedAffinity.getFirst()));
         });
+    }
+
+    private List<String> externalAffinityNodeIds(Configuration configuration) {
+        if (useSoftAffinity(configuration.pragmas(), distributionAffinityEnabled) == false) {
+            return List.of();
+        }
+        return eligibleNodeIds(clusterService.state().nodes());
+    }
+
+    private static List<String> eligibleNodeIds(DiscoveryNodes availableNodes) {
+        List<DiscoveryNode> eligible = NodeEligibilityStrategy.EXTERNAL_WORKER_NODES.eligibleNodes(availableNodes);
+        List<String> ids = new ArrayList<>(eligible.size());
+        for (DiscoveryNode node : eligible) {
+            ids.add(node.getId());
+        }
+        return ids;
     }
 
     private int externalCoalesceFloor(Configuration configuration) {
@@ -783,17 +871,34 @@ public class ComputeService {
 
     /** The {@link QueryPragmas#EXTERNAL_DISTRIBUTION} value that keeps every external split on the coordinator. */
     static final String COORDINATOR_ONLY_DISTRIBUTION = "coordinator_only";
+    /** The {@link QueryPragmas#EXTERNAL_DISTRIBUTION} value that enables HRW soft-affinity adaptive distribution. */
+    static final String ADAPTIVE_AFFINITY_DISTRIBUTION = "adaptive_affinity";
 
-    static ExternalDistributionStrategy resolveExternalDistributionStrategy(QueryPragmas pragmas) {
+    static boolean useSoftAffinity(QueryPragmas pragmas, boolean affinityEnabled) {
         String value = pragmas.externalDistribution();
         return switch (value) {
-            case "", "adaptive" -> new AdaptiveStrategy();
+            case ADAPTIVE_AFFINITY_DISTRIBUTION -> true;
+            case "", "adaptive" -> affinityEnabled;
+            case COORDINATOR_ONLY_DISTRIBUTION, "round_robin", "weighted_round_robin" -> false;
+            default -> affinityEnabled;
+        };
+    }
+
+    static ExternalDistributionStrategy resolveExternalDistributionStrategy(QueryPragmas pragmas) {
+        return resolveExternalDistributionStrategy(pragmas, false);
+    }
+
+    static ExternalDistributionStrategy resolveExternalDistributionStrategy(QueryPragmas pragmas, boolean affinityEnabled) {
+        String value = pragmas.externalDistribution();
+        return switch (value) {
+            case "", "adaptive" -> new AdaptiveStrategy(affinityEnabled);
+            case ADAPTIVE_AFFINITY_DISTRIBUTION -> new AdaptiveStrategy(true);
             case COORDINATOR_ONLY_DISTRIBUTION -> CoordinatorOnlyStrategy.INSTANCE;
             case "round_robin" -> new RoundRobinStrategy();
             case "weighted_round_robin" -> new WeightedRoundRobinStrategy();
             default -> {
                 LOGGER.warn("unknown external_distribution pragma value [{}]; falling back to adaptive", value);
-                yield new AdaptiveStrategy();
+                yield new AdaptiveStrategy(affinityEnabled);
             }
         };
     }
@@ -820,47 +925,155 @@ public class ComputeService {
      * Whether Phase-2 should list one page and return a resume. LIMIT-only queries that stay on the
      * coordinator (adaptive or {@code coordinator_only}) can page, including {@code WHERE | LIMIT}.
      * A reducing operator ({@code STATS}, {@code SORT}/{@code TopN}, {@code LIMIT BY}) stays eager
-     * unless {@link #requestPagedListing(PhysicalPlan, QueryPragmas, DiscoveryNodes, DiscoveryNode, FormatReaderRegistry)
-     * the overload} is used with {@code external_paged_reducers} and a coordinator-only scan.
-     * A distributing pragma stays eager.
+     * unless {@link #requestPagedListing(PhysicalPlan, QueryPragmas, DiscoveryNodes, DiscoveryNode, FormatReaderRegistry, TransportVersion)
+     * the overload} is used with {@code external_paged_reducers} and a coordinator-only or
+     * broker-supported multi-node scan. A distributing pragma stays eager.
      */
     static boolean requestPagedListing(PhysicalPlan plan, QueryPragmas pragmas) {
-        return requestPagedListing(plan, pragmas, DiscoveryNodes.EMPTY_NODES, null, null);
+        return requestPagedListing(plan, pragmas, DiscoveryNodes.EMPTY_NODES, null, null, TransportVersion.current());
     }
 
     /**
-     * Whether Phase-2 should list one page and return a resume. Pure: cluster state is passed in,
-     * not read here.
+     * Whether Phase-2 should list one page and return a resume, gating multi-node paged reducers on
+     * {@code plannedFor} supporting {@link DynamicSplitSourceRef#ESQL_EXTERNAL_SPLIT_BROKER}.
+     * Pure: cluster state is passed in, not read here.
      * <p>
      * LIMIT-only is unchanged from {@link #requestPagedListing(PhysicalPlan, QueryPragmas)}. A reducing
-     * plan pages only when {@code external_paged_reducers} is on, the scan is guaranteed on the
-     * coordinator ({@link #pinnedToCoordinator} or eligible workers ⊆ {local}), and
-     * {@link #canSkipSplitDiscovery} is false. That skip is the source-level stats path only;
-     * {@code PushStatsToExternalSource}'s per-split fold still scans a paged plan (the
-     * {@code #169231} guard), which is slower than eager and accepted.
+     * plan pages only when {@code external_paged_reducers} is on, {@link #canSkipSplitDiscovery} is
+     * false, and either the scan is guaranteed on the coordinator ({@link #pinnedToCoordinator} or
+     * eligible workers ⊆ {local}) or {@link #multiNodePagedReducer} is true.
      * <p>
      * Eligible workers are the cluster-state set, joining nodes included. Using ready-only nodes
      * would treat a joining remote as "no worker" and page a reducing scan on the coordinator
-     * instead of waiting to distribute. A paged reducing continuation cannot leave this node, so a
-     * truly single-node (or pinned) cluster still pages.
+     * instead of waiting to distribute.
      */
     public static boolean requestPagedListing(
         PhysicalPlan plan,
         QueryPragmas pragmas,
         DiscoveryNodes externalWorkers,
         @Nullable DiscoveryNode localNode,
-        @Nullable FormatReaderRegistry formatReaderRegistry
+        @Nullable FormatReaderRegistry formatReaderRegistry,
+        TransportVersion plannedFor
     ) {
         String value = pragmas.externalDistribution();
         if ("round_robin".equals(value) || "weighted_round_robin".equals(value)) {
             return false;
         }
         if (ExternalDistributionStrategy.hasReducingOperator(plan)) {
-            return pragmas.externalPagedReducers()
-                && coordinatorOnlyScan(pragmas, externalWorkers, localNode)
-                && canSkipSplitDiscovery(plan, formatReaderRegistry) == false;
+            if (pragmas.externalPagedReducers() == false || canSkipSplitDiscovery(plan, formatReaderRegistry)) {
+                return false;
+            }
+            if (coordinatorOnlyScan(pragmas, externalWorkers, localNode)) {
+                return true;
+            }
+            return multiNodePagedReducer(plan, pragmas, externalWorkers, localNode, formatReaderRegistry, plannedFor);
         }
         return hasLimit(plan);
+    }
+
+    /**
+     * Whether {@code plan} should run via a coordinator-owned {@link ExternalSplitBroker} with
+     * work-stealing multi-node pull workers. Restricted to {@code STATS} and {@code LIMIT BY}
+     * plans (preserving prior eligibility regardless of exchange placement), or {@code TopN} and
+     * {@code TopNBy} plans whose reduction runs in the data-node subtree below a collapsible
+     * {@link ExchangeExec}, single external source, no ES indices, no {@code writesInto},
+     * adaptive/default distribution, and all participating nodes supporting
+     * {@link DynamicSplitSourceRef#ESQL_EXTERNAL_SPLIT_BROKER} (plus
+     * {@link DynamicSplitSourceRef#ESQL_EXTERNAL_SPLIT_BROKER_RANKED_PULL} when {@code TopN} or
+     * {@code TopNBy} runs in the data-node subtree).
+     */
+    static boolean multiNodePagedReducer(
+        PhysicalPlan plan,
+        QueryPragmas pragmas,
+        DiscoveryNodes externalWorkers,
+        @Nullable DiscoveryNode localNode,
+        @Nullable FormatReaderRegistry formatReaderRegistry,
+        TransportVersion plannedFor
+    ) {
+        String extDist = pragmas.externalDistribution();
+        if ("".equals(extDist) == false && "adaptive".equals(extDist) == false && ADAPTIVE_AFFINITY_DISTRIBUTION.equals(extDist) == false) {
+            return false;
+        }
+        if (pragmas.externalPagedReducers() == false
+            || coordinatorOnlyScan(pragmas, externalWorkers, localNode)
+            || plannedFor == null
+            || plannedFor.supports(DynamicSplitSourceRef.ESQL_EXTERNAL_SPLIT_BROKER) == false
+            || canSkipSplitDiscovery(plan, formatReaderRegistry)
+            || hasCollapsibleExternalExchange(plan) == false
+            || hasSpeculativeContinuation(plan)
+            || DataNodeComputeHandler.writesInto(plan)) {
+            return false;
+        }
+        MultiNodePlanFacts facts = new MultiNodePlanFacts();
+        collectMultiNodePlanFacts(plan, false, facts);
+        if (facts.hasEs || facts.externalSources != 1 || (facts.hasStatsOrLimitBy == false && facts.hasTopNUnderExchange == false)) {
+            return false;
+        }
+        return facts.hasTopNUnderExchange == false || plannedFor.supports(DynamicSplitSourceRef.ESQL_EXTERNAL_SPLIT_BROKER_RANKED_PULL);
+    }
+
+    private static final class MultiNodePlanFacts {
+        int externalSources;
+        boolean hasEs;
+        boolean hasStatsOrLimitBy;
+        boolean hasTopNUnderExchange;
+    }
+
+    private static void collectMultiNodePlanFacts(PhysicalPlan node, boolean underExchange, MultiNodePlanFacts facts) {
+        boolean nextUnderExchange = underExchange;
+        if (node instanceof ExchangeExec) {
+            nextUnderExchange = true;
+        } else if (node instanceof ExternalSourceExec) {
+            facts.externalSources++;
+        } else if (node instanceof EsQueryExec) {
+            facts.hasEs = true;
+        } else if (node instanceof AggregateExec || node instanceof LimitByExec) {
+            facts.hasStatsOrLimitBy = true;
+        } else if (underExchange && (node instanceof TopNExec || node instanceof TopNByExec)) {
+            facts.hasTopNUnderExchange = true;
+        } else if (node instanceof FragmentExec fragment) {
+            final boolean inExchange = underExchange;
+            fragment.fragment().forEachDown(LogicalPlan.class, logical -> {
+                if (logical instanceof ExternalRelation) {
+                    facts.externalSources++;
+                } else if (logical instanceof EsRelation) {
+                    facts.hasEs = true;
+                } else if (logical instanceof Aggregate || logical instanceof LimitBy) {
+                    facts.hasStatsOrLimitBy = true;
+                } else if (inExchange && (logical instanceof TopN || logical instanceof TopNBy)) {
+                    facts.hasTopNUnderExchange = true;
+                }
+            });
+        }
+        for (PhysicalPlan child : node.children()) {
+            collectMultiNodePlanFacts(child, nextUnderExchange, facts);
+        }
+    }
+
+    private static void forEachExternalSource(PhysicalPlan plan, BiConsumer<ExternalSourceExec, ExternalRelation> consumer) {
+        plan.forEachDown(PhysicalPlan.class, node -> {
+            if (node instanceof ExternalSourceExec exec) {
+                consumer.accept(exec, null);
+            } else if (node instanceof FragmentExec fragment) {
+                fragment.fragment().forEachDown(ExternalRelation.class, rel -> consumer.accept(null, rel));
+            }
+        });
+    }
+
+    private static PhysicalPlan transformExternalSources(
+        PhysicalPlan plan,
+        UnaryOperator<ExternalSourceExec> execTransform,
+        UnaryOperator<ExternalRelation> relTransform
+    ) {
+        return plan.transformDown(PhysicalPlan.class, node -> {
+            if (node instanceof ExternalSourceExec exec) {
+                return execTransform.apply(exec);
+            }
+            if (node instanceof FragmentExec fragment) {
+                return fragment.withFragment(fragment.fragment().transformDown(ExternalRelation.class, relTransform));
+            }
+            return node;
+        });
     }
 
     /**
@@ -928,22 +1141,27 @@ public class ComputeService {
     /** True when any relation or exec on {@code plan} still holds a paged-listing resume. */
     static boolean hasListingContinuation(PhysicalPlan plan) {
         boolean[] found = { false };
-        plan.forEachDown(ExternalSourceExec.class, exec -> {
-            if (exec.listingContinuation() != null) {
+        forEachExternalSource(plan, (exec, rel) -> {
+            if ((exec != null && exec.listingContinuation() != null) || (rel != null && rel.listingContinuation() != null)) {
                 found[0] = true;
             }
         });
-        if (found[0]) {
-            return true;
-        }
-        plan.forEachDown(FragmentExec.class, fragment -> {
-            fragment.fragment().forEachDown(ExternalRelation.class, relation -> {
-                if (relation.listingContinuation() != null) {
-                    found[0] = true;
-                }
-            });
-        });
         return found[0];
+    }
+
+    /**
+     * True when any relation or exec on {@code plan} holds a continuation whose fan-out coordinator
+     * was started with speculative slot look-ahead enabled.
+     */
+    static boolean hasSpeculativeContinuation(PhysicalPlan plan) {
+        boolean[] speculative = { false };
+        forEachExternalSource(plan, (exec, rel) -> {
+            ListingContinuation cont = exec != null ? exec.listingContinuation() : rel.listingContinuation();
+            if (cont != null && FileSplitProvider.hasSpeculativeLookAhead(cont.resume().fanOut())) {
+                speculative[0] = true;
+            }
+        });
+        return speculative[0];
     }
 
     /**
@@ -952,17 +1170,92 @@ public class ComputeService {
     ExternalDistributionResult applyExternalDistributionStrategy(
         CollectedSplits collected,
         Configuration configuration,
-        SiblingPlacement placement
+        SiblingPlacement placement,
+        boolean multiNodePaged
+    ) {
+        return applyExternalDistributionStrategy(
+            collected,
+            configuration,
+            placement,
+            multiNodePaged,
+            clusterService.localNode().getId(),
+            readyExternalWorkers(),
+            externalWorkers(),
+            distributionAffinityEnabled
+        );
+    }
+
+    static ExternalDistributionResult applyExternalDistributionStrategy(
+        CollectedSplits collected,
+        Configuration configuration,
+        SiblingPlacement placement,
+        boolean multiNodePaged,
+        String localNodeId,
+        List<DiscoveryNode> readyWorkers,
+        DiscoveryNodes externalWorkers
+    ) {
+        return applyExternalDistributionStrategy(
+            collected,
+            configuration,
+            placement,
+            multiNodePaged,
+            localNodeId,
+            readyWorkers,
+            externalWorkers,
+            false
+        );
+    }
+
+    static ExternalDistributionResult applyExternalDistributionStrategy(
+        CollectedSplits collected,
+        Configuration configuration,
+        SiblingPlacement placement,
+        boolean multiNodePaged,
+        String localNodeId,
+        List<DiscoveryNode> readyWorkers,
+        DiscoveryNodes externalWorkers,
+        boolean affinityEnabled
     ) {
         // Fragment-path discovery may have rewritten exhaustively-pruned relations to FileList.EMPTY; use the
         // rewritten plan from here on so the empty-splits (coordinator-local) and distributed paths both read nothing
         // for those relations instead of scanning the whole dataset only to have a downstream row filter drop it all.
         PhysicalPlan resolvedPlan = collected.plan();
         List<ExternalSplit> externalSplits = collected.splits();
-        String localNodeId = clusterService.localNode().getId();
-        // A continuation always stays on this node. Skip the strategy so a reducing plan cannot
-        // be marked distributed, including the 0-split page-1 case that used to collapse.
+        // A continuation stays on this node unless multiNodePaged is true, it did not start speculative
+        // look-ahead, and remote workers are ready.
         if (hasListingContinuation(resolvedPlan)) {
+            if (multiNodePaged && hasSpeculativeContinuation(resolvedPlan) == false) {
+                if (readyWorkers.isEmpty() == false
+                    && (readyWorkers.size() > 1 || localNodeId.equals(readyWorkers.getFirst().getId()) == false)) {
+                    boolean keepSiblingStride = externalSplits.size() < readyWorkers.size() && placement.count() > 1;
+                    final ExternalDistributionPlan distributionPlan;
+                    if (useSoftAffinity(configuration.pragmas(), affinityEnabled) && keepSiblingStride == false) {
+                        boolean allHaveSize = true;
+                        for (ExternalSplit split : externalSplits) {
+                            if (split.estimatedSizeInBytes() < 0) {
+                                allHaveSize = false;
+                                break;
+                            }
+                        }
+                        distributionPlan = new ExternalDistributionPlan(
+                            RendezvousSplitAssigner.assign(externalSplits, readyWorkers, allHaveSize),
+                            true
+                        );
+                    } else {
+                        distributionPlan = RoundRobinStrategy.assignRoundRobin(
+                            externalSplits,
+                            readyWorkers,
+                            placement.stride(externalSplits.size(), readyWorkers.size())
+                        );
+                    }
+                    LOGGER.debug(
+                        "external distribution: distributing {} initial splits across {} nodes for paged reducer",
+                        externalSplits.size(),
+                        distributionPlan.nodeAssignments().size()
+                    );
+                    return new ExternalDistributionResult(resolvedPlan, distributionPlan, List.of());
+                }
+            }
             ExternalDistributionResult local = placeCoordinatorScan(resolvedPlan, externalSplits, localNodeId);
             if (local.distributionPlan() != null
                 && local.distributionPlan().nodeAssignments().keySet().equals(Set.of(localNodeId)) == false) {
@@ -975,11 +1268,11 @@ public class ComputeService {
             return new ExternalDistributionResult(collapseExternalSourceExchanges(resolvedPlan), null, List.of());
         }
 
-        ExternalDistributionStrategy strategy = resolveExternalDistributionStrategy(configuration.pragmas());
+        ExternalDistributionStrategy strategy = resolveExternalDistributionStrategy(configuration.pragmas(), affinityEnabled);
         ExternalDistributionContext context = new ExternalDistributionContext(
             resolvedPlan,
             externalSplits,
-            externalWorkers(),
+            externalWorkers,
             configuration.pragmas(),
             placement
         );
@@ -1045,13 +1338,16 @@ public class ComputeService {
 
     /**
      * Whether this data-node request is an external scan, including a 0-split first page that still
-     * holds a listing continuation or the serialized {@code pagedListing} flag. Empty shards plus
-     * empty splits without either is not external and follows the indexed path. The flag is what
-     * routes a serialized hop into {@code handleExternalSourceRequest} so
-     * {@link #requirePagedListingHasContinuation} can fail closed instead of answering page 1 only.
+     * holds a listing continuation, the serialized {@code pagedListing} flag, or a
+     * {@link DynamicSplitSourceRef} pointing back to the coordinator's split broker. Empty shards plus
+     * empty splits without any of those is not external and follows the indexed path.
      */
-    static boolean isExternalSourceCompute(List<ExternalSplit> splits, PhysicalPlan plan) {
-        return splits.isEmpty() == false || hasPagedListing(plan);
+    static boolean isExternalSourceCompute(
+        List<ExternalSplit> splits,
+        PhysicalPlan plan,
+        @Nullable DynamicSplitSourceRef dynamicSplitSourceRef
+    ) {
+        return splits.isEmpty() == false || hasPagedListing(plan) || dynamicSplitSourceRef != null;
     }
 
     /**
@@ -1060,22 +1356,32 @@ public class ComputeService {
      */
     static boolean hasPagedListing(PhysicalPlan plan) {
         boolean[] found = { false };
-        plan.forEachDown(ExternalSourceExec.class, exec -> {
-            if (exec.pagedListing() || exec.listingContinuation() != null) {
+        forEachExternalSource(plan, (exec, rel) -> {
+            if ((exec != null && (exec.pagedListing() || exec.listingContinuation() != null))
+                || (rel != null && (rel.pagedListing() || rel.listingContinuation() != null))) {
                 found[0] = true;
             }
         });
-        if (found[0]) {
-            return true;
-        }
-        plan.forEachDown(FragmentExec.class, fragment -> {
-            fragment.fragment().forEachDown(ExternalRelation.class, relation -> {
-                if (relation.pagedListing() || relation.listingContinuation() != null) {
-                    found[0] = true;
-                }
-            });
-        });
         return found[0];
+    }
+
+    /** Clears {@code listingContinuation} and {@code pagedListing} across both execs and fragment relations. */
+    static PhysicalPlan withoutPagedListing(PhysicalPlan plan) {
+        return transformExternalSources(plan, ExternalSourceExec::withoutPagedListing, ExternalRelation::withoutPagedListing);
+    }
+
+    private record ListingSource(ListingContinuation continuation, String sourceType) {}
+
+    private static List<ListingSource> extractListingSources(PhysicalPlan plan) {
+        List<ListingSource> sources = new ArrayList<>();
+        forEachExternalSource(plan, (exec, rel) -> {
+            if (exec != null && exec.listingContinuation() != null) {
+                sources.add(new ListingSource(exec.listingContinuation(), exec.sourceType()));
+            } else if (rel != null && rel.listingContinuation() != null) {
+                sources.add(new ListingSource(rel.listingContinuation(), rel.sourceType()));
+            }
+        });
+        return sources;
     }
 
     /**
@@ -1186,6 +1492,17 @@ public class ComputeService {
             listener.onResponse(new CollectedSplits(plan, splits, plannedFor));
             return;
         }
+        DiscoveryNodes nodes = clusterService.state().nodes();
+        DiscoveryNode localNode = clusterService.localNode();
+        QueryPragmas pragmas = configuration.pragmas();
+        boolean allowSpeculativeLookAhead = multiNodePagedReducer(
+            plan,
+            pragmas,
+            nodes,
+            localNode,
+            formatReaderRegistry,
+            plannedFor
+        ) == false;
         discoverSplitsFromFragmentsAsync(
             plan,
             splits,
@@ -1193,19 +1510,18 @@ public class ComputeService {
             execInfo,
             isCancelled,
             run,
-            configuration.pragmas().taskConcurrency(clusterService.getSettings()),
-            requestPagedListing(
-                plan,
-                configuration.pragmas(),
-                clusterService.state().nodes(),
-                clusterService.localNode(),
-                formatReaderRegistry
-            ),
+            pragmas.taskConcurrency(clusterService.getSettings()),
+            requestPagedListing(plan, pragmas, nodes, localNode, formatReaderRegistry, plannedFor),
             ExternalDistributionStrategy.hasReducingOperator(plan),
+            allowSpeculativeLookAhead,
             plannedFor,
             ActionListener.wrap(rewritten -> {
-                if (keepListingOrder(rewritten) == false && SplitCoalescer.shouldCoalesce(splits.size())) {
-                    List<ExternalSplit> coalesced = SplitCoalescer.coalesce(splits, externalCoalesceFloor(configuration));
+                if (hasListingContinuation(rewritten) == false && SplitCoalescer.shouldCoalesce(splits.size())) {
+                    List<ExternalSplit> coalesced = SplitCoalescer.coalesce(
+                        splits,
+                        externalCoalesceFloor(configuration),
+                        externalAffinityNodeIds(configuration)
+                    );
                     splits.clear();
                     splits.addAll(coalesced);
                 }
@@ -1414,6 +1730,7 @@ public class ComputeService {
         int taskConcurrency,
         boolean pagedListing,
         boolean reducingScan,
+        boolean allowSpeculativeLookAhead,
         TransportVersion plannedFor,
         ActionListener<PhysicalPlan> listener
     ) {
@@ -1449,6 +1766,7 @@ public class ComputeService {
             taskConcurrency,
             pagedListing,
             reducingScan,
+            allowSpeculativeLookAhead,
             plannedFor,
             ioExecutor,
             ActionListener.wrap(ignored -> listener.onResponse(rewriteSettledFragments(plan, settled)), listener::onFailure)
@@ -1467,6 +1785,7 @@ public class ComputeService {
         int taskConcurrency,
         boolean pagedListing,
         boolean reducingScan,
+        boolean allowSpeculativeLookAhead,
         TransportVersion plannedFor,
         Executor ioExecutor,
         ActionListener<Void> listener
@@ -1497,6 +1816,7 @@ public class ComputeService {
                 work.guarded().filteredLimit(),
                 pagedListing,
                 reducingScan,
+                allowSpeculativeLookAhead,
                 ioExecutor,
                 ActionListener.wrap(result -> {
                     try {
@@ -1525,6 +1845,7 @@ public class ComputeService {
                         taskConcurrency,
                         pagedListing,
                         reducingScan,
+                        allowSpeculativeLookAhead,
                         plannedFor,
                         ioExecutor,
                         listener
@@ -1676,8 +1997,8 @@ public class ComputeService {
     /**
      * Executes {@code physicalPlan} and collects its result pages on the coordinator.
      *
-     * @param maxResultSize limit on the collected result pages, or {@code null} for no limit. The execution fails as soon as the
-     *                      pages exceed it, see {@link BoundedPageCollector}.
+     * @param resultLimit limit on the collected result pages, or {@code null} for no limit. The execution fails as soon as the
+     *                    pages exceed it, see {@link BoundedPageCollector}.
      */
     public void execute(
         String sessionId,
@@ -1688,7 +2009,7 @@ public class ComputeService {
         FoldContext foldContext,
         EsqlExecutionInfo execInfo,
         PlanTimeProfile planTimeProfile,
-        @Nullable ByteSizeValue maxResultSize,
+        @Nullable SubPlanResultLimit resultLimit,
         ActionListener<Result> listener
     ) {
         assert ThreadPool.assertCurrentThreadPool(
@@ -1738,7 +2059,7 @@ public class ComputeService {
                     planTimeProfile,
                     warnIndexCoordinatorOnce,
                     SiblingPlacement.SINGLE,
-                    maxResultSize
+                    resultLimit
                 );
                 case SubPlan.Merge merge -> new SubPlansExecutor(
                     this,
@@ -1753,7 +2074,7 @@ public class ComputeService {
                     warnIndexCoordinatorOnce,
                     planTimeProfile,
                     merge,
-                    maxResultSize,
+                    resultLimit,
                     dispatchListener
                 ).executePlan();
             }
@@ -1796,8 +2117,8 @@ public class ComputeService {
      * Runs one producer after split discovery, placing it with {@code placement} so sibling
      * UNION leaves rotate and hop instead of stacking on the coordinator.
      *
-     * @param maxResultSize limit on the result pages collected when {@code exchangeSinkSupplier} is {@code null}, or
-     *                      {@code null} for no limit, see {@link BoundedPageCollector}
+     * @param resultLimit limit on the result pages collected when {@code exchangeSinkSupplier} is {@code null}, or
+     *                    {@code null} for no limit, see {@link BoundedPageCollector}
      */
     public void executePlan(
         String sessionId,
@@ -1814,7 +2135,7 @@ public class ComputeService {
         PlanTimeProfile planTimeProfile,
         Runnable warnIndexCoordinatorOnce,
         SiblingPlacement placement,
-        @Nullable ByteSizeValue maxResultSize
+        @Nullable SubPlanResultLimit resultLimit
     ) {
         final long splitDiscoveryStart = System.nanoTime();
         ExternalPlanningReservation reservation = execInfo == null ? null : execInfo.externalPlanning();
@@ -1836,6 +2157,14 @@ public class ComputeService {
             }
             // The discovery clock stops here: a wait for a worker below is not object-store time.
             final long discoveryEnd = System.nanoTime();
+            final boolean multiNodePaged = multiNodePagedReducer(
+                collected.plan(),
+                configuration.pragmas(),
+                clusterService.state().nodes(),
+                clusterService.localNode(),
+                formatReaderRegistry,
+                collected.plannedFor()
+            );
             final LongConsumer runAfterDiscovery = waitedNanos -> runOnSearch(
                 () -> executePlanAfterDiscovery(
                     sessionId,
@@ -1853,7 +2182,8 @@ public class ComputeService {
                     warnIndexCoordinatorOnce,
                     splitDiscoveryStart + waitedNanos,
                     placement,
-                    maxResultSize
+                    resultLimit,
+                    multiNodePaged
                 ),
                 ActionListener.wrap(ignored -> {}, e -> {
                     SplitDiscoveryPhase.closeContinuations(collected.plan());
@@ -1861,17 +2191,15 @@ public class ComputeService {
                 })
             );
             final UnaryOperator<DiscoveryNodes> ready = externalWorkerReadiness::readyNodes;
-            if (collected.splits().isEmpty()
-                || pinnedToCoordinator(configuration.pragmas())
-                || requestPagedListing(
-                    collected.plan(),
-                    configuration.pragmas(),
-                    clusterService.state().nodes(),
-                    clusterService.localNode(),
-                    formatReaderRegistry
-                )
-                || hasListingContinuation(collected.plan())
-                || allExternalWorkersJoining(clusterService.state().nodes(), ready) == false) {
+            if (shouldAwaitExternalWorker(
+                collected,
+                configuration.pragmas(),
+                clusterService.state().nodes(),
+                clusterService.localNode(),
+                formatReaderRegistry,
+                ready,
+                multiNodePaged
+            ) == false) {
                 runAfterDiscovery.accept(0L);
                 return;
             }
@@ -1983,6 +2311,26 @@ public class ComputeService {
         runOnSearch(searchExecutor, cpuWork, failureListener);
     }
 
+    static boolean shouldAwaitExternalWorker(
+        CollectedSplits collected,
+        QueryPragmas pragmas,
+        DiscoveryNodes nodes,
+        @Nullable DiscoveryNode localNode,
+        @Nullable FormatReaderRegistry formatReaderRegistry,
+        UnaryOperator<DiscoveryNodes> ready,
+        boolean multiNodePaged
+    ) {
+        if (allExternalWorkersJoining(nodes, ready) == false || pinnedToCoordinator(pragmas)) {
+            return false;
+        }
+        if (multiNodePaged) {
+            return hasListingContinuation(collected.plan()) || collected.splits().isEmpty() == false;
+        }
+        return collected.splits().isEmpty() == false
+            && hasListingContinuation(collected.plan()) == false
+            && requestPagedListing(collected.plan(), pragmas, nodes, localNode, formatReaderRegistry, collected.plannedFor()) == false;
+    }
+
     private void executePlanAfterDiscovery(
         String sessionId,
         CancellableTask rootTask,
@@ -1999,7 +2347,8 @@ public class ComputeService {
         Runnable warnIndexCoordinatorOnce,
         long splitDiscoveryStart,
         SiblingPlacement placement,
-        @Nullable ByteSizeValue maxResultSize
+        @Nullable SubPlanResultLimit resultLimit,
+        boolean multiNodePaged
     ) {
         final ExternalDistributionResult distributionResult;
         try {
@@ -2007,7 +2356,7 @@ public class ComputeService {
             // already landed via recordExternalScanStats from the fan-out executor. Do not start
             // this timer before the hop: start and completion would be different threads.
             long splitDiscoveryCpuStart = ThreadCpuTimer.currentNanos();
-            distributionResult = applyExternalDistributionStrategy(collected, configuration, placement);
+            distributionResult = applyExternalDistributionStrategy(collected, configuration, placement, multiNodePaged);
             if (runsExternalScanLocally(distributionResult, clusterService.localNode().getId())) {
                 warnIndexCoordinatorOnce.run();
             }
@@ -2023,7 +2372,7 @@ public class ComputeService {
             return;
         }
         final PhysicalPlan resolvedPlan = distributionResult.plan();
-        final BoundedPageCollector pageCollector = new BoundedPageCollector(maxResultSize);
+        final BoundedPageCollector pageCollector = new BoundedPageCollector(resultLimit);
         final List<Page> collectedPages = pageCollector.pages();
         listener = listener.delegateResponse((l, e) -> {
             collectedPages.forEach(p -> Releasables.closeExpectNoException(p::releaseBlocks));
@@ -2074,7 +2423,9 @@ public class ComputeService {
                 singleLoad,
                 FetchOperatorProvider.UNSUPPORTED,
                 execInfo,
-                new QueryLoad()
+                new QueryLoad(),
+                null,
+                null
             );
             updateShardCountForCoordinatorOnlyQuery(execInfo);
             final AtomicReference<Releasable> trackedCpu = new AtomicReference<>();
@@ -2132,9 +2483,22 @@ public class ComputeService {
             return;
         }
         Map<String, OriginalIndices> clusterToOriginalIndices = getIndices(resolvedPlan, EsRelation::originalIndices);
-        // documents that leave the data nodes name the contexts they keep open for the fetch phase, which this execution
-        // frees once it no longer reads them, and at the latest once its computes ended
-        final FetchContextTracker fetchContexts = dataNodePlan.output().stream().anyMatch(EsQueryExec::isDocAttribute)
+        // documents that leave the data nodes name the readers the fetch phase reads again. Without a snapshot they're
+        // contexts the data nodes keep for this execution, which it frees once it no longer reads them, and at the latest
+        // once its computes ended. The readers of the query's snapshot stay open until the query ends.
+        final boolean sendsDocuments = dataNodePlan.output().stream().anyMatch(EsQueryExec::isDocAttribute);
+        final boolean readsSnapshot = execInfo != null && execInfo.querySnapshot() != null;
+        final boolean fetchesHere = coordinatorPlan.anyMatch(FetchExec.class::isInstance);
+        if (sendsDocuments && fetchesHere == false && readsSnapshot == false) {
+            // the fetch after the merge of a FORK reads the documents of its branches once they ended. Only the query's
+            // snapshot keeps their readers open that long, see PlanFetch.
+            var error = "documents leave the data nodes for a fetch after this execution, but the query reads no snapshot: "
+                + coordinatorPlan;
+            assert false : error;
+            listener.onFailure(new IllegalStateException(error));
+            return;
+        }
+        final FetchContextTracker fetchContexts = sendsDocuments && readsSnapshot == false
             ? new FetchContextTracker(searchTransportService, clusterService)
             : null;
         var localOriginalIndices = clusterToOriginalIndices.remove(LOCAL_CLUSTER);
@@ -2172,13 +2536,22 @@ public class ComputeService {
                     )
                 ) {
                     final FetchOperatorProvider fetchOperators;
-                    if (fetchContexts == null) {
+                    if (sendsDocuments == false) {
                         fetchOperators = FetchOperatorProvider.UNSUPPORTED;
-                    } else {
+                    } else if (fetchesHere) {
                         // the fetches of the query send their requests as children of its task, and count their drivers as its own
                         fetchOperators = fetchService.operatorProvider(
-                            new QueryFetchScope(rootTask, sessionId, configuration, localListener::acquireCompute, fetchContexts)
+                            new QueryFetchScope(
+                                rootTask,
+                                sessionId,
+                                configuration,
+                                localListener::acquireCompute,
+                                fetchContexts == null ? QueryFetchContexts.QUERY_SNAPSHOT : fetchContexts
+                            )
                         );
+                    } else {
+                        // a branch of a FORK, whose documents the fetch after the merge reads
+                        fetchOperators = FetchOperatorProvider.DETACHED_DOCUMENTS;
                     }
                     runCompute(
                         rootTask,
@@ -2198,7 +2571,9 @@ public class ComputeService {
                             null,
                             fetchOperators,
                             execInfo,
-                            new QueryLoad()
+                            new QueryLoad(),
+                            null,
+                            null
                         ),
                         coordinatorPlan,
                         plannerSettings.get(),
@@ -2220,6 +2595,8 @@ public class ComputeService {
                             localOriginalIndices,
                             exchangeSource,
                             fetchContexts,
+                            // the documents name either the contexts the data nodes keep or the readers of the snapshot
+                            fetchContexts == null ? snapshotReaders(execInfo, LOCAL_CLUSTER) : null,
                             cancelQueryOnFailure,
                             // what the workers that succeeded did is lost with the failure of the query unless it is reported here
                             execInfo::addFailedWork,
@@ -2333,59 +2710,260 @@ public class ComputeService {
         var exchangeSource = new ExchangeSourceHandler(configuration.pragmas().exchangeBufferSize(), searchExecutor);
         // what every group and the drivers of this node report to is what the cap on the CPU of the query adds up while this runs
         final AtomicReference<Releasable> trackedCpu = new AtomicReference<>();
-        listener = ActionListener.runBefore(listener, () -> {
-            exchangeService.removeExchangeSourceHandler(sessionId);
-            // closed once the phase is over: its CPU stays in the query, and the execution info stops holding the compute listener
-            Releasables.close(trackedCpu.get());
-        });
-        exchangeService.addExchangeSourceHandler(sessionId, exchangeSource);
-        try (var computeListener = new ComputeListener(cancelQueryOnFailure, listener.delegateFailureAndWrap((l, completionInfo) -> {
-            if (exchangeSinkSupplier == null) {
-                execInfo.markEndQuery();
-            }
-            l.onResponse(new Result(outputAttributes, collectedPages, null, configuration, completionInfo, execInfo, null));
-        }), execInfo::addFailedWork)) {
-            // Run the coordinator plan
-            runCompute(
-                rootTask,
-                new ComputeContext(
+        final AtomicReference<ExternalSplitBroker> splitBrokerRef = new AtomicReference<>();
+        final AtomicReference<Releasable> firstPageReservationRef = new AtomicReference<>();
+        boolean handedToListener = false;
+        boolean handedToDispatch = false;
+        try {
+            final DynamicSplitSourceRef splitSourceRef;
+            final ExchangeSinkExec dispatchDataNodePlan;
+            boolean useSplitBroker = hasListingContinuation(dataNodePlan)
+                && distributionPlan.nodeAssignments().keySet().equals(Set.of(clusterService.localNode().getId())) == false;
+            if (useSplitBroker) {
+                int batchSize = Math.max(1, configuration.pragmas().taskConcurrency(clusterService.getSettings()));
+                SplitBrokerSetup brokerSetup = setupSplitBroker(
                     sessionId,
-                    queryId(rootTask),
-                    profileDescription(profileQualifier, "final"),
-                    LOCAL_CLUSTER,
+                    clusterService.localNode().getId(),
+                    dataNodePlan,
+                    distributionPlan,
+                    externalCoalesceFloor(configuration),
+                    batchSize,
+                    rootTask::isCancelled,
+                    operatorFactoryRegistry,
+                    externalSplitBrokerRegistry,
+                    splitBrokerRef,
+                    useSoftAffinity(configuration.pragmas(), distributionAffinityEnabled)
+                );
+                if (execInfo != null) {
+                    execInfo.queryProfile().recordExternalListingMode(EsqlQueryProfile.ExternalListingMode.PAGED_BROKER);
+                }
+                splitSourceRef = brokerSetup.splitSourceRef();
+                Releasable rawFirstPage = brokerSetup.firstPageReservation();
+                if (rawFirstPage != null) {
+                    firstPageReservationRef.set(Releasables.releaseOnce(rawFirstPage));
+                }
+                dispatchDataNodePlan = (ExchangeSinkExec) withoutPagedListing(dataNodePlan);
+            } else {
+                splitSourceRef = null;
+                dispatchDataNodePlan = dataNodePlan;
+            }
+            listener = ActionListener.runBefore(
+                listener,
+                () -> cleanupExternalDistribution(
+                    sessionId,
+                    () -> exchangeService.removeExchangeSourceHandler(sessionId),
+                    trackedCpu,
+                    externalSplitBrokerRegistry,
+                    splitBrokerRef.get(),
+                    firstPageReservationRef
+                )
+            );
+            exchangeService.addExchangeSourceHandler(sessionId, exchangeSource);
+            handedToListener = true;
+            try (var computeListener = new ComputeListener(cancelQueryOnFailure, listener.delegateFailureAndWrap((l, completionInfo) -> {
+                if (exchangeSinkSupplier == null) {
+                    execInfo.markEndQuery();
+                }
+                l.onResponse(new Result(outputAttributes, collectedPages, null, configuration, completionInfo, execInfo, null));
+            }), execInfo::addFailedWork)) {
+                // Run the coordinator plan
+                runCompute(
+                    rootTask,
+                    new ComputeContext(
+                        sessionId,
+                        queryId(rootTask),
+                        profileDescription(profileQualifier, "final"),
+                        LOCAL_CLUSTER,
+                        flags,
+                        EmptyIndexedByShardId.instance(),
+                        configuration,
+                        foldContext,
+                        exchangeSource::createExchangeSource,
+                        exchangeSinkSupplier,
+                        false,
+                        null,
+                        null,
+                        FetchOperatorProvider.UNSUPPORTED,
+                        execInfo,
+                        new QueryLoad(),
+                        null,
+                        null
+                    ),
+                    coordinatorPlan,
+                    plannerSettings.get(),
+                    LocalPhysicalOptimization.ENABLED,
+                    planTimeProfile,
+                    computeListener.acquireCompute()
+                );
+                trackedCpu.set(execInfo.trackPhaseCpu(computeListener::executionCpuNanosSoFar));
+                // Hand ownership of firstPageReservation to dispatch once startExternalComputeOnDataNodes is entered.
+                Releasable firstPageReservation = firstPageReservationRef.get();
+                handedToDispatch = true;
+                // Dispatch to each data node with its assigned splits
+                dataNodeComputeHandler.startExternalComputeOnDataNodes(
+                    sessionId,
+                    rootTask,
                     flags,
-                    EmptyIndexedByShardId.instance(),
                     configuration,
-                    foldContext,
-                    exchangeSource::createExchangeSource,
-                    exchangeSinkSupplier,
-                    false,
-                    null,
-                    null,
-                    FetchOperatorProvider.UNSUPPORTED,
-                    execInfo,
-                    new QueryLoad()
-                ),
-                coordinatorPlan,
-                plannerSettings.get(),
-                LocalPhysicalOptimization.ENABLED,
-                planTimeProfile,
-                computeListener.acquireCompute()
+                    dispatchDataNodePlan,
+                    distributionPlan,
+                    plannedFor,
+                    exchangeSource,
+                    cancelQueryOnFailure,
+                    computeListener,
+                    splitSourceRef,
+                    firstPageReservation
+                );
+            }
+        } finally {
+            try {
+                if (handedToDispatch == false) {
+                    Releasables.close(firstPageReservationRef.getAndSet(null));
+                }
+            } finally {
+                if (handedToListener == false) {
+                    closeSplitBrokerSafely(sessionId, externalSplitBrokerRegistry, splitBrokerRef.get());
+                }
+            }
+        }
+    }
+
+    record SplitBrokerSetup(DynamicSplitSourceRef splitSourceRef, @Nullable Releasable firstPageReservation) {}
+
+    /** Test-only convenience overload with affinity disabled. */
+    static SplitBrokerSetup setupSplitBroker(
+        String sessionId,
+        String coordinatorNodeId,
+        ExchangeSinkExec dataNodePlan,
+        ExternalDistributionPlan distributionPlan,
+        int coalesceFloor,
+        int batchSize,
+        BooleanSupplier isCancelled,
+        @Nullable OperatorFactoryRegistry operatorFactoryRegistry,
+        ExternalSplitBrokerRegistry registry,
+        AtomicReference<ExternalSplitBroker> splitBrokerRef
+    ) {
+        return setupSplitBroker(
+            sessionId,
+            coordinatorNodeId,
+            dataNodePlan,
+            distributionPlan,
+            coalesceFloor,
+            batchSize,
+            isCancelled,
+            operatorFactoryRegistry,
+            registry,
+            splitBrokerRef,
+            false
+        );
+    }
+
+    static SplitBrokerSetup setupSplitBroker(
+        String sessionId,
+        String coordinatorNodeId,
+        ExchangeSinkExec dataNodePlan,
+        ExternalDistributionPlan distributionPlan,
+        int coalesceFloor,
+        int batchSize,
+        BooleanSupplier isCancelled,
+        @Nullable OperatorFactoryRegistry operatorFactoryRegistry,
+        ExternalSplitBrokerRegistry registry,
+        AtomicReference<ExternalSplitBroker> splitBrokerRef,
+        boolean affinityEnabled
+    ) {
+        List<ListingSource> sources = extractListingSources(dataNodePlan);
+        if (sources.size() != 1) {
+            throw new IllegalStateException("expected single listing continuation for multi-node paged reducer, got " + sources.size());
+        }
+        ListingSource listingSource = sources.getFirst();
+        if (FileSplitProvider.hasSpeculativeLookAhead(listingSource.continuation().resume().fanOut())) {
+            throw new IllegalStateException("split broker cannot accept continuation with speculative look-ahead");
+        }
+        ListingContinuation continuation = listingSource.continuation();
+        Releasable rawFirstPageReservation = continuation.planningReservation();
+        Releasable firstPageReservation = rawFirstPageReservation == null ? null : Releasables.releaseOnce(rawFirstPageReservation);
+        ListingContinuation queueContinuation = rawFirstPageReservation == null ? continuation : continuation.withoutPlanningReservation();
+        List<ExternalSplit> initialSplits = new ArrayList<>();
+        for (List<ExternalSplit> assigned : distributionPlan.nodeAssignments().values()) {
+            initialSplits.addAll(assigned);
+        }
+        ExternalSliceQueue coordinatorQueue = null;
+        Releasable dispatchedFirstPage = null;
+        try {
+            coordinatorQueue = new ExternalSliceQueue(List.of(), queueContinuation, coalesceFloor, coalesceFloor);
+            coordinatorQueue.setCancelled(isCancelled);
+            coordinatorQueue.enableStrictResidency();
+            if (affinityEnabled) {
+                coordinatorQueue.setAffinityNodeIds(new ArrayList<>(distributionPlan.nodeAssignments().keySet()));
+            }
+            if (operatorFactoryRegistry != null) {
+                operatorFactoryRegistry.wirePagedRefill(listingSource.sourceType(), coordinatorQueue);
+            }
+            dispatchedFirstPage = coordinatorQueue.holdDispatchedPage(initialSplits, firstPageReservation);
+            firstPageReservation = null;
+            ExternalSplitBroker broker = new ExternalSplitBroker(
+                coordinatorQueue,
+                distributionPlan.nodeAssignments().size(),
+                isCancelled,
+                new ArrayList<>(distributionPlan.nodeAssignments().keySet()),
+                affinityEnabled
             );
-            trackedCpu.set(execInfo.trackPhaseCpu(computeListener::executionCpuNanosSoFar));
-            // Dispatch to each data node with its assigned splits
-            dataNodeComputeHandler.startExternalComputeOnDataNodes(
-                sessionId,
-                rootTask,
-                flags,
-                configuration,
-                dataNodePlan,
-                distributionPlan,
-                plannedFor,
-                exchangeSource,
-                cancelQueryOnFailure,
-                computeListener
-            );
+            splitBrokerRef.set(broker);
+            registry.register(sessionId, broker);
+            coordinatorQueue.kickPrefetch();
+        } catch (Throwable t) {
+            try {
+                if (coordinatorQueue != null && splitBrokerRef.get() == null) {
+                    try {
+                        coordinatorQueue.close();
+                    } catch (Throwable closeErr) {
+                        if (closeErr != t) {
+                            t.addSuppressed(closeErr);
+                        }
+                    }
+                }
+            } finally {
+                Releasables.closeWhileHandlingException(dispatchedFirstPage, firstPageReservation);
+            }
+            throw t;
+        }
+        return new SplitBrokerSetup(new DynamicSplitSourceRef(sessionId, coordinatorNodeId, batchSize), dispatchedFirstPage);
+    }
+
+    static void cleanupExternalDistribution(
+        String sessionId,
+        Runnable removeExchangeSource,
+        AtomicReference<Releasable> trackedCpu,
+        ExternalSplitBrokerRegistry registry,
+        @Nullable ExternalSplitBroker broker,
+        @Nullable AtomicReference<Releasable> firstPageReservationRef
+    ) {
+        try {
+            removeExchangeSource.run();
+        } finally {
+            try {
+                Releasables.close(trackedCpu.get());
+            } finally {
+                try {
+                    if (firstPageReservationRef != null) {
+                        Releasables.closeExpectNoException(firstPageReservationRef.getAndSet(null));
+                    }
+                } finally {
+                    closeSplitBrokerSafely(sessionId, registry, broker);
+                }
+            }
+        }
+    }
+
+    static void closeSplitBrokerSafely(String sessionId, ExternalSplitBrokerRegistry registry, @Nullable ExternalSplitBroker broker) {
+        try {
+            if (broker != null) {
+                registry.remove(sessionId, broker);
+            }
+        } finally {
+            if (broker != null) {
+                broker.close();
+            }
         }
     }
 
@@ -2709,7 +3287,14 @@ public class ComputeService {
         // Coordinator "single" external computes charge drivers and parallel workers to CoordinatorLoad
         // (so totals still reach QueryLoad/Driver.searchLoad without attributing reduce work to datasets),
         // and route producer/I/O per dataset through ExternalComputeContext.
-        ComputeLoadTargets loadTargets = computeLoadTargets(context.description(), context.queryId(), computeLoad, queryLoad);
+        ComputeLoadTargets loadTargets = computeLoadTargets(
+            context.description(),
+            context.queryId(),
+            computeLoad,
+            queryLoad,
+            DatasetLoad::new,
+            context.remoteSplitSource()
+        );
         // a compute that charges no load, such as the coordinator's final or index-free compute,
         // takes none of the query's waiting either
         QueryLoad waitingLoad = loadTargets.waitingLoad();
@@ -2788,7 +3373,8 @@ public class ComputeService {
                         localStats,
                         formatReaderRegistry,
                         coordinatorExternalSplits,
-                        planTimeProfile
+                        planTimeProfile,
+                        context.remoteSplitSource() != null
                     );
                     logicalPlanString = null;
                     logicalPlanJson = null;
@@ -2941,12 +3527,26 @@ public class ComputeService {
                     l.onFailure(exceeded);
                 }), capWatcher::close);
             }
+            // The drivers of another node's query have no task to register with. Their stop hooks run when the source of the
+            // exchange that they fill asks its sinks to stop their inputs, which is how an async STOP ends the writes of an INTO.
+            // Registered last, so that nothing that fails between here and the drivers leaves them behind.
+            final Releasable sinkStopHooks;
+            if (task instanceof EsqlQueryTask == false) {
+                List<BooleanSupplier> hooks = new ArrayList<>(drivers.size());
+                for (Driver d : drivers) {
+                    hooks.add(d::runStopHooks);
+                }
+                sinkStopHooks = exchangeService.addSinkStopHooks(DataNodeComputeHandler.exchangeIdOf(context.sessionId()), hooks);
+            } else {
+                sinkStopHooks = () -> {};
+            }
             driverRunner.executeDrivers(task, drivers, driverExecutor, ActionListener.releaseAfter(driverListener, () -> {
                 if (hookExecInfo != null) {
                     for (BooleanSupplier hook : registeredStopHooks) {
                         hookExecInfo.removeStopHook(hook);
                     }
                 }
+                sinkStopHooks.close();
                 try (computePart) {
                     Releasables.close(drivers);
                 }
@@ -3236,6 +3836,14 @@ public class ComputeService {
     }
 
     /**
+     * The fetch operators of a plan that {@link SubPlansExecutor} runs, like the root merge of a {@code FORK} that fetches
+     * the rows of its branches. The fetch service that builds them belongs to this class.
+     */
+    FetchOperatorProvider fetchOperators(QueryFetchScope scope) {
+        return fetchService.operatorProvider(scope);
+    }
+
+    /**
      * Frees the fetch contexts left once the computes of an execution ended, whether they succeeded or not. The fetch frees
      * them earlier, once it ends. A query that fails or is cancelled before its fetch starts frees them here.
      */
@@ -3365,6 +3973,15 @@ public class ComputeService {
         List<ShardSearchStats> shards = new ArrayList<>();
         shardContexts.iterable().forEach(shard -> shards.add(shard.stats()));
         return ShardSearchStats.target(shards);
+    }
+
+    /**
+     * The readers the query's snapshot holds on {@code clusterAlias}, or {@code null} if the query reads no snapshot.
+     */
+    @Nullable
+    static SnapshotReaders snapshotReaders(@Nullable EsqlExecutionInfo execInfo, String clusterAlias) {
+        QuerySnapshot snapshot = execInfo == null ? null : execInfo.querySnapshot();
+        return snapshot == null ? null : snapshot.readers(clusterAlias);
     }
 
     private static Map<String, OriginalIndices> getIndices(PhysicalPlan plan, Function<EsRelation, Map<String, List<String>>> getter) {

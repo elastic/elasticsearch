@@ -134,6 +134,7 @@ class DateRangeHistogramAggregator extends BucketsAggregator {
                         Long from = (Long) range.getFrom();
                         // The encoding should ensure that this assert is always true.
                         assert from >= previousFrom : "Start of range not >= previous start";
+                        previousFrom = from;
                         final Long to = (Long) range.getTo();
                         final long effectiveFrom = (hardBounds != null && hardBounds.getMin() != null)
                             ? max(from, hardBounds.getMin())

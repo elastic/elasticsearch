@@ -325,6 +325,26 @@ public class InboundPipelineTests extends ESTestCase {
         }
     }
 
+    public void testReferenceIsReleasedWhenHandlingFailsBeforeItIsQueued() {
+        final InboundPipeline pipeline = new InboundPipeline(new StatsTracker(), () -> {
+            throw new IllegalStateException("simulated failure before the bytes are queued");
+        },
+            new InboundDecoder(recycler),
+            new InboundAggregator(
+                () -> NoopCircuitBreaker.INSTANCE,
+                (Predicate<String>) action -> true,
+                id -> TransportResponseHandler.empty(TransportResponseHandler.TRANSPORT_WORKER, ActionListener.noop())
+            ),
+            (c, m) -> m.close()
+        );
+        final AtomicBoolean released = new AtomicBoolean();
+        final ReleasableBytesReference reference = new ReleasableBytesReference(new BytesArray(new byte[] { 'E', 'S' }), () -> {
+            assertTrue("released more than once", released.compareAndSet(false, true));
+        });
+        expectThrows(IllegalStateException.class, () -> pipeline.handleBytes(new FakeTcpChannel(), reference));
+        assertTrue("reference was leaked", released.get());
+    }
+
     private record MessageData(
         TransportVersion version,
         long requestId,

@@ -54,16 +54,17 @@ public final class CollectionContainerCodec {
      * remaining objects are copied. The blocks' size estimate counts memory, which can be more than the encoding takes, so this is
      * a guard in front of the exact check {@link #append} makes on the encoding.
      *
+     * @param description names the collection in the error, for example {@code nested field [items] in one document}
      * @throws IllegalArgumentException if the builders' estimated size is more than {@code maxBytes}
      */
-    public static void checkBuilt(Block.Builder[] builders, int maxBytes) {
+    public static void checkBuilt(Block.Builder[] builders, int maxBytes, String description) {
         long estimated = 0;
         for (Block.Builder builder : builders) {
             estimated += builder.estimatedBytes();
         }
         if (estimated > maxBytes) {
             throw new IllegalArgumentException(
-                "the objects of a collection use about [" + estimated + "] bytes of memory, more than [" + maxBytes + "] bytes"
+                "the objects of " + description + " use about [" + estimated + "] bytes of memory, more than [" + maxBytes + "] bytes"
             );
         }
     }
@@ -72,9 +73,16 @@ public final class CollectionContainerCodec {
      * Appends the encoded {@code collection} as one value of {@code target}. The encoding is charged to the circuit breaker while
      * it is built, and the copy handed to {@code target} is charged until {@code target} has taken it.
      *
+     * @param description names the collection in the error, for example {@code nested field [items] in one document}
      * @throws IllegalArgumentException if the encoding takes more than {@code maxBytes}
      */
-    public static void append(BytesRefBlock.Builder target, CollectionContainer collection, BlockFactory blockFactory, int maxBytes) {
+    public static void append(
+        BytesRefBlock.Builder target,
+        CollectionContainer collection,
+        BlockFactory blockFactory,
+        int maxBytes,
+        String description
+    ) {
         Page page = collection.page();
         assert collection.names().size() == collection.types().size() && collection.types().size() == page.getBlockCount()
             : "a name and a type for each of the [" + page.getBlockCount() + "] fields";
@@ -82,12 +90,13 @@ public final class CollectionContainerCodec {
             out.setTransportVersion(VERSION);
             out.writeByte(FORMAT);
             out.writeStringCollection(collection.names());
+            // Not DataType#writeTo: it checks each type against the stream's version, which is pinned to VERSION.
             out.writeCollection(collection.types(), (o, type) -> o.writeString(type.typeName()));
             page.writeTo(out);
             int length = out.size();
             if (length > maxBytes) {
                 throw new IllegalArgumentException(
-                    "the objects of a collection take [" + length + "] bytes, more than [" + maxBytes + "] bytes"
+                    "the objects of " + description + " take [" + length + "] bytes, more than [" + maxBytes + "] bytes"
                 );
             }
             CircuitBreaker breaker = blockFactory.breaker();
@@ -102,6 +111,13 @@ public final class CollectionContainerCodec {
         }
     }
 
+    /**
+     * Reads a value written by {@link #append} back into a {@link CollectionContainer} whose blocks are allocated from
+     * {@code blockFactory}. The caller owns the result and must close it.
+     *
+     * @throws IllegalArgumentException if the value has an unknown format, or a different number of names, types and blocks
+     * @throws IOException if the value is malformed or names a type this node does not know
+     */
     public static CollectionContainer decode(BlockFactory blockFactory, BytesRef bytes) throws IOException {
         try (
             BlockStreamInput in = new BlockStreamInput(

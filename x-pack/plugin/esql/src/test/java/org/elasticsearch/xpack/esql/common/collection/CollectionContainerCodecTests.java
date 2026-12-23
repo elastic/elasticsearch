@@ -13,18 +13,23 @@ import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BytesRefBlock;
+import org.elasticsearch.compute.data.ElementType;
 import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.test.ComputeTestCase;
+import org.elasticsearch.compute.test.RandomBlock;
+import org.elasticsearch.core.Releasables;
+import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.planner.PlannerUtils;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
-import static org.hamcrest.Matchers.greaterThan;
 
 public class CollectionContainerCodecTests extends ComputeTestCase {
     public void testRoundTripKeepsTypesValuesAndMultivalues() throws IOException {
@@ -50,6 +55,8 @@ public class CollectionContainerCodecTests extends ComputeTestCase {
         }
     }
 
+    private static final String DESCRIPTION = "collection [items]";
+
     private static final List<String> FIELD_NAMES = List.of("qty", "sku");
     private static final List<DataType> FIELD_TYPES = List.of(DataType.LONG, DataType.KEYWORD);
 
@@ -58,14 +65,6 @@ public class CollectionContainerCodecTests extends ComputeTestCase {
     private static final String GOLDEN_FORMAT = "01";
     private static final String GOLDEN_SCHEMA = "02016e017402046c6f6e67076b6579776f7264";
     private static final String GOLDEN_PAGE = "02020201020200000000000000010000000000000002060102020200010202616200";
-
-    public void testEncodingStartsWithTheFormatByte() {
-        BlockFactory factory = blockFactory();
-        try (CollectionContainer collection = goldenCollection(factory)) {
-            BytesRef bytes = encode(factory, collection);
-            assertThat(bytes.bytes[bytes.offset], equalTo((byte) 1));
-        }
-    }
 
     public void testEncodingMatchesTheGoldenBytes() {
         BlockFactory factory = blockFactory();
@@ -103,19 +102,89 @@ public class CollectionContainerCodecTests extends ComputeTestCase {
         assertThat(factory.breaker().getUsed(), equalTo(0L));
     }
 
+    public void testFewerNamesThanBlocksIsRejectedAndReleasesThePage() {
+        BlockFactory factory = blockFactory();
+        String oneNameTwoTypes = "01016e" + "02046c6f6e67076b6579776f7264";
+        BytesRef mismatched = new BytesRef(HexFormat.of().parseHex(GOLDEN_FORMAT + oneNameTwoTypes + GOLDEN_PAGE));
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> CollectionContainerCodec.decode(factory, mismatched)
+        );
+        assertThat(e.getMessage(), containsString("names [1] fields of [2] types for [2] blocks"));
+        assertThat(factory.breaker().getUsed(), equalTo(0L));
+    }
+
+    public void testAnUnknownTypeIsRejected() {
+        BlockFactory factory = blockFactory();
+        String unknownType = "02016e0174" + "02046c6f6e6703666f6f";
+        BytesRef unknown = new BytesRef(HexFormat.of().parseHex(GOLDEN_FORMAT + unknownType + GOLDEN_PAGE));
+        IOException e = expectThrows(IOException.class, () -> CollectionContainerCodec.decode(factory, unknown));
+        assertThat(e.getMessage(), containsString("foo"));
+        assertThat(factory.breaker().getUsed(), equalTo(0L));
+    }
+
+    /**
+     * Every type the planner can load round trips through one container. The encoding is pinned to
+     * {@link CollectionContainerCodec#VERSION}, so a block that cannot be written at that version fails here.
+     */
+    public void testEveryLoadableTypeRoundTrips() throws IOException {
+        BlockFactory factory = blockFactory();
+        int positions = between(1, 20);
+        List<String> names = new ArrayList<>();
+        List<DataType> types = new ArrayList<>();
+        List<Block> blocks = new ArrayList<>();
+        try {
+            for (DataType type : DataType.types()) {
+                ElementType elementType;
+                try {
+                    elementType = PlannerUtils.toElementType(type);
+                } catch (EsqlIllegalArgumentException e) {
+                    continue;
+                }
+                Block block = switch (elementType) {
+                    case DOC, COMPOSITE -> null;
+                    case NULL -> factory.newConstantNullBlock(positions);
+                    // RandomBlock can't build multivalues of these
+                    case AGGREGATE_METRIC_DOUBLE, LONG_RANGE, DOUBLE_RANGE, EXPONENTIAL_HISTOGRAM, TDIGEST -> RandomBlock.randomBlock(
+                        factory,
+                        elementType,
+                        positions,
+                        true,
+                        1,
+                        1,
+                        0,
+                        0
+                    ).block();
+                    default -> RandomBlock.randomBlock(factory, elementType, positions, true, 1, 3, 0, 0).block();
+                };
+                if (block != null) {
+                    names.add(type.typeName());
+                    types.add(type);
+                    blocks.add(block);
+                }
+            }
+            try (CollectionContainer collection = new CollectionContainer(names, types, new Page(blocks.toArray(Block[]::new)))) {
+                blocks.clear();
+                BytesRef bytes = encode(factory, collection);
+                try (CollectionContainer decoded = CollectionContainerCodec.decode(factory, bytes)) {
+                    assertThat(decoded.names(), equalTo(names));
+                    assertThat(decoded.types(), equalTo(types));
+                    for (int b = 0; b < types.size(); b++) {
+                        assertThat(types.get(b).typeName(), decoded.page().getBlock(b), equalTo(collection.page().getBlock(b)));
+                    }
+                }
+            }
+        } finally {
+            Releasables.closeExpectNoException(blocks.toArray(Block[]::new));
+        }
+    }
+
     private static CollectionContainer goldenCollection(BlockFactory factory) {
         try (LongBlock.Builder longs = factory.newLongBlockBuilder(2); BytesRefBlock.Builder texts = factory.newBytesRefBlockBuilder(2)) {
             longs.appendLong(1).appendLong(2);
             texts.appendBytesRef(new BytesRef("a"));
             texts.appendBytesRef(new BytesRef("b"));
             return new CollectionContainer(GOLDEN_NAMES, GOLDEN_TYPES, new Page(2, longs.build(), texts.build()));
-        }
-    }
-
-    public void testEncodedSizeGrowsWithTheValues() {
-        BlockFactory factory = blockFactory();
-        try (CollectionContainer collection = collection(factory)) {
-            assertThat(encode(factory, collection).length, greaterThan(0));
         }
     }
 
@@ -139,9 +208,9 @@ public class CollectionContainerCodecTests extends ComputeTestCase {
         try (CollectionContainer collection = collection(factory); BytesRefBlock.Builder target = factory.newBytesRefBlockBuilder(1)) {
             IllegalArgumentException e = expectThrows(
                 IllegalArgumentException.class,
-                () -> CollectionContainerCodec.append(target, collection, factory, 1)
+                () -> CollectionContainerCodec.append(target, collection, factory, 1, DESCRIPTION)
             );
-            assertThat(e.getMessage(), containsString("more than [1] bytes"));
+            assertThat(e.getMessage(), containsString("the objects of collection [items] take"));
         }
         assertThat(factory.breaker().getUsed(), equalTo(0L));
     }
@@ -153,12 +222,12 @@ public class CollectionContainerCodecTests extends ComputeTestCase {
                 builder.appendLong(i);
             }
             Block.Builder[] builders = new Block.Builder[] { builder };
-            CollectionContainerCodec.checkBuilt(builders, 1 << 20);
+            CollectionContainerCodec.checkBuilt(builders, 1 << 20, DESCRIPTION);
             IllegalArgumentException e = expectThrows(
                 IllegalArgumentException.class,
-                () -> CollectionContainerCodec.checkBuilt(builders, 100)
+                () -> CollectionContainerCodec.checkBuilt(builders, 100, DESCRIPTION)
             );
-            assertThat(e.getMessage(), containsString("more than [100] bytes"));
+            assertThat(e.getMessage(), containsString("the objects of collection [items] use about"));
         }
         assertThat(factory.breaker().getUsed(), equalTo(0L));
     }
@@ -171,7 +240,7 @@ public class CollectionContainerCodecTests extends ComputeTestCase {
         ) {
             expectThrows(
                 CircuitBreakingException.class,
-                () -> CollectionContainerCodec.append(target, collection, factory, CollectionContainerCodec.MAX_ENCODED_BYTES)
+                () -> CollectionContainerCodec.append(target, collection, factory, CollectionContainerCodec.MAX_ENCODED_BYTES, DESCRIPTION)
             );
         }
         assertThat(factory.breaker().getUsed(), equalTo(0L));
@@ -181,7 +250,7 @@ public class CollectionContainerCodecTests extends ComputeTestCase {
         try (CollectionContainer collection = collection(blockFactory())) {
             testWithCrankyBlockFactory(factory -> {
                 try (BytesRefBlock.Builder target = factory.newBytesRefBlockBuilder(1)) {
-                    CollectionContainerCodec.append(target, collection, factory, CollectionContainerCodec.MAX_ENCODED_BYTES);
+                    CollectionContainerCodec.append(target, collection, factory, CollectionContainerCodec.MAX_ENCODED_BYTES, DESCRIPTION);
                     try (BytesRefBlock block = target.build()) {
                         assertThat(block.getPositionCount(), equalTo(1));
                     }
@@ -192,7 +261,7 @@ public class CollectionContainerCodecTests extends ComputeTestCase {
 
     private static BytesRef encode(BlockFactory factory, CollectionContainer collection) {
         try (BytesRefBlock.Builder target = factory.newBytesRefBlockBuilder(1)) {
-            CollectionContainerCodec.append(target, collection, factory, CollectionContainerCodec.MAX_ENCODED_BYTES);
+            CollectionContainerCodec.append(target, collection, factory, CollectionContainerCodec.MAX_ENCODED_BYTES, DESCRIPTION);
             try (BytesRefBlock block = target.build()) {
                 return BytesRef.deepCopyOf(block.getBytesRef(0, new BytesRef()));
             }

@@ -37,18 +37,19 @@ import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 
 public class NestedContainerOperatorTests extends NestedIndexOperatorTestCase {
+    private static final String PATH = "items";
     private static final List<String> NAMES = List.of("price", "note");
     private static final List<DataType> TYPES = List.of(DataType.LONG, DataType.TEXT);
 
     @Override
     protected Operator.OperatorFactory simple(SimpleOptions options) {
-        return new NestedContainerPackOperator.Factory(0, children(), NAMES, TYPES);
+        return new NestedContainerPackOperator.Factory(0, PATH, children(), NAMES, TYPES);
     }
 
     private NestedChildren.Factory children() {
         return NestedChildren.factory(
             shards(),
-            "items",
+            PATH,
             NAMES,
             TYPES,
             Collections.nCopies(2, (UnionTypeEsField) null),
@@ -126,7 +127,7 @@ public class NestedContainerOperatorTests extends NestedIndexOperatorTestCase {
         var context = driverContext();
         List<Page> packed = new TestDriverRunner().builder(context)
             .input(List.of(parents(context.blockFactory(), 0, 8)))
-            .run(new NestedContainerPackOperator.Factory(0, null, List.of(), List.of()).get(context));
+            .run(new NestedContainerPackOperator.Factory(0, PATH, null, List.of(), List.of()).get(context));
         for (Page page : packed) {
             BytesRefBlock containers = page.getBlock(1);
             for (int p = 0; p < page.getPositionCount(); p++) {
@@ -151,9 +152,10 @@ public class NestedContainerOperatorTests extends NestedIndexOperatorTestCase {
     public void testPackingAContainerOverTheLimitFailsWithoutLeaking() {
         var context = driverContext();
         Page input = parents(context.blockFactory(), 0, 200);
-        try (Operator operator = new NestedContainerPackOperator.Factory(0, children(), NAMES, TYPES, 1).get(context)) {
+        try (Operator operator = new NestedContainerPackOperator.Factory(0, PATH, children(), NAMES, TYPES, 1).get(context)) {
             operator.addInput(input);
             IllegalArgumentException e = expectThrows(IllegalArgumentException.class, operator::getOutput);
+            assertThat(e.getMessage(), containsString("the objects of nested field [items] in one document"));
             assertThat(e.getMessage(), containsString("more than [1] bytes"));
         }
         assertThat(context.breaker().getUsed(), equalTo(0L));
@@ -162,10 +164,10 @@ public class NestedContainerOperatorTests extends NestedIndexOperatorTestCase {
     public void testPackingStopsBeforeEncodingAParentOverTheLimit() {
         var context = driverContext();
         Page input = parents(context.blockFactory(), 3, 1);
-        try (Operator operator = new NestedContainerPackOperator.Factory(0, children(), NAMES, TYPES, 1).get(context)) {
+        try (Operator operator = new NestedContainerPackOperator.Factory(0, PATH, children(), NAMES, TYPES, 1).get(context)) {
             operator.addInput(input);
             IllegalArgumentException e = expectThrows(IllegalArgumentException.class, operator::getOutput);
-            assertThat(e.getMessage(), containsString("bytes of memory, more than [1] bytes"));
+            assertThat(e.getMessage(), containsString("the objects of nested field [items] in one document use about"));
             assertThat(ExceptionsHelper.status(e), equalTo(RestStatus.BAD_REQUEST));
         }
         assertThat(context.breaker().getUsed(), equalTo(0L));

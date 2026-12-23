@@ -28,17 +28,25 @@ import java.util.List;
 
 /**
  * Appends the value of a column of the {@link DataType#NESTED} type: for each parent, its child documents as one
- * {@link CollectionContainer} written by {@link CollectionContainerCodec}, or null for a parent without children. One input position stays one output position. The children
- * come from {@link NestedChildren}, the reader {@code NESTED_EXPAND} uses, so a node that has no access to the parent's index can
- * still read them through the value.
+ * {@link CollectionContainer} written by {@link CollectionContainerCodec}, or null for a parent without children. One input
+ * position stays one output position. The children come from {@link NestedChildren}, the reader {@code NESTED_EXPAND} uses, so a
+ * node that has no access to the parent's index can still read them through the value.
  */
 public final class NestedContainerPackOperator extends AbstractPageMappingOperator {
-    /** Packs the child fields {@code names} of {@code types}, which {@code children} reads in that order. */
-    public record Factory(int docChannel, @Nullable NestedChildren.Factory children, List<String> names, List<DataType> types, int maxBytes)
-        implements
-            Operator.OperatorFactory {
-        public Factory(int docChannel, @Nullable NestedChildren.Factory children, List<String> names, List<DataType> types) {
-            this(docChannel, children, names, types, CollectionContainerCodec.MAX_ENCODED_BYTES);
+    /**
+     * Packs the child fields {@code names} of {@code types} of the nested field {@code path}, which {@code children} reads in
+     * that order.
+     */
+    public record Factory(
+        int docChannel,
+        String path,
+        @Nullable NestedChildren.Factory children,
+        List<String> names,
+        List<DataType> types,
+        int maxBytes
+    ) implements Operator.OperatorFactory {
+        public Factory(int docChannel, String path, @Nullable NestedChildren.Factory children, List<String> names, List<DataType> types) {
+            this(docChannel, path, children, names, types, CollectionContainerCodec.MAX_ENCODED_BYTES);
         }
 
         @Override
@@ -56,10 +64,12 @@ public final class NestedContainerPackOperator extends AbstractPageMappingOperat
     private final Factory factory;
     @Nullable
     private final NestedChildren children;
+    private final String description;
 
     private NestedContainerPackOperator(DriverContext context, Factory factory) {
         this.context = context;
         this.factory = factory;
+        this.description = "nested field [" + factory.path() + "] in one document";
         this.children = factory.children() == null ? null : factory.children().get(context);
     }
 
@@ -120,7 +130,7 @@ public final class NestedContainerPackOperator extends AbstractPageMappingOperat
                             CollectionContainer children = new CollectionContainer(factory.names(), factory.types(), new Page(rows, blocks))
                         ) {
                             blocks = null;
-                            CollectionContainerCodec.append(packed, children, context.blockFactory(), factory.maxBytes());
+                            CollectionContainerCodec.append(packed, children, context.blockFactory(), factory.maxBytes(), description);
                         }
                     } finally {
                         Releasables.closeExpectNoException(current);
@@ -145,7 +155,7 @@ public final class NestedContainerPackOperator extends AbstractPageMappingOperat
                             current[column].copyFrom(loaded.getBlock(column + 1), c, c + 1);
                         }
                         state.rows++;
-                        CollectionContainerCodec.checkBuilt(current, factory.maxBytes());
+                        CollectionContainerCodec.checkBuilt(current, factory.maxBytes(), description);
                     }
                 });
                 state.flush();

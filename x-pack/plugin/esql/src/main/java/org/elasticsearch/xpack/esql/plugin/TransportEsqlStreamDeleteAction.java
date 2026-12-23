@@ -7,7 +7,6 @@
 
 package org.elasticsearch.xpack.esql.plugin;
 
-import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.ResourceNotFoundException;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionListenerResponseHandler;
@@ -24,7 +23,6 @@ import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.threadpool.ThreadPool;
-import org.elasticsearch.transport.ConnectTransportException;
 import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.xpack.core.security.SecurityContext;
 import org.elasticsearch.xpack.esql.action.EsqlStreamDeleteAction;
@@ -132,10 +130,11 @@ public class TransportEsqlStreamDeleteAction extends HandledTransportAction<Dele
      * If that node is still running and only this node cannot reach it, the delete hides the stream but does not stop its stream task,
      * which keeps running and storing pages until the query ends.
      * <p>
-     * Any other failure of the forward reaches the caller.
+     * Any other failure of the forward reaches the caller, also a connection failure that the node of the stream reports about its own
+     * connection to some other node: it arrives wrapped in a {@code RemoteTransportException}, and says nothing about this node's.
      */
     private void onForwardFailure(StreamId streamId, String nodeId, Exception e, ActionListener<AcknowledgedResponse> listener) {
-        if (ExceptionsHelper.unwrapCause(e) instanceof ConnectTransportException) {
+        if (DataNodeRequestSender.classifyNodeFailure(e) == DataNodeRequestSender.NodeFailure.UNREACHABLE) {
             logger.debug("the node [{}] of the stream [{}] cannot be reached, deleting with force", nodeId, streamId.encoded());
             deleteService.delete(streamId, true, listener);
         } else {

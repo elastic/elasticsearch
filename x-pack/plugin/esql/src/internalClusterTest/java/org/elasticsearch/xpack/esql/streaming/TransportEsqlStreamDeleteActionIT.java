@@ -9,7 +9,9 @@ package org.elasticsearch.xpack.esql.streaming;
 
 import org.apache.http.util.EntityUtils;
 import org.elasticsearch.Build;
+import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.ElasticsearchStatusException;
+import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.ResourceNotFoundException;
 import org.elasticsearch.action.bulk.BatchIndexingEnabled;
 import org.elasticsearch.action.get.GetResponse;
@@ -67,6 +69,7 @@ import static org.elasticsearch.xpack.esql.action.StreamQueryTestUtils.status;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.nullValue;
 
@@ -255,6 +258,31 @@ public class TransportEsqlStreamDeleteActionIT extends AbstractEsqlIntegTestCase
 
         expectThrows(ReceiveTimeoutTransportException.class, () -> delete(otherNode, running.encoded()));
         assertThat(fired.get(), equalTo(1));
+        StreamMetadata stored = metadata(running.encoded());
+        assertThat("the stream is untouched", stored.status(), equalTo(StreamMetadata.Status.RUNNING));
+        assertThat("the stream is not expired", stored.expiration().isAfter(Instant.now()), is(true));
+    }
+
+    /**
+     * The node of the stream answers with a connection failure of its own, for instance to the node of a shard of the stream index. It
+     * reaches this node inside a {@code RemoteTransportException}, and does not say that the node of the stream cannot be reached.
+     */
+    public void testConnectionFailureReportedByTheNodeOfTheStreamIsNotAForcedDelete() {
+        List<String> nodes = List.of(internalCluster().getNodeNames());
+        String streamNode = randomFrom(nodes);
+        String otherNode = randomValueOtherThan(streamNode, () -> randomFrom(nodes));
+        AtomicInteger answered = new AtomicInteger();
+        MockTransportService.getInstance(streamNode)
+            .addRequestHandlingBehavior(EsqlStreamDeleteAction.NAME, (handler, request, channel, task) -> {
+                answered.incrementAndGet();
+                channel.sendResponse(new NodeNotConnectedException(nodeOf(otherNode), "the node of a shard cannot be reached"));
+            });
+        StreamId running = streamOf(streamNode);
+        store(started(running));
+
+        ElasticsearchException failure = expectThrows(ElasticsearchException.class, () -> delete(otherNode, running.encoded()));
+        assertThat(ExceptionsHelper.unwrapCause(failure), instanceOf(NodeNotConnectedException.class));
+        assertThat("the node of the stream answered", answered.get(), equalTo(1));
         StreamMetadata stored = metadata(running.encoded());
         assertThat("the stream is untouched", stored.status(), equalTo(StreamMetadata.Status.RUNNING));
         assertThat("the stream is not expired", stored.expiration().isAfter(Instant.now()), is(true));

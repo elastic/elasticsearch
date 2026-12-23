@@ -1168,6 +1168,88 @@ public class DiskSlabByteCacheTests extends ESTestCase {
         }
     }
 
+    public void testTicketPublishFenceBoundaries() throws Exception {
+        Path dir = createTempDir("disk-slab-ticket-fence");
+        AtomicLong clock = new AtomicLong(1_000L);
+        Layout layout = new Layout(64 * 1024, 2, 0, 0, 64, 16);
+        try (
+            DiskSlabByteCache cache = new DiskSlabByteCache(
+                dir,
+                layout,
+                512L * 1024L,
+                4L * 1024L * 1024L,
+                64,
+                DataAdmission.ALWAYS,
+                16,
+                32L * 1024L * 1024L,
+                TimeUnit.SECONDS.toNanos(1),
+                clock::get,
+                Files::deleteIfExists,
+                DiskSlabByteCacheTests::openDefault
+            )
+        ) {
+            byte[] p1 = randomByteArrayOfLength(64);
+            byte[] p2 = randomByteArrayOfLength(64);
+            byte[] p3 = randomByteArrayOfLength(64);
+
+            // Equal ticket on live unexpired slot must be rejected and keep the original slot.
+            assertTrue(
+                cache.offerStreamingAsync("eq-live", p1.length, 256L, true, 10_000L, 5L, null, sink -> sink.write(p1, 0, p1.length))
+            );
+            cache.awaitPendingWritesForTests(5_000);
+            assertEquals(0L, cache.pendingWriteBytes());
+            assertEquals(0, cache.pendingStreamingProducers());
+            assertEquals(1L, cache.writes());
+            try (ReadLease live = cache.tryAcquireMetadataRead("eq-live")) {
+                assertNotNull(live);
+                assertTrue(
+                    cache.offerStreamingAsync("eq-live", p2.length, 256L, true, 20_000L, 5L, null, sink -> sink.write(p2, 0, p2.length))
+                );
+                cache.awaitPendingWritesForTests(5_000);
+                assertEquals(0L, cache.pendingWriteBytes());
+                assertEquals(0, cache.pendingStreamingProducers());
+                assertEquals(1L, cache.writes());
+                assertTrue("equal-ticket live slot must stay current", cache.isLeaseCurrent(live));
+            }
+            assertArrayEquals(p1, cache.getMetadata("eq-live"));
+
+            // Equal ticket on expired slot must allow an unexpired replacement with the same ticket.
+            clock.set(10_000L);
+            assertTrue(
+                cache.offerStreamingAsync("eq-live", p2.length, 256L, true, 20_000L, 5L, null, sink -> sink.write(p2, 0, p2.length))
+            );
+            cache.awaitPendingWritesForTests(5_000);
+            assertEquals(0L, cache.pendingWriteBytes());
+            assertEquals(0, cache.pendingStreamingProducers());
+            assertEquals(2L, cache.writes());
+            assertArrayEquals(p2, cache.getMetadata("eq-live"));
+
+            // Strictly newer ticket, even when expired, must still reject an older ticket.
+            clock.set(25_000L);
+            assertTrue(
+                cache.offerStreamingAsync("eq-live", p3.length, 256L, true, 40_000L, 4L, null, sink -> sink.write(p3, 0, p3.length))
+            );
+            cache.awaitPendingWritesForTests(5_000);
+            assertEquals(0L, cache.pendingWriteBytes());
+            assertEquals(0, cache.pendingStreamingProducers());
+            assertEquals(2L, cache.writes());
+            try (ReadLease unexpected = cache.tryAcquireMetadataRead("eq-live")) {
+                assertNull("older ticket must not overwrite an expired newer ticket", unexpected);
+            }
+
+            // Unticketed (ticket == 0) metadata writes continue to overwrite normally.
+            assertTrue(cache.offerMetadataAsync("zero-ticket", p1, 0L, null, null));
+            cache.awaitPendingWritesForTests(5_000);
+            assertEquals(0L, cache.pendingWriteBytes());
+            assertEquals(3L, cache.writes());
+            assertTrue(cache.offerMetadataAsync("zero-ticket", p2, 0L, null, null));
+            cache.awaitPendingWritesForTests(5_000);
+            assertEquals(0L, cache.pendingWriteBytes());
+            assertEquals(4L, cache.writes());
+            assertArrayEquals(p2, cache.getMetadata("zero-ticket"));
+        }
+    }
+
     public void testDataAdmissionSettingParsing() {
         assertEquals(DataAdmission.SECOND_TOUCH, DataAdmission.parse("second_touch"));
         assertEquals(DataAdmission.ALWAYS, DataAdmission.parse("always"));

@@ -13,6 +13,7 @@ import io.netty.buffer.ByteBuf;
 import io.netty.channel.ChannelHandler;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInboundHandlerAdapter;
+import io.netty.util.ReferenceCountUtil;
 
 @ChannelHandler.Sharable
 public class NettyByteBufSizer extends ChannelInboundHandlerAdapter {
@@ -26,9 +27,15 @@ public class NettyByteBufSizer extends ChannelInboundHandlerAdapter {
     @Override
     public void channelRead(ChannelHandlerContext ctx, Object msg) throws Exception {
         if (msg instanceof ByteBuf buf && buf.capacity() >= 1024) {
-            int readableBytes = buf.readableBytes();
-            buf = buf.discardReadBytes().capacity(readableBytes);
-            assert buf.readableBytes() == readableBytes;
+            try {
+                int readableBytes = buf.readableBytes();
+                buf = buf.discardReadBytes().capacity(readableBytes);
+                assert buf.readableBytes() == readableBytes;
+            } catch (Throwable t) {
+                // nobody else owns the buffer yet, so release it instead of leaking it
+                ReferenceCountUtil.release(msg);
+                throw t;
+            }
         }
         ctx.fireChannelRead(msg);
     }

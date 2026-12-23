@@ -1,7 +1,7 @@
 {
   "security.saml_authenticate": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-security-saml-authenticate",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-security-saml-authenticate",
       "description": "Authenticate SAML"
     },
     "stability": "stable",

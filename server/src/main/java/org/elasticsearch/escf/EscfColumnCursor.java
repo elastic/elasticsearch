@@ -29,7 +29,8 @@ import org.elasticsearch.xcontent.Text;
  * cursor moves on.
  *
  * <p>A cursor that has to come back to where it stands, to read a row again or to read ahead, {@link #copy() copies} itself:
- * a copy carries the cursor's decoding state, so it costs the same whatever the column's encoding.
+ * a copy carries the cursor's decoding state, so it costs the same whatever the column's encoding. Such a copy also marks where
+ * a {@link #slice slice} of the column starts.
  *
  * <h2>Usage</h2>
  *
@@ -85,6 +86,14 @@ public abstract class EscfColumnCursor {
         return row;
     }
 
+    /**
+     * Whether the cursor has no row left to visit: the column has no rows, or a move returned {@code false} because the cursor went
+     * past the last one.
+     */
+    public final boolean endReached() {
+        return column.docCount == 0 || row >= column.docCount;
+    }
+
     /** Moves to the next row, present or absent, and returns whether there is one. */
     public final boolean next() {
         return moveTo(row + 1);
@@ -131,6 +140,37 @@ public abstract class EscfColumnCursor {
 
     /** An independent cursor standing where this one stands, which takes constant time whatever the column's encoding. */
     public abstract EscfColumnCursor copy();
+
+    /**
+     * Returns a view over the column's rows from the first one up to, not including, the one this cursor is on, sharing the
+     * column's data. A cursor past the last row slices to the end of the column; one that has not moved yet cannot start or end a
+     * slice.
+     */
+    public final EscfColumn slice() {
+        if (row < 0) {
+            throw new IllegalStateException("cannot slice up to an ESCF column cursor that has not moved yet");
+        }
+        return column.sliceInternal(null, this);
+    }
+
+    /**
+     * Like {@link #slice()} but starts at the row {@code start} is on. To cut a window, {@link #copy()} the cursor where the window
+     * starts, move the cursor to where it ends and slice from the copy; the cursor then stands at the start of the next window.
+     *
+     * @param start a cursor of the same column that has moved and is not past this one
+     */
+    public final EscfColumn slice(EscfColumnCursor start) {
+        if (start.column != column) {
+            throw new IllegalArgumentException("cannot slice a column from a cursor of another column");
+        }
+        if (start.row < 0) {
+            throw new IllegalArgumentException("cannot slice from an ESCF column cursor that has not moved yet");
+        }
+        if (start.row > row) {
+            throw new IllegalArgumentException("cannot slice from row [" + start.row + "] back to row [" + row + "]");
+        }
+        return column.sliceInternal(start, this);
+    }
 
     /** The row the cursor is on, which the readers decode; throws when the cursor is not on a row. */
     final int current() {
@@ -198,18 +238,32 @@ public abstract class EscfColumnCursor {
 
     /**
      * The current value as text. A DOUBLE column answers with the value's stored spelling when it has one and with its canonical
-     * {@code Double.toString} rendering otherwise; a FLOAT element renders the widened double.
+     * {@code Double.toString} rendering otherwise; a FLOAT element renders the widened double. A union answers the same way for a
+     * row that is a double: with the spelling of a {@link SourceValueType#DOUBLE_TEXT} row. The returned text may share the
+     * column's memory, so its bytes must not be modified, but they stay valid as long as the column does.
      */
     public Text stringValue() {
         throw notA("string");
     }
 
     /**
-     * The payload bytes of the current value. The returned ref points into the column's memory, so its bytes must not be
-     * modified. It may be {@code scratch} itself, repointed at the value, so it is only valid until {@code scratch} is passed
-     * again.
+     * The payload bytes of the current value. The returned ref may be {@code scratch} itself, repointed at the value, so the ref is
+     * only valid until {@code scratch} is passed again. The bytes it points to are not reused, though: they are the column's
+     * memory, or a copy of their own for a value that spans pages, so they must not be modified but can be held on to as long as
+     * the column lives.
      */
-    public BytesRef binaryValue(BytesRef scratch) {
+    public final BytesRef binaryValue(BytesRef scratch) {
+        return binaryValue(scratch, true);
+    }
+
+    /**
+     * As {@link #binaryValue(BytesRef)}, for callers that may not need to hold on to the bytes.
+     *
+     * @param retainValues {@code false} if the caller is done with the bytes before it reads another value from this cursor: a value
+     *                     that spans pages then goes into a buffer the cursor reuses rather than into a new array. {@code true}
+     *                     gives the guarantee of {@link #binaryValue(BytesRef)}.
+     */
+    public BytesRef binaryValue(BytesRef scratch, boolean retainValues) {
         throw notA("binary");
     }
 

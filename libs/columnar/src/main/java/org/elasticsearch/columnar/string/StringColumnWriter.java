@@ -212,9 +212,10 @@ public final class StringColumnWriter {
         final PlainValues.Metadata written;
         final SlotAddressing addressing;
         final StringColumnValues values = cursors.get();
-        final boolean filtersChunks = options.enablePlainSkipIndex() == false && options.membershipBitsPerValue() > 0;
+        // NOTE: bounds take every value whole, and a merge must not hold a value longer than a chunk.
+        final boolean valuesFitAChunk = totals.maxLength() <= sizes.plainChunks().targetBytes();
         final PlainWritePlan plan = PlainWritePlan.of(
-            options.enablePlainSkipIndex() || filtersChunks,
+            plainSkipKinds(options, valuesFitAChunk),
             skipIndex != null,
             values.streamsValues(),
             values.mayBeSorted()
@@ -228,7 +229,7 @@ public final class StringColumnWriter {
             totals.constantLength(),
             outputs,
             windows,
-            plan.capturesBounds()
+            plan.capturesValues()
         );
         final AddressingWriter slots = AddressingWriter.open(
             numDocsWithField,
@@ -239,10 +240,8 @@ public final class StringColumnWriter {
         );
         long nulls = 0;
         long valueAddress = 0;
-        final PlainSkipKind.Writer bounds = plan.capturesBounds()
-            ? plainSkipKind(options, filtersChunks).newWriter(directory, context, outputs.data().getName(), numValues)
-            : null;
-        final StringColumnMetadata.Plain.Skipper skipper;
+        final PlainSkipWriters skipWriters = PlainSkipWriters.open(plan, directory, context, outputs.data().getName(), numValues);
+        final StringColumnMetadata.Plain.Skipper[] skippers;
         boolean finished = false;
         try {
             if (plan.streamsValues()) {
@@ -274,7 +273,7 @@ public final class StringColumnWriter {
                         values.nextValue();
                         if (values.repeatsPrevious()) {
                             stream.addRepeat();
-                            bounds.addRepeat(valueAddress, doc, stream.ownerChunk());
+                            skipWriters.addRepeat(valueAddress, doc, stream.ownerChunk(), stream.previousValue());
                             valueAddress++;
                             continue;
                         }
@@ -283,10 +282,10 @@ public final class StringColumnWriter {
                             sorted = false;
                             nulls++;
                             stream.addNull();
-                            bounds.add(valueAddress, doc, stream.ownerChunk(), null, false);
+                            skipWriters.add(valueAddress, doc, stream.ownerChunk(), null, false);
                         } else {
                             final boolean repeat = stream.add(value);
-                            bounds.add(valueAddress, doc, stream.ownerChunk(), value, repeat);
+                            skipWriters.add(valueAddress, doc, stream.ownerChunk(), value, repeat);
                         }
                         valueAddress++;
                     }
@@ -311,8 +310,8 @@ public final class StringColumnWriter {
                             sorted = false;
                             nulls++;
                             stream.addNull();
-                            if (bounds != null) {
-                                bounds.add(valueAddress, doc, stream.ownerChunk(), null, false);
+                            if (skipWriters != null) {
+                                skipWriters.add(valueAddress, doc, stream.ownerChunk(), null, false);
                             }
                         } else {
                             if (plan.checksOrder() && sorted) {
@@ -324,25 +323,27 @@ public final class StringColumnWriter {
                                 }
                             }
                             final boolean repeat = stream.add(value);
-                            if (bounds != null) {
-                                bounds.add(valueAddress, doc, stream.ownerChunk(), value, repeat);
+                            if (skipWriters != null) {
+                                skipWriters.add(valueAddress, doc, stream.ownerChunk(), value, repeat);
                             }
                         }
                         valueAddress++;
                     }
                 }
             }
-            if (bounds != null) {
-                sorted &= bounds.ascending();
+            if (skipWriters != null) {
+                sorted &= skipWriters.ascending();
             }
             written = stream.finish();
             valuesWorthNaming = dictionaryPolicy.enabled() == false || stream.runs() * StringColumnReader.MIN_PAGE_REPEAT <= numValues;
             addressing = slots.finish(valueAddress);
-            skipper = bounds == null ? null : bounds.finish(skipIndex);
+            skippers = skipWriters == null
+                ? StringColumnMetadata.Plain.NO_SKIPPERS
+                : skipWriters.finish(skipIndex, sorted && SlotAddressing.NONE.equals(addressing));
             finished = true;
         } finally {
             if (finished == false) {
-                IOUtils.closeWhileHandlingException(bounds);
+                IOUtils.closeWhileHandlingException(skipWriters);
             }
         }
         // Checked rather than asserted: these are on the wire, and a reader, or the next merge, would trust them.
@@ -376,7 +377,7 @@ public final class StringColumnWriter {
                 written,
                 sorted,
                 valuesWorthNaming
-            ).withSkipper(skipper),
+            ).withSkippers(skippers),
             vocabulary,
             summaryPolicy,
             numValues - numNullSlots,
@@ -387,11 +388,23 @@ public final class StringColumnWriter {
     }
 
     /**
-     * The kind a plain column's skip region is written with: bounds of the chunks, which serve a column in term order,
-     * or filters of them, which serve a term query on any other.
+     * The kinds of skip region a plain column is written with. A column that asks for the separators of a column in term
+     * order gets them, and nothing else. Any other gets the filters of its chunks if it asks for them, and the bounds of its
+     * chunks if it asks for them and each value fits a chunk.
      */
-    private static PlainSkipKind plainSkipKind(StringColumnOptions options, boolean filtersChunks) {
-        return filtersChunks ? BloomSkip.forWriting(options.membershipBitsPerValue()) : PlainSkipKind.forWriting();
+    private static PlainSkipKind[] plainSkipKinds(StringColumnOptions options, boolean valuesFitAChunk) {
+        if (options.enablePlainSkipIndex()) {
+            return new PlainSkipKind[] { PlainSkipKind.forWriting() };
+        }
+        final PlainSkipKind filters = options.membershipBitsPerValue() > 0 ? BloomSkip.forWriting(options.membershipBitsPerValue()) : null;
+        final PlainSkipKind bounds = options.chunkRangesEnabled() && valuesFitAChunk ? ChunkRangeSkip.INSTANCE : null;
+        if (filters != null && bounds != null) {
+            return new PlainSkipKind[] { filters, bounds };
+        }
+        if (filters != null || bounds != null) {
+            return new PlainSkipKind[] { filters != null ? filters : bounds };
+        }
+        return PlainWritePlan.NO_KINDS;
     }
 
     /**
@@ -520,6 +533,7 @@ public final class StringColumnWriter {
                 numValues,
                 sizes,
                 skipIndex == null ? null : SkipIndexCodec.forId(SkipIndexCodec.MULTI_LEVEL_ID),
+                windows,
                 outputs
             );
             final StringColumnValues values = cursors.get();
@@ -653,7 +667,9 @@ public final class StringColumnWriter {
                 ? BloomSkip.forWritingEscapes(membershipBitsPerValue).newWriter(directory, context, data.getName(), escapes)
                 : null;
             escapeStream = replayEscapes(directory, escapeTempName, escapes, chunkCodec, sizes, windows, outputs, escapeFilters);
-            final StringColumnMetadata.Plain.Skipper escapeFilterRegion = escapeFilters == null ? null : escapeFilters.finish(skipIndex);
+            final StringColumnMetadata.Plain.Skipper escapeFilterRegion = escapeFilters == null
+                ? null
+                : escapeFilters.finish(skipIndex, true);
             escapeRanks = escapes == 0 ? MonotonicWriter.Table.NONE : ranks.finish();
             return StringColumnMetadata.dictionary(
                 iterator,
@@ -696,6 +712,7 @@ public final class StringColumnWriter {
 
         private final StringColumnOptions.Sizes sizes;
         private final SkipIndexCodec skipCodec;
+        private final BlockWindows windows;
         private final ColumnOutputs outputs;
 
         /** The ordinals held for the trial, and the documents they came from; null once the stream is open. */
@@ -707,9 +724,16 @@ public final class StringColumnWriter {
 
         private NumericColumnWriter.Stream stream;
 
-        OrdinalStream(long numValues, StringColumnOptions.Sizes sizes, SkipIndexCodec skipCodec, ColumnOutputs outputs) {
+        OrdinalStream(
+            long numValues,
+            StringColumnOptions.Sizes sizes,
+            SkipIndexCodec skipCodec,
+            BlockWindows windows,
+            ColumnOutputs outputs
+        ) {
             this.sizes = sizes;
             this.skipCodec = skipCodec;
+            this.windows = windows;
             this.outputs = outputs;
             final int trialValues = ORDINAL_TRIAL_BLOCKS * sizes.compressedOrdinalBlockSize();
             if (numValues < trialValues) {
@@ -771,6 +795,7 @@ public final class StringColumnWriter {
                     : NumericPipeline.runsAndOutliersPipeline(ordinalBlockSize),
                 BlockBytesCodec.forId(compressOrdinals ? BlockBytesCodec.ZSTD_ID : BlockBytesCodec.IDENTITY_ID),
                 skipCodec,
+                windows,
                 outputs
             );
         }
@@ -822,7 +847,7 @@ public final class StringColumnWriter {
             sizes.valuesPerBlock(),
             outputs
         );
-        // A chunk closes only between blocks, so the values of a block go to the filters once the block is written.
+        // The chunk of a block is known once the block is written, so its values go to the filters then.
         final EscapeBlock block = new EscapeBlock(sizes.valuesPerBlock());
         try (IndexInput staged = directory.openInput(name, IOContext.READONCE)) {
             final BytesRef value = new BytesRef();

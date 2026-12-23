@@ -29,6 +29,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Tracks profiling for the planning phase
@@ -61,6 +62,25 @@ public class EsqlQueryProfile implements Writeable, ToXContentFragment {
     public static final String RESOLUTION_BYTES_READ = "external_resolution_bytes_read";
     public static final String RESOLUTION_REQUESTS = "external_resolution_requests";
     public static final String SPLIT_DISCOVERY_PROBES = "split_discovery_probes";
+    public static final String EXTERNAL_LISTING_MODE = "external_listing_mode";
+    public static final String EXTERNAL_LISTING_REFILL_PAGES = "external_listing_refill_pages";
+    public static final String EXTERNAL_LISTING_EMPTY_WAITS = "external_listing_empty_waits";
+
+    /**
+     * Coordinator split-discovery listing mode selected for an external scan. When a query has
+     * multiple external scans, {@link #recordExternalListingMode(ExternalListingMode)} retains the
+     * highest mode in declaration order ({@link #PAGED_BROKER} &gt; {@link #PAGED_LOCAL} &gt;
+     * {@link #EAGER}).
+     */
+    public enum ExternalListingMode {
+        EAGER,
+        PAGED_LOCAL,
+        PAGED_BROKER;
+
+        public String label() {
+            return name().toLowerCase(Locale.ROOT);
+        }
+    }
 
     private static final Map<String, Object> NULLABLE_TIME_SPAN = ProfileSchema.nullable(TimeSpan.PROFILE_SCHEMA.schema());
 
@@ -98,6 +118,12 @@ public class EsqlQueryProfile implements Writeable, ToXContentFragment {
         .optional(RESOLUTION_BYTES_READ, ProfileSchema.integer())
         .optional(RESOLUTION_REQUESTS, ProfileSchema.integer())
         .optional(SPLIT_DISCOVERY_PROBES, ProfileSchema.integer())
+        .optional(
+            EXTERNAL_LISTING_MODE,
+            ProfileSchema.enumeration(Arrays.stream(ExternalListingMode.values()).map(ExternalListingMode::label).toArray())
+        )
+        .optional(EXTERNAL_LISTING_REFILL_PAGES, ProfileSchema.integer())
+        .optional(EXTERNAL_LISTING_EMPTY_WAITS, ProfileSchema.integer())
         .build();
 
     /** Time elapsed since start of query till the final result rendering */
@@ -167,6 +193,12 @@ public class EsqlQueryProfile implements Writeable, ToXContentFragment {
      * scan counters zero) from a cold scan (scan counters {@code > 0}) without inferring from latency.
      */
     private final AtomicInteger externalWarmAggregates;
+    /** Coordinator split-discovery listing mode selected for external scans; null when none ran. */
+    private final AtomicReference<ExternalListingMode> externalListingMode;
+    /** Continuation refill pages fetched from storage beyond Page 1. */
+    private final AtomicInteger externalListingRefillPages;
+    /** Split claims that waited on an empty continuation queue during refill. */
+    private final AtomicInteger externalListingEmptyWaits;
 
     private static final TransportVersion ESQL_QUERY_PLANNING_PROFILE = TransportVersion.fromName("esql_query_planning_profile");
     private static final TransportVersion ESQL_QUERY_PROFILE_VIEW_RESOLUTION = TransportVersion.fromName(
@@ -185,6 +217,7 @@ public class EsqlQueryProfile implements Writeable, ToXContentFragment {
     private static final TransportVersion ESQL_SPLIT_DISCOVERY_CPU_PROFILE = TransportVersion.fromName("esql_split_discovery_cpu_nanos");
     private static final TransportVersion ESQL_EXTERNAL_PLANNING_IO = TransportVersion.fromName("esql_external_planning_io");
     private static final TransportVersion ESQL_SPLIT_DISCOVERY_PROBES = TransportVersion.fromName("esql_split_discovery_probes");
+    private static final TransportVersion ESQL_PAGED_LISTING_PROFILE = TransportVersion.fromName("esql_paged_listing_profile");
     // package-private for the BWC test
     static final TransportVersion ESQL_PLANNING_CPU_NANOS = TransportVersion.fromName("esql_planning_cpu_nanos");
 
@@ -368,6 +401,69 @@ public class EsqlQueryProfile implements Writeable, ToXContentFragment {
         long planningCpuNanos,
         long bytesScanned
     ) {
+        this(
+            query,
+            planning,
+            parsing,
+            viewResolution,
+            datasetResolution,
+            preAnalysis,
+            indicesResolution,
+            enrichResolution,
+            inferenceResolution,
+            analysis,
+            fieldCapsCalls,
+            filesScanned,
+            splitsScanned,
+            bytesPlanned,
+            unmappedResolution,
+            externalWarmAggregates,
+            splitDiscoveryNanos,
+            splitDiscoveryCpuNanos,
+            externalPlanningBytesRead,
+            externalPlanningRequests,
+            externalResolutionBytesRead,
+            externalResolutionRequests,
+            splitDiscoveryProbes,
+            planningCpuNanos,
+            bytesScanned,
+            null,
+            0,
+            0
+        );
+    }
+
+    // For testing
+    public EsqlQueryProfile(
+        TimeSpan query,
+        TimeSpan planning,
+        TimeSpan parsing,
+        TimeSpan viewResolution,
+        TimeSpan datasetResolution,
+        TimeSpan preAnalysis,
+        TimeSpan indicesResolution,
+        TimeSpan enrichResolution,
+        TimeSpan inferenceResolution,
+        TimeSpan analysis,
+        int fieldCapsCalls,
+        int filesScanned,
+        int splitsScanned,
+        long bytesPlanned,
+        UnmappedResolution unmappedResolution,
+        int externalWarmAggregates,
+        long splitDiscoveryNanos,
+        long splitDiscoveryCpuNanos,
+        long externalPlanningBytesRead,
+        long externalPlanningRequests,
+        long externalResolutionBytesRead,
+        long externalResolutionRequests,
+        int splitDiscoveryProbes,
+        long planningCpuNanos,
+        long bytesScanned,
+        @Nullable ExternalListingMode externalListingMode,
+        int externalListingRefillPages,
+        int externalListingEmptyWaits
+    ) {
         this.totalMarker = new TimeSpanMarker(QUERY, true, query);
         this.planningMarker = new TimeSpanMarker(PLANNING, false, planning);
         this.parsingMarker = new TimeSpanMarker(PARSING, false, parsing);
@@ -385,6 +481,9 @@ public class EsqlQueryProfile implements Writeable, ToXContentFragment {
         this.bytesScanned = new AtomicLong(bytesScanned);
         this.unmappedResolution = unmappedResolution;
         this.externalWarmAggregates = new AtomicInteger(externalWarmAggregates);
+        this.externalListingMode = new AtomicReference<>(externalListingMode);
+        this.externalListingRefillPages = new AtomicInteger(externalListingRefillPages);
+        this.externalListingEmptyWaits = new AtomicInteger(externalListingEmptyWaits);
         this.splitDiscoveryNanos = new AtomicLong(splitDiscoveryNanos);
         this.splitDiscoveryCpuNanos = new AtomicLong(splitDiscoveryCpuNanos);
         this.planningCpuNanos = new AtomicLong(planningCpuNanos);
@@ -469,6 +568,16 @@ public class EsqlQueryProfile implements Writeable, ToXContentFragment {
             planningCpuNanos = in.readVLong();
         }
         long bytesScanned = in.getTransportVersion().supports(DriverCompletionInfo.ESQL_EXTERNAL_BYTES_SCANNED) ? in.readVLong() : 0L;
+        ExternalListingMode externalListingMode = null;
+        int externalListingRefillPages = 0;
+        int externalListingEmptyWaits = 0;
+        if (in.getTransportVersion().supports(ESQL_PAGED_LISTING_PROFILE)) {
+            if (in.readBoolean()) {
+                externalListingMode = in.readEnum(ExternalListingMode.class);
+            }
+            externalListingRefillPages = in.readVInt();
+            externalListingEmptyWaits = in.readVInt();
+        }
         return new EsqlQueryProfile(
             query,
             planning,
@@ -494,7 +603,10 @@ public class EsqlQueryProfile implements Writeable, ToXContentFragment {
             externalResolutionRequests,
             splitDiscoveryProbes,
             planningCpuNanos,
-            bytesScanned
+            bytesScanned,
+            externalListingMode,
+            externalListingRefillPages,
+            externalListingEmptyWaits
         );
     }
 
@@ -561,6 +673,15 @@ public class EsqlQueryProfile implements Writeable, ToXContentFragment {
         if (out.getTransportVersion().supports(DriverCompletionInfo.ESQL_EXTERNAL_BYTES_SCANNED)) {
             out.writeVLong(bytesScanned.get());
         }
+        if (out.getTransportVersion().supports(ESQL_PAGED_LISTING_PROFILE)) {
+            ExternalListingMode mode = externalListingMode.get();
+            out.writeBoolean(mode != null);
+            if (mode != null) {
+                out.writeEnum(mode);
+            }
+            out.writeVInt(externalListingRefillPages.get());
+            out.writeVInt(externalListingEmptyWaits.get());
+        }
     }
 
     @Override
@@ -591,7 +712,10 @@ public class EsqlQueryProfile implements Writeable, ToXContentFragment {
             && externalPlanningRequests.get() == that.externalPlanningRequests.get()
             && externalResolutionBytesRead.get() == that.externalResolutionBytesRead.get()
             && externalResolutionRequests.get() == that.externalResolutionRequests.get()
-            && planningCpuNanos.get() == that.planningCpuNanos.get();
+            && planningCpuNanos.get() == that.planningCpuNanos.get()
+            && externalListingMode.get() == that.externalListingMode.get()
+            && externalListingRefillPages.get() == that.externalListingRefillPages.get()
+            && externalListingEmptyWaits.get() == that.externalListingEmptyWaits.get();
     }
 
     @Override
@@ -621,7 +745,10 @@ public class EsqlQueryProfile implements Writeable, ToXContentFragment {
             externalPlanningRequests.get(),
             externalResolutionBytesRead.get(),
             externalResolutionRequests.get(),
-            planningCpuNanos.get()
+            planningCpuNanos.get(),
+            externalListingMode.get(),
+            externalListingRefillPages.get(),
+            externalListingEmptyWaits.get()
         );
     }
 
@@ -678,6 +805,12 @@ public class EsqlQueryProfile implements Writeable, ToXContentFragment {
             + externalResolutionRequests.get()
             + ", planningCpuNanos="
             + planningCpuNanos.get()
+            + ", externalListingMode="
+            + externalListingMode.get()
+            + ", externalListingRefillPages="
+            + externalListingRefillPages.get()
+            + ", externalListingEmptyWaits="
+            + externalListingEmptyWaits.get()
             + '}';
     }
 
@@ -794,6 +927,42 @@ public class EsqlQueryProfile implements Writeable, ToXContentFragment {
 
     public int externalWarmAggregates() {
         return externalWarmAggregates.get();
+    }
+
+    @Nullable
+    public ExternalListingMode externalListingMode() {
+        return externalListingMode.get();
+    }
+
+    /**
+     * Records the coordinator split-discovery listing mode selected for an external scan. When a
+     * query has multiple external scans, retains the highest mode ({@link ExternalListingMode#PAGED_BROKER}
+     * &gt; {@link ExternalListingMode#PAGED_LOCAL} &gt; {@link ExternalListingMode#EAGER}).
+     */
+    public void recordExternalListingMode(@Nullable ExternalListingMode mode) {
+        if (mode == null) {
+            return;
+        }
+        externalListingMode.accumulateAndGet(
+            mode,
+            (current, next) -> current == null || next.ordinal() > current.ordinal() ? next : current
+        );
+    }
+
+    public int externalListingRefillPages() {
+        return externalListingRefillPages.get();
+    }
+
+    public void addExternalListingRefillPages(int count) {
+        saturatingAdd(externalListingRefillPages, count);
+    }
+
+    public int externalListingEmptyWaits() {
+        return externalListingEmptyWaits.get();
+    }
+
+    public void addExternalListingEmptyWaits(int count) {
+        saturatingAdd(externalListingEmptyWaits, count);
     }
 
     /**
@@ -946,6 +1115,9 @@ public class EsqlQueryProfile implements Writeable, ToXContentFragment {
         foldPlanningIo(reservation);
         ExternalPlanningIo.RefillScanStats snap = reservation.planningIo().snapshotAndResetRefillScanStats();
         addExternalScanStats(snap.filesScanned(), snap.splitsScanned(), snap.bytesPlanned());
+        ExternalPlanningIo.RefillPagingStats pagingSnap = reservation.planningIo().snapshotAndResetRefillPagingStats();
+        addExternalListingRefillPages(pagingSnap.refillPages());
+        addExternalListingEmptyWaits(pagingSnap.emptyWaits());
     }
 
     public Collection<TimeSpanMarker> timeSpanMarkers() {
@@ -1047,6 +1219,18 @@ public class EsqlQueryProfile implements Writeable, ToXContentFragment {
         int probes = profile.splitDiscoveryProbes.get();
         if (probes > 0) {
             builder.field(SPLIT_DISCOVERY_PROBES, probes);
+        }
+        ExternalListingMode listingMode = profile.externalListingMode.get();
+        if (listingMode != null) {
+            builder.field(EXTERNAL_LISTING_MODE, listingMode.label());
+        }
+        int refillPages = profile.externalListingRefillPages.get();
+        if (refillPages > 0) {
+            builder.field(EXTERNAL_LISTING_REFILL_PAGES, refillPages);
+        }
+        int emptyWaits = profile.externalListingEmptyWaits.get();
+        if (emptyWaits > 0) {
+            builder.field(EXTERNAL_LISTING_EMPTY_WAITS, emptyWaits);
         }
         return builder;
     }

@@ -173,6 +173,9 @@ public class GoogleCloudStorageClientBuilder {
         final PoolingHttpClientConnectionManager connectionManager = PoolingHttpClientConnectionManagerBuilder.create()
             .setTlsSocketStrategy(tlsSocketStrategy)
             .setDefaultSocketConfig(socketConfig.build())
+            // We'll be a setting soon, use the default value we use in other repositories for now.
+            .setMaxConnTotal(50)
+            .setMaxConnPerRoute(50)
             .build();
 
         final HttpClientBuilder httpClientBuilder = HttpClientBuilder.create()
@@ -231,11 +234,16 @@ public class GoogleCloudStorageClientBuilder {
             if (entity != null
                 && isMediaDownload(request)
                 && (response.getCode() == HttpStatus.SC_OK || response.getCode() == HttpStatus.SC_PARTIAL_CONTENT)) {
+                long length = -1;
+                if (response.getCode() == HttpStatus.SC_PARTIAL_CONTENT) {
+                    Header contentRange = response.getFirstHeader(HttpHeaders.CONTENT_RANGE);
+                    length = contentRange != null ? getResponseLengthFromContentRange(contentRange.getValue()) : -1;
+                }
 
-                Header contentRange = response.getFirstHeader(HttpHeaders.CONTENT_RANGE);
-                long lengthFromContentRange = contentRange != null ? getResponseLengthFromContentRange(contentRange.getValue()) : -1;
+                if (length < 0) {
+                    length = entity.getContentLength();
+                }
 
-                long length = lengthFromContentRange >= 0 ? lengthFromContentRange : entity.getContentLength();
                 response.setEntity(new DiscardOnIncompleteResponseEntity(entity, length, scope.execRuntime));
             }
             return response;
@@ -262,9 +270,13 @@ public class GoogleCloudStorageClientBuilder {
             final var rangeStart = Long.parseLong(contentRangeHeader, "bytes ".length(), hyphenPos, 10);
             final var rangeEnd = Long.parseLong(contentRangeHeader, hyphenPos + 1, slashPos, 10);
 
+            if (rangeStart < 0 || rangeStart > rangeEnd) {
+                return -1;
+            }
+
             // Content-Range is inclusive on both sides.
-            return rangeEnd - rangeStart + 1;
-        } catch (NumberFormatException ignored) {
+            return Math.addExact(rangeEnd - rangeStart, 1);
+        } catch (NumberFormatException | ArithmeticException ignored) {
             return -1;
         }
     }

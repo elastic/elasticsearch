@@ -77,4 +77,8 @@ public final class AbortOnIncompleteResponseInputStream extends FilterInputStrea
     public boolean isFullyConsumed() {
         return eof || (length >= 0 && bytesRead >= length);
     }
+
+    long length() {
+        return length;
+    }
 }

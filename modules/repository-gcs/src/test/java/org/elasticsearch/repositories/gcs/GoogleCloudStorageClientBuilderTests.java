@@ -31,6 +31,7 @@ import org.apache.hc.core5.http.ConnectionRequestTimeoutException;
 import org.apache.hc.core5.http.Header;
 import org.apache.hc.core5.http.HttpEntity;
 import org.apache.hc.core5.http.HttpException;
+import org.apache.hc.core5.http.HttpHeaders;
 import org.apache.hc.core5.http.HttpHost;
 import org.apache.hc.core5.http.HttpStatus;
 import org.apache.hc.core5.http.Method;
@@ -334,11 +335,25 @@ public class GoogleCloudStorageClientBuilderTests extends ESTestCase {
     public void testGetResponseLengthFromContentRange() {
         int totalObjectSize = randomIntBetween(100, 10000);
         assertEquals(100, GoogleCloudStorageClientBuilder.getResponseLengthFromContentRange("bytes 0-99/" + totalObjectSize));
+
+        long start = randomLongBetween(1, Long.MAX_VALUE - 1);
+        long end = randomLongBetween(start, Long.MAX_VALUE);
+        assertEquals(
+            end - start + 1,
+            GoogleCloudStorageClientBuilder.getResponseLengthFromContentRange("bytes " + start + "-" + end + "/" + Long.MAX_VALUE)
+        );
+
+        assertEquals(1192, GoogleCloudStorageClientBuilder.getResponseLengthFromContentRange("bytes 42-1233/*"));
+
         assertEquals(-1, GoogleCloudStorageClientBuilder.getResponseLengthFromContentRange("hey"));
         assertEquals(-1, GoogleCloudStorageClientBuilder.getResponseLengthFromContentRange("bytes */" + totalObjectSize));
         assertEquals(-1, GoogleCloudStorageClientBuilder.getResponseLengthFromContentRange("bytes 99/" + totalObjectSize));
         assertEquals(-1, GoogleCloudStorageClientBuilder.getResponseLengthFromContentRange("bytes /" + totalObjectSize));
         assertEquals(-1, GoogleCloudStorageClientBuilder.getResponseLengthFromContentRange("bytes bb-cc/" + totalObjectSize));
+        assertEquals(-1, GoogleCloudStorageClientBuilder.getResponseLengthFromContentRange("bytes 100-99/1000"));
+        assertEquals(-1, GoogleCloudStorageClientBuilder.getResponseLengthFromContentRange("bytes -5-99/1000"));
+        assertEquals(-1, GoogleCloudStorageClientBuilder.getResponseLengthFromContentRange("bytes 10--5/1000"));
+        assertEquals(-1, GoogleCloudStorageClientBuilder.getResponseLengthFromContentRange("bytes 0-9223372036854775807/*"));
     }
 
     public void testDiscardConnectionOnIncompleteResponseHandler() throws HttpException, IOException {
@@ -377,6 +392,49 @@ public class GoogleCloudStorageClientBuilderTests extends ESTestCase {
 
         var resultWithPartialResponse = sut.execute(mediaRequest, scope, new DummyExecChain(normalPartialResponse));
         assertTrue(resultWithPartialResponse.getEntity() instanceof GoogleCloudStorageClientBuilder.DiscardOnIncompleteResponseEntity);
+    }
+
+    public void testDiscardConnectionOnIncompleteResponseHandlerLengthCalculation() throws HttpException, IOException {
+        var sut = new GoogleCloudStorageClientBuilder.DiscardConnectionOnIncompleteResponseHandler();
+        var execRuntime = new RecordingExecRuntime();
+        var scope = new ExecChain.Scope(
+            "exchangeId",
+            new HttpRoute(new HttpHost("localhost", 2020)),
+            new BasicClassicHttpRequest(Method.GET, "/path"),
+            execRuntime,
+            new HttpClientContext()
+        );
+
+        var mediaRequest = new BasicClassicHttpRequest(Method.GET, "/path?alt=media");
+
+        var partialResponse = new BasicClassicHttpResponse(HttpStatus.SC_PARTIAL_CONTENT);
+        partialResponse.setHeader(HttpHeaders.CONTENT_RANGE, "bytes 0-9/100");
+        partialResponse.setEntity(new org.apache.hc.core5.http.io.entity.StringEntity("hello"));
+
+        var resultWithPartialResponse = sut.execute(mediaRequest, scope, new DummyExecChain(partialResponse));
+        assertTrue(resultWithPartialResponse.getEntity() instanceof GoogleCloudStorageClientBuilder.DiscardOnIncompleteResponseEntity);
+        // For partial content we should look at Content-Range.
+        assertEquals(10, ((AbortOnIncompleteResponseInputStream) resultWithPartialResponse.getEntity().getContent()).length());
+
+        var partialResponseNoContentRange = new BasicClassicHttpResponse(HttpStatus.SC_PARTIAL_CONTENT);
+        partialResponseNoContentRange.setEntity(new org.apache.hc.core5.http.io.entity.StringEntity("hello"));
+
+        var resultWithPartialResponseNoContentRange = sut.execute(mediaRequest, scope, new DummyExecChain(partialResponseNoContentRange));
+        assertTrue(
+            resultWithPartialResponseNoContentRange.getEntity() instanceof GoogleCloudStorageClientBuilder.DiscardOnIncompleteResponseEntity
+        );
+        // Fall back to content length if Content-Range doesn't exist.
+        // We trust content length implementations from Apache to be correct.
+        assertEquals(5, ((AbortOnIncompleteResponseInputStream) resultWithPartialResponseNoContentRange.getEntity().getContent()).length());
+
+        var okResponse = new BasicClassicHttpResponse(HttpStatus.SC_OK);
+        okResponse.setHeader(HttpHeaders.CONTENT_RANGE, "bytes 0-9/100");
+        okResponse.setEntity(new org.apache.hc.core5.http.io.entity.StringEntity("hello"));
+
+        var resultWithOkResponse = sut.execute(mediaRequest, scope, new DummyExecChain(okResponse));
+        assertTrue(resultWithOkResponse.getEntity() instanceof GoogleCloudStorageClientBuilder.DiscardOnIncompleteResponseEntity);
+        // We don't use Content-Range since it should only be returned for partial content.
+        assertEquals(5, ((AbortOnIncompleteResponseInputStream) resultWithOkResponse.getEntity().getContent()).length());
     }
 
     private static class DummyExecChain implements ExecChain {

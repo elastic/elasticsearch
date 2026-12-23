@@ -40,6 +40,7 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.notNullValue;
+import static org.hamcrest.Matchers.nullValue;
 
 /**
  * Tests the route, the registration and the parameter parsing of {@code GET /_query/stream/{id}}.
@@ -80,6 +81,12 @@ public class RestEsqlGetStreamResultActionTests extends ESTestCase {
         assertThat("no max_rows means no limit", get.hasRowLimit(), equalTo(false));
         assertThat("no max_bytes means no limit", get.hasByteLimit(), equalTo(false));
         assertThat(get.waitTimeout(), equalTo(GetStreamResultRequest.DEFAULT_WAIT_TIMEOUT));
+        assertThat("no keep_alive leaves the expiration time as it is", get.keepAlive(), nullValue());
+    }
+
+    public void testKeepAliveIsParsed() {
+        assertThat(parse(Map.of("keep_alive", "2h")).keepAlive(), equalTo(TimeValue.timeValueHours(2)));
+        assertThat(parse(Map.of("keep_alive", "1ms")).keepAlive(), equalTo(TimeValue.timeValueMillis(1)));
     }
 
     public void testValues() {
@@ -113,8 +120,8 @@ public class RestEsqlGetStreamResultActionTests extends ESTestCase {
     // ---- parameters that are rejected ----
 
     /**
-     * A value that cannot be parsed, a fractional limit, a negative offset, limit or wait_timeout, and a wait_timeout above the upper
-     * limit are all a 400.
+     * A value that cannot be parsed, a fractional limit, a negative offset, limit or wait_timeout, a wait_timeout above the upper
+     * limit, and a keep_alive that is not greater than zero are all a 400.
      */
     public void testInvalidValuesAreBadRequests() {
         for (Map<String, String> params : List.of(
@@ -131,16 +138,31 @@ public class RestEsqlGetStreamResultActionTests extends ESTestCase {
             Map.of("wait_timeout", "-1"),
             Map.of("wait_timeout", "-1s"),
             Map.of("wait_timeout", "-2s"),
-            Map.of("wait_timeout", "6m")
+            Map.of("wait_timeout", "6m"),
+            Map.of("keep_alive", "later"),
+            Map.of("keep_alive", "0"),
+            Map.of("keep_alive", "0s"),
+            Map.of("keep_alive", "-1"),
+            Map.of("keep_alive", "-1s")
         )) {
             RuntimeException e = expectThrows(RuntimeException.class, () -> parse(params));
             assertThat("a bad request for " + params, ExceptionsHelper.status(e), equalTo(RestStatus.BAD_REQUEST));
         }
     }
 
+    public void testAKeepAliveThatIsNotPositiveIsNamedInTheError() {
+        for (String value : new String[] { "0", "0s", "-1", "-1s" }) {
+            expectThrows(
+                IllegalArgumentException.class,
+                containsString("[keep_alive] must be greater than 0"),
+                () -> parse(Map.of("keep_alive", value))
+            );
+        }
+    }
+
     /** The handler reads nothing but the parameters above, so the REST layer rejects every other one as unrecognized. */
     public void testUnrecognizedParametersAreRejected() {
-        String parameter = randomFrom("keep_alive", "wait_for_completion_timeout", "ids");
+        String parameter = randomFrom("wait_for_completion_timeout", "ids");
         RestRequest request = request(Map.of(parameter, "x"));
         // the request is refused before anything runs, so the client is not used
         expectThrows(

@@ -7,11 +7,19 @@
 
 package org.elasticsearch.xpack.esql.analysis.rules;
 
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.IndexNestedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
+import org.elasticsearch.xpack.esql.core.expression.NestedAttribute;
+import org.elasticsearch.xpack.esql.core.type.NestedEsField;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.MergePlan;
+import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
+import org.elasticsearch.xpack.esql.plan.logical.join.IndependentSubqueryJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.Join;
 import org.elasticsearch.xpack.esql.plan.logical.join.LookupJoin;
 
@@ -25,6 +33,64 @@ import java.util.function.Predicate;
  */
 public final class NestedRowChecks {
     private NestedRowChecks() {}
+
+    /**
+     * The index collection that {@code column}, a column of {@code input}, is, if its nested documents are those of the rows of
+     * {@code input}, or {@code null}. The column says everything about the collection, see {@link NestedEsField#scope}. This only
+     * asks where its rows come from: an index that {@code input} reads on its own rows. A merge's branches read their own nested
+     * documents, and an expansion below already turned the collection into rows of its nested documents.
+     */
+    @Nullable
+    public static IndexNestedAttribute collectionOfTheRows(LogicalPlan input, Attribute column) {
+        return NestedAttribute.of(column) instanceof IndexNestedAttribute collection && mappedParent(input, collection) != null
+            ? collection
+            : null;
+    }
+
+    /** Whether {@code collection}, a collection of the rows of {@code input}, is a copy an EVAL or a RENAME made of the index's column. */
+    public static boolean isACopy(LogicalPlan input, IndexNestedAttribute collection) {
+        Attribute parent = mappedParent(input, collection);
+        return parent != null && parent.id().equals(collection.id()) == false;
+    }
+
+    /**
+     * Whether {@code column} is a collection of a LOOKUP JOIN index: the mapped parent of one, also where it was read without the
+     * nested type, or a copy of it. That index's documents are not the rows of {@code input}.
+     */
+    public static boolean collectionOfALookupIndex(LogicalPlan input, Attribute column) {
+        Attribute parent = NestedAttribute.of(column) instanceof IndexNestedAttribute collection ? mappedParent(input, collection)
+            : CollectionColumnBoundary.isMappedParent(column) ? column
+            : null;
+        return parent != null && fromLookupIndex(input, parent.id());
+    }
+
+    /**
+     * The column of the index that {@code collection} is the parent or a copy of, as the index gives it, or {@code null}. A copy keeps
+     * the field of the parent, so it is found by that field, and the parent by its id.
+     */
+    @Nullable
+    private static Attribute mappedParent(LogicalPlan plan, IndexNestedAttribute collection) {
+        if (plan instanceof EsRelation relation) {
+            for (Attribute attribute : relation.output()) {
+                if (attribute.id().equals(collection.id())
+                    || (attribute instanceof FieldAttribute mapped && mapped.field() == collection.field())) {
+                    return attribute;
+                }
+            }
+            return null;
+        }
+        if (plan instanceof MergePlan
+            || (plan instanceof NestedExpand expand && expand.bound() && expand.path().equals(collection.fieldPath()))) {
+            return null;
+        }
+        for (LogicalPlan child : IndependentSubqueryJoin.mainScopeChildren(plan)) {
+            Attribute parent = mappedParent(child, collection);
+            if (parent != null) {
+                return parent;
+            }
+        }
+        return null;
+    }
 
     /**
      * Whether {@code id} comes from the right side of a LOOKUP JOIN, whose documents are not the rows of the plan below the

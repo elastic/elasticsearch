@@ -10254,11 +10254,11 @@ public class EsqlBaseParser extends ParserConfig {
       return getRuleContext(JoinConditionContext.class,0);
     }
     public TerminalNode JOIN_LOOKUP() { return getToken(EsqlBaseParser.JOIN_LOOKUP, 0); }
-    public TerminalNode DEV_JOIN_RIGHT() { return getToken(EsqlBaseParser.DEV_JOIN_RIGHT, 0); }
     public SubqueryJoinTargetContext subqueryJoinTarget() {
       return getRuleContext(SubqueryJoinTargetContext.class,0);
     }
     public TerminalNode DEV_JOIN_LEFT() { return getToken(EsqlBaseParser.DEV_JOIN_LEFT, 0); }
+    public TerminalNode DEV_JOIN_RIGHT() { return getToken(EsqlBaseParser.DEV_JOIN_RIGHT, 0); }
     public TerminalNode DEV_JOIN_OUTER() { return getToken(EsqlBaseParser.DEV_JOIN_OUTER, 0); }
     public TerminalNode DEV_JOIN_INNER() { return getToken(EsqlBaseParser.DEV_JOIN_INNER, 0); }
     public TerminalNode DEV_JOIN_BARE() { return getToken(EsqlBaseParser.DEV_JOIN_BARE, 0); }
@@ -10291,20 +10291,10 @@ public class EsqlBaseParser extends ParserConfig {
       _errHandler.sync(this);
       switch (_input.LA(1)) {
       case JOIN_LOOKUP:
-      case DEV_JOIN_RIGHT:
         enterOuterAlt(_localctx, 1);
         {
         setState(1262);
-        ((JoinCommandContext)_localctx).type = _input.LT(1);
-        _la = _input.LA(1);
-        if ( !(_la==JOIN_LOOKUP || _la==DEV_JOIN_RIGHT) ) {
-          ((JoinCommandContext)_localctx).type = (Token)_errHandler.recoverInline(this);
-        }
-        else {
-          if ( _input.LA(1)==Token.EOF ) matchedEOF = true;
-          _errHandler.reportMatch(this);
-          consume();
-        }
+        ((JoinCommandContext)_localctx).type = match(JOIN_LOOKUP);
         setState(1263);
         match(JOIN);
         setState(1264);
@@ -10314,10 +10304,20 @@ public class EsqlBaseParser extends ParserConfig {
         }
         break;
       case DEV_JOIN_LEFT:
+      case DEV_JOIN_RIGHT:
         enterOuterAlt(_localctx, 2);
         {
         setState(1267);
-        ((JoinCommandContext)_localctx).type = match(DEV_JOIN_LEFT);
+        ((JoinCommandContext)_localctx).type = _input.LT(1);
+        _la = _input.LA(1);
+        if ( !(_la==DEV_JOIN_LEFT || _la==DEV_JOIN_RIGHT) ) {
+          ((JoinCommandContext)_localctx).type = (Token)_errHandler.recoverInline(this);
+        }
+        else {
+          if ( _input.LA(1)==Token.EOF ) matchedEOF = true;
+          _errHandler.reportMatch(this);
+          consume();
+        }
         setState(1269);
         _errHandler.sync(this);
         _la = _input.LA(1);
@@ -11885,7 +11885,7 @@ public class EsqlBaseParser extends ParserConfig {
     "\u00e8\u00ea\u00ec\u00ee\u00f0\u00f2\u00f4\u00f6\u00f8\u00fa\u00fc\u00fe"+
     "\u0100\u0102\u0104\u0106\u0108\u0000\u000e\u0002\u0000HH\u0084\u0084\u0001"+
     "\u0000z{\u0002\u0000LLSS\u0002\u0000VVYY\u0002\u0000==HH\u0001\u0000k"+
-    "l\u0001\u0000mo\u0002\u0000UUbb\u0002\u0000ddfj\u0002\u0000))--\u0003"+
+    "l\u0001\u0000mo\u0002\u0000UUbb\u0002\u0000ddfj\u0002\u0000++--\u0003"+
     "\u0000HHttz{\b\u0000HHMMOPRRttz{\u0084\u0084\u00b9\u00bb\u0002\u0000z"+
     "z\u0084\u0084\u0003\u0000HHzz\u0084\u0084\u05ed\u0000\u010d\u0001\u0000"+
     "\u0000\u0000\u0002\u0119\u0001\u0000\u0000\u0000\u0004\u011c\u0001\u0000"+
@@ -12502,10 +12502,10 @@ public class EsqlBaseParser extends ParserConfig {
     "\u04e7\u0001\u0000\u0000\u0000\u04e7\u04e8\u0001\u0000\u0000\u0000\u04e8"+
     "\u04e9\u0005I\u0000\u0000\u04e9\u00e5\u0001\u0000\u0000\u0000\u04ea\u04eb"+
     "\u0005H\u0000\u0000\u04eb\u00e7\u0001\u0000\u0000\u0000\u04ec\u04ed\u0007"+
-    "\b\u0000\u0000\u04ed\u00e9\u0001\u0000\u0000\u0000\u04ee\u04ef\u0007\t"+
+    "\b\u0000\u0000\u04ed\u00e9\u0001\u0000\u0000\u0000\u04ee\u04ef\u0005)"+
     "\u0000\u0000\u04ef\u04f0\u0005\u009f\u0000\u0000\u04f0\u04f1\u0003\u00ee"+
     "w\u0000\u04f1\u04f2\u0003\u00f0x\u0000\u04f2\u0505\u0001\u0000\u0000\u0000"+
-    "\u04f3\u04f5\u0005+\u0000\u0000\u04f4\u04f6\u0005\u00a0\u0000\u0000\u04f5"+
+    "\u04f3\u04f5\u0007\t\u0000\u0000\u04f4\u04f6\u0005\u00a0\u0000\u0000\u04f5"+
     "\u04f4\u0001\u0000\u0000\u0000\u04f5\u04f6\u0001\u0000\u0000\u0000\u04f6"+
     "\u04f7\u0001\u0000\u0000\u0000\u04f7\u04f8\u0005\u009f\u0000\u0000\u04f8"+
     "\u04f9\u0003\u00ecv\u0000\u04f9\u04fa\u0003\u00f0x\u0000\u04fa\u0505\u0001"+

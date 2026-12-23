@@ -96,9 +96,12 @@ public class IntoAnalysisTests extends AnalyzerTestCase {
         analyzer().error("ROW a = 1 | FORK (INTO dst WITH {\"keep_going\": true}) (LIMIT 1)", containsString(error));
     }
 
-    public void testUnsupportedSources() {
-        String error = "INTO currently only supports ROW, SHOW or local FROM or TS as a source";
-        analyzer().addIndex("remote:employees", "mapping-default.json").error("FROM remote:employees | INTO dst", containsString(error));
+    public void testRemoteIndexIsAnEligibleSource() {
+        as(analyzer().addIndex("remote:employees", "mapping-default.json").query("FROM remote:employees | INTO dst"), Into.class);
+        as(
+            analyzer().addIndex("remote:employees", "mapping-default.json").query("FROM remote:employees | DESCRIBE | INTO dst"),
+            Into.class
+        );
     }
 
     public void testSortWithLimitIsAnEligibleSource() {
@@ -167,12 +170,6 @@ public class IntoAnalysisTests extends AnalyzerTestCase {
                 .query(query),
             Into.class
         );
-    }
-
-    public void testUnsupportedSourcesBelowDescribeAreRejected() {
-        String error = Into.UNSUPPORTED_SOURCE;
-        analyzer().addIndex("remote:employees", "mapping-default.json")
-            .error("FROM remote:employees | DESCRIBE | INTO dst", containsString(error));
     }
 
     public void testExternalSourceIsRejected() {

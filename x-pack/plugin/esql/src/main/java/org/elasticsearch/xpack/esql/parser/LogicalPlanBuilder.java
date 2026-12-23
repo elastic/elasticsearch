@@ -1272,8 +1272,7 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
         if (ctx.ENRICH_POLICY_NAME() != null) {
             stringValue = ctx.ENRICH_POLICY_NAME().getText();
         } else {
-            stringValue = ctx.QUOTED_STRING().getText();
-            stringValue = stringValue.substring(1, stringValue.length() - 1);
+            stringValue = unquoteName(ctx, ctx.QUOTED_STRING().getText());
         }
 
         int index = stringValue.indexOf(":");
@@ -1487,6 +1486,7 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
 
         if (ctx.subqueryJoinTarget() != null) {
             return switch (ctx.type.getType()) {
+                case EsqlBaseParser.DEV_JOIN_RIGHT -> throw new ParsingException(source, "RIGHT JOIN unsupported at the moment");
                 case EsqlBaseParser.DEV_JOIN_LEFT -> subqueryJoin(source, JoinTypes.LEFT, ctx.subqueryJoinTarget(), ctx.joinCondition());
                 case EsqlBaseParser.DEV_JOIN_INNER, EsqlBaseParser.DEV_JOIN_BARE -> subqueryJoin(
                     source,
@@ -1496,10 +1496,6 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
                 );
                 default -> throw new AssertionError("the grammar has no [" + ctx.type.getText() + " JOIN] on a subquery");
             };
-        }
-
-        if (ctx.type.getType() != EsqlBaseParser.JOIN_LOOKUP) {
-            throw new ParsingException(source, "only LOOKUP JOIN available, {} JOIN unsupported at the moment", ctx.type.getText());
         }
 
         var target = ctx.lookupJoinTarget();

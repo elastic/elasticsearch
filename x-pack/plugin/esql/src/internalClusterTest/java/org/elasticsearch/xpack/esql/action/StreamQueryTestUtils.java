@@ -332,9 +332,8 @@ public final class StreamQueryTestUtils {
             new StreamOptions(StreamOptions.Store.NONE, maxRows, maxBytes),
             offset
         );
-        GetStreamResultRequest request = new GetStreamResultRequest(streamId, offset, maxRows, maxBytes, waitTimeout).withStreamListener(
-            listener
-        );
+        GetStreamResultRequest request = new GetStreamResultRequest(streamId, offset, maxRows, maxBytes, waitTimeout, null)
+            .withStreamListener(listener);
         CancellableTask task = new CancellableTask(1, "test", "test", "read of a stored stream", TaskId.EMPTY_TASK_ID, Map.of());
         if (cancelBefore) {
             TaskCancelHelper.cancel(task, "test");

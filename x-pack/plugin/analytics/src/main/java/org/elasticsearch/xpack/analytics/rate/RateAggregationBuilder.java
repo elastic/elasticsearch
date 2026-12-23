@@ -173,6 +173,20 @@ public class RateAggregationBuilder extends ValuesSourceAggregationBuilder.Singl
         return this;
     }
 
+    /**
+     * Get the rate unit.
+     */
+    public Rounding.DateTimeUnit rateUnit() {
+        return rateUnit;
+    }
+
+    /**
+     * Get the rate mode.
+     */
+    public RateMode rateMode() {
+        return rateMode;
+    }
+
     static Rounding.DateTimeUnit parse(String rateUnit) {
         Rounding.DateTimeUnit parsedRate = DateHistogramAggregationBuilder.DATE_FIELD_UNITS.get(rateUnit);
         if (parsedRate == null) {

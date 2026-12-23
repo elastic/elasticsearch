@@ -69,7 +69,43 @@ public class BoxplotAggregationBuilderTests extends AbstractXContentSerializingT
 
     @Override
     protected BoxplotAggregationBuilder mutateInstance(BoxplotAggregationBuilder instance) {
-        return null;// TODO implement https://github.com/elastic/elasticsearch/issues/25929
+        // Mutate one of the class-specific fields: compression or executionHint
+        BoxplotAggregationBuilder mutant = new BoxplotAggregationBuilder(instance.getName());
+
+        // Copy field from the original instance (required)
+        if (instance.field() != null) {
+            mutant.field(instance.field());
+        }
+
+        // Copy metadata if present
+        if (instance.getMetadata() != null) {
+            mutant.setMetadata(instance.getMetadata());
+        }
+
+        if (randomBoolean()) {
+            // Mutate compression - use a different value
+            double currentCompression = instance.compression();
+            mutant.compression(randomValueOtherThan(currentCompression, () -> randomDoubleBetween(0, 100, true)));
+            // Keep executionHint the same
+            if (instance.executionHint() != null) {
+                mutant.parseExecutionHint(instance.executionHint().toString());
+            }
+        } else {
+            // Mutate executionHint - set to a different value to ensure inequality
+            TDigestExecutionHint currentHint = instance.executionHint();
+            if (currentHint == null) {
+                mutant.parseExecutionHint(randomFrom(TDigestExecutionHint.values()).toString());
+            } else {
+                TDigestExecutionHint newHint = randomFrom(
+                    currentHint == TDigestExecutionHint.DEFAULT ? TDigestExecutionHint.HIGH_ACCURACY : TDigestExecutionHint.DEFAULT
+                );
+                mutant.parseExecutionHint(newHint.toString());
+            }
+            // Keep compression the same
+            mutant.compression(instance.compression());
+        }
+
+        return mutant;
     }
 
     @Override

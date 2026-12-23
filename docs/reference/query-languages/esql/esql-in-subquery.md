@@ -47,6 +47,8 @@ processing commands, all enclosed in parentheses. The source command is usually
 [`FROM`](/reference/query-languages/esql/commands/from.md), and
 [`ROW`](/reference/query-languages/esql/commands/row.md) and
 [`TS`](/reference/query-languages/esql/commands/ts.md) are also supported.
+[`EQL`](/reference/query-languages/esql/commands/eql.md) {applies_to}`serverless: preview` {applies_to}`stack: preview 9.7`
+is supported too.
 
 For a single-column `IN` subquery, the subquery must return exactly one column,
 whose values are compared against the left-hand side of the `IN` subquery. For a

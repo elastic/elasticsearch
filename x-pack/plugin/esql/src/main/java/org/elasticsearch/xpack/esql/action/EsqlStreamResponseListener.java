@@ -115,7 +115,7 @@ import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescr
  * page and footer parts respect {@code sizeHint} and may span multiple {@code encodeChunk} calls: pages
  * because a page's row count and per-row JSON width are both unbounded; the footer because the
  * profile payload (when present) contains one entry per driver across all nodes. Pages are never coalesced
- * across parts: the next page is only available via an async {@code request(1)} call, and buffering to fill
+ * across parts: the next page is only available via an async {@code requestNext()} call, and buffering to fill
  * a chunk would hold rows back from the client.</p>
  */
 public class EsqlStreamResponseListener implements ActionListener<ActionResponse.Empty>, EsqlStreamListener {
@@ -486,9 +486,9 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
             finishAtLimit();
             subscription.cancel();
         } else if (writer == null) {
-            subscription.request(1);
+            subscription.requestNext();
         } else {
-            writer.onCapacity(() -> subscription.request(1));
+            writer.onCapacity(subscription::requestNext);
         }
     }
 
@@ -619,9 +619,9 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
         if (ready != null) {
             listener.onResponse(ready);
         } else {
-            // IMPORTANT: subscription.request(1) must be called *after* releasing continuationMonitor.
+            // IMPORTANT: subscription.requestNext() must be called *after* releasing continuationMonitor.
             // PageStreamPublisher.deliverPages() calls subscriber.onNext() outside its own monitor, and
-            // onNext() acquires continuationMonitor. If request(1) were called while holding
+            // onNext() acquires continuationMonitor. If requestNext() were called while holding
             // continuationMonitor the lock order would be continuationMonitor → publisher-monitor in this
             // direction but publisher-monitor → continuationMonitor in deliverPages(), creating a deadlock.
             EsqlStreamSubscription subscription = this.subscription;

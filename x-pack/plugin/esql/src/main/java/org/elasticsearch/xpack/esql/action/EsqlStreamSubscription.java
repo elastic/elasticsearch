@@ -15,9 +15,9 @@ package org.elasticsearch.xpack.esql.action;
 public interface EsqlStreamSubscription {
 
     /**
-     * Asks the stream for {@code n} more pages. The stream sends no page and no {@link EsqlStreamListener#onComplete} without demand.
+     * Asks the stream for one more page. The stream sends no page and no {@link EsqlStreamListener#onComplete} without demand.
      */
-    void request(long n);
+    void requestNext();
 
     /**
      * Stops the stream because the listener needs no more pages. The query is cancelled.

@@ -43,8 +43,8 @@ public final class EsqlStreamListenerAdapter implements EsqlStreamListener {
         started = true;
         delegate.onStarted(new EsqlStreamResponseListener.Header(header.columns()), new EsqlStreamResponseListener.Stream() {
             @Override
-            public void request(long n) {
-                subscription.request(n);
+            public void requestNext() {
+                subscription.requestNext();
             }
 
             @Override

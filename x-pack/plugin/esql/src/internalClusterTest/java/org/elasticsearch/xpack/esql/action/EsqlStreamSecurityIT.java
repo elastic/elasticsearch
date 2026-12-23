@@ -366,7 +366,7 @@ public class EsqlStreamSecurityIT extends SecurityIntegTestCase {
     public void testInternalQueryReadsAnIndexTheUserCanRead() {
         int docCount = indexDocs();
         Client asUser1 = client().filterWithHeader(Map.of("Authorization", basicAuthHeaderValue(USER_1, PASSWORD)));
-        var listener = new EsqlStreamInternalQueryActionIT.RecordingListener((header, stream) -> stream.request(Long.MAX_VALUE));
+        var listener = EsqlStreamInternalQueryActionIT.RecordingListener.readingEveryPage();
 
         EsqlStreamInternalQueryActionIT.execute(asUser1, "FROM " + SOURCE_INDEX, ExecutionMetadata.NEVER, listener)
             .actionGet(TEST_REQUEST_TIMEOUT);
@@ -378,7 +378,7 @@ public class EsqlStreamSecurityIT extends SecurityIntegTestCase {
     public void testInternalQueryIsUnauthorizedForAUserThatMayReadNoIndex() {
         indexDocs();
         Client asRunAsUser = client().filterWithHeader(Map.of("Authorization", basicAuthHeaderValue(RUN_AS_USER, PASSWORD)));
-        var listener = new EsqlStreamInternalQueryActionIT.RecordingListener((header, stream) -> stream.request(Long.MAX_VALUE));
+        var listener = EsqlStreamInternalQueryActionIT.RecordingListener.readingEveryPage();
 
         expectThrows(
             ElasticsearchSecurityException.class,

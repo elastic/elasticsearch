@@ -666,10 +666,10 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
         createStream("deleted-between").append(600).append(600).complete();
         awaitStored();
         ManualRead read = new ManualRead(id("deleted-between"));
-        read.subscription.request(1);
+        read.subscription.requestNext();
         assertBusy(() -> assertThat("the first page was delivered", read.rows.get(), equalTo(600)));
         read.holdReads = true;
-        read.subscription.request(1);
+        read.subscription.requestNext();
         assertBusy(() -> assertNotNull("the read of the second page is under way", read.heldRead.get()));
 
         deleteStream("deleted-between");
@@ -707,7 +707,7 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
         awaitStored();
         ManualRead read = new ManualRead(id("cancel-reading"));
         read.holdReads = true;
-        read.subscription.request(1);
+        read.subscription.requestNext();
         assertThat("the read of the first batch is under way", read.reads.get(), equalTo(1));
 
         TaskCancelHelper.cancel(read.task, "test");
@@ -737,13 +737,13 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
         writer.fail(new IllegalStateException("boom"));
         awaitStored();
         read.holdMetadataReads = true;
-        read.subscription.request(1);
+        read.subscription.requestNext();
         assertBusy(() -> assertNotNull("the read reached its end and reads the metadata again", read.heldMetadataRead.get()));
         assertThat("the first page was delivered, the second one waits for demand", read.rows.get(), equalTo(3));
 
         // the subscriber is busy with the second page, on another thread
         read.blockNext = new CountDownLatch(1);
-        Thread subscriberThread = new Thread(() -> read.subscription.request(1));
+        Thread subscriberThread = new Thread(() -> read.subscription.requestNext());
         subscriberThread.start();
         try {
             safeAwait(read.inNext);
@@ -771,12 +771,13 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
         createStream("cancel-late").append(3).append(3).fail(new IllegalStateException("boom"));
         awaitStored();
         ManualRead read = new ManualRead(id("cancel-late"));
-        read.subscription.request(1);
+        read.subscription.requestNext();
         assertBusy(() -> assertThat("the read ended", read.completions, hasSize(1)));
         assertThat("the first page was delivered, the second one waits for demand", read.rows.get(), equalTo(3));
 
         TaskCancelHelper.cancel(read.task, "test");
-        read.subscription.request(2);
+        read.subscription.requestNext();
+        read.subscription.requestNext();
 
         assertThat("the rows that were read are delivered", read.rows.get(), equalTo(6));
         assertThat(read.error.get(), nullValue());

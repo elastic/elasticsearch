@@ -26,7 +26,7 @@ import java.util.function.Supplier;
  * <pre>{@code
  * action                             publisher / subscriber                   EsqlStreamListener
  * start(header, stats, publisher) -> subscribe -> onSubscribe              -> onStart(header, subscription)
- *                                    <- subscription.request(n)            <- (listener asks for pages)
+ *                                    <- subscription.request(1)            <- subscription.requestNext()
  * Producer.addPage                -> onNext                                -> onNext(stats.get(), page)
  * completeWithFooter              -> onComplete                            -> onComplete(footer)
  * failStream (after start)        -> onError                               -> onError(footer, e)
@@ -82,8 +82,8 @@ public final class StreamListenerSubscriber implements Flow.Subscriber<Page> {
         try {
             listener.onStart(header, new EsqlStreamSubscription() {
                 @Override
-                public void request(long n) {
-                    subscription.request(n);
+                public void requestNext() {
+                    subscription.request(1);
                 }
 
                 @Override

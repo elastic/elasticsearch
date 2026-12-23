@@ -509,11 +509,6 @@ tests:
   - :x-pack:plugin:slm:javaRestTest
   method: testStartStopStatus
   issue: https://github.com/elastic/elasticsearch/issues/170740
-- class: org.elasticsearch.xpack.searchablesnapshots.heappressure.PartiallyMountedRequestCacheHitHeapPressureIT
-  tasks:
-  - :x-pack:plugin:searchable-snapshots:heapPressureTest
-  method: testHeldRequestCacheHitsDoNotKillTheDataNode
-  issue: https://github.com/elastic/elasticsearch/issues/170726
 - class: org.elasticsearch.indices.breaker.HierarchyCircuitBreakerServiceTests
   tasks:
   - :server:test
@@ -544,11 +539,6 @@ tests:
   - :server:internalClusterTest
   method: testRandomDirectoryIOExceptions
   issue: https://github.com/elastic/elasticsearch/issues/171247
-- class: org.elasticsearch.xpack.esql.datasources.FileSplitProviderPagedListingTests
-  tasks:
-  - :x-pack:plugin:esql:test
-  method: testMultiPagePrefixReleasesPagerAfterFinalCachedSliceSoLiveTailFits
-  issue: https://github.com/elastic/elasticsearch/issues/171390
 - class: org.elasticsearch.xpack.esql.qa.single_node.CrossIndexModeGenerativeIT
   tasks:
   - :x-pack:plugin:esql:qa:server:single-node:javaRestTest

@@ -889,13 +889,8 @@ public class KeyRangeResplitTests extends ESTestCase {
         return runAsync(pattern, provider, concurrency, keyRangeConcurrency, executor);
     }
 
-    private FileList runAsync(
-        String pattern,
-        StorageProvider provider,
-        int concurrency,
-        int keyRangeConcurrency,
-        Executor taskExecutor
-    ) throws Exception {
+    private FileList runAsync(String pattern, StorageProvider provider, int concurrency, int keyRangeConcurrency, Executor taskExecutor)
+        throws Exception {
         CompletableFuture<FileList> future = new CompletableFuture<>();
         GlobExpander.expandAndCompactAsync(
             pattern,

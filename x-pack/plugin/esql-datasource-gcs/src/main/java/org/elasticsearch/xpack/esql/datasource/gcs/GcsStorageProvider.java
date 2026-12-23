@@ -41,7 +41,6 @@ import org.elasticsearch.xpack.esql.datasources.spi.StorageIdentity;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageProvider;
-import org.elasticsearch.xpack.esql.datasources.spi.TestConnectionNotSupportedException;
 import org.elasticsearch.xpack.esql.datasources.spi.Utf8KeyOrder;
 
 import java.io.ByteArrayInputStream;
@@ -83,6 +82,9 @@ import java.util.NoSuchElementException;
  * but avoids the byte[] allocation overhead of the default InputStream-based wrappers.
  */
 public class GcsStorageProvider implements StorageProvider {
+
+    /** Reason of a 403 that says the credentials lack a permission, as opposed to e.g. {@code accountDisabled}. */
+    private static final String FORBIDDEN_REASON = "forbidden";
     private volatile Storage storage;
     private final GcsConfiguration config;
     private final StorageIdentity storageIdentity;
@@ -187,28 +189,22 @@ public class GcsStorageProvider implements StorageProvider {
      * (e.g. {@code storage().get(bucketName)}) is not possible here because the data source
      * settings carry only credentials and project metadata — the bucket name lives in the
      * data source URI, not in {@link GcsConfiguration}.
+     *
+     * <p>Anonymous access has no credentials to verify, and a 403 with the {@code forbidden} reason means the credentials
+     * were accepted but are scoped narrower than the probe (bucket-level IAM that denies the account-wide listing); both
+     * return normally. Any other failure propagates, and its message is shown to the caller. That includes a 403 with another
+     * reason, such as {@code accountDisabled}, which is a problem with the account rather than a narrow scope.
      * Called from the factory's {@code testConnection} on a GENERIC thread — blocking I/O is expected.
      */
     public void testConnection() {
         if (config != null && config.isAnonymous()) {
-            throw new TestConnectionNotSupportedException(
-                "GCS anonymous access cannot be verified at the data source level",
-                "Anonymous access targets public buckets; create a dataset to validate read access."
-            );
+            return;
         }
         try {
             storage().list(Storage.BucketListOption.pageSize(1));
         } catch (StorageException e) {
-            if (e.getCode() == 403) {
-                // A 403 on list-buckets means the credentials are valid but have bucket-scoped
-                // IAM policies that deny the account-wide listing call. This is not a connectivity
-                // failure — the credentials work, they just lack the list-all-buckets privilege.
-                // Under the false-negative avoidance principle, report UNTESTABLE with guidance
-                // rather than FAILURE, which would prompt the user to "fix" working credentials.
-                throw new TestConnectionNotSupportedException(
-                    "GCS returned 403 Forbidden on list-buckets; credentials may be bucket-scoped",
-                    "Bucket-scoped service accounts cannot be verified at the data source level; create a dataset to validate access."
-                );
+            if (e.getCode() == 403 && FORBIDDEN_REASON.equals(e.getReason())) {
+                return;
             }
             throw e;
         }

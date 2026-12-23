@@ -217,6 +217,117 @@ final class KeyRangeSplitter {
         return keys;
     }
 
+    /**
+     * Computes a split midpoint strictly between {@code cur} (exclusive) and {@code hi} (exclusive
+     * when non-null) at the first differing ASCII position. Returns {@code null} when no strictly
+     * interior ASCII midpoint exists.
+     */
+    static String midpointBetween(String cur, String hi, String startAfter, int prefixLen) {
+        String candidate = hi != null ? boundedMidpoint(cur, hi) : unboundedMidpoint(cur, startAfter, prefixLen);
+        if (candidate == null) {
+            return null;
+        }
+        if (Utf8KeyOrder.compare(candidate, cur) <= 0) {
+            return null;
+        }
+        if (hi != null && Utf8KeyOrder.compare(candidate, hi) >= 0) {
+            return null;
+        }
+        return candidate;
+    }
+
+    private static String boundedMidpoint(String cur, String hi) {
+        int limit = Math.min(cur.length(), hi.length());
+        int p = 0;
+        while (p < limit && cur.charAt(p) == hi.charAt(p)) {
+            p++;
+        }
+        if (p < cur.length() && p < hi.length()) {
+            char cLo = cur.charAt(p);
+            char cHi = hi.charAt(p);
+            if (cLo < MAX_PROBE_CHAR_EXCLUSIVE && cHi <= MAX_PROBE_CHAR_EXCLUSIVE && cHi - cLo >= 2) {
+                return cur.substring(0, p) + (char) (cLo + (cHi - cLo) / 2);
+            }
+            if (cLo < MAX_PROBE_CHAR_EXCLUSIVE && cHi - cLo == 1) {
+                for (int q = p + 1; q < cur.length(); q++) {
+                    char next = stepAsciiChar(cur.charAt(q));
+                    if (next != 0) {
+                        return cur.substring(0, q) + next;
+                    }
+                }
+                return null;
+            }
+            return null;
+        }
+        if (p == cur.length() && hi.length() > p) {
+            char cHi = hi.charAt(p);
+            if (cHi > ' ' && cHi < MAX_PROBE_CHAR_EXCLUSIVE) {
+                char mid = (char) (' ' + (cHi - ' ') / 2);
+                if (mid < cHi) {
+                    return cur + mid;
+                }
+            }
+            if (cHi > 0x01 && cHi < MAX_PROBE_CHAR_EXCLUSIVE) {
+                return cur + (char) (cHi - 1);
+            }
+        }
+        return null;
+    }
+
+    private static String unboundedMidpoint(String cur, String startAfter, int prefixLen) {
+        int start = Math.max(0, prefixLen);
+        int limit = Math.min(cur.length(), startAfter.length());
+        int diff = start;
+        while (diff < limit && cur.charAt(diff) == startAfter.charAt(diff)) {
+            diff++;
+        }
+        int lastDot = cur.lastIndexOf('.');
+        int scanLimit = lastDot > diff ? lastDot : cur.length();
+        // Step the most-significant non-saturated position within its character class (skipping any
+        // file extension suffix) so tail splits divide the remaining keyspace instead of handing off.
+        for (int q = diff; q < scanLimit; q++) {
+            char next = stepWithinClass(cur.charAt(q));
+            if (next != 0) {
+                return cur.substring(0, q) + next;
+            }
+        }
+        // All varying positions before the extension are saturated: carry into the preceding position.
+        for (int q = diff - 1; q >= start; q--) {
+            char next = stepWithinClass(cur.charAt(q));
+            if (next != 0) {
+                return cur.substring(0, q) + next;
+            }
+        }
+        if (diff < cur.length()) {
+            char next = stepAsciiChar(cur.charAt(diff));
+            if (next != 0) {
+                return cur.substring(0, diff) + next;
+            }
+        }
+        return null;
+    }
+
+    private static char stepWithinClass(char c) {
+        if (c >= '0' && c < '9') {
+            return (char) (c + Math.max(1, ('9' - c + 1) / 2));
+        }
+        if (c >= 'a' && c < 'z') {
+            return (char) (c + Math.max(1, ('z' - c + 1) / 2));
+        }
+        if (c >= 'A' && c < 'Z') {
+            return (char) (c + Math.max(1, ('Z' - c + 1) / 2));
+        }
+        return 0;
+    }
+
+    private static char stepAsciiChar(char c) {
+        if (c >= MAX_PROBE_CHAR_EXCLUSIVE) {
+            return 0;
+        }
+        char inClass = stepWithinClass(c);
+        return inClass != 0 ? inClass : (char) (c + 1);
+    }
+
     static List<String> buildSingleCharBoundaries(String lastKey, String prefix, char[] alpha, int targetSlices) {
         if (alpha.length <= 1 || targetSlices <= 1) {
             return List.of();

@@ -143,6 +143,7 @@ public class RareTermsAggregatorFactory extends ValuesSourceAggregatorFactory {
 
         this.aggregatorSupplier = aggregatorSupplier;
         this.includeExclude = includeExclude;
+        IncludeExclude.validateRegex(includeExclude);
         this.maxDocCount = maxDocCount;
         this.precision = precision;
     }

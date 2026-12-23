@@ -5,7 +5,7 @@
  * 2.0.
  */
 
-package org.elasticsearch.xpack.esql.expression.function.scalar.nested;
+package org.elasticsearch.xpack.esql.common.collection;
 
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
@@ -26,15 +26,15 @@ import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 
-public class NestedContainerCodecTests extends ComputeTestCase {
+public class CollectionContainerCodecTests extends ComputeTestCase {
     public void testRoundTripKeepsTypesValuesAndMultivalues() throws IOException {
         BlockFactory factory = blockFactory();
-        try (Page children = children(factory)) {
-            BytesRef bytes = encode(factory, CHILD_NAMES, CHILD_TYPES, children);
-            try (NestedContainerCodec.Children decodedChildren = NestedContainerCodec.decode(factory, bytes)) {
-                assertThat(decodedChildren.names(), equalTo(CHILD_NAMES));
-                assertThat(decodedChildren.types(), equalTo(CHILD_TYPES));
-                Page decoded = decodedChildren.page();
+        try (CollectionContainer collection = collection(factory)) {
+            BytesRef bytes = encode(factory, collection);
+            try (CollectionContainer decodedCollection = CollectionContainerCodec.decode(factory, bytes)) {
+                assertThat(decodedCollection.names(), equalTo(FIELD_NAMES));
+                assertThat(decodedCollection.types(), equalTo(FIELD_TYPES));
+                Page decoded = decodedCollection.page();
                 assertThat(decoded.getPositionCount(), equalTo(3));
                 assertThat(decoded.getBlockCount(), equalTo(2));
                 LongBlock qty = decoded.getBlock(0);
@@ -50,8 +50,8 @@ public class NestedContainerCodecTests extends ComputeTestCase {
         }
     }
 
-    private static final List<String> CHILD_NAMES = List.of("qty", "sku");
-    private static final List<DataType> CHILD_TYPES = List.of(DataType.LONG, DataType.KEYWORD);
+    private static final List<String> FIELD_NAMES = List.of("qty", "sku");
+    private static final List<DataType> FIELD_TYPES = List.of(DataType.LONG, DataType.KEYWORD);
 
     private static final List<String> GOLDEN_NAMES = List.of("n", "t");
     private static final List<DataType> GOLDEN_TYPES = List.of(DataType.LONG, DataType.KEYWORD);
@@ -61,16 +61,16 @@ public class NestedContainerCodecTests extends ComputeTestCase {
 
     public void testEncodingStartsWithTheFormatByte() {
         BlockFactory factory = blockFactory();
-        try (Page children = goldenChildren(factory)) {
-            BytesRef bytes = encode(factory, GOLDEN_NAMES, GOLDEN_TYPES, children);
+        try (CollectionContainer collection = goldenCollection(factory)) {
+            BytesRef bytes = encode(factory, collection);
             assertThat(bytes.bytes[bytes.offset], equalTo((byte) 1));
         }
     }
 
     public void testEncodingMatchesTheGoldenBytes() {
         BlockFactory factory = blockFactory();
-        try (Page children = goldenChildren(factory)) {
-            BytesRef bytes = encode(factory, GOLDEN_NAMES, GOLDEN_TYPES, children);
+        try (CollectionContainer collection = goldenCollection(factory)) {
+            BytesRef bytes = encode(factory, collection);
             byte[] encoded = new byte[bytes.length];
             System.arraycopy(bytes.bytes, bytes.offset, encoded, 0, bytes.length);
             assertThat(HexFormat.of().formatHex(encoded), equalTo(GOLDEN_FORMAT + GOLDEN_SCHEMA + GOLDEN_PAGE));
@@ -80,10 +80,10 @@ public class NestedContainerCodecTests extends ComputeTestCase {
     public void testGoldenBytesDecode() throws IOException {
         BlockFactory factory = blockFactory();
         BytesRef golden = new BytesRef(HexFormat.of().parseHex(GOLDEN_FORMAT + GOLDEN_SCHEMA + GOLDEN_PAGE));
-        try (NestedContainerCodec.Children children = NestedContainerCodec.decode(factory, golden)) {
-            assertThat(children.names(), equalTo(GOLDEN_NAMES));
-            assertThat(children.types(), equalTo(GOLDEN_TYPES));
-            Page decoded = children.page();
+        try (CollectionContainer collection = CollectionContainerCodec.decode(factory, golden)) {
+            assertThat(collection.names(), equalTo(GOLDEN_NAMES));
+            assertThat(collection.types(), equalTo(GOLDEN_TYPES));
+            Page decoded = collection.page();
             assertThat(decoded.getPositionCount(), equalTo(2));
             LongBlock longs = decoded.getBlock(0);
             BytesRefBlock texts = decoded.getBlock(1);
@@ -98,35 +98,35 @@ public class NestedContainerCodecTests extends ComputeTestCase {
     public void testAnUnknownFormatIsRejected() {
         BlockFactory factory = blockFactory();
         BytesRef unknown = new BytesRef(HexFormat.of().parseHex("63" + GOLDEN_SCHEMA + GOLDEN_PAGE));
-        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> NestedContainerCodec.decode(factory, unknown));
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> CollectionContainerCodec.decode(factory, unknown));
         assertThat(e.getMessage(), containsString("format [99]"));
         assertThat(factory.breaker().getUsed(), equalTo(0L));
     }
 
-    private static Page goldenChildren(BlockFactory factory) {
+    private static CollectionContainer goldenCollection(BlockFactory factory) {
         try (LongBlock.Builder longs = factory.newLongBlockBuilder(2); BytesRefBlock.Builder texts = factory.newBytesRefBlockBuilder(2)) {
             longs.appendLong(1).appendLong(2);
             texts.appendBytesRef(new BytesRef("a"));
             texts.appendBytesRef(new BytesRef("b"));
-            return new Page(2, longs.build(), texts.build());
+            return new CollectionContainer(GOLDEN_NAMES, GOLDEN_TYPES, new Page(2, longs.build(), texts.build()));
         }
     }
 
-    public void testEncodedSizeGrowsWithTheValues() throws IOException {
+    public void testEncodedSizeGrowsWithTheValues() {
         BlockFactory factory = blockFactory();
-        try (Page children = children(factory)) {
-            assertThat(encode(factory, CHILD_NAMES, CHILD_TYPES, children).length, greaterThan(0));
+        try (CollectionContainer collection = collection(factory)) {
+            assertThat(encode(factory, collection).length, greaterThan(0));
         }
     }
 
-    public void testDecodeBreaksTheBreakerWithoutLeaking() throws IOException {
+    public void testDecodeBreaksTheBreakerWithoutLeaking() {
         BytesRef bytes;
         BlockFactory encoding = blockFactory();
-        try (Page children = children(encoding)) {
-            bytes = encode(encoding, CHILD_NAMES, CHILD_TYPES, children);
+        try (CollectionContainer collection = collection(encoding)) {
+            bytes = encode(encoding, collection);
         }
         testWithCrankyBlockFactory(factory -> {
-            try (NestedContainerCodec.Children ignored = NestedContainerCodec.decode(factory, bytes)) {
+            try (CollectionContainer ignored = CollectionContainerCodec.decode(factory, bytes)) {
                 // the cranky breaker may or may not trip; ComputeTestCase checks that nothing is left allocated
             } catch (IOException e) {
                 throw new AssertionError(e);
@@ -136,10 +136,10 @@ public class NestedContainerCodecTests extends ComputeTestCase {
 
     public void testEncodingOverTheLimitIsRejectedAndReleasesEverything() {
         BlockFactory factory = blockFactory();
-        try (Page children = children(factory); BytesRefBlock.Builder target = factory.newBytesRefBlockBuilder(1)) {
+        try (CollectionContainer collection = collection(factory); BytesRefBlock.Builder target = factory.newBytesRefBlockBuilder(1)) {
             IllegalArgumentException e = expectThrows(
                 IllegalArgumentException.class,
-                () -> NestedContainerCodec.append(target, CHILD_NAMES, CHILD_TYPES, children, factory, 1)
+                () -> CollectionContainerCodec.append(target, collection, factory, 1)
             );
             assertThat(e.getMessage(), containsString("more than [1] bytes"));
         }
@@ -153,8 +153,11 @@ public class NestedContainerCodecTests extends ComputeTestCase {
                 builder.appendLong(i);
             }
             Block.Builder[] builders = new Block.Builder[] { builder };
-            NestedContainerCodec.checkBuilt(builders, 1 << 20);
-            IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> NestedContainerCodec.checkBuilt(builders, 100));
+            CollectionContainerCodec.checkBuilt(builders, 1 << 20);
+            IllegalArgumentException e = expectThrows(
+                IllegalArgumentException.class,
+                () -> CollectionContainerCodec.checkBuilt(builders, 100)
+            );
             assertThat(e.getMessage(), containsString("more than [100] bytes"));
         }
         assertThat(factory.breaker().getUsed(), equalTo(0L));
@@ -162,34 +165,23 @@ public class NestedContainerCodecTests extends ComputeTestCase {
 
     public void testEncodingChargesTheBreakerForItsOutputAndReleasesIt() {
         BlockFactory factory = blockFactory(ByteSizeValue.ofBytes(700));
-        try (Page children = children(blockFactory()); BytesRefBlock.Builder target = factory.newBytesRefBlockBuilder(1)) {
+        try (
+            CollectionContainer collection = collection(blockFactory());
+            BytesRefBlock.Builder target = factory.newBytesRefBlockBuilder(1)
+        ) {
             expectThrows(
                 CircuitBreakingException.class,
-                () -> NestedContainerCodec.append(
-                    target,
-                    CHILD_NAMES,
-                    CHILD_TYPES,
-                    children,
-                    factory,
-                    NestedContainerCodec.MAX_ENCODED_BYTES
-                )
+                () -> CollectionContainerCodec.append(target, collection, factory, CollectionContainerCodec.MAX_ENCODED_BYTES)
             );
         }
         assertThat(factory.breaker().getUsed(), equalTo(0L));
     }
 
     public void testEncodingWithACrankyBreakerReleasesEverything() {
-        try (Page children = children(blockFactory())) {
+        try (CollectionContainer collection = collection(blockFactory())) {
             testWithCrankyBlockFactory(factory -> {
                 try (BytesRefBlock.Builder target = factory.newBytesRefBlockBuilder(1)) {
-                    NestedContainerCodec.append(
-                        target,
-                        CHILD_NAMES,
-                        CHILD_TYPES,
-                        children,
-                        factory,
-                        NestedContainerCodec.MAX_ENCODED_BYTES
-                    );
+                    CollectionContainerCodec.append(target, collection, factory, CollectionContainerCodec.MAX_ENCODED_BYTES);
                     try (BytesRefBlock block = target.build()) {
                         assertThat(block.getPositionCount(), equalTo(1));
                     }
@@ -198,16 +190,16 @@ public class NestedContainerCodecTests extends ComputeTestCase {
         }
     }
 
-    private static BytesRef encode(BlockFactory factory, List<String> names, List<DataType> types, Page children) {
+    private static BytesRef encode(BlockFactory factory, CollectionContainer collection) {
         try (BytesRefBlock.Builder target = factory.newBytesRefBlockBuilder(1)) {
-            NestedContainerCodec.append(target, names, types, children, factory, NestedContainerCodec.MAX_ENCODED_BYTES);
+            CollectionContainerCodec.append(target, collection, factory, CollectionContainerCodec.MAX_ENCODED_BYTES);
             try (BytesRefBlock block = target.build()) {
                 return BytesRef.deepCopyOf(block.getBytesRef(0, new BytesRef()));
             }
         }
     }
 
-    private static Page children(BlockFactory factory) {
+    private static CollectionContainer collection(BlockFactory factory) {
         LongBlock.Builder qty = factory.newLongBlockBuilder(3);
         qty.appendLong(1);
         qty.appendNull();
@@ -221,7 +213,7 @@ public class NestedContainerCodecTests extends ComputeTestCase {
         sku.appendBytesRef(new BytesRef("c"));
         Page page = new Page(qty.build(), sku.build());
         assertThat(page.getPositionCount(), equalTo(3));
-        return page;
+        return new CollectionContainer(FIELD_NAMES, FIELD_TYPES, page);
     }
 
 }

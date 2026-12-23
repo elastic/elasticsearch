@@ -20,6 +20,8 @@ import org.elasticsearch.compute.operator.Operator;
 import org.elasticsearch.compute.test.TestDriverRunner;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
+import org.elasticsearch.xpack.esql.common.collection.CollectionContainer;
+import org.elasticsearch.xpack.esql.common.collection.CollectionContainerCodec;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
 import org.elasticsearch.xpack.esql.planner.PlannerSettings;
@@ -89,7 +91,7 @@ public class NestedContainerOperatorTests extends NestedIndexOperatorTestCase {
                     continue;
                 }
                 BytesRef container = containers.getBytesRef(containers.getFirstValueIndex(p), new BytesRef());
-                try (NestedContainerCodec.Children children = NestedContainerCodec.decode(context.blockFactory(), container)) {
+                try (CollectionContainer children = CollectionContainerCodec.decode(context.blockFactory(), container)) {
                     assertThat(children.names(), equalTo(NAMES));
                     assertThat(children.types(), equalTo(TYPES));
                     LongBlock prices = children.page().getBlock(0);

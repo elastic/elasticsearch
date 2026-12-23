@@ -5,7 +5,7 @@
  * 2.0.
  */
 
-package org.elasticsearch.xpack.esql.expression.function.scalar.nested;
+package org.elasticsearch.xpack.esql.common.collection;
 
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.TransportVersion;
@@ -18,7 +18,6 @@ import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BlockStreamInput;
 import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.Page;
-import org.elasticsearch.core.Releasable;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 
 import java.io.IOException;
@@ -28,83 +27,67 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Stores the child documents of one parent as the single value of a column of the {@link DataType#NESTED} type: the name and type
- * of each child field, then a page with one position per child and one block per child field. The page uses the blocks' own wire
- * format, so every type and multivalue a block holds survives, and the names and types let any node turn the value into objects
- * without the plan that read it. Producer and consumer can be nodes of different versions, so both read and write the value at
- * {@link #VERSION}. A leading format byte names the layout of the rest, so a later layout can be told from this one without a new
- * transport version.
+ * Stores a {@link CollectionContainer} as a single bytes value: the name and type of each field, then the page of objects. The
+ * page uses the blocks' own wire format, so every type and multivalue a block holds survives, and the names and types let any
+ * node turn the value into objects without the plan that wrote it. Producer and consumer can be nodes of different versions, so
+ * both read and write the value at {@link #VERSION}. A leading format byte names the layout of the rest, so a later layout can be
+ * told from this one without a new transport version.
  */
-public final class NestedContainerCodec {
-    private NestedContainerCodec() {}
+public final class CollectionContainerCodec {
+    private CollectionContainerCodec() {}
 
-    public static final TransportVersion VERSION = TransportVersion.fromName("esql_nested_container");
+    public static final TransportVersion VERSION = TransportVersion.fromName("esql_collection_container");
 
     /**
-     * The most bytes a single parent's children may take, which bounds the value of one position of a container column. It is
-     * measured on the encoding, and while the children are copied on the memory of the blocks that hold them, which can be more.
+     * The most bytes a single collection may take, which bounds one value of a column of collections. It is measured on the
+     * encoding, and while the objects are copied on the memory of the blocks that hold them, which can be more.
      */
     public static final int MAX_ENCODED_BYTES = 1 << 20;
 
-    static final String BREAKER_LABEL = "nested_container";
+    static final String BREAKER_LABEL = "collection_container";
 
     /** The first byte of every encoding, which names how the rest is laid out. */
     static final byte FORMAT = 1;
 
-    /** The children of one parent: the {@link #names} and {@link #types} of the child fields, and one block per field in {@link #page}. */
-    public record Children(List<String> names, List<DataType> types, Page page) implements Releasable {
-        @Override
-        public void close() {
-            page.releaseBlocks();
-        }
-    }
-
     /**
-     * Fails as soon as the blocks being built for one parent take more than {@code maxBytes}, before the parent's remaining
-     * children are copied. The blocks' size estimate counts memory, which can be more than the encoding takes, so this is a
-     * guard in front of the exact check {@link #append} makes on the encoding.
+     * Fails as soon as the blocks being built for one collection take more than {@code maxBytes}, before the collection's
+     * remaining objects are copied. The blocks' size estimate counts memory, which can be more than the encoding takes, so this is
+     * a guard in front of the exact check {@link #append} makes on the encoding.
      *
      * @throws IllegalArgumentException if the builders' estimated size is more than {@code maxBytes}
      */
-    static void checkBuilt(Block.Builder[] builders, int maxBytes) {
+    public static void checkBuilt(Block.Builder[] builders, int maxBytes) {
         long estimated = 0;
         for (Block.Builder builder : builders) {
             estimated += builder.estimatedBytes();
         }
         if (estimated > maxBytes) {
             throw new IllegalArgumentException(
-                "the child documents of a nested object use about [" + estimated + "] bytes of memory, more than [" + maxBytes + "] bytes"
+                "the objects of a collection use about [" + estimated + "] bytes of memory, more than [" + maxBytes + "] bytes"
             );
         }
     }
 
     /**
-     * Appends the encoded {@code children}, whose blocks hold the fields {@code names} of {@code types}, as one value of
-     * {@code target}. The encoding is charged to the circuit breaker while it is built, and the copy handed to {@code target} is
-     * charged until {@code target} has taken it.
+     * Appends the encoded {@code collection} as one value of {@code target}. The encoding is charged to the circuit breaker while
+     * it is built, and the copy handed to {@code target} is charged until {@code target} has taken it.
      *
      * @throws IllegalArgumentException if the encoding takes more than {@code maxBytes}
      */
-    public static void append(
-        BytesRefBlock.Builder target,
-        List<String> names,
-        List<DataType> types,
-        Page children,
-        BlockFactory blockFactory,
-        int maxBytes
-    ) {
-        assert names.size() == types.size() && types.size() == children.getBlockCount()
-            : "a name and a type for each of the [" + children.getBlockCount() + "] child fields";
+    public static void append(BytesRefBlock.Builder target, CollectionContainer collection, BlockFactory blockFactory, int maxBytes) {
+        Page page = collection.page();
+        assert collection.names().size() == collection.types().size() && collection.types().size() == page.getBlockCount()
+            : "a name and a type for each of the [" + page.getBlockCount() + "] fields";
         try (ReleasableBytesStreamOutput out = new ReleasableBytesStreamOutput(1024, blockFactory.bigArrays())) {
             out.setTransportVersion(VERSION);
             out.writeByte(FORMAT);
-            out.writeStringCollection(names);
-            out.writeCollection(types, (o, type) -> o.writeString(type.typeName()));
-            children.writeTo(out);
+            out.writeStringCollection(collection.names());
+            out.writeCollection(collection.types(), (o, type) -> o.writeString(type.typeName()));
+            page.writeTo(out);
             int length = out.size();
             if (length > maxBytes) {
                 throw new IllegalArgumentException(
-                    "the child documents of a nested object take [" + length + "] bytes, more than [" + maxBytes + "] bytes"
+                    "the objects of a collection take [" + length + "] bytes, more than [" + maxBytes + "] bytes"
                 );
             }
             CircuitBreaker breaker = blockFactory.breaker();
@@ -119,7 +102,7 @@ public final class NestedContainerCodec {
         }
     }
 
-    public static Children decode(BlockFactory blockFactory, BytesRef bytes) throws IOException {
+    public static CollectionContainer decode(BlockFactory blockFactory, BytesRef bytes) throws IOException {
         try (
             BlockStreamInput in = new BlockStreamInput(
                 new ByteBufferStreamInput(ByteBuffer.wrap(bytes.bytes, bytes.offset, bytes.length)),
@@ -129,7 +112,7 @@ public final class NestedContainerCodec {
             in.setTransportVersion(VERSION);
             byte format = in.readByte();
             if (format != FORMAT) {
-                throw new IllegalArgumentException("unknown nested container format [" + format + "]");
+                throw new IllegalArgumentException("unknown collection container format [" + format + "]");
             }
             List<String> names = in.readStringCollectionAsImmutableList();
             List<DataType> types = new ArrayList<>(names.size());
@@ -140,7 +123,7 @@ public final class NestedContainerCodec {
             if (names.size() != types.size() || types.size() != page.getBlockCount()) {
                 page.releaseBlocks();
                 throw new IllegalArgumentException(
-                    "a nested container names ["
+                    "a collection container names ["
                         + names.size()
                         + "] fields of ["
                         + types.size()
@@ -149,7 +132,7 @@ public final class NestedContainerCodec {
                         + "] blocks"
                 );
             }
-            return new Children(names, List.copyOf(types), page);
+            return new CollectionContainer(names, List.copyOf(types), page);
         }
     }
 }

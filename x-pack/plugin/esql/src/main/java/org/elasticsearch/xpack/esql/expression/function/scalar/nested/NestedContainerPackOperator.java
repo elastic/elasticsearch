@@ -19,14 +19,16 @@ import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.compute.operator.Operator;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasables;
+import org.elasticsearch.xpack.esql.common.collection.CollectionContainer;
+import org.elasticsearch.xpack.esql.common.collection.CollectionContainerCodec;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.planner.PlannerUtils;
 
 import java.util.List;
 
 /**
- * Appends the value of a column of the {@link DataType#NESTED} type: for each parent, its child documents as one value written by
- * {@link NestedContainerCodec}, or null for a parent without children. One input position stays one output position. The children
+ * Appends the value of a column of the {@link DataType#NESTED} type: for each parent, its child documents as one
+ * {@link CollectionContainer} written by {@link CollectionContainerCodec}, or null for a parent without children. One input position stays one output position. The children
  * come from {@link NestedChildren}, the reader {@code NESTED_EXPAND} uses, so a node that has no access to the parent's index can
  * still read them through the value.
  */
@@ -36,7 +38,7 @@ public final class NestedContainerPackOperator extends AbstractPageMappingOperat
         implements
             Operator.OperatorFactory {
         public Factory(int docChannel, @Nullable NestedChildren.Factory children, List<String> names, List<DataType> types) {
-            this(docChannel, children, names, types, NestedContainerCodec.MAX_ENCODED_BYTES);
+            this(docChannel, children, names, types, CollectionContainerCodec.MAX_ENCODED_BYTES);
         }
 
         @Override
@@ -114,16 +116,11 @@ public final class NestedContainerPackOperator extends AbstractPageMappingOperat
                         for (int c = 0; c < columns; c++) {
                             blocks[c] = current[c].build();
                         }
-                        try (Page children = new Page(rows, blocks)) {
+                        try (
+                            CollectionContainer children = new CollectionContainer(factory.names(), factory.types(), new Page(rows, blocks))
+                        ) {
                             blocks = null;
-                            NestedContainerCodec.append(
-                                packed,
-                                factory.names(),
-                                factory.types(),
-                                children,
-                                context.blockFactory(),
-                                factory.maxBytes()
-                            );
+                            CollectionContainerCodec.append(packed, children, context.blockFactory(), factory.maxBytes());
                         }
                     } finally {
                         Releasables.closeExpectNoException(current);
@@ -148,7 +145,7 @@ public final class NestedContainerPackOperator extends AbstractPageMappingOperat
                             current[column].copyFrom(loaded.getBlock(column + 1), c, c + 1);
                         }
                         state.rows++;
-                        NestedContainerCodec.checkBuilt(current, factory.maxBytes());
+                        CollectionContainerCodec.checkBuilt(current, factory.maxBytes());
                     }
                 });
                 state.flush();

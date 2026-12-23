@@ -49,6 +49,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.NoConfigFormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.PassThroughRowPositionStrategy;
 import org.elasticsearch.xpack.esql.datasources.spi.RowPositionStrategy;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
+import org.elasticsearch.xpack.esql.datasources.spi.StorageChildren;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageProvider;
@@ -848,6 +849,134 @@ public class KeyRangeListingEndToEndTests extends ESTestCase {
         }
     }
 
+    /**
+     * Proves the unpaged-folder fallback inside {@code drainResplittableSlice} is unreachable in
+     * bounded mode (Libra 5018040148): {@code fanOutEligible} requires
+     * {@code extents.boundsFileSet() == false} ({@code GlobExpander.java:4100}), so a bounded
+     * two-folder scan on a range-capable provider returning {@code null} from
+     * {@code listObjectsPage} never builds {@code Slot.Folder} slices or enters the folder rail.
+     * It falls back to serial prefix listing on {@code hive/} with zero key-range calls and exact
+     * serial result parity.
+     */
+    public void testBoundedHiveUnpagedRangeCapableNeverFansOutFolderSlots() throws Exception {
+        String hivePattern = "s3://bucket/hive/**/*.txt.zst";
+        StoragePath hiveRoot = StoragePath.of(hivePattern).patternPrefix();
+        StoragePath hiveA = StoragePath.of("s3://bucket/hive/a");
+        StoragePath hiveB = StoragePath.of("s3://bucket/hive/b");
+        int maxFiles = 2;
+        int maxListedObjects = 100;
+        List<PartitionFilterHint> sparseHit = List.of(
+            new PartitionFilterHint(FileMetadataColumns.NAME, Operator.LIKE, List.of("*-hit.txt.zst"))
+        );
+        InMemoryRangeStorageProvider raw = new InMemoryRangeStorageProvider("s3", "bucket", 1_000);
+        for (int i = 0; i < 10; i++) {
+            String suffix = i < maxFiles ? "-hit.txt.zst" : ".txt.zst";
+            raw.put(String.format(Locale.ROOT, "hive/a/%04d%s", i, suffix), 64L);
+        }
+        for (int i = 0; i < 1_000; i++) {
+            raw.put(String.format(Locale.ROOT, "hive/b/%04d.txt.zst", i), 64L);
+        }
+
+        AtomicInteger listChildrenCalls = new AtomicInteger();
+        AtomicInteger pageCalls = new AtomicInteger();
+        AtomicInteger rangeCalls = new AtomicInteger();
+        List<String> listObjectsPrefixes = Collections.synchronizedList(new ArrayList<>());
+
+        StorageProvider unpagedRangeCapable = new DelegatingStorageProvider() {
+            @Override
+            protected StorageProvider delegate() {
+                return raw;
+            }
+
+            @Override
+            public boolean listsInKeyOrder() {
+                return true;
+            }
+
+            @Override
+            public boolean supportsKeyRangeListing() {
+                return true;
+            }
+
+            @Override
+            public StorageChildren listChildren(StoragePath prefix, int limit) {
+                listChildrenCalls.incrementAndGet();
+                if (prefix.equals(hiveRoot)) {
+                    return new StorageChildren(List.of(), List.of(hiveA, hiveB));
+                }
+                return null;
+            }
+
+            @Override
+            public StorageProvider.ListingPage listObjectsPage(StoragePath dir, String namePrefix, boolean recursive, String token) {
+                pageCalls.incrementAndGet();
+                return null;
+            }
+
+            @Override
+            public StorageProvider.ListingPage listObjectsRangePage(
+                StoragePath dir,
+                String namePrefix,
+                boolean recursive,
+                String startAfter,
+                String endInclusive,
+                int maxKeys,
+                String token
+            ) {
+                rangeCalls.incrementAndGet();
+                throw new AssertionError("bounded unpaged provider must not issue range calls");
+            }
+
+            @Override
+            public StorageIterator listObjects(StoragePath prefix, String namePrefix, boolean recursive) throws IOException {
+                listObjectsPrefixes.add(prefix.toString());
+                if (prefix.equals(hiveA) || prefix.equals(hiveB)) {
+                    throw new AssertionError("bounded mode must not fan out Slot.Folder slices: " + prefix);
+                }
+                return super.listObjects(prefix, namePrefix, recursive);
+            }
+
+            @Override
+            public void close() {}
+        };
+
+        FileList serialResult = expandWithKeyRangeFlag(
+            hivePattern,
+            raw,
+            sparseHit,
+            new ListingExtents(maxFiles),
+            maxListedObjects,
+            false,
+            PlanningMemory.NONE,
+            executor
+        );
+        FileList parallelResult = expandWithKeyRangeFlag(
+            hivePattern,
+            unpagedRangeCapable,
+            sparseHit,
+            new ListingExtents(maxFiles),
+            maxListedObjects,
+            true,
+            PlanningMemory.NONE,
+            executor
+        );
+        assertEquals(maxFiles, serialResult.fileCount());
+        assertEquals(serialResult.fileCount(), parallelResult.fileCount());
+        assertEquals(serialResult.isTruncated(), parallelResult.isTruncated());
+        assertTrue(parallelResult.isTruncated());
+        List<StoragePath> expectedPaths = new ArrayList<>(serialResult.fileCount());
+        List<StoragePath> actualPaths = new ArrayList<>(parallelResult.fileCount());
+        for (int i = 0; i < serialResult.fileCount(); i++) {
+            expectedPaths.add(serialResult.path(i));
+            actualPaths.add(parallelResult.path(i));
+        }
+        assertEquals(expectedPaths, actualPaths);
+        assertEquals("bounded mode must not walk folder slots via listChildren", 0, listChildrenCalls.get());
+        assertEquals("bounded unpaged provider must not enter range listing", 0, rangeCalls.get());
+        assertThat("expected warm-start probe to check listObjectsPage and fall back serially", pageCalls.get(), greaterThan(0));
+        assertEquals(List.of(hiveRoot.toString()), listObjectsPrefixes);
+    }
+
     private FileList expandWithKeyRangeFlag(
         StorageProvider provider,
         List<PartitionFilterHint> hints,
@@ -856,10 +985,23 @@ public class KeyRangeListingEndToEndTests extends ESTestCase {
         boolean keyRangeEnabled,
         PlanningMemory memory
     ) throws Exception {
-        return expandWithKeyRangeFlag(provider, hints, extents, maxListedObjects, keyRangeEnabled, memory, executor);
+        return expandWithKeyRangeFlag(MLHD_PATTERN, provider, hints, extents, maxListedObjects, keyRangeEnabled, memory, executor);
     }
 
     private FileList expandWithKeyRangeFlag(
+        StorageProvider provider,
+        List<PartitionFilterHint> hints,
+        ListingExtents extents,
+        int maxListedObjects,
+        boolean keyRangeEnabled,
+        PlanningMemory memory,
+        Executor taskExecutor
+    ) throws Exception {
+        return expandWithKeyRangeFlag(MLHD_PATTERN, provider, hints, extents, maxListedObjects, keyRangeEnabled, memory, taskExecutor);
+    }
+
+    private FileList expandWithKeyRangeFlag(
+        String pattern,
         StorageProvider provider,
         List<PartitionFilterHint> hints,
         ListingExtents extents,
@@ -885,11 +1027,11 @@ public class KeyRangeListingEndToEndTests extends ESTestCase {
             );
             CompletableFuture<FileList> future = new CompletableFuture<>();
             listingService.expandAsync(
-                MLHD_PATTERN,
+                pattern,
                 provider,
                 hints,
                 Map.of("schema_resolution", "first_file_wins"),
-                StoragePath.of(MLHD_PATTERN),
+                StoragePath.of(pattern),
                 extents,
                 memory,
                 () -> false,

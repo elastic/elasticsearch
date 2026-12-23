@@ -1822,6 +1822,9 @@ public abstract class GenerativeRestTest extends ESRestTestCase implements Query
     /** Lets {@link IntoRoundTrip}, which is not a test, create the index an {@code INTO} writes to. */
     void createIntoTarget(String name, Settings settings, String mapping) throws IOException {
         createIndex(name, settings, mapping);
+        // The target is read back right after the write. Where searches run on a copy of their own, as on serverless, that copy
+        // can still be starting by then, and the read fails with no active shard copy.
+        ensureGreen(name);
     }
 
     void deleteIntoTarget(String name) throws IOException {

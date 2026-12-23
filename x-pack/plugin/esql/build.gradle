@@ -281,6 +281,11 @@ tasks.named("test").configure {
   }
 }
 
+tasks.named("benchmarkTest").configure {
+  // Nested is off in release builds unless its feature flag is on, and IndexResolverBenchmarkTests resolves nested fields.
+  systemProperty 'es.esql_nested_feature_flag_enabled', 'true'
+}
+
 
 
 interface Injected {

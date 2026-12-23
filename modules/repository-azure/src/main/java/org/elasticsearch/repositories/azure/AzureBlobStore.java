@@ -924,7 +924,8 @@ public class AzureBlobStore implements BlobStore {
             // 128 elements (that's hardcoded) once it's subscribed (later on, it requests
             // by 64 elements), that's why we provide 64kb buffers.
 
-            // length is at most 100MB so it's safe to cast back to an integer in this case
+            // length is at most max_single_part_upload_size (256 MB by default) or one upload block, and these int casts assume it is
+            // under 2 GB
             final int parts = (int) length / chunkSize;
             final long remaining = length % chunkSize;
             // The buffers are produced with a synchronous map rather than concatMap(Mono.fromCallable(...)): the downstream MonoSendMany
@@ -1790,7 +1791,8 @@ public class AzureBlobStore implements BlobStore {
 
     /**
      * Uploads a register value with its CRC-64 in the request, so Azure refuses to store anything else. A register is much smaller than
-     * the SDK's single-upload threshold, so this is one Put Blob, and the header goes on that request only.
+     * the SDK's single-upload threshold, so this is one Put Blob, and the header goes on that request only. Like every other upload, it
+     * also fails unless Azure returns the same CRC-64, in case the header did not reach Azure.
      */
     @SuppressForbidden(reason = "register values are a few bytes in memory, sent with their CRC-64 so that Azure checks them")
     private void uploadRegisterBlob(
@@ -1800,9 +1802,11 @@ public class AzureBlobStore implements BlobStore {
         BlobRequestConditions requestConditions
     ) throws IOException {
         assert blobContents.length() <= BlobContainerUtils.MAX_REGISTER_CONTENT_LENGTH : blobContents.length();
-        final String crc = Crc64.toBase64(Crc64.of(blobContents));
+        final UploadBody body = inMemoryBody(blobContents);
+        final String crc = body.crcBeforeSending();
+        final Response<?> response;
         try {
-            blobClient.uploadWithResponse(
+            response = blobClient.uploadWithResponse(
                 new BlobParallelUploadOptions(BinaryData.fromStream(blobContents.streamInput(), (long) blobContents.length()))
                     .setRequestConditions(requestConditions),
                 null,
@@ -1821,6 +1825,7 @@ public class AzureBlobStore implements BlobStore {
             }
             throw e;
         }
+        checkCrc(purpose, blobClient.getBlobName(), "register", body, response);
     }
 
 }

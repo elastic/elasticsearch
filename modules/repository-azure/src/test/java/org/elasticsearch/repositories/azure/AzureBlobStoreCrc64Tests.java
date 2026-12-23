@@ -41,6 +41,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.util.List;
 import java.util.Map;
+import java.util.Random;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.IntFunction;
@@ -85,10 +86,13 @@ public class AzureBlobStoreCrc64Tests extends AbstractAzureServerTestCase {
     private final Map<String, AtomicInteger> attempts = new ConcurrentHashMap<>();
     /** The fault for the n-th attempt (counting from 1) of every Put Block or Put Blob request. */
     private volatile IntFunction<Fault> faults = attempt -> Fault.NONE;
+    /** Random choices made on the server's threads, seeded from the test so that a failing seed reproduces them. */
+    private Random serverRandom;
 
     @Before
     public void createHandler() {
         repositoriesMetrics = new AzureRepositoriesMetrics(new RepositoriesMetrics(meterRegistry));
+        serverRandom = new Random(randomLong());
         handler = new AzureHttpHandler(ACCOUNT, CONTAINER, null, MockAzureBlobStore.LeaseExpiryPredicate.NEVER_EXPIRE);
         httpServer.createContext("/", handler).getFilters().add(new FaultInjectingFilter());
     }
@@ -141,6 +145,11 @@ public class AzureBlobStoreCrc64Tests extends AbstractAzureServerTestCase {
         BYTES,
         METADATA;
 
+        /** Whether the body is in memory, so its CRC-64 goes in the request and Azure refuses a corrupted body. */
+        boolean sendsCrc() {
+            return this == BYTES || this == METADATA;
+        }
+
         void write(BlobContainer container, OperationPurpose purpose, byte[] data) throws IOException {
             switch (this) {
                 case ATOMIC_PROVIDER -> container.writeBlobAtomic(
@@ -168,7 +177,7 @@ public class AzureBlobStoreCrc64Tests extends AbstractAzureServerTestCase {
         assertCrcCheckFailed(() -> write.write(container, purpose, randomBlobBytes()));
         assertBlobIs(container, previous);
         // a body in memory sends its CRC-64, so Azure rejects it; a streamed body is stored, and its CRC-64 is compared
-        assertFailuresCounted(purpose, "rejected", "mismatch");
+        assertFailuresCounted(purpose, write.sendsCrc() ? "rejected" : "mismatch");
     }
 
     public void testCorruptedNonAtomicStreamWriteFails() {
@@ -183,7 +192,8 @@ public class AzureBlobStoreCrc64Tests extends AbstractAzureServerTestCase {
     public void testRetryAfterFailedAttemptSucceeds() throws IOException {
         // each attempt of a streamed upload reads its body again, and only the bytes of the latest attempt count
         final BlobContainer container = createBlobContainer(between(1, 3));
-        faults = attempt -> attempt == 1 ? randomFrom(Fault.DROP, Fault.FAIL) : Fault.NONE;
+        final Fault firstAttempt = randomFrom(Fault.DROP, Fault.FAIL);
+        faults = attempt -> attempt == 1 ? firstAttempt : Fault.NONE;
         final byte[] data = randomBlobBytes();
         randomFrom(Write.values()).write(container, randomPurpose(), data);
         assertBlobIs(container, data);
@@ -193,10 +203,11 @@ public class AzureBlobStoreCrc64Tests extends AbstractAzureServerTestCase {
     public void testUploadWithoutMatchingResponseCrcFails() {
         // every upload needs Azure to return the CRC-64 of what it stored, and it must match ours
         final BlobContainer container = createBlobContainer(between(1, 3));
-        faults = attempt -> randomFrom(Fault.NO_CRC_HEADER, Fault.WRONG_CRC_HEADER);
+        final Fault fault = randomFrom(Fault.NO_CRC_HEADER, Fault.WRONG_CRC_HEADER);
+        faults = attempt -> fault;
         final OperationPurpose purpose = randomPurpose();
         assertCrcCheckFailed(() -> randomFrom(Write.values()).write(container, purpose, randomBlobBytes()));
-        assertFailuresCounted(purpose, "missing", "mismatch");
+        assertFailuresCounted(purpose, fault == Fault.NO_CRC_HEADER ? "missing" : "mismatch");
     }
 
     public void testCorruptedRegisterUploadIsNotStored() {
@@ -217,6 +228,26 @@ public class AzureBlobStoreCrc64Tests extends AbstractAzureServerTestCase {
         final PlainActionFuture<OptionalBytesReference> current = new PlainActionFuture<>();
         container.getRegister(randomPurpose(), key, current);
         assertThat(current.actionGet().bytesReference(), equalTo(previous));
+    }
+
+    public void testRegisterUploadWithoutMatchingResponseCrcFails() {
+        // a register sends its CRC-64, but in case that header did not reach Azure, its answer must also carry the same CRC-64
+        final BlobContainer container = createBlobContainer(between(1, 3));
+        final String key = randomIdentifier();
+        final Fault fault = randomFrom(Fault.NO_CRC_HEADER, Fault.WRONG_CRC_HEADER);
+        faults = attempt -> fault;
+        final OperationPurpose purpose = randomPurpose();
+        final BytesReference updated = new BytesArray(randomByteArrayOfLength(between(1, 32)));
+        assertCrcCheckFailed(
+            expectThrows(Exception.class, () -> compareAndExchangeRegister(container, purpose, key, BytesArray.EMPTY, updated))
+        );
+        assertFailuresCounted(purpose, fault == Fault.NO_CRC_HEADER ? "missing" : "mismatch");
+        // these faults answer without storing anything. A server that drops the header instead would store the value, and the call
+        // would still fail
+        faults = attempt -> Fault.NONE;
+        final PlainActionFuture<OptionalBytesReference> current = new PlainActionFuture<>();
+        container.getRegister(randomPurpose(), key, current);
+        assertThat(current.actionGet().bytesReference(), equalTo(BytesArray.EMPTY));
     }
 
     public void testBodyNotReadInFullIsCounted() {
@@ -346,13 +377,13 @@ public class AzureBlobStoreCrc64Tests extends AbstractAzureServerTestCase {
     }
 
     /** Sends one 64 KB chunk twice instead of the next one, keeping the length. A body too short for that gets one byte flipped. */
-    private static BytesReference corrupt(BytesReference body) {
+    private BytesReference corrupt(BytesReference body) {
         final byte[] bytes = BytesReference.toBytes(body);
         if (bytes.length >= 2 * CHUNK_SIZE) {
-            final int chunk = between(0, bytes.length / CHUNK_SIZE - 2);
+            final int chunk = serverRandom.nextInt(bytes.length / CHUNK_SIZE - 1);
             System.arraycopy(bytes, chunk * CHUNK_SIZE, bytes, (chunk + 1) * CHUNK_SIZE, CHUNK_SIZE);
         } else if (bytes.length > 0) {
-            bytes[between(0, bytes.length - 1)] ^= 1;
+            bytes[serverRandom.nextInt(bytes.length)] ^= 1;
         }
         return new BytesArray(bytes);
     }

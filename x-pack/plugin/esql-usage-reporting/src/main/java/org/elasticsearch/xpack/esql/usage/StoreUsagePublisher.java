@@ -27,7 +27,7 @@ import java.util.concurrent.TimeoutException;
  * deduplicates by id. The store never rejects a record for its content, so {@link PublishResult.FailureClass#INVALID} is not used.
  * A record that the store drops (a violation of its transport-layer rules) is counted as accepted here and logged by the store.
  * <p>
- * Records are written with a null instance group id, which the store replaces with the cluster UUID. Exempt records (failed or
+ * The store stamps the cluster UUID on the records, so they carry no instance group. Exempt records (failed or
  * cancelled queries) are not usage the store keeps: they are acknowledged without being written, so that they do not stay pending.
  * <p>
  * A store that is not ready is expected at node start, so until the store has accepted a first batch its first "not ready" answer is
@@ -72,9 +72,7 @@ final class StoreUsagePublisher implements UsagePublisher {
             if (record.exemption() != null) {
                 accepted.add(record.id());
             } else {
-                toWrite.add(
-                    new StoreWriter.StoreRecord(record.usageType(), record.id(), record.usageTimestamp(), record.quantityMillis(), null)
-                );
+                toWrite.add(new StoreWriter.StoreRecord(record.usageType(), record.id(), record.usageTimestamp(), record.quantityMillis()));
             }
         }
         if (toWrite.isEmpty()) {

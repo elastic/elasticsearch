@@ -320,4 +320,16 @@ public class S3DataSourcePluginTests extends ESTestCase {
             assertThat(e.getMessage(), equalTo(FileDataSourceValidator.FEDERATED_IDENTITY_DISABLED_MESSAGE));
         }
     }
+
+    /** The connection test drops the data-source-level region for federated identity, because queries ignore it too. */
+    public void testProbeConfigurationDropsRegionForFederatedIdentity() {
+        Map<String, Object> raw = Map.of("role_arn", "arn:aws:iam::123456789012:role/r", "region", "us-gov-west-1");
+        assertNull(S3DataSourcePlugin.probeConfiguration(raw).region());
+    }
+
+    /** For static credentials the region only picks the Security Token Service region, so partitions other than the default work. */
+    public void testProbeConfigurationKeepsRegionForStaticCredentials() {
+        Map<String, Object> raw = Map.of("access_key", "key", "secret_key", "secret", "region", "us-gov-west-1");
+        assertEquals("us-gov-west-1", S3DataSourcePlugin.probeConfiguration(raw).region());
+    }
 }

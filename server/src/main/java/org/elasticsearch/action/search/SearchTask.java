@@ -9,6 +9,7 @@
 
 package org.elasticsearch.action.search;
 
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.store.DirectoryMetrics;
 import org.elasticsearch.search.scheduling.SearchLoadMetrics;
 import org.elasticsearch.tasks.CancellableTask;
@@ -29,6 +30,8 @@ public class SearchTask extends CancellableTask {
     private volatile Supplier<DirectoryMetrics> directoryMetricsSoFar = () -> DirectoryMetrics.EMPTY;
     private volatile Consumer<SearchLoadMetrics> failedShardLoad = load -> {};
     private volatile boolean chargeQueryRequestsWhileSent;
+    private volatile Map<String, Object> metricAttributes;
+    private volatile long metricNowInMillis;
 
     public SearchTask(
         long id,
@@ -95,6 +98,22 @@ public class SearchTask extends CancellableTask {
         if (load.equals(SearchLoadMetrics.EMPTY) == false) {
             failedShardLoad.accept(load);
         }
+    }
+
+    /** The attributes of the metrics of this search, or {@code null} if they are not recorded. */
+    @Nullable
+    final Map<String, Object> metricAttributes() {
+        return metricAttributes;
+    }
+
+    /** The time the time range of this search is relative to. */
+    final long metricNowInMillis() {
+        return metricNowInMillis;
+    }
+
+    final void setMetricAttributes(Map<String, Object> metricAttributes, long nowInMillis) {
+        this.metricNowInMillis = nowInMillis;
+        this.metricAttributes = metricAttributes;
     }
 
     final void setFailedShardLoad(Consumer<SearchLoadMetrics> failedShardLoad) {

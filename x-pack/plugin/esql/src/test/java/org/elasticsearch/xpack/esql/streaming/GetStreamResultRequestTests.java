@@ -17,11 +17,14 @@ import org.elasticsearch.xpack.esql.action.StreamFooter;
 import org.elasticsearch.xpack.esql.action.StreamHeader;
 import org.elasticsearch.xpack.esql.action.StreamedQueryStats;
 
+import java.util.List;
+
 import static org.elasticsearch.xpack.esql.streaming.GetStreamResultRequest.DEFAULT_WAIT_TIMEOUT;
 import static org.elasticsearch.xpack.esql.streaming.GetStreamResultRequest.MAX_WAIT_TIMEOUT;
 import static org.elasticsearch.xpack.esql.streaming.GetStreamResultRequest.NO_LIMIT;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
 
@@ -46,7 +49,7 @@ public class GetStreamResultRequestTests extends ESTestCase {
     };
 
     private static GetStreamResultRequest request(long maxRows, long maxBytes) {
-        return new GetStreamResultRequest("id", 0, maxRows, maxBytes, null);
+        return new GetStreamResultRequest("id", 0, maxRows, maxBytes, null, null);
     }
 
     // ---- construction ----
@@ -58,6 +61,13 @@ public class GetStreamResultRequestTests extends ESTestCase {
         assertThat(request.hasByteLimit(), equalTo(false));
         assertThat(request.statusOnly(), equalTo(false));
         assertThat(request.waitTimeout(), equalTo(DEFAULT_WAIT_TIMEOUT));
+        assertThat(request.keepAlive(), nullValue());
+    }
+
+    public void testKeepAlive() {
+        TimeValue keepAlive = TimeValue.timeValueMillis(randomLongBetween(1, TimeValue.timeValueDays(30).millis()));
+        assertThat(new GetStreamResultRequest("id", 0, NO_LIMIT, NO_LIMIT, null, keepAlive).keepAlive(), equalTo(keepAlive));
+        assertThat(new GetStreamResultRequest("id", 0, NO_LIMIT, NO_LIMIT, null, null).keepAlive(), nullValue());
     }
 
     public void testValidValues() {
@@ -65,7 +75,7 @@ public class GetStreamResultRequestTests extends ESTestCase {
         long maxRows = randomLongBetween(1, 1_000_000);
         long maxBytes = randomLongBetween(1, 1_000_000);
         TimeValue wait = TimeValue.timeValueMillis(randomLongBetween(1, 10_000));
-        GetStreamResultRequest request = new GetStreamResultRequest("id", offset, maxRows, maxBytes, wait);
+        GetStreamResultRequest request = new GetStreamResultRequest("id", offset, maxRows, maxBytes, wait, null);
         assertThat(request.streamId(), equalTo("id"));
         assertThat(request.offset(), equalTo(offset));
         assertThat(request.maxRows(), equalTo(maxRows));
@@ -80,7 +90,8 @@ public class GetStreamResultRequestTests extends ESTestCase {
 
     public void testWithStreamListenerKeepsEveryOtherField() {
         TimeValue wait = TimeValue.timeValueMillis(randomLongBetween(1, 10_000));
-        GetStreamResultRequest original = new GetStreamResultRequest("id", 5, 10, 20, wait);
+        TimeValue keepAlive = randomBoolean() ? null : TimeValue.timeValueMinutes(randomIntBetween(1, 600));
+        GetStreamResultRequest original = new GetStreamResultRequest("id", 5, 10, 20, wait, keepAlive);
 
         GetStreamResultRequest withListener = original.withStreamListener(NOOP_LISTENER);
 
@@ -90,24 +101,45 @@ public class GetStreamResultRequestTests extends ESTestCase {
         assertThat(withListener.maxRows(), equalTo(10L));
         assertThat(withListener.maxBytes(), equalTo(20L));
         assertThat(withListener.waitTimeout(), equalTo(wait));
+        assertThat(withListener.keepAlive(), equalTo(keepAlive));
         assertThat("the original is not changed", original.streamSubscriber(), nullValue());
     }
 
     public void testTheListenerIsNotPartOfEquality() {
-        GetStreamResultRequest plain = new GetStreamResultRequest("id", 5, 10, 20, null);
+        GetStreamResultRequest plain = new GetStreamResultRequest("id", 5, 10, 20, null, null);
         GetStreamResultRequest withListener = plain.withStreamListener(NOOP_LISTENER);
 
         assertThat(withListener, equalTo(plain));
         assertThat(withListener.hashCode(), equalTo(plain.hashCode()));
     }
 
+    public void testKeepAliveIsPartOfEquality() {
+        GetStreamResultRequest plain = new GetStreamResultRequest("id", 5, 10, 20, null, null);
+        GetStreamResultRequest oneHour = new GetStreamResultRequest("id", 5, 10, 20, null, TimeValue.timeValueHours(1));
+
+        assertThat(oneHour, not(equalTo(plain)));
+        assertThat(oneHour, equalTo(new GetStreamResultRequest("id", 5, 10, 20, null, TimeValue.timeValueHours(1))));
+        assertThat(oneHour.hashCode(), equalTo(new GetStreamResultRequest("id", 5, 10, 20, null, TimeValue.timeValueHours(1)).hashCode()));
+        assertThat(oneHour, not(equalTo(new GetStreamResultRequest("id", 5, 10, 20, null, TimeValue.timeValueHours(2)))));
+    }
+
     // ---- rejected values ----
+
+    public void testKeepAliveThatIsNotPositiveIsRejected() {
+        for (TimeValue notPositive : List.of(TimeValue.ZERO, TimeValue.MINUS_ONE)) {
+            expectThrows(
+                IllegalArgumentException.class,
+                containsString("[keep_alive] must be greater than 0 but was [" + notPositive + "]"),
+                () -> new GetStreamResultRequest("id", 0, 1, 1, null, notPositive)
+            );
+        }
+    }
 
     public void testNegativeOffsetIsRejected() {
         expectThrows(
             IllegalArgumentException.class,
             containsString("[offset]"),
-            () -> new GetStreamResultRequest("id", -1, NO_LIMIT, NO_LIMIT, null)
+            () -> new GetStreamResultRequest("id", -1, NO_LIMIT, NO_LIMIT, null, null)
         );
     }
 
@@ -122,19 +154,19 @@ public class GetStreamResultRequestTests extends ESTestCase {
         expectThrows(
             IllegalArgumentException.class,
             containsString("[wait_timeout] must be greater than or equal to 0"),
-            () -> new GetStreamResultRequest("id", 0, 1, 1, TimeValue.MINUS_ONE)
+            () -> new GetStreamResultRequest("id", 0, 1, 1, TimeValue.MINUS_ONE, null)
         );
     }
 
     public void testWaitTimeoutUpperLimit() {
-        GetStreamResultRequest atLimit = new GetStreamResultRequest("id", 0, 1, 1, MAX_WAIT_TIMEOUT);
+        GetStreamResultRequest atLimit = new GetStreamResultRequest("id", 0, 1, 1, MAX_WAIT_TIMEOUT, null);
         assertThat(atLimit.waitTimeout(), equalTo(MAX_WAIT_TIMEOUT));
 
         TimeValue tooLong = TimeValue.timeValueMillis(MAX_WAIT_TIMEOUT.millis() + 1);
         expectThrows(
             IllegalArgumentException.class,
             containsString("[wait_timeout] must be less than or equal to [5m]"),
-            () -> new GetStreamResultRequest("id", 0, 1, 1, tooLong)
+            () -> new GetStreamResultRequest("id", 0, 1, 1, tooLong, null)
         );
     }
 
@@ -152,9 +184,9 @@ public class GetStreamResultRequestTests extends ESTestCase {
     // ---- validate() and serialization ----
 
     public void testValidateRequiresId() {
-        assertThat(new GetStreamResultRequest("id", 0, 1, 1, null).validate(), nullValue());
+        assertThat(new GetStreamResultRequest("id", 0, 1, 1, null, null).validate(), nullValue());
         for (String missing : new String[] { null, "" }) {
-            ActionRequestValidationException e = new GetStreamResultRequest(missing, 0, 1, 1, null).validate();
+            ActionRequestValidationException e = new GetStreamResultRequest(missing, 0, 1, 1, null, null).validate();
             assertThat(e, notNullValue());
             assertThat(e.getMessage(), containsString("id is required"));
         }
@@ -162,6 +194,6 @@ public class GetStreamResultRequestTests extends ESTestCase {
 
     /** {@code TransportAction.localOnly()} is an assertion, as for the other local-only requests. */
     public void testWriteToIsNotSupported() {
-        expectThrows(AssertionError.class, () -> new GetStreamResultRequest("id", 0, 1, 1, null).writeTo(null));
+        expectThrows(AssertionError.class, () -> new GetStreamResultRequest("id", 0, 1, 1, null, null).writeTo(null));
     }
 }

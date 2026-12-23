@@ -36,9 +36,7 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.RefCounted;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.index.shard.ShardId;
-import org.elasticsearch.index.store.CacheMissWaitMetrics;
 import org.elasticsearch.index.store.DirectoryMetrics;
-import org.elasticsearch.index.store.StoreMetrics;
 import org.elasticsearch.rest.action.search.SearchResponseMetrics;
 import org.elasticsearch.search.SearchContextMissingException;
 import org.elasticsearch.search.SearchPhaseResult;
@@ -750,7 +748,6 @@ public abstract class AbstractSearchAsyncAction<Result extends SearchPhaseResult
         );
         DirectoryMetrics directoryMetrics = mergedDirectoryMetrics.get();
         searchResponse.setDirectoryMetrics(directoryMetrics);
-        recordStoreMetrics(directoryMetrics);
         return searchResponse;
     }
 
@@ -797,20 +794,6 @@ public abstract class AbstractSearchAsyncAction<Result extends SearchPhaseResult
      */
     SearchPhaseResults<?> queryPhaseResults() {
         return results;
-    }
-
-    void recordStoreMetrics(DirectoryMetrics directoryMetrics) {
-        if (directoryMetrics.isEmpty()) {
-            return;
-        }
-        var storeMetrics = directoryMetrics.metrics(StoreMetrics.NAME);
-        if (storeMetrics != null) {
-            searchResponseMetrics.recordStoreBytesRead(storeMetrics.cast(StoreMetrics.class).getBytesRead(), searchRequestAttributes);
-        }
-        if (directoryMetrics.metrics(DirectoryMetrics.BLOB_STORE_CACHE_METRICS_NAME) instanceof CacheMissWaitMetrics cacheMissWait
-            && cacheMissWait.getWaits() > 0) {
-            searchResponseMetrics.recordCacheMissWait(cacheMissWait.getWaitTime(), searchRequestAttributes);
-        }
     }
 
     protected BytesReference buildSearchContextId(List<ShardSearchFailure> failures) {
@@ -1029,10 +1012,12 @@ public abstract class AbstractSearchAsyncAction<Result extends SearchPhaseResult
     }
 
     /**
-     * Returns search request attributes used to record attributes for search phase timings in an immutable map.
+     * Returns search request attributes used to record attributes for search phase timings in an immutable map, or {@code null} if
+     * they are not recorded.
      */
+    @Nullable
     public Map<String, Object> getSearchRequestAttributes() {
-        return Collections.unmodifiableMap(searchRequestAttributes);
+        return searchRequestAttributes == null ? null : Collections.unmodifiableMap(searchRequestAttributes);
     }
 
     public final void execute(Runnable command) {

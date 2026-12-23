@@ -148,7 +148,7 @@ public class IndexSource implements Writeable, Releasable {
         }
         assert sourceBatch != null : "batch row set but no batch attached";
         try (XContentBuilder xcb = XContentFactory.contentBuilder(contentType)) {
-            SourceRowToXContent.writeRow(sourceBatch.row(rowIndex), sourceBatch.schema(), xcb);
+            SourceRowToXContent.writeRow(sourceBatch.rowCursor().advanceTo(rowIndex), sourceBatch.schema(), xcb);
             this.source = BytesReference.bytes(xcb);
         }
         this.rowIndex = -1;

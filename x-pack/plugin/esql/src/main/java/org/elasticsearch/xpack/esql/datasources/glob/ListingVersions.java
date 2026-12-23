@@ -33,14 +33,14 @@ final class ListingVersions {
     private static final int MD5_HEX_CHARS = MD5_BYTES * 2;
     private static final int MD5_QUOTED_CHARS = MD5_HEX_CHARS + 2;
 
-    private static final byte TAG_NULL = 0;
-    private static final byte TAG_OPAQUE = 1;
-    private static final byte TAG_LOWER = 2;
-    private static final byte TAG_LOWER_QUOTED = 3;
-    private static final byte TAG_UPPER = 4;
-    private static final byte TAG_UPPER_QUOTED = 5;
-    private static final byte TAG_MIXED = 6;
-    private static final byte TAG_MIXED_QUOTED = 7;
+    static final byte TAG_NULL = 0;
+    static final byte TAG_OPAQUE = 1;
+    static final byte TAG_LOWER = 2;
+    static final byte TAG_LOWER_QUOTED = 3;
+    static final byte TAG_UPPER = 4;
+    static final byte TAG_UPPER_QUOTED = 5;
+    static final byte TAG_MIXED = 6;
+    static final byte TAG_MIXED_QUOTED = 7;
 
     private static final char[] LOWER_HEX = "0123456789abcdef".toCharArray();
     private static final char[] UPPER_HEX = "0123456789ABCDEF".toCharArray();

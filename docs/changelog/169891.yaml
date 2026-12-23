@@ -1,0 +1,5 @@
+area: Security
+issues: []
+pr: 169891
+summary: Add color to user-managed service accounts
+type: enhancement

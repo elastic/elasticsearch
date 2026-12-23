@@ -144,7 +144,11 @@ public class RowSourceMalformedValueTests extends MapperServiceTestCase {
 
     private Outcome parseFromRow(DocumentMapper mapper, String json) throws IOException {
         try (EscfBatch batch = EscfEncoder.encode(List.of(new BytesArray(json)), XContentType.JSON)) {
-            final RowSource row = new RowSource(SourceRowXContentParser.buildSchemaTree(batch.schema()), batch.row(0), XContentType.JSON);
+            final RowSource row = new RowSource(
+                SourceRowXContentParser.buildSchemaTree(batch.schema()),
+                batch.rowCursor().advanceTo(0),
+                XContentType.JSON
+            );
             return parse(mapper, row);
         }
     }

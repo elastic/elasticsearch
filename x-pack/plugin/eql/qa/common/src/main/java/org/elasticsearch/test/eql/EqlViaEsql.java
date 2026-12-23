@@ -32,7 +32,7 @@ import static org.junit.Assert.assertTrue;
  */
 final class EqlViaEsql {
 
-    static final List<String> CAPABILITIES = List.of("eql_command", "eql_command_metadata");
+    static final List<String> CAPABILITIES = List.of("eql_command", "eql_command_metadata", "eql_command_underscore_join_keys");
 
     private static final int ROW_LIMIT = 10_000;
 
@@ -89,7 +89,7 @@ final class EqlViaEsql {
         int idColumn = names.indexOf(idField);
         int sequenceColumn = names.indexOf("_sequence");
         int stageColumn = names.indexOf("_sequence_stage");
-        int joinKeysColumn = names.indexOf("join_keys");
+        int joinKeysColumn = names.indexOf("_join_keys");
 
         Map<String, Object> hits = new LinkedHashMap<>();
         if (sequenceColumn < 0) {

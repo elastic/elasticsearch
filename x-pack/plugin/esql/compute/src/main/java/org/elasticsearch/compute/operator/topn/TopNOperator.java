@@ -291,16 +291,17 @@ public class TopNOperator implements Operator, Accountable {
     private SharedGlobalTopK globalTopK;
 
     /**
-     * Sort keys of rows that entered {@link #inputQueue} since the last global merge. Passed as
-     * the delta to {@link SharedGlobalTopK#mergeKeys} so that already-contributed rows are never
-     * re-added (which would create duplicates in the global heap and publish a bound that is too
-     * tight).
+     * Reusable scratch list of uncontributed sort-key views gathered from {@link #inputQueue}
+     * during {@link #flushPendingGlobalKeys()}. Walking only surviving uncontributed heap entries
+     * bounds each merge to at most {@code topCount} keys rather than all rows that ever entered
+     * the local heap.
      * <p>
      * {@code null} when no {@link GlobalTopKMergeConfig} is active.
      */
     @Nullable
     private final List<BytesRef> pendingGlobalKeys;
 
+    private int uncontributedGlobalKeys;
     private int globalTopKBatchPages;
     private int globalTopKMaxPendingKeys;
 
@@ -462,28 +463,37 @@ public class TopNOperator implements Operator, Accountable {
                 if (inputQueue.size() < inputQueue.topCount) {
                     // Heap not yet full, just add elements
                     rowFiller.writeValues(i, spare);
-                    if (pendingGlobalKeys != null) {
-                        pendingGlobalKeys.add(BytesRef.deepCopyOf(spare.keys.bytesRefView()));
-                        if (pendingGlobalKeys.size() >= globalTopKMaxPendingKeys) {
-                            flushPendingGlobalKeys();
-                        }
+                    if (globalTopK != null) {
+                        spare.contributed = false;
+                        uncontributedGlobalKeys++;
                     }
                     inputQueue.add(spare);
                     spare = null;
                     modified = true;
+<<<<<<< HEAD
                 } else if (inputQueue.top().compareTo(spare) < 0) {
+=======
+                    if (globalTopK != null && uncontributedGlobalKeys >= globalTopKMaxPendingKeys) {
+                        flushPendingGlobalKeys();
+                    }
+                } else if (inputQueue.lessThan(inputQueue.top(), spare)) {
+>>>>>>> 3151b543bc61882a73c3c8157ecbb69e32dd257c
                     // Heap full AND this node fits in it.
                     TopNRow nextSpare = inputQueue.top();
                     rowFiller.writeValues(i, spare);
-                    if (pendingGlobalKeys != null) {
-                        pendingGlobalKeys.add(BytesRef.deepCopyOf(spare.keys.bytesRefView()));
-                        if (pendingGlobalKeys.size() >= globalTopKMaxPendingKeys) {
-                            flushPendingGlobalKeys();
+                    if (globalTopK != null) {
+                        boolean evictedWasUncontributed = nextSpare.contributed == false;
+                        spare.contributed = false;
+                        if (evictedWasUncontributed == false) {
+                            uncontributedGlobalKeys++;
                         }
                     }
                     inputQueue.updateTop(spare);
                     spare = nextSpare;
                     modified = true;
+                    if (globalTopK != null && uncontributedGlobalKeys >= globalTopKMaxPendingKeys) {
+                        flushPendingGlobalKeys();
+                    }
                 } else if (inputOrdering == InputOrdering.SORTED) {
                     /*
                      The queue (min-heap) is full and we have sorted input for the input page. Any other element that comes after the one
@@ -505,8 +515,11 @@ public class TopNOperator implements Operator, Accountable {
             page.releaseBlocks();
             pagesReceived++;
             rowsReceived += page.getPositionCount();
-            receiveNanos += System.nanoTime() - start;
-            maybeMergeGlobalTopK();
+            try {
+                maybeMergeGlobalTopK();
+            } finally {
+                receiveNanos += System.nanoTime() - start;
+            }
         }
     }
 
@@ -518,11 +531,20 @@ public class TopNOperator implements Operator, Accountable {
     }
 
     void flushPendingGlobalKeys() {
-        if (globalTopK != null && pendingGlobalKeys != null && pendingGlobalKeys.isEmpty() == false) {
-            if (globalTopK.mergeKeys(pendingGlobalKeys)) {
-                minCompetitiveUpdates++;
+        if (globalTopK == null || pendingGlobalKeys == null || inputQueue == null || uncontributedGlobalKeys == 0) {
+            return;
+        }
+        pendingGlobalKeys.clear();
+        inputQueue.collectUncontributedKeys(pendingGlobalKeys);
+        uncontributedGlobalKeys = 0;
+        if (pendingGlobalKeys.isEmpty() == false) {
+            try {
+                if (globalTopK.mergeKeys(pendingGlobalKeys)) {
+                    minCompetitiveUpdates++;
+                }
+            } finally {
+                pendingGlobalKeys.clear();
             }
-            pendingGlobalKeys.clear();
         }
     }
 
@@ -558,10 +580,13 @@ public class TopNOperator implements Operator, Accountable {
 
     @Override
     public void finish() {
-        flushPendingGlobalKeys();
-        if (output == null) {
-            long start = System.nanoTime();
-            output = buildResult();
+        long start = System.nanoTime();
+        try {
+            flushPendingGlobalKeys();
+            if (output == null) {
+                output = buildResult();
+            }
+        } finally {
             emitNanos += System.nanoTime() - start;
         }
     }

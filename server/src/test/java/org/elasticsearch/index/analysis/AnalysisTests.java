@@ -10,10 +10,15 @@
 package org.elasticsearch.index.analysis;
 
 import org.apache.lucene.analysis.CharArraySet;
+<<<<<<< HEAD
 import org.apache.lucene.analysis.en.EnglishAnalyzer;
 import org.apache.lucene.analysis.th.ThaiAnalyzer;
 import org.apache.lucene.util.Version;
+=======
+import org.elasticsearch.common.io.Streams;
+>>>>>>> 3151b543bc61882a73c3c8157ecbb69e32dd257c
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.core.PathUtils;
 import org.elasticsearch.env.Environment;
 import org.elasticsearch.env.TestEnvironment;
 import org.elasticsearch.index.IndexVersion;
@@ -25,12 +30,14 @@ import java.io.BufferedWriter;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.io.Reader;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.MalformedInputException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 
@@ -105,6 +112,120 @@ public class AnalysisTests extends ESTestCase {
             ex.getCause().toString(),
             ex.getCause() instanceof MalformedInputException || ex.getCause() instanceof CharacterCodingException
         );
+    }
+
+    public void testReaderRejectsFalseEncodedFile() throws IOException {
+        Path tempDir = createTempDir();
+        Settings nodeSettings = Settings.builder().put(Environment.PATH_HOME_SETTING.getKey(), tempDir).build();
+        Environment env = TestEnvironment.newEnvironment(nodeSettings);
+        Path synonyms = env.configDir().resolve("synonyms.txt");
+        Files.createDirectories(synonyms.getParent());
+        Files.write(synonyms, new byte[] { (byte) 0xff, 0x00, 0x00, '\n' }); // some invalid UTF-8
+        IllegalArgumentException ex = expectThrows(
+            IllegalArgumentException.class,
+            () -> Analysis.getReaderFromFile(env, "synonyms.txt", "synonyms")
+        );
+        assertEquals(
+            "Unsupported character encoding detected while reading synonyms_path: " + synonyms + " files must be UTF-8 encoded",
+            ex.getMessage()
+        );
+        assertTrue(ex.getCause().toString(), ex.getCause() instanceof CharacterCodingException);
+    }
+
+    public void testValidateResourceContentRejectsPemBlocks() {
+        Path path = PathUtils.get("node.pem");
+        for (String label : List.of("PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY", "ENCRYPTED PRIVATE KEY")) {
+            String content = "-----BEGIN " + label + "-----\n" + PEM_BODY + "\n-----END " + label + "-----\n";
+            IllegalArgumentException ex = expectThrows(
+                IllegalArgumentException.class,
+                () -> Analysis.validateResourceContent(content, "foo.bar_path", path)
+            );
+            assertEquals("Refusing to read file foo.bar_path: " + path + " because it is not a valid analysis resource", ex.getMessage());
+        }
+    }
+
+    /**
+     * A PEM file that was exported from a keystore has attribute lines ahead of the PEM boundary.
+     */
+    public void testWordListRejectsBlockThatFollowsOtherText() throws IOException {
+        assertWordListRejectsPemBlock(
+            "Bag Attributes",
+            "    friendlyName: testnode",
+            "Key Attributes: <No Attributes>",
+            "-----BEGIN PRIVATE KEY-----",
+            "-----END PRIVATE KEY-----"
+        );
+    }
+
+    public void testReaderRejectsBlockThatFollowsOtherText() throws IOException {
+        assertReaderRejectsPemBlock("Bag Attributes", "-----BEGIN PRIVATE KEY-----", "-----END PRIVATE KEY-----");
+    }
+
+    /**
+     * A certificate block, and prose that merely names a disallowed block, are both valid content.
+     */
+    public void testWordListAcceptsCertificateBlock() throws IOException {
+        Path tempDir = createTempDir();
+        Path dict = tempDir.resolve("foo.dict");
+        Settings nodeSettings = Settings.builder().put("foo.bar_path", dict).put(Environment.PATH_HOME_SETTING.getKey(), tempDir).build();
+        List<String> lines = List.of("-----BEGIN CERTIFICATE-----", "private key", "-----END CERTIFICATE-----");
+        Files.write(dict, lines, StandardCharsets.UTF_8);
+        Environment env = TestEnvironment.newEnvironment(nodeSettings);
+        assertEquals(lines, Analysis.getWordList(env, nodeSettings, "foo.bar"));
+    }
+
+    public void testReaderReturnsWholeFileWithCertificateBlock() throws IOException {
+        Path tempDir = createTempDir();
+        Settings nodeSettings = Settings.builder().put(Environment.PATH_HOME_SETTING.getKey(), tempDir).build();
+        Environment env = TestEnvironment.newEnvironment(nodeSettings);
+        Path synonyms = env.configDir().resolve("synonyms.txt");
+        Files.createDirectories(synonyms.getParent());
+        String content = "foo, bar\n-----BEGIN CERTIFICATE-----\nbaz => qux\n";
+        Files.writeString(synonyms, content, StandardCharsets.UTF_8);
+        try (Reader reader = Analysis.getReaderFromFile(env, "synonyms.txt", "synonyms")) {
+            assertEquals(content, Streams.copyToString(reader));
+        }
+    }
+
+    private static final String PEM_BODY = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7";
+
+    /**
+     * Writes a file made of the given lines, with a line of PEM body before the last one, and asserts that reading it as a word
+     * list fails without revealing any of it.
+     */
+    private void assertWordListRejectsPemBlock(String... lines) throws IOException {
+        Path tempDir = createTempDir();
+        Path pem = tempDir.resolve("node.pem");
+        Settings nodeSettings = Settings.builder().put("foo.bar_path", pem).put(Environment.PATH_HOME_SETTING.getKey(), tempDir).build();
+        writePemFile(pem, lines);
+        Environment env = TestEnvironment.newEnvironment(nodeSettings);
+        IllegalArgumentException ex = expectThrows(
+            IllegalArgumentException.class,
+            () -> Analysis.getWordList(env, nodeSettings, "foo.bar")
+        );
+        assertEquals("Refusing to read file foo.bar_path: " + pem + " because it is not a valid analysis resource", ex.getMessage());
+        assertNull(ex.getCause());
+    }
+
+    private void assertReaderRejectsPemBlock(String... lines) throws IOException {
+        Path tempDir = createTempDir();
+        Settings nodeSettings = Settings.builder().put(Environment.PATH_HOME_SETTING.getKey(), tempDir).build();
+        Environment env = TestEnvironment.newEnvironment(nodeSettings);
+        Path pem = env.configDir().resolve("node.pem");
+        Files.createDirectories(pem.getParent());
+        writePemFile(pem, lines);
+        IllegalArgumentException ex = expectThrows(
+            IllegalArgumentException.class,
+            () -> Analysis.getReaderFromFile(env, "node.pem", "synonyms")
+        );
+        assertEquals("Refusing to read file synonyms_path: " + pem + " because it is not a valid analysis resource", ex.getMessage());
+        assertNull(ex.getCause());
+    }
+
+    private static void writePemFile(Path file, String... lines) throws IOException {
+        List<String> content = new ArrayList<>(Arrays.asList(lines));
+        content.add(content.size() - 1, PEM_BODY);
+        Files.write(file, content, StandardCharsets.UTF_8);
     }
 
     public void testParseWordList() throws IOException {

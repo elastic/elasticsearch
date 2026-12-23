@@ -16,6 +16,7 @@ import org.elasticsearch.gradle.DistributionDownloadPlugin
 import org.elasticsearch.gradle.Version
 import org.elasticsearch.gradle.VersionProperties
 import org.elasticsearch.gradle.internal.BwcVersions
+import org.elasticsearch.gradle.internal.ProjectDirectoriesService
 import org.elasticsearch.gradle.internal.ResolveAllDependencies
 import org.elasticsearch.gradle.internal.checks.ValidateBuildGradleScriptsTask
 import org.elasticsearch.gradle.internal.info.DevelopmentBranchesValueSource
@@ -63,8 +64,8 @@ version = VersionProperties.elasticsearch
 /**
  * Here we package and aggregation zip file containing all maven artifacts we want to
  * publish to maven central.
- * The aggregation is done by picking all projects that have the elasticsearch.publish plugin applied,
- * indicating the artifact is meant for beeing published to maven central.
+ * The aggregation depends on all projects; only those that have the elasticsearch.publish plugin applied,
+ * indicating the artifact is meant for beeing published to maven central, expose a publication variant.
  * */
 nmcpAggregation {
   // nmcp 1.6.x strips the non-required `.sha256` checksums by default. Keep publishing them
@@ -76,10 +77,12 @@ nmcpAggregation {
   allowDuplicateProjectNames = true
 }
 
-def nmcpConsumerConfiguration = configurations.named('nmcpAggregation')
-allprojects { publishedProject ->
-  publishedProject.pluginManager.withPlugin('maven-publish') {
-    rootProject.dependencies.add(nmcpConsumerConfiguration.name, rootProject.dependencies.project(path: publishedProject.path))
+// Declare a dependency on every other project instead of discovering the projects that apply maven-publish, which
+// would require walking them. nmcp resolves the aggregation configuration through a lenient artifact view that only
+// keeps nmcp publication variants, so projects that don't publish drop out.
+ProjectDirectoriesService.of(project).projectPaths.each { projectPath ->
+  if (projectPath != project.path) {
+    dependencies.add('nmcpAggregation', dependencies.project(path: projectPath))
   }
 }
 
@@ -599,7 +602,6 @@ tasks.register("validateBuildGradleScripts", ValidateBuildGradleScriptsTask).con
     'cross-project-iteration': [
       'build.gradle',
       'distribution/archives/build.gradle',
-      'distribution/build.gradle',
       'distribution/docker/build.gradle',
       'distribution/packages/build.gradle',
       'libs/build.gradle',

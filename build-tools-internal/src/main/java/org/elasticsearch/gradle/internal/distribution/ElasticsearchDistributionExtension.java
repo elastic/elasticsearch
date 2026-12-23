@@ -50,7 +50,7 @@ public class ElasticsearchDistributionExtension {
 
                 // This adds a implicit dependency for 'module' to PluginBuildPlugin which is fine as we just fail
                 // in case an invalid 'module' not applying this plugin is passed here
-                var moduleName = module.getExtensions().getByType(PluginPropertiesExtension.class).getName();
+                var moduleName = module.getExtensions().getByType(PluginPropertiesExtension.class).getName().get();
 
                 spec.eachFile(d -> {
                     if (CONFIG_BIN_REGEX_PATTERN.matcher(d.getRelativePath().getPathString()).matches() == false) {

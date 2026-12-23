@@ -669,4 +669,12 @@ public interface FormatReader extends Closeable {
      */
     RowPositionStrategy rowPositionStrategy();
 
+    /**
+     * Returns the highest fill ratio ({@code weightBytes / maxWeightBytes}) among any node-level
+     * metadata caches owned by this reader, or {@code 0.0} when none apply.
+     */
+    default double maxCacheFillRatio() {
+        return 0.0;
+    }
+
 }

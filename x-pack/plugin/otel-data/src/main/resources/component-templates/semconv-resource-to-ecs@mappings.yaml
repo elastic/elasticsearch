@@ -14,8 +14,6 @@ template:
             priority: 40
             time_series_dimension: true
             properties:
-              service.name:
-                type: keyword
               host.name:
                 type: keyword
                 ignore_above: 1024

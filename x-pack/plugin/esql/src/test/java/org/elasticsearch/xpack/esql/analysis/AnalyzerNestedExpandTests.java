@@ -8,7 +8,6 @@
 package org.elasticsearch.xpack.esql.analysis;
 
 import org.elasticsearch.TransportVersion;
-import org.elasticsearch.action.fieldcaps.FieldCapabilities;
 import org.elasticsearch.action.fieldcaps.FieldCapabilitiesIndexResponse;
 import org.elasticsearch.action.fieldcaps.FieldCapabilitiesResponse;
 import org.elasticsearch.action.fieldcaps.IndexFieldCapabilities;
@@ -23,6 +22,8 @@ import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.common.Failures;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
+import org.elasticsearch.xpack.esql.core.expression.UnsupportedAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
 import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
@@ -53,6 +54,7 @@ import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.nullValue;
 import static org.hamcrest.Matchers.startsWith;
 
 /**
@@ -84,6 +86,8 @@ import static org.hamcrest.Matchers.startsWith;
  *     <li>{@code ne_types}: two indices that disagree on the type of {@code v} and {@code items.v} ({@code integer} and
  *     {@code keyword}), and of {@code n} and {@code items.n} ({@code short} and {@code integer}); {@code items.small} is a
  *     {@code short} in both.</li>
+ *     <li>{@code ne_types_object}: the indices of {@code ne_types}, and a third that maps {@code items.v} as an object with a
+ *     {@code keyword} {@code label}.</li>
  * </ul>
  */
 public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
@@ -172,6 +176,25 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
         plan.forEachDown(EsRelation.class, relations::add);
         assertThat(relations, hasSize(1));
         assertThat(names(relations.getFirst().output()), everyItem(not(containsString("converted_to"))));
+    }
+
+    /** A child that conflicts across indices and that another index maps as an object keeps both its conflict and its children. */
+    public void testCastOfAConflictingChildThatAnotherIndexMapsAsAnObject() {
+        LogicalPlan plan = nestedAnalyzer().statement(
+            "FROM ne_types_object | NESTED_EXPAND items | EVAL x = TO_LONG(items.v) | KEEP x, items.v.label"
+        );
+        assertThat(names(plan.output()), equalTo(List.of("x", "items.v.label")));
+        assertThat(plan.output().get(0).dataType(), equalTo(DataType.LONG));
+        assertThat(plan.output().get(1).dataType(), equalTo(DataType.KEYWORD));
+        assertThat(names(expand(plan).expanded()), hasItem("$$items.v$converted_to$long"));
+    }
+
+    /** NESTED_ANY reads the same children of the collection as NESTED_EXPAND. */
+    public void testNestedPredicateOverAConflictingChildThatAnotherIndexMapsAsAnObject() {
+        LogicalPlan plan = nestedAnalyzer().statement(
+            "FROM ne_types_object | WHERE NESTED_ANY(items, TO_LONG(items.v) > 0 AND items.v.label == \"a\") | KEEP id"
+        );
+        assertThat(names(plan.output()), equalTo(List.of("id")));
     }
 
     public void testSameCastOfConflictingChildIsGeneratedOnce() {
@@ -284,6 +307,94 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
             "FROM ne, (FROM ne_orders) | NESTED_EXPAND items | KEEP items.sku",
             containsString("NESTED_EXPAND requires a mapped nested field, not [items]")
         );
+    }
+
+    /**
+     * A nested field beside a field of an unsupported type and of its name is an unsupported column of nulls that a query can read,
+     * whichever comes first, also after a {@code FORK}: neither holds a value, as a list of structs beside a map does.
+     */
+    public void testUnionOfANestedFieldAndAnUnsupportedFieldIsAnUnsupportedColumn() {
+        TestAnalyzer analyzer = nestedAnalyzer().addIndex(
+            "ne_range",
+            resolution("ne_range", index("ne_range", IndexMode.STANDARD, field("items", "ip_range")))
+        );
+        for (String nested : List.of("FROM ne | KEEP items", "FROM ne | FORK (WHERE true) (WHERE true) | KEEP items")) {
+            for (String query : List.of(
+                "FROM (" + nested + "), (FROM ne_range | KEEP items) | WHERE items IS NULL",
+                "FROM (FROM ne_range | KEEP items), (" + nested + ") | WHERE items IS NULL"
+            )) {
+                Attribute items = analyzer.query(query).output().getFirst();
+                assertThat(query, items.dataType(), equalTo(DataType.UNSUPPORTED));
+                assertThat(query, items.getClass(), equalTo(ReferenceAttribute.class));
+            }
+        }
+    }
+
+    /**
+     * A nested field beside a field whose types conflict across indices keeps the conflict, whichever comes first: the merged column
+     * is the field's, so it reports the indices' types and reading it asks for a cast, as without the nested field. Beside an inner
+     * union whose branches conflict, reading the column fails too.
+     */
+    public void testUnionOfANestedFieldAndAConflictingColumnKeepsTheConflict() {
+        TestAnalyzer analyzer = nestedAnalyzer().addIndex(
+            "ne_mixed",
+            resolution(
+                "ne_mixed",
+                index("ne_mixed_long", IndexMode.STANDARD, field("items", "long")),
+                index("ne_mixed_keyword", IndexMode.STANDARD, field("items", "keyword"))
+            )
+        )
+            .addIndex("ne_long", resolution("ne_long", index("ne_long", IndexMode.STANDARD, field("items", "long"))))
+            .addIndex("ne_keyword", resolution("ne_keyword", index("ne_keyword", IndexMode.STANDARD, field("items", "keyword"))));
+        String alone = "FROM ne_mixed | KEEP items";
+        Attribute conflict = analyzer.query(alone).output().getFirst();
+        for (boolean nestedFirst : new boolean[] { true, false }) {
+            String query = union(nestedFirst, "(FROM ne_mixed | KEEP items)");
+            Attribute items = analyzer.query(query).output().getFirst();
+            assertThat(query, items.getClass(), equalTo(conflict.getClass()));
+            assertThat(query, ((FieldAttribute) items).field(), equalTo(((FieldAttribute) conflict).field()));
+            assertThat(query, readError(analyzer, query), equalTo(readError(analyzer, alone)));
+
+            String innerUnion = union(nestedFirst, "(FROM (FROM ne_long | KEEP items), (FROM ne_keyword | KEEP items) | LIMIT 10)");
+            assertThat(
+                innerUnion,
+                readError(analyzer, innerUnion),
+                containsString("Column [items] has conflicting data types in subqueries")
+            );
+        }
+    }
+
+    private static String union(boolean nestedFirst, String conflicting) {
+        String nested = "(FROM ne | KEEP items)";
+        return "FROM " + (nestedFirst ? nested + ", " + conflicting : conflicting + ", " + nested) + " | KEEP items";
+    }
+
+    /** The error of reading {@code items} after {@code query}, without the positions, which differ between queries. */
+    private static String readError(TestAnalyzer analyzer, String query) {
+        return analyzer.error(query + " | WHERE items IS NULL", containsString("[items]")).replaceAll("\\d+:\\d+", "");
+    }
+
+    /**
+     * A nested field beside a value of its name is a column of conflicting types, between the value and an unsupported column, as the
+     * nested field holds no value; so no cast to the value's type is suggested. A branch without the column takes the value's type.
+     */
+    public void testUnionOfANestedFieldAndAValueConflictsAsAnUnsupportedColumn() {
+        TestAnalyzer analyzer = nestedAnalyzer().addIndex(
+            "ne_long",
+            resolution("ne_long", index("ne_long", IndexMode.STANDARD, field("items", "long")))
+        );
+        for (String query : List.of(
+            "FROM ne, (FROM ne_long | KEEP items) | KEEP items",
+            "FROM (FROM ne_long | KEEP items), (FROM ne | KEEP items) | KEEP items",
+            "FROM ne, (FROM ne_long | KEEP items), (FROM ne_orders | KEEP id) | KEEP items"
+        )) {
+            Attribute items = analyzer.query(query).output().getFirst();
+            assertThat(query, items, instanceOf(UnsupportedAttribute.class));
+            List<String> originalTypes = ((UnsupportedAttribute) items).originalTypes();
+            assertThat(query, originalTypes, hasItems("unsupported", "long"));
+            assertThat(query, originalTypes, not(hasItem("nested")));
+            assertThat(query, DataType.suggestedCastOfTypeNames(originalTypes), nullValue());
+        }
     }
 
     public void testMatchOnKeywordExpandedChildIsAccepted() {
@@ -597,6 +708,14 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
         }
     }
 
+    public void testRuntimeFieldInOneIndexAndChildInAnotherIsUnsupportedThroughARenamedCollection() {
+        for (String index : List.of("ne_rt_mix", "ne_rt_types")) {
+            LogicalPlan plan = nestedAnalyzer().query("FROM " + index + " | RENAME items AS o | NESTED_EXPAND o | KEEP id, o.calc");
+            assertThat(index, names(plan.output()), contains("id", "o.calc"));
+            assertThat(index, types(plan.output()), contains(DataType.KEYWORD, DataType.UNSUPPORTED));
+        }
+    }
+
     public void testRuntimeFieldInOneIndexAndChildInAnotherIsAnErrorWhenUsed() {
         for (String query : List.of(
             "FROM ne_rt_mix | NESTED_EXPAND items | WHERE items.calc > 1 | KEEP id",
@@ -629,16 +748,10 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
         assertThat(types(plan.output()).getLast(), equalTo(DataType.LONG));
     }
 
-    public void testNodeThatDoesNotReportRuntimeFieldsStillExpands() {
-        TransportVersion beforeRuntimeFields = TransportVersionUtils.getPreviousVersion(FieldCapabilities.FIELD_CAPS_RUNTIME_FIELD);
-        assumeTrue("the nested expansion is older than runtime fields in field caps", beforeRuntimeFields.supports(NestedExpand.VERSION));
-        NestedExpand expand = expand(nestedAnalyzer().minimumTransportVersion(beforeRuntimeFields).query("FROM ne | NESTED_EXPAND items"));
-        assertThat(expand.bound(), is(true));
-    }
-
-    public void testOlderNode() {
-        nestedAnalyzer().minimumTransportVersion(TransportVersionUtils.randomVersionNotSupporting(NestedExpand.VERSION))
-            .error("FROM ne | NESTED_EXPAND items", equalTo("1:25: NESTED_EXPAND requires all nodes to support nested expansion"));
+    public void testNodeWithoutTheNestedTypeIsRejected() {
+        nestedAnalyzer().minimumTransportVersion(
+            TransportVersionUtils.randomVersionNotSupporting(DataType.DataTypesTransportVersions.ESQL_NESTED_DATA_TYPE)
+        ).error("FROM ne | NESTED_EXPAND items", equalTo("1:25: NESTED_EXPAND requires all nodes to support the nested type"));
     }
 
     public void testBeforeTimeSeriesStats() {
@@ -651,7 +764,7 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
     }
 
     private TestAnalyzer nestedAnalyzer() {
-        return nestedAnalyzer(minimumVersionAtLeast(NestedExpand.VERSION));
+        return nestedAnalyzer(minimumVersionAtLeast(DataType.DataTypesTransportVersions.ESQL_NESTED_DATA_TYPE));
     }
 
     /** An analyzer over the indices this class describes. */
@@ -659,6 +772,21 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
         return EsqlTestUtils.analyzer()
             .addIndex("ne", resolution("ne", nestedIndex()))
             .addIndex("ne_orders", resolution("ne_orders", index("ne_orders", IndexMode.STANDARD, field("id", "keyword"))))
+            .addIndex(
+                "ne_attrs",
+                resolution(
+                    "ne_attrs",
+                    index(
+                        "ne_attrs",
+                        IndexMode.STANDARD,
+                        field("id", "keyword"),
+                        field("items", "nested"),
+                        field("items.attrs", "object"),
+                        field("items.attrs.score", "long"),
+                        field("items.attrs.label", "keyword")
+                    )
+                )
+            )
             .addIndex(
                 "ne_conflict",
                 resolution(
@@ -696,6 +824,22 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
             .addIndex(
                 "ne_types",
                 resolution("ne_types", typesIndex("ne_types_a", "integer", "short"), typesIndex("ne_types_b", "keyword", "integer"))
+            )
+            .addIndex(
+                "ne_types_object",
+                resolution(
+                    "ne_types_object",
+                    typesIndex("ne_types_a", "integer", "short"),
+                    typesIndex("ne_types_b", "keyword", "integer"),
+                    index(
+                        "ne_types_c",
+                        IndexMode.STANDARD,
+                        field("id", "keyword"),
+                        field("items", "nested"),
+                        field("items.v", "object"),
+                        field("items.v.label", "keyword")
+                    )
+                )
             )
             .addIndex(
                 "ne_rt",

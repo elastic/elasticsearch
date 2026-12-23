@@ -39,6 +39,7 @@ import static org.elasticsearch.xpack.security.support.SecurityIndexManager.SECU
 import static org.elasticsearch.xpack.security.support.SecuritySystemIndices.SecurityMainIndexMappingVersion.ADD_ESQL_GLOBAL_DATASOURCE_PRIVILEGE;
 import static org.elasticsearch.xpack.security.support.SecuritySystemIndices.SecurityMainIndexMappingVersion.ADD_MANAGE_ROLES_PRIVILEGE;
 import static org.elasticsearch.xpack.security.support.SecuritySystemIndices.SecurityMainIndexMappingVersion.ADD_SERVICE_ACCOUNT_ATTRIBUTION_FIELDS;
+import static org.elasticsearch.xpack.security.support.SecuritySystemIndices.SecurityMainIndexMappingVersion.ADD_SERVICE_ACCOUNT_COLOR_FIELD;
 import static org.elasticsearch.xpack.security.support.SecuritySystemIndices.SecurityMainIndexMappingVersion.ADD_SERVICE_ACCOUNT_INITIALS_FIELD;
 
 /**
@@ -643,6 +644,13 @@ public class SecuritySystemIndices {
                         builder.endObject();
                     }
 
+                    if (mappingVersion.onOrAfter(ADD_SERVICE_ACCOUNT_COLOR_FIELD)) {
+                        // The color of a user-managed service account, as the caller wrote it.
+                        builder.startObject("color");
+                        builder.field("type", "keyword");
+                        builder.endObject();
+                    }
+
                     builder.startObject("rules");
                     builder.field("type", "object");
                     builder.field("dynamic", false);
@@ -1226,6 +1234,11 @@ public class SecuritySystemIndices {
          * top-level {@code full_name} field that native users store theirs in.
          */
         ADD_SERVICE_ACCOUNT_INITIALS_FIELD(7),
+
+        /**
+         * Mapping for the {@code color} of a user-managed service account.
+         */
+        ADD_SERVICE_ACCOUNT_COLOR_FIELD(8),
 
         ;
 

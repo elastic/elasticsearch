@@ -406,13 +406,14 @@ public class ColumnarKeywordCodecTests extends ESSingleNodeTestCase {
             } else {
                 settings.put("index.sort.field", "kw").put("index.sort.order", descending ? "desc" : "asc");
             }
-            indicesAdmin().prepareCreate(index).setSettings(settings).setMapping("""
+            // An indexed field gets neither filters nor the bounds of its chunks, which is what this test leaves out.
+            indicesAdmin().prepareCreate(index).setSettings(settings).setMapping(Strings.format("""
                 {
                   "properties": {
                     "@timestamp": { "type": "date" },
-                    "kw": { "type": "keyword", "index": false, "doc_values": { "multi_value": false } }
+                    "kw": { "type": "keyword", "index": %s, "doc_values": { "multi_value": false } }
                   }
-                }""").get();
+                }""", secondary)).get();
 
             final List<Integer> order = new ArrayList<>();
             for (int i = 0; i < numDocs; i++) {
@@ -472,7 +473,8 @@ public class ColumnarKeywordCodecTests extends ESSingleNodeTestCase {
         for (IndexVersion created : List.of(
             IndexVersions.COLUMNAR_CODEC_NO_FEATURE_FLAG,
             IndexVersions.COLUMNAR_PLAIN_SKIP_INDEX,
-            IndexVersions.COLUMNAR_VALUES_LENGTH
+            IndexVersions.COLUMNAR_VALUES_LENGTH,
+            IndexVersions.COLUMNAR_PLAIN_CHUNK_RANGE_SKIP
         )) {
             final String index = INDEX + "-created-" + created.id();
             final Settings.Builder settings = Settings.builder()
@@ -504,14 +506,18 @@ public class ColumnarKeywordCodecTests extends ESSingleNodeTestCase {
             formatVersions.put(created, columnarFormatVersion(index));
         }
         final String both = INDEX + "-created-*";
-        assertHitCount(client().prepareSearch(both).setSize(0), 3L * values.size());
+        assertHitCount(client().prepareSearch(both).setSize(0).setTrackTotalHits(true), (long) formatVersions.size() * values.size());
         assertHitCount(
             client().prepareSearch(both).setQuery(QueryBuilders.termQuery("kw", values.get(Integer.toString(between(0, 2999))))),
-            3
+            formatVersions.size()
         );
         assertEquals(FormatVersion.BASELINE.version(), (int) formatVersions.get(IndexVersions.COLUMNAR_CODEC_NO_FEATURE_FLAG));
         assertEquals(FormatVersion.VERSION_SKIP_INDEX_PLAIN.version(), (int) formatVersions.get(IndexVersions.COLUMNAR_PLAIN_SKIP_INDEX));
         assertEquals(FormatVersion.VERSION_VALUES_LENGTH.version(), (int) formatVersions.get(IndexVersions.COLUMNAR_VALUES_LENGTH));
+        assertEquals(
+            FormatVersion.VERSION_PLAIN_CHUNK_RANGES.version(),
+            (int) formatVersions.get(IndexVersions.COLUMNAR_PLAIN_CHUNK_RANGE_SKIP)
+        );
         assertThat(
             "only the newer index writes the bounds of its primary sort: " + bytes,
             bytes.get(IndexVersions.COLUMNAR_PLAIN_SKIP_INDEX),
@@ -564,6 +570,76 @@ public class ColumnarKeywordCodecTests extends ESSingleNodeTestCase {
             bytes.put(filtered, skipIndexBytes(index));
         }
         assertThat("filters sit in the skip index: " + bytes, bytes.get(true), greaterThan(bytes.get(false) + 10_000));
+    }
+
+    /**
+     * A keyword field without an index that sorts after the primary field is written with the bounds of its chunks as well as
+     * the filters, from the version that has them. Queries answer the same either way, and the skip index holds the bounds.
+     */
+    public void testASecondarySortFieldWithoutAnIndexWritesBoundsAndKeepsQueriesExact() throws IOException {
+        assumeTrue("behind a feature flag", PerFieldFormatSupplier.COLUMNAR_MEMBERSHIP_FILTER_FEATURE_FLAG.isEnabled());
+        final List<String> values = new ArrayList<>();
+        for (int doc = 0; doc < 40_000; doc++) {
+            values.add("k-" + Long.toHexString(randomLong()) + "-" + doc);
+        }
+        final Map<Boolean, Long> bytes = new LinkedHashMap<>();
+        for (boolean bounded : new boolean[] { false, true }) {
+            final String index = INDEX + "-bounded-" + bounded;
+            final IndexVersion created = bounded
+                ? IndexVersionUtils.randomVersionBetween(IndexVersions.COLUMNAR_PLAIN_CHUNK_RANGE_SKIP, IndexVersion.current())
+                : IndexVersionUtils.randomVersionBetween(
+                    IndexVersions.COLUMNAR_MEMBERSHIP_FILTER,
+                    IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_PLAIN_CHUNK_RANGE_SKIP)
+                );
+            final Settings.Builder settings = Settings.builder()
+                .put(columnarSettings(IndexMode.COLUMNAR, true))
+                .put(IndexMetadata.SETTING_VERSION_CREATED, created)
+                .putList("index.sort.field", "group", "kw")
+                .putList("index.sort.order", "asc", "asc");
+            indicesAdmin().prepareCreate(index).setSettings(settings.put("index.compound_format", false)).setMapping("""
+                {
+                  "properties": {
+                    "group": { "type": "keyword", "index": false, "doc_values": { "multi_value": false } },
+                    "kw": { "type": "keyword", "index": false, "doc_values": { "multi_value": false } }
+                  }
+                }""").get();
+            for (int from = 0; from < values.size(); from += 10_000) {
+                final BulkRequestBuilder bulk = client().prepareBulk();
+                for (int doc = from; doc < from + 10_000; doc++) {
+                    bulk.add(prepareIndex(index).setId(Integer.toString(doc)).setSource("group", "g" + doc % 4, "kw", values.get(doc)));
+                }
+                final var response = bulk.get();
+                assertFalse(response.buildFailureMessage(), response.hasFailures());
+                indicesAdmin().prepareRefresh(index).get();
+            }
+            indicesAdmin().prepareForceMerge(index).setMaxNumSegments(1).get();
+            indicesAdmin().prepareRefresh(index).get();
+            assertKeywordFieldUsesColumnarFormat(index);
+            for (int i = 0; i < 5; i++) {
+                final String value = randomFrom(values);
+                assertHitCount(client().prepareSearch(index).setQuery(QueryBuilders.termQuery("kw", value)), 1);
+                assertHitCount(
+                    client().prepareSearch(index).setQuery(QueryBuilders.prefixQuery("kw", value.substring(0, 6))),
+                    countWithPrefix(values, value.substring(0, 6))
+                );
+            }
+            final String low = values.get(between(0, values.size() - 1));
+            final String high = values.get(between(0, values.size() - 1));
+            final String from = low.compareTo(high) <= 0 ? low : high;
+            final String to = low.compareTo(high) <= 0 ? high : low;
+            final long inRange = values.stream().filter(v -> v.compareTo(from) >= 0 && v.compareTo(to) <= 0).count();
+            assertHitCount(
+                client().prepareSearch(index).setQuery(QueryBuilders.rangeQuery("kw").gte(from).lte(to)).setSize(0).setTrackTotalHits(true),
+                inRange
+            );
+            assertHitCount(client().prepareSearch(index).setQuery(QueryBuilders.termQuery("kw", "k-absent")), 0);
+            bytes.put(bounded, skipIndexBytes(index));
+        }
+        assertThat("the bounds sit in the skip index beside the filters: " + bytes, bytes.get(true), greaterThan(bytes.get(false)));
+    }
+
+    private static long countWithPrefix(List<String> values, String prefix) {
+        return values.stream().filter(v -> v.startsWith(prefix)).count();
     }
 
     /** An ip field without points is a ColumNAR string column, so it gets the same filters and its term queries skip chunks. */

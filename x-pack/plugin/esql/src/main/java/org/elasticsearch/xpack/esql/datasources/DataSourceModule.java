@@ -7,15 +7,20 @@
 
 package org.elasticsearch.xpack.esql.datasources;
 
+import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.env.Environment;
+import org.elasticsearch.env.NodeEnvironment;
+import org.elasticsearch.logging.LogManager;
+import org.elasticsearch.logging.Logger;
 import org.elasticsearch.telemetry.metric.MeterRegistry;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.watcher.ResourceWatcherService;
+import org.elasticsearch.xpack.esql.datasources.cache.DiskSlabByteCache;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalByteCache;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalSourceCacheSettings;
 import org.elasticsearch.xpack.esql.datasources.spi.AdmissionTracker;
@@ -42,6 +47,8 @@ import org.elasticsearch.xpack.esql.datasources.spi.TableCatalogFactory;
 
 import java.io.Closeable;
 import java.io.IOException;
+import java.nio.file.FileStore;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -65,6 +72,8 @@ import java.util.function.Consumer;
  */
 public final class DataSourceModule implements Closeable {
 
+    private static final Logger logger = LogManager.getLogger(DataSourceModule.class);
+
     private final StorageProviderRegistry storageProviderRegistry;
     private final FormatReaderRegistry formatReaderRegistry;
     private final Map<String, ExternalSourceFactory> sourceFactories;
@@ -86,6 +95,8 @@ public final class DataSourceModule implements Closeable {
     private final NodeByteBudget nodeByteBudget;
     @Nullable
     private final DatasetListingService listingService;
+    @Nullable
+    private final DiskSlabByteCache diskByteCache;
 
     public DataSourceModule(
         List<DataSourcePlugin> dataSourcePlugins,
@@ -281,6 +292,179 @@ public final class DataSourceModule implements Closeable {
         @Nullable DatasetListingService listingService,
         BooleanSupplier externalSourceCacheEnabled
     ) {
+        this(
+            dataSourcePlugins,
+            capabilities,
+            settings,
+            blockFactory,
+            executor,
+            credentials,
+            managedIdentityEnabled,
+            federatedIdentityEnabled,
+            threadPool,
+            environment,
+            resourceWatcherService,
+            meterRegistry,
+            localFileAccess,
+            splitDiscoveryExecutor,
+            listingService,
+            externalSourceCacheEnabled,
+            (NodeEnvironment) null
+        );
+    }
+
+    public DataSourceModule(
+        List<DataSourcePlugin> dataSourcePlugins,
+        DataSourceCapabilities capabilities,
+        Settings settings,
+        BlockFactory blockFactory,
+        ExecutorService executor,
+        DataSourceCredentials credentials,
+        BooleanSupplier managedIdentityEnabled,
+        BooleanSupplier federatedIdentityEnabled,
+        @Nullable ThreadPool threadPool,
+        @Nullable Environment environment,
+        @Nullable ResourceWatcherService resourceWatcherService,
+        @Nullable MeterRegistry meterRegistry,
+        LocalFileAccess localFileAccess,
+        @Nullable ExecutorService splitDiscoveryExecutor,
+        @Nullable DatasetListingService listingService,
+        BooleanSupplier externalSourceCacheEnabled,
+        @Nullable NodeEnvironment nodeEnvironment
+    ) {
+        this(
+            dataSourcePlugins,
+            capabilities,
+            settings,
+            blockFactory,
+            executor,
+            credentials,
+            managedIdentityEnabled,
+            federatedIdentityEnabled,
+            threadPool,
+            environment,
+            resourceWatcherService,
+            meterRegistry,
+            localFileAccess,
+            splitDiscoveryExecutor,
+            listingService,
+            externalSourceCacheEnabled,
+            nodeEnvironment,
+            null
+        );
+    }
+
+    public DataSourceModule(
+        List<DataSourcePlugin> dataSourcePlugins,
+        DataSourceCapabilities capabilities,
+        Settings settings,
+        BlockFactory blockFactory,
+        ExecutorService executor,
+        DataSourceCredentials credentials,
+        BooleanSupplier managedIdentityEnabled,
+        BooleanSupplier federatedIdentityEnabled,
+        @Nullable ThreadPool threadPool,
+        @Nullable Environment environment,
+        @Nullable ResourceWatcherService resourceWatcherService,
+        @Nullable MeterRegistry meterRegistry,
+        LocalFileAccess localFileAccess,
+        @Nullable ExecutorService splitDiscoveryExecutor,
+        @Nullable DatasetListingService listingService,
+        BooleanSupplier externalSourceCacheEnabled,
+        @Nullable NodeEnvironment nodeEnvironment,
+        @Nullable ClusterSettings clusterSettings
+    ) {
+        this(
+            dataSourcePlugins,
+            capabilities,
+            settings,
+            blockFactory,
+            executor,
+            credentials,
+            managedIdentityEnabled,
+            federatedIdentityEnabled,
+            threadPool,
+            environment,
+            resourceWatcherService,
+            meterRegistry,
+            localFileAccess,
+            splitDiscoveryExecutor,
+            listingService,
+            externalSourceCacheEnabled,
+            nodeEnvironment != null && nodeEnvironment.hasNodeFile() && nodeEnvironment.dataPaths().length > 0
+                ? nodeEnvironment.dataPaths()[0].path.resolve(DiskSlabByteCache.DIR_NAME)
+                : null,
+            nodeEnvironment != null && nodeEnvironment.hasNodeFile() && nodeEnvironment.dataPaths().length > 0
+                ? nodeEnvironment.dataPaths()[0].fileStore
+                : null,
+            clusterSettings
+        );
+    }
+
+    DataSourceModule(
+        List<DataSourcePlugin> dataSourcePlugins,
+        DataSourceCapabilities capabilities,
+        Settings settings,
+        BlockFactory blockFactory,
+        ExecutorService executor,
+        DataSourceCredentials credentials,
+        BooleanSupplier managedIdentityEnabled,
+        BooleanSupplier federatedIdentityEnabled,
+        @Nullable ThreadPool threadPool,
+        @Nullable Environment environment,
+        @Nullable ResourceWatcherService resourceWatcherService,
+        @Nullable MeterRegistry meterRegistry,
+        LocalFileAccess localFileAccess,
+        @Nullable ExecutorService splitDiscoveryExecutor,
+        @Nullable DatasetListingService listingService,
+        BooleanSupplier externalSourceCacheEnabled,
+        @Nullable Path diskCacheDir,
+        @Nullable FileStore diskCacheFileStore
+    ) {
+        this(
+            dataSourcePlugins,
+            capabilities,
+            settings,
+            blockFactory,
+            executor,
+            credentials,
+            managedIdentityEnabled,
+            federatedIdentityEnabled,
+            threadPool,
+            environment,
+            resourceWatcherService,
+            meterRegistry,
+            localFileAccess,
+            splitDiscoveryExecutor,
+            listingService,
+            externalSourceCacheEnabled,
+            diskCacheDir,
+            diskCacheFileStore,
+            null
+        );
+    }
+
+    DataSourceModule(
+        List<DataSourcePlugin> dataSourcePlugins,
+        DataSourceCapabilities capabilities,
+        Settings settings,
+        BlockFactory blockFactory,
+        ExecutorService executor,
+        DataSourceCredentials credentials,
+        BooleanSupplier managedIdentityEnabled,
+        BooleanSupplier federatedIdentityEnabled,
+        @Nullable ThreadPool threadPool,
+        @Nullable Environment environment,
+        @Nullable ResourceWatcherService resourceWatcherService,
+        @Nullable MeterRegistry meterRegistry,
+        LocalFileAccess localFileAccess,
+        @Nullable ExecutorService splitDiscoveryExecutor,
+        @Nullable DatasetListingService listingService,
+        BooleanSupplier externalSourceCacheEnabled,
+        @Nullable Path diskCacheDir,
+        @Nullable FileStore diskCacheFileStore,
+        @Nullable ClusterSettings clusterSettings
+    ) {
         this.capabilities = capabilities;
         this.credentials = credentials;
         // Always create a live accumulator so phone-home counters work even when APM is disabled.
@@ -301,6 +485,42 @@ public final class DataSourceModule implements Closeable {
             admissionTracker = watchdog;
         }
         this.admissionWatchdog = watchdog;
+
+        Settings effectiveSettings = settings != null ? settings : Settings.EMPTY;
+        boolean diskCacheEnabled = ExternalSourceCacheSettings.DISK_CACHE_ENABLED.get(effectiveSettings);
+        long diskCacheMaxSize = ExternalSourceCacheSettings.DISK_CACHE_MAX_SIZE.get(effectiveSettings).getBytes();
+        boolean diskCacheRangeReads = ExternalSourceCacheSettings.DISK_CACHE_RANGE_READS_ENABLED.get(effectiveSettings);
+        DiskSlabByteCache.DataAdmission diskCacheAdmission = DiskSlabByteCache.DataAdmission.parse(
+            ExternalSourceCacheSettings.DISK_CACHE_DATA_ADMISSION.get(effectiveSettings)
+        );
+        DiskSlabByteCache createdDiskCache = null;
+        if (diskCacheEnabled && diskCacheMaxSize > 0 && diskCacheDir != null) {
+            try {
+                createdDiskCache = DiskSlabByteCache.openFromDataPath(
+                    diskCacheDir,
+                    diskCacheFileStore,
+                    diskCacheMaxSize,
+                    diskCacheRangeReads,
+                    diskCacheAdmission,
+                    effectiveSettings,
+                    clusterSettings
+                );
+                if (createdDiskCache != null) {
+                    logger.info(
+                        "ES|QL disk byte cache enabled at [{}] (max_size=[{}], effective_max=[{}], range_reads=[{}], admission=[{}])",
+                        diskCacheDir,
+                        diskCacheMaxSize,
+                        createdDiskCache.maxWeightBytes(),
+                        diskCacheRangeReads,
+                        diskCacheAdmission
+                    );
+                }
+            } catch (IOException e) {
+                logger.warn(() -> "failed to initialize ES|QL disk byte cache at [" + diskCacheDir + "]; continuing without disk cache", e);
+            }
+        }
+        this.diskByteCache = createdDiskCache;
+
         this.storageProviderRegistry = new StorageProviderRegistry(
             settings,
             credentials,
@@ -308,15 +528,20 @@ public final class DataSourceModule implements Closeable {
             retryScheduler,
             effectiveLocalFileAccess,
             admissionTracker,
-            threadPool != null ? threadPool.getThreadContext() : null
+            threadPool != null ? threadPool.getThreadContext() : null,
+            this.diskByteCache,
+            diskCacheRangeReads
         );
 
         this.codecRegistry = new DecompressionCodecRegistry();
         List<Closeable> closeables = new ArrayList<>();
+        if (this.diskByteCache != null) {
+            closeables.add(this.diskByteCache);
+        }
         FormatReaderRegistry formatReaders = null;
         try {
-            ExternalByteCache discoveredExternalByteCache = null;
-            String externalByteCacheOwner = null;
+            ExternalByteCache discoveredExternalByteCache = this.diskByteCache;
+            String externalByteCacheOwner = this.diskByteCache != null ? DiskSlabByteCache.class.getName() : null;
             for (DataSourcePlugin plugin : dataSourcePlugins) {
                 for (DecompressionCodec codec : plugin.decompressionCodecs(settings, executor)) {
                     this.codecRegistry.register(codec);
@@ -647,6 +872,12 @@ public final class DataSourceModule implements Closeable {
     /** Shared I/O byte tickets for this node. */
     public NodeByteBudget nodeByteBudget() {
         return nodeByteBudget;
+    }
+
+    /** Node-local SSD byte cache when enabled, or {@code null} otherwise. */
+    @Nullable
+    public DiskSlabByteCache diskByteCache() {
+        return diskByteCache;
     }
 
     /** Shared listing service when wired at module creation, or {@code null} in minimal test setups. */

@@ -35,6 +35,9 @@ import java.util.List;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
+import static org.hamcrest.Matchers.lessThan;
 
 public class NestedContainerOperatorTests extends NestedIndexOperatorTestCase {
     private static final String PATH = "items";
@@ -47,15 +50,23 @@ public class NestedContainerOperatorTests extends NestedIndexOperatorTestCase {
     }
 
     private NestedChildren.Factory children() {
+        return children(NAMES, TYPES, PlannerSettings.DEFAULTS);
+    }
+
+    private NestedChildren.Factory children(List<String> names, List<DataType> types, PlannerSettings settings) {
         return NestedChildren.factory(
             shards(),
             PATH,
-            NAMES,
-            TYPES,
-            Collections.nCopies(2, (UnionTypeEsField) null),
-            PlannerSettings.DEFAULTS,
+            names,
+            types,
+            Collections.nCopies(names.size(), (UnionTypeEsField) null),
+            settings,
             EsqlTestUtils.TEST_CFG
         );
+    }
+
+    private Operator.OperatorFactory withLimits(int maxBytes, long outputPageBytes) {
+        return new NestedContainerPackOperator.Factory(0, PATH, children(), NAMES, TYPES, maxBytes, outputPageBytes);
     }
 
     @Override
@@ -78,10 +89,116 @@ public class NestedContainerOperatorTests extends NestedIndexOperatorTestCase {
     }
 
     public void testEachParentHoldsItsChildrenWithTheirNamesAndTypes() throws IOException {
+        assertEachParentHoldsItsChildren(simple());
+    }
+
+    public void testChildrenTheReaderGivesInManyPagesArePackedTogether() throws IOException {
+        PlannerSettings oneChildPerReadPage = PlannerSettings.DEFAULTS.valuesLoadingJumboSize(ByteSizeValue.ofBytes(1));
+        assertEachParentHoldsItsChildren(
+            new NestedContainerPackOperator.Factory(0, PATH, children(NAMES, TYPES, oneChildPerReadPage), NAMES, TYPES)
+        );
+    }
+
+    public void testOutputPagesOfBoundedBytesHoldEveryParent() throws IOException {
+        assertEachParentHoldsItsChildren(withLimits(CollectionContainerCodec.MAX_ENCODED_BYTES, between(1, 2_000)));
+    }
+
+    public void testAnOutputPageEndsOnceItsContainersReachTheTarget() {
         var context = driverContext();
-        List<Page> packed = new TestDriverRunner().builder(context)
-            .input(List.of(parents(context.blockFactory(), 0, PARENTS)))
-            .run(simple().get(context));
+        long outputPageBytes = between(1, 2_000);
+        List<Page> packed = pack(context, withLimits(CollectionContainerCodec.MAX_ENCODED_BYTES, outputPageBytes), 0, PARENTS);
+        assertThat(packed.size(), greaterThan(1));
+        int rows = 0;
+        for (int i = 0; i < packed.size(); i++) {
+            Page page = packed.get(i);
+            BytesRefBlock containers = page.getBlock(1);
+            long beforeTheLast = 0;
+            for (int p = 0; p < page.getPositionCount() - 1; p++) {
+                beforeTheLast += containerBytes(containers, p);
+            }
+            assertThat(beforeTheLast, lessThan(outputPageBytes));
+            if (i < packed.size() - 1) {
+                assertThat(beforeTheLast + containerBytes(containers, page.getPositionCount() - 1), greaterThanOrEqualTo(outputPageBytes));
+            }
+            rows += page.getPositionCount();
+        }
+        assertThat(rows, equalTo(PARENTS));
+        packed.forEach(Page::releaseBlocks);
+        assertThat(context.breaker().getUsed(), equalTo(0L));
+    }
+
+    public void testClosingBetweenOutputPagesReleasesEverything() {
+        var context = driverContext();
+        try (Operator operator = withLimits(CollectionContainerCodec.MAX_ENCODED_BYTES, 1).get(context)) {
+            operator.addInput(parents(context.blockFactory(), 0, 200));
+            operator.getOutput().releaseBlocks();
+            operator.getOutput().releaseBlocks();
+            assertThat(operator.needsInput(), equalTo(false));
+        }
+        assertThat(context.breaker().getUsed(), equalTo(0L));
+    }
+
+    /** The limit is on the encoding: the memory of the blocks the children are copied to, which is more, doesn't count. */
+    public void testAParentThatTakesExactlyTheLimitIsPacked() {
+        var context = driverContext();
+        List<Page> packed = pack(context, simple(), 3, 1);
+        int length = containerBytes(packed.getFirst().getBlock(1), 0);
+        packed.forEach(Page::releaseBlocks);
+
+        List<Page> atTheLimit = pack(context, withLimits(length, Operator.TARGET_PAGE_SIZE), 3, 1);
+        assertThat(containerBytes(atTheLimit.getFirst().getBlock(1), 0), equalTo(length));
+        atTheLimit.forEach(Page::releaseBlocks);
+
+        Page input = parents(context.blockFactory(), 3, 1);
+        try (Operator operator = withLimits(length - 1, Operator.TARGET_PAGE_SIZE).get(context)) {
+            operator.addInput(input);
+            IllegalArgumentException e = expectThrows(IllegalArgumentException.class, operator::getOutput);
+            assertThat(e.getMessage(), containsString("take [" + length + "] bytes, more than [" + (length - 1) + "] bytes"));
+        }
+        assertThat(context.breaker().getUsed(), equalTo(0L));
+    }
+
+    /** A child whose fields are all null is an object, so its parent differs from one without children. */
+    public void testAChildWithoutValuesIsStillAnObject() throws IOException {
+        var context = driverContext();
+        List<String> names = List.of("score");
+        List<DataType> types = List.of(DataType.LONG);
+        var factory = new NestedContainerPackOperator.Factory(0, PATH, children(names, types, PlannerSettings.DEFAULTS), names, types);
+        int parent = 9;
+        assertThat(parent % 4, equalTo(1));
+        assertNull(score(parent, 0));
+        // Alone, and in a page with a parent without children
+        for (int start : new int[] { parent, parent - 1 }) {
+            List<Page> packed = pack(context, factory, start, parent - start + 1);
+            BytesRefBlock containers = packed.getFirst().getBlock(1);
+            int position = parent - start;
+            BytesRef container = containers.getBytesRef(containers.getFirstValueIndex(position), new BytesRef());
+            assertThat(containers.isNull(position), equalTo(false));
+            try (CollectionContainer children = CollectionContainerCodec.decode(context.blockFactory(), container)) {
+                assertThat(children.page().getPositionCount(), equalTo(1));
+                assertTrue(children.page().getBlock(0).isNull(0));
+            }
+            if (position > 0) {
+                assertTrue(containers.isNull(0));
+            }
+            packed.forEach(Page::releaseBlocks);
+        }
+        assertThat(context.breaker().getUsed(), equalTo(0L));
+    }
+
+    private List<Page> pack(DriverContext context, Operator.OperatorFactory factory, int start, int count) {
+        return new TestDriverRunner().builder(context)
+            .input(List.of(parents(context.blockFactory(), start, count)))
+            .run(factory.get(context));
+    }
+
+    private static int containerBytes(BytesRefBlock containers, int position) {
+        return containers.isNull(position) ? 0 : containers.getBytesRef(containers.getFirstValueIndex(position), new BytesRef()).length;
+    }
+
+    private void assertEachParentHoldsItsChildren(Operator.OperatorFactory factory) throws IOException {
+        var context = driverContext();
+        List<Page> packed = pack(context, factory, 0, PARENTS);
         List<List<Object>> actual = new ArrayList<>();
         for (Page page : packed) {
             BytesRefBlock containers = page.getBlock(1);
@@ -152,7 +269,7 @@ public class NestedContainerOperatorTests extends NestedIndexOperatorTestCase {
     public void testPackingAContainerOverTheLimitFailsWithoutLeaking() {
         var context = driverContext();
         Page input = parents(context.blockFactory(), 0, 200);
-        try (Operator operator = new NestedContainerPackOperator.Factory(0, PATH, children(), NAMES, TYPES, 1).get(context)) {
+        try (Operator operator = withLimits(1, Operator.TARGET_PAGE_SIZE).get(context)) {
             operator.addInput(input);
             IllegalArgumentException e = expectThrows(IllegalArgumentException.class, operator::getOutput);
             assertThat(e.getMessage(), containsString("the objects of nested field [items] in one document"));
@@ -164,10 +281,10 @@ public class NestedContainerOperatorTests extends NestedIndexOperatorTestCase {
     public void testPackingStopsBeforeEncodingAParentOverTheLimit() {
         var context = driverContext();
         Page input = parents(context.blockFactory(), 3, 1);
-        try (Operator operator = new NestedContainerPackOperator.Factory(0, PATH, children(), NAMES, TYPES, 1).get(context)) {
+        try (Operator operator = withLimits(1, Operator.TARGET_PAGE_SIZE).get(context)) {
             operator.addInput(input);
             IllegalArgumentException e = expectThrows(IllegalArgumentException.class, operator::getOutput);
-            assertThat(e.getMessage(), containsString("the objects of nested field [items] in one document use about"));
+            assertThat(e.getMessage(), containsString("the objects of nested field [items] in one document hold at least"));
             assertThat(ExceptionsHelper.status(e), equalTo(RestStatus.BAD_REQUEST));
         }
         assertThat(context.breaker().getUsed(), equalTo(0L));

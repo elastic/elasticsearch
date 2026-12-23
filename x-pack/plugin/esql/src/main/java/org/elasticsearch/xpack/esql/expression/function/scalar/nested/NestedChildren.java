@@ -399,9 +399,14 @@ public final class NestedChildren implements Releasable {
      * {@code positions[offset + i]}. {@code fields} holds a block of {@code count} rows for each child field and is owned
      * by the caller, as is {@code childDocs}, a block of the document each row reads (its child, or its parent when it has no
      * children) that is only there when the expansion was asked for it. {@code positions} is only valid until the next call to
-     * {@link Expansion#next}.
+     * {@link Expansion#next}, as is {@code children}, which {@link #isChild} reads.
      */
-    record Rows(int[] positions, int offset, int count, Block[] fields, @Nullable Block childDocs) {}
+    record Rows(int[] positions, int[] children, int offset, int count, Block[] fields, @Nullable Block childDocs) {
+        /** Whether row {@code row} of the page is a child, and not the row of nulls of a parent without children. */
+        boolean isChild(int row) {
+            return children[offset + row] >= 0;
+        }
+    }
 
     /**
      * Expands the parents of {@code parents} into at most {@code maxRows} rows per call, one row per child in parent order,
@@ -579,7 +584,7 @@ public final class NestedChildren implements Releasable {
                     Releasables.closeExpectNoException(fields);
                 }
             }
-            return new Rows(rowParents, start, end - start, fields, docs);
+            return new Rows(rowParents, rowChildren, start, end - start, fields, docs);
         }
 
         /** The document each row of {@code start} to {@code end} reads: its child, or the parent when it has none. */

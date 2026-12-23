@@ -30,6 +30,7 @@ import java.util.List;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 
 public class CollectionContainerCodecTests extends ComputeTestCase {
     public void testRoundTripKeepsTypesValuesAndMultivalues() throws IOException {
@@ -112,6 +113,77 @@ public class CollectionContainerCodecTests extends ComputeTestCase {
         );
         assertThat(e.getMessage(), containsString("names [1] fields of [2] types for [2] blocks"));
         assertThat(factory.breaker().getUsed(), equalTo(0L));
+    }
+
+    public void testATruncatedValueIsRejectedAndReleasesThePage() {
+        BlockFactory factory = blockFactory();
+        byte[] golden = HexFormat.of().parseHex(GOLDEN_FORMAT + GOLDEN_SCHEMA + GOLDEN_PAGE);
+        for (int length = 0; length < golden.length; length++) {
+            BytesRef truncated = new BytesRef(golden, 0, length);
+            expectThrows(IOException.class, () -> CollectionContainerCodec.decode(factory, truncated));
+            assertThat("[" + length + "] bytes", factory.breaker().getUsed(), equalTo(0L));
+        }
+    }
+
+    public void testAValueWhoseBlocksAreNotOfItsTypesIsRejectedAndReleasesThePage() {
+        BlockFactory factory = blockFactory();
+        String keywordThenLong = "02016e0174" + "02076b6579776f7264046c6f6e67";
+        BytesRef swapped = new BytesRef(HexFormat.of().parseHex(GOLDEN_FORMAT + keywordThenLong + GOLDEN_PAGE));
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> CollectionContainerCodec.decode(factory, swapped));
+        assertThat(e.getMessage(), containsString("field [n] of type [keyword] can't be held in a block of [LONG]"));
+        assertThat(factory.breaker().getUsed(), equalTo(0L));
+    }
+
+    public void testACollectionNeedsANameAndATypeForEachBlock() {
+        assertInvalid(List.of("qty"), FIELD_TYPES, "names [1] fields of [2] types for [2] blocks");
+        assertInvalid(FIELD_NAMES, List.of(DataType.LONG), "names [2] fields of [1] types for [2] blocks");
+        assertInvalid(List.of("a", "b", "c"), List.of(DataType.LONG, DataType.KEYWORD, DataType.LONG), "of [3] types for [2] blocks");
+    }
+
+    public void testACollectionNamesEachFieldOnce() {
+        assertInvalid(List.of("qty", "qty"), FIELD_TYPES, "more than one field [qty]");
+    }
+
+    public void testACollectionHoldsBlocksOfItsTypes() {
+        assertInvalid(FIELD_NAMES, List.of(DataType.LONG, DataType.INTEGER), "field [sku] of type [integer] can't be held in a block of");
+    }
+
+    /** A collection that can't be created leaves its page to the caller. */
+    private void assertInvalid(List<String> names, List<DataType> types, String message) {
+        BlockFactory factory = blockFactory();
+        try (CollectionContainer valid = collection(factory)) {
+            long used = factory.breaker().getUsed();
+            IllegalArgumentException e = expectThrows(
+                IllegalArgumentException.class,
+                () -> new CollectionContainer(names, types, valid.page())
+            );
+            assertThat(e.getMessage(), containsString(message));
+            assertThat(factory.breaker().getUsed(), equalTo(used));
+        }
+        assertThat(factory.breaker().getUsed(), equalTo(0L));
+    }
+
+    public void testACollectionHoldsNullsForAnyType() {
+        BlockFactory factory = blockFactory();
+        Page nulls = new Page(factory.newConstantNullBlock(3), factory.newConstantNullBlock(3));
+        try (CollectionContainer collection = new CollectionContainer(FIELD_NAMES, FIELD_TYPES, nulls)) {
+            assertThat(collection.page().getPositionCount(), equalTo(3));
+        }
+    }
+
+    public void testACollectionKeepsItsOwnNamesAndTypes() {
+        BlockFactory factory = blockFactory();
+        List<String> names = new ArrayList<>(FIELD_NAMES);
+        List<DataType> types = new ArrayList<>(FIELD_TYPES);
+        try (
+            CollectionContainer valid = collection(factory);
+            CollectionContainer collection = new CollectionContainer(names, types, valid.page().shallowCopy())
+        ) {
+            names.clear();
+            types.clear();
+            assertThat(collection.names(), equalTo(FIELD_NAMES));
+            assertThat(collection.types(), equalTo(FIELD_TYPES));
+        }
     }
 
     public void testAnUnknownTypeIsRejected() {
@@ -215,21 +287,42 @@ public class CollectionContainerCodecTests extends ComputeTestCase {
         assertThat(factory.breaker().getUsed(), equalTo(0L));
     }
 
-    public void testBuiltBlocksOverTheLimitAreRejectedBeforeEncoding() {
+    public void testValueBytesOverTheLimitAreRejected() {
+        CollectionContainerCodec.checkValueBytes(100, 100, DESCRIPTION);
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> CollectionContainerCodec.checkValueBytes(101, 100, DESCRIPTION)
+        );
+        assertThat(e.getMessage(), containsString("the objects of collection [items] hold at least [101] bytes, more than [100] bytes"));
+    }
+
+    public void testValueBytesCountTheVariableLengthValues() {
         BlockFactory factory = blockFactory();
-        try (LongBlock.Builder builder = factory.newLongBlockBuilder(100)) {
-            for (int i = 0; i < 100; i++) {
-                builder.appendLong(i);
-            }
-            Block.Builder[] builders = new Block.Builder[] { builder };
-            CollectionContainerCodec.checkBuilt(builders, 1 << 20, DESCRIPTION);
-            IllegalArgumentException e = expectThrows(
-                IllegalArgumentException.class,
-                () -> CollectionContainerCodec.checkBuilt(builders, 100, DESCRIPTION)
-            );
-            assertThat(e.getMessage(), containsString("the objects of collection [items] use about"));
+        try (CollectionContainer collection = collection(factory); Block nulls = factory.newConstantNullBlock(3)) {
+            assertThat(CollectionContainerCodec.valueBytes(collection.page().getBlock(0), 0, 3), equalTo(0L));
+            assertThat(CollectionContainerCodec.valueBytes(collection.page().getBlock(1), 0, 3), equalTo(3L));
+            assertThat(CollectionContainerCodec.valueBytes(collection.page().getBlock(1), 1, 3), equalTo(1L));
+            assertThat(CollectionContainerCodec.valueBytes(nulls, 0, 3), equalTo(0L));
         }
-        assertThat(factory.breaker().getUsed(), equalTo(0L));
+    }
+
+    /** The early check may only reject what the check of the encoding would, so the value bytes can't be more than the encoding. */
+    public void testValueBytesAreAtMostTheEncoding() {
+        BlockFactory factory = blockFactory();
+        int positions = between(1, 100);
+        Block block = RandomBlock.randomBlock(factory, ElementType.BYTES_REF, positions, true, 1, 3, 0, 0).block();
+        long valueBytes = CollectionContainerCodec.valueBytes(block, 0, positions);
+        try (
+            Block.Builder copy = ElementType.BYTES_REF.newBlockBuilder(positions, factory);
+            Block original = block;
+            CollectionContainer collection = new CollectionContainer(
+                List.of("sku"),
+                List.of(DataType.KEYWORD),
+                new Page(copy.copyFrom(original, 0, positions).build())
+            )
+        ) {
+            assertThat(valueBytes, lessThanOrEqualTo((long) encode(factory, collection).length));
+        }
     }
 
     public void testEncodingChargesTheBreakerForItsOutputAndReleasesIt() {

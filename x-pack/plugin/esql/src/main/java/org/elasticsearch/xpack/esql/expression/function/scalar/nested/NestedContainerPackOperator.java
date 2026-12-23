@@ -11,13 +11,12 @@ import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.DocBlock;
 import org.elasticsearch.compute.data.DocVector;
-import org.elasticsearch.compute.data.IntBlock;
-import org.elasticsearch.compute.data.IntVector;
 import org.elasticsearch.compute.data.Page;
-import org.elasticsearch.compute.operator.AbstractPageMappingOperator;
+import org.elasticsearch.compute.operator.AbstractPageMappingToIteratorOperator;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.compute.operator.Operator;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.ReleasableIterator;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.xpack.esql.common.collection.CollectionContainer;
 import org.elasticsearch.xpack.esql.common.collection.CollectionContainerCodec;
@@ -29,13 +28,15 @@ import java.util.List;
 /**
  * Appends the value of a column of the {@link DataType#NESTED} type: for each parent, its child documents as one
  * {@link CollectionContainer} written by {@link CollectionContainerCodec}, or null for a parent without children. One input
- * position stays one output position. The children come from {@link NestedChildren}, the reader {@code NESTED_EXPAND} uses, so a
- * node that has no access to the parent's index can still read them through the value.
+ * position stays one output position, but an input page is given back as several pages when its containers take more than
+ * {@code outputPageBytes}. The children come from {@link NestedChildren}, the reader {@code NESTED_EXPAND} uses, so a node that
+ * has no access to the parent's index can still read them through the value.
  */
-public final class NestedContainerPackOperator extends AbstractPageMappingOperator {
+public final class NestedContainerPackOperator extends AbstractPageMappingToIteratorOperator {
     /**
      * Packs the child fields {@code names} of {@code types} of the nested field {@code path}, which {@code children} reads in
-     * that order.
+     * that order. A container may take {@code maxBytes}, and an output page ends with the container that brings it to
+     * {@code outputPageBytes}.
      */
     public record Factory(
         int docChannel,
@@ -43,10 +44,11 @@ public final class NestedContainerPackOperator extends AbstractPageMappingOperat
         @Nullable NestedChildren.Factory children,
         List<String> names,
         List<DataType> types,
-        int maxBytes
+        int maxBytes,
+        long outputPageBytes
     ) implements Operator.OperatorFactory {
         public Factory(int docChannel, String path, @Nullable NestedChildren.Factory children, List<String> names, List<DataType> types) {
-            this(docChannel, path, children, names, types, CollectionContainerCodec.MAX_ENCODED_BYTES);
+            this(docChannel, path, children, names, types, CollectionContainerCodec.MAX_ENCODED_BYTES, Operator.TARGET_PAGE_SIZE);
         }
 
         @Override
@@ -74,98 +76,147 @@ public final class NestedContainerPackOperator extends AbstractPageMappingOperat
     }
 
     @Override
-    protected Page process(Page page) {
-        Block container = null;
-        Page result = null;
-        try {
-            container = pack(page);
-            result = page.appendBlocks(new Block[] { container });
-            container = null;
-            return result;
-        } finally {
-            if (result == null) {
-                Releasables.closeExpectNoException(container);
-                page.releaseBlocks();
-            }
+    protected ReleasableIterator<Page> receive(Page page) {
+        if (children == null) {
+            return appendBlocks(page, ReleasableIterator.single(context.blockFactory().newConstantNullBlock(page.getPositionCount())));
         }
+        DocVector docs = ((DocBlock) page.getBlock(factory.docChannel())).asVector();
+        return new Packed(page, children.expand(docs, NestedChildren.PAGE_SIZE));
     }
 
-    private Block pack(Page page) {
-        int columns = factory.types().size();
-        try (BytesRefBlock.Builder packed = context.blockFactory().newBytesRefBlockBuilder(page.getPositionCount())) {
-            if (children == null) {
-                for (int p = 0; p < page.getPositionCount(); p++) {
-                    packed.appendNull();
+    /** Slices of {@code page} with their containers. Owns {@code page} until the last slice is given or it is closed. */
+    private final class Packed implements ReleasableIterator<Page> {
+        private final Page page;
+        private final NestedChildren.Expansion expansion;
+        /** The rows being packed. A parent's children can go on in the rows after them. */
+        @Nullable
+        private NestedChildren.Rows rows;
+        private int nextRow;
+        private int nextParent;
+
+        private Packed(Page page, NestedChildren.Expansion expansion) {
+            this.page = page;
+            this.expansion = expansion;
+        }
+
+        @Override
+        public boolean hasNext() {
+            return nextParent < page.getPositionCount();
+        }
+
+        @Override
+        public Page next() {
+            int start = nextParent;
+            Block containers = null;
+            Page parents = null;
+            Page result = null;
+            try {
+                containers = packUntilPageIsFull();
+                parents = page.slice(start, nextParent);
+                result = parents.appendBlock(containers);
+            } finally {
+                if (result == null) {
+                    Releasables.closeExpectNoException(containers, parents);
+                }
+            }
+            if (hasNext() == false) {
+                close();
+            }
+            return result;
+        }
+
+        private Block packUntilPageIsFull() {
+            try (BytesRefBlock.Builder packed = context.blockFactory().newBytesRefBlockBuilder(page.getPositionCount() - nextParent)) {
+                long bytes = 0;
+                while (hasNext() && bytes < factory.outputPageBytes()) {
+                    bytes += packParent(packed, nextParent);
+                    nextParent++;
                 }
                 return packed.build();
             }
-            DocVector docs = ((DocBlock) page.getBlock(factory.docChannel())).asVector();
-            Block.Builder[] current = new Block.Builder[columns];
-            var state = new Object() {
-                int next;
-                int parent = -1;
-                int rows;
+        }
 
-                void open(int newParent) {
-                    for (int c = 0; c < columns; c++) {
-                        current[c] = PlannerUtils.toElementType(factory.types().get(c)).newBlockBuilder(1, context.blockFactory());
-                    }
-                    parent = newParent;
-                    rows = 0;
-                }
-
-                void flush() {
-                    if (parent < 0) {
-                        return;
-                    }
-                    for (; next < parent; next++) {
-                        packed.appendNull();
-                    }
-                    Block[] blocks = new Block[columns];
-                    try {
-                        for (int c = 0; c < columns; c++) {
-                            blocks[c] = current[c].build();
-                        }
-                        try (
-                            CollectionContainer children = new CollectionContainer(factory.names(), factory.types(), new Page(rows, blocks))
-                        ) {
-                            blocks = null;
-                            CollectionContainerCodec.append(packed, children, context.blockFactory(), factory.maxBytes(), description);
-                        }
-                    } finally {
-                        Releasables.closeExpectNoException(current);
-                        if (blocks != null) {
-                            Releasables.closeExpectNoException(blocks);
-                        }
-                    }
-                    next = parent + 1;
-                    parent = -1;
-                }
-            };
-            try {
-                children.read(docs, p -> true, loaded -> {
-                    IntVector parents = loaded.<IntBlock>getBlock(0).asVector();
-                    for (int c = 0; c < loaded.getPositionCount(); c++) {
-                        int parent = parents.getInt(c);
-                        if (parent != state.parent) {
-                            state.flush();
-                            state.open(parent);
-                        }
-                        for (int column = 0; column < columns; column++) {
-                            current[column].copyFrom(loaded.getBlock(column + 1), c, c + 1);
-                        }
-                        state.rows++;
-                        CollectionContainerCodec.checkBuilt(current, factory.maxBytes(), description);
-                    }
-                });
-                state.flush();
-            } finally {
-                Releasables.closeExpectNoException(current);
+        /** Appends the container of {@code parent}, or null when it has no children, and returns the bytes it takes. */
+        private int packParent(BytesRefBlock.Builder packed, int parent) {
+            if (hasRowOf(parent) == false) {
+                throw new IllegalStateException("the parent at [" + parent + "] has no row");
             }
-            for (; state.next < page.getPositionCount(); state.next++) {
+            if (rows.isChild(nextRow) == false) {
+                nextRow++;
                 packed.appendNull();
+                return 0;
             }
-            return packed.build();
+            try (CollectionContainer objects = readChildren(parent)) {
+                return CollectionContainerCodec.append(packed, objects, context.blockFactory(), factory.maxBytes(), description);
+            }
+        }
+
+        private CollectionContainer readChildren(int parent) {
+            Block.Builder[] builders = new Block.Builder[factory.types().size()];
+            Block[] fields = new Block[builders.length];
+            CollectionContainer objects = null;
+            try {
+                for (int f = 0; f < builders.length; f++) {
+                    builders[f] = PlannerUtils.toElementType(factory.types().get(f)).newBlockBuilder(1, context.blockFactory());
+                }
+                int count = 0;
+                long valueBytes = 0;
+                while (hasRowOf(parent)) {
+                    int end = endOfRowsOf(parent);
+                    for (Block field : rows.fields()) {
+                        valueBytes += CollectionContainerCodec.valueBytes(field, nextRow, end);
+                    }
+                    CollectionContainerCodec.checkValueBytes(valueBytes, factory.maxBytes(), description);
+                    for (int f = 0; f < builders.length; f++) {
+                        builders[f].copyFrom(rows.fields()[f], nextRow, end);
+                    }
+                    count += end - nextRow;
+                    nextRow = end;
+                }
+                for (int f = 0; f < builders.length; f++) {
+                    fields[f] = builders[f].build();
+                }
+                objects = new CollectionContainer(factory.names(), factory.types(), new Page(count, fields));
+                return objects;
+            } finally {
+                Releasables.closeExpectNoException(builders);
+                if (objects == null) {
+                    Releasables.closeExpectNoException(fields);
+                }
+            }
+        }
+
+        /** Whether the next row is one of {@code parent}, which takes the next rows from the expansion once these are used up. */
+        private boolean hasRowOf(int parent) {
+            if (rows == null || nextRow == rows.count()) {
+                releaseRows();
+                if (expansion.hasNext() == false) {
+                    return false;
+                }
+                rows = expansion.next();
+                nextRow = 0;
+            }
+            return rows.positions()[rows.offset() + nextRow] == parent;
+        }
+
+        private int endOfRowsOf(int parent) {
+            int end = nextRow + 1;
+            while (end < rows.count() && rows.positions()[rows.offset() + end] == parent) {
+                end++;
+            }
+            return end;
+        }
+
+        private void releaseRows() {
+            if (rows != null) {
+                Releasables.closeExpectNoException(rows.fields());
+                rows = null;
+            }
+        }
+
+        @Override
+        public void close() {
+            Releasables.closeExpectNoException(this::releaseRows, page, expansion);
         }
     }
 

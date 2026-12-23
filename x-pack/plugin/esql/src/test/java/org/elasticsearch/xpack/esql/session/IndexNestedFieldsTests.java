@@ -7,11 +7,15 @@
 
 package org.elasticsearch.xpack.esql.session;
 
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.fieldcaps.FieldCapabilitiesIndexResponse;
+import org.elasticsearch.action.fieldcaps.FieldCapabilitiesResponse;
 import org.elasticsearch.action.fieldcaps.IndexFieldCapabilities;
 import org.elasticsearch.action.fieldcaps.IndexFieldCapabilitiesBuilder;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.type.EsField;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -20,90 +24,81 @@ import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.hamcrest.Matchers.aMapWithSize;
-import static org.hamcrest.Matchers.anEmptyMap;
-import static org.hamcrest.Matchers.contains;
-import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.equalTo;
-import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
+import static org.hamcrest.Matchers.nullValue;
 
 public class IndexNestedFieldsTests extends ESTestCase {
 
-    public void testNoCollectionHasNoChildren() {
-        assertThat(IndexNestedFields.childResponses(List.of(index("a", field("id", "keyword"), field("obj", "object")))), anEmptyMap());
-    }
-
-    public void testTheChildrenOfACollectionAreNamedFromIt() {
-        Map<String, List<FieldCapabilitiesIndexResponse>> children = IndexNestedFields.childResponses(
-            List.of(
-                index(
-                    "a",
-                    field("id", "keyword"),
-                    field("items", "nested"),
-                    field("items.sku", "keyword"),
-                    field("items.parts", "nested"),
-                    field("items.parts.pn", "keyword")
-                )
-            )
+    /**
+     * A field is owned by the nearest nested object that holds it, and a nested object by the one that holds it in turn. A runtime
+     * field is defined at the root of the mapping whatever its name, so the top-level documents own it.
+     */
+    public void testTheNearestNestedObjectOwnsAField() {
+        Map<String, IndexFieldCapabilities> fields = byName(
+            field("id", "keyword"),
+            field("items", "nested"),
+            field("items.price", "long"),
+            new IndexFieldCapabilitiesBuilder("items.tax", "long").isRuntimeField(true).build(),
+            field("items.dims", "object"),
+            field("items.dims.w", "long"),
+            field("items.parts", "nested"),
+            field("items.parts.cost", "double")
         );
-        assertThat(children.keySet(), contains("items"));
-        FieldCapabilitiesIndexResponse items = children.get("items").getFirst();
-        assertThat(items.getIndexName(), equalTo("a"));
-        assertThat(items.get().keySet(), containsInAnyOrder("sku", "parts", "parts.pn"));
-        assertThat(items.get().get("parts.pn").name(), equalTo("parts.pn"));
+        assertThat(IndexNestedFields.nestedOwner(fields.get("id"), fields), nullValue());
+        assertThat(IndexNestedFields.nestedOwner(fields.get("items"), fields), nullValue());
+        assertThat(IndexNestedFields.nestedOwner(fields.get("items.price"), fields), equalTo("items"));
+        assertThat(IndexNestedFields.nestedOwner(fields.get("items.tax"), fields), nullValue());
+        assertThat(IndexNestedFields.nestedOwner(fields.get("items.dims"), fields), equalTo("items"));
+        assertThat(IndexNestedFields.nestedOwner(fields.get("items.dims.w"), fields), equalTo("items"));
+        assertThat(IndexNestedFields.nestedOwner(fields.get("items.parts"), fields), equalTo("items"));
+        assertThat(IndexNestedFields.nestedOwner(fields.get("items.parts.cost"), fields), equalTo("items.parts"));
     }
 
-    /** A runtime field is defined at the root of the mapping whatever its name, so it is a field of the parent documents. */
-    public void testARuntimeFieldIsNoChild() {
-        Map<String, List<FieldCapabilitiesIndexResponse>> children = IndexNestedFields.childResponses(
-            List.of(
-                index(
-                    "a",
-                    field("items", "nested"),
-                    field("items.sku", "keyword"),
-                    new IndexFieldCapabilitiesBuilder("items.calc", "long").isRuntimeField(true).build()
-                )
-            )
+    /** Under an object, the nested object is still what owns the fields below it. */
+    public void testAnObjectOwnsNothing() {
+        Map<String, IndexFieldCapabilities> fields = byName(
+            field("o", "object"),
+            field("o.v", "long"),
+            field("o.items", "nested"),
+            field("o.items.sku", "keyword")
         );
-        assertThat(children.get("items").getFirst().get().keySet(), contains("sku"));
+        assertThat(IndexNestedFields.nestedOwner(fields.get("o.v"), fields), nullValue());
+        assertThat(IndexNestedFields.nestedOwner(fields.get("o.items"), fields), nullValue());
+        assertThat(IndexNestedFields.nestedOwner(fields.get("o.items.sku"), fields), equalTo("o.items"));
     }
 
-    /** Only the indices that nest the name hold children of it; another that maps it otherwise has none. */
-    public void testOnlyTheIndicesThatNestTheNameHoldItsChildren() {
-        Map<String, List<FieldCapabilitiesIndexResponse>> children = IndexNestedFields.childResponses(
-            List.of(
-                index("a", field("items", "nested"), field("items.sku", "keyword")),
-                index("b", field("items", "object"), field("items.sku", "keyword"))
-            )
-        );
-        assertThat(children.get("items").stream().map(FieldCapabilitiesIndexResponse::getIndexName).toList(), contains("a"));
-    }
-
-    public void testEveryIndexOfAMappingHoldsTheChildren() {
-        List<FieldCapabilitiesIndexResponse> responses = new ArrayList<>();
-        for (int i = 0; i < 3; i++) {
-            responses.add(response("idx" + i, "same-mapping", byName(field("items", "nested"), field("items.sku", "keyword"))));
-        }
-        List<FieldCapabilitiesIndexResponse> items = IndexNestedFields.childResponses(responses).get("items");
-        assertThat(items.stream().map(FieldCapabilitiesIndexResponse::getIndexName).toList(), contains("idx0", "idx1", "idx2"));
-        assertThat(items.getFirst().get(), aMapWithSize(1));
-    }
-
-    public void testTheChildrenOfIdenticalMappingsAreFoundOnce() {
-        for (int n : new int[] { 1, 50 }) {
-            AtomicLong lookups = new AtomicLong();
+    /** Indices with the same mapping hash have the same fields, so their owners are found once, however many indices there are. */
+    public void testTheOwnersOfIdenticalMappingsAreFoundOnce() {
+        long[] lookups = new long[2];
+        int[] counts = { 1, 50 };
+        for (int c = 0; c < counts.length; c++) {
+            AtomicLong counter = new AtomicLong();
             List<FieldCapabilitiesIndexResponse> responses = new ArrayList<>();
-            for (int i = 0; i < n; i++) {
+            for (int i = 0; i < counts[c]; i++) {
                 responses.add(
-                    response("idx" + i, "same-mapping", counting(lookups, field("items", "nested"), field("items.sku", "keyword")))
+                    response(
+                        "idx" + i,
+                        "same-mapping",
+                        counting(
+                            counter,
+                            field("items", "nested"),
+                            field("items.sku", "keyword"),
+                            field("items.parts", "nested"),
+                            field("items.parts.pn", "keyword")
+                        )
+                    )
                 );
             }
-            assertThat(IndexNestedFields.childResponses(responses).get("items"), hasSize(n));
-            assertThat("indices: " + n, lookups.get(), lessThanOrEqualTo(10L));
+            Map<String, EsField> mapping = resolve(responses);
+            assertThat(mapping.get("items").getDataType(), equalTo(DataType.NESTED));
+            lookups[c] = counter.get();
         }
+        assertThat(lookups[1], equalTo(lookups[0]));
     }
 
-    public void testWorkGrowsLinearlyWithTheNumberOfIndices() {
+    /** The work is linear in the number of fields of the distinct mappings. */
+    public void testWorkGrowsLinearlyWithTheNumberOfMappings() {
         for (int n : new int[] { 500, 2000 }) {
             AtomicLong lookups = new AtomicLong();
             List<FieldCapabilitiesIndexResponse> responses = new ArrayList<>();
@@ -112,17 +107,25 @@ public class IndexNestedFieldsTests extends ESTestCase {
                     response("idx" + i, "mapping" + i, counting(lookups, field("p" + i, "nested"), field("p" + i + ".v", "keyword")))
                 );
             }
-            assertThat(IndexNestedFields.childResponses(responses), aMapWithSize(n));
-            assertThat("indices: " + n, lookups.get(), lessThanOrEqualTo(10L * n));
+            assertThat(resolve(responses), aMapWithSize(n));
+            assertThat("mappings: " + n, lookups.get(), lessThanOrEqualTo(10L * n));
         }
+    }
+
+    private static Map<String, EsField> resolve(List<FieldCapabilitiesIndexResponse> responses) {
+        assumeTrue("the nested type needs the nested feature flag", DataType.NESTED.supportedVersion().supportedLocally());
+        FieldCapabilitiesResponse caps = FieldCapabilitiesResponse.builder().withIndexResponses(responses).build();
+        return IndexResolver.mergedMappings(
+            "*",
+            false,
+            new IndexResolver.FieldsInfo(caps, TransportVersion.current(), false, false, false, false, false, false, true, null, true),
+            false,
+            IndexResolver.DO_NOT_GROUP
+        ).get().mapping();
     }
 
     private static IndexFieldCapabilities field(String name, String type) {
         return new IndexFieldCapabilitiesBuilder(name, type).build();
-    }
-
-    private static FieldCapabilitiesIndexResponse index(String name, IndexFieldCapabilities... fields) {
-        return response(name, name, byName(fields));
     }
 
     private static FieldCapabilitiesIndexResponse response(String name, String mappingHash, Map<String, IndexFieldCapabilities> fields) {

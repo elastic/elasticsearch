@@ -65,7 +65,10 @@ public class IndexResolverNestedScopeTests extends ESTestCase {
         assertThat(mapping.get("items").getDataType(), equalTo(DataType.NESTED));
     }
 
-    /** The nested type is a type like any other, so a name that is nested in one index and a value in another is a type conflict. */
+    /**
+     * The nested type is a type like any other, so a name that is nested in one index and a value in another is a type conflict. It
+     * is no collection, so the fields of the nested objects have nowhere to go.
+     */
     public void testNameThatIsNestedInSomeIndicesAndAValueInOthersIsATypeConflict() {
         assumeNestedType();
         Map<String, EsField> mapping = resolve(
@@ -73,6 +76,8 @@ public class IndexResolverNestedScopeTests extends ESTestCase {
             index("a", field("x", "nested"), field("x.y", "keyword")),
             index("b", field("x", "long"))
         );
+        assertThat(mapping.keySet(), contains("x"));
+        assertThat(mapping.get("x").getProperties(), anEmptyMap());
         assertThat(mapping.get("x"), instanceOf(TypeConflictedField.class));
         assertThat(
             ((TypeConflictedField) mapping.get("x")).getTypesToIndices(),
@@ -115,28 +120,38 @@ public class IndexResolverNestedScopeTests extends ESTestCase {
         assertThat(items.getProperties().get("v").getDataType(), equalTo(DataType.LONG));
     }
 
-    public void testNameThatIsNestedInOneIndexAndAChildOfNestedInAnotherIsNoOrdinaryColumn() {
+    /**
+     * A name that is a collection of the top-level documents in one index and a field of another collection's objects in another is
+     * resolved by its owner in each: the collection of the first index, with its children, and a role conflict as a child.
+     */
+    public void testNameThatIsNestedInOneIndexAndAChildOfNestedInAnotherIsTheCollectionOfTheFirst() {
         assumeNestedType();
         Map<String, EsField> mapping = resolve(
             true,
             index("a", field("a", "object"), field("a.b", "nested"), field("a.b.v", "keyword")),
             index("b", field("a", "nested"), field("a.b", "long"))
         );
-        assertThat(mapping.get("a").getProperties(), not(hasKey("b")));
+        NestedEsField b = (NestedEsField) mapping.get("a").getProperties().get("b");
+        assertThat(b.children().get("v").getDataType(), equalTo(DataType.KEYWORD));
         assertThat(
             ((InvalidMappedRoleField) ((NestedEsField) mapping.get("a")).children().get("b")).errorMessage(),
             equalTo("it is a field of nested [a] in [b] and of the top-level documents in [a]")
         );
     }
 
-    public void testOrdinaryFieldOfAThirdIndexIsKeptWhereTheNameIsNestedInOneAndAChildInAnother() {
+    /** The field of the top-level documents merges the occurrences of the indices where they own it, as any field does. */
+    public void testFieldOfTheTopLevelDocumentsIsNestedInOneIndexAndAValueInAThird() {
+        assumeNestedType();
         Map<String, EsField> mapping = resolve(
             true,
             index("a", field("a", "object"), field("a.b", "nested"), field("a.b.v", "keyword")),
             index("b", field("a", "nested"), field("a.b", "long")),
             index("c", field("a", "object"), field("a.b", "long"))
         );
-        assertThat(mapping.get("a").getProperties().get("b").getDataType(), equalTo(DataType.LONG));
+        assertThat(
+            ((TypeConflictedField) mapping.get("a").getProperties().get("b")).getTypesToIndices(),
+            equalTo(Map.of("long", Set.of("c"), "nested", Set.of("a")))
+        );
     }
 
     public void testPartiallyMappedNestedParentIsNotWrappedAsPotentiallyUnmapped() {

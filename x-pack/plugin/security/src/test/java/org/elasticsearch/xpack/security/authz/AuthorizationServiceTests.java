@@ -2630,6 +2630,13 @@ public class AuthorizationServiceTests extends ESTestCase {
             eq(request),
             authzInfoRoles(new String[] { role.getName() })
         );
+        verify(auditTrail).accessGranted(
+            eq(requestId),
+            eq(authentication),
+            eq(TransportCreateIndexAction.TYPE.name()),
+            requestWithIndices("b"),
+            authzInfoRoles(new String[] { role.getName() })
+        );
         verify(auditTrail).accessDenied(
             eq(requestId),
             eq(authentication),
@@ -2670,6 +2677,13 @@ public class AuthorizationServiceTests extends ESTestCase {
             requestWithIndices("b", "a2"),
             authzInfoRoles(new String[] { role.getName() })
         );
+        verify(auditTrail).accessGranted(
+            eq(requestId),
+            eq(authentication),
+            eq(TransportCreateIndexAction.TYPE.name()),
+            requestWithIndices("b"),
+            authzInfoRoles(new String[] { role.getName() })
+        );
         verifyNoMoreInteractions(auditTrail);
     }
 
@@ -2708,6 +2722,13 @@ public class AuthorizationServiceTests extends ESTestCase {
             ),
             authzInfoRoles(new String[] { role.getName() })
         );
+        verify(auditTrail).accessGranted(
+            eq(requestId),
+            eq(authentication),
+            eq(TransportCreateIndexAction.TYPE.name()),
+            requestWithIndices("b"),
+            authzInfoRoles(new String[] { role.getName() })
+        );
         verifyNoMoreInteractions(auditTrail);
     }
 
@@ -2743,7 +2764,7 @@ public class AuthorizationServiceTests extends ESTestCase {
         roleMap.put("ab_all", role);
         final String requestId = AuditUtil.getOrGenerateRequestId(threadContext);
 
-        // A resize with no body aliases (including ILM driven shrinks) must not trigger the second authorization pass.
+        // A resize with no body aliases runs the create pass for the target, but not the aliases pass.
         authorize(authentication, TransportResizeAction.TYPE.name(), request);
 
         verify(auditTrail).accessGranted(
@@ -2753,19 +2774,161 @@ public class AuthorizationServiceTests extends ESTestCase {
             eq(request),
             authzInfoRoles(new String[] { role.getName() })
         );
+        verify(auditTrail).accessGranted(
+            eq(requestId),
+            eq(authentication),
+            eq(TransportCreateIndexAction.TYPE.name()),
+            requestWithIndices("b"),
+            authzInfoRoles(new String[] { role.getName() })
+        );
         verifyNoMoreInteractions(auditTrail);
+    }
+
+    public void testResizeWithTargetNameOutsideTheRolePatternRequiresCreatePrivilege() {
+        ResizeRequest request = newResizeRequest("a", "b");
+        mockMetadataWithIndex("a");
+        // the role covers the source index only, so it cannot create the target index under the name "b"
+        RoleDescriptor role = new RoleDescriptor(
+            "a_all",
+            null,
+            new IndicesPrivileges[] { IndicesPrivileges.builder().indices("a").privileges("all").build() },
+            null
+        );
+        final Authentication authentication = createAuthentication(new User("test user", "a_all"));
+        roleMap.put("a_all", role);
+        final String requestId = AuditUtil.getOrGenerateRequestId(threadContext);
+
+        final ElasticsearchSecurityException e = expectThrows(
+            ElasticsearchSecurityException.class,
+            () -> authorize(authentication, TransportResizeAction.TYPE.name(), request)
+        );
+        assertThat(e, throwableWithMessage(containsString("[" + TransportCreateIndexAction.TYPE.name() + "] is unauthorized")));
+        assertThat(e, throwableWithMessage(containsString("on indices [b]")));
+        verify(auditTrail).accessGranted(
+            eq(requestId),
+            eq(authentication),
+            eq(TransportResizeAction.TYPE.name()),
+            eq(request),
+            authzInfoRoles(new String[] { role.getName() })
+        );
+        verify(auditTrail).accessDenied(
+            eq(requestId),
+            eq(authentication),
+            eq(TransportCreateIndexAction.TYPE.name()),
+            requestWithIndices("b"),
+            authzInfoRoles(new String[] { role.getName() })
+        );
+        verifyNoMoreInteractions(auditTrail);
+    }
+
+    public void testResizeWithRestrictedTargetNameRequiresCreatePrivilege() {
+        ResizeRequest request = newResizeRequest("a", INTERNAL_SECURITY_MAIN_INDEX_7);
+        mockMetadataWithIndex("a");
+        // a pattern that matches the restricted name does not grant it without allow_restricted_indices
+        RoleDescriptor role = new RoleDescriptor(
+            "all_unrestricted",
+            null,
+            new IndicesPrivileges[] { IndicesPrivileges.builder().indices("*").privileges("all").build() },
+            null
+        );
+        final Authentication authentication = createAuthentication(new User("test user", "all_unrestricted"));
+        roleMap.put("all_unrestricted", role);
+        final String requestId = AuditUtil.getOrGenerateRequestId(threadContext);
+
+        final ElasticsearchSecurityException e = expectThrows(
+            ElasticsearchSecurityException.class,
+            () -> authorize(authentication, TransportResizeAction.TYPE.name(), request)
+        );
+        assertThat(e, throwableWithMessage(containsString("[" + TransportCreateIndexAction.TYPE.name() + "] is unauthorized")));
+        assertThat(e, throwableWithMessage(containsString("on restricted indices [" + INTERNAL_SECURITY_MAIN_INDEX_7 + "]")));
+        verify(auditTrail).accessGranted(
+            eq(requestId),
+            eq(authentication),
+            eq(TransportResizeAction.TYPE.name()),
+            eq(request),
+            authzInfoRoles(new String[] { role.getName() })
+        );
+        verify(auditTrail).accessDenied(
+            eq(requestId),
+            eq(authentication),
+            eq(TransportCreateIndexAction.TYPE.name()),
+            requestWithIndices(INTERNAL_SECURITY_MAIN_INDEX_7),
+            authzInfoRoles(new String[] { role.getName() })
+        );
+        verifyNoMoreInteractions(auditTrail);
+    }
+
+    public void testResizeWithRestrictedTargetNameIsAllowedWithRestrictedIndicesAccess() {
+        ResizeRequest request = newResizeRequest("a", INTERNAL_SECURITY_MAIN_INDEX_7);
+        mockMetadataWithIndex("a");
+        RoleDescriptor role = new RoleDescriptor(
+            "all_restricted",
+            null,
+            new IndicesPrivileges[] {
+                IndicesPrivileges.builder().indices("a").privileges("all").build(),
+                IndicesPrivileges.builder()
+                    .indices(INTERNAL_SECURITY_MAIN_INDEX_7)
+                    .privileges("all")
+                    .allowRestrictedIndices(true)
+                    .build() },
+            null
+        );
+        final Authentication authentication = createAuthentication(new User("test user", "all_restricted"));
+        roleMap.put("all_restricted", role);
+        final String requestId = AuditUtil.getOrGenerateRequestId(threadContext);
+
+        authorize(authentication, TransportResizeAction.TYPE.name(), request);
+
+        verify(auditTrail).accessGranted(
+            eq(requestId),
+            eq(authentication),
+            eq(TransportResizeAction.TYPE.name()),
+            eq(request),
+            authzInfoRoles(new String[] { role.getName() })
+        );
+        verify(auditTrail).accessGranted(
+            eq(requestId),
+            eq(authentication),
+            eq(TransportCreateIndexAction.TYPE.name()),
+            requestWithIndices(INTERNAL_SECURITY_MAIN_INDEX_7),
+            authzInfoRoles(new String[] { role.getName() })
+        );
+        verifyNoMoreInteractions(auditTrail);
+    }
+
+    public void testResizeWithDateMathTargetResolvingToARestrictedNameRequiresCreatePrivilege() {
+        // a date math expression without a date part resolves to the restricted name itself, so it cannot be used to avoid the check
+        ResizeRequest request = newResizeRequest("a", "<" + INTERNAL_SECURITY_MAIN_INDEX_7 + ">");
+        mockMetadataWithIndex("a");
+        RoleDescriptor role = new RoleDescriptor(
+            "all_unrestricted",
+            null,
+            new IndicesPrivileges[] { IndicesPrivileges.builder().indices("*").privileges("all").build() },
+            null
+        );
+        final Authentication authentication = createAuthentication(new User("test user", "all_unrestricted"));
+        roleMap.put("all_unrestricted", role);
+        AuditUtil.getOrGenerateRequestId(threadContext);
+
+        final ElasticsearchSecurityException e = expectThrows(
+            ElasticsearchSecurityException.class,
+            () -> authorize(authentication, TransportResizeAction.TYPE.name(), request)
+        );
+        assertThat(e, throwableWithMessage(containsString("[" + TransportCreateIndexAction.TYPE.name() + "] is unauthorized")));
+        assertThat(e, throwableWithMessage(containsString("on restricted indices [" + INTERNAL_SECURITY_MAIN_INDEX_7 + "]")));
     }
 
     public void testResizeDenialNamesTheTargetIndexWhenOnlyTheTargetLacksAliasPrivileges() {
         ResizeRequest request = newResizeRequest("a", "b");
         request.getTargetIndexRequest().alias(new Alias("a2"));
         mockMetadataWithIndex("a");
-        // alias management is granted on the body alias but not on the index the alias is attached to
+        // alias management is granted on the body alias but not on the index the alias is attached to, which may still be created
         RoleDescriptor role = new RoleDescriptor(
             "a_all_a2_manage",
             null,
             new IndicesPrivileges[] {
                 IndicesPrivileges.builder().indices("a").privileges("all").build(),
+                IndicesPrivileges.builder().indices("b").privileges("create_index").build(),
                 IndicesPrivileges.builder().indices("a2").privileges("manage").build() },
             null
         );
@@ -2784,6 +2947,13 @@ public class AuthorizationServiceTests extends ESTestCase {
             eq(authentication),
             eq(TransportResizeAction.TYPE.name()),
             eq(request),
+            authzInfoRoles(new String[] { role.getName() })
+        );
+        verify(auditTrail).accessGranted(
+            eq(requestId),
+            eq(authentication),
+            eq(TransportCreateIndexAction.TYPE.name()),
+            requestWithIndices("b"),
             authzInfoRoles(new String[] { role.getName() })
         );
         verify(auditTrail).accessDenied(

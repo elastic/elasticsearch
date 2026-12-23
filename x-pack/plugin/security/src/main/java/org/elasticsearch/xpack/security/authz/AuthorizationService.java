@@ -884,14 +884,15 @@ public class AuthorizationService {
      * but the first authorization pass only covers the request's own index (the rollover target or the resize source). So the
      * names the request adds are authorized in further passes:
      * <ul>
-     *   <li>an explicitly named rollover index is authorized for {@code indices:admin/create}</li>
+     *   <li>an explicitly named rollover index, and the resize target index, are authorized for {@code indices:admin/create}, as the
+     *   index of a plain create index request is</li>
      *   <li>when the request adds body aliases, those aliases, the rollover target or resize destination, and any explicit rollover
      *   index are authorized for {@code indices:admin/aliases}</li>
      * </ul>
      * Whether the body aliases give access to more than the caller has on the rollover target or resize destination is checked by the
-     * request interceptors that run afterwards, as for the aliases API. The resize target index name itself is not authorized for
-     * {@code indices:admin/create}, because that would also deny resizes that are allowed today. Requests that add no names are not
-     * affected.
+     * request interceptors that run afterwards, as for the aliases API. Authorizing the resize target for create means that a resize
+     * cannot create an index under a name, such as a system index name, that a plain create index request would be denied. Requests
+     * that add no names, which is a rollover without an explicit index name or body aliases, are not affected.
      */
     private void authorizeRolloverOrResizeNames(
         final RequestInfo requestInfo,
@@ -913,8 +914,8 @@ public class AuthorizationService {
             aliasTarget = rolloverRequest.getRolloverTarget();
         } else if (request instanceof ResizeRequest resizeRequest) {
             requestAliases = resizeRequest.getTargetIndexRequest().aliases();
-            createNames = List.of();
             aliasTarget = resizeRequest.getTargetIndexRequest().index();
+            createNames = List.of(IndexNameExpressionResolver.resolveDateMathExpression(aliasTarget));
         } else {
             throw new IllegalStateException(
                 "unexpected request type [" + request.getClass() + "] for action [" + requestInfo.getAction() + "]"
@@ -926,7 +927,8 @@ public class AuthorizationService {
             aliasNames.add(
                 IndexNameExpressionResolver.resolveDateMathExpression(IndexNameExpressionResolver.splitSelectorExpression(aliasTarget).v1())
             );
-            aliasNames.addAll(createNames);
+            // a resize target is both the alias target and the created index, so it must be listed once
+            createNames.stream().filter(name -> aliasNames.contains(name) == false).forEach(aliasNames::add);
             requestAliases.forEach(alias -> aliasNames.add(IndexNameExpressionResolver.resolveDateMathExpression(alias.name())));
         }
 

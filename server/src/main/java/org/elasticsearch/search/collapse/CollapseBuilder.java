@@ -9,6 +9,7 @@
 package org.elasticsearch.search.collapse;
 
 import org.apache.lucene.index.LeafReader;
+import org.apache.lucene.index.LeafReaderContext;
 import org.elasticsearch.common.ParsingException;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.io.stream.StreamInput;
@@ -18,12 +19,15 @@ import org.elasticsearch.core.CheckedFunction;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.fielddata.SortableBinaryDocValues;
+import org.elasticsearch.index.fielddata.SortedNumericLongValues;
 import org.elasticsearch.index.mapper.BinaryDocValuesFormat;
 import org.elasticsearch.index.mapper.KeywordFieldMapper.KeywordFieldType;
 import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.mapper.MappedFieldType.CollapseType;
+import org.elasticsearch.index.mapper.NumberFieldMapper.NumberFieldType;
 import org.elasticsearch.index.query.InnerHitBuilder;
 import org.elasticsearch.index.query.SearchExecutionContext;
+import org.elasticsearch.lucene.grouping.SinglePassGroupingCollector;
 import org.elasticsearch.xcontent.ObjectParser;
 import org.elasticsearch.xcontent.ParseField;
 import org.elasticsearch.xcontent.ToXContent;
@@ -231,7 +235,25 @@ public class CollapseBuilder implements Writeable, ToXContentObject {
             );
         }
 
-        return new CollapseContext(field, fieldType, binaryValues(fieldType, searchExecutionContext.indexVersionCreated()));
+        CollapseContext.CollectorFactory collectorFactory = switch (fieldType.collapseType()) {
+            case KEYWORD -> {
+                var binaryValues = keywordBinaryValues(fieldType, searchExecutionContext.indexVersionCreated());
+                yield (sort, topN, after) -> SinglePassGroupingCollector.createKeyword(field, fieldType, binaryValues, sort, topN, after);
+            }
+            case NUMERIC -> {
+                var binaryValuesReader = numericBinaryValuesReader(fieldType);
+                yield (sort, topN, after) -> SinglePassGroupingCollector.createNumeric(
+                    field,
+                    fieldType,
+                    binaryValuesReader,
+                    sort,
+                    topN,
+                    after
+                );
+            }
+            case NONE -> throw new IllegalStateException("collapse is not supported on this field type");
+        };
+        return new CollapseContext(field, fieldType, collectorFactory);
     }
 
     /**
@@ -240,7 +262,7 @@ public class CollapseBuilder implements Writeable, ToXContentObject {
      * needs a document's bytes.
      */
     @Nullable
-    private static CheckedFunction<LeafReader, SortableBinaryDocValues, IOException> binaryValues(
+    private static CheckedFunction<LeafReader, SortableBinaryDocValues, IOException> keywordBinaryValues(
         MappedFieldType fieldType,
         IndexVersion indexVersion
     ) {
@@ -251,5 +273,17 @@ public class CollapseBuilder implements Writeable, ToXContentObject {
             }
         }
         return null;
+    }
+
+    /**
+     * Binds a reader for a number field's binary doc values, or returns {@code null} for a field that writes
+     * {@code NUMERIC} or {@code SORTED_NUMERIC} doc values. The field type decides how its binary doc values become the
+     * longs to group on, so the grouping collector knows nothing of the payload layout or the number type.
+     */
+    @Nullable
+    private static CheckedFunction<LeafReaderContext, SortedNumericLongValues, IOException> numericBinaryValuesReader(
+        MappedFieldType fieldType
+    ) {
+        return fieldType instanceof NumberFieldType numberFieldType ? numberFieldType.binaryCollapseValues() : null;
     }
 }

@@ -31,6 +31,7 @@ import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.core.FixForMultiProject;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.indices.IndicesExpressionGrouper;
 import org.elasticsearch.node.ReportingService;
 import org.elasticsearch.search.crossproject.CrossProjectModeDecider;
@@ -121,7 +122,7 @@ public final class RemoteClusterService extends RemoteClusterAware
      *        Match-none also produces an empty map if wildcard expansion is disabled and {@code allow_no_indices} is true.
      * @return a new mutable map from cluster alias to its {@link OriginalIndices}, even when empty
      */
-    public Map<String, OriginalIndices> groupIndices(
+    Map<String, OriginalIndices> groupIndices(
         Set<String> remoteClusterNames,
         IndicesOptions indicesOptions,
         String[] indices,
@@ -158,16 +159,30 @@ public final class RemoteClusterService extends RemoteClusterAware
      * @return Map keyed by cluster alias having OriginalIndices as the map value parsed from the String[] indices argument
      */
     public Map<String, OriginalIndices> groupIndices(Set<String> remoteClusterNames, IndicesOptions indicesOptions, String[] indices) {
-        return groupIndices(remoteClusterNames, indicesOptions, indices, true);
+        final var groups = groupIndices(remoteClusterNames, indicesOptions, indices, true);
+        validateClusterGroups(indices, groups, indicesOptions);
+        return groups;
     }
 
     @Override
     public Map<String, OriginalIndices> groupIndices(IndicesOptions indicesOptions, String[] indices, boolean returnLocalAll) {
-        return groupIndices(getRegisteredRemoteClusterNames(), indicesOptions, indices, returnLocalAll);
+        final var groups = groupIndices(getRegisteredRemoteClusterNames(), indicesOptions, indices, returnLocalAll);
+        validateClusterGroups(indices, groups, indicesOptions);
+        return groups;
     }
 
     public Map<String, OriginalIndices> groupIndices(IndicesOptions indicesOptions, String[] indices) {
-        return groupIndices(getRegisteredRemoteClusterNames(), indicesOptions, indices, true);
+        return groupIndices(indicesOptions, indices, true);
+    }
+
+    private static void validateClusterGroups(String[] indices, Map<String, OriginalIndices> groups, IndicesOptions indicesOptions) {
+        // Omitted expressions and the internal match-none expression are not failed cluster selections.
+        if (indicesOptions.allowNoIndices() == false
+            && groups.isEmpty()
+            && indices.length > 0
+            && IndexNameExpressionResolver.isNoneExpression(indices) == false) {
+            throw new IndexNotFoundException(String.join(",", indices));
+        }
     }
 
     /**

@@ -72,7 +72,7 @@ import java.util.TreeMap;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
-import static org.elasticsearch.search.crossproject.CrossProjectIndexResolutionValidator.indicesOptionsForCrossProjectFanout;
+import static org.elasticsearch.search.crossproject.CrossProjectIndexResolutionValidator.groupIndicesForCrossProjectFanout;
 
 public class TransportGetCheckpointAction extends HandledTransportAction<Request, Response> {
 
@@ -130,12 +130,9 @@ public class TransportGetCheckpointAction extends HandledTransportAction<Request
     protected void doExecute(Task task, Request request, ActionListener<Response> listener) {
         ClusterState clusterState = clusterService.state();
 
-        var originalOptions = request.indicesOptions();
-        var indicesPerCluster = remoteClusterService.groupIndices(
-            crossProjectModeDecider.resolvesCrossProject(request) ? indicesOptionsForCrossProjectFanout(originalOptions) : originalOptions,
-            request.indices()
-        );
-        RemoteClusterAware.validateClusterGroups(request.indices(), indicesPerCluster, originalOptions);
+        var indicesPerCluster = crossProjectModeDecider.resolvesCrossProject(request)
+            ? groupIndicesForCrossProjectFanout(remoteClusterService, request.indicesOptions(), request.indices(), true)
+            : remoteClusterService.groupIndices(request.indicesOptions(), request.indices());
 
         if (indicesPerCluster.isEmpty()) {
             var resolvedIndexExpressions = request.includeResolvedIndexExpressions() ? request.getResolvedIndexExpressions() : null;

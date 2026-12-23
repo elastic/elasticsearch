@@ -95,7 +95,6 @@ public class TransportGetInferenceFieldsInternalAction extends HandledTransportA
         try {
             Map<String, OriginalIndices> groupedIndices = transportService.getRemoteClusterService()
                 .groupIndices(indicesOptions, indices, true);
-            RemoteClusterAware.validateClusterGroups(indices, groupedIndices, indicesOptions);
             OriginalIndices localIndices = groupedIndices.remove(RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY);
             if (groupedIndices.isEmpty() == false) {
                 throw new IllegalArgumentException("GetInferenceFieldsInternalAction does not support remote indices");

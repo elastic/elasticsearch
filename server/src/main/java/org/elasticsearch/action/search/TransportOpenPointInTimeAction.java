@@ -73,7 +73,7 @@ import java.util.concurrent.Executor;
 import java.util.function.BiFunction;
 import java.util.stream.Collectors;
 
-import static org.elasticsearch.search.crossproject.CrossProjectIndexResolutionValidator.indicesOptionsForCrossProjectFanout;
+import static org.elasticsearch.search.crossproject.CrossProjectIndexResolutionValidator.groupIndicesForCrossProjectFanout;
 import static org.elasticsearch.transport.RemoteClusterAware.buildRemoteIndexName;
 
 public class TransportOpenPointInTimeAction extends HandledTransportAction<OpenPointInTimeRequest, OpenPointInTimeResponse> {
@@ -159,11 +159,12 @@ public class TransportOpenPointInTimeAction extends HandledTransportAction<OpenP
         final ResolvedIndexExpressions localResolvedIndexExpressions = request.getResolvedIndexExpressions();
 
         RemoteClusterService remoteClusterService = searchTransportService.getRemoteClusterService();
-        final Map<String, OriginalIndices> indicesPerCluster = remoteClusterService.groupIndices(
-            indicesOptionsForCrossProjectFanout(originalIndicesOptions),
-            indices
+        final Map<String, OriginalIndices> indicesPerCluster = groupIndicesForCrossProjectFanout(
+            remoteClusterService,
+            originalIndicesOptions,
+            indices,
+            true
         );
-        RemoteClusterAware.validateClusterGroups(indices, indicesPerCluster, originalIndicesOptions);
         // local indices resolution was already taken care of by the Security Action Filter
         indicesPerCluster.remove(RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY);
 

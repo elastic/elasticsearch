@@ -80,7 +80,7 @@ import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 import static org.elasticsearch.action.search.TransportSearchHelper.checkCCSVersionCompatibility;
-import static org.elasticsearch.search.crossproject.CrossProjectIndexResolutionValidator.indicesOptionsForCrossProjectFanout;
+import static org.elasticsearch.search.crossproject.CrossProjectIndexResolutionValidator.groupIndicesForCrossProjectFanout;
 
 public class ResolveIndexAction extends ActionType<ResolveIndexAction.Response> {
 
@@ -674,11 +674,9 @@ public class ResolveIndexAction extends ActionType<ResolveIndexAction.Response> 
             }
             final IndicesOptions originalIndicesOptions = request.indicesOptions();
             final boolean resolveCrossProject = crossProjectModeDecider.resolvesCrossProject(request);
-            final Map<String, OriginalIndices> remoteClusterIndices = remoteClusterService.groupIndices(
-                resolveCrossProject ? indicesOptionsForCrossProjectFanout(originalIndicesOptions) : originalIndicesOptions,
-                request.indices()
-            );
-            RemoteClusterAware.validateClusterGroups(request.indices(), remoteClusterIndices, originalIndicesOptions);
+            final Map<String, OriginalIndices> remoteClusterIndices = resolveCrossProject
+                ? groupIndicesForCrossProjectFanout(remoteClusterService, originalIndicesOptions, request.indices(), true)
+                : remoteClusterService.groupIndices(originalIndicesOptions, request.indices());
             final OriginalIndices localIndices = remoteClusterIndices.remove(RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY);
             List<ResolvedIndex> indices = new ArrayList<>();
             List<ResolvedAlias> aliases = new ArrayList<>();

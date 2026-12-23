@@ -60,6 +60,8 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
 
+import static org.elasticsearch.search.crossproject.CrossProjectIndexResolutionValidator.groupIndicesForCrossProjectFanout;
+import static org.elasticsearch.search.crossproject.CrossProjectIndexResolutionValidator.indicesOptionsForCrossProjectFanout;
 import static org.elasticsearch.test.MockLog.assertThatLogger;
 import static org.elasticsearch.test.NodeRoles.masterOnlyNode;
 import static org.elasticsearch.test.NodeRoles.nonMasterNode;
@@ -428,8 +430,6 @@ public class RemoteClusterServiceTests extends ESTestCase {
                     Map<String, OriginalIndices> omitted = service.groupIndices(remotes, options, Strings.EMPTY_ARRAY, returnLocalAll);
                     Map<String, OriginalIndices> none = service.groupIndices(remotes, options, matchNone, returnLocalAll);
                     assertNotSame(omitted, none);
-                    RemoteClusterAware.validateClusterGroups(Strings.EMPTY_ARRAY, omitted, options);
-                    RemoteClusterAware.validateClusterGroups(matchNone, none, options);
                     if (returnLocalAll) {
                         assertOnlyGroup(omitted, local, options, Strings.EMPTY_ARRAY);
                         assertOnlyGroup(none, local, options, matchNone);
@@ -443,16 +443,7 @@ public class RemoteClusterServiceTests extends ESTestCase {
                         new String[] { "missing*:x" },
                         new String[] { "-missing*:*" }
                     )) {
-                        var groups = service.groupIndices(remotes, options, expressions, returnLocalAll);
-                        assertMutableEmptyGroups(groups);
-                        if (allowNoIndices) {
-                            RemoteClusterAware.validateClusterGroups(expressions, groups, options);
-                        } else {
-                            expectThrows(
-                                IndexNotFoundException.class,
-                                () -> RemoteClusterAware.validateClusterGroups(expressions, groups, options)
-                            );
-                        }
+                        assertMutableEmptyGroups(service.groupIndices(remotes, options, expressions, returnLocalAll));
                     }
 
                     assertOnlyGroup(
@@ -479,6 +470,41 @@ public class RemoteClusterServiceTests extends ESTestCase {
             RemoteClusterService service = transportService.getRemoteClusterService();
             var options = IndicesOptions.fromOptions(false, true, false, false);
             assertMutableEmptyGroups(service.groupIndices(Set.of(), options, new String[] { "*", "-*" }, true));
+        }
+    }
+
+    public void testPublicGroupIndicesValidatesEmptySelections() {
+        try (MockTransportService transportService = startTransport()) {
+            RemoteClusterService service = transportService.getRemoteClusterService();
+            var strict = IndicesOptions.fromOptions(false, false, true, false);
+            String[] unmatched = { "missing*:x" };
+            expectThrows(IndexNotFoundException.class, () -> service.groupIndices(strict, unmatched));
+            expectThrows(IndexNotFoundException.class, () -> service.groupIndices(strict, unmatched, false));
+            expectThrows(
+                IndexNotFoundException.class,
+                () -> service.groupIndices(Set.of("foo"), strict, new String[] { "foo:x", "-foo:*" })
+            );
+            assertMutableEmptyGroups(service.groupIndices(IndicesOptions.DEFAULT, unmatched));
+            assertMutableEmptyGroups(service.groupIndices(strict, Strings.EMPTY_ARRAY, false));
+            assertMutableEmptyGroups(service.groupIndices(strict, new String[] { "*", "-*" }, false));
+        }
+    }
+
+    public void testCrossProjectGroupingValidatesBeforeRelaxingOptions() {
+        try (MockTransportService transportService = startTransport()) {
+            RemoteClusterService service = transportService.getRemoteClusterService();
+            var strict = IndicesOptions.fromOptions(false, false, false, false);
+            expectThrows(
+                IndexNotFoundException.class,
+                () -> groupIndicesForCrossProjectFanout(service, strict, new String[] { "missing*:x" }, true)
+            );
+            assertOnlyGroup(
+                groupIndicesForCrossProjectFanout(service, strict, new String[] { "local" }, true),
+                RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY,
+                indicesOptionsForCrossProjectFanout(strict),
+                "local"
+            );
+            assertMutableEmptyGroups(groupIndicesForCrossProjectFanout(service, strict, new String[] { "*", "-*" }, true));
         }
     }
 

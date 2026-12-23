@@ -98,7 +98,7 @@ import java.util.concurrent.atomic.AtomicReferenceArray;
 
 import static org.elasticsearch.action.search.TransportSearchHelper.checkCCSVersionCompatibility;
 import static org.elasticsearch.core.Strings.format;
-import static org.elasticsearch.search.crossproject.CrossProjectIndexResolutionValidator.indicesOptionsForCrossProjectFanout;
+import static org.elasticsearch.search.crossproject.CrossProjectIndexResolutionValidator.groupIndicesForCrossProjectFanout;
 import static org.elasticsearch.xpack.core.security.SecurityField.DOCUMENT_LEVEL_SECURITY_FEATURE;
 
 public class TransportTermsEnumAction extends HandledTransportAction<TermsEnumRequest, TermsEnumResponse> {
@@ -569,12 +569,9 @@ public class TransportTermsEnumAction extends HandledTransportAction<TermsEnumRe
             }
 
             this.resolveCrossProject = crossProjectModeDecider.resolvesCrossProject(request);
-            var originalOptions = request.indicesOptions();
-            this.remoteClusterIndices = remoteClusterService.groupIndices(
-                resolveCrossProject ? indicesOptionsForCrossProjectFanout(originalOptions) : originalOptions,
-                request.indices()
-            );
-            RemoteClusterAware.validateClusterGroups(request.indices(), remoteClusterIndices, originalOptions);
+            this.remoteClusterIndices = resolveCrossProject
+                ? groupIndicesForCrossProjectFanout(remoteClusterService, request.indicesOptions(), request.indices(), true)
+                : remoteClusterService.groupIndices(request.indicesOptions(), request.indices());
             this.localIndices = remoteClusterIndices.remove(RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY);
 
             // update to concrete indices

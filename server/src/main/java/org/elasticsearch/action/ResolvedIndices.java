@@ -169,13 +169,11 @@ public class ResolvedIndices {
         long startTimeInMillis
     ) {
         final Map<String, OriginalIndices> groups = remoteClusterService.groupIndices(indicesOptions, indexNames);
-        RemoteClusterAware.validateClusterGroups(indexNames, groups, indicesOptions);
         return resolveWithClusterGroups(groups, projectMetadata, indexNameExpressionResolver, startTimeInMillis);
     }
 
     /**
-     * Resolves the local indices from a mutable map of cluster groups, removing the local group from the supplied map.
-     * The caller validates the cluster selection separately against the original request options.
+     * Resolves the local indices from a validated, mutable map of cluster groups, removing the local group from the supplied map.
      */
     public static ResolvedIndices resolveWithClusterGroups(
         Map<String, OriginalIndices> remoteClusterIndices,

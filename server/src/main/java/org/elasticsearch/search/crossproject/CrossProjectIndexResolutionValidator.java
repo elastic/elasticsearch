@@ -13,14 +13,17 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.ElasticsearchSecurityException;
+import org.elasticsearch.action.OriginalIndices;
 import org.elasticsearch.action.ResolvedIndexExpression;
 import org.elasticsearch.action.ResolvedIndexExpressions;
 import org.elasticsearch.action.support.IndicesOptions;
+import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.transport.RemoteClusterAware;
+import org.elasticsearch.transport.RemoteClusterService;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -334,6 +337,25 @@ public class CrossProjectIndexResolutionValidator {
             .wildcardOptions(IndicesOptions.WildcardOptions.builder(indicesOptions.wildcardOptions()).allowEmptyExpressions(true).build())
             .crossProjectModeOptions(IndicesOptions.CrossProjectModeOptions.DEFAULT)
             .build();
+    }
+
+    /**
+     * Validates the cluster selection with the original options and relaxes index resolution in each group for CPS fan-out.
+     */
+    public static Map<String, OriginalIndices> groupIndicesForCrossProjectFanout(
+        RemoteClusterService remoteClusterService,
+        IndicesOptions originalOptions,
+        String[] indices,
+        boolean returnLocalAll
+    ) {
+        final IndicesOptions fanoutOptions = indicesOptionsForCrossProjectFanout(originalOptions);
+        if (IndexNameExpressionResolver.isNoneExpression(indices)) {
+            // Match-none is exempt from cluster validation. Use the relaxed options to preserve its grouping shortcut.
+            return remoteClusterService.groupIndices(fanoutOptions, indices, returnLocalAll);
+        }
+        final var groups = remoteClusterService.groupIndices(originalOptions, indices, returnLocalAll);
+        groups.replaceAll((alias, group) -> new OriginalIndices(group.indices(), fanoutOptions));
+        return groups;
     }
 
     private ResolutionFailure checkSingleRemoteExpression(String projectAlias, String resource, String remoteExpression) {

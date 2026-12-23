@@ -6,10 +6,10 @@ steps:
     agents:
       provider: gcp
       image: family/elasticsearch-ubuntu-2404
-      machineType: n4-standard-16
+      machineType: ${GCP_SPOT_16_MACHINE_TYPE?}
       preemptible: true
-      spotZones: "asia-south2-a,asia-south2-b,asia-south2-c,europe-west2-a,europe-west2-b,europe-west2-c,northamerica-northeast2-b,northamerica-northeast2-c,southamerica-east1-a,southamerica-east1-b,southamerica-east1-c"
-      diskType: hyperdisk-balanced
+      spotZones: "${GCP_SPOT_16_ZONES?}"
+      diskType: ${GCP_SPOT_16_DISK_TYPE?}
       buildDirectory: /dev/shm/bk
     retry:
       manual:
@@ -40,10 +40,10 @@ steps:
     agents:
       provider: gcp
       image: family/elasticsearch-ubuntu-2404
-      machineType: n4-highmem-16
+      machineType: ${GCP_SPOT_32_MACHINE_TYPE?}
       preemptible: true
-      spotZones: "asia-south2-a,asia-south2-b,asia-south2-c,europe-west2-a,europe-west2-b,europe-west2-c,northamerica-northeast2-b,northamerica-northeast2-c,southamerica-east1-a,southamerica-east1-b,southamerica-east1-c"
-      diskType: hyperdisk-balanced
+      spotZones: "${GCP_SPOT_32_ZONES?}"
+      diskType: ${GCP_SPOT_32_DISK_TYPE?}
       buildDirectory: /dev/shm/bk
     retry:
       manual:
@@ -67,10 +67,10 @@ steps:
     agents:
       provider: gcp
       image: family/elasticsearch-ubuntu-2404
-      machineType: n4-highmem-16
+      machineType: ${GCP_SPOT_32_MACHINE_TYPE?}
       preemptible: true
-      spotZones: "asia-south2-a,asia-south2-b,asia-south2-c,europe-west2-a,europe-west2-b,europe-west2-c,northamerica-northeast2-b,northamerica-northeast2-c,southamerica-east1-a,southamerica-east1-b,southamerica-east1-c"
-      diskType: hyperdisk-balanced
+      spotZones: "${GCP_SPOT_32_ZONES?}"
+      diskType: ${GCP_SPOT_32_DISK_TYPE?}
       buildDirectory: /dev/shm/bk
     retry:
       manual:
@@ -94,10 +94,10 @@ steps:
     agents:
       provider: gcp
       image: family/elasticsearch-ubuntu-2404
-      machineType: n4-highmem-16
+      machineType: ${GCP_SPOT_32_MACHINE_TYPE?}
       preemptible: true
-      spotZones: "asia-south2-a,asia-south2-b,asia-south2-c,europe-west2-a,europe-west2-b,europe-west2-c,northamerica-northeast2-b,northamerica-northeast2-c,southamerica-east1-a,southamerica-east1-b,southamerica-east1-c"
-      diskType: hyperdisk-balanced
+      spotZones: "${GCP_SPOT_32_ZONES?}"
+      diskType: ${GCP_SPOT_32_DISK_TYPE?}
       buildDirectory: /dev/shm/bk
     retry:
       manual:
@@ -121,10 +121,10 @@ steps:
     agents:
       provider: gcp
       image: family/elasticsearch-ubuntu-2404
-      machineType: n4-highmem-16
+      machineType: ${GCP_SPOT_32_MACHINE_TYPE?}
       preemptible: true
-      spotZones: "asia-south2-a,asia-south2-b,asia-south2-c,europe-west2-a,europe-west2-b,europe-west2-c,northamerica-northeast2-b,northamerica-northeast2-c,southamerica-east1-a,southamerica-east1-b,southamerica-east1-c"
-      diskType: hyperdisk-balanced
+      spotZones: "${GCP_SPOT_32_ZONES?}"
+      diskType: ${GCP_SPOT_32_DISK_TYPE?}
       buildDirectory: /dev/shm/bk
     retry:
       manual:
@@ -148,10 +148,10 @@ steps:
     agents:
       provider: gcp
       image: family/elasticsearch-ubuntu-2404
-      machineType: n4-highmem-16
+      machineType: ${GCP_SPOT_32_MACHINE_TYPE?}
       preemptible: true
-      spotZones: "asia-south2-a,asia-south2-b,asia-south2-c,europe-west2-a,europe-west2-b,europe-west2-c,northamerica-northeast2-b,northamerica-northeast2-c,southamerica-east1-a,southamerica-east1-b,southamerica-east1-c"
-      diskType: hyperdisk-balanced
+      spotZones: "${GCP_SPOT_32_ZONES?}"
+      diskType: ${GCP_SPOT_32_DISK_TYPE?}
       buildDirectory: /dev/shm/bk
     retry:
       manual:
@@ -175,10 +175,10 @@ steps:
     agents:
       provider: gcp
       image: family/elasticsearch-ubuntu-2404
-      machineType: n4-highmem-16
+      machineType: ${GCP_SPOT_32_MACHINE_TYPE?}
       preemptible: true
-      spotZones: "asia-south2-a,asia-south2-b,asia-south2-c,europe-west2-a,europe-west2-b,europe-west2-c,northamerica-northeast2-b,northamerica-northeast2-c,southamerica-east1-a,southamerica-east1-b,southamerica-east1-c"
-      diskType: hyperdisk-balanced
+      spotZones: "${GCP_SPOT_32_ZONES?}"
+      diskType: ${GCP_SPOT_32_DISK_TYPE?}
       buildDirectory: /dev/shm/bk
     retry:
       manual:
@@ -202,10 +202,10 @@ steps:
     agents:
       provider: gcp
       image: family/elasticsearch-ubuntu-2404
-      machineType: n4-highmem-16
+      machineType: ${GCP_SPOT_32_MACHINE_TYPE?}
       preemptible: true
-      spotZones: "asia-south2-a,asia-south2-b,asia-south2-c,europe-west2-a,europe-west2-b,europe-west2-c,northamerica-northeast2-b,northamerica-northeast2-c,southamerica-east1-a,southamerica-east1-b,southamerica-east1-c"
-      diskType: hyperdisk-balanced
+      spotZones: "${GCP_SPOT_32_ZONES?}"
+      diskType: ${GCP_SPOT_32_DISK_TYPE?}
       buildDirectory: /dev/shm/bk
     retry:
       manual:
@@ -229,10 +229,10 @@ steps:
     agents:
       provider: gcp
       image: family/elasticsearch-ubuntu-2404
-      machineType: n4-highmem-16
+      machineType: ${GCP_SPOT_32_MACHINE_TYPE?}
       preemptible: true
-      spotZones: "asia-south2-a,asia-south2-b,asia-south2-c,europe-west2-a,europe-west2-b,europe-west2-c,northamerica-northeast2-b,northamerica-northeast2-c,southamerica-east1-a,southamerica-east1-b,southamerica-east1-c"
-      diskType: hyperdisk-balanced
+      spotZones: "${GCP_SPOT_32_ZONES?}"
+      diskType: ${GCP_SPOT_32_DISK_TYPE?}
       buildDirectory: /dev/shm/bk
     retry:
       manual:
@@ -256,10 +256,10 @@ steps:
     agents:
       provider: gcp
       image: family/elasticsearch-ubuntu-2404
-      machineType: n4-highmem-16
+      machineType: ${GCP_SPOT_32_MACHINE_TYPE?}
       preemptible: true
-      spotZones: "asia-south2-a,asia-south2-b,asia-south2-c,europe-west2-a,europe-west2-b,europe-west2-c,northamerica-northeast2-b,northamerica-northeast2-c,southamerica-east1-a,southamerica-east1-b,southamerica-east1-c"
-      diskType: hyperdisk-balanced
+      spotZones: "${GCP_SPOT_32_ZONES?}"
+      diskType: ${GCP_SPOT_32_DISK_TYPE?}
       buildDirectory: /dev/shm/bk
     retry:
       manual:
@@ -283,10 +283,10 @@ steps:
     agents:
       provider: gcp
       image: family/elasticsearch-ubuntu-2404
-      machineType: n4-highmem-16
+      machineType: ${GCP_SPOT_32_MACHINE_TYPE?}
       preemptible: true
-      spotZones: "asia-south2-a,asia-south2-b,asia-south2-c,europe-west2-a,europe-west2-b,europe-west2-c,northamerica-northeast2-b,northamerica-northeast2-c,southamerica-east1-a,southamerica-east1-b,southamerica-east1-c"
-      diskType: hyperdisk-balanced
+      spotZones: "${GCP_SPOT_32_ZONES?}"
+      diskType: ${GCP_SPOT_32_DISK_TYPE?}
       buildDirectory: /dev/shm/bk
     retry:
       manual:
@@ -316,10 +316,10 @@ steps:
         agents:
           provider: gcp
           image: family/elasticsearch-ubuntu-2404
-          machineType: n4-standard-16
+          machineType: ${GCP_SPOT_16_MACHINE_TYPE?}
           preemptible: true
-          spotZones: "asia-south2-a,asia-south2-b,asia-south2-c,europe-west2-a,europe-west2-b,europe-west2-c,northamerica-northeast2-b,northamerica-northeast2-c,southamerica-east1-a,southamerica-east1-b,southamerica-east1-c"
-          diskType: hyperdisk-balanced
+          spotZones: "${GCP_SPOT_16_ZONES?}"
+          diskType: ${GCP_SPOT_16_DISK_TYPE?}
           buildDirectory: /dev/shm/bk
         env:
           BWC_VERSION: "{{matrix.BWC_VERSION}}"

@@ -15,9 +15,10 @@ import org.apache.lucene.analysis.compound.hyphenation.HyphenationTree;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.env.Environment;
 import org.elasticsearch.index.IndexSettings;
+import org.elasticsearch.index.analysis.Analysis;
 import org.xml.sax.InputSource;
 
-import java.io.InputStream;
+import java.io.ByteArrayInputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 
@@ -43,8 +44,11 @@ public class HyphenationCompoundWordTokenFilterFactory extends AbstractCompoundW
         Path hyphenationPatternsFile = env.configDir().resolve(hyphenationPatternsPath);
 
         try {
-            InputStream in = Files.newInputStream(hyphenationPatternsFile);
-            hyphenationTree = HyphenationCompoundWordTokenFilter.getHyphenationTree(new InputSource(in));
+            byte[] hyphenationPatterns = Files.readAllBytes(hyphenationPatternsFile);
+            Analysis.validateResourceContent(hyphenationPatterns, "hyphenation_patterns_path", hyphenationPatternsFile);
+            hyphenationTree = HyphenationCompoundWordTokenFilter.getHyphenationTree(
+                new InputSource(new ByteArrayInputStream(hyphenationPatterns))
+            );
         } catch (Exception e) {
             throw new IllegalArgumentException("Exception while reading hyphenation_patterns_path.", e);
         }

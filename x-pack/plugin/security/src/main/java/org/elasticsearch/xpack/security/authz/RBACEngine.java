@@ -155,15 +155,6 @@ public class RBACEngine implements AuthorizationEngine {
         SearchTransportService.RENEW_CONTEXTS_ACTION_NAME
     );
 
-    /**
-     * They close or renew the readers of a point in time by its id, and read nothing. Only a search on it is authorized on its
-     * indices, which a user whose privileges come through an alias can't name.
-     */
-    private static final Set<String> POINT_IN_TIME_LIFECYCLE_ACTIONS = Set.of(
-        TransportClosePointInTimeAction.TYPE.name(),
-        TransportRenewPointInTimeAction.TYPE.name()
-    );
-
     private final Settings settings;
     private final CompositeRolesStore rolesStore;
     private final FieldPermissionsCache fieldPermissionsCache;
@@ -419,7 +410,13 @@ public class RBACEngine implements AuthorizationEngine {
                 return SubscribableListener.newSucceeded(
                     role.checkIndicesAction(action) ? IndexAuthorizationResult.ALLOW_NO_INDICES : IndexAuthorizationResult.DENIED
                 );
-            } else if (POINT_IN_TIME_LIFECYCLE_ACTIONS.contains(action)) {
+            } else if (action.equals(TransportRenewPointInTimeAction.TYPE.name())) {
+                // The id holds concrete indices, which a user whose privileges come through an alias can't name. So the caller needs the
+                // privilege on some index. Without any, no one can keep the readers of another user open.
+                return SubscribableListener.newSucceeded(
+                    role.checkIndicesAction(action) ? IndexAuthorizationResult.ALLOW_NO_INDICES : IndexAuthorizationResult.DENIED
+                );
+            } else if (action.equals(TransportClosePointInTimeAction.TYPE.name())) {
                 return SubscribableListener.newSucceeded(IndexAuthorizationResult.ALLOW_NO_INDICES);
             } else {
                 assert false

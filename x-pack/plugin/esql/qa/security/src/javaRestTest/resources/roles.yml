@@ -62,6 +62,14 @@ alias_user1:
       privileges:
         - read
 
+# Reads index-user1 through first-alias only, and index-user2 by its name.
+alias_and_index_user:
+  cluster: []
+  indices:
+    - names: [ 'first-alias', 'index-user2' ]
+      privileges:
+        - read
+
 alias_user2:
   cluster: []
   indices:

@@ -28,23 +28,29 @@ import java.util.TreeSet;
  * Field caps knows these names. It resolves the pattern as the user, wildcards and exclusions included, so nothing has to
  * resolve them again.
  *
- * @param expressions what field caps resolved on each cluster, by its alias. A cluster that didn't report it is missing.
- * @param flat        whether the pattern was resolved across projects. Then each expression is the user's own and security
- *                    recorded what it granted. Otherwise security replaced the expressions with what it granted.
+ * @param expressions  what field caps resolved on each cluster, by its alias. A cluster that didn't report it is missing.
+ * @param crossProject whether the pattern was resolved across projects. Then each expression is the user's own and security
+ *                     recorded what it granted. Otherwise security replaced the expressions with what it granted.
  */
-public record GrantedNames(Map<String, List<ResolvedIndexExpression>> expressions, boolean flat) {
+public record GrantedNames(Map<String, List<ResolvedIndexExpression>> expressions, boolean crossProject) {
     /**
      * Nothing is known, so the concrete indices are the only names.
      */
     public static final GrantedNames UNKNOWN = new GrantedNames(Map.of(), false);
 
-    public static GrantedNames from(FieldCapabilitiesResponse caps, boolean flat) {
+    /**
+     * The names field caps reports for the pattern it resolved. It reports them only when the request asks for them, and a
+     * cluster that is too old never does.
+     *
+     * @param crossProject whether the request resolved the pattern across projects
+     */
+    public static GrantedNames from(FieldCapabilitiesResponse caps, boolean crossProject) {
         Map<String, List<ResolvedIndexExpression>> expressions = new HashMap<>();
         if (caps.getResolvedLocally() != null) {
             expressions.put(RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY, resolved(caps.getResolvedLocally()));
         }
         caps.getResolvedRemotely().forEach((cluster, remotely) -> expressions.put(cluster, resolved(remotely)));
-        return new GrantedNames(expressions, flat);
+        return new GrantedNames(expressions, crossProject);
     }
 
     private static List<ResolvedIndexExpression> resolved(ResolvedIndexExpressions expressions) {
@@ -59,20 +65,23 @@ public record GrantedNames(Map<String, List<ResolvedIndexExpression>> expression
      * themselves if the user may name every one of them, or if security doesn't restrict the user.
      */
     public Collection<String> namesOf(String clusterAlias, Collection<String> concreteIndices) {
+        // a wildcard can resolve to thousands of indices, and each of them is looked up here
+        Set<String> concrete = Set.copyOf(concreteIndices);
         Set<String> granted = new TreeSet<>();
         for (ResolvedIndexExpression expression : expressions.getOrDefault(clusterAlias, List.of())) {
             Set<String> resolved = expression.localExpressions().indices();
-            if (flat) {
+            if (crossProject) {
                 granted.addAll(resolved);
             } else if (isUnresolved(expression.original())) {
-                // security would have replaced it, so there is none on this cluster
+                // Security replaces every wildcard with the names it grants, and drops one that grants none. So nothing restricts
+                // the user on this cluster, and the expressions would resolve again without the exclusions of the query.
                 return concreteIndices;
-            } else if (resolved.stream().anyMatch(concreteIndices::contains)) {
+            } else if (resolved.stream().anyMatch(concrete::contains)) {
                 // not a name that only reaches indices the query left out
                 granted.add(expression.original());
             }
         }
-        return granted.isEmpty() || granted.containsAll(concreteIndices) ? concreteIndices : granted;
+        return granted.isEmpty() || granted.containsAll(concrete) ? concreteIndices : granted;
     }
 
     /**

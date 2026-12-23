@@ -47,6 +47,15 @@ public class GrantedNamesTests extends ESTestCase {
         assertThat(names.namesOf("", List.of(".ds-logs-1", ".ds-logs-2")), containsInAnyOrder("logs"));
     }
 
+    /**
+     * {@code first-alias,idx-*} of a user who reads {@code index-1} through the alias only, and one of the indices of the wildcard.
+     * Security replaced the wildcard with that index, so the names never include {@code index-1} itself.
+     */
+    public void testAnAliasNextToAWildcardThatGrantsAnIndex() {
+        GrantedNames names = local(resolved("first-alias", "index-1"), resolved("idx-1", "idx-1"));
+        assertThat(names.namesOf("", List.of("index-1", "idx-1")), containsInAnyOrder("first-alias", "idx-1"));
+    }
+
     /** The request filter or an exclusion can leave out every index of a name. Opening it could fail on a block of that index. */
     public void testLeavesOutANameThatReachesNoIndexOfTheQuery() {
         GrantedNames names = local(resolved("alias", "index-1"), resolved("other-alias", "index-2"));

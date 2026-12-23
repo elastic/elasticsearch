@@ -469,7 +469,7 @@ public class EsqlSession {
     private volatile PlanSnapshot planSnapshot = PlanSnapshot.EMPTY;
 
     /**
-     * The names under which the query may read the indices of each of its patterns.
+     * The names under which the query may read the indices of each of its patterns, by {@link EsRelation#indexPattern()}.
      */
     private volatile Map<String, GrantedNames> grantedNames = Map.of();
 
@@ -4045,13 +4045,24 @@ public class EsqlSession {
         return physicalPlan;
     }
 
-    private static Map<String, GrantedNames> grantedNames(Collection<IndexResolution> main, Collection<IndexResolution> linked) {
+    /**
+     * {@code known} with the names of every pattern that {@code main} and {@code linked} resolved. A query whose analysis fails with
+     * its filter is analyzed again without it. The later names replace the ones of the same pattern, since its plan reads the
+     * indices of the later resolution. A pattern the later one lacks keeps its names.
+     */
+    static Map<String, GrantedNames> withGrantedNames(
+        Map<String, GrantedNames> known,
+        Collection<IndexResolution> main,
+        Collection<IndexResolution> linked
+    ) {
         Map<String, GrantedNames> names = new HashMap<>();
         Stream.concat(main.stream(), linked.stream())
             .filter(IndexResolution::isValid)
             .map(IndexResolution::get)
             .forEach(index -> names.putIfAbsent(index.name(), index.grantedNames()));
-        return names;
+        Map<String, GrantedNames> all = new HashMap<>(known);
+        all.putAll(names);
+        return all;
     }
 
     private LogicalPlan analyzedPlan(
@@ -4069,7 +4080,7 @@ public class EsqlSession {
             indexResolutions.add(r.exemplarsResolution());
         }
         handleFieldCapsFailures(configuration.allowPartialResults(), executionInfo, indexResolutions);
-        grantedNames = grantedNames(indexResolutions, r.linkedResolution().values());
+        grantedNames = withGrantedNames(grantedNames, indexResolutions, r.linkedResolution().values());
         AnalyzerContext analyzerContext = new AnalyzerContext(
             configuration,
             functionRegistry,

@@ -50,6 +50,9 @@ public record EsIndex(
         this(name, mapping, indexProperties, originalIndices, concreteIndices, fieldSemantics, GrantedNames.UNKNOWN);
     }
 
+    /**
+     * This index with the names under which the query may read it, see {@link GrantedNames}.
+     */
     public EsIndex withGrantedNames(GrantedNames grantedNames) {
         return new EsIndex(name, mapping, indexProperties, originalIndices, concreteIndices, fieldSemantics, grantedNames);
     }

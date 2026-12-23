@@ -171,6 +171,7 @@ public class EsqlSecurityIT extends ESRestTestCase {
         .user("metadata1_alias_read2", "x-pack-test-password", "metadata1_alias_read2", false)
         .user("alias_user1", "x-pack-test-password", "alias_user1", false)
         .user("alias_user2", "x-pack-test-password", "alias_user2", false)
+        .user("alias_and_index_user", "x-pack-test-password", "alias_and_index_user", false)
         .user("logs_foo_all", "x-pack-test-password", "logs_foo_all", false)
         .user("logs_foo_16_only", "x-pack-test-password", "logs_foo_16_only", false)
         .user("logs_foo_after_2021", "x-pack-test-password", "logs_foo_after_2021", false)
@@ -1083,6 +1084,45 @@ public class EsqlSecurityIT extends ESRestTestCase {
             assertOK(resp);
             assertThat("from " + from, entityAsMap(resp).get("values"), equalTo(List.of(List.of(1, 31.0))));
         }
+    }
+
+    /**
+     * The user reads one index through its alias only, and may name the other index that the wildcard matches.
+     */
+    public void testAliasNextToAWildcardThatGrantsAnIndexWithInlineStats() throws Exception {
+        String inlineStats = " | INLINE STATS c = COUNT(*) | STATS rows = COUNT(*), c = MAX(c)";
+        for (String from : List.of("first-alias,index-*", "first-*,index-*")) {
+            Response resp = runESQLCommand("alias_and_index_user", "FROM " + from + inlineStats);
+            assertThat(from, entityAsMap(resp).get("values"), equalTo(List.of(List.of(3, 3))));
+        }
+    }
+
+    /**
+     * Each pattern of the query opens under its own names, whichever way the query writes it.
+     */
+    public void testAliasOnlyPrivilegesWithASubqueryOverASecondPattern() throws Exception {
+        for (String from : List.of("first-alias", "first-*")) {
+            for (String second : List.of("lookup-first-alias", "lookup-first-*")) {
+                String query = "FROM " + from + " | WHERE org IN (FROM " + second + " | KEEP org) | KEEP value, org | LIMIT 10";
+                Response resp = runESQLCommand("alias_user1", query);
+                assertThat(query, entityAsMap(resp).get("values"), equalTo(List.of(List.of(31.0, "sales"))));
+            }
+        }
+    }
+
+    /**
+     * The request filter matches no index, so the first analysis knows no column and fails. The query is analyzed again without
+     * the filter, and its snapshot still opens on the alias.
+     */
+    public void testAliasOnlyPrivilegesAfterAnAnalysisWithoutTheFilter() throws Exception {
+        XContentBuilder json = JsonXContent.contentBuilder().startObject();
+        json.field("query", "FROM first-* | INLINE STATS total = COUNT(value) | STATS rows = COUNT(*), total = MAX(total) | LIMIT 10");
+        json.startObject("filter").startObject("range").startObject("value").field("gt", 1000).endObject().endObject().endObject();
+        Request request = new Request("POST", "_query");
+        request.setJsonEntity(Strings.toString(json.endObject()));
+        setUser(request, "alias_user1");
+        List<Object> noRows = Arrays.asList(0, null);
+        assertThat(entityAsMap(client().performRequest(request)).get("values"), equalTo(List.of(noRows)));
     }
 
     /**

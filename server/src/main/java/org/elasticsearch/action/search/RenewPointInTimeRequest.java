@@ -21,8 +21,8 @@ import java.util.Objects;
 
 /**
  * Renews the readers of a point in time, see {@link TransportRenewPointInTimeAction}. Like {@link ClosePointInTimeRequest} it
- * names no indices: it reads nothing, and a user whose privileges come through an alias can't name the ones of the point in
- * time.
+ * names no indices, since a user whose privileges come through an alias can't name the ones of the point in time. Security
+ * requires the privilege to renew on some index instead.
  */
 public class RenewPointInTimeRequest extends UntypedActionRequest {
     private final BytesReference id;

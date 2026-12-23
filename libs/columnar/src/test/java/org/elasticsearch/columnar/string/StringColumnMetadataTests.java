@@ -337,6 +337,70 @@ public class StringColumnMetadataTests extends ColumnarStringTestCase {
         });
     }
 
+    public void testVersionFiveKeepsOneSlotForTermsAndOneForTheBounds() throws IOException {
+        final BytesRef[] docValues = uniqueValues(between(50, 400));
+        withColumnWithSummary(docValues, (metadata, reader) -> {
+            final StringColumnMetadata.Plain.Skipper ranges = new StringColumnMetadata.Plain.Skipper(ChunkRangeSkip.ID, 8, 3, 5);
+            final StringColumnMetadata.Plain.Skipper filters = new StringColumnMetadata.Plain.Skipper(
+                randomFrom(SortedSeparatorsSkip.ID, BloomSkip.ID),
+                16,
+                2,
+                7
+            );
+            final FormatVersion five = FormatVersion.VERSION_PLAIN_CHUNK_RANGES;
+            for (StringColumnMetadata.Plain.Skipper[] skippers : new StringColumnMetadata.Plain.Skipper[][] {
+                {},
+                { filters },
+                { ranges },
+                { filters, ranges } }) {
+                final StringColumnMetadata read = roundTrip(plainOf(metadata).withSkippers(skippers), docValues.length, five);
+                assertArrayEquals(skippers, plainOf(read).skippers());
+                assertSameSummary(metadata.summary(), read.summary());
+            }
+            // The slots have an order, so the regions come back with the one that serves terms first.
+            final StringColumnMetadata reordered = roundTrip(plainOf(metadata).withSkippers(ranges, filters), docValues.length, five);
+            assertArrayEquals(new StringColumnMetadata.Plain.Skipper[] { filters, ranges }, plainOf(reordered).skippers());
+        });
+    }
+
+    public void testVersionFiveHoldsOneRegionOfEachRole() throws IOException {
+        final BytesRef[] docValues = uniqueValues(between(50, 400));
+        withColumn(singleValued(docValues), NO_SUMMARY, (column, reader) -> {
+            final StringColumnMetadata.Plain.Skipper ranges = new StringColumnMetadata.Plain.Skipper(ChunkRangeSkip.ID, 0, 1, 1);
+            final StringColumnMetadata.Plain.Skipper filters = new StringColumnMetadata.Plain.Skipper(BloomSkip.ID, 0, 1, 1);
+            final StringColumnMetadata.Plain.Skipper separators = new StringColumnMetadata.Plain.Skipper(SortedSeparatorsSkip.ID, 8, 1, 1);
+            final FormatVersion five = FormatVersion.VERSION_PLAIN_CHUNK_RANGES;
+            expectThrows(IllegalStateException.class, () -> written(plainOf(column).withSkippers(filters, separators), five));
+            expectThrows(IllegalStateException.class, () -> written(plainOf(column).withSkippers(ranges, filters, ranges), five));
+        });
+    }
+
+    public void testVersionFiveSlotsHoldNothingElse() throws IOException {
+        final BytesRef[] docValues = uniqueValues(between(50, 400));
+        withColumn(singleValued(docValues), NO_SUMMARY, (column, reader) -> {
+            final FormatVersion five = FormatVersion.VERSION_PLAIN_CHUNK_RANGES;
+            final byte[] none = written(plainOf(column).withSkippers(), five);
+            final byte[] termsOnly = written(
+                plainOf(column).withSkippers(new StringColumnMetadata.Plain.Skipper(BloomSkip.ID, 0, 1, 1)),
+                five
+            );
+            final byte[] boundsOnly = written(
+                plainOf(column).withSkippers(new StringColumnMetadata.Plain.Skipper(ChunkRangeSkip.ID, 0, 1, 1)),
+                five
+            );
+            // The first byte that differs from a column with no regions is the kind of the slot that holds the region.
+            termsOnly[Arrays.mismatch(none, termsOnly)] = ChunkRangeSkip.ID;
+            boundsOnly[Arrays.mismatch(none, boundsOnly)] = randomFrom(SortedSeparatorsSkip.ID, BloomSkip.ID);
+            for (byte[] bytes : new byte[][] { termsOnly, boundsOnly }) {
+                final CorruptIndexException e = expectThrows(
+                    CorruptIndexException.class,
+                    () -> StringColumnMetadata.readFrom(new ByteArrayDataInput(bytes), docValues.length, five)
+                );
+                assertThat(e.getMessage(), containsString("skip kind"));
+            }
+        });
+    }
+
     public void testTheLookupsByKindFindTheRegionThatServesTermsAndTheBounds() throws IOException {
         final BytesRef[] docValues = uniqueValues(between(50, 400));
         withColumn(singleValued(docValues), NO_SUMMARY, (column, reader) -> {

@@ -257,11 +257,12 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
         }
 
         /**
-         * Reads the regions of a column. From {@link FormatVersion#VERSION_PLAIN_CHUNK_RANGES} they are a count followed by
-         * the regions; before it, one optional region.
+         * Reads the regions of a column. From {@link FormatVersion#VERSION_PLAIN_SKIP_LIST} they are a count followed by the
+         * regions. {@link FormatVersion#VERSION_PLAIN_CHUNK_RANGES} has a slot for the region that serves terms and order and
+         * one for the bounds of the chunks, and earlier versions have the first only.
          */
         static Skipper[] readSkippers(DataInput in, long numValues, FormatVersion formatVersion) throws IOException {
-            if (formatVersion.onOrAfter(FormatVersion.VERSION_PLAIN_CHUNK_RANGES)) {
+            if (formatVersion.onOrAfter(FormatVersion.VERSION_PLAIN_SKIP_LIST)) {
                 final int count = in.readVInt();
                 if (count < 0 || count > MAX_SKIPPERS) {
                     throw new CorruptIndexException("invalid number of plain skippers [" + count + "]", in);
@@ -278,11 +279,30 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
                 }
                 return skippers;
             }
-            if (formatVersion.onOrAfter(FormatVersion.VERSION_SKIP_INDEX_PLAIN)) {
-                final Skipper skipper = Skipper.readOptionally(in, numValues, formatVersion);
+            if (formatVersion.onOrAfter(FormatVersion.VERSION_SKIP_INDEX_PLAIN) == false) {
+                return NO_SKIPPERS;
+            }
+            final Skipper skipper = Skipper.readOptionally(in, numValues, formatVersion);
+            if (skipper != null && skipper.kind() == ChunkRangeSkip.ID) {
+                throw new CorruptIndexException(
+                    "the skip region that serves terms and order of a plain column has the skip kind [" + skipper.kind() + "]",
+                    in
+                );
+            }
+            if (formatVersion.onOrAfter(FormatVersion.VERSION_PLAIN_CHUNK_RANGES) == false) {
                 return skipper == null ? NO_SKIPPERS : new Skipper[] { skipper };
             }
-            return NO_SKIPPERS;
+            final Skipper chunkRanges = Skipper.readOptionally(in, numValues, formatVersion);
+            if (chunkRanges != null && chunkRanges.kind() != ChunkRangeSkip.ID) {
+                throw new CorruptIndexException(
+                    "the bounds of the chunks of a plain column have the skip kind [" + chunkRanges.kind() + "]",
+                    in
+                );
+            }
+            if (skipper == null) {
+                return chunkRanges == null ? NO_SKIPPERS : new Skipper[] { chunkRanges };
+            }
+            return chunkRanges == null ? new Skipper[] { skipper } : new Skipper[] { skipper, chunkRanges };
         }
 
         /** Takes the array over: the caller does not change it afterwards. */
@@ -403,11 +423,25 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
         public void writeBody(DataOutput out, FormatVersion formatVersion) throws IOException {
             values.writeTo(out, formatVersion);
             out.writeByte((byte) (valuesWorthNaming ? 1 : 0));
-            if (formatVersion.onOrAfter(FormatVersion.VERSION_PLAIN_CHUNK_RANGES)) {
+            if (formatVersion.onOrAfter(FormatVersion.VERSION_PLAIN_SKIP_LIST)) {
                 out.writeVInt(skippers.length);
                 for (Skipper skipper : skippers) {
                     skipper.writeTo(out);
                 }
+            } else if (formatVersion.onOrAfter(FormatVersion.VERSION_PLAIN_CHUNK_RANGES)) {
+                final Skipper terms = skipper();
+                final Skipper bounds = chunkRanges();
+                if (skippers.length > (terms == null ? 0 : 1) + (bounds == null ? 0 : 1)) {
+                    throw new IllegalStateException(
+                        "format version ["
+                            + formatVersion.version()
+                            + "] holds one region that serves terms and one that bounds the chunks, got ["
+                            + skippers.length
+                            + "]"
+                    );
+                }
+                writeSlot(out, terms);
+                writeSlot(out, bounds);
             } else if (formatVersion.onOrAfter(FormatVersion.VERSION_SKIP_INDEX_PLAIN)) {
                 if (skippers.length > 1) {
                     throw new IllegalStateException(
@@ -425,6 +459,14 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
                 }
             } else if (skippers.length > 0) {
                 throw new IllegalStateException("format version [" + formatVersion.version() + "] has no room for a plain skipper");
+            }
+        }
+
+        private static void writeSlot(DataOutput out, Skipper skipper) throws IOException {
+            if (skipper == null) {
+                out.writeByte(Skipper.NONE);
+            } else {
+                skipper.writeTo(out);
             }
         }
     }
@@ -716,7 +758,7 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
      * {@link org.elasticsearch.columnar.substrate.ColumnarCodecUtil#checkHeader}. Fields added in a later
      * layout version are gated on it:
      * <pre>{@code
-     * if (formatVersion.onOrAfter(FormatVersion.VERSION_PLAIN_CHUNK_RANGES)) {
+     * if (formatVersion.onOrAfter(FormatVersion.VERSION_PLAIN_SKIP_LIST)) {
      *     skippers = Plain.readSkippers(in, numValues, formatVersion);
      * }
      * }</pre>

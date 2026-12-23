@@ -5075,6 +5075,15 @@ public class EsqlCapabilities {
         RUNTIME_SCORE_FIX,
 
         /**
+         * A {@code _score} predicate combined using {@code AND} with a search that stays above a {@code LOOKUP JOIN}, a
+         * {@code JOIN} on a subquery or an {@code INLINE STATS} grouped by {@code _score}, such as a runtime {@code MATCH}, stays
+         * above the join with that search and sees its score, rather than being pushed below the join where it sees the score from
+         * before it. Adjacent {@code WHERE}s are combined that way, so the {@code _score} predicate can be in an earlier or a
+         * later {@code WHERE} than the search.
+         */
+        FIX_SCORE_PREDICATE_PUSHED_BELOW_JOIN,
+
+        /**
          * A column declared {@code date} over a Parquet column the file renders {@code date_nanos} decodes straight
          * to milliseconds. The read this widens is {@code TIMESTAMP(MICROS)}: older nodes scaled to nanoseconds
          * first, so a value outside 1677-09-21 .. 2262-04-11 answered {@code null} although {@code date} covers it.

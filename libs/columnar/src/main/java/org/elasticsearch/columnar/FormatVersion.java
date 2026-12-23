@@ -18,7 +18,7 @@ package org.elasticsearch.columnar;
  * branches on a named constant to read fields added in a later layout version:
  * <pre>{@code
  * if (formatVersion.onOrAfter(FormatVersion.VERSION_SKIP_INDEX_PLAIN)) {
- *     skipper = Plain.Skipper.readOptionally(in, numValues);
+ *     skipper = Plain.Skipper.readOptionally(in, numValues, formatVersion);
  * }
  * }</pre>
  *
@@ -72,8 +72,22 @@ public record FormatVersion(int version) {
     /** The length a reader reports for a part whose length the metadata of its format version does not record. */
     public static final long UNKNOWN_LENGTH = -1;
 
+    /**
+     * A dictionary column's metadata records, after its escape ranks, whether the Bloom filters of its escaped values are
+     * in the skip index, and where. A column with escapes may then keep the bounds of its ordinals, which an older reader
+     * would take to hold no escape. Membership filters on plain chunks are written at this version too. {@link #BASELINE}
+     * and {@link #VERSION_SKIP_INDEX_PLAIN} metadata have none of this.
+     */
+    public static final FormatVersion VERSION_MEMBERSHIP_FILTER = new FormatVersion(4);
+
+    /**
+     * The metadata of a plain string column has a second skipper slot, for the bounds of each chunk of a column that is
+     * not in order. A {@link #VERSION_MEMBERSHIP_FILTER} reader does not read that field.
+     */
+    public static final FormatVersion VERSION_PLAIN_CHUNK_RANGES = new FormatVersion(5);
+
     /** The layout a new segment is written in. */
-    public static final FormatVersion CURRENT = VERSION_NO_NULL_SLOTS;
+    public static final FormatVersion CURRENT = VERSION_PLAIN_CHUNK_RANGES;
 
     public FormatVersion {
         if (version < 0) {

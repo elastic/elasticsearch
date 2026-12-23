@@ -26,6 +26,7 @@ import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.compute.data.BlockFactoryProvider;
 import org.elasticsearch.compute.data.BlockUtils;
@@ -142,6 +143,7 @@ import org.elasticsearch.xpack.esql.planner.PlannerSettings;
 import org.elasticsearch.xpack.esql.planner.PlannerUtils;
 import org.elasticsearch.xpack.esql.planner.mapper.Mapper;
 import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
+import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 import org.elasticsearch.xpack.esql.plugin.TransportActionServices;
 import org.elasticsearch.xpack.esql.telemetry.Metrics;
 import org.elasticsearch.xpack.esql.telemetry.PlanTelemetry;
@@ -178,6 +180,7 @@ import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.sameInstance;
+import static org.hamcrest.Matchers.startsWith;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 
@@ -1464,6 +1467,25 @@ public class EsqlSessionTests extends ESTestCase {
         );
     }
 
+    public void testPreAnalyzeExternalSourcesForwardsExternalPagedReducers() {
+        String path = "s3://bucket/logs/*/*.csv";
+        LogicalPlan plan = new Aggregate(
+            EMPTY,
+            new UnresolvedExternalRelation(EMPTY, Literal.keyword(EMPTY, path), Map.of()),
+            List.of(),
+            List.of()
+        );
+
+        assertTrue("default configuration enables external_paged_reducers", captureExternalResolve(plan, path).externalPagedReducers());
+
+        QueryPragmas eagerPragmas = new QueryPragmas(Settings.builder().put(QueryPragmas.EXTERNAL_PAGED_REDUCERS.getKey(), false).build());
+        Configuration eagerCfg = EsqlTestUtils.configuration(eagerPragmas, "", TEST_PARSER.createStatement("FROM test"));
+        assertFalse(
+            "preAnalyzeExternalSources must forward pragmas().externalPagedReducers()=false",
+            captureExternalResolve(plan, path, null, eagerCfg).externalPagedReducers()
+        );
+    }
+
     /**
      * The pruning inputs are per spec, not per resource. Two datasets over one path whose {@code partition_spec}
      * binds a different column each get the hints and folder range their own spec earns: one binds
@@ -1540,11 +1562,12 @@ public class EsqlSessionTests extends ESTestCase {
         Set<ExternalSourceSpec> specsRequiringStats,
         Set<ExternalSourceSpec> specsReadingNoRows,
         Map<ExternalSourceSpec, List<PartitionFilterHintExtractor.PartitionFilterHint>> filterHints,
-        Map<ExternalSourceSpec, FolderRangePredicate> folderRanges
+        Map<ExternalSourceSpec, FolderRangePredicate> folderRanges,
+        boolean externalPagedReducers
     ) {}
 
     private static CapturedExternalResolve captureExternalResolve(LogicalPlan plan, String path) {
-        return captureExternalResolve(plan, path, null);
+        return captureExternalResolve(plan, path, null, TEST_CFG);
     }
 
     private static CapturedExternalResolve captureExternalResolve(
@@ -1552,12 +1575,22 @@ public class EsqlSessionTests extends ESTestCase {
         String path,
         @Nullable QueryDslTimestampBoundsExtractor.TimestampBounds listingBounds
     ) {
+        return captureExternalResolve(plan, path, listingBounds, TEST_CFG);
+    }
+
+    private static CapturedExternalResolve captureExternalResolve(
+        LogicalPlan plan,
+        String path,
+        @Nullable QueryDslTimestampBoundsExtractor.TimestampBounds listingBounds,
+        Configuration configuration
+    ) {
         AtomicReference<List<ExternalSourceSpec>> capturedSpecs = new AtomicReference<>();
         AtomicReference<Set<ExternalSourceSpec>> capturedStats = new AtomicReference<>();
         AtomicReference<Set<ExternalSourceSpec>> capturedNoRows = new AtomicReference<>();
         AtomicReference<Map<ExternalSourceSpec, List<PartitionFilterHintExtractor.PartitionFilterHint>>> capturedHints =
             new AtomicReference<>();
         AtomicReference<Map<ExternalSourceSpec, FolderRangePredicate>> capturedFolderRanges = new AtomicReference<>();
+        AtomicBoolean capturedPagedReducers = new AtomicBoolean();
         AtomicBoolean resolveCalled = new AtomicBoolean();
         // The one resolve the resolver has, so a fake overriding it cannot be bypassed by a narrower overload.
         ExternalSourceResolver capturingResolver = new ExternalSourceResolver(EsExecutors.DIRECT_EXECUTOR_SERVICE, null) {
@@ -1569,6 +1602,7 @@ public class EsqlSessionTests extends ESTestCase {
                 Set<ExternalSourceSpec> specsRequiringStats,
                 Set<ExternalSourceSpec> specsReadingNoRows,
                 Map<ExternalSourceSpec, FolderRangePredicate> folderRanges,
+                boolean externalPagedReducers,
                 ActionListener<ExternalSourceResolution> listener
             ) {
                 resolveCalled.set(true);
@@ -1577,6 +1611,7 @@ public class EsqlSessionTests extends ESTestCase {
                 capturedNoRows.set(specsReadingNoRows);
                 capturedHints.set(filterHints);
                 capturedFolderRanges.set(folderRanges);
+                capturedPagedReducers.set(externalPagedReducers);
                 listener.onResponse(ExternalSourceResolution.EMPTY);
             }
         };
@@ -1604,7 +1639,7 @@ public class EsqlSessionTests extends ESTestCase {
             preAnalysis,
             result,
             future,
-            TEST_CFG,
+            configuration,
             new EsqlFunctionRegistry(),
             listingBounds
         );
@@ -1623,7 +1658,8 @@ public class EsqlSessionTests extends ESTestCase {
             capturedStats.get(),
             capturedNoRows.get(),
             capturedHints.get(),
-            capturedFolderRanges.get()
+            capturedFolderRanges.get(),
+            capturedPagedReducers.get()
         );
     }
 
@@ -1980,6 +2016,38 @@ public class EsqlSessionTests extends ESTestCase {
         assertThat(executionInfo.dataSources(), containsInAnyOrder("s3_main", "gcs_web"));
     }
 
+    public void testOversizedCopiedResultIdentifiesTheJoin() {
+        var factory = TestBlockFactory.getNonBreakingInstance();
+        var origin = new Source(2, 2, "INNER JOIN (FROM other | KEEP id) ON id");
+        var limit = new SubPlanResultLimit(ByteSizeValue.ofKb(1), origin);
+        try (
+            Page first = new Page(factory.newConstantIntBlockWith(1, 1000));
+            Page second = new Page(factory.newConstantIntBlockWith(2, 1000))
+        ) {
+            assertTrue(first.ramBytesUsedByBlocks() + second.ramBytesUsedByBlocks() < limit.maxSize().getBytes());
+            var result = new Result(
+                List.of(getFieldAttribute("id", DataType.INTEGER)),
+                List.of(first, second),
+                null,
+                TEST_CFG,
+                DriverCompletionInfo.EMPTY,
+                null,
+                null
+            );
+            var e = expectThrows(
+                IllegalArgumentException.class,
+                () -> EsqlSession.resultToPlan(new Source(2, 27, "KEEP id"), result, factory, limit, true)
+            );
+            assertThat(
+                e.getMessage(),
+                startsWith(
+                    "line 2:3: The intermediate results for [INNER JOIN (FROM other | KEEP id) ON id] do not fit in memory. They require ["
+                )
+            );
+            assertThat(e.getMessage(), containsString("[esql.intermediate_local_relation_max_size] limits them to [1kb]"));
+        }
+    }
+
     /**
      * Two sibling IN subqueries over an aliased {@code Project} execute their dependency-free subplans
      * without running the post-substitution pass, then invoke it exactly once on the completed main plan.
@@ -2271,6 +2339,7 @@ public class EsqlSessionTests extends ESTestCase {
                     new BlockFactoryProvider(PlannerUtils.NON_BREAKING_BLOCK_FACTORY),
                     new PlannerSettings.Holder(clusterService),
                     CrossProjectModeDecider.NOOP,
+                    null,
                     null
                 );
                 EsqlSession session = new EsqlSession(
@@ -2294,7 +2363,8 @@ public class EsqlSessionTests extends ESTestCase {
                     (indicesOptions, indexExpressions, returnLocalAll) -> Map.of(),
                     ProjectMetadata.builder(ProjectId.DEFAULT).build(),
                     PlannerSettings.DEFAULTS,
-                    services
+                    services,
+                    null
                 ) {
                     @Override
                     PlanningCpuTracker planningCpu() {

@@ -155,6 +155,7 @@ import org.elasticsearch.search.rank.feature.RankFeatureResult;
 import org.elasticsearch.search.rank.feature.RankFeatureShardRequest;
 import org.elasticsearch.search.rank.feature.RankFeatureShardResult;
 import org.elasticsearch.search.scheduling.QueryLoad;
+import org.elasticsearch.search.scheduling.SearchLoadMetrics;
 import org.elasticsearch.search.sort.FieldSortBuilder;
 import org.elasticsearch.search.suggest.SuggestBuilder;
 import org.elasticsearch.tasks.Task;
@@ -224,6 +225,7 @@ import static org.hamcrest.CoreMatchers.startsWith;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.nullValue;
 import static org.hamcrest.Matchers.sameInstance;
@@ -1214,6 +1216,37 @@ public class SearchServiceSingleNodeTests extends ESSingleNodeTestCase {
         );
         assertThat(failure.getCause().getMessage(), containsString("boom"));
         assertBusy(() -> assertThat(searchService.queryScheduler().queries(), equalTo(0)));
+    }
+
+    public void testFailedQueryPhaseReportsItsLoad() throws Exception {
+        IndexService indexService = createIndex("query-fail-load-index");
+        prepareIndex("query-fail-load-index").setSource("field", 1).get();
+        indicesAdmin().prepareRefresh("query-fail-load-index").get();
+        ShardSearchRequest request = new ShardSearchRequest(
+            OriginalIndices.NONE,
+            new SearchRequest().allowPartialSearchResults(true)
+                .source(new SearchSourceBuilder().query(new ThrowingQueryBuilder(randomLong(), new IllegalStateException("boom"), 0))),
+            indexService.getShard(0).shardId(),
+            0,
+            1,
+            AliasFilter.EMPTY,
+            1.0f,
+            -1,
+            null
+        );
+        SearchService service = getInstanceFromNode(SearchService.class);
+        SearchShardTask task = new SearchShardTask(123L, "", "", "", new TaskId("coordinator", 1), emptyMap());
+        AtomicReference<SearchLoadMetrics> failedLoad = new AtomicReference<>();
+        PlainActionFuture<SearchPhaseResult> future = new PlainActionFuture<>();
+        service.executeQueryPhase(request, task, future.delegateResponse((l, e) -> {
+            // reported before the failure
+            assertNotNull(failedLoad.get());
+            l.onFailure(e);
+        }), load -> assertTrue(failedLoad.compareAndSet(null, load)));
+        Exception e = expectThrows(Exception.class, future::actionGet);
+        assertThat(ExceptionsHelper.unwrapCause(e).getMessage(), containsString("boom"));
+        assertThat(failedLoad.get().loadNanos(), greaterThan(0L));
+        assertThat(failedLoad.get().cpuNanos(), lessThanOrEqualTo(failedLoad.get().loadNanos()));
     }
 
     public void testOpenPointInTimeDoesNotCoordinate() throws Exception {
@@ -3740,6 +3773,54 @@ public class SearchServiceSingleNodeTests extends ESSingleNodeTestCase {
         expectThrows(IllegalStateException.class, future::actionGet);
 
         assertThat(breaker.getUsed(), equalTo(usedBeforeSearch));
+    }
+
+    /**
+     * A result served from the shard request cache must release its aggregation context like an executed one does, and not
+     * keep it, with the searcher and reader behind it, until the result is released.
+     */
+    public void testRequestCacheHitReleasesAggregationContext() throws Exception {
+        createIndex("index");
+        prepareIndex("index").setId("1").setSource("field", "value").setRefreshPolicy(IMMEDIATE).get();
+
+        SearchService service = getInstanceFromNode(SearchService.class);
+        CircuitBreaker breaker = getInstanceFromNode(CircuitBreakerService.class).getBreaker(CircuitBreaker.REQUEST);
+        IndexShard indexShard = getInstanceFromNode(IndicesService.class).indexServiceSafe(resolveIndex("index")).getShard(0);
+
+        SearchRequest searchRequest = new SearchRequest().allowPartialSearchResults(true).requestCache(true);
+        searchRequest.source(new SearchSourceBuilder().size(0).aggregation(AggregationBuilders.terms("terms").field("field.keyword")));
+        // More than one shard in the search, like the batched query phase sends, so the query phase returns a plain query result
+        // and does not fetch in the same round trip.
+        ShardSearchRequest request = new ShardSearchRequest(
+            OriginalIndices.NONE,
+            searchRequest,
+            indexShard.shardId(),
+            0,
+            2,
+            AliasFilter.EMPTY,
+            1.0f,
+            -1,
+            null
+        );
+
+        long usedBeforeSearch = breaker.getUsed();
+        // The first search executes the query phase and fills the cache, the second one is served from the cache.
+        for (long expectedHits = 0; expectedHits <= 1; expectedHits++) {
+            PlainActionFuture<Long> future = new PlainActionFuture<>();
+            service.executeQueryPhase(
+                request,
+                new SearchShardTask(123L, "", "", "", null, emptyMap()),
+                // The aggregation context preallocates bytes on the request breaker, so a context the result still holds shows
+                // up as breaker usage.
+                future.delegateFailure((l, r) -> l.onResponse(breaker.getUsed()))
+            );
+            assertThat(
+                "breaker usage while the result is held, cache hit [" + (expectedHits == 1) + "]",
+                future.get(),
+                equalTo(usedBeforeSearch)
+            );
+            assertThat(indexShard.requestCache().stats().getHitCount(), equalTo(expectedHits));
+        }
     }
 
     public void testWaitOnRefreshFailsWithRefreshesDisabled() {

@@ -18,7 +18,6 @@ import org.elasticsearch.common.logging.HeaderWarning;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.compute.operator.DriverCompletionInfo;
-import org.elasticsearch.compute.operator.StreamFooter;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.search.scheduling.QueryScheduler;
@@ -29,6 +28,8 @@ import org.elasticsearch.transport.RemoteClusterService;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.action.ColumnInfoImpl;
 import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo;
+import org.elasticsearch.xpack.esql.action.StreamFooter;
+import org.elasticsearch.xpack.esql.action.StreamedQueryStats;
 import org.elasticsearch.xpack.esql.analysis.Analyzer;
 import org.elasticsearch.xpack.esql.analysis.AnalyzerTestUtils;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
@@ -64,7 +65,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 import static org.elasticsearch.xpack.esql.plugin.TransportEsqlQueryAction.workDoneBeforeFailure;
@@ -606,10 +607,6 @@ public class TransportEsqlStreamQueryActionTests extends ESTestCase {
             )
         );
         assertTrue("precondition: execution info must have metadata to report", executionInfo.hasMetadataToReport());
-        assertNotNull(
-            "precondition: a success footer would include _clusters",
-            TransportEsqlStreamQueryAction.footerClusters(executionInfo)
-        );
 
         Exception ex = new ElasticsearchStatusException("boom", RestStatus.BAD_REQUEST);
         StreamFooter footer = TransportEsqlStreamQueryAction.failureFooter(
@@ -620,7 +617,7 @@ public class TransportEsqlStreamQueryActionTests extends ESTestCase {
             new ThreadContext(Settings.EMPTY)
         );
 
-        assertNull("a failure footer must not report _clusters, as clusters may still look like they are running", footer.clusters());
+        assertNull("a failure footer must not report _clusters, as clusters may still look like they are running", footer.executionInfo());
         assertSame(ex, footer.error());
         assertEquals(RestStatus.BAD_REQUEST.getStatus(), footer.status());
         assertNull(footer.completionInfo());
@@ -643,7 +640,7 @@ public class TransportEsqlStreamQueryActionTests extends ESTestCase {
 
         assertTrue(footer.isPartial());
         assertEquals(List.of("some warning"), footer.warnings());
-        assertNull(footer.clusters());
+        assertNull(footer.executionInfo());
     }
 
     public void testMarkPartialFromCompletionInfoLeavesNonPartialUnchanged() {
@@ -1075,11 +1072,11 @@ public class TransportEsqlStreamQueryActionTests extends ESTestCase {
         assertTrue("is_partial must be true when completedWork.partial() is true", footer.isPartial());
     }
 
-    public void testPartialSoFarReflectsAccumulatedPartialBeforeExecutionInfo() {
+    public void testStatsSoFarReflectAccumulatedPartialBeforeExecutionInfo() {
         EsqlExecutionInfo executionInfo = new EsqlExecutionInfo(alias -> false, EsqlExecutionInfo.IncludeExecutionMetadata.NEVER);
         DriverCompletionInfo.AtomicAccumulator completedWork = new DriverCompletionInfo.AtomicAccumulator();
-        BooleanSupplier supplier = TransportEsqlStreamQueryAction.partialSoFar(executionInfo, completedWork);
-        assertFalse(supplier.getAsBoolean());
+        Supplier<StreamedQueryStats> supplier = TransportEsqlStreamQueryAction.statsSoFar(executionInfo, completedWork);
+        assertFalse(supplier.get().isPartial());
 
         completedWork.accumulate(
             new DriverCompletionInfo(
@@ -1104,7 +1101,7 @@ public class TransportEsqlStreamQueryActionTests extends ESTestCase {
         );
 
         assertFalse(executionInfo.isPartial());
-        assertTrue("an intermediate phase's partial work must be visible before the query ends", supplier.getAsBoolean());
+        assertTrue("an intermediate phase's partial work must be visible before the query ends", supplier.get().isPartial());
     }
 
     /**
@@ -1155,12 +1152,15 @@ public class TransportEsqlStreamQueryActionTests extends ESTestCase {
         );
     }
 
-    public void testPartialSoFarReflectsExecutionInfo() {
+    public void testStatsSoFarReflectExecutionInfo() {
         EsqlExecutionInfo executionInfo = new EsqlExecutionInfo(alias -> false, EsqlExecutionInfo.IncludeExecutionMetadata.NEVER);
-        BooleanSupplier supplier = TransportEsqlStreamQueryAction.partialSoFar(executionInfo, new DriverCompletionInfo.AtomicAccumulator());
-        assertFalse(supplier.getAsBoolean());
+        Supplier<StreamedQueryStats> supplier = TransportEsqlStreamQueryAction.statsSoFar(
+            executionInfo,
+            new DriverCompletionInfo.AtomicAccumulator()
+        );
+        assertFalse(supplier.get().isPartial());
         executionInfo.markPartial();
-        assertTrue(supplier.getAsBoolean());
+        assertTrue(supplier.get().isPartial());
     }
 
     private static DriverCompletionInfo usageWithBytesRead(long bytesRead) {

@@ -1,7 +1,7 @@
 {
   "security.create_service_token": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-security-create-service-token",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-security-create-service-token",
       "description": "Create a service account token"
     },
     "stability": "stable",

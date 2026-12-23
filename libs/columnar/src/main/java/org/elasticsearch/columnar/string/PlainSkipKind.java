@@ -31,14 +31,26 @@ interface PlainSkipKind {
     /** The id recorded in column metadata. Zero is reserved for a column that has no region. */
     byte id();
 
+    /** A writer of the region of a column of {@code numValues} slots, or of {@link #UNKNOWN_VALUES} when not known yet. */
     Writer newWriter(Directory directory, IOContext context, String dataName, long numValues) throws IOException;
 
+    long UNKNOWN_VALUES = -1L;
+
     Reader newReader(StringColumnMetadata.Plain.Skipper skipper, long numValues, IndexInput skipIndex) throws IOException;
+
+    /**
+     * The bytes a region of {@code entryCount} entries and {@code payloadLength} payload bytes takes in the skip-index
+     * file. Column metadata records only those two, so each kind accounts for its own header and directory.
+     */
+    long regionLength(int entryCount, long payloadLength);
 
     /** The kind that wrote a region with this id. */
     static PlainSkipKind forId(byte id) {
         return switch (id) {
             case SortedSeparatorsSkip.ID -> SortedSeparatorsSkip.INSTANCE;
+            case ChunkRangeSkip.ID -> ChunkRangeSkip.INSTANCE;
+            case BloomSkip.ID -> BloomSkip.INSTANCE;
+            case BloomSkip.ESCAPES_ID -> BloomSkip.ESCAPES;
             default -> throw new IllegalArgumentException("unknown plain skip kind [" + id + "]");
         };
     }
@@ -58,10 +70,10 @@ interface PlainSkipKind {
         void add(long address, int doc, int chunk, BytesRef value, boolean repeat) throws IOException;
 
         /**
-         * Takes a slot whose value equals the one before it, which the writer holds. It is {@link #add} with that value
-         * and {@code repeat} true, without the caller reading the value. The slot before it must hold a value, not a null.
+         * Takes a slot whose value equals the one before it. It is {@link #add} with {@code previous}, that value as the
+         * caller already holds it, and {@code repeat} true. The slot before it must hold a value, not a null.
          */
-        void addRepeat(long address, int doc, int chunk) throws IOException;
+        void addRepeat(long address, int doc, int chunk, BytesRef previous) throws IOException;
 
         /** Whether the values taken so far are in ascending order. */
         boolean ascending();
@@ -72,6 +84,9 @@ interface PlainSkipKind {
 
     /** Reads a region. An instance follows one query and is not shared. */
     interface Reader {
+
+        /** Entries one {@link #mayMatchInDocs} looks at before it answers "maybe". */
+        int MAX_ENTRIES_PROBED = 64;
 
         int entryCount();
 
@@ -90,6 +105,38 @@ interface PlainSkipKind {
 
         /** Whether the region proves that every value of every slot {@code entry} owns matches {@code query}. */
         boolean includes(int entry, PlainSkipQuery query) throws IOException;
+
+        /** Whether the region can rule out any entry for {@code query}; when it cannot, the caller need not ask. */
+        default boolean mayExclude(PlainSkipQuery query) {
+            return true;
+        }
+
+        /**
+         * Whether a slot of a document from {@code fromDoc} to {@code toDoc}, both included, may match {@code query}. An
+         * entry is taken to reach from its first document to the first document of the next one, which can only add
+         * entries to the answer. Past {@link #MAX_ENTRIES_PROBED} entries it answers "maybe", so a wide span stays cheap.
+         */
+        default boolean mayMatchInDocs(int fromDoc, int toDoc, PlainSkipQuery query) throws IOException {
+            final int entries = entryCount();
+            // The first entry that reaches fromDoc; first documents never fall.
+            int low = 0;
+            int high = entries - 1;
+            while (low < high) {
+                final int middle = (low + high) >>> 1;
+                if (firstDoc(middle + 1) >= fromDoc) {
+                    high = middle;
+                } else {
+                    low = middle + 1;
+                }
+            }
+            int probed = 0;
+            for (int entry = low; entry < entries && firstDoc(entry) <= toDoc; entry++) {
+                if (++probed > MAX_ENTRIES_PROBED || excludes(entry, query) == false) {
+                    return true;
+                }
+            }
+            return false;
+        }
 
         /** The first entry at or after {@code fromEntry} that {@code query} does not rule out, or {@link #entryCount()}. */
         int nextCandidate(int fromEntry, PlainSkipQuery query) throws IOException;

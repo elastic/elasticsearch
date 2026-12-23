@@ -170,8 +170,11 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
      *                          it: values that did not cover enough of the column to earn one do not repeat
      *                          enough for a page to earn one either. A column written under no dictionary
      *                          policy was never surveyed, and leaves the page to decide as it always has
-     * @param skipper      where the bounds on the values each chunk owns are in the skip-index file;
-     *                     null for a column that wrote none
+     * @param skipper      where the skip region that serves terms and order is in the skip-index file: the separators
+     *                     of a column in term order, or the Bloom filters of its chunks; null for a column that records
+     *                     none
+     * @param chunkRanges  where the bounds of the values each chunk owns are in the skip-index file, which serve range
+     *                     and prefix queries; null for a column that records none
      */
     record Plain(
         ColumnIteratorMetadata iterator,
@@ -186,6 +189,7 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
         boolean valuesSorted,
         boolean valuesWorthNaming,
         Skipper skipper,
+        Skipper chunkRanges,
         Summary summary
     ) implements StringColumnMetadata {
 
@@ -198,12 +202,14 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
 
             static final byte NONE = 0;
 
-            /**
-             * The bytes of the region in the skip index file: a header, a directory with an entry for each of the
-             * {@code entryCount} entries, and the payload that the entries point into. Only the payload length is recorded.
-             */
+            /** The first layout version whose metadata can hold this skipper. */
+            FormatVersion since() {
+                return kind == ChunkRangeSkip.ID ? FormatVersion.VERSION_PLAIN_CHUNK_RANGES : FormatVersion.VERSION_SKIP_INDEX_PLAIN;
+            }
+
+            /** The bytes the region takes in the skip-index file. */
             long regionLength() {
-                return SortedSeparatorsSkip.HEADER_BYTES + (long) SortedSeparatorsSkip.ENTRY_BYTES * entryCount + payloadLength;
+                return PlainSkipKind.forId(kind).regionLength(entryCount, payloadLength);
             }
 
             void writeTo(DataOutput out) throws IOException {
@@ -213,16 +219,26 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
                 out.writeVLong(payloadLength);
             }
 
-            static Skipper readOptionally(DataInput in, long numValues) throws IOException {
+            static Skipper readOptionally(DataInput in, long numValues, FormatVersion formatVersion) throws IOException {
                 final byte kind = in.readByte();
-                return kind == NONE ? null : readFrom(kind, in, numValues);
+                if (kind == NONE) {
+                    return null;
+                }
+                final Skipper skipper = readRegion(kind, in, numValues);
+                if (formatVersion.onOrAfter(skipper.since()) == false) {
+                    throw new CorruptIndexException(
+                        "format version [" + formatVersion.version() + "] cannot hold the plain skip kind [" + kind + "]",
+                        in
+                    );
+                }
+                return skipper;
             }
 
             static Skipper readFrom(DataInput in, long numValues) throws IOException {
-                return readFrom(in.readByte(), in, numValues);
+                return readRegion(in.readByte(), in, numValues);
             }
 
-            private static Skipper readFrom(byte kind, DataInput in, long numValues) throws IOException {
+            private static Skipper readRegion(byte kind, DataInput in, long numValues) throws IOException {
                 try {
                     PlainSkipKind.forId(kind);
                 } catch (IllegalArgumentException e) {
@@ -250,6 +266,26 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
                 valuesSorted,
                 valuesWorthNaming,
                 skipper,
+                chunkRanges,
+                summary
+            );
+        }
+
+        public Plain withChunkRanges(Skipper chunkRanges) {
+            return new Plain(
+                iterator,
+                numDocsWithField,
+                numValues,
+                numNullSlots,
+                valueBytes,
+                minLength,
+                maxLength,
+                addressing,
+                values,
+                valuesSorted,
+                valuesWorthNaming,
+                skipper,
+                chunkRanges,
                 summary
             );
         }
@@ -274,6 +310,7 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
                 valuesSorted,
                 valuesWorthNaming,
                 skipper,
+                chunkRanges,
                 summary
             );
         }
@@ -285,11 +322,26 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
             if (formatVersion.onOrAfter(FormatVersion.VERSION_SKIP_INDEX_PLAIN)) {
                 if (skipper == null) {
                     out.writeByte(Skipper.NONE);
-                } else {
+                } else if (formatVersion.onOrAfter(skipper.since())) {
                     skipper.writeTo(out);
+                } else {
+                    throw new IllegalStateException(
+                        "format version [" + formatVersion.version() + "] cannot hold the plain skip kind [" + skipper.kind() + "]"
+                    );
                 }
             } else if (skipper != null) {
                 throw new IllegalStateException("format version [" + formatVersion.version() + "] has no room for a plain skipper");
+            }
+            if (formatVersion.onOrAfter(FormatVersion.VERSION_PLAIN_CHUNK_RANGES)) {
+                if (chunkRanges == null) {
+                    out.writeByte(Skipper.NONE);
+                } else {
+                    chunkRanges.writeTo(out);
+                }
+            } else if (chunkRanges != null) {
+                throw new IllegalStateException(
+                    "format version [" + formatVersion.version() + "] cannot hold the bounds of the chunks of a plain column"
+                );
             }
         }
     }
@@ -327,6 +379,7 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
         int escapeRankBlockSize,
         int dictionarySize,
         boolean valuesSorted,
+        Plain.Skipper escapeFilters,
         Summary summary
     ) implements StringColumnMetadata {
 
@@ -369,6 +422,30 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
                 escapeRankBlockSize,
                 dictionarySize,
                 valuesSorted,
+                escapeFilters,
+                summary
+            );
+        }
+
+        /** This column with the Bloom filters of its escaped values, which are at {@code escapeFilters}. */
+        Dictionary withEscapeFilters(Plain.Skipper escapeFilters) {
+            return new Dictionary(
+                iterator,
+                numDocsWithField,
+                numValues,
+                numNullSlots,
+                valueBytes,
+                minLength,
+                maxLength,
+                addressing,
+                dictionary,
+                ordinals,
+                escapes,
+                escapeRanks,
+                escapeRankBlockSize,
+                dictionarySize,
+                valuesSorted,
+                escapeFilters,
                 summary
             );
         }
@@ -382,6 +459,14 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
             if (escapes.numValues() > 0) {
                 out.writeVInt(escapeRankBlockSize);
                 writeTable(out, escapeRanks);
+                if (formatVersion.onOrAfter(FormatVersion.VERSION_MEMBERSHIP_FILTER)) {
+                    out.writeByte((byte) (escapeFilters == null ? 0 : 1));
+                    if (escapeFilters != null) {
+                        escapeFilters.writeTo(out);
+                    }
+                } else if (escapeFilters != null) {
+                    throw new IllegalStateException("format version [" + formatVersion.version() + "] has no room for escape filters");
+                }
             }
         }
     }
@@ -416,6 +501,7 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
             values,
             valuesSorted,
             valuesWorthNaming,
+            null,
             null,
             null
         );
@@ -455,6 +541,7 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
             escapeRankBlockSize,
             dictionarySize,
             valuesSorted,
+            null,
             null
         );
     }
@@ -480,12 +567,18 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
                 if (plain.skipper() != null) {
                     spans.add(DiskSpans.File.SKIP, plain.skipper().dataOffset(), plain.skipper().regionLength());
                 }
+                if (plain.chunkRanges() != null) {
+                    spans.add(DiskSpans.File.SKIP, plain.chunkRanges().dataOffset(), plain.chunkRanges().regionLength());
+                }
             }
             case Dictionary dictionary -> {
                 dictionary.dictionary().addSpans(spans);
                 dictionary.ordinals().addSpans(spans);
                 if (dictionary.escapes() != null) {
                     dictionary.escapes().addSpans(spans);
+                }
+                if (dictionary.escapeFilters() != null) {
+                    spans.add(DiskSpans.File.SKIP, dictionary.escapeFilters().dataOffset(), dictionary.escapeFilters().regionLength());
                 }
                 spans.add(DiskSpans.File.NAVIGATION, dictionary.escapeRanks());
             }
@@ -545,7 +638,7 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
      * layout version are gated on it:
      * <pre>{@code
      * if (formatVersion.onOrAfter(FormatVersion.VERSION_SKIP_INDEX_PLAIN)) {
-     *     skipper = Plain.Skipper.readOptionally(in, numValues);
+     *     skipper = Plain.Skipper.readOptionally(in, numValues, formatVersion);
      * }
      * }</pre>
      */
@@ -568,8 +661,23 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
                 final PlainValues.Metadata values = PlainValues.Metadata.readFrom(in, formatVersion);
                 final boolean valuesWorthNaming = in.readByte() != 0;
                 final Plain.Skipper skipper = formatVersion.onOrAfter(FormatVersion.VERSION_SKIP_INDEX_PLAIN)
-                    ? Plain.Skipper.readOptionally(in, values.numValues())
+                    ? Plain.Skipper.readOptionally(in, values.numValues(), formatVersion)
                     : null;
+                if (skipper != null && skipper.kind() == ChunkRangeSkip.ID) {
+                    throw new CorruptIndexException(
+                        "the skip region that serves terms and order of a plain column has the skip kind [" + skipper.kind() + "]",
+                        in
+                    );
+                }
+                final Plain.Skipper chunkRanges = formatVersion.onOrAfter(FormatVersion.VERSION_PLAIN_CHUNK_RANGES)
+                    ? Plain.Skipper.readOptionally(in, values.numValues(), formatVersion)
+                    : null;
+                if (chunkRanges != null && chunkRanges.kind() != ChunkRangeSkip.ID) {
+                    throw new CorruptIndexException(
+                        "the bounds of the chunks of a plain column have the skip kind [" + chunkRanges.kind() + "]",
+                        in
+                    );
+                }
                 yield plain(
                     iterator,
                     numDocsWithField,
@@ -582,7 +690,7 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
                     values,
                     valuesSorted,
                     valuesWorthNaming
-                ).withSkipper(skipper);
+                ).withSkipper(skipper).withChunkRanges(chunkRanges);
             }
             case DICTIONARY -> {
                 final int dictionarySize = in.readVInt();
@@ -591,6 +699,9 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
                 final ValueStream.Metadata escapes = ValueStream.Metadata.readFrom(in, formatVersion);
                 final int escapeRankBlockSize = escapes.numValues() > 0 ? in.readVInt() : 0;
                 final MonotonicWriter.Table escapeRanks = escapes.numValues() > 0 ? readTable(in) : MonotonicWriter.Table.NONE;
+                final Plain.Skipper escapeFilters = escapes.numValues() > 0
+                    && formatVersion.onOrAfter(FormatVersion.VERSION_MEMBERSHIP_FILTER)
+                    && in.readByte() != 0 ? Plain.Skipper.readFrom(in, escapes.numValues()) : null;
                 yield dictionary(
                     iterator,
                     numDocsWithField,
@@ -607,7 +718,7 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
                     escapeRankBlockSize,
                     dictionarySize,
                     valuesSorted
-                );
+                ).withEscapeFilters(escapeFilters);
             }
         };
         if (in.readByte() == 0) {

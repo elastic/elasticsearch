@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 171181
+summary: Prune Parquet string pages via TopN bounds
+type: enhancement

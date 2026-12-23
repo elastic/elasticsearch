@@ -49,6 +49,7 @@ import org.elasticsearch.xpack.esql.expression.function.grouping.TBucket;
 import org.elasticsearch.xpack.esql.expression.function.grouping.TStep;
 import org.elasticsearch.xpack.esql.expression.function.grouping.TimeSeriesWithout;
 import org.elasticsearch.xpack.esql.expression.function.scalar.date.TRange;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.AbstractNestedPredicate;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.arithmetic.Neg;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.EsqlBinaryComparison;
@@ -66,6 +67,7 @@ import org.elasticsearch.xpack.esql.plan.logical.Drop;
 import org.elasticsearch.xpack.esql.plan.logical.Enrich;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
+import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.FillNull;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.Fork;
@@ -97,6 +99,7 @@ import org.elasticsearch.xpack.esql.plan.logical.ViewSubquery;
 import org.elasticsearch.xpack.esql.plan.logical.fuse.Fuse;
 import org.elasticsearch.xpack.esql.plan.logical.fuse.FuseScoreEval;
 import org.elasticsearch.xpack.esql.plan.logical.inference.Completion;
+import org.elasticsearch.xpack.esql.plan.logical.inference.Decision;
 import org.elasticsearch.xpack.esql.plan.logical.inference.DenseVector;
 import org.elasticsearch.xpack.esql.plan.logical.inference.Rerank;
 import org.elasticsearch.xpack.esql.plan.logical.join.AbstractInSubqueryJoin;
@@ -205,7 +208,9 @@ public class Verifier {
         checkHighlightSupported(plan, failures, context.minimumVersion());
         checkHighlightAnalyzersAgree(plan, failures, context.minimumVersion());
         checkDenseVectorSupported(plan, failures, context.minimumVersion());
+        checkDecisionSupported(plan, failures, context.minimumVersion());
         checkFillNullFieldCount(plan, failures, context.flags().maxFillNullFields());
+        checkNestedAnyNotOverDataset(plan, failures);
 
         // collect plan checkers
         QueryPragmas pragmas = context.configuration() == null ? QueryPragmas.EMPTY : context.configuration().pragmas();
@@ -343,6 +348,25 @@ public class Verifier {
         }
     }
 
+    /**
+     * A dataset cannot run a bound {@code NESTED_ANY} yet. This is the only place that refuses it, so enabling it removes one
+     * check. A predicate over an index is not refused because a dataset sits elsewhere in the plan: only the rows the predicate
+     * reads count, not the right side of a subquery.
+     */
+    private static void checkNestedAnyNotOverDataset(LogicalPlan plan, Failures failures) {
+        plan.forEachDown(node -> {
+            if (AbstractNestedPredicate.usedBy(node)
+                && node.children()
+                    .stream()
+                    .anyMatch(child -> IndependentSubqueryJoin.anyMatchInMainScope(child, ExternalRelation.class::isInstance))) {
+                node.forEachExpression(
+                    AbstractNestedPredicate.class,
+                    predicate -> failures.add(fail(predicate, "NESTED_ANY is not supported over a dataset"))
+                );
+            }
+        });
+    }
+
     /** Fails fast with a 4xx so older recipients never see the node and 5xx on deserialization. */
     private static void checkTimeSeriesCollapseSupported(LogicalPlan plan, Failures failures, TransportVersion minimumVersion) {
         if (minimumVersion.supports(TimeSeriesCollapse.TS_COLLAPSE)) {
@@ -407,6 +431,23 @@ public class Verifier {
                 fail(
                     denseVector,
                     "DENSE_VECTOR is not supported on every participating node; "
+                        + "rolling upgrade in progress, or a remote cluster is on an older version"
+                )
+            )
+        );
+    }
+
+    /** Fails fast with a 4xx so older recipients never see the node and 5xx on deserialization. */
+    private static void checkDecisionSupported(LogicalPlan plan, Failures failures, TransportVersion minimumVersion) {
+        if (minimumVersion.supports(Decision.ESQL_DECISION_COMMAND)) {
+            return;
+        }
+        plan.forEachDown(
+            Decision.class,
+            decision -> failures.add(
+                fail(
+                    decision,
+                    "DECISION is not supported on every participating node; "
                         + "rolling upgrade in progress, or a remote cluster is on an older version"
                 )
             )
@@ -896,7 +937,9 @@ public class Verifier {
         return "unmapped_fields=\"LOAD_ALL\" only supports the FROM, ROW, KEEP, DROP, RENAME, EVAL, GROK, DISSECT, IP_LOCATION, "
             + (EsqlCapabilities.Cap.FILLNULL.isEnabled() ? "FILLNULL, " : "")
             + "REGISTERED_DOMAIN, URI_PARTS, USER_AGENT, MV_EXPAND, SAMPLE, CHANGE_POINT, DEDUP, WHERE, SORT, LIMIT, "
-            + "LIMIT BY, STATS, INLINE STATS, LOOKUP JOIN, ENRICH, COMPLETION, DENSE_VECTOR, RERANK, FUSE, HIGHLIGHT, MMR, "
+            + "LIMIT BY, STATS, INLINE STATS, LOOKUP JOIN, ENRICH, COMPLETION, "
+            + (EsqlCapabilities.Cap.DECISION_COMMAND.isEnabled() ? "DECISION, " : "")
+            + "DENSE_VECTOR, RERANK, FUSE, HIGHLIGHT, MMR, "
             + "TS, METRICS_INFO, TS_INFO, FORK and subquery commands; ["
             + command
             + "] is not supported yet";
@@ -937,6 +980,7 @@ public class Verifier {
             // These commands read or add columns of their own and pass the rest through, so the _unmapped_fields column survives them.
             // FUSE groups its input, so, like STATS, it does not return the column.
             || plan instanceof Completion
+            || plan instanceof Decision
             || plan instanceof DenseVector
             || plan instanceof Rerank
             || plan instanceof Fuse

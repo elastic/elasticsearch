@@ -40,6 +40,7 @@ import org.elasticsearch.xpack.esql.parser.ParsingException;
 import org.elasticsearch.xpack.esql.plan.logical.FillNull;
 import org.elasticsearch.xpack.esql.plan.logical.Highlight;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.inference.Decision;
 import org.elasticsearch.xpack.esql.plan.logical.inference.DenseVector;
 import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.hamcrest.Matcher;
@@ -2373,7 +2374,34 @@ public class VerifierTests extends AnalyzerTestCase {
     public void testFullTextFunctionsRuntimeOptionValueThatCannotBuildQuery() throws Exception {
         fullText().error(
             "from test | eval t = to_text(concat(title, body)) | where match(t, \"cat\", {\"max_expansions\": 0})",
-            containsString("[MATCH] function failed to build query for non-index-mapped field [t]")
+            allOf(
+                containsString("[MATCH] function failed to build query for non-index-mapped field [t]"),
+                containsString("requires maxExpansions to be positive")
+            )
+        );
+        // prefix_length does nothing without fuzziness, but a negative value still fails
+        fullText().error(
+            "from test | eval t = to_text(concat(title, body)) | where match(t, \"cat\", {\"prefix_length\": -1})",
+            allOf(
+                containsString("[MATCH] function failed to build query for non-index-mapped field [t]"),
+                containsString("requires prefix length to be non-negative")
+            )
+        );
+        // fuzzy_rewrite does nothing without fuzziness, but a typo still fails
+        fullText().error(
+            "from test | eval t = to_text(concat(title, body)) | where match(t, \"cat\", {\"fuzzy_rewrite\": \"constant_scor\"})",
+            allOf(
+                containsString("[MATCH] function failed to build query for non-index-mapped field [t]"),
+                containsString("Failed to parse rewrite_method [constant_scor]")
+            )
+        );
+        // a bad zero_terms_query throws ElasticsearchException, not IllegalArgumentException, and is reported the same way
+        fullText().error(
+            "from test | eval t = to_text(concat(title, body)) | where match(t, \"cat\", {\"zero_terms_query\": \"bogus\"})",
+            allOf(
+                containsString("[MATCH] function failed to build query for non-index-mapped field [t]"),
+                containsString("unknown serialized type [bogus]")
+            )
         );
         fullText().error(
             "from test | eval t = to_text(concat(title, body)) | where match_phrase(t, \"cat\", {\"slop\": -1})",
@@ -2553,6 +2581,69 @@ public class VerifierTests extends AnalyzerTestCase {
                 + "| keep title "
                 + "| where title : \"data\""
         );
+    }
+
+    private static final String FUSED = "from test metadata _id, _index, _score "
+        + "| eval t = to_text(concat(title, body)) "
+        + "| fork (where title : \"a\" | limit 10) (where body : \"b\" | limit 10) "
+        + "| fuse ";
+
+    public void testRuntimeSearchRejectedAfterFuse() {
+        // a mapped text field
+        checkSearchRejectedAfterFuse("| where match(title, \"data\")", "[MATCH] function");
+        checkSearchRejectedAfterFuse("| where title : \"data\"", "[:] operator");
+        checkSearchRejectedAfterFuse("| where match_phrase(title, \"data\")", "[MATCH_PHRASE] function");
+        checkSearchRejectedAfterFuse("| where knn(vector, [1, 2, 3])", "[KNN] function");
+        // a keyword field
+        checkSearchRejectedAfterFuse("| where match(tags, \"data\")", "[MATCH] function");
+        // a column computed before FUSE
+        checkSearchRejectedAfterFuse("| where match(t, \"data\")", "[MATCH] function");
+        // a column computed after FUSE: the rule goes by position, not by the column searched
+        checkSearchRejectedAfterFuse("| eval t2 = to_text(concat(title, \"\")) | where match(t2, \"data\")", "[MATCH] function");
+        checkSearchRejectedAfterFuse("| eval v = to_dense_vector([1, 2, 3]) | where knn(v, [1, 2, 3]) | limit 5", "[KNN] function");
+        // other commands between FUSE and the search
+        checkSearchRejectedAfterFuse("| keep title | sort title | limit 5 | where match(title, \"data\")", "[MATCH] function");
+        // combined with other conditions
+        checkSearchRejectedAfterFuse("| where id > 1 and match(title, \"data\")", "[MATCH] function");
+        checkSearchRejectedAfterFuse("| where tags == \"x\" or not match_phrase(title, \"data\")", "[MATCH_PHRASE] function");
+        // in the filter of an aggregate function
+        checkSearchRejectedAfterFuse("| stats c = count(*) where match(title, \"data\")", "[MATCH] function");
+    }
+
+    public void testRuntimeSearchRejectedAfterFuseInSubquery() {
+        fullText().error(
+            "from (" + FUSED + ") | where match(title, \"data\")",
+            containsString("[MATCH] function cannot be used after FUSE")
+        );
+    }
+
+    public void testFunctionsWithoutRuntimeSearchRejectedAfterFuse() {
+        checkSearchRejectedAfterFuse("| where qstr(\"title: data\")", "[QSTR] function");
+        checkSearchRejectedAfterFuse("| where kql(\"title: data\")", "[KQL] function");
+        checkSearchRejectedAfterFuse("| eval s = score(match(title, \"data\"))", "[SCORE] function");
+    }
+
+    private void checkSearchRejectedAfterFuse(String commandsAfterFuse, String function) {
+        fullText().error(FUSED + commandsAfterFuse, containsString(function + " cannot be used after FUSE"));
+    }
+
+    public void testSearchAllowedBeforeFuse() {
+        fullText().query(FUSED);
+        fullText().query(FUSED + "| where title like \"*data*\"");
+        // the FUSE is in a subquery of its own, so the rows searched do not come from it
+        fullText().query(
+            "from test | eval t = to_text(concat(title, body)) "
+                + "| where id in ("
+                + FUSED
+                + "| keep id) "
+                + "| limit 10 "
+                + "| where match(t, \"data\")"
+        );
+    }
+
+    public void testHighlightAllowedAfterFuse() {
+        supportsHighlight(fullText()).query(FUSED + "| highlight \"data\" on title");
+        supportsHighlight(fullText()).query(FUSED + "| highlight match(title, \"data\") on title");
     }
 
     public void testNonFieldBasedFullTextFunctionsNotAllowedAfterCommands() throws Exception {
@@ -6661,6 +6752,16 @@ public class VerifierTests extends AnalyzerTestCase {
             .error(
                 Strings.format("FROM test | DENSE_VECTOR first_name WITH { \"inference_id\": \"%s\" }", TEXT_EMBEDDING_INFERENCE_ID),
                 containsString("DENSE_VECTOR is not supported on every participating node")
+            );
+    }
+
+    public void testDecisionRejectedOnOlderTransportVersion() {
+        assumeTrue("DECISION command required", EsqlCapabilities.Cap.DECISION_COMMAND.isEnabled());
+        defaultAnalyzer().addAnalysisTestsInferenceResolution()
+            .minimumTransportVersion(TransportVersionUtils.randomVersionNotSupporting(Decision.ESQL_DECISION_COMMAND))
+            .error(
+                "FROM test | DECISION p = PREDICATE(\"P?\") ON first_name WITH { \"inference_id\": \"decision-inference-id\" }",
+                containsString("DECISION is not supported on every participating node")
             );
     }
 

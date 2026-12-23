@@ -33,6 +33,7 @@ import org.elasticsearch.index.codec.vectors.OptimizedScalarQuantizer;
 import org.elasticsearch.index.codec.vectors.VectorScoringUtils;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 
 /** Binarized vector values loaded from off-heap */
@@ -250,7 +251,6 @@ abstract class OffHeapBinarizedVectorValues extends BinarizedByteVectorValues {
     /** Sparse off-heap binarized vector values */
     private static class SparseOffHeapVectorValues extends OffHeapBinarizedVectorValues {
         private final DirectMonotonicReader ordToDoc;
-        private final IndexedDISI disi;
         // dataIn was used to init a new IndexedDIS for #randomAccess()
         private final IndexInput dataIn;
         private final OrdToDocDISIReaderConfiguration configuration;
@@ -271,7 +271,6 @@ abstract class OffHeapBinarizedVectorValues extends BinarizedByteVectorValues {
             this.configuration = configuration;
             this.dataIn = dataIn;
             this.ordToDoc = configuration.getDirectMonotonicReader(dataIn);
-            this.disi = configuration.getIndexedDISI(dataIn);
         }
 
         @Override
@@ -315,7 +314,11 @@ abstract class OffHeapBinarizedVectorValues extends BinarizedByteVectorValues {
 
         @Override
         public DocIndexIterator iterator() {
-            return IndexedDISI.asDocIndexIterator(disi);
+            try {
+                return IndexedDISI.asDocIndexIterator(configuration.getIndexedDISI(dataIn));
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
         }
 
         @Override

@@ -10,7 +10,6 @@
 package org.elasticsearch.index.engine;
 
 import org.apache.lucene.codecs.KnnVectorsReader;
-import org.apache.lucene.codecs.lucene90.IndexedDISI;
 import org.apache.lucene.index.ByteVectorValues;
 import org.apache.lucene.index.FieldInfo;
 import org.apache.lucene.index.Float16VectorValues;
@@ -33,8 +32,8 @@ import java.util.Map;
 
 /**
  * Caches the per-field vector counts of a segment, keyed on its core cache key so entries survive a refresh and are
- * dropped when the segment closes. Reading a count opens the field's vector values, which for a sparse field builds an
- * {@link IndexedDISI} and prefetches; off-heap sizes come from field metadata, so they are neither cached nor skipped.
+ * dropped when the segment closes. Reading a count opens the field's vector values, which can touch the vector files;
+ * off-heap sizes come from field metadata, so they are neither cached nor skipped.
  */
 final class DenseVectorStatsCache {
 

@@ -527,3 +527,8 @@ tests:
   - :qa:rolling-upgrade:v9.6.1#bwcTest
   method: testNullElements {upgradedNodes=3}
   issue: https://github.com/elastic/elasticsearch/issues/171515
+- class: org.elasticsearch.xpack.security.authc.esnative.ReservedRealmElasticAutoconfigIntegTests
+  tasks:
+  - :x-pack:plugin:security:internalClusterTest
+  method: testAutoconfigSucceedsAfterPromotionFailure
+  issue: https://github.com/elastic/elasticsearch/issues/171538

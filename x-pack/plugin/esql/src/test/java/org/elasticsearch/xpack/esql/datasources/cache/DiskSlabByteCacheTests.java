@@ -1366,6 +1366,36 @@ public class DiskSlabByteCacheTests extends ESTestCase {
             }
             assertTrue("slot must stay valid after scratch allocation failure", cache.hasBlockEntry(block0));
 
+            // Oddly-limited oversized scratch buffer is normalized by allocateWritableWindow.
+            DirectBufferFactory oddlyLimitedFactory = len -> {
+                openScratchBuffers.incrementAndGet();
+                ByteBuffer raw = ByteBuffer.allocate(len + 17);
+                raw.position(3).limit(10);
+                return new DirectReadBuffer(raw, openScratchBuffers::decrementAndGet);
+            };
+            try (ReadLease lease = cache.tryAcquireRead(block0)) {
+                assertNotNull(lease);
+                ByteBuffer dst = ByteBuffer.allocate(500);
+                assertTrue(cache.readSliceInto(lease, 123, 500, dst, oddlyLimitedFactory));
+                dst.flip();
+                byte[] got = new byte[500];
+                dst.get(got);
+                assertArrayEquals(Arrays.copyOfRange(data0, 123, 623), got);
+            }
+            assertEquals(0, openScratchBuffers.get());
+
+            // Read-only scratch buffer is rejected and released by allocateWritableWindow without evicting the slot.
+            DirectBufferFactory readOnlyFactory = len -> {
+                openScratchBuffers.incrementAndGet();
+                return new DirectReadBuffer(ByteBuffer.allocate(len).asReadOnlyBuffer(), openScratchBuffers::decrementAndGet);
+            };
+            try (ReadLease lease = cache.tryAcquireRead(block0)) {
+                assertNotNull(lease);
+                assertFalse(cache.readSliceInto(lease, 123, 500, ByteBuffer.allocate(500), readOnlyFactory));
+            }
+            assertEquals(0, openScratchBuffers.get());
+            assertTrue("slot must stay valid after read-only scratch rejection", cache.hasBlockEntry(block0));
+
             // Full readSliceInto on EOF short block delegates directly to readInto (zero scratch allocation).
             try (ReadLease lease = cache.tryAcquireRead(block1)) {
                 assertNotNull(lease);

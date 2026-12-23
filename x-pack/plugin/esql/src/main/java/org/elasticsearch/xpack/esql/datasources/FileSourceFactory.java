@@ -78,6 +78,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
+import java.util.function.UnaryOperator;
 
 /**
  * Framework-internal factory that bridges the building-block registries
@@ -742,7 +743,7 @@ final class FileSourceFactory implements ExternalSourceFactory {
                 }
                 if (budget != null) {
                     storage = QueryBudgetedStorageProvider.wrap(storage, budget);
-                    Closeable lease = onClose;
+                    Closeable lease = storage instanceof DeferredPoolLease ? storage : onClose;
                     onClose = lease == null ? budget : () -> IOUtils.close(budget, lease);
                 }
 
@@ -1205,11 +1206,34 @@ final class FileSourceFactory implements ExternalSourceFactory {
      */
     static final class DeferredPoolLease extends DelegatingStorageProvider {
         private final Supplier<StorageProvider> supplier;
+        private final UnaryOperator<StorageProvider> wrapper;
         private StorageProvider inner;
+        private StorageProvider wrapped;
         private boolean closed;
 
         DeferredPoolLease(Supplier<StorageProvider> supplier) {
+            this(supplier, UnaryOperator.identity());
+        }
+
+        private DeferredPoolLease(Supplier<StorageProvider> supplier, UnaryOperator<StorageProvider> wrapper) {
             this.supplier = supplier;
+            this.wrapper = wrapper;
+        }
+
+        /**
+         * Returns a lazy lease that applies {@code extra} to the borrowed provider upon first use,
+         * keeping {@link #close()} scoped to the raw pooled lease.
+         */
+        StorageProvider wrappingDelegate(UnaryOperator<StorageProvider> extra) {
+            synchronized (this) {
+                if (closed) {
+                    throw new IllegalStateException("storage lease already returned");
+                }
+                if (inner != null) {
+                    throw new IllegalStateException("cannot wrap an already-borrowed storage lease");
+                }
+            }
+            return new DeferredPoolLease(supplier, borrowed -> extra.apply(wrapper.apply(borrowed)));
         }
 
         /**
@@ -1224,8 +1248,9 @@ final class FileSourceFactory implements ExternalSourceFactory {
                 }
                 if (inner == null) {
                     inner = supplier.get();
+                    wrapped = wrapper.apply(inner);
                 }
-                return inner;
+                return wrapped;
             }
         }
 
@@ -1236,6 +1261,7 @@ final class FileSourceFactory implements ExternalSourceFactory {
             synchronized (this) {
                 closed = true;
                 current = inner;
+                wrapped = null;
             }
             if (current != null) {
                 StorageProviderCache.closeLease(current);

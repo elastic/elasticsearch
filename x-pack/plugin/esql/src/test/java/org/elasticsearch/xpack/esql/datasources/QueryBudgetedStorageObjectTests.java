@@ -18,6 +18,7 @@ import org.elasticsearch.telemetry.Measurement;
 import org.elasticsearch.telemetry.RecordingMeterRegistry;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.MockLog;
+import org.elasticsearch.xpack.esql.datasources.cache.CachingStorageObject;
 import org.elasticsearch.xpack.esql.datasources.cache.CachingStorageProvider;
 import org.elasticsearch.xpack.esql.datasources.cache.DiskSlabByteCache;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
@@ -1141,6 +1142,209 @@ public class QueryBudgetedStorageObjectTests extends ESTestCase {
             assertNull(hitFailure.get());
             assertEquals("warm disk hit must not hit delegate", 2, pending.size());
             assertEquals(0, budget.inFlight());
+        }
+    }
+
+    public void testWrapDescendsThroughDeferredPoolLeaseKeepingLazyBorrow() throws Exception {
+        Path dir = createTempDir("qbudget-deferred-lease");
+        StorageIdentity id = StorageIdentity.unique();
+        List<ActionListener<DirectReadBuffer>> pending = new ArrayList<>();
+        List<DirectBufferFactory> factories = new ArrayList<>();
+        List<Long> positions = new ArrayList<>();
+        List<Long> lengths = new ArrayList<>();
+        AtomicInteger borrowCount = new AtomicInteger();
+        AtomicReference<byte[]> dataRef = new AtomicReference<>();
+        StorageProvider raw = new StorageProvider() {
+            @Override
+            public StorageObject newObject(StoragePath path) {
+                return newObject(path, dataRef.get().length, Instant.EPOCH, "v1");
+            }
+
+            @Override
+            public StorageObject newObject(StoragePath path, long length) {
+                return newObject(path, length, Instant.EPOCH, "v1");
+            }
+
+            @Override
+            public StorageObject newObject(StoragePath path, long length, Instant lastModified) {
+                return newObject(path, length, lastModified, "v1");
+            }
+
+            @Override
+            public StorageObject newObject(StoragePath path, long length, Instant lastModified, String version) {
+                return new AbstractTestStorageObject() {
+                    @Override
+                    public StorageIdentity storageIdentity() {
+                        return id;
+                    }
+
+                    @Override
+                    public StoragePath path() {
+                        return path;
+                    }
+
+                    @Override
+                    public long length() {
+                        return dataRef.get().length;
+                    }
+
+                    @Override
+                    public long knownLength() {
+                        return dataRef.get().length;
+                    }
+
+                    @Override
+                    public String version() {
+                        return version;
+                    }
+
+                    @Override
+                    public boolean exists() {
+                        return true;
+                    }
+
+                    @Override
+                    public Instant lastModified() {
+                        return Instant.EPOCH;
+                    }
+
+                    @Override
+                    public InputStream newStream(long position, long len) {
+                        return new ByteArrayInputStream(dataRef.get(), (int) position, (int) len);
+                    }
+
+                    @Override
+                    public Releasable startReadBytesAsync(
+                        long position,
+                        long len,
+                        DirectBufferFactory factory,
+                        java.util.concurrent.Executor executor,
+                        ActionListener<DirectReadBuffer> listener
+                    ) {
+                        positions.add(position);
+                        lengths.add(len);
+                        factories.add(factory);
+                        pending.add(listener);
+                        return () -> {};
+                    }
+                };
+            }
+
+            @Override
+            public StorageIterator listObjects(StoragePath prefix, boolean recursive) {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public StorageChildren listChildren(StoragePath prefix, int limit) {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public boolean exists(StoragePath path) {
+                return true;
+            }
+
+            @Override
+            public List<String> supportedSchemes() {
+                return List.of("s3");
+            }
+
+            @Override
+            public void close() {}
+        };
+
+        try (
+            DiskSlabByteCache cache = new DiskSlabByteCache(dir, 32L * 1024L * 1024L, true, DiskSlabByteCache.DataAdmission.ALWAYS);
+            QueryConcurrencyBudget budget = new QueryConcurrencyBudget(
+                2,
+                QueryAdmission.DEFAULT_ACQUIRE_TIMEOUT_MS,
+                null,
+                AdmissionTracker.NOOP,
+                new TaskId("coord", 43)
+            )
+        ) {
+            int blockSize = cache.blockSizeBytes();
+            byte[] content = new byte[4 * blockSize];
+            random().nextBytes(content);
+            dataRef.set(content);
+
+            FileSourceFactory.DeferredPoolLease deferred = new FileSourceFactory.DeferredPoolLease(() -> {
+                borrowCount.incrementAndGet();
+                return new CachingStorageProvider(raw, cache);
+            });
+            StorageProvider wrapped = QueryBudgetedStorageProvider.wrap(deferred, budget);
+            assertEquals("wrap must not borrow DeferredPoolLease eagerly", 0, borrowCount.get());
+            assertTrue(wrapped instanceof FileSourceFactory.DeferredPoolLease);
+
+            try (FileSourceFactory.DeferredPoolLease lease = (FileSourceFactory.DeferredPoolLease) wrapped) {
+                StorageObject obj = lease.newObject(
+                    StoragePath.of("s3://bucket/deferred-fanout.parquet"),
+                    content.length,
+                    Instant.EPOCH,
+                    "v1"
+                );
+                assertEquals(1, borrowCount.get());
+                assertTrue("borrowed object must keep CachingStorageProvider outermost", obj instanceof CachingStorageObject);
+
+                // Populate middle block [1] so reading [0, 3 * blockSize) fans out into 2 miss runs: [0] and [2].
+                assertTrue(
+                    cache.offerBlockAsync(
+                        new DiskSlabByteCache.BlockKey(id, "s3://bucket/deferred-fanout.parquet", "v1", content.length, 1L),
+                        ByteBuffer.wrap(content, blockSize, blockSize)
+                    )
+                );
+                long preDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                while (cache.writes() < 1 && System.nanoTime() < preDeadline) {
+                    Thread.onSpinWait();
+                }
+                assertEquals(1L, cache.writes());
+
+                DirectBufferFactory factory = len -> new DirectReadBuffer(ByteBuffer.allocate(len), () -> {});
+                CountDownLatch done = new CountDownLatch(1);
+                AtomicReference<Exception> failure = new AtomicReference<>();
+                AtomicInteger responses = new AtomicInteger();
+                obj.startReadBytesAsync(0, 3 * blockSize, factory, Runnable::run, ActionListener.wrap(buf -> {
+                    responses.incrementAndGet();
+                    buf.close();
+                    done.countDown();
+                }, e -> {
+                    failure.set(e);
+                    done.countDown();
+                }));
+
+                assertEquals("both miss runs must reach delegate concurrently", 2, pending.size());
+                assertEquals("each fanned-out miss GET must hold its own query permit", 2, budget.inFlight());
+
+                for (int i = 0; i < 2; i++) {
+                    DirectReadBuffer buf = factories.get(i).allocate(lengths.get(i).intValue());
+                    buf.buffer().put(content, positions.get(i).intValue(), lengths.get(i).intValue()).flip();
+                    pending.get(i).onResponse(buf);
+                }
+                assertTrue(done.await(5, TimeUnit.SECONDS));
+                assertNull(failure.get());
+                assertEquals(1, responses.get());
+                assertEquals("both query permits must be released on completion", 0, budget.inFlight());
+
+                long warmDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                while (cache.writes() < 3 && System.nanoTime() < warmDeadline) {
+                    Thread.onSpinWait();
+                }
+                assertEquals(3L, cache.writes());
+                CountDownLatch hitDone = new CountDownLatch(1);
+                AtomicReference<Exception> hitFailure = new AtomicReference<>();
+                obj.startReadBytesAsync(0, 3 * blockSize, factory, Runnable::run, ActionListener.wrap(buf -> {
+                    buf.close();
+                    hitDone.countDown();
+                }, e -> {
+                    hitFailure.set(e);
+                    hitDone.countDown();
+                }));
+                assertTrue(hitDone.await(5, TimeUnit.SECONDS));
+                assertNull(hitFailure.get());
+                assertEquals("warm disk hit must not hit delegate", 2, pending.size());
+                assertEquals(0, budget.inFlight());
+            }
         }
     }
 }

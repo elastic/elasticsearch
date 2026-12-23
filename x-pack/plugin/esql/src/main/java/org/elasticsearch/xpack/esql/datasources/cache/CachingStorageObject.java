@@ -825,6 +825,9 @@ public final class CachingStorageObject implements StorageObject, ResumeBypassin
         private DirectBufferFactory missBufferFactory(BlockReadPlanner.MissRun run) {
             // Read interior miss runs directly into disjoint slices of a heap target (zero extra allocation or copy).
             // Skip for direct buffers because DirectReadBuffer.close() may poison direct memory under debug tracking.
+            // Non-interior (edge) runs cannot fit their block-aligned overhang into target, so they stay coalesced
+            // on the caller's breaker-tracked factory (bounded by at most two edge runs <= 2 * maxMissGetBytes) to
+            // avoid splitting one edge GET into extra object-store round-trips; breaker trips fail safely via IOException.
             if (run.isInterior() == false || targetBase.isDirect() || targetBase.hasArray() == false) {
                 return factory;
             }

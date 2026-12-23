@@ -1872,10 +1872,13 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
 
     /**
      * Reads {@code [sliceOffset, sliceOffset + sliceLength)} from a {@link ReadLease} after
-     * verifying {@link CRC32C} over the full stored slot. Full-block reads delegate straight to
-     * {@link #readInto(ReadLease, ByteBuffer)} with zero extra allocation or copy. Partial-slice
-     * scratch buffers are allocated and released strictly through {@code scratchFactory} so all
-     * memory stays breaker-tracked (zero untracked direct buffers).
+     * verifying {@link CRC32C} over the full stored slot. Partial hits deliberately read and verify
+     * the entire slot because the stored CRC32C covers the whole slot (retained by necessity for
+     * data integrity). Full-block reads delegate straight to {@link #readInto(ReadLease, ByteBuffer)}
+     * with zero extra allocation or copy. Partial-slice scratch buffers are allocated via
+     * {@link DirectBufferFactory#allocateWritableWindow(int)} and released strictly through
+     * {@code scratchFactory} so all memory stays breaker-tracked (zero untracked direct buffers)
+     * and oversized, oddly-limited, or read-only factory buffers cannot corrupt reads.
      */
     public boolean readSliceInto(ReadLease lease, int sliceOffset, int sliceLength, ByteBuffer dst, DirectBufferFactory scratchFactory) {
         int expectedLen = lease.slot.length;
@@ -1902,14 +1905,13 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
         }
         final DirectReadBuffer scratchBuf;
         try {
-            scratchBuf = scratchFactory.allocate(expectedLen);
+            scratchBuf = scratchFactory.allocateWritableWindow(expectedLen);
         } catch (IOException e) {
             logger.debug("disk cache scratch allocation failed for slot [{}@{}]; failing open", lease.slot.slabId, lease.slot.offset, e);
             return false;
         }
         try (scratchBuf) {
             ByteBuffer scratch = scratchBuf.buffer().duplicate();
-            scratch.limit(scratch.position() + expectedLen);
             int scratchStart = scratch.position();
             long fileOffset = lease.slot.offset;
             int read = Channels.readFromFileChannel(lease.slab.channel, fileOffset, scratch);

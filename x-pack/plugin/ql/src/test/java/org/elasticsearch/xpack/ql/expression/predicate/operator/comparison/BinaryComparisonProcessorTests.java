@@ -12,6 +12,7 @@ import org.elasticsearch.test.AbstractWireSerializingTestCase;
 import org.elasticsearch.xpack.ql.TestUtils;
 import org.elasticsearch.xpack.ql.expression.Literal;
 import org.elasticsearch.xpack.ql.expression.gen.processor.ConstantProcessor;
+import org.elasticsearch.xpack.ql.expression.predicate.operator.comparison.BinaryComparisonProcessor.BinaryComparisonOperation;
 import org.elasticsearch.xpack.ql.expression.processor.Processors;
 
 import java.math.BigInteger;
@@ -42,7 +43,11 @@ public class BinaryComparisonProcessorTests extends AbstractWireSerializingTestC
 
     @Override
     protected BinaryComparisonProcessor mutateInstance(BinaryComparisonProcessor instance) {
-        return null;// TODO implement https://github.com/elastic/elasticsearch/issues/25929
+        BinaryComparisonOperation operation = randomValueOtherThan(
+            instance.function(),
+            () -> randomFrom(BinaryComparisonOperation.values())
+        );
+        return new BinaryComparisonProcessor(new ConstantProcessor(randomLong()), new ConstantProcessor(randomLong()), operation);
     }
 
     @Override

@@ -31,8 +31,12 @@ public class StatsRequestTests extends AbstractWireSerializingTestCase<FollowSta
         FollowStatsAction.StatsRequest mutated = new FollowStatsAction.StatsRequest();
         String[] indices = instance.indices();
         String[] mutatedIndices;
-        if (indices == null || indices.length == 0) {
+        if (indices == null) {
             mutatedIndices = new String[] { randomAlphaOfLengthBetween(1, 4) };
+        } else if (indices.length == 0) {
+            mutatedIndices = randomBoolean() ? null : new String[] { randomAlphaOfLengthBetween(1, 4) };
+        } else if (randomBoolean()) {
+            mutatedIndices = null;
         } else {
             mutatedIndices = indices.clone();
             int index = randomIntBetween(0, mutatedIndices.length - 1);

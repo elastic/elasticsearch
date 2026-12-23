@@ -29,8 +29,12 @@ public class FollowInfoRequestTests extends AbstractWireSerializingTestCase<Foll
         FollowInfoAction.Request mutated = new FollowInfoAction.Request(instance.masterNodeTimeout());
         String[] followerIndices = instance.getFollowerIndices();
         String[] mutatedIndices;
-        if (followerIndices == null || followerIndices.length == 0) {
+        if (followerIndices == null) {
             mutatedIndices = new String[] { randomAlphaOfLengthBetween(1, 4) };
+        } else if (followerIndices.length == 0) {
+            mutatedIndices = randomBoolean() ? null : new String[] { randomAlphaOfLengthBetween(1, 4) };
+        } else if (randomBoolean()) {
+            mutatedIndices = null;
         } else {
             mutatedIndices = followerIndices.clone();
             int index = randomIntBetween(0, mutatedIndices.length - 1);

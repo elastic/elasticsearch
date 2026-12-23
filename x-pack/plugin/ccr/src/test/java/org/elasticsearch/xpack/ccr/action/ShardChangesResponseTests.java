@@ -56,7 +56,14 @@ public class ShardChangesResponseTests extends AbstractWireSerializingTestCase<S
             case 1 -> settingsVersion = randomValueOtherThan(settingsVersion, ESTestCase::randomNonNegativeLong);
             case 2 -> aliasesVersion = randomValueOtherThan(aliasesVersion, ESTestCase::randomNonNegativeLong);
             case 3 -> globalCheckpoint = randomValueOtherThan(globalCheckpoint, ESTestCase::randomNonNegativeLong);
-            case 4 -> maxSeqNo = randomValueOtherThan(maxSeqNo, ESTestCase::randomNonNegativeLong);
+            case 4 -> {
+                long currentGlobalCheckpoint = globalCheckpoint;
+                if (currentGlobalCheckpoint == Long.MAX_VALUE && maxSeqNo == Long.MAX_VALUE) {
+                    globalCheckpoint = randomValueOtherThan(globalCheckpoint, ESTestCase::randomNonNegativeLong);
+                } else {
+                    maxSeqNo = randomValueOtherThan(maxSeqNo, () -> randomLongBetween(currentGlobalCheckpoint, Long.MAX_VALUE));
+                }
+            }
             case 5 -> maxSeqNoOfUpdatesOrDeletes = randomValueOtherThan(
                 maxSeqNoOfUpdatesOrDeletes,
                 () -> randomLongBetween(-1, Long.MAX_VALUE)

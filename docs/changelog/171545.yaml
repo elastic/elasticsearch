@@ -1,0 +1,5 @@
+area: Infra/REST API
+issues: []
+pr: 171545
+summary: Count REST requests by origin and client per handler in `_nodes/usage`
+type: enhancement

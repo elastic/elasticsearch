@@ -10,7 +10,8 @@ Read `README.md` for the architecture first, then this. It covers what is expens
 
 2. **Type-tagged and open.** Every field carries a `ColumnarFieldType`, resolved by an injected
    `ColumnarFieldTypeSelector` at write time and re-read from the column metadata at read time.
-   `LONG`/`DOUBLE` are the numeric column and `STRING` is the string column; further types slot in by
+   `LONG`/`DOUBLE` are the numeric column, `STRING` is the string column and `INDEXED` is a string column with an embedded
+   inverted index (terms are the values, not analyzed, `DOCS` only); further types slot in by
    extending the write dispatch (consumer) and read dispatch (producer) — the field framing is generic.
    The type tag names the *logical* type only. How a column encodes within that type — a numeric
    pipeline, or the layout a string column picked — is internal to the column and lives in its own
@@ -42,6 +43,10 @@ Read `README.md` for the architecture first, then this. It covers what is expens
    filter's size is known only when its entry ends, so both go to temporary files and are appended to the
    skip index at the end (or dropped). A new structure streams too; staging needs a reason.
 
+   The indexed column's flush is the exception to rules 5 and 6: it inverts, so the terms, a term id per slot and a
+   document per posting are on the heap until the column is written, as Lucene's own inversion holds them. Its merge does
+   not: it streams the inputs' terms in order and holds one ordinal table per input.
+
 7. **Metadata and content live in different files**, one of each per segment and shared by every field:
 
    | file | holds | read |
@@ -52,6 +57,11 @@ Read `README.md` for the architecture first, then this. It covers what is expens
    | `.cnl` lengths | a plain column's per-slot length codes | on demand |
    | `.cnn` navigation | per block or per chunk: block offsets, the chunk index, slot bases, escape ranks, length-block starts | up front (index file) |
    | `.cns` skip index | per-interval min/max, a Bloom filter per plain chunk, or Bloom filters of a dictionary column's escapes | before the values |
+   | `.cnt` terms | an indexed column's term states, in blocks decoded from their start; written only with one | on demand |
+
+   An indexed column's doc lists are in the files of a Lucene postings writer, which the segment opens only for an
+   indexed column. Each column writes its postings as one contiguous run and records where it starts and ends, so its disk
+   usage is its own; a new postings codec is a new frozen id.
 
    A structure goes where its read pattern puts it. Navigation is opened as an index file and fetched
    whole by a cache that warms metadata files, so it must stay coarse — per block or per chunk, never per

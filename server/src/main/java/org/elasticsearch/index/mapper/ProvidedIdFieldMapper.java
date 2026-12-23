@@ -9,6 +9,9 @@
 
 package org.elasticsearch.index.mapper;
 
+import org.apache.lucene.analysis.Analyzer;
+import org.apache.lucene.analysis.TokenStream;
+import org.apache.lucene.codecs.perfield.PerFieldPostingsFormat;
 import org.apache.lucene.document.BinaryDocValuesField;
 import org.apache.lucene.document.Field;
 import org.apache.lucene.document.FieldType;
@@ -29,6 +32,7 @@ import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.xcontent.support.XContentMapValues;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.IndexSettings;
+import org.elasticsearch.index.codec.columnar.ColumnarIdPostingsFormat;
 import org.elasticsearch.index.fielddata.FieldData;
 import org.elasticsearch.index.fielddata.FieldDataContext;
 import org.elasticsearch.index.fielddata.IndexFieldData;
@@ -71,6 +75,8 @@ public class ProvidedIdFieldMapper extends IdFieldMapper {
 
     public static final ProvidedIdFieldMapper DOCUMENT_ID = new ProvidedIdFieldMapper(Mode.DOCUMENT);
     static final ProvidedIdFieldMapper COLUMNAR_ID = new ProvidedIdFieldMapper(Mode.COLUMNAR);
+    /** Columnar, with no inverted index: the indexed column of the doc values holds the ids, and a fake postings format reads it. */
+    static final ProvidedIdFieldMapper COLUMNAR_INDEXED_ID = new ProvidedIdFieldMapper(Mode.COLUMNAR, null, true);
 
     /**
      * Builder for {@link ProvidedIdFieldMapper} that supports the {@code mode} and {@code bloom_filter} mapping parameters.
@@ -89,8 +95,11 @@ public class ProvidedIdFieldMapper extends IdFieldMapper {
         ).setSerializerCheck((includeDefaults, isConfigured, value) -> value != null)
             .requiresFeatures(MapperFeatures.ID_FIELD_BLOOM_FILTER_MAPPING_ATTRIBUTE);
 
-        Builder(boolean columnarIdByDefault) {
+        private final boolean columnarIndexedId;
+
+        Builder(boolean columnarIdByDefault, boolean columnarIndexedId) {
             super(NAME);
+            this.columnarIndexedId = columnarIndexedId;
             mode = Parameter.enumParam(
                 "mode",
                 false,
@@ -121,12 +130,13 @@ public class ProvidedIdFieldMapper extends IdFieldMapper {
         public MetadataFieldMapper build() {
             var mode = this.mode.getValue();
             var bloomFilter = this.bloomFilter.getValue();
+            final boolean indexedId = columnarIndexedId && mode == Mode.COLUMNAR;
             if (bloomFilter != null) {
-                return new ProvidedIdFieldMapper(mode, bloomFilter);
+                return new ProvidedIdFieldMapper(mode, bloomFilter, indexedId);
             }
             switch (mode) {
                 case COLUMNAR:
-                    return COLUMNAR_ID;
+                    return indexedId ? COLUMNAR_INDEXED_ID : COLUMNAR_ID;
                 case DOCUMENT:
                     return DOCUMENT_ID;
                 default:
@@ -340,15 +350,23 @@ public class ProvidedIdFieldMapper extends IdFieldMapper {
     private final Mode mode;
     @Nullable
     private final Boolean bloomFilter;
+    private final boolean columnarIndexedId;
 
     public ProvidedIdFieldMapper(Mode mode) {
-        this(mode, null);
+        this(mode, null, false);
     }
 
-    private ProvidedIdFieldMapper(Mode mode, @Nullable Boolean bloomFilter) {
+    private ProvidedIdFieldMapper(Mode mode, @Nullable Boolean bloomFilter, boolean columnarIndexedId) {
         super(mode == Mode.COLUMNAR ? new ColumnarIdFieldType() : new IdFieldType());
+        assert columnarIndexedId == false || mode == Mode.COLUMNAR;
         this.mode = mode;
         this.bloomFilter = bloomFilter;
+        this.columnarIndexedId = columnarIndexedId;
+    }
+
+    @Override
+    public boolean usesColumnarIndexedId() {
+        return columnarIndexedId;
     }
 
     @Override
@@ -375,12 +393,28 @@ public class ProvidedIdFieldMapper extends IdFieldMapper {
     public void preColumnarParse(BatchMappingContext context) {
         // Mirror preParse: in columnar storage mode _id is indexed + BINARY doc values; otherwise it
         // is indexed + stored.
+        if (columnarIndexedId) {
+            addIndexedIdColumns(context);
+            return;
+        }
         final IndexableFieldType idFieldType = mode == Mode.COLUMNAR ? ColumnarIdField.TYPE : StringField.TYPE_STORED;
         context.addColumn(MappedColumns.binaryColumn(context.uids(), NAME, idFieldType));
     }
 
+    /** The doc values hold the ids, and the index has an empty token stream per document, so it has no terms. */
+    private static void addIndexedIdColumns(BatchMappingContext context) {
+        context.addColumn(MappedColumns.binaryDvOnlyColumn(context.uids(), NAME, ColumnarIndexedIdField.DV_ONLY_TYPE));
+        context.addColumn(
+            new IdTokenStreamColumn(context.uids(), 0, context.docCount(), ColumnarIndexedIdField.INDEXED_TYPE, ColumnarIndexedIdField::new)
+        );
+    }
+
     @Override
     public void postColumnarParseNested(BatchMappingContext nestedChildren) {
+        if (columnarIndexedId) {
+            addIndexedIdColumns(nestedChildren);
+            return;
+        }
         // Mirror createNestedContext and postParse: a nested document has the id as an indexed term, so that an update or a delete of
         // the root document by _id reaches its children, and in columnar mode also as binary doc values, as Lucene needs the same
         // fields in all the documents of a block.
@@ -396,7 +430,9 @@ public class ProvidedIdFieldMapper extends IdFieldMapper {
             throw new IllegalStateException("_id should have been set on the coordinating node");
         }
         context.id(context.sourceToParse().id());
-        if (mode == Mode.COLUMNAR) {
+        if (columnarIndexedId) {
+            context.doc().add(columnarIndexedIdField(Uid.encodeId(context.id())));
+        } else if (mode == Mode.COLUMNAR) {
             context.doc().add(columnarIdField(context.id()));
         } else {
             context.doc().add(standardIdField(context.id()));
@@ -405,7 +441,8 @@ public class ProvidedIdFieldMapper extends IdFieldMapper {
 
     @Override
     public void postParse(DocumentParserContext context) {
-        if (mode == Mode.COLUMNAR) {
+        // Nested children of an indexed id got their doc values with the field itself, see nestedIdentityField.
+        if (mode == Mode.COLUMNAR && columnarIndexedId == false) {
             // Nested child documents are in the same Lucene updateDocuments batch as the root document.
             // Lucene requires all documents in a batch to have a consistent field schema, so nested
             // children must also carry the binary doc values field for _id.
@@ -428,6 +465,16 @@ public class ProvidedIdFieldMapper extends IdFieldMapper {
     @Override
     public String documentDescription(ParsedDocument parsedDocument) {
         return "[" + parsedDocument.id() + "]";
+    }
+
+    @Override
+    Field nestedIdentityField(BytesRef identityTerm) {
+        return columnarIndexedId ? columnarIndexedIdField(identityTerm) : super.nestedIdentityField(identityTerm);
+    }
+
+    /** {@code _id} of a columnar index that keeps ids only in an indexed column, for an already-encoded uid. */
+    public static Field columnarIndexedIdField(BytesRef uid) {
+        return new ColumnarIndexedIdField(uid);
     }
 
     public static IndexableField columnarIdField(String id) {
@@ -489,5 +536,66 @@ public class ProvidedIdFieldMapper extends IdFieldMapper {
             return null;
         }
 
+    }
+
+    /**
+     * The {@code _id} of a columnar index that keeps ids only in an indexed column: binary doc values, and an index that holds no
+     * terms. It is indexed so that the segment reads its terms through {@link ColumnarIdPostingsFormat}, which Lucene finds by the
+     * attributes, as it does not write them for a field with no terms.
+     */
+    static final class ColumnarIndexedIdField extends Field {
+
+        static final FieldType TYPE = new FieldType();
+        /** The doc values of the field alone, for the batch path, which adds an {@link IdTokenStreamColumn} for the index. */
+        static final FieldType DV_ONLY_TYPE = new FieldType();
+        /** The index of the field alone: it has no terms. */
+        static final FieldType INDEXED_TYPE = new FieldType();
+
+        static {
+            TYPE.putAttribute(PerFieldPostingsFormat.PER_FIELD_FORMAT_KEY, ColumnarIdPostingsFormat.FORMAT_NAME);
+            TYPE.putAttribute(PerFieldPostingsFormat.PER_FIELD_SUFFIX_KEY, ColumnarIdPostingsFormat.SUFFIX);
+            TYPE.setIndexOptions(IndexOptions.DOCS);
+            TYPE.setTokenized(false);
+            TYPE.setOmitNorms(true);
+            TYPE.setStored(false);
+            TYPE.setDocValuesType(DocValuesType.BINARY);
+            TYPE.freeze();
+
+            DV_ONLY_TYPE.setIndexOptions(IndexOptions.NONE);
+            DV_ONLY_TYPE.setDocValuesType(DocValuesType.BINARY);
+            DV_ONLY_TYPE.freeze();
+
+            INDEXED_TYPE.putAttribute(PerFieldPostingsFormat.PER_FIELD_FORMAT_KEY, ColumnarIdPostingsFormat.FORMAT_NAME);
+            INDEXED_TYPE.putAttribute(PerFieldPostingsFormat.PER_FIELD_SUFFIX_KEY, ColumnarIdPostingsFormat.SUFFIX);
+            INDEXED_TYPE.setIndexOptions(IndexOptions.DOCS);
+            INDEXED_TYPE.setTokenized(true);
+            INDEXED_TYPE.setOmitNorms(true);
+            INDEXED_TYPE.setStored(false);
+            INDEXED_TYPE.freeze();
+        }
+
+        ColumnarIndexedIdField(BytesRef uid) {
+            super(NAME, uid, TYPE);
+        }
+
+        @Override
+        public TokenStream tokenStream(Analyzer analyzer, TokenStream reuse) {
+            if (reuse != null) {
+                assert reuse instanceof SyntheticIdField.EmptyTokenStream : reuse;
+                return reuse; // will be reset before reuse
+            }
+            return new SyntheticIdField.EmptyTokenStream();
+        }
+
+        @Override
+        public void setTokenStream(TokenStream tokenStream) {
+            assert false : "this should never be called";
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public StoredValue storedValue() {
+            return null;
+        }
     }
 }

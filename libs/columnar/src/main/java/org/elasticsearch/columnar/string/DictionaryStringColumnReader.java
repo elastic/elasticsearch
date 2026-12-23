@@ -639,20 +639,55 @@ public final class DictionaryStringColumnReader extends StringColumnReader {
         return count == 0 ? null : Arrays.copyOf(pairs, 2 * count);
     }
 
-    /** The first ordinal whose term sorts at or after {@code target}, by bisection over the dictionary. */
+    private final BytesRef ordinalOfScratch = new BytesRef();
+
+    /**
+     * The ordinal of {@code term}, or {@code -1} when the dictionary does not hold it. Bisects the dictionary, which is in
+     * term order.
+     */
+    public int ordinalOf(BytesRef term) throws IOException {
+        final int end = dictionarySize + StringColumnMetadata.Dictionary.FIRST_TERM_ORDINAL;
+        final int ordinal = firstTermAtLeast(term, end);
+        return ordinal < end && termAt(ordinal, ordinalOfScratch).equals(term) ? ordinal : -1;
+    }
+
+    /**
+     * The first ordinal whose term sorts at or after {@code term}, or one past the last term when none does.
+     */
+    public int ceilingOrdinal(BytesRef term) throws IOException {
+        return firstTermAtLeast(term, dictionarySize + StringColumnMetadata.Dictionary.FIRST_TERM_ORDINAL);
+    }
+
+    /**
+     * The first ordinal whose term sorts at or after {@code target}: a bisection over the first term of each block, then a
+     * walk through the one block that can hold it, so a block of front coded terms is expanded as far as that walk goes.
+     */
     private int firstTermAtLeast(BytesRef target, int end) throws IOException {
+        final int first = StringColumnMetadata.Dictionary.FIRST_TERM_ORDINAL;
+        final int size = end - first;
+        final int blockSize = dictionary.valuesPerBlock();
         final BytesRef term = new BytesRef();
-        int low = StringColumnMetadata.Dictionary.FIRST_TERM_ORDINAL;
-        int high = end;
-        while (low < high) {
-            final int mid = (low + high) >>> 1;
-            if (termAt(mid, term).compareTo(target) < 0) {
-                low = mid + 1;
+        int lowBlock = 0;
+        int highBlock = (size + blockSize - 1) / blockSize;
+        while (lowBlock < highBlock) {
+            final int mid = (lowBlock + highBlock) >>> 1;
+            if (termAt(first + mid * blockSize, term).compareTo(target) < 0) {
+                lowBlock = mid + 1;
             } else {
-                high = mid;
+                highBlock = mid;
             }
         }
-        return low;
+        // The block before lowBlock starts below the target and the one at lowBlock starts at or above it.
+        if (lowBlock == 0) {
+            return first;
+        }
+        final int limit = Math.min(lowBlock * blockSize, size);
+        for (int at = (lowBlock - 1) * blockSize + 1; at < limit; at++) {
+            if (termAt(first + at, term).compareTo(target) >= 0) {
+                return first + at;
+            }
+        }
+        return first + limit;
     }
 
     /**

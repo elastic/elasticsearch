@@ -28,7 +28,8 @@ package org.elasticsearch.columnar;
  * old reader; a header bump turns that into
  * {@link org.apache.lucene.index.IndexFormatTooNewException} at segment open. Id additions do not
  * require a bump: an unknown id already throws {@code IllegalArgumentException} at first field
- * access, which is loud enough.
+ * access, which is loud enough. The {@code INDEXED} field type was added that way: a reader that does not know it fails when
+ * it opens the segment, and a segment without an indexed column is unchanged on disk.
  *
  * <h2>How to introduce the next format version</h2>
  * <ol>

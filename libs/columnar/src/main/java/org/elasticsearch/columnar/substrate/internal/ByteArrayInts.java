@@ -99,6 +99,22 @@ public final class ByteArrayInts {
         throw new IOException("Invalid vInt detected (too many bytes)");
     }
 
+    /** Reads the vlong at {@code pos[0]} and advances {@code pos[0]} past it, as {@link #readVInt(byte[], int[])} does for a vint. */
+    public static long readVLong(byte[] src, int[] pos) throws IOException {
+        int offset = pos[0], shift = 0;
+        long value = 0;
+        for (int i = 0; i < MAX_VLONG_BYTES; i++) {
+            final byte b = src[offset++];
+            value |= (b & 0x7FL) << shift;
+            shift += 7;
+            if ((b & 0x80) == 0) {
+                pos[0] = offset;
+                return value;
+            }
+        }
+        throw new IOException("Invalid vLong detected (too many bytes)");
+    }
+
     /**
      * The bytes {@link #writeVInt} takes for {@code value}, which is also the width of the encoding
      * {@link #readVInt} just read — the encoding being minimal, the value determines its own length.

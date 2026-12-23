@@ -27,8 +27,13 @@ public final class QuerySinkRegistry {
 
     /** Keeps the built-in query logger alongside the independently enabled plugin sinks. */
     public <C extends QueryCaptureContext> QueryInterceptor<C> createInterceptor(QuerySink<C> queryLogger) {
-        var allSinks = new ArrayList<QuerySink<? super C>>(sinks.size() + 1);
-        allSinks.add(queryLogger);
+        return createInterceptor(List.of(queryLogger));
+    }
+
+    /** Keeps the sinks of an action, such as its query logger and metrics, alongside the independently enabled plugin sinks. */
+    public <C extends QueryCaptureContext> QueryInterceptor<C> createInterceptor(List<QuerySink<C>> actionSinks) {
+        var allSinks = new ArrayList<QuerySink<? super C>>(actionSinks.size() + sinks.size());
+        allSinks.addAll(actionSinks);
         allSinks.addAll(sinks);
         return new QueryInterceptor<>(allSinks);
     }

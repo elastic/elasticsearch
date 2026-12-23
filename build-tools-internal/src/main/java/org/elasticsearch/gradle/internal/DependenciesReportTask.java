@@ -88,6 +88,9 @@ public abstract class DependenciesReportTask extends DefaultTask {
             StandardCharsets.UTF_8,
             StandardOpenOption.APPEND
         );
+        if (Files.readAllLines(target.toPath()).size() < 100) {
+            throw new GradleException("Suspiciously low number of dependencies. Double check.");
+        }
     }
 
     private static String messageOf(Throwable failure) {

@@ -9,6 +9,7 @@
 
 package org.elasticsearch.gradle.internal;
 
+import org.elasticsearch.gradle.VersionProperties;
 import org.gradle.api.Plugin;
 import org.gradle.api.Project;
 import org.gradle.api.artifacts.ArtifactCollection;
@@ -17,6 +18,8 @@ import org.gradle.api.artifacts.type.ArtifactTypeDefinition;
 import org.gradle.api.attributes.Category;
 import org.gradle.api.attributes.Usage;
 
+import java.io.File;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -62,6 +65,41 @@ public class DependenciesReportPlugin implements Plugin<Project> {
             task.getFiles().from(artifacts.getArtifactFiles());
             task.getDependencyInfoArtifacts().set(artifacts);
             task.getHeaderLine().set("name,version,url,license,sourceURL");
+            // the -Dcsv system property overrides the report location
+            task.getTarget()
+                .convention(
+                    project.getLayout()
+                        .file(
+                            project.getProviders()
+                                .systemProperty("csv")
+                                .orElse(
+                                    project.getLayout()
+                                        .getBuildDirectory()
+                                        .file("reports/dependencies/es-dependencies.csv")
+                                        .map(f -> f.getAsFile().getPath())
+                                )
+                                .map(File::new)
+                        )
+                );
+            task.getAdditionalLines().add(openJdkLine());
+            task.getAdditionalLines().add(String.join(",", RHEL_UBI_FIELDS));
         });
     }
+
+    /** Explicit dependency on the bundled JDK, which is not a resolved dependency of any project. */
+    private static String openJdkLine() {
+        String jdkVersion = VersionProperties.getVersions().get("bundled_jdk").split("@")[0];
+        String jdkMajorVersion = jdkVersion.split("[+.]")[0];
+        String sourceUrl = "https://github.com/openjdk/jdk" + jdkMajorVersion + "u/archive/refs/tags/jdk-" + jdkVersion + ".tar.gz";
+        return "OpenJDK," + jdkVersion + ",https://openjdk.java.net/,GPL-2.0-with-classpath-exception," + sourceUrl;
+    }
+
+    /** Explicit dependency on the RHEL UBI Docker base image. */
+    private static final List<String> RHEL_UBI_FIELDS = List.of(
+        "Red Hat Universal Base Image minimal",
+        "9",
+        "https://catalog.redhat.com/software/containers/ubi9-minimal/61832888c0d15aff4912fe0d",
+        "Custom;https://www.redhat.com/licenses/EULA_Red_Hat_Universal_Base_Image_English_20190422.pdf",
+        "https://oss-dependencies.elastic.co/red-hat-universal-base-image-minimal/9/ubi-minimal-9-source.tar.gz"
+    );
 }

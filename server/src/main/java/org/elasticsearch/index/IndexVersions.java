@@ -324,6 +324,10 @@ public class IndexVersions {
     public static final IndexVersion COLUMNAR_MEMBERSHIP_FILTER = def(9_150_0_00, Version.LUCENE_10_5_2);
     public static final IndexVersion TIME_BASED_MERGE_POLICY_REQUIRES_DATA_STREAM = def(9_151_0_00, Version.LUCENE_10_5_2);
     public static final IndexVersion COLUMNAR_RANGE_ARRAY_ORDER = def(9_152_0_00, Version.LUCENE_10_5_2);
+    public static final IndexVersion COLUMNAR_WILDCARD_PAYLOAD = def(9_153_0_00, Version.LUCENE_10_5_2);
+    public static final IndexVersion COLUMNAR_PLAIN_CHUNK_RANGE_SKIP = def(9_154_0_00, Version.LUCENE_10_5_2);
+    public static final IndexVersion COLUMNAR_IGNORES_DYNAMIC_BEYOND_LIMIT = def(9_155_0_00, Version.LUCENE_10_5_2);
+    public static final IndexVersion COLUMNAR_PLAIN_SKIP_LIST = def(9_156_0_00, Version.LUCENE_10_5_2);
 
     public static final IndexVersion UPGRADE_TO_LUCENE_10_6_0 = def(9_300_00_0, Version.LUCENE_10_6_0);
     public static final IndexVersion DOC_VALUES_UPDATABLE = def(9_301_0_00, Version.LUCENE_10_6_0);

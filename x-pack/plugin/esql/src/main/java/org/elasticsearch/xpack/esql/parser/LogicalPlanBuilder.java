@@ -23,6 +23,8 @@ import org.elasticsearch.dissect.DissectException;
 import org.elasticsearch.dissect.DissectParser;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.mapper.IdFieldMapper;
+import org.elasticsearch.inference.DecisionQuestion;
+import org.elasticsearch.inference.DecisionQuestions;
 import org.elasticsearch.transport.RemoteClusterAware;
 import org.elasticsearch.useragent.api.UserAgentParsedInfo;
 import org.elasticsearch.useragent.api.UserAgentParserRegistry;
@@ -57,6 +59,7 @@ import org.elasticsearch.xpack.esql.eql.EqlRequests;
 import org.elasticsearch.xpack.esql.expression.AnyParam;
 import org.elasticsearch.xpack.esql.expression.Order;
 import org.elasticsearch.xpack.esql.expression.UnresolvedNamePattern;
+import org.elasticsearch.xpack.esql.expression.function.UnresolvedFunction;
 import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.BinaryLogic;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Not;
@@ -120,6 +123,7 @@ import org.elasticsearch.xpack.esql.plan.logical.UriParts;
 import org.elasticsearch.xpack.esql.plan.logical.UserAgent;
 import org.elasticsearch.xpack.esql.plan.logical.fuse.Fuse;
 import org.elasticsearch.xpack.esql.plan.logical.inference.Completion;
+import org.elasticsearch.xpack.esql.plan.logical.inference.Decision;
 import org.elasticsearch.xpack.esql.plan.logical.inference.DenseVector;
 import org.elasticsearch.xpack.esql.plan.logical.inference.InferencePlan;
 import org.elasticsearch.xpack.esql.plan.logical.inference.Rerank;
@@ -1268,8 +1272,7 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
         if (ctx.ENRICH_POLICY_NAME() != null) {
             stringValue = ctx.ENRICH_POLICY_NAME().getText();
         } else {
-            stringValue = ctx.QUOTED_STRING().getText();
-            stringValue = stringValue.substring(1, stringValue.length() - 1);
+            stringValue = unquoteName(ctx, ctx.QUOTED_STRING().getText());
         }
 
         int index = stringValue.indexOf(":");
@@ -1483,6 +1486,7 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
 
         if (ctx.subqueryJoinTarget() != null) {
             return switch (ctx.type.getType()) {
+                case EsqlBaseParser.DEV_JOIN_RIGHT -> throw new ParsingException(source, "RIGHT JOIN unsupported at the moment");
                 case EsqlBaseParser.DEV_JOIN_LEFT -> subqueryJoin(source, JoinTypes.LEFT, ctx.subqueryJoinTarget(), ctx.joinCondition());
                 case EsqlBaseParser.DEV_JOIN_INNER, EsqlBaseParser.DEV_JOIN_BARE -> subqueryJoin(
                     source,
@@ -1492,10 +1496,6 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
                 );
                 default -> throw new AssertionError("the grammar has no [" + ctx.type.getText() + " JOIN] on a subquery");
             };
-        }
-
-        if (ctx.type.getType() != EsqlBaseParser.JOIN_LOOKUP) {
-            throw new ParsingException(source, "only LOOKUP JOIN available, {} JOIN unsupported at the moment", ctx.type.getText());
         }
 
         var target = ctx.lookupJoinTarget();
@@ -2157,6 +2157,163 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
         }
 
         return denseVector;
+    }
+
+    @Override
+    public PlanFactory visitDecisionCommand(EsqlBaseParser.DecisionCommandContext ctx) {
+        Source source = source(ctx);
+
+        if (context.inferenceSettings().decisionEnabled() == false) {
+            throw new ParsingException(source, "DECISION command is disabled in settings.");
+        }
+        Map<String, DecisionQuestion> questions = new LinkedHashMap<>();
+        for (EsqlBaseParser.FieldContext field : ctx.decisions.field()) {
+            if (field.qualifiedName() == null) {
+                throw new ParsingException(source(field), "DECISION requires a name for each question, found [{}]", field.getText());
+            }
+            UnresolvedAttribute name = visitQualifiedName(field.qualifiedName());
+            if (name.qualifier() != null) {
+                throw qualifiersUnsupportedInFieldDefinitions(name.source(), field.qualifiedName().getText());
+            }
+            if (questions.put(name.name(), decisionQuestion(expression(field.booleanExpression()))) != null) {
+                throw new ParsingException(name.source(), "DECISION question [{}] is defined more than once", name.name());
+            }
+        }
+        List<Alias> inputFields = visitInputFields(ctx.inputFields);
+        Literal rowLimit = Literal.integer(source, context.inferenceSettings().decisionRowLimit());
+        return p -> applyDecisionOptions(
+            new Decision(source, p, rowLimit, inputFields, new DecisionQuestions(questions)),
+            ctx.commandNamedParameters()
+        );
+    }
+
+    private static DecisionQuestion decisionQuestion(Expression expression) {
+        if (expression instanceof UnresolvedFunction == false) {
+            throw new ParsingException(
+                expression.source(),
+                "DECISION questions must be PREDICATE, CHOICE or SCORE, found [{}]",
+                expression.sourceText()
+            );
+        }
+        UnresolvedFunction function = (UnresolvedFunction) expression;
+        List<Expression> args = function.children();
+        try {
+            return switch (function.name().toLowerCase(Locale.ROOT)) {
+                case "predicate" -> {
+                    checkDecisionArguments(function, args, 1);
+                    yield new DecisionQuestion.Predicate(stringArgument(function, args.getFirst()));
+                }
+                case "choice" -> {
+                    checkDecisionArguments(function, args, 2);
+                    yield new DecisionQuestion.Choice(stringArgument(function, args.get(0)), optionsArgument(function, args.get(1)));
+                }
+                case "score" -> {
+                    checkDecisionArguments(function, args, 2);
+                    List<DecisionQuestion.Level> levels = new ArrayList<>();
+                    optionsArgument(function, args.get(1)).forEach(
+                        (label, description) -> levels.add(new DecisionQuestion.Level(label, description))
+                    );
+                    yield new DecisionQuestion.Score(stringArgument(function, args.get(0)), levels);
+                }
+                default -> throw new ParsingException(
+                    function.source(),
+                    "DECISION questions must be PREDICATE, CHOICE or SCORE, found [{}]",
+                    function.name()
+                );
+            };
+        } catch (IllegalArgumentException e) {
+            throw new ParsingException(function.source(), "Invalid {} question in DECISION: {}", function.name(), e.getMessage());
+        }
+    }
+
+    private static void checkDecisionArguments(UnresolvedFunction function, List<Expression> args, int expected) {
+        if (args.size() != expected) {
+            throw new ParsingException(
+                function.source(),
+                "{} in DECISION takes [{}] arguments, found [{}]",
+                function.name(),
+                expected,
+                args.size()
+            );
+        }
+    }
+
+    private static String stringArgument(UnresolvedFunction function, Expression arg) {
+        if (arg instanceof Literal literal && DataType.isString(literal.dataType()) && literal.value() instanceof BytesRef value) {
+            return value.utf8ToString();
+        }
+        throw new ParsingException(arg.source(), "{} in DECISION expects a string literal, found [{}]", function.name(), arg.sourceText());
+    }
+
+    /** A list of strings, or a map of strings to descriptions ({@code null} for none), in order. */
+    private static Map<String, String> optionsArgument(UnresolvedFunction function, Expression arg) {
+        Map<String, String> options = new LinkedHashMap<>();
+        if (arg instanceof MapExpression map) {
+            for (var entry : map.keyFoldedMap().entrySet()) {
+                Expression description = entry.getValue();
+                if (description instanceof Literal literal && literal.value() == null) {
+                    options.put(entry.getKey(), null);
+                } else {
+                    options.put(entry.getKey(), stringArgument(function, description));
+                }
+            }
+            return options;
+        }
+        if (arg instanceof Literal literal && DataType.isString(literal.dataType()) && literal.value() instanceof List<?> values) {
+            for (Object value : values) {
+                String option = BytesRefs.toString(value);
+                if (options.containsKey(option)) {
+                    throw new IllegalArgumentException("[" + option + "] is listed more than once");
+                }
+                options.put(option, null);
+            }
+            return options;
+        }
+        throw new ParsingException(
+            arg.source(),
+            "{} in DECISION expects a list of strings or a map of strings to descriptions, found [{}]",
+            function.name(),
+            arg.sourceText()
+        );
+    }
+
+    private Decision applyDecisionOptions(Decision decision, EsqlBaseParser.CommandNamedParametersContext ctx) {
+        MapExpression optionsExpression = ctx == null ? null : visitCommandNamedParameters(ctx);
+        if (optionsExpression == null || optionsExpression.containsKey(Decision.INFERENCE_ID_OPTION_NAME) == false) {
+            throw new ParsingException(decision.source(), "Missing mandatory option [{}] in DECISION", Decision.INFERENCE_ID_OPTION_NAME);
+        }
+        Map<String, Expression> optionsMap = optionsExpression.keyFoldedMap();
+
+        decision = applyInferenceId(decision, optionsMap.remove(Decision.INFERENCE_ID_OPTION_NAME));
+
+        Expression timeoutExpr = optionsMap.remove(Decision.TIMEOUT_OPTION_NAME);
+        if (timeoutExpr != null) {
+            decision = decision.withTimeout(parseTimeoutOption(timeoutExpr, Decision.TIMEOUT_OPTION_NAME, "DECISION"));
+        }
+
+        Expression confidenceExpr = optionsMap.remove(Decision.CONFIDENCE_OPTION_NAME);
+        if (confidenceExpr != null) {
+            if (confidenceExpr instanceof Literal literal && literal.value() instanceof Boolean confidence) {
+                decision = decision.withConfidence(confidence);
+            } else {
+                throw new ParsingException(
+                    confidenceExpr.source(),
+                    "Option [{}] in DECISION must be a boolean, found [{}]",
+                    Decision.CONFIDENCE_OPTION_NAME,
+                    confidenceExpr.source().text()
+                );
+            }
+        }
+
+        if (optionsMap.isEmpty() == false) {
+            throw new ParsingException(
+                source(ctx),
+                "Invalid option [{}] in DECISION, expected one of [{}]",
+                optionsMap.keySet().stream().findAny().get(),
+                decision.validOptionNames()
+            );
+        }
+        return decision;
     }
 
     public PlanFactory visitCompletionCommand(EsqlBaseParser.CompletionCommandContext ctx) {

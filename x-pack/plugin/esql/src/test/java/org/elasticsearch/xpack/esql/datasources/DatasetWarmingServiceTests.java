@@ -54,6 +54,7 @@ import org.elasticsearch.xpack.encryption.spi.EncryptionService;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.cache.CacheInsertionObserver;
 import org.elasticsearch.xpack.esql.datasources.cache.DatasetIdentity;
+import org.elasticsearch.xpack.esql.datasources.cache.ExternalByteCache;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalSourceCacheService;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalSourceCacheSettings;
 import org.elasticsearch.xpack.esql.datasources.cache.FooterByteCache;
@@ -1200,6 +1201,36 @@ public class DatasetWarmingServiceTests extends ESTestCase {
             fixture.setClusterMetadata(dataset("ds_full", "src1", "s3://bucket/full/*.parquet", true), dataSource("src1", "s3", true));
             fixture.service.start();
             fixture.service.onQueryUseDataset("ds_full", "parquet");
+
+            assertBusy(() -> {
+                assertEquals(0, fixture.service.activeWarmCount());
+                assertThat(fixture.accumulator().warmingAborted(DataSourceUsageAccumulator.WARMING_ABORT_BUDGET), greaterThan(0L));
+            });
+            assertThat(fixture.reader.warmedPaths, hasSize(0));
+        }
+
+        // 4. ExternalByteCache.isUnderWritePressure() aborts warming even when heap fill ratios are 0.
+        try (Fixture fixture = new Fixture(fillSettings, new ExternalByteCache() {
+            @Override
+            public byte[] get(FooterByteCache.Key key) {
+                return null;
+            }
+
+            @Override
+            public void put(FooterByteCache.Key key, byte[] bytes) {}
+
+            @Override
+            public boolean isUnderWritePressure() {
+                return true;
+            }
+        })) {
+            fixture.putFile("s3://bucket/pressured/f1.parquet", 1_000L, "v1");
+            fixture.setClusterMetadata(
+                dataset("ds_pressured", "src1", "s3://bucket/pressured/*.parquet", true),
+                dataSource("src1", "s3", true)
+            );
+            fixture.service.start();
+            fixture.service.onQueryUseDataset("ds_pressured", "parquet");
 
             assertBusy(() -> {
                 assertEquals(0, fixture.service.activeWarmCount());
@@ -2796,17 +2827,30 @@ public class DatasetWarmingServiceTests extends ESTestCase {
         final DatasetWarmingService service;
 
         Fixture(Settings settings) throws Exception {
-            this(settings, null, null);
+            this(settings, (Function<ExecutorService, ExecutorService>) null, null, null);
+        }
+
+        Fixture(Settings settings, @Nullable ExternalByteCache externalByteCache) throws Exception {
+            this(settings, null, null, externalByteCache);
         }
 
         Fixture(Settings settings, @Nullable Function<ExecutorService, ExecutorService> ioExecutorWrapper) throws Exception {
-            this(settings, ioExecutorWrapper, null);
+            this(settings, ioExecutorWrapper, null, null);
         }
 
         Fixture(
             Settings settings,
             @Nullable Function<ExecutorService, ExecutorService> ioExecutorWrapper,
             @Nullable DatasetWarmingService.PollScheduler pollScheduler
+        ) throws Exception {
+            this(settings, ioExecutorWrapper, pollScheduler, null);
+        }
+
+        Fixture(
+            Settings settings,
+            @Nullable Function<ExecutorService, ExecutorService> ioExecutorWrapper,
+            @Nullable DatasetWarmingService.PollScheduler pollScheduler,
+            @Nullable ExternalByteCache externalByteCache
         ) throws Exception {
             if (ExternalSourceCacheSettings.WARMING_ENABLED.get(settings)) {
                 assumeTrue(
@@ -2871,6 +2915,11 @@ public class DatasetWarmingServiceTests extends ESTestCase {
                     @Override
                     public Map<String, FormatReaderFactory> formatReaders(Settings s) {
                         return Map.of("parquet", (s1, bf1) -> reader);
+                    }
+
+                    @Override
+                    public ExternalByteCache externalByteCache(Settings s) {
+                        return externalByteCache;
                     }
                 };
                 List<DataSourcePlugin> plugins = List.of(plugin);

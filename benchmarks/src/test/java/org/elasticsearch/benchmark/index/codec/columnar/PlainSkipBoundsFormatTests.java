@@ -46,6 +46,18 @@ public class PlainSkipBoundsFormatTests extends ESTestCase {
         }
     }
 
+    public void testSegmentsHoldExactlyTheRequestedDocuments() throws IOException {
+        final BytesRef[] values = StringData.DESCENDING_POD_NAME.generate(DOCS, new Random(randomLong()));
+        final int segmentSize = DOCS / 4 + 1;
+        try (Directory directory = newDirectory()) {
+            StringFormat.COLUMNAR_PLAIN.writeSegments(directory, values, segmentSize, false);
+            assertArrayEquals(
+                new int[] { segmentSize, segmentSize, segmentSize, DOCS - 3 * segmentSize },
+                StringFormat.segmentDocs(directory)
+            );
+        }
+    }
+
     public void testBothFormatsAnswerAlikeAndOnlyTheBoundedOneWritesTheIndexForOrderedValues() throws IOException {
         for (StringData data : new StringData[] {
             StringData.SORTED_POD_NAME,

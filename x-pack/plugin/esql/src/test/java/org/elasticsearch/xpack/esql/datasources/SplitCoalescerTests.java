@@ -595,6 +595,69 @@ public class SplitCoalescerTests extends ESTestCase {
         return max;
     }
 
+    public void testAffinityBucketedCoalescingKeepsSingleOwnerPerGroup() {
+        List<ExternalSplit> splits = new ArrayList<>();
+        for (int i = 0; i < 100; i++) {
+            splits.add(makeFileSplit(i, 4L * 1024 * 1024));
+        }
+        List<String> nodeIds = List.of("node-a", "node-b", "node-c", "node-d");
+
+        List<ExternalSplit> groups = SplitCoalescer.coalesce(splits, 8, nodeIds);
+        assertEquals(100, countTotalLeaves(groups));
+        assertTrue("expected at least floor 8 groups, got " + groups.size(), groups.size() >= 8);
+        for (ExternalSplit group : groups) {
+            if (group instanceof CoalescedSplit coalesced) {
+                String expectedOwner = RendezvousSplitAssigner.preferredNodeId(coalesced.children().getFirst(), nodeIds);
+                for (ExternalSplit child : coalesced.children()) {
+                    assertEquals(expectedOwner, RendezvousSplitAssigner.preferredNodeId(child, nodeIds));
+                }
+            }
+        }
+    }
+
+    public void testAffinityBucketedCoalescingMeetsFloorWithoutMixingBuckets() {
+        List<ExternalSplit> splits = new ArrayList<>();
+        for (int i = 0; i < 64; i++) {
+            splits.add(makeFileSplit(i, 1024));
+        }
+        List<String> nodeIds = List.of("node-1", "node-2", "node-3", "node-4");
+        int floor = 16;
+
+        List<ExternalSplit> groups = SplitCoalescer.coalesce(splits, floor, nodeIds);
+        assertEquals(64, countTotalLeaves(groups));
+        assertTrue("expected >= " + floor + " groups, got " + groups.size(), groups.size() >= floor);
+        for (ExternalSplit group : groups) {
+            if (group instanceof CoalescedSplit coalesced) {
+                String expectedOwner = RendezvousSplitAssigner.preferredNodeId(coalesced.children().getFirst(), nodeIds);
+                for (ExternalSplit child : coalesced.children()) {
+                    assertEquals(expectedOwner, RendezvousSplitAssigner.preferredNodeId(child, nodeIds));
+                }
+            }
+        }
+    }
+
+    public void testAffinityBucketedUnknownSizeScalesTargetCountByShare() {
+        List<ExternalSplit> splits = new ArrayList<>();
+        for (int i = 0; i < 200; i++) {
+            splits.add(makeFileSplit(i, -1L));
+        }
+        List<String> nodeIds = List.of("node-0", "node-1", "node-2", "node-3", "node-4", "node-5", "node-6", "node-7");
+
+        List<ExternalSplit> unbucketed = SplitCoalescer.coalesce(splits, 1);
+        List<ExternalSplit> bucketed = SplitCoalescer.coalesce(splits, 1, nodeIds);
+        assertEquals(200, countTotalLeaves(bucketed));
+        assertTrue(
+            "scaled per-bucket packByCount must produce at most unbucketed + N groups (got "
+                + bucketed.size()
+                + " vs unbucketed="
+                + unbucketed.size()
+                + ", N="
+                + nodeIds.size()
+                + ")",
+            bucketed.size() <= unbucketed.size() + nodeIds.size()
+        );
+    }
+
     private static int leafCount(ExternalSplit split) {
         return split instanceof CoalescedSplit coalesced ? coalesced.children().size() : 1;
     }

@@ -75,6 +75,11 @@ final class BloomSkip implements PlainSkipKind {
     }
 
     @Override
+    public boolean serves(PlainSkipQuery query) {
+        return query.terms() != null;
+    }
+
+    @Override
     public byte id() {
         return id;
     }
@@ -90,5 +95,10 @@ final class BloomSkip implements PlainSkipKind {
     @Override
     public Reader newReader(StringColumnMetadata.Plain.Skipper skipper, long numValues, IndexInput skipIndex) throws IOException {
         return new BloomSkipReader(skipper, numValues, skipIndex);
+    }
+
+    @Override
+    public long regionLength(int entryCount, long payloadLength) {
+        return (long) ENTRY_BYTES * entryCount + payloadLength;
     }
 }

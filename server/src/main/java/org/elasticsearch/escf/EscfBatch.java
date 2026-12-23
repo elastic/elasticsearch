@@ -16,7 +16,7 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.plugins.internal.MeteringModel;
 import org.elasticsearch.sourcebatch.SourceBatch;
-import org.elasticsearch.sourcebatch.SourceRow;
+import org.elasticsearch.sourcebatch.SourceRowCursor;
 import org.elasticsearch.sourcebatch.SourceSchema;
 
 /**
@@ -119,12 +119,9 @@ public final class EscfBatch implements SourceBatch {
     }
 
     @Override
-    public SourceRow row(int docIndex) {
+    public SourceRowCursor rowCursor() {
         assertOpen();
-        if (docIndex < 0 || docIndex >= docCount) {
-            throw new IndexOutOfBoundsException("docIndex " + docIndex + " out of range [0, " + docCount + ")");
-        }
-        return new EscfRow(this, docIndex);
+        return new EscfRow.Cursor(this);
     }
 
     /**
@@ -200,7 +197,7 @@ public final class EscfBatch implements SourceBatch {
     /**
      * Asserts that this batch, and the batch that owns its memory, are open. Does not check columns taken before the close.
      */
-    private void assertOpen() {
+    void assertOpen() {
         assert closed == false : "batch already closed";
         assert root.closed == false : "slice read after its batch closed";
     }

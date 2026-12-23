@@ -86,6 +86,7 @@ import org.elasticsearch.xpack.core.XPackPlugin;
 import org.elasticsearch.xpack.core.action.XPackInfoFeatureAction;
 import org.elasticsearch.xpack.core.action.XPackUsageFeatureAction;
 import org.elasticsearch.xpack.core.esql.QueryMetricsListener;
+import org.elasticsearch.xpack.core.esql.action.EsqlStreamInternalQueryAction;
 import org.elasticsearch.xpack.encryption.spi.EncryptedData;
 import org.elasticsearch.xpack.encryption.spi.EncryptionService;
 import org.elasticsearch.xpack.encryption.spi.EncryptionServiceRegistry;
@@ -611,6 +612,7 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
         AtomicInteger maxGlobExpansion = new AtomicInteger();
         AtomicInteger maxListedObjects = new AtomicInteger();
         AtomicInteger maxDirectoryListings = new AtomicInteger();
+        AtomicBoolean keyRangeSplitEnabled = new AtomicBoolean();
         var clusterSettings = services.clusterService().getClusterSettings();
         // initializeAndWatchIfRegistered seeds from node settings when federation is unregistered (the keys
         // are not in ClusterSettings then) and watches cluster state when they are. Resolution and split discovery
@@ -620,6 +622,7 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
         clusterSettings.initializeAndWatchIfRegistered(ExternalSourceSettings.MAX_GLOB_EXPANSION, maxGlobExpansion::set);
         clusterSettings.initializeAndWatchIfRegistered(ExternalSourceSettings.MAX_LISTED_OBJECTS, maxListedObjects::set);
         clusterSettings.initializeAndWatchIfRegistered(ExternalSourceSettings.MAX_DIRECTORY_LISTINGS, maxDirectoryListings::set);
+        clusterSettings.initializeAndWatchIfRegistered(ExternalSourceSettings.KEY_RANGE_SPLIT_ENABLED, keyRangeSplitEnabled::set);
         clusterSettings.initializeAndWatch(SHUTDOWN_ADMISSION_GATE_ENABLED, enabled -> shutdownAdmissionGateEnabled = enabled);
         if (federationRegistered) {
             clusterSettings.addSettingsUpdateConsumer(ExternalSourceCacheSettings.CACHE_ENABLED, cacheService::setEnabled);
@@ -634,7 +637,8 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
             maxDiscoveredFiles::get,
             maxGlobExpansion::get,
             maxListedObjects::get,
-            maxDirectoryListings::get
+            maxDirectoryListings::get,
+            keyRangeSplitEnabled::get
         );
 
         // Create DataSourceModule with all discovered plugins.
@@ -663,6 +667,11 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
             cacheService::isEnabled,
             services.nodeEnvironment(),
             clusterSettings
+        );
+        cacheService.attachDiskByteCache(
+            dataSourceModule.diskByteCache(),
+            maxDiscoveredFiles::get,
+            services.threadPool().getThreadContext()
         );
 
         EsqlFunctionRegistry functionRegistry = new EsqlFunctionRegistry();
@@ -977,6 +986,7 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
             List.of(
                 new ActionHandler(EsqlQueryAction.INSTANCE, TransportEsqlQueryAction.class),
                 new ActionHandler(EsqlStreamQueryAction.INSTANCE, TransportEsqlStreamQueryAction.class),
+                new ActionHandler(EsqlStreamInternalQueryAction.INSTANCE, TransportEsqlStreamInternalQueryAction.class),
                 new ActionHandler(EsqlStreamGetResultAction.INSTANCE, TransportEsqlStreamGetResultsAction.class),
                 new ActionHandler(EsqlStreamDeleteAction.INSTANCE, TransportEsqlStreamDeleteAction.class),
                 new ActionHandler(EsqlAsyncGetResultAction.INSTANCE, TransportEsqlAsyncGetResultsAction.class),

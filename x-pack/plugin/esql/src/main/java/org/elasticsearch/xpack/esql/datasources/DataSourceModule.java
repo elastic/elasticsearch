@@ -44,7 +44,6 @@ import org.elasticsearch.xpack.esql.datasources.spi.StorageProviderFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageProviderServices;
 import org.elasticsearch.xpack.esql.datasources.spi.TableCatalog;
 import org.elasticsearch.xpack.esql.datasources.spi.TableCatalogFactory;
-import org.elasticsearch.xpack.esql.datasources.spi.TestConnectionNotSupportedException;
 
 import java.io.Closeable;
 import java.io.IOException;
@@ -930,14 +929,12 @@ public final class DataSourceModule implements Closeable {
      *
      * @param type the data source type identifier (e.g. {@code "s3"}, {@code "flight"})
      * @param rawSettings raw settings map; may be empty but must not be {@code null}
-     * @return {@link TestConnectionResult#SUCCESS} if the probe passed,
-     *         {@link TestConnectionResult#UNTESTABLE} if the type is valid but has no probe,
-     *         or {@link TestConnectionResult.Failure} if the probe ran but failed
-     * @throws IllegalArgumentException if no factory is registered for the data source type (HTTP 400)
+     * @throws IllegalArgumentException if no factory is registered for the data source type
+     * @throws IOException if the probe fails due to a network or I/O error
+     * @throws RuntimeException if the probe fails (e.g. authentication or permission errors); the message is the
+     *         storage library's, and is surfaced to the API caller. A type with no probe succeeds silently.
      */
-    public TestConnectionResult testConnection(String type, Map<String, Object> rawSettings) {
-        // Resolve the factory before entering the try block so that "unknown type" IAE is thrown
-        // unconditionally and always maps to HTTP 400 — not caught as a soft failure.
+    public void testConnection(String type, Map<String, Object> rawSettings) throws IOException {
         ExternalSourceFactory extFactory = sourceFactories.get(type);
         StorageProviderFactory spFactory = null;
         if (extFactory == null) {
@@ -952,23 +949,10 @@ public final class DataSourceModule implements Closeable {
         if (extFactory == null && spFactory == null) {
             throw new IllegalArgumentException("No factory registered for data source type [" + type + "]");
         }
-        try {
-            if (extFactory != null) {
-                extFactory.testConnection(rawSettings);
-            } else {
-                spFactory.testConnection(credentials.decryptInPlace(rawSettings));
-            }
-            return TestConnectionResult.SUCCESS;
-        } catch (TestConnectionNotSupportedException e) {
-            return new TestConnectionResult.Untestable(e.userReason());
-        } catch (IOException | RuntimeException e) {
-            // Surface the raw SDK message as the failure reason: probe failures carry user-relevant
-            // diagnostic info (e.g. "The AWS Access Key Id you provided does not exist in our records").
-            // Transport-level failures are intentionally NOT included here; they are mapped to
-            // untestable by the coordinator because they contain internal strings (action names, node
-            // addresses) that must not appear in a public response.
-            String msg = e.getMessage() != null ? e.getMessage() : e.getClass().getName();
-            return TestConnectionResult.failure(msg);
+        if (extFactory != null) {
+            extFactory.testConnection(rawSettings);
+        } else {
+            spFactory.testConnection(credentials.decryptInPlace(rawSettings));
         }
     }
 

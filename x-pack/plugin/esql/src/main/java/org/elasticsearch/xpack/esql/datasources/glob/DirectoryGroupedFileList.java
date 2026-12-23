@@ -199,4 +199,50 @@ final class DirectoryGroupedFileList implements FileList {
     public List<String> listingWarnings() {
         return listingWarnings;
     }
+
+    String basePath() {
+        return basePath;
+    }
+
+    int groupDirCount() {
+        return groupDirs.length;
+    }
+
+    String groupDirAt(int i) {
+        return groupDirs[i];
+    }
+
+    short fileGroupAt(int i) {
+        return fileGroups[i];
+    }
+
+    long sizeAt(int i) {
+        return sizes[i];
+    }
+
+    boolean hasGroupMtimes() {
+        return groupMtimes != null;
+    }
+
+    long fileMtimeAt(int i) {
+        return mtimesMillis[i];
+    }
+
+    long groupMtimeAt(int i) {
+        return groupMtimes[i];
+    }
+
+    String leafNameAt(int i) {
+        return leafNames[i];
+    }
+
+    @Nullable
+    ListingVersions versions() {
+        return versions;
+    }
+
+    @Nullable
+    String sharedExtension() {
+        return sharedExtension;
+    }
 }

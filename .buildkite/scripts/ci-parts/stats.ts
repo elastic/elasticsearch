@@ -29,18 +29,28 @@ export interface JobSelection {
   days: number;
   /** Only these build numbers (within the window), for example builds that ran a part layout main doesn't run yet. */
   builds?: string[];
+  /**
+   * Query clauses that pick the pipelines and branches whose jobs count: the code the assignment applies to. Defaults to
+   * PULL_REQUESTS_AGAINST_MAIN. elasticsearch-serverless, which runs these scripts from its elasticsearch submodule,
+   * passes its own pipelines.
+   */
+  scope?: object[];
 }
 
+/** Jobs of pull requests against main in the pull request pipeline. */
+export const PULL_REQUESTS_AGAINST_MAIN: object[] = [
+  { term: { "build.values.Pipeline.keyword": "elasticsearch-pull-request" } },
+  { term: { "build.values.PR Target Branch.keyword": "main" } },
+];
+
 /**
- * Jobs of pull requests against main in the pull request pipeline: the code the assignment applies to. Retried jobs
- * are left out: smart retry skips the tests that passed in the attempt before, so a retry's durations cover only part
- * of a task.
+ * The selected jobs in the window (see JobSelection.scope). Retried jobs are left out: smart retry skips the tests that
+ * passed in the attempt before, so a retry's durations cover only part of a task.
  */
 export const jobFilter = (jobs: JobSelection): object[] => [
   { range: { "@timestamp": { gte: `now-${jobs.days}d` } } },
-  { term: { "build.values.Pipeline.keyword": "elasticsearch-pull-request" } },
+  ...(jobs.scope ?? PULL_REQUESTS_AGAINST_MAIN),
   { regexp: { "build.values.Job Name.keyword": jobs.jobName } },
-  { term: { "build.values.PR Target Branch.keyword": "main" } },
   ...(jobs.builds ? [{ terms: { "build.values.Job Number.keyword": jobs.builds } }] : []),
   { bool: { must_not: [{ term: { "build.tags.keyword": "RETRY" } }] } },
 ];

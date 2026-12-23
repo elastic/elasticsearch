@@ -12,6 +12,7 @@ package org.elasticsearch.search.vectors;
 import org.apache.lucene.codecs.KnnVectorsFormat;
 import org.apache.lucene.document.Document;
 import org.apache.lucene.document.Field;
+import org.apache.lucene.document.IntPoint;
 import org.apache.lucene.document.KnnByteVectorField;
 import org.apache.lucene.document.KnnFloatVectorField;
 import org.apache.lucene.document.SortedDocValuesField;
@@ -24,6 +25,7 @@ import org.apache.lucene.index.NoMergePolicy;
 import org.apache.lucene.index.Term;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.Query;
+import org.apache.lucene.search.QueryCache;
 import org.apache.lucene.search.ScoreDoc;
 import org.apache.lucene.search.Sort;
 import org.apache.lucene.search.SortField;
@@ -61,6 +63,7 @@ import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
 import static org.apache.lucene.index.VectorSimilarityFunction.DOT_PRODUCT;
@@ -186,6 +189,37 @@ public class IVFParallelScanTests extends ESTestCase {
                         assertThat(format.getName() + " released after searching", breaker.getUsed(), equalTo(0L));
                         assertParallelScanAtLeastMatchesPerLeaf(reader, query, new TrackingCircuitBreaker(0));
                     }
+                }
+            }
+        }
+    }
+
+    /**
+     * A leaf whose plan the breaker refuses is searched whole with the docs the plan accepted: a filter charged to the breaker,
+     * such as a point range, is charged as often as without the parallel scan, not once more for the whole search.
+     */
+    public void testARefusedLeafChargesItsFilterOnce() throws IOException {
+        int dims = randomIntBetween(8, 32);
+        try (Directory dir = newDirectory(); IndexWriter writer = new IndexWriter(dir, randomConfig())) {
+            for (int i = 0, docs = vectorsToSplit(0.3f) + randomInt(5_000); i < docs; i++) {
+                Document doc = new Document();
+                doc.add(floatField(dims));
+                doc.add(new IntPoint("n", randomInt(99)));
+                writer.addDocument(doc);
+            }
+            try (DirectoryReader reader = DirectoryReader.open(writer)) {
+                for (int q = 0; q < 10; q++) {
+                    Query filter = IntPoint.newRangeQuery("n", 0, randomIntBetween(10, 60));
+                    AbstractIVFKnnVectorQuery query = query(randomVector(dims), randomIntBetween(1, 50), filter, randomFrom(0.3f, 0.5f));
+                    // no query cache: a cached filter is not charged again
+                    PlanRefusingBreaker alone = new PlanRefusingBreaker();
+                    searchWith(reader, false, query, alone, null);
+                    PlanRefusingBreaker refusing = new PlanRefusingBreaker();
+                    searchWith(reader, true, query, refusing, null);
+                    assertThat("a plan was refused", refusing.plansRefused.get(), greaterThan(0));
+                    assertThat("the filter is charged", alone.otherCharges.get(), greaterThan(0));
+                    assertThat("the filter is charged as often", refusing.otherCharges.get(), equalTo(alone.otherCharges.get()));
+                    assertThat("released after searching", refusing.getUsed(), equalTo(0L));
                 }
             }
         }
@@ -390,10 +424,21 @@ public class IVFParallelScanTests extends ESTestCase {
         AbstractIVFKnnVectorQuery query,
         @Nullable CircuitBreaker breaker
     ) throws IOException {
+        return searchWith(reader, parallelScan, query, breaker, IndexSearcher.getDefaultQueryCache());
+    }
+
+    /** Same as {@link #searchWith(DirectoryReader, boolean, AbstractIVFKnnVectorQuery, CircuitBreaker)}, with the given query cache. */
+    private static TopDocs searchWith(
+        DirectoryReader reader,
+        boolean parallelScan,
+        AbstractIVFKnnVectorQuery query,
+        @Nullable CircuitBreaker breaker,
+        @Nullable QueryCache queryCache
+    ) throws IOException {
         ContextIndexSearcher searcher = new ContextIndexSearcher(
             reader,
             IndexSearcher.getDefaultSimilarity(),
-            IndexSearcher.getDefaultQueryCache(),
+            queryCache,
             IndexSearcher.getDefaultQueryCachingPolicy(),
             randomBoolean(),
             executor,
@@ -440,6 +485,22 @@ public class IVFParallelScanTests extends ESTestCase {
             }
         }
         fail("the search without a parallel scan never returned the same hits twice in a row");
+    }
+
+    /** Refuses the plans of split leaves and counts the other charges, which are the filter's. */
+    private static final class PlanRefusingBreaker extends TrackingCircuitBreaker {
+        private final AtomicInteger plansRefused = new AtomicInteger();
+        private final AtomicInteger otherCharges = new AtomicInteger();
+
+        @Override
+        public void addEstimateBytesAndMaybeBreak(long bytes, String label) {
+            if (label.equals(IVFParallelScan.BREAKER_LABEL)) {
+                plansRefused.incrementAndGet();
+                circuitBreak(label, bytes);
+            }
+            otherCharges.incrementAndGet();
+            super.addEstimateBytesAndMaybeBreak(bytes, label);
+        }
     }
 
     private record Hits(long vectorOps, List<Integer> docs, List<Float> scores) {

@@ -384,7 +384,8 @@ abstract class AbstractIVFKnnVectorQuery extends Query implements QueryProfilerP
 
     /**
      * How to search a leaf's parts: {@code plan} plans the scan they share, once, before they start, and visits no posting list;
-     * {@code search} runs one part. Each takes a collector of its own, whose search strategy holds the scan.
+     * {@code search} runs one part. Each takes a collector of its own, whose search strategy holds the scan. Given a collector that
+     * holds no scan, {@code search} searches the leaf whole, as when the plan's memory is refused.
      */
     record SegmentPartSearch(IOConsumer<KnnCollector> plan, IOConsumer<KnnCollector> search) {}
 

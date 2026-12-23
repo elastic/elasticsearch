@@ -47,7 +47,7 @@ final class IVFParallelScan {
      */
     static final int MIN_SCORING_PCT_PER_PART = (int) Math.round(100 * ContextIndexSearcher.MINIMUM_DOCS_PERCENT_PER_SLICE);
 
-    private static final String BREAKER_LABEL = "ivf-parallel-scan";
+    static final String BREAKER_LABEL = "ivf-parallel-scan";
 
     private final AbstractIVFKnnVectorQuery query;
     private final Weight filterWeight;
@@ -129,7 +129,7 @@ final class IVFParallelScan {
     /**
      * Works out how to search the leaf's parts, and plans the scan they share: no posting list is visited. Not in a
      * {@link ThreadConfinedArena}: the plan outlives this call, and the parts read it on their own threads. The plan is charged
-     * to the leaf on the request circuit breaker, which releases it once the leaf is collected; if the breaker refuses, the leaf
+     * to the leaf on the request circuit breaker until the searcher collects the leaf or closes; if the breaker refuses, the leaf
      * is searched whole instead.
      */
     private void planSplitLeaf(Leaf leaf) throws IOException {
@@ -141,8 +141,8 @@ final class IVFParallelScan {
         try {
             leafCharger.charge(leaf.input.ctx(), leaf.ivfSegmentScan.ramBytesUsed(), BREAKER_LABEL);
         } catch (CircuitBreakingException e) {
+            // searched whole by one task, which reuses the docs the plan accepted, so that a filter is not built and charged twice
             leaf.ivfSegmentScan = null;
-            leaf.segmentPartSearch = null;
         }
     }
 
@@ -157,7 +157,9 @@ final class IVFParallelScan {
             }
             if (leaf.ivfSegmentScan == null) {
                 tasks.add(() -> {
-                    leaf.wholeLeafHits = query.searchLeaf(leaf.input, filterWeight, visitRatio);
+                    leaf.wholeLeafHits = leaf.segmentPartSearch == null
+                        ? query.searchLeaf(leaf.input, filterWeight, visitRatio)
+                        : searchPlannedLeafWhole(leaf);
                     return null;
                 });
             } else {
@@ -246,8 +248,25 @@ final class IVFParallelScan {
     }
 
     /**
-     * A collector for the plan or a part of a split leaf, whose search strategy holds the leaf's scan. Null if there is nothing
-     * to collect in the leaf, e.g. a nested field's leaf without parent docs.
+     * Searches a leaf whose plan the breaker refused, whole: through the search of its parts, which reuses the docs the plan
+     * accepted, with a collector that shares no scan. A filter's size is then estimated from the bits the plan built, not from
+     * the filter's cost, so the search may visit a few posting lists more or fewer than one that builds the filter itself.
+     */
+    private TopDocs searchPlannedLeafWhole(Leaf leaf) throws IOException {
+        return ThreadConfinedArena.withConfinedArena(() -> {
+            AbstractMaxScoreKnnCollector collector = newPartCollector(leaf);
+            if (collector == null) {
+                return AbstractIVFKnnVectorQuery.NO_RESULTS;
+            }
+            leaf.segmentPartSearch.search().accept(collector);
+            return AbstractIVFKnnVectorQuery.keepBestCopies(collector.topDocs(), leaf.input.ctx().docBase);
+        });
+    }
+
+    /**
+     * A collector for the plan or a part of a split leaf, whose search strategy holds the leaf's scan, or for the whole search of a
+     * leaf whose plan was refused, which holds none. Null if there is nothing to collect in the leaf, e.g. a nested field's leaf
+     * without parent docs.
      */
     private AbstractMaxScoreKnnCollector newPartCollector(Leaf leaf) throws IOException {
         LeafInput input = leaf.input;
@@ -268,7 +287,7 @@ final class IVFParallelScan {
         private final int parts;
         // set while planning; the parts start after invokeAll returns
         private IVFSegmentScan ivfSegmentScan; // shared by the leaf's parts; null if the leaf is searched whole
-        private AbstractIVFKnnVectorQuery.SegmentPartSearch segmentPartSearch;
+        private AbstractIVFKnnVectorQuery.SegmentPartSearch segmentPartSearch; // null unless the leaf was planned to be split
         private TopDocs wholeLeafHits; // read after invokeAll returns
 
         Leaf(LeafInput input, long estimatedVectorsToScore, int parts) {

@@ -31,7 +31,7 @@ import org.elasticsearch.xpack.esql.expression.function.aggregate.Sum;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.StartsWith;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.regex.RLike;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.regex.Re2Like;
-import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.AbstractTimeSeriesMetadataFunction;
+import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.TimeSeriesMetadataFilter;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Not;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNull;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
@@ -116,7 +116,7 @@ public class PromqlPlanSelectorTests extends AbstractPromqlPlanOptimizerTests {
      * outputs it under the name the query gives it, with and without the label container functions.
      */
     public void testLabelNamedLikeAMetricReadsTheLabel() {
-        TransportVersion old = TransportVersionUtils.getPreviousVersion(AbstractTimeSeriesMetadataFunction.ENABLE_TSMETADATA_FN);
+        TransportVersion old = TransportVersionUtils.getPreviousVersion(TimeSeriesMetadataFilter.TS_METADATA_LABEL_SET);
         for (TransportVersion version : List.of(old, TransportVersion.current())) {
             var grouped = planLabelNamedLikeAMetric("PROMQL index=prometheus step=1m result=(sum by (status) (http_requests))", version);
             assertThat(outputColumns(grouped), equalTo(List.of("result", "step", "status")));
@@ -154,7 +154,7 @@ public class PromqlPlanSelectorTests extends AbstractPromqlPlanOptimizerTests {
      */
     public void testLabelNamedLikeAMetricIsOneColumn() {
         assumeTrue("PromQL vector matching is required", EsqlCapabilities.Cap.PROMQL_VECTOR_MATCHING_V0.isEnabled());
-        TransportVersion old = TransportVersionUtils.getPreviousVersion(AbstractTimeSeriesMetadataFunction.ENABLE_TSMETADATA_FN);
+        TransportVersion old = TransportVersionUtils.getPreviousVersion(TimeSeriesMetadataFilter.TS_METADATA_LABEL_SET);
         for (TransportVersion version : List.of(old, TransportVersion.current())) {
             for (String promql : List.of(
                 "sum by (status) (http_requests) + sum by (status) (http_requests)",

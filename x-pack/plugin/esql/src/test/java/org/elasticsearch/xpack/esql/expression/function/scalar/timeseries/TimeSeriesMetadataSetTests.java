@@ -21,6 +21,7 @@ import org.elasticsearch.xpack.esql.expression.function.AbstractScalarFunctionTe
 import org.elasticsearch.xpack.esql.expression.function.TestCaseSupplier;
 import org.hamcrest.Matcher;
 
+import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.function.Supplier;
@@ -65,6 +66,9 @@ public class TimeSeriesMetadataSetTests extends AbstractScalarFunctionTestCase {
                 "{\"job\":\"api\",\"pod\":[\"b\",\"c\"]}"
             )
         );
+        suppliers.add(
+            set("other values keep their types", "{\"ok\":true,\"shard\":[1,2]}", "pod", "a", "{\"ok\":true,\"pod\":\"a\",\"shard\":[1,2]}")
+        );
         // A missing value removes the key and a missing metadata is the empty one, each beside the other argument set.
         suppliers.add(set("null value removes the key", keys, "pod", null, "{\"job\":\"api\"}"));
         suppliers.add(set("null value of an absent key", keys, "env", null, keys));
@@ -100,6 +104,28 @@ public class TimeSeriesMetadataSetTests extends AbstractScalarFunctionTestCase {
                 "{\"labels\":{\"job\":\"web\"},\"region\":\"eu\"}"
             )
         );
+        // Removing a key leaves an object at its path alone: host.name is another label than host.
+        String nested = "{\"host\":{\"name\":\"p\"},\"region\":\"eu\"}";
+        suppliers.add(set("null value beside an object at its path", nested, "host", null, nested));
+        suppliers.add(set("empty value beside an object at its path", nested, "host", "", nested));
+        // A value of another type than a string is written as the JSON value of its type, as the source holds a typed dimension.
+        String pod = "{\"pod\":\"a\"}";
+        suppliers.add(set("long value", pod, "shard", DataType.LONG, 1L, "{\"pod\":\"a\",\"shard\":1}"));
+        suppliers.add(set("integer value", pod, "slot", DataType.INTEGER, 7, "{\"pod\":\"a\",\"slot\":7}"));
+        suppliers.add(set("double value", pod, "ratio", DataType.DOUBLE, 1.5, "{\"pod\":\"a\",\"ratio\":1.5}"));
+        suppliers.add(set("boolean value", pod, "ok", DataType.BOOLEAN, true, "{\"ok\":true,\"pod\":\"a\"}"));
+        suppliers.add(
+            set(
+                "unsigned long value",
+                pod,
+                "big",
+                DataType.UNSIGNED_LONG,
+                new BigInteger("18446744073709551615"),
+                "{\"big\":18446744073709551615,\"pod\":\"a\"}"
+            )
+        );
+        suppliers.add(set("several long values", pod, "shard", DataType.LONG, List.of(1L, 2L), "{\"pod\":\"a\",\"shard\":[1,2]}"));
+        suppliers.add(set("long value replaces a string", "{\"shard\":\"1\"}", "shard", DataType.LONG, 1L, "{\"shard\":1}"));
         return parameterSuppliersFromTypedData(suppliers);
     }
 
@@ -118,11 +144,23 @@ public class TimeSeriesMetadataSetTests extends AbstractScalarFunctionTestCase {
 
     /** Sets {@code key} to {@code value}: a string, a list of {@link BytesRef} for several values, or null. */
     private static TestCaseSupplier set(String name, @Nullable String metadata, String key, @Nullable Object value, String expected) {
-        return new TestCaseSupplier(name, List.of(DataType.KEYWORD, DataType.KEYWORD, DataType.KEYWORD), () -> {
+        return set(name, metadata, key, DataType.KEYWORD, value, expected);
+    }
+
+    /** Sets {@code key} to {@code value} of {@code type}: a string or a value of the type, a list for several values, or null. */
+    private static TestCaseSupplier set(
+        String name,
+        @Nullable String metadata,
+        String key,
+        DataType type,
+        @Nullable Object value,
+        String expected
+    ) {
+        return new TestCaseSupplier(name, List.of(DataType.KEYWORD, DataType.KEYWORD, type), () -> {
             List<TestCaseSupplier.TypedData> data = List.of(
                 new TestCaseSupplier.TypedData(metadata == null ? null : new BytesRef(metadata), DataType.KEYWORD, "metadata"),
                 new TestCaseSupplier.TypedData(new BytesRef(key), DataType.KEYWORD, "key").forceLiteral(),
-                new TestCaseSupplier.TypedData(value instanceof String s ? new BytesRef(s) : value, DataType.KEYWORD, "value")
+                new TestCaseSupplier.TypedData(value instanceof String s ? new BytesRef(s) : value, type, "value")
             );
             return new TestCaseSupplier.TestCase(data, evaluator(key), DataType.KEYWORD, equalTo(new BytesRef(expected)));
         });

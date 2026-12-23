@@ -13,10 +13,11 @@ import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
+import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.expression.Order;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.Concat;
-import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.AbstractTimeSeriesMetadataFunction;
+import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.TimeSeriesMetadataFilter;
 import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.arithmetic.Mul;
@@ -29,6 +30,7 @@ import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.TopNBy;
 import org.elasticsearch.xpack.esql.plan.logical.UnionAll;
 import org.elasticsearch.xpack.esql.plan.logical.promql.PromqlCommand;
+import org.elasticsearch.xpack.esql.plan.logical.promql.TranslationContext;
 
 import java.util.List;
 
@@ -55,7 +57,7 @@ public class PromqlPlanSetOperatorTests extends AbstractPromqlPlanOptimizerTests
      */
     public void testUnionRejectsAnOperandOutputtingTheMetricName() {
         TransportVersion current = TransportVersion.current();
-        TransportVersion old = TransportVersionUtils.getPreviousVersion(AbstractTimeSeriesMetadataFunction.ENABLE_TSMETADATA_FN);
+        TransportVersion old = TransportVersionUtils.getPreviousVersion(TimeSeriesMetadataFilter.TS_METADATA_LABEL_SET);
         boolean enabled = PromqlCommand.enableTsMetaFunctions(current);
         assertThat(
             planPrometheusLayout("node_memory_MemTotal_bytes or abs(node_memory_MemTotal_bytes)", current).collect(TopNBy.class),
@@ -162,7 +164,7 @@ public class PromqlPlanSetOperatorTests extends AbstractPromqlPlanOptimizerTests
      */
     public void testUnionDedupsOnTheStepAndTheLabelsOverThePrometheusLayout() {
         TransportVersion current = TransportVersion.current();
-        TransportVersion old = TransportVersionUtils.getPreviousVersion(AbstractTimeSeriesMetadataFunction.ENABLE_TSMETADATA_FN);
+        TransportVersion old = TransportVersionUtils.getPreviousVersion(TimeSeriesMetadataFilter.TS_METADATA_LABEL_SET);
         String total = "node_memory_MemTotal_bytes";
         String available = "node_memory_MemAvailable_bytes";
         String series = PromqlCommand.enableTsMetaFunctions(current) ? "$prom_sig" : "_timeseries";
@@ -176,10 +178,11 @@ public class PromqlPlanSetOperatorTests extends AbstractPromqlPlanOptimizerTests
 
     /**
      * Asserts, with and without the label container functions, that each branch of the union outputs no column but the
-     * value, {@code keys} and the branch tag, and that the dedup groups on exactly {@code keys}, given in their order.
+     * value, {@code keys} and the branch tag, and that the dedup groups on exactly {@code keys}, given in their order. With
+     * the label container functions a branch carrying time series metadata dedups on the step and its label set instead.
      */
     private void assertUnionKeys(String promql, String... keys) {
-        TransportVersion old = TransportVersionUtils.getPreviousVersion(AbstractTimeSeriesMetadataFunction.ENABLE_TSMETADATA_FN);
+        TransportVersion old = TransportVersionUtils.getPreviousVersion(TimeSeriesMetadataFilter.TS_METADATA_LABEL_SET);
         for (TransportVersion version : List.of(TransportVersion.current(), old)) {
             LogicalPlan plan = tsAnalyzer().minimumTransportVersion(version).query("PROMQL index=k8s step=1m v=(" + promql + ")");
             List<UnionAll> unions = plan.collect(UnionAll.class);
@@ -191,7 +194,12 @@ public class PromqlPlanSetOperatorTests extends AbstractPromqlPlanOptimizerTests
                     assertTrue(promql + " carries [" + name + "]", result || name.equals("_branch"));
                 }
             }
-            assertThat(promql, unionKeys(plan), equalTo(List.of(keys)));
+            List<String> expected = List.of(keys);
+            if (PromqlCommand.enableTsMetaFunctions(version) && expected.contains(MetadataAttribute.TIMESERIES)) {
+                // A series' labels, in its time series metadata or in columns, key as one label set.
+                expected = List.of(TranslationContext.SIGNATURE, "step");
+            }
+            assertThat(promql, unionKeys(plan), equalTo(expected));
         }
     }
 

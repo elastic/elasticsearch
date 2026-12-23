@@ -210,7 +210,28 @@ public class PromqlPlanTopKTests extends AbstractPromqlPlanOptimizerTests {
         assertThat(plan.output().stream().map(Attribute::name).toList(), hasItem("_timeseries$pod"));
     }
 
-    /** The labels the partition key of the plan's {@code topk} leaves out of the label container it derives from. */
+    /**
+     * A match outputs the labels it declares as columns and the rest in its time series metadata. A {@code topk without} over it
+     * asks for the labels of a series but {@code pod} too, which neither holds the labels of the other: the container keeps
+     * the labels both need, and the partition is the key without {@code pod} with the declared label beside it.
+     */
+    public void testTopkWithoutOverAMatchRanksWithinTheLabelsOfTheResult() {
+        assumeTrue("topk without requires the time series metadata functions", containerFunctions());
+        LogicalPlan plan = planPromql(
+            "PROMQL index=k8s step=1h result=(topk without (pod) (1, network.eth0.tx * on (cluster) group_left () "
+                + "sum by (cluster) (network.cost)))",
+            false
+        );
+        var topNBy = as(plan.collect(TopNBy.class).getFirst(), TopNBy.class);
+        assertThat(groupingNames(topNBy), equalTo(List.of("step", TranslationContext.SIGNATURE, "cluster")));
+        assertThat(partitionLeavesOut(plan), equalTo(List.of("pod")));
+        assertThat(plan.output().stream().map(Attribute::name).toList(), hasItem(MetadataAttribute.TIMESERIES));
+    }
+
+    /**
+     * The labels the partition key of the plan's {@code topk} leaves out of the label container it derives from. The key is a
+     * label set, so series with the same labels share it whatever paths and types they hold the labels at.
+     */
     private static List<String> partitionLeavesOut(LogicalPlan plan) {
         Alias partition = plan.collect(Eval.class)
             .stream()
@@ -218,11 +239,9 @@ public class PromqlPlanTopKTests extends AbstractPromqlPlanOptimizerTests {
             .filter(field -> field.name().equals(TranslationContext.SIGNATURE))
             .findFirst()
             .orElseThrow();
-        return as(partition.child(), TimeSeriesMetadataFilter.class).children()
-            .stream()
-            .skip(1)
-            .map(key -> BytesRefs.toString(key.fold(FoldContext.small())))
-            .toList();
+        var labelSet = as(partition.child(), TimeSeriesMetadataFilter.class);
+        assertTrue(labelSet.labelSet());
+        return labelSet.children().stream().skip(1).map(key -> BytesRefs.toString(key.fold(FoldContext.small()))).toList();
     }
 
     /** A {@code without} reduction keeps its series, so it is an operand like any instant vector. */

@@ -201,7 +201,8 @@ public abstract class AbstractTimeSeriesMetadataFunction extends EsqlScalarFunct
      * synthetic source writes it: objects nest as the mapping does and keys are sorted in every object. A key is named by its
      * field path, see {@link #find}. Every function streams over the container: a read stops at its key, and a rewrite copies
      * the fields it keeps in their order, writing a set key at its sorted position, so it writes metadata in the
-     * same form: two series with the same labels and values get equal bytes, whichever functions produced them.
+     * form the source does. Equal label sets may still differ in bytes, as their series may hold a label at another path
+     * or with another type: the label set form of {@link TimeSeriesMetadataFilter} is the one to compare them by.
      * A walk carries the label name prefix of the object it is in, see {@link #labelPrefix}, so it names a field without
      * cutting its path apart.
      * <p>
@@ -340,20 +341,81 @@ public abstract class AbstractTimeSeriesMetadataFunction extends EsqlScalarFunct
          */
         protected static boolean find(XContentParser parser, String prefix, String label, String key, Set<String> roots)
             throws IOException {
+            return walk(parser, prefix, label, roots, (p, fieldLabel, name) -> {
+                if (isLabel(key, fieldLabel, name)) {
+                    return true;
+                }
+                p.skipChildren();
+                return false;
+            });
+        }
+
+        /** What a {@link #walk} over the metadata does at the objects and fields it passes. */
+        @FunctionalInterface
+        protected interface Visitor {
+            /** Enters the object {@code name}, whose fields the walk visits next. */
+            default void startObject(String name) throws IOException {}
+
+            /** Leaves the object last entered. */
+            default void endObject() throws IOException {}
+
+            /**
+             * Visits the field {@code name}, in an object whose fields have the label name prefix {@code label}, with
+             * {@code parser} on its value, which it must consume. Returns true to stop the walk there.
+             */
+            boolean field(XContentParser parser, String label, String name) throws IOException;
+        }
+
+        /**
+         * Walks the object {@code parser} is in, at path {@code prefix} whose fields have the label name prefix {@code label},
+         * entering every nested object and visiting every other field. Returns true when the {@code visitor} stopped it.
+         */
+        protected static boolean walk(XContentParser parser, String prefix, String label, Set<String> roots, Visitor visitor)
+            throws IOException {
             while (parser.nextToken() == XContentParser.Token.FIELD_NAME) {
                 String name = parser.currentName();
                 if (parser.nextToken() == XContentParser.Token.START_OBJECT) {
                     String object = prefix + name;
-                    if (find(parser, object + ".", labelPrefix(object, label + name, roots), key, roots)) {
+                    visitor.startObject(name);
+                    if (walk(parser, object + ".", labelPrefix(object, label + name, roots), roots, visitor)) {
                         return true;
                     }
-                } else if (isLabel(key, label, name)) {
+                    visitor.endObject();
+                } else if (visitor.field(parser, label, name)) {
                     return true;
-                } else {
-                    parser.skipChildren();
                 }
             }
             return false;
+        }
+
+        /**
+         * The values of the field {@code parser} is on, each as its text, as a PromQL label value is a string. PromQL reads a
+         * null or empty value as an absent label, so it holds none.
+         */
+        protected static List<String> textValues(XContentParser parser) throws IOException {
+            var values = new ArrayList<String>();
+            if (parser.currentToken() == XContentParser.Token.START_ARRAY) {
+                while (parser.nextToken() != XContentParser.Token.END_ARRAY) {
+                    addTextValue(parser, values);
+                }
+            } else {
+                addTextValue(parser, values);
+            }
+            return values;
+        }
+
+        private static void addTextValue(XContentParser parser, List<String> values) throws IOException {
+            XContentParser.Token token = parser.currentToken();
+            if (token == XContentParser.Token.VALUE_NULL) {
+                return;
+            }
+            if (token.isValue() == false) {
+                throw new IllegalArgumentException("Invalid metadata: a dimension value must be a scalar, got [" + token + "]");
+            }
+            String text = parser.text();
+            if (text.isEmpty() == false) {
+                values.add(text);
+            }
         }
 
         /**
@@ -430,14 +492,14 @@ public abstract class AbstractTimeSeriesMetadataFunction extends EsqlScalarFunct
                 return builder.field(name);
             }
 
-            /** Writes the field {@code name}: one value as a string, several as an array. */
-            void field(String name, List<String> values) throws IOException {
+            /** Writes the field {@code name}: one value as the JSON value of its type, several as an array. */
+            void field(String name, List<?> values) throws IOException {
                 field(name);
                 if (values.size() == 1) {
                     builder.value(values.getFirst());
                 } else {
                     builder.startArray();
-                    for (String value : values) {
+                    for (Object value : values) {
                         builder.value(value);
                     }
                     builder.endArray();

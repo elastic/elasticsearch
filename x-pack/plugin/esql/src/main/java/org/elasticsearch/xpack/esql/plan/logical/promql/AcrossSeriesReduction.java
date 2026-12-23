@@ -273,17 +273,17 @@ public final class AcrossSeriesReduction extends PromqlFunctionCall {
         groupings.add(table.step());
         LogicalPlan plan = table.plan();
         if (partitioning.isOpen()) {
-            // The packing of every label but the listed ones, plus each label column the packing may not hold: one a
-            // relabel derived. A label column the packing holds too adds nothing to the partition.
+            // The key of every label but the listed ones, plus each label column the key may not hold: one a
+            // relabel derived. A label column the key holds too adds nothing to the partition.
             Set<String> skip = partitioning.finestSkip();
-            NamedExpression packing = context.signature(table, skip);
-            if (packing == null) {
-                throw new IllegalStateException("packing " + skip + " must be carried by the reduced table");
+            NamedExpression key = context.signature(table, skip);
+            if (key == null) {
+                throw new IllegalStateException("labels but " + skip + " must be carried by the reduced table");
             }
-            if (packing instanceof Alias derived) {
+            if (key instanceof Alias derived) {
                 plan = new Eval(context.cmd().source(), plan, List.of(derived));
             }
-            groupings.add(packing.toAttribute());
+            groupings.add(key.toAttribute());
             for (String label : table.schema().labels()) {
                 Attribute carrier = table.label(label);
                 if (skip.contains(label) == false && carrier != null) {

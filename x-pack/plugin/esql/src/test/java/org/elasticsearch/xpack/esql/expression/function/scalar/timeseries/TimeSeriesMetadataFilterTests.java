@@ -65,6 +65,8 @@ public class TimeSeriesMetadataFilterTests extends AbstractScalarFunctionTestCas
         );
         suppliers.add(keep("source document, emptied objects", source, List.of("pod"), "{\"pod\":\"a\"}"));
         suppliers.add(keep("source document, no key", source, List.of("missing"), "{}"));
+        String typed = "{\"big\":18446744073709551615,\"ok\":true,\"shard\":1,\"shards\":[2,1]}";
+        suppliers.add(keep("values keep their types", typed, List.of("big", "ok", "shard", "shards"), typed));
         return parameterSuppliersFromTypedData(suppliers);
     }
 
@@ -135,6 +137,63 @@ public class TimeSeriesMetadataFilterTests extends AbstractScalarFunctionTestCas
     public void testMultivaluedMetadataFails() {
         var e = expectThrows(IllegalArgumentException.class, () -> remove(List.of(new BytesRef("{}"), new BytesRef("{}"))));
         assertThat(e.getMessage(), containsString("must be single-valued"));
+    }
+
+    /** A label set holds each label under its label name, in name order, whatever path holds it. */
+    public void testLabelSetFlattensPaths() {
+        String source = "{\"k8s\":{\"node\":\"n\"},\"labels\":{\"job\":\"api\",\"zone\":\"z\"},\"pod\":\"a\"}";
+        assertEquals("{\"job\":\"api\",\"k8s.node\":\"n\",\"pod\":\"a\",\"zone\":\"z\"}", labelSet(source, List.of(), true));
+        assertEquals("{\"k8s.node\":\"n\",\"zone\":\"z\"}", labelSet(source, List.of("zone", "k8s.node", "missing"), false));
+        assertEquals("{\"k8s.node\":\"n\",\"pod\":\"a\"}", labelSet(source, List.of("job", "zone"), true));
+        assertEquals(
+            labelSet("{\"pod\":\"a\",\"zone\":\"z\"}", List.of(), true),
+            labelSet("{\"labels\":{\"pod\":\"a\",\"zone\":\"z\"}}", List.of(), true)
+        );
+    }
+
+    /** A label set holds every value as its text, as PromQL compares label values as strings. */
+    public void testLabelSetHoldsValuesAsText() {
+        String typed = "{\"big\":18446744073709551615,\"ok\":true,\"ratio\":1.5,\"shard\":1,\"shards\":[2,1]}";
+        assertEquals(
+            "{\"big\":\"18446744073709551615\",\"ok\":\"true\",\"ratio\":\"1.5\",\"shard\":\"1\",\"shards\":[\"2\",\"1\"]}",
+            labelSet(typed, List.of(), true)
+        );
+        assertEquals(labelSet("{\"shard\":\"1\"}", List.of(), true), labelSet("{\"shard\":1}", List.of(), true));
+    }
+
+    /** Where two fields have one label name, the first holds the label, as {@link TimeSeriesMetadataPath} reads it. */
+    public void testLabelSetKeepsFirstOfOneLabelName() {
+        assertEquals("{\"pod\":\"b\"}", labelSet("{\"labels\":{\"pod\":\"b\"},\"pod\":\"a\"}", List.of(), true));
+        assertEquals("{}", labelSet("{\"labels\":{\"pod\":\"\"},\"pod\":\"a\"}", List.of(), true));
+    }
+
+    public void testLabelSetOfNoLabels() {
+        assertEquals("{}", labelSet("{}", List.of(), true));
+        assertEquals("{}", labelSet("{\"pod\":\"a\"}", List.of("pod"), true));
+        assertEquals("{}", labelSet("{\"pod\":[]}", List.of(), true));
+    }
+
+    /** PromQL reads an empty label value as an absent label. */
+    public void testLabelSetLeavesOutEmptyValues() {
+        assertEquals("{\"job\":\"x\"}", labelSet("{\"job\":\"x\",\"zone\":\"\"}", List.of(), true));
+        assertEquals("{\"job\":\"x\",\"pods\":\"a\"}", labelSet("{\"job\":\"x\",\"pods\":[\"\",\"a\"],\"zones\":[\"\"]}", List.of(), true));
+    }
+
+    private String labelSet(String metadata, List<String> keys, boolean exclude) {
+        var labelSet = new TimeSeriesMetadataFilter(
+            Source.EMPTY,
+            field("metadata", DataType.KEYWORD),
+            keys.stream().<Expression>map(key -> Literal.keyword(Source.EMPTY, key)).toList(),
+            exclude,
+            true,
+            ROOTS
+        );
+        try (
+            ExpressionEvaluator eval = evaluator(labelSet).get(driverContext());
+            Block block = eval.eval(row(Collections.singletonList(new BytesRef(metadata))))
+        ) {
+            return ((BytesRef) toJavaObject(block, 0)).utf8ToString();
+        }
     }
 
     private void remove(Object metadata) {

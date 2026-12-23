@@ -7,12 +7,16 @@
 
 package org.elasticsearch.xpack.esql.expression.function.scalar.timeseries;
 
+import org.elasticsearch.TransportVersion;
+import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.expression.AbstractExpressionSerializationTests;
 
 import java.io.IOException;
 import java.util.List;
+
+import static org.hamcrest.Matchers.containsString;
 
 public class TimeSeriesMetadataFilterSerializationTests extends AbstractExpressionSerializationTests<TimeSeriesMetadataFilter> {
     @Override
@@ -21,6 +25,7 @@ public class TimeSeriesMetadataFilterSerializationTests extends AbstractExpressi
             randomSource(),
             randomChild(),
             randomList(0, 10, AbstractExpressionSerializationTests::randomChild),
+            randomBoolean(),
             randomBoolean(),
             TimeSeriesMetadataPathSerializationTests.randomRoots()
         );
@@ -32,14 +37,42 @@ public class TimeSeriesMetadataFilterSerializationTests extends AbstractExpressi
         Expression metadata = instance.children().getFirst();
         List<Expression> keys = instance.keys();
         boolean exclude = instance.exclude();
+        boolean labelSet = instance.labelSet();
         List<String> roots = instance.roots();
-        switch (between(0, 3)) {
+        switch (between(0, 4)) {
             case 0 -> metadata = randomValueOtherThan(metadata, AbstractExpressionSerializationTests::randomChild);
             case 1 -> keys = randomValueOtherThan(keys, () -> randomList(0, 10, AbstractExpressionSerializationTests::randomChild));
             case 2 -> exclude = exclude == false;
-            case 3 -> roots = randomValueOtherThan(roots, TimeSeriesMetadataPathSerializationTests::randomRoots);
+            case 3 -> labelSet = labelSet == false;
+            case 4 -> roots = randomValueOtherThan(roots, TimeSeriesMetadataPathSerializationTests::randomRoots);
             default -> throw new AssertionError();
         }
-        return new TimeSeriesMetadataFilter(source, metadata, keys, exclude, roots);
+        return new TimeSeriesMetadataFilter(source, metadata, keys, exclude, labelSet, roots);
+    }
+
+    /** A node that does not know the label set form reads the metadata form, and is never sent the label set form. */
+    public void testLabelSetRequiresTransportVersion() throws IOException {
+        TransportVersion before = TransportVersionUtils.getPreviousVersion(TimeSeriesMetadataFilter.TS_METADATA_LABEL_SET);
+        TimeSeriesMetadataFilter instance = createTestInstance();
+        TimeSeriesMetadataFilter metadataForm = new TimeSeriesMetadataFilter(
+            instance.source(),
+            instance.children().getFirst(),
+            instance.keys(),
+            instance.exclude(),
+            false,
+            instance.roots()
+        );
+        assertEquals(metadataForm, copyInstance(metadataForm, before));
+
+        TimeSeriesMetadataFilter labelSetForm = new TimeSeriesMetadataFilter(
+            instance.source(),
+            instance.children().getFirst(),
+            instance.keys(),
+            instance.exclude(),
+            true,
+            instance.roots()
+        );
+        var e = expectThrows(IllegalStateException.class, () -> copyInstance(labelSetForm, before));
+        assertThat(e.getMessage(), containsString("label set"));
     }
 }

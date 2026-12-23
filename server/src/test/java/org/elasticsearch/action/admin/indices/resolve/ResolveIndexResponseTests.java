@@ -74,15 +74,17 @@ public class ResolveIndexResponseTests extends AbstractXContentSerializingTestCa
         List<ResolvedIndex> indices = new ArrayList<>(instance.getIndices());
         List<ResolvedAlias> aliases = new ArrayList<>(instance.getAliases());
         List<ResolvedDataStream> dataStreams = new ArrayList<>(instance.getDataStreams());
+        List<String> skippedClusters = new ArrayList<>(instance.getSkippedClusters());
 
-        switch (between(0, 2)) {
+        switch (between(0, 3)) {
             case 0 -> indices.add(createTestResolvedIndexInstance());
             case 1 -> aliases.add(createTestResolvedAliasInstance());
             case 2 -> dataStreams.add(createTestResolvedDataStreamInstance());
+            case 3 -> skippedClusters.add(randomAlphaOfLength(6));
             default -> throw new AssertionError("unreachable");
         }
 
-        return new Response(indices, aliases, dataStreams);
+        return new Response(indices, aliases, dataStreams, instance.getResolvedIndexExpressions(), skippedClusters);
     }
 
     private static ResolvedIndex createTestResolvedIndexInstance() {

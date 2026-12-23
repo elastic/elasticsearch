@@ -9,14 +9,17 @@ package org.elasticsearch.xpack.esql.action;
 
 import org.apache.http.util.EntityUtils;
 import org.elasticsearch.Build;
+import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionRequest;
 import org.elasticsearch.action.ActionResponse;
+import org.elasticsearch.action.DocWriteResponse;
 import org.elasticsearch.action.bulk.BatchIndexingEnabled;
 import org.elasticsearch.action.index.IndexRequestBuilder;
 import org.elasticsearch.action.support.ActionFilter;
 import org.elasticsearch.action.support.ActionFilterChain;
 import org.elasticsearch.action.support.PlainActionFuture;
+import org.elasticsearch.action.update.UpdateRequest;
 import org.elasticsearch.client.Cancellable;
 import org.elasticsearch.client.Request;
 import org.elasticsearch.client.Response;
@@ -24,16 +27,22 @@ import org.elasticsearch.client.ResponseException;
 import org.elasticsearch.client.ResponseListener;
 import org.elasticsearch.client.RestClient;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.index.seqno.SequenceNumbers;
 import org.elasticsearch.plugins.ActionPlugin;
 import org.elasticsearch.plugins.Plugin;
+import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.tasks.Task;
+import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.tasks.TaskInfo;
 import org.elasticsearch.test.ESIntegTestCase;
+import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xpack.esql.action.StreamQueryTestUtils.Read;
 import org.elasticsearch.xpack.esql.action.StreamQueryTestUtils.StoredStreams.Writer;
 import org.elasticsearch.xpack.esql.plugin.TransportEsqlStreamGetResultsAction;
 import org.elasticsearch.xpack.esql.plugin.TransportReadStreamPagesAction;
 import org.elasticsearch.xpack.esql.streaming.GetStreamResultRequest;
+import org.elasticsearch.xpack.esql.streaming.StreamId;
 import org.elasticsearch.xpack.esql.streaming.StreamMetadata;
 import org.elasticsearch.xpack.esql.streaming.SystemIndexStreamWriter;
 import org.junit.After;
@@ -45,14 +54,18 @@ import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 import static org.elasticsearch.test.ESIntegTestCase.Scope.TEST;
@@ -63,13 +76,21 @@ import static org.elasticsearch.xpack.esql.action.StreamQueryTestUtils.read;
 import static org.elasticsearch.xpack.esql.action.StreamQueryTestUtils.status;
 import static org.elasticsearch.xpack.esql.plugin.TransportReadStreamPagesActionRequestTests.DEFAULT_MAX_BATCH_ROWS;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.INDEX;
+import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_EXPIRATION_TIME_FIELD;
+import static org.hamcrest.Matchers.anyOf;
+import static org.hamcrest.Matchers.both;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.either;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.everyItem;
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
+import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasKey;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.lessThan;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.not;
 
 /**
@@ -100,6 +121,7 @@ public class TransportEsqlStreamGetResultsActionIT extends AbstractEsqlIntegTest
     protected Collection<Class<? extends Plugin>> nodePlugins() {
         List<Class<? extends Plugin>> plugins = new ArrayList<>(super.nodePlugins());
         plugins.add(PageReads.class);
+        plugins.add(MetadataUpdates.class);
         return plugins;
     }
 
@@ -116,6 +138,7 @@ public class TransportEsqlStreamGetResultsActionIT extends AbstractEsqlIntegTest
         PageReads.count.set(0);
         PageReads.hold = false;
         PageReads.held.set(null);
+        MetadataUpdates.intercept = null;
     }
 
     @After
@@ -407,6 +430,373 @@ public class TransportEsqlStreamGetResultsActionIT extends AbstractEsqlIntegTest
         }
     }
 
+    // ---- keep_alive
+
+    public void testKeepAliveReplacesTheExpirationTime() throws Exception {
+        createStream("kept").append(3).complete();
+        assertThat(get("kept").values(), equalTo(range(0, 3)));
+        StreamMetadata before = stored("kept");
+        long seqNoBefore = seqNo(id("kept"));
+
+        // a read without a keep_alive does not write the metadata
+        assertThat(get("kept").values(), equalTo(range(0, 3)));
+        assertThat(seqNo(id("kept")), equalTo(seqNoBefore));
+        assertThat(stored("kept"), equalTo(before));
+
+        // longer than what is stored
+        long start = System.currentTimeMillis();
+        Read extended = get("kept", "keep_alive", "2d");
+        assertThat(extended.values(), equalTo(range(0, 3)));
+        assertThat(extended.last().get("complete"), equalTo(true));
+        StreamMetadata afterExtension = stored("kept");
+        assertExpiresIn(afterExtension, TimeValue.timeValueDays(2), start);
+        assertThat("nothing but the expiration time changed", afterExtension.withExpiration(before.expiration()), equalTo(before));
+
+        // shorter than what is stored, with a read of the status only
+        start = System.currentTimeMillis();
+        Read shortened = get("kept", "keep_alive", "10m", "max_rows", "0");
+        assertThat(shortened.values(), equalTo(List.of()));
+        StreamMetadata afterShortening = stored("kept");
+        assertExpiresIn(afterShortening, TimeValue.timeValueMinutes(10), start);
+        assertThat(afterShortening.withExpiration(before.expiration()), equalTo(before));
+    }
+
+    public void testKeepAliveOfARunningStreamSurvivesItsEnd() throws Exception {
+        Writer writer = createStream("running").append(2);
+        long start = System.currentTimeMillis();
+        Read running = get("running", "keep_alive", "2d", "max_rows", "2");
+        assertThat(running.values(), equalTo(range(0, 2)));
+        assertThat(running.last().get("complete"), equalTo(false));
+        StreamMetadata extended = stored("running");
+        assertThat("the update does not change the status", extended.status(), equalTo(StreamMetadata.Status.RUNNING));
+        assertExpiresIn(extended, TimeValue.timeValueDays(2), start);
+
+        writer.append(3);
+        if (randomBoolean()) {
+            writer.complete();
+        } else {
+            writer.fail(new IllegalStateException("simulated"));
+        }
+        writer.awaitStored();
+
+        StreamMetadata ended = stored("running");
+        assertThat(ended.status(), equalTo(writer.status()));
+        assertThat("the final status kept the expiration time of the read", ended.expiration(), equalTo(extended.expiration()));
+        assertThat(get("running", "max_rows", "5").values(), equalTo(range(0, 5)));
+
+        // and the other order: a stream that has ended keeps its status when it is extended
+        start = System.currentTimeMillis();
+        get("running", "keep_alive", "3d", "max_rows", "0");
+        StreamMetadata extendedAgain = stored("running");
+        assertExpiresIn(extendedAgain, TimeValue.timeValueDays(3), start);
+        assertThat(extendedAgain.withExpiration(ended.expiration()), equalTo(ended));
+    }
+
+    public void testKeepAliveFromEveryNode() throws Exception {
+        createStream("anywhere").append(2).complete();
+        int days = 2;
+        for (String node : internalCluster().getNodeNames()) {
+            long start = System.currentTimeMillis();
+            assertThat(getFrom(node, id("anywhere"), "keep_alive", days + "d").values(), equalTo(range(0, 2)));
+            assertExpiresIn(stored("anywhere"), TimeValue.timeValueDays(days), start);
+            days++;
+        }
+    }
+
+    public void testKeepAliveNeverCreatesAStream() throws Exception {
+        String unknown = StreamId.newStreamId(newTaskId()).encoded();
+        assertThat(keepAliveStatus(unknown, "1h"), equalTo(404));
+        assertFalse("the index must not be created", indexExists(INDEX));
+
+        Writer writer = createStream("existing");
+        int pages = 20;
+        for (int i = 0; i < pages; i++) {
+            writer.append(1);
+        }
+        writer.complete();
+        Instant expired = Instant.now().minusSeconds(60);
+        createStream("expired", expired, List.of()).append(1).complete();
+        awaitStored();
+
+        // an unknown stream, now that the index exists
+        assertThat(keepAliveStatus(unknown, "1h"), equalTo(404));
+        assertFalse(client().prepareGet(INDEX, unknown).setRouting(unknown).get().isExists());
+
+        // the id of a page is not a stream, and the page is not changed
+        for (int seq = 0; seq < pages; seq++) {
+            String pageId = id("existing") + "_" + seq;
+            long pageSeqNo = client().prepareGet(INDEX, pageId).setRouting(id("existing")).get().getSeqNo();
+            assertThat(keepAliveStatus(pageId, "1h"), equalTo(404));
+            assertThat(client().prepareGet(INDEX, pageId).setRouting(id("existing")).get().getSeqNo(), equalTo(pageSeqNo));
+        }
+
+        // a stream that has expired cannot be brought back
+        long expiredSeqNo = seqNo(id("expired"));
+        assertThat(keepAliveStatus(id("expired"), "1h"), equalTo(404));
+        assertThat(seqNo(id("expired")), equalTo(expiredSeqNo));
+        assertThat(stored("expired").expiration().toEpochMilli(), equalTo(expired.toEpochMilli()));
+    }
+
+    public void testAKeepAliveThatIsNotValidIsABadRequest() throws Exception {
+        createStream("limited").append(1).complete();
+        awaitStored();
+        StreamMetadata before = stored("limited");
+        long seqNoBefore = seqNo(id("limited"));
+        String unknown = StreamId.newStreamId(newTaskId()).encoded();
+        String maxKey = RestEsqlStreamQueryAction.STREAM_MAX_KEEP_ALIVE_SETTING.getKey();
+        updateClusterSettings(Settings.builder().put(maxKey, "2h"));
+        try {
+            for (String streamId : List.of(id("limited"), unknown)) {
+                for (String notPositive : List.of("0", "0s", "-1", "-1s")) {
+                    assertKeepAliveIsABadRequest(streamId, notPositive, "[keep_alive] must be greater than 0");
+                }
+                assertKeepAliveIsABadRequest(streamId, "later", "keep_alive");
+                assertKeepAliveIsABadRequest(
+                    streamId,
+                    "3h",
+                    "Keep alive for request (3h) is too large. It must be less than or equal to (2h)."
+                );
+            }
+            assertThat("nothing was written", seqNo(id("limited")), equalTo(seqNoBefore));
+            assertThat(stored("limited"), equalTo(before));
+
+            // the maximum itself is allowed
+            long start = System.currentTimeMillis();
+            assertThat(get("limited", "keep_alive", "2h").values(), equalTo(range(0, 1)));
+            assertExpiresIn(stored("limited"), TimeValue.timeValueHours(2), start);
+        } finally {
+            updateClusterSettings(Settings.builder().putNull(maxKey));
+        }
+        // and without a maximum, anything goes
+        long start = System.currentTimeMillis();
+        get("limited", "keep_alive", "365d");
+        assertExpiresIn(stored("limited"), TimeValue.timeValueDays(365), start);
+    }
+
+    public void testAKeepAliveThatOverflowsTheExpirationTimeIsABadRequest() throws Exception {
+        createStream("forever").append(1).complete();
+        awaitStored();
+        StreamMetadata before = stored("forever");
+        long seqNoBefore = seqNo(id("forever"));
+        String unknown = StreamId.newStreamId(newTaskId()).encoded();
+        // there is no maximum by default, and now plus this does not fit a long
+        String tooLong = Long.MAX_VALUE + "ms";
+        for (String streamId : List.of(id("forever"), unknown)) {
+            assertKeepAliveIsABadRequest(streamId, tooLong, "[keep_alive] is too large");
+        }
+        assertThat("nothing was written", seqNo(id("forever")), equalTo(seqNoBefore));
+        assertThat(stored("forever"), equalTo(before));
+        assertThat("the stream has not expired", get("forever").values(), equalTo(range(0, 1)));
+    }
+
+    public void testAKeepAliveThatCannotBeStoredFailsTheRead() throws Exception {
+        createStream("unwritable").append(2).complete();
+        awaitStored();
+        StreamMetadata before = stored("unwritable");
+        MetadataUpdates.intercept = (request, listener, proceed) -> listener.onFailure(
+            new ElasticsearchStatusException("simulated", RestStatus.SERVICE_UNAVAILABLE)
+        );
+        try {
+            assertThat(get("unwritable").values(), equalTo(range(0, 2)));
+            ResponseException e = expectThrows(ResponseException.class, () -> get("unwritable", "keep_alive", "2d"));
+            assertThat(status(e), equalTo(503));
+            assertThat(e.getMessage(), containsString("simulated"));
+        } finally {
+            MetadataUpdates.intercept = null;
+        }
+        assertThat(stored("unwritable"), equalTo(before));
+    }
+
+    public void testAStreamDeletedBetweenTheLookupAndTheUpdateIsNotCreatedAgain() throws Exception {
+        createStream("deleted").append(2).complete();
+        awaitStored();
+        String streamId = id("deleted");
+        AtomicInteger updates = new AtomicInteger();
+        MetadataUpdates.intercept = (request, listener, proceed) -> {
+            updates.incrementAndGet();
+            client().prepareDelete(INDEX, streamId).setRouting(streamId).execute(ActionListener.wrap(deleted -> {
+                assertThat(deleted.getResult(), equalTo(DocWriteResponse.Result.DELETED));
+                proceed.run();
+            }, listener::onFailure));
+        };
+        try {
+            assertThat(keepAliveStatus(streamId, "2d"), equalTo(404));
+        } finally {
+            MetadataUpdates.intercept = null;
+        }
+        assertThat("the read got as far as the update", updates.get(), equalTo(1));
+        assertFalse(client().prepareGet(INDEX, streamId).setRouting(streamId).get().isExists());
+    }
+
+    public void testAStreamThatExpiredBetweenTheLookupAndTheUpdateIsNotBroughtBack() throws Exception {
+        createStream("expired-meanwhile").append(2).complete();
+        awaitStored();
+        String streamId = id("expired-meanwhile");
+        AtomicInteger keepAliveUpdates = new AtomicInteger();
+        MetadataUpdates.intercept = (request, listener, proceed) -> {
+            // the update of the read is conditional, the one of the test below is not
+            if (request.ifSeqNo() == SequenceNumbers.UNASSIGNED_SEQ_NO) {
+                proceed.run();
+                return;
+            }
+            keepAliveUpdates.incrementAndGet();
+            client().update(
+                new UpdateRequest(INDEX, streamId).routing(streamId).doc(Map.of(STREAM_EXPIRATION_TIME_FIELD, 0L), XContentType.JSON),
+                ActionListener.wrap(expired -> proceed.run(), listener::onFailure)
+            );
+        };
+        try {
+            assertThat(keepAliveStatus(streamId, "2d"), equalTo(404));
+        } finally {
+            MetadataUpdates.intercept = null;
+        }
+        assertThat("the read looked the stream up again after the conflict and sent no second update", keepAliveUpdates.get(), equalTo(1));
+        assertThat(stored("expired-meanwhile").expiration().toEpochMilli(), equalTo(0L));
+        assertThat(keepAliveStatus(streamId, "2d"), equalTo(404));
+    }
+
+    public void testAKeepAliveThatConflictsLooksTheStreamUpAgain() throws Exception {
+        createStream("conflicting").append(2).complete();
+        awaitStored();
+        String streamId = id("conflicting");
+        StreamMetadata before = stored("conflicting");
+        int attempts = TransportEsqlStreamGetResultsAction.KEEP_ALIVE_RETRIES_ON_CONFLICT + 1;
+        int conflicts = between(1, attempts);
+        AtomicInteger keepAliveUpdates = new AtomicInteger();
+        AtomicLong otherExpiration = new AtomicLong(before.expiration().toEpochMilli());
+        MetadataUpdates.intercept = (request, listener, proceed) -> {
+            if (request.ifSeqNo() == SequenceNumbers.UNASSIGNED_SEQ_NO || keepAliveUpdates.incrementAndGet() > conflicts) {
+                proceed.run();
+                return;
+            }
+            // another write that leaves the stream readable, so the update of the read conflicts
+            client().update(
+                new UpdateRequest(INDEX, streamId).routing(streamId)
+                    .doc(Map.of(STREAM_EXPIRATION_TIME_FIELD, otherExpiration.incrementAndGet()), XContentType.JSON),
+                ActionListener.wrap(other -> proceed.run(), listener::onFailure)
+            );
+        };
+        long start = System.currentTimeMillis();
+        AtomicReference<String> error = new AtomicReference<>();
+        int status;
+        try {
+            status = keepAliveStatus(streamId, "2d", error::set);
+        } finally {
+            MetadataUpdates.intercept = null;
+        }
+        StreamMetadata after = stored("conflicting");
+        assertThat("only the expiration time changes", after.withExpiration(before.expiration()), equalTo(before));
+        if (conflicts < attempts) {
+            assertThat(status, equalTo(200));
+            assertThat(keepAliveUpdates.get(), equalTo(conflicts + 1));
+            assertExpiresIn(after, TimeValue.timeValueDays(2), start);
+        } else {
+            assertThat(status, equalTo(409));
+            assertThat(keepAliveUpdates.get(), equalTo(attempts));
+            // the conflict of the shard names the system index and its sequence numbers
+            assertThat(error.get(), containsString("[keep_alive] of stream [" + streamId + "] was not stored"));
+            assertThat(error.get(), not(anyOf(containsString("version_conflict"), containsString(INDEX), containsString("seqNo"))));
+            assertThat("the expiration time of the last other write", after.expiration().toEpochMilli(), equalTo(otherExpiration.get()));
+        }
+    }
+
+    // ---- keep_alive and concurrent writes
+
+    public void testConcurrentKeepAlives() throws Exception {
+        createStream("contended").append(3).complete();
+        awaitStored();
+        String streamId = id("contended");
+        StreamMetadata before = stored("contended");
+        int readers = between(4, 8);
+        long start = System.currentTimeMillis();
+        List<Integer> statuses = Collections.synchronizedList(new ArrayList<>());
+        startInParallel(readers, i -> {
+            for (int round = 0; round < 5; round++) {
+                statuses.add(keepAliveStatus(streamId, (i + 2) + "d"));
+            }
+        });
+        assertThat(statuses, hasSize(readers * 5));
+        assertThat(statuses, everyItem(either(equalTo(200)).or(equalTo(409))));
+        assertThat(statuses, hasItem(200));
+
+        StreamMetadata after = stored("contended");
+        assertThat(after.withExpiration(before.expiration()), equalTo(before));
+        long days = TimeUnit.MILLISECONDS.toDays(after.expiration().toEpochMilli() - start + TimeValue.timeValueHours(1).millis());
+        assertThat("the expiration time is the one of a read", (int) days, both(greaterThanOrEqualTo(2)).and(lessThan(readers + 2)));
+        assertExpiresIn(after, TimeValue.timeValueDays(days), start);
+    }
+
+    public void testKeepAlivesRacingTheEndOfTheStream() throws Exception {
+        Writer writer = createStream("racing").append(2);
+        String streamId = id("racing");
+        long start = System.currentTimeMillis();
+        // one read is over before the stream ends, so the expiration time of the start is surely replaced
+        assertThat(get("racing", "keep_alive", "2d", "max_rows", "0").httpStatus(), equalTo(200));
+        int pages = between(1, 10);
+        for (int i = 0; i < pages; i++) {
+            writer.append(between(1, 3));
+        }
+
+        // fewer reads than the final status has retries: each read stores its expiration time once, so the final status cannot lose
+        // to them more often than it retries
+        int reads = between(1, 3);
+        List<Integer> statuses = Collections.synchronizedList(new ArrayList<>());
+        startInParallel(reads + 1, i -> {
+            if (i == 0) {
+                writer.complete();
+            } else {
+                statuses.add(keepAliveStatus(streamId, "2d"));
+            }
+        });
+        writer.awaitStored();
+        assertThat(statuses, hasSize(reads));
+        // a read may keep losing to the others and to the final status, and give up
+        assertThat(statuses, everyItem(either(equalTo(200)).or(equalTo(409))));
+
+        StreamMetadata after = stored("racing");
+        assertThat(after.status(), equalTo(StreamMetadata.Status.COMPLETE));
+        assertExpiresIn(after, TimeValue.timeValueDays(2), start);
+        Read all = get("racing");
+        assertThat(all.values(), equalTo(range(0, writer.rows)));
+        assertThat(all.last().get("complete"), equalTo(true));
+    }
+
+    public void testKeepAlivesRacingADelete() throws Exception {
+        createStream("vanishing").append(2).complete();
+        awaitStored();
+        String streamId = id("vanishing");
+        AtomicBoolean deleted = new AtomicBoolean();
+        List<Integer> statuses = Collections.synchronizedList(new ArrayList<>());
+        int readers = between(2, 4);
+        Thread[] threads = new Thread[readers];
+        for (int i = 0; i < readers; i++) {
+            threads[i] = new Thread(() -> {
+                boolean lastRound;
+                do {
+                    // one more round after the delete, which must not find the stream
+                    lastRound = deleted.get();
+                    statuses.add(keepAliveStatus(streamId, "2d"));
+                } while (lastRound == false);
+            }, "keep-alive-" + i);
+            threads[i].start();
+        }
+        try {
+            assertThat(
+                client().prepareDelete(INDEX, streamId).setRouting(streamId).get().getResult(),
+                equalTo(DocWriteResponse.Result.DELETED)
+            );
+        } finally {
+            deleted.set(true);
+            for (Thread thread : threads) {
+                thread.join(TimeUnit.SECONDS.toMillis(30));
+            }
+        }
+        // before the delete a read may keep losing to the others and give up
+        assertThat(statuses, everyItem(either(equalTo(200)).or(equalTo(404)).or(equalTo(409))));
+        assertThat("the reads after the delete do not find the stream", statuses.getLast(), equalTo(404));
+        assertFalse(client().prepareGet(INDEX, streamId).setRouting(streamId).get().isExists());
+    }
+
     // ---- errors and streams that are not found
 
     public void testErrors() throws Exception {
@@ -415,8 +805,8 @@ public class TransportEsqlStreamGetResultsActionIT extends AbstractEsqlIntegTest
         assertBadRequest("[offset]", "offset", "-1");
         assertBadRequest("[max_rows] must be greater than or equal to 0 but was [-1]", "max_rows", "-1");
         assertBadRequest("[max_bytes]", "max_bytes", "lots");
-        // keep_alive is not supported yet
-        assertBadRequest("unrecognized parameter: [keep_alive]", "keep_alive", "1h");
+        assertBadRequest("[keep_alive] must be greater than 0", "keep_alive", "0");
+        assertBadRequest("unrecognized parameter: [keep_alive_time]", "keep_alive_time", "1h");
         // NDJSON is the only format, as for the POST
         assertBadRequest("[format] must be [ndjson] for [GET /_query/stream/{id}], got [csv]", "format", "csv");
         assertThat(get("errors", "format", "ndjson").values(), equalTo(range(0, 3)));
@@ -500,6 +890,7 @@ public class TransportEsqlStreamGetResultsActionIT extends AbstractEsqlIntegTest
             0,
             GetStreamResultRequest.NO_LIMIT,
             GetStreamResultRequest.NO_LIMIT,
+            null,
             null
         );
 
@@ -591,6 +982,54 @@ public class TransportEsqlStreamGetResultsActionIT extends AbstractEsqlIntegTest
 
     private String id(String label) {
         return streams.id(label);
+    }
+
+    private TaskId newTaskId() {
+        return new TaskId(clusterService().localNode().getId(), randomNonNegativeLong());
+    }
+
+    private StreamMetadata stored(String label) {
+        return StreamQueryTestUtils.readStreamMetadata(client(), id(label));
+    }
+
+    private long seqNo(String streamId) {
+        var response = client().prepareGet(INDEX, streamId).setRouting(streamId).get();
+        assertTrue("the metadata document of [" + streamId + "] must exist", response.isExists());
+        return response.getSeqNo();
+    }
+
+    /** The keep-alive counts from when the read ran, so not from before {@code start}, which a clock that lags would give. */
+    private static void assertExpiresIn(StreamMetadata metadata, TimeValue keepAlive, long start) {
+        assertThat(
+            metadata.expiration().toEpochMilli(),
+            both(greaterThanOrEqualTo(start + keepAlive.millis())).and(lessThanOrEqualTo(System.currentTimeMillis() + keepAlive.millis()))
+        );
+    }
+
+    private int keepAliveStatus(String streamId, String keepAlive) {
+        return keepAliveStatus(streamId, keepAlive, error -> {});
+    }
+
+    private int keepAliveStatus(String streamId, String keepAlive, Consumer<String> onError) {
+        Request request = new Request("GET", "/_query/stream/" + streamId);
+        request.addParameter("keep_alive", keepAlive);
+        request.addParameter("max_rows", "0");
+        try {
+            return restClient(httpNode).performRequest(request).getStatusLine().getStatusCode();
+        } catch (ResponseException e) {
+            onError.accept(e.getMessage());
+            return status(e);
+        } catch (IOException e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    private void assertKeepAliveIsABadRequest(String streamId, String keepAlive, String message) {
+        Request request = new Request("GET", "/_query/stream/" + streamId);
+        request.addParameter("keep_alive", keepAlive);
+        ResponseException e = expectThrows(ResponseException.class, () -> restClient(httpNode).performRequest(request));
+        assertThat(e.getMessage(), status(e), equalTo(400));
+        assertThat(e.getMessage(), containsString(message));
     }
 
     private Read get(String label, String... params) throws Exception {
@@ -720,6 +1159,48 @@ public class TransportEsqlStreamGetResultsActionIT extends AbstractEsqlIntegTest
                         }
                     }
                     proceed.run();
+                }
+            });
+        }
+    }
+
+    /** Lets a test step in between the lookup of a stream and the update of its expiration time. */
+    public static class MetadataUpdates extends Plugin implements ActionPlugin {
+        @FunctionalInterface
+        interface Intercept {
+            /**
+             * @param listener the listener of the update, to fail it
+             * @param proceed  sends the update
+             */
+            void update(UpdateRequest request, ActionListener<?> listener, Runnable proceed);
+        }
+
+        /** Called for each update of the stream index while set. */
+        static volatile Intercept intercept;
+
+        @Override
+        public Collection<ActionFilter> getActionFilters() {
+            return List.of(new ActionFilter() {
+                @Override
+                public int order() {
+                    return 0;
+                }
+
+                @Override
+                public <Request extends ActionRequest, Response extends ActionResponse> void apply(
+                    Task task,
+                    String action,
+                    Request request,
+                    ActionListener<Response> listener,
+                    ActionFilterChain<Request, Response> chain
+                ) {
+                    Runnable proceed = () -> chain.proceed(task, action, request, listener);
+                    Intercept current = intercept;
+                    if (current != null && request instanceof UpdateRequest update && INDEX.equals(update.index())) {
+                        current.update(update, listener, proceed);
+                    } else {
+                        proceed.run();
+                    }
                 }
             });
         }

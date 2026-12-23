@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.esql.action;
 import org.apache.http.util.EntityUtils;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionFuture;
+import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionResponse;
 import org.elasticsearch.action.NoShardAvailableActionException;
 import org.elasticsearch.action.bulk.EscfBulkService;
@@ -367,9 +368,8 @@ public final class StreamQueryTestUtils {
             new StreamOptions(StreamOptions.Store.NONE, maxRows, maxBytes),
             offset
         );
-        GetStreamResultRequest request = new GetStreamResultRequest(streamId, offset, maxRows, maxBytes, waitTimeout).withStreamListener(
-            listener
-        );
+        GetStreamResultRequest request = new GetStreamResultRequest(streamId, offset, maxRows, maxBytes, waitTimeout, null)
+            .withStreamListener(listener);
         CancellableTask task = new CancellableTask(1, "test", "test", "read of a stored stream", TaskId.EMPTY_TASK_ID, Map.of());
         if (cancelBefore) {
             TaskCancelHelper.cancel(task, "test");
@@ -599,7 +599,16 @@ public final class StreamQueryTestUtils {
                 awaitMetadataStatusOnEveryCopy(id, status);
             }
 
+            /** The status the metadata document has when everything written so far is stored. */
+            public StreamMetadata.Status status() {
+                return status;
+            }
+
             void awaitStored() throws Exception {
+                if (status != StreamMetadata.Status.RUNNING) {
+                    // every copy has the final status once the writer is finished
+                    ESTestCase.safeAwait((ActionListener<Void> l) -> writer.onFinished(ActionListener.running(() -> l.onResponse(null))));
+                }
                 awaitMetadataStatus(id, status);
                 assertBusy(() -> {
                     for (int seq = pagesChecked; seq < pages; seq++) {

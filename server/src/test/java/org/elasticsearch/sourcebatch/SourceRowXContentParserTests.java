@@ -211,7 +211,7 @@ public class SourceRowXContentParserTests extends ESTestCase {
                             source,
                             XContentType.JSON
                         );
-                        SourceRowXContentParser row = new SourceRowXContentParser(tree, batch.row(0))
+                        SourceRowXContentParser row = new SourceRowXContentParser(tree, batch.rowCursor().advanceTo(0))
                     ) {
                         for (int i = 0; i < position; i++) {
                             json.nextToken();
@@ -261,7 +261,7 @@ public class SourceRowXContentParserTests extends ESTestCase {
                             source,
                             XContentType.JSON
                         );
-                        SourceRowXContentParser row = new SourceRowXContentParser(tree, batch.row(0))
+                        SourceRowXContentParser row = new SourceRowXContentParser(tree, batch.rowCursor().advanceTo(0))
                     ) {
                         if (afterTheLastToken) {
                             while (json.nextToken() != null) {
@@ -326,7 +326,7 @@ public class SourceRowXContentParserTests extends ESTestCase {
                     // an earlier accessor would change what a later one returns.
                     try (
                         XContentParser json = XContentHelper.createParserNotCompressed(XContentParserConfiguration.EMPTY, source, type);
-                        SourceRowXContentParser row = new SourceRowXContentParser(tree, batch.row(0))
+                        SourceRowXContentParser row = new SourceRowXContentParser(tree, batch.rowCursor().advanceTo(0))
                     ) {
                         // Read up to the value token.
                         for (int i = 0; i < valueToken; i++) {
@@ -425,7 +425,7 @@ public class SourceRowXContentParserTests extends ESTestCase {
             {"title": "hello", "count": 42, "active": true}""");
         try (EscfBatch batch = EscfEncoder.encode(List.of(source), XContentType.JSON)) {
             SourceRowXContentParser.SchemaNode tree = SourceRowXContentParser.buildSchemaTree(batch.schema());
-            try (SourceRowXContentParser parser = new SourceRowXContentParser(tree, batch.row(0))) {
+            try (SourceRowXContentParser parser = new SourceRowXContentParser(tree, batch.rowCursor().advanceTo(0))) {
                 assertToken(parser, Token.START_OBJECT);
                 assertFieldName(parser, "title");
                 assertToken(parser, Token.VALUE_STRING);
@@ -455,7 +455,7 @@ public class SourceRowXContentParserTests extends ESTestCase {
         BytesReference source = new BytesArray(json.append('}').toString());
         try (EscfBatch batch = EscfEncoder.encode(List.of(source), XContentType.JSON)) {
             SourceRowXContentParser.SchemaNode tree = SourceRowXContentParser.buildSchemaTree(batch.schema());
-            try (SourceRowXContentParser parser = new SourceRowXContentParser(tree, batch.row(0))) {
+            try (SourceRowXContentParser parser = new SourceRowXContentParser(tree, batch.rowCursor().advanceTo(0))) {
                 assertToken(parser, Token.START_OBJECT);
                 for (int i = 0; i < texts.length; i++) {
                     assertFieldName(parser, "f" + i);
@@ -472,7 +472,7 @@ public class SourceRowXContentParserTests extends ESTestCase {
             {"user": {"name": "alice", "age": 30}, "status": "ok"}""");
         try (EscfBatch batch = EscfEncoder.encode(List.of(source), XContentType.JSON)) {
             SourceRowXContentParser.SchemaNode tree = SourceRowXContentParser.buildSchemaTree(batch.schema());
-            try (SourceRowXContentParser parser = new SourceRowXContentParser(tree, batch.row(0))) {
+            try (SourceRowXContentParser parser = new SourceRowXContentParser(tree, batch.rowCursor().advanceTo(0))) {
                 assertToken(parser, Token.START_OBJECT);
                 assertFieldName(parser, "user");
                 assertToken(parser, Token.START_OBJECT);
@@ -500,7 +500,7 @@ public class SourceRowXContentParserTests extends ESTestCase {
             {"a": "hello", "c": "world"}""");
         try (EscfBatch batch = EscfEncoder.encode(List.of(src0, src1), XContentType.JSON)) {
             SourceRowXContentParser.SchemaNode tree = SourceRowXContentParser.buildSchemaTree(batch.schema());
-            try (SourceRowXContentParser parser = new SourceRowXContentParser(tree, batch.row(1))) {
+            try (SourceRowXContentParser parser = new SourceRowXContentParser(tree, batch.rowCursor().advanceTo(1))) {
                 assertToken(parser, Token.START_OBJECT);
                 assertFieldName(parser, "a");
                 assertToken(parser, Token.VALUE_STRING);
@@ -520,7 +520,7 @@ public class SourceRowXContentParserTests extends ESTestCase {
             {"a": "hello", "b": null, "c": "world"}""");
         try (EscfBatch batch = EscfEncoder.encode(List.of(source), XContentType.JSON)) {
             SourceRowXContentParser.SchemaNode tree = SourceRowXContentParser.buildSchemaTree(batch.schema());
-            try (SourceRowXContentParser parser = new SourceRowXContentParser(tree, batch.row(0))) {
+            try (SourceRowXContentParser parser = new SourceRowXContentParser(tree, batch.rowCursor().advanceTo(0))) {
                 assertToken(parser, Token.START_OBJECT);
                 assertFieldName(parser, "a");
                 assertToken(parser, Token.VALUE_STRING);
@@ -541,7 +541,7 @@ public class SourceRowXContentParserTests extends ESTestCase {
             {"i": 123, "l": 9876543210, "f": 1.5, "d": 3.14, "s": "text", "bt": true, "bf": false}""");
         try (EscfBatch batch = EscfEncoder.encode(List.of(source), XContentType.JSON)) {
             SourceRowXContentParser.SchemaNode tree = SourceRowXContentParser.buildSchemaTree(batch.schema());
-            try (SourceRowXContentParser parser = new SourceRowXContentParser(tree, batch.row(0))) {
+            try (SourceRowXContentParser parser = new SourceRowXContentParser(tree, batch.rowCursor().advanceTo(0))) {
                 assertToken(parser, Token.START_OBJECT);
 
                 assertFieldName(parser, "i");
@@ -590,7 +590,7 @@ public class SourceRowXContentParserTests extends ESTestCase {
         BytesReference source = new BytesArray("{\"bin\": \"" + Base64.getEncoder().encodeToString(value) + "\"}");
         try (EscfBatch batch = EscfEncoder.encode(List.of(source), XContentType.JSON)) {
             SourceRowXContentParser.SchemaNode tree = SourceRowXContentParser.buildSchemaTree(batch.schema());
-            try (SourceRowXContentParser parser = new SourceRowXContentParser(tree, batch.row(0))) {
+            try (SourceRowXContentParser parser = new SourceRowXContentParser(tree, batch.rowCursor().advanceTo(0))) {
                 assertToken(parser, Token.START_OBJECT);
                 assertFieldName(parser, "bin");
                 assertToken(parser, Token.VALUE_STRING);
@@ -604,7 +604,7 @@ public class SourceRowXContentParserTests extends ESTestCase {
             {"title": "test", "count": 7}""");
         try (EscfBatch batch = EscfEncoder.encode(List.of(source), XContentType.JSON)) {
             SourceRowXContentParser.SchemaNode tree = SourceRowXContentParser.buildSchemaTree(batch.schema());
-            try (SourceRowXContentParser parser = new SourceRowXContentParser(tree, batch.row(0))) {
+            try (SourceRowXContentParser parser = new SourceRowXContentParser(tree, batch.rowCursor().advanceTo(0))) {
                 Map<String, Object> map = parser.map();
                 assertEquals("test", map.get("title"));
                 assertEquals(7L, map.get("count"));
@@ -617,7 +617,7 @@ public class SourceRowXContentParserTests extends ESTestCase {
             {"items": [{"name": "a", "val": 1}, {"name": "b", "val": 2}]}""");
         try (EscfBatch batch = EscfEncoder.encode(List.of(source), XContentType.JSON)) {
             SourceRowXContentParser.SchemaNode tree = SourceRowXContentParser.buildSchemaTree(batch.schema());
-            try (SourceRowXContentParser parser = new SourceRowXContentParser(tree, batch.row(0))) {
+            try (SourceRowXContentParser parser = new SourceRowXContentParser(tree, batch.rowCursor().advanceTo(0))) {
                 assertToken(parser, Token.START_OBJECT);
                 assertFieldName(parser, "items");
                 assertToken(parser, Token.START_ARRAY);
@@ -654,7 +654,7 @@ public class SourceRowXContentParserTests extends ESTestCase {
             {"matrix": [[1, 2], [3, 4]]}""");
         try (EscfBatch batch = EscfEncoder.encode(List.of(source), XContentType.JSON)) {
             SourceRowXContentParser.SchemaNode tree = SourceRowXContentParser.buildSchemaTree(batch.schema());
-            try (SourceRowXContentParser parser = new SourceRowXContentParser(tree, batch.row(0))) {
+            try (SourceRowXContentParser parser = new SourceRowXContentParser(tree, batch.rowCursor().advanceTo(0))) {
                 assertToken(parser, Token.START_OBJECT);
                 assertFieldName(parser, "matrix");
                 assertToken(parser, Token.START_ARRAY);
@@ -687,7 +687,7 @@ public class SourceRowXContentParserTests extends ESTestCase {
             {"items": [{"tags": ["x", "y"], "id": 1}]}""");
         try (EscfBatch batch = EscfEncoder.encode(List.of(source), XContentType.JSON)) {
             SourceRowXContentParser.SchemaNode tree = SourceRowXContentParser.buildSchemaTree(batch.schema());
-            try (SourceRowXContentParser parser = new SourceRowXContentParser(tree, batch.row(0))) {
+            try (SourceRowXContentParser parser = new SourceRowXContentParser(tree, batch.rowCursor().advanceTo(0))) {
                 assertToken(parser, Token.START_OBJECT);
                 assertFieldName(parser, "items");
                 assertToken(parser, Token.START_ARRAY);
@@ -721,7 +721,7 @@ public class SourceRowXContentParserTests extends ESTestCase {
             {"items": [{"k": "a", "v": 1}, {"k": "b", "v": 2}], "count": 2}""");
         try (EscfBatch batch = EscfEncoder.encode(List.of(source), XContentType.JSON)) {
             SourceRowXContentParser.SchemaNode tree = SourceRowXContentParser.buildSchemaTree(batch.schema());
-            try (SourceRowXContentParser parser = new SourceRowXContentParser(tree, batch.row(0))) {
+            try (SourceRowXContentParser parser = new SourceRowXContentParser(tree, batch.rowCursor().advanceTo(0))) {
                 Map<String, Object> map = parser.map();
                 assertEquals(2L, map.get("count"));
                 List<Map<String, Object>> items = (List<Map<String, Object>>) map.get("items");
@@ -740,7 +740,7 @@ public class SourceRowXContentParserTests extends ESTestCase {
         try (EscfBatch batch = EscfEncoder.encode(List.of(source), XContentType.JSON)) {
             SourceSchema schema = batch.schema();
             SourceRowXContentParser.SchemaNode tree = SourceRowXContentParser.buildSchemaTree(schema);
-            try (SourceRowXContentParser parser = new SourceRowXContentParser(tree, batch.row(0))) {
+            try (SourceRowXContentParser parser = new SourceRowXContentParser(tree, batch.rowCursor().advanceTo(0))) {
                 // Look up each leaf by path, then position the parser at it.
                 int tsLeaf = schema.findLeaf("ts", 0);
                 assertEquals(Token.VALUE_NUMBER, parser.positionAtLeafValue(tsLeaf));
@@ -783,7 +783,7 @@ public class SourceRowXContentParserTests extends ESTestCase {
         try (EscfBatch batch = EscfEncoder.encode(List.of(source), XContentType.JSON)) {
             SourceSchema schema = batch.schema();
             SourceRowXContentParser.SchemaNode tree = SourceRowXContentParser.buildSchemaTree(schema);
-            try (SourceRowXContentParser parser = new SourceRowXContentParser(tree, batch.row(0))) {
+            try (SourceRowXContentParser parser = new SourceRowXContentParser(tree, batch.rowCursor().advanceTo(0))) {
                 int itemsLeaf = schema.findLeaf("items", 0);
                 assertEquals(Token.START_ARRAY, parser.positionAtLeafValue(itemsLeaf));
                 assertToken(parser, Token.VALUE_NUMBER);
@@ -817,7 +817,7 @@ public class SourceRowXContentParserTests extends ESTestCase {
         try (EscfBatch batch = EscfEncoder.encode(List.of(withUser, withoutUser), XContentType.JSON)) {
             SourceRowXContentParser.SchemaNode tree = SourceRowXContentParser.buildSchemaTree(batch.schema());
 
-            try (SourceRowXContentParser parser = new SourceRowXContentParser(tree, batch.row(0))) {
+            try (SourceRowXContentParser parser = new SourceRowXContentParser(tree, batch.rowCursor().advanceTo(0))) {
                 assertToken(parser, Token.START_OBJECT);
                 // buildObjectNode adds object children before leaf children, so "user" appears before "title"
                 assertFieldName(parser, "user");
@@ -834,7 +834,7 @@ public class SourceRowXContentParserTests extends ESTestCase {
             }
 
             // Row 1 has no user field: the parser must not emit "user": {} for the absent object.
-            try (SourceRowXContentParser parser = new SourceRowXContentParser(tree, batch.row(1))) {
+            try (SourceRowXContentParser parser = new SourceRowXContentParser(tree, batch.rowCursor().advanceTo(1))) {
                 assertToken(parser, Token.START_OBJECT);
                 assertFieldName(parser, "title");
                 assertToken(parser, Token.VALUE_STRING);
@@ -856,7 +856,7 @@ public class SourceRowXContentParserTests extends ESTestCase {
         );
         try (EscfBatch batch = EscfEncoder.encode(sources, XContentType.JSON)) {
             SourceRowXContentParser.SchemaNode tree = SourceRowXContentParser.buildSchemaTree(batch.schema());
-            try (SourceRowXContentParser parser = new SourceRowXContentParser(tree, batch.row(0))) {
+            try (SourceRowXContentParser parser = new SourceRowXContentParser(tree, batch.rowCursor().advanceTo(0))) {
                 assertToken(parser, Token.START_OBJECT);
                 assertFieldName(parser, "d");
                 assertToken(parser, Token.VALUE_NUMBER);
@@ -872,7 +872,7 @@ public class SourceRowXContentParserTests extends ESTestCase {
                 assertToken(parser, Token.END_OBJECT);
                 assertNull(parser.nextToken());
             }
-            try (SourceRowXContentParser parser = new SourceRowXContentParser(tree, batch.row(1))) {
+            try (SourceRowXContentParser parser = new SourceRowXContentParser(tree, batch.rowCursor().advanceTo(1))) {
                 assertToken(parser, Token.START_OBJECT);
                 assertFieldName(parser, "d");
                 assertToken(parser, Token.VALUE_NUMBER);
@@ -890,7 +890,7 @@ public class SourceRowXContentParserTests extends ESTestCase {
         BytesReference source = new BytesArray("{\"arr\": [12.40, 2.5, 123.41999816894531]}");
         try (EscfBatch batch = EscfEncoder.encode(List.of(source), XContentType.JSON)) {
             SourceRowXContentParser.SchemaNode tree = SourceRowXContentParser.buildSchemaTree(batch.schema());
-            try (SourceRowXContentParser parser = new SourceRowXContentParser(tree, batch.row(0))) {
+            try (SourceRowXContentParser parser = new SourceRowXContentParser(tree, batch.rowCursor().advanceTo(0))) {
                 assertToken(parser, Token.START_OBJECT);
                 assertFieldName(parser, "arr");
                 assertToken(parser, Token.START_ARRAY);
@@ -916,7 +916,7 @@ public class SourceRowXContentParserTests extends ESTestCase {
             {"mixed": [12.40, 3.14, "x"], "nested": [[1.20, 2.5]], "items": [{"v": 7.50, "w": 0.5}]}""");
         try (EscfBatch batch = EscfEncoder.encode(List.of(source), XContentType.JSON)) {
             SourceRowXContentParser.SchemaNode tree = SourceRowXContentParser.buildSchemaTree(batch.schema());
-            try (SourceRowXContentParser parser = new SourceRowXContentParser(tree, batch.row(0))) {
+            try (SourceRowXContentParser parser = new SourceRowXContentParser(tree, batch.rowCursor().advanceTo(0))) {
                 assertToken(parser, Token.START_OBJECT);
                 assertFieldName(parser, "mixed");
                 assertToken(parser, Token.START_ARRAY);

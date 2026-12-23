@@ -30,6 +30,7 @@ import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xcontent.ToXContentFragment;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xpack.esql.plugin.QuerySnapshot;
+import org.elasticsearch.xpack.esql.telemetry.QuerySourceCommand;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -177,6 +178,7 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
     // What the computes that failed did: a failure carries no DriverCompletionInfo, unlike a compute that succeeds. Created when
     // the first one is added, which is never for most queries.
     private final transient AtomicReference<DriverCompletionInfo.AtomicAccumulator> failedWork = new AtomicReference<>();
+    private transient volatile QuerySourceCommand sourceCommand = QuerySourceCommand.UNKNOWN;
     /**
      * The index expression each source pattern contributed to a cluster, one entry per pattern. {@link Cluster#getIndexExpression()}
      * joins them with commas for display, which loses where one pattern ends and the next starts. Exclusions only apply within
@@ -379,6 +381,15 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
         );
         failedWork.updateAndGet(accumulator -> accumulator == null ? new DriverCompletionInfo.AtomicAccumulator() : accumulator)
             .accumulate(counters);
+    }
+
+    /** What the query reads, or {@link QuerySourceCommand#UNKNOWN} if it failed before its sources were known. */
+    public QuerySourceCommand sourceCommand() {
+        return sourceCommand;
+    }
+
+    public void sourceCommand(QuerySourceCommand sourceCommand) {
+        this.sourceCommand = sourceCommand;
     }
 
     /** @return the work added by {@link #addFailedWork}, which is nothing for a query that did not fail */

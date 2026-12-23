@@ -833,7 +833,8 @@ public class DeleteStreamResultsServiceIT extends AbstractEsqlIntegTestCase {
 
     /**
      * The service of a node of several projects. The cluster has one project, so it gets the real resolver class, which reads the project
-     * from the request and refuses to enter a project twice, as on such a node.
+     * from the request and refuses to enter a project twice, as on such a node. It fails without the project header, so a lookup that
+     * runs without the context of the request is noticed.
      */
     private DeleteStreamResultsService multiProjectService() {
         return multiProjectService(callerWithCancelTaskPrivilege());
@@ -844,7 +845,8 @@ public class DeleteStreamResultsServiceIT extends AbstractEsqlIntegTestCase {
         ProjectResolver projectResolver = new AbstractProjectResolver(threadPool::getThreadContext) {
             @Override
             protected ProjectId getFallbackProjectId() {
-                return ProjectId.DEFAULT;
+                // every request of these tests names its project: without the header, the context of the request was lost
+                throw new IllegalStateException("no project header in the context of the request");
             }
 
             @Override

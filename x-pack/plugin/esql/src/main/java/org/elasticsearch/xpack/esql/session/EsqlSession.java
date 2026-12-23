@@ -473,6 +473,11 @@ public class EsqlSession {
      */
     private volatile Map<String, GrantedNames> grantedNames = Map.of();
 
+    /**
+     * Whether the resolution of the indices asked for {@link #grantedNames}.
+     */
+    private volatile boolean askedForGrantedNames;
+
     public PlanSnapshot planSnapshot() {
         return planSnapshot;
     }
@@ -1156,6 +1161,8 @@ public class EsqlSession {
             execution.accept(listener);
             return;
         }
+        // without the names, a user whose privileges come through an alias is denied
+        assert askedForGrantedNames : "QuerySnapshots.mayBeNeeded doesn't cover [" + request.query() + "]";
         OpenPointInTimeRequest openRequest = QuerySnapshots.openRequest(
             plan,
             flags,
@@ -2473,6 +2480,7 @@ public class EsqlSession {
         PreAnalyzer.PreAnalysis preAnalysis = QuerySettings.COLUMN_METADATA.get(configuration.resolvedSettings())
             ? parsedPreAnalysis.withFieldSemantics()
             : parsedPreAnalysis;
+        askedForGrantedNames = preAnalysis.needsGrantedNames();
         preAnalysisProfile.stop();
         // Initialize the PreAnalysisResult with the local cluster's minimum transport version, so our planning will be correct also
         // in case of ROW queries. ROW queries can still require inter-node communication (for ENRICH and LOOKUP JOIN execution) with
@@ -3572,6 +3580,7 @@ public class EsqlSession {
                 preAnalysis.hasTimeSeriesAggregation(),
                 preAnalysis.needsAnalyzerGroups(),
                 preAnalysis.needsFieldSemantics(),
+                preAnalysis.needsGrantedNames(),
                 trackUnmappedFieldIndices,
                 namedFields,
                 indicesExpressionGrouper,
@@ -3592,6 +3601,7 @@ public class EsqlSession {
                             false,
                             preAnalysis.needsAnalyzerGroups(),
                             preAnalysis.needsFieldSemantics(),
+                            preAnalysis.needsGrantedNames(),
                             trackUnmappedFieldIndices,
                             namedFields,
                             indicesExpressionGrouper,

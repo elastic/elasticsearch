@@ -12,5 +12,8 @@ import org.elasticsearch.test.ESTestCase;
 public class TopNBenchmarkTests extends ESTestCase {
     public void test() {
         TopNBenchmark.selfTest();
+        // Run outside TopNBenchmark.<clinit> so worker threads cannot block on class initialization.
+        TopNBenchmark.runSharedGlobalTopK(2, "monotonic", 8);
+        TopNBenchmark.runSharedGlobalTopK(2, "random", 8);
     }
 }

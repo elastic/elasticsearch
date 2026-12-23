@@ -579,19 +579,19 @@ setup:
           - { "id": "b3", "parent_value": 5, "items": [] }
   - match: { errors: false }
   - do:
-      catch: '/NESTED_ANY cannot read \[items.calculated\]: it is (a runtime field|a field of the parent documents) in some indices/'
+      catch: '/(NESTED_ANY cannot read \[items.calculated\]: it is (a runtime field|a field of the parent documents) in some indices|Cannot use field \[items.calculated\]: it is a field of nested \[items\] in \[na_runtime_mixed_a\] and of the top-level documents in \[na_runtime_mixed_b\])/'
       esql.query:
         allow_partial_results: false
         body:
           query: 'FROM na_runtime_mixed_* | WHERE NESTED_ANY(items.calculated == 5) | KEEP id | SORT id | LIMIT 10'
   - do:
-      catch: '/NESTED_ANY cannot read \[items.calculated\]: it is (a runtime field|a field of the parent documents) in some indices/'
+      catch: '/(NESTED_ANY cannot read \[items.calculated\]: it is (a runtime field|a field of the parent documents) in some indices|Cannot use field \[items.calculated\]: it is a field of nested \[items\] in \[na_runtime_mixed_a\] and of the top-level documents in \[na_runtime_mixed_b\])/'
       esql.query:
         allow_partial_results: false
         body:
           query: 'FROM na_runtime_mixed_* | EVAL h = NESTED_ANY(items.calculated == 5) | KEEP id, h | SORT id | LIMIT 10'
   - do:
-      catch: '/NESTED_ANY cannot read \[items.calculated\]: it is (a runtime field|a field of the parent documents) in some indices/'
+      catch: '/(NESTED_ANY cannot read \[items.calculated\]: it is (a runtime field|a field of the parent documents) in some indices|Cannot use field \[items.calculated\]: it is a field of nested \[items\] in \[na_runtime_mixed_a\] and of the top-level documents in \[na_runtime_mixed_b\])/'
       esql.query:
         allow_partial_results: false
         body:

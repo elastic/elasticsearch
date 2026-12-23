@@ -10,16 +10,23 @@ package org.elasticsearch.xpack.esql.session;
 import org.elasticsearch.action.fieldcaps.FieldCapabilitiesIndexResponse;
 import org.elasticsearch.action.fieldcaps.IndexFieldCapabilities;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.xpack.esql.core.type.EsField;
+import org.elasticsearch.xpack.esql.core.type.InvalidMappedRoleField;
+import org.elasticsearch.xpack.esql.core.type.NestedEsField;
 import org.elasticsearch.xpack.esql.session.IndexResolver.IndexFieldCapabilitiesWithSourceHash;
 
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
+import java.util.TreeSet;
 
 import static org.elasticsearch.xpack.esql.core.type.DataType.NESTED;
+import static org.elasticsearch.xpack.esql.session.IndexResolver.flattenedRoot;
 import static org.elasticsearch.xpack.esql.session.IndexResolver.isNested;
 
 /**
@@ -144,6 +151,111 @@ final class IndexNestedFields {
             }
         }
         return byCollection;
+    }
+
+    /** The fields of one distinct mapping, and the indices that have it. */
+    record Mapping(Map<String, IndexFieldCapabilities> fields, List<String> indices) {}
+
+    /** The distinct mappings of {@code responses}: indices with the same mapping hash have the same fields. */
+    static List<Mapping> distinctMappings(List<FieldCapabilitiesIndexResponse> responses) {
+        Map<String, Mapping> byHash = new LinkedHashMap<>();
+        List<Mapping> mappings = new ArrayList<>();
+        for (FieldCapabilitiesIndexResponse response : responses) {
+            String hash = response.getIndexMappingHash();
+            Mapping mapping = hash == null ? null : byHash.get(hash);
+            if (mapping == null) {
+                mapping = new Mapping(response.get(), new ArrayList<>());
+                mappings.add(mapping);
+                if (hash != null) {
+                    byHash.put(hash, mapping);
+                }
+            }
+            mapping.indices().add(response.getIndexName());
+        }
+        return mappings;
+    }
+
+    /**
+     * Makes each field of {@code children}, the fields of the nested objects of the collection at {@code path}, a role conflict
+     * where the indices that map it disagree on the documents that own it: the nested objects of one collection in some indices, and
+     * those of another collection or the top-level documents in others. Such a field holds one value per document of a different
+     * kind in each index, so no command reads it as a field of the nested objects. The fields of the inner collections are marked
+     * when their own collection is.
+     */
+    static void markOwnershipConflicts(String path, Map<String, EsField> children, List<Mapping> mappings) {
+        for (Map.Entry<String, EsField> entry : children.entrySet()) {
+            String name = path + "." + entry.getKey();
+            EsField field = entry.getValue();
+            if (field instanceof NestedEsField == false) {
+                markOwnershipConflicts(name, field.getProperties(), mappings);
+            }
+            String conflict = ownershipConflict(name, mappings);
+            if (conflict != null) {
+                entry.setValue(new InvalidMappedRoleField(field.getName(), conflict, field.getProperties()));
+            }
+        }
+    }
+
+    /** How the indices disagree on the documents that own {@code name}, or {@code null} if they agree. */
+    @Nullable
+    private static String ownershipConflict(String name, List<Mapping> mappings) {
+        Map<String, Set<String>> indicesByOwner = new TreeMap<>(Comparator.reverseOrder());
+        for (Mapping mapping : mappings) {
+            String owner = ownerOf(name, mapping.fields());
+            if (owner != null) {
+                indicesByOwner.computeIfAbsent(owner, k -> new TreeSet<>()).addAll(mapping.indices());
+            }
+        }
+        if (indicesByOwner.size() < 2) {
+            return null;
+        }
+        StringBuilder message = new StringBuilder("it is a field of ");
+        boolean first = true;
+        for (Map.Entry<String, Set<String>> entry : indicesByOwner.entrySet()) {
+            if (first == false) {
+                message.append(" and of ");
+            }
+            first = false;
+            message.append(entry.getKey().isEmpty() ? "the top-level documents" : "nested [" + entry.getKey() + "]");
+            message.append(" in ").append(sample(entry.getValue()));
+        }
+        return message.toString();
+    }
+
+    private static final int MAX_INDICES_TO_DISPLAY = 3;
+
+    private static String sample(Set<String> indices) {
+        if (indices.size() <= MAX_INDICES_TO_DISPLAY) {
+            return indices.toString();
+        }
+        int others = indices.size() - MAX_INDICES_TO_DISPLAY;
+        return indices.stream().limit(MAX_INDICES_TO_DISPLAY).toList()
+            + " and ["
+            + others
+            + "] other "
+            + (others == 1 ? "index" : "indices");
+    }
+
+    /**
+     * The nested object whose documents hold {@code name} in this mapping, {@code ""} for the top-level documents, or {@code null}
+     * where the mapping does not map it. A runtime field is a field of the top-level documents whatever its name, and a key of a
+     * flattened field is held by the documents that hold the flattened field.
+     */
+    @Nullable
+    private static String ownerOf(String name, Map<String, IndexFieldCapabilities> fields) {
+        IndexFieldCapabilities field = fields.get(name);
+        if (field == null) {
+            field = flattenedRoot(fields, name);
+            if (field == null) {
+                return null;
+            }
+        }
+        if (field.isRuntimeField()) {
+            return "";
+        }
+        int dot = field.name().lastIndexOf('.');
+        String owner = dot < 0 ? null : pathFor(field.name().substring(0, dot), fields);
+        return owner == null ? "" : owner;
     }
 
     private static IndexFieldCapabilities named(IndexFieldCapabilities fc, String name) {

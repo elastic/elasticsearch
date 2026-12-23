@@ -47,7 +47,7 @@ import org.elasticsearch.xpack.esql.core.type.DateEsField;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.IndexAnalyzerGroup;
 import org.elasticsearch.xpack.esql.core.type.InvalidMappedField;
-import org.elasticsearch.xpack.esql.core.type.InvalidMappedTsField;
+import org.elasticsearch.xpack.esql.core.type.InvalidMappedRoleField;
 import org.elasticsearch.xpack.esql.core.type.KeywordEsField;
 import org.elasticsearch.xpack.esql.core.type.NestedEsField;
 import org.elasticsearch.xpack.esql.core.type.PotentiallyUnmappedKeywordEsField;
@@ -84,9 +84,11 @@ import static org.elasticsearch.xpack.esql.core.type.DataType.OBJECT;
 import static org.elasticsearch.xpack.esql.core.type.DataType.TEXT;
 import static org.elasticsearch.xpack.esql.core.type.DataType.UNSUPPORTED;
 import static org.elasticsearch.xpack.esql.session.IndexNestedFields.childResponses;
+import static org.elasticsearch.xpack.esql.session.IndexNestedFields.distinctMappings;
 import static org.elasticsearch.xpack.esql.session.IndexNestedFields.dropNestedParentsOfNamesUnderNested;
 import static org.elasticsearch.xpack.esql.session.IndexNestedFields.inNestedScope;
 import static org.elasticsearch.xpack.esql.session.IndexNestedFields.isTopLevelNested;
+import static org.elasticsearch.xpack.esql.session.IndexNestedFields.markOwnershipConflicts;
 
 public class IndexResolver {
 
@@ -703,7 +705,15 @@ public class IndexResolver {
             indexDedupCache
         );
         if (fieldsInfo.nestedScope()) {
-            giveCollectionsTheirChildren(rootFields, null, childResponses(indexResponses), fieldsInfo, indexDedupCache);
+            giveCollectionsTheirChildren(
+                rootFields,
+                null,
+                childResponses(indexResponses),
+                fieldsInfo,
+                indexDedupCache,
+                null,
+                distinctMappings(indexResponses)
+            );
         }
 
         boolean allEmpty = true;
@@ -820,31 +830,43 @@ public class IndexResolver {
      * @param prefix the path of what holds {@code fields}, {@code null} at the top
      * @param children the responses of {@link IndexNestedFields#childResponses}, by the path of the collection, relative to
      *                 what {@code fieldsInfo} resolves
+     * @param root the path of what {@code fieldsInfo} resolves in the indices, {@code null} for the indices themselves
+     * @param mappings the mappings of the indices, which say what documents own each field
      */
     private static void giveCollectionsTheirChildren(
         Map<String, EsField> fields,
         @Nullable String prefix,
         Map<String, List<FieldCapabilitiesIndexResponse>> children,
         FieldsInfo fieldsInfo,
-        @Nullable Map<Set<String>, Set<String>> indexDedupCache
+        @Nullable Map<Set<String>, Set<String>> indexDedupCache,
+        @Nullable String root,
+        List<IndexNestedFields.Mapping> mappings
     ) {
         for (Map.Entry<String, EsField> entry : fields.entrySet()) {
             String path = prefix == null ? entry.getKey() : prefix + "." + entry.getKey();
             EsField field = entry.getValue();
             if (field.getDataType() == NESTED && field instanceof NestedEsField == false) {
                 List<FieldCapabilitiesIndexResponse> responses = children.getOrDefault(path, List.of());
-                entry.setValue(new NestedEsField(field, childrenOf(path, responses, fieldsInfo, indexDedupCache)));
+                String mappedPath = root == null ? path : root + "." + path;
+                entry.setValue(new NestedEsField(field, childrenOf(path, mappedPath, responses, fieldsInfo, indexDedupCache, mappings)));
             }
-            giveCollectionsTheirChildren(field.getProperties(), path, children, fieldsInfo, indexDedupCache);
+            giveCollectionsTheirChildren(field.getProperties(), path, children, fieldsInfo, indexDedupCache, root, mappings);
         }
     }
 
-    /** The fields of the nested objects of the collection {@code path}, from what each index that nests it maps under it. */
+    /**
+     * The fields of the nested objects of the collection {@code path}, from what each index that nests it maps under it. A field that
+     * other indices map as one of other documents is a role conflict, see {@link IndexNestedFields#markOwnershipConflicts}.
+     *
+     * @param mappedPath the path of the collection in the indices
+     */
     private static Map<String, EsField> childrenOf(
         String path,
+        String mappedPath,
         List<FieldCapabilitiesIndexResponse> responses,
         FieldsInfo fieldsInfo,
-        @Nullable Map<Set<String>, Set<String>> indexDedupCache
+        @Nullable Map<Set<String>, Set<String>> indexDedupCache,
+        List<IndexNestedFields.Mapping> mappings
     ) {
         if (responses.isEmpty()) {
             return new HashMap<>();
@@ -852,7 +874,8 @@ public class IndexResolver {
         FieldsInfo childInfo = fieldsInfo.forChildren(path, responses);
         CollectedFieldCaps collected = collectFieldCaps(childInfo.caps, false, childInfo.objectsAreNotLeaves(), childInfo.keyNames(), true);
         Map<String, EsField> fields = resolveFields(childInfo, collected, false, responses.size(), Map.of(), indexDedupCache);
-        giveCollectionsTheirChildren(fields, null, childResponses(responses), childInfo, indexDedupCache);
+        giveCollectionsTheirChildren(fields, null, childResponses(responses), childInfo, indexDedupCache, mappedPath, mappings);
+        markOwnershipConflicts(mappedPath, fields, mappings);
         return fields;
     }
 
@@ -1009,10 +1032,10 @@ public class IndexResolver {
                     try {
                         timeSeriesFieldType = timeSeriesFieldType.merge(next);
                     } catch (IllegalArgumentException e) {
-                        // Surface time series metadata conflicts (dimension vs metric) as an InvalidMappedTsField.
+                        // Surface time series metadata conflicts (dimension vs metric) as an InvalidMappedRoleField.
                         // Don't use UnsupportedEsField as subfields would also be marked as unsupported; also don't use InvalidMappedField
                         // as this is for type conflicts that can be resolved by casting.
-                        return new InvalidMappedTsField(name, e.getMessage());
+                        return new InvalidMappedRoleField(name, e.getMessage());
                     }
                 }
             }
@@ -1230,7 +1253,7 @@ public class IndexResolver {
 
     /** The field of {@code fields} that {@code name} is under and that holds it as a key, if any. */
     @Nullable
-    private static IndexFieldCapabilities flattenedRoot(Map<String, IndexFieldCapabilities> fields, String name) {
+    static IndexFieldCapabilities flattenedRoot(Map<String, IndexFieldCapabilities> fields, String name) {
         for (int dot = name.indexOf('.'); dot > 0; dot = name.indexOf('.', dot + 1)) {
             IndexFieldCapabilities parent = fields.get(name.substring(0, dot));
             if (parent != null && holdsKeys(parent)) {

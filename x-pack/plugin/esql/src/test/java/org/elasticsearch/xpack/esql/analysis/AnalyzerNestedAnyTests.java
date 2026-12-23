@@ -625,7 +625,9 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
         assertFalse(sku.synthetic());
         nestedAnalyzer().error(
             "FROM ne_rt_mix | EVAL o = items | WHERE NESTED_ANY(o, o.calc == 1)",
-            containsString("NESTED_ANY cannot read [o.calc]: it is a field of the parent documents in some indices")
+            containsString(
+                "Cannot use field [o.calc]: it is a field of nested [items] in [ne_rt_mix_b] and of the top-level documents in [ne_rt_mix_a]"
+            )
         );
     }
 
@@ -644,7 +646,10 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
     public void testIndicesDisagreeingOnTheNestedPathAreRejected() {
         nestedAnalyzer().error(
             "FROM ne_conflict | WHERE NESTED_ANY(items.sub.v == \"a\")",
-            containsString("NESTED_ANY cannot read [items.sub.v]")
+            containsString(
+                "Cannot use field [items.sub.v]: it is a field of nested [items.sub] in [ne_conflict_nested] "
+                    + "and of nested [items] in [ne_conflict_object]"
+            )
         );
     }
 
@@ -667,10 +672,7 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
             "FROM ne_rt_cast | WHERE NESTED_ANY(TO_LONG(items.calc) == 1) | KEEP id",
             "FROM ne_rt_cast | WHERE NESTED_ANY(TO_STRING(items.calc) == \"1\") | KEEP id"
         )) {
-            nestedAnalyzer().error(
-                query,
-                containsString("NESTED_ANY cannot read [items.calc]: it is a field of the parent documents in some indices")
-            );
+            nestedAnalyzer().error(query, containsString("Cannot use field [items.calc]: it is a field of nested [items] in ["));
         }
     }
 
@@ -683,8 +685,7 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
             nestedAnalyzer().error(
                 query,
                 containsString(
-                    "NESTED_ANY cannot read [items.calc]: it is a field of the parent documents in some indices; "
-                        + "exclude those indices to read the nested field"
+                    "Cannot use field [items.calc]: it is a field of nested [items] in [ne_rt_mix_b] and of the top-level documents in [ne_rt_mix_a]"
                 )
             );
         }
@@ -700,7 +701,9 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
     public void testTwoNamesThatAreRuntimeFieldsInSomeIndicesAreRejected() {
         nestedAnalyzer().error(
             "FROM ne_rt_cross | WHERE NESTED_ANY(items.a == 1 AND items.b == 2) | KEEP id",
-            containsString("NESTED_ANY cannot read [items.a]: it is a field of the parent documents in some indices")
+            containsString(
+                "Cannot use field [items.a]: it is a field of nested [items] in [ne_rt_cross_b] and of the top-level documents in [ne_rt_cross_a]"
+            )
         );
     }
 
@@ -742,7 +745,9 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
     public void testAMemberThatIsARuntimeFieldInSomeIndicesIsRejectedWhateverTheColumnsAreCalled() {
         nestedAnalyzer().error(
             "FROM ne_rt_mix | EVAL items.calc = 1 | WHERE NESTED_ANY(items.calc == 1)",
-            containsString("NESTED_ANY cannot read [items.calc]: it is a field of the parent documents in some indices")
+            containsString(
+                "Cannot use field [items.calc]: it is a field of nested [items] in [ne_rt_mix_b] and of the top-level documents in [ne_rt_mix_a]"
+            )
         );
     }
 
@@ -756,7 +761,9 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
     public void testRuntimeFieldOfTheMainIndexIsRejectedNextToAnInSubquery() {
         nestedAnalyzer().error(
             "FROM ne_rt_qty_mix | WHERE id IN (FROM ne | KEEP id) | WHERE NESTED_ANY(items.qty > 0)",
-            containsString("NESTED_ANY cannot read [items.qty]: it is a field of the parent documents in some indices")
+            containsString(
+                "Cannot use field [items.qty]: it is a field of nested [items] in [ne] and of the top-level documents in [ne_rt_qty]"
+            )
         );
     }
 

@@ -458,7 +458,7 @@ setup:
   - match: { values.0: ["o"] }
   - match: { values.1: [null] }
   - do:
-      catch: '/NESTED_ANY cannot read \[items\.sub\.v\]: its nested path is/'
+      catch: '/(NESTED_ANY cannot read \[items\.sub\.v\]: its nested path is|Cannot use field \[items\.sub\.v\]: it is a field of nested \[items\.sub\] in \[ne_scope_nested\] and of nested \[items\] in \[ne_scope_object\])/'
       esql.query:
         body:
           query: 'FROM ne_scope_object, ne_scope_nested | WHERE NESTED_ANY(items.sub.v == "o")'
@@ -1980,7 +1980,7 @@ setup:
   - match: { columns.1.type: unsupported }
   - match: { values: [["k", null], ["k", null], ["rl", null], ["rl", null]] }
   - do:
-      catch: '/NESTED_EXPAND cannot read \[items.v\]: it is (a runtime field|a field of the parent documents) in some indices and a field of nested \[items\] in others/'
+      catch: '/(NESTED_EXPAND cannot read \[items.v\]: it is (a runtime field|a field of the parent documents) in some indices and a field of nested \[items\] in others|Cannot use field \[items.v\]: it is a field of nested \[items\] in \[ne_mix_keyword\] and of the top-level documents in \[ne_mix_runtime_long\])/'
       esql.query:
         body:
           query: 'FROM ne_mix_runtime_long, ne_mix_keyword | NESTED_EXPAND items | EVAL s = TO_STRING(items.v) | KEEP id, s'

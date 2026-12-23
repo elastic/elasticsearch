@@ -87,7 +87,7 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.CompactMultiTypeEsField;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
-import org.elasticsearch.xpack.esql.core.type.InvalidMappedTsField;
+import org.elasticsearch.xpack.esql.core.type.InvalidMappedRoleField;
 import org.elasticsearch.xpack.esql.core.type.MissingEsField;
 import org.elasticsearch.xpack.esql.core.type.MultiTypeEsField;
 import org.elasticsearch.xpack.esql.core.type.NestedEsField;
@@ -285,7 +285,6 @@ import java.util.Map;
 import java.util.SequencedMap;
 import java.util.Set;
 import java.util.SortedMap;
-import java.util.TreeSet;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
@@ -2145,7 +2144,6 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             checkNestedExpandReadsInputRows(expand.child(), target, "nested documents");
             List<Attribute> expanded = new ArrayList<>();
             List<String> paths = new ArrayList<>();
-            Map<String, FieldAttribute> parentFields = fieldsOfTheParent(childrenOutput, path, collection.field(), expand.child());
             boolean copy = NestedRowChecks.isACopy(expand.child(), collection);
             for (Map.Entry<String, List<EsField>> child : collection.childFields().entrySet()) {
                 assert child.getValue().size() == 1 : "a child of an index's collection is one field: " + child;
@@ -2162,23 +2160,8 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 }
                 String childName = name + "." + relative;
                 String parentName = childName.substring(0, childName.lastIndexOf('.'));
-                FieldAttribute expandedChild = FieldAttribute.ofMappedField(expand.source(), parentName, childName, field, false);
+                expanded.add(FieldAttribute.ofMappedField(expand.source(), parentName, childName, field, false));
                 paths.add(relative);
-                FieldAttribute parentField = parentFields.get(path + "." + relative);
-                if (parentField == null) {
-                    expanded.add(expandedChild);
-                    continue;
-                }
-                // Some indices read the name from the parent and others from the children, so it is unsupported: the expansion
-                // does not stop, and using the name is an error
-                String message = "NESTED_EXPAND cannot read ["
-                    + childName
-                    + "]: it is a field of the parent documents in some indices and a field of nested ["
-                    + path
-                    + "] in others";
-                List<String> types = new TreeSet<>(List.of(parentField.dataType().typeName(), expandedChild.dataType().typeName())).stream()
-                    .toList();
-                expanded.add(new UnsupportedAttribute(expand.source(), childName, new UnsupportedEsField(childName, types), message));
             }
             return new NestedExpand(expand.source(), expand.child(), null, path, expanded, paths);
         }
@@ -2307,31 +2290,6 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             SortedMap<String, Attribute> children = column.children(expand.source());
             List<Attribute> expanded = List.copyOf(children.values());
             return new DatasetNestedExpand(expand.source(), expand.child(), column, expanded, List.copyOf(children.keySet()));
-        }
-
-        /**
-         * The columns of the fields of the parent documents that are named under the collection {@code path}, by name: the
-         * properties of its field, such as the runtime fields some index defines there. A column of a LOOKUP JOIN index is not one, as
-         * its documents are not the rows being read.
-         */
-        private static Map<String, FieldAttribute> fieldsOfTheParent(
-            List<Attribute> output,
-            String path,
-            NestedEsField collection,
-            LogicalPlan input
-        ) {
-            Set<String> names = new HashSet<>();
-            EsField.forEachMappedField(path, collection.getProperties(), field -> true, (parent, name, field) -> names.add(name));
-            Map<String, FieldAttribute> parents = new HashMap<>();
-            for (Attribute attribute : output) {
-                if (attribute instanceof FieldAttribute field
-                    && field.synthetic() == false
-                    && names.contains(field.name())
-                    && NestedRowChecks.fromLookupIndex(input, field.id()) == false) {
-                    parents.putIfAbsent(field.name(), field);
-                }
-            }
-            return parents;
         }
 
         private static boolean inNestedPath(String attributeName, String path) {
@@ -5729,8 +5687,8 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             if (field instanceof TypeConflictedField tcf) {
                 return new UnsupportedEsField(tcf.getName(), tcf.getTypesToIndices().keySet().stream().toList());
             }
-            if (field instanceof InvalidMappedTsField imtf) {
-                return new UnsupportedEsField(imtf.getName(), List.of());
+            if (field instanceof InvalidMappedRoleField role) {
+                return new UnsupportedEsField(role.getName(), List.of());
             }
             return stripNestedConflicts(field);
         }

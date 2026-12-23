@@ -127,7 +127,7 @@ public class Earliest extends AggregateFunction implements OnlySurrogateExpressi
 
     @Override
     public Expression surrogate() {
-        return new First(source(), field(), timestamp());
+        return new First(source(), field(), timestamp(), filter(), window());
     }
 
     @Override

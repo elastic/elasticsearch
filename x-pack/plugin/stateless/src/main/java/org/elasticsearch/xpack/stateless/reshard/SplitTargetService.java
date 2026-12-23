@@ -94,7 +94,7 @@ public class SplitTargetService {
     /// In this situation we want to time out eventually and allow the source shard to recover or we'll "deadlock".
     /// This setting is only configured in tests and is not registered.
     public static final Setting<TimeValue> RESOLVE_SOURCE_SHARD_TIMEOUT = Setting.positiveTimeSetting(
-        "reshard.split.target_shard_start_split_retry_timeout",
+        "reshard.split.resolve_source_shard_timeout",
         TimeValue.timeValueSeconds(60),
         Setting.Property.NodeScope
     );

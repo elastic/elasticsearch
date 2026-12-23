@@ -1,0 +1,920 @@
+Fetching distribution.
+Downloading https://services.gradle.org/distributions/gradle-9.9.4-bin.zip
+............10%.............20%.............30%.............40%.............50%.............60%.............70%.............80%............90%.............100%
+Starting a Gradle Daemon (subsequent builds will be faster)
+Parallel Configuration Cache is an incubating feature.
+Calculating task graph as no cached configuration is available for tasks: :x-pack:plugin:stateless:internalClusterTest --tests org.elasticsearch.xpack.stateless.reshard.StatelessReshardDisruptionIT.testReshardWithDisruption* --rerun
+
+> Task :build-conventions:compileJava
+Note: /home/oleksandrkolomiiets/elasticsearch/build-conventions/src/main/java/org/elasticsearch/gradle/internal/conventions/BuildToolsConventionsPlugin.java uses or overrides a deprecated API.
+Note: Recompile with -Xlint:deprecation for details.
+Note: /home/oleksandrkolomiiets/elasticsearch/build-conventions/src/main/java/org/elasticsearch/gradle/internal/conventions/LicensingPlugin.java uses unchecked or unsafe operations.
+Note: Recompile with -Xlint:unchecked for details.
+
+> Task :build-conventions:pluginDescriptors
+> Task :build-conventions:processResources
+> Task :build-conventions:classes
+> Task :build-conventions:jar
+> Task :build-tools:reaper:compileJava
+> Task :build-tools:reaper:processResources NO-SOURCE
+> Task :build-tools:reaper:classes
+> Task :build-tools:reaper:jar
+> Task :build-tools-internal:extractPluginRequests
+> Task :build-tools-internal:generatePluginAdapters
+> Task :build-tools-internal:pluginDescriptors
+> Task :build-tools-internal:processResources
+
+> Task :build-tools:compileJava
+Note: Some input files use or override a deprecated API.
+Note: Recompile with -Xlint:deprecation for details.
+Note: Some input files use unchecked or unsafe operations.
+Note: Recompile with -Xlint:unchecked for details.
+
+> Task :build-tools:compileGroovy NO-SOURCE
+> Task :build-tools:generateVersionProperties
+> Task :build-tools:pluginDescriptors
+> Task :build-tools:processResources
+> Task :build-tools:classes
+> Task :build-tools:jar
+
+> Task :build-tools-internal:compileJava
+Note: Some input files use or override a deprecated API.
+Note: Recompile with -Xlint:deprecation for details.
+Note: Some input files use unchecked or unsafe operations.
+Note: Recompile with -Xlint:unchecked for details.
+
+> Task :build-tools-internal:compileGroovy NO-SOURCE
+> Task :build-tools-internal:compileGroovyPlugins
+> Task :build-tools-internal:classes
+> Task :build-tools-internal:jar
+=======================================
+Elasticsearch Build Hamster says Hello!
+  Gradle Version        : 9.9.4
+  OS Info               : Linux 7.0.0-1011-gcp (amd64)
+  JDK Version           : 21.0.7+6-LTS (Eclipse Temurin)
+  JAVA_HOME             : /home/oleksandrkolomiiets/.gradle/jdks/eclipse_adoptium-21-amd64-linux.2
+  In FIPS 140 mode      : false
+=======================================
+> Task :libs:core:extractForeignApiJar
+> Task :libs:lucene-store:extractForeignApiJar
+> Task :libs:simdjson:extractForeignApiJar
+> Task :libs:cli-terminal:processResources NO-SOURCE
+> Task :libs:columnar:extractForeignApiJar
+> Task :libs:cli-terminal:processMain22Resources NO-SOURCE
+> Task :libs:foreign-library:extractForeignApiJar
+> Task :server:extractForeignApiJar
+> Task :libs:native:extractForeignApiJar
+> Task :libs:simdvec:extractForeignApiJar
+> Task :libs:zstd:extractForeignApiJar
+> Task :libs:cli:processResources NO-SOURCE
+> Task :libs:core:processResources NO-SOURCE
+> Task :libs:foreign-adapter:processResources NO-SOURCE
+> Task :libs:columnar:processResources
+> Task :libs:foreign-adapter:processMain22Resources NO-SOURCE
+> Task :libs:foreign-library:processResources NO-SOURCE
+> Task :libs:exponential-histogram:processResources NO-SOURCE
+> Task :libs:entitlement:asm-provider:processResources
+> Task :libs:geo:processResources NO-SOURCE
+> Task :libs:entitlement:processResources NO-SOURCE
+> Task :libs:entitlement:processMain26Resources NO-SOURCE
+> Task :libs:lucene-store:processResources NO-SOURCE
+> Task :libs:entitlement:processMain27Resources NO-SOURCE
+> Task :libs:entitlement:processMain25Resources NO-SOURCE
+> Task :libs:logging:processResources NO-SOURCE
+> Task :libs:ip-location-api:processResources NO-SOURCE
+> Task :libs:native:processResources NO-SOURCE
+> Task :libs:lz4:processResources NO-SOURCE
+> Task :libs:plugin-analysis-api:processResources NO-SOURCE
+> Task :libs:simdvec:processResources NO-SOURCE
+> Task :libs:plugin-api:processResources NO-SOURCE
+> Task :libs:simdjson:processResources NO-SOURCE
+> Task :libs:user-agent-api:processResources NO-SOURCE
+> Task :libs:tdigest:processResources NO-SOURCE
+> Task :libs:x-content:impl:processResources
+> Task :libs:foreign-library:processor:processResources
+> Task :libs:x-content:processResources NO-SOURCE
+> Task :libs:zstd:processResources NO-SOURCE
+> Task :test:framework:extractForeignApiJar
+> Task :server:generateModulesList
+> Task :server:generatePluginsList
+> Task :libs:arrow:processResources NO-SOURCE
+> Task :client:rest:processResources
+> Task :libs:dissect:processResources NO-SOURCE
+> Task :libs:exponential-histogram:processTestResources NO-SOURCE
+> Task :libs:grok:processResources
+> Task :libs:h3:processResources NO-SOURCE
+> Task :server:processTestResources
+> Task :libs:plugin-api:compileJava
+> Task :libs:logging:compileJava
+
+> Task :libs:foreign-adapter:compileJava
+Note: Some input files use preview features of Java SE 21.
+Note: Recompile with -Xlint:preview for details.
+
+> Task :libs:foreign-adapter:classes
+> Task :server:generateTransportVersionManifest
+> Task :libs:logging:classes
+> Task :libs:entitlement:bridge:compileJava
+> Task :libs:plugin-api:classes
+> Task :libs:logging:jar
+> Task :libs:ssl-config:processResources NO-SOURCE
+> Task :libs:swisshash:processResources NO-SOURCE
+> Task :libs:web-utils:processResources NO-SOURCE
+> Task :libs:plugin-api:jar
+> Task :libs:cli-terminal:compileJava
+> Task :libs:cli-terminal:classes
+> Task :test:framework:processResources
+> Task :test:test-clusters:processResources
+> Task :test:vintage-randomized-runner:processResources NO-SOURCE
+> Task :libs:dissect:compileJava
+> Task :libs:dissect:classes
+> Task :libs:dissect:jar
+> Task :x-pack:license-tools:processResources
+> Task :libs:entitlement:agent:processResources NO-SOURCE
+> Task :libs:entitlement:bridge:processResources NO-SOURCE
+> Task :libs:entitlement:bridge:classes
+
+> Task :libs:simdvec:buildNativeLibrary
+Using published vec for hash 49dbb614870d977264113b186ec8003ed4f67726c6d0b316e3a0749287cd1a63
+
+> Task :modules:lang-painless:spi:processResources NO-SOURCE
+> Task :test:fixtures:aws-fixture-utils:processResources NO-SOURCE
+> Task :test:fixtures:azure-fixture:processResources NO-SOURCE
+> Task :libs:entitlement:bridge:jar
+> Task :test:fixtures:gcs-fixture:processResources NO-SOURCE
+> Task :test:fixtures:s3-fixture:processResources NO-SOURCE
+> Task :test:fixtures:tls-utils:processResources NO-SOURCE
+> Task :x-pack:plugin:blob-cache:processTestResources
+> Task :x-pack:plugin:core:template-resources:compileJava
+> Task :x-pack:plugin:core:copyYamlTestsTask NO-SOURCE
+
+> Task :libs:simdjson:buildNativeLibrary
+Using published libsimdjson for hash 62889659f2b4457df39d443fb9389c6b850b23a4922e9e64075e35ab575d3adc
+
+> Task :libs:zstd:buildNativeLibrary
+Using published libzstd for hash 7f8792cb78bbd9fb9ae1f288abcb3061672f6f3de4dfadbe6b315d55bab1b300
+
+> Task :x-pack:plugin:encryption:spi:processResources NO-SOURCE
+> Task :x-pack:plugin:encryption:processTestResources NO-SOURCE
+> Task :x-pack:plugin:core:template-resources:processResources
+> Task :x-pack:plugin:core:template-resources:classes
+> Task :x-pack:plugin:core:template-resources:jar
+> Task :libs:h3:compileJava
+> Task :libs:h3:classes
+> Task :libs:h3:jar
+
+> Task :x-pack:plugin:esql:stringTemplates
+context [anonymous] 174:8 attribute NanosMillis isn't defined
+context [anonymous] 174:8 attribute NanosMillis isn't defined
+context [anonymous] 174:8 attribute NanosMillis isn't defined
+context [anonymous] 174:8 attribute NanosMillis isn't defined
+context [anonymous] 174:8 attribute NanosMillis isn't defined
+context [anonymous] 174:8 attribute NanosMillis isn't defined
+context [anonymous] 174:8 attribute NanosMillis isn't defined
+
+> Task :x-pack:plugin:esql:compute:ann:processResources NO-SOURCE
+> Task :x-pack:plugin:esql:compute:gen:processResources
+> Task :x-pack:plugin:esql:compute:processResources NO-SOURCE
+> Task :x-pack:plugin:esql:compute:ann:compileJava
+> Task :x-pack:plugin:esql:compute:ann:classes
+> Task :x-pack:plugin:esql:compute:ann:jar
+> Task :x-pack:plugin:searchable-snapshots:processTestResources
+> Task :libs:grok:compileJava
+> Task :libs:grok:classes
+> Task :libs:grok:jar
+> Task :x-pack:plugin:sql:sql-action:processResources NO-SOURCE
+> Task :x-pack:plugin:sql:sql-proto:processResources NO-SOURCE
+> Task :x-pack:plugin:searchable-snapshots:extractForeignApiJar
+> Task :x-pack:plugin:stateless:copyYamlTestsTask NO-SOURCE
+> Task :libs:geo:compileJava
+> Task :libs:geo:classes
+> Task :libs:geo:jar
+> Task :x-pack:plugin:stateless:processTestResources NO-SOURCE
+> Task :x-pack:plugin:stateless:copyRestApiSpecsTask
+
+> Task :libs:core:compileJava
+Note: /home/oleksandrkolomiiets/elasticsearch/libs/core/src/main/java/org/elasticsearch/core/internal/provider/EmbeddedImplClassLoader.java uses or overrides a deprecated API.
+Note: Recompile with -Xlint:deprecation for details.
+
+> Task :x-pack:plugin:stateless:processInternalClusterTestResources
+> Task :x-pack:plugin:core:processTestResources
+> Task :x-pack:plugin:stateless:extractForeignApiJar
+
+> Task :test:test-clusters:compileJava
+Note: /home/oleksandrkolomiiets/elasticsearch/test/test-clusters/src/main/java/org/elasticsearch/test/cluster/local/WaitForHttpResource.java uses or overrides a deprecated API.
+Note: Recompile with -Xlint:deprecation for details.
+
+> Task :test:vintage-randomized-runner:compileJava
+> Task :x-pack:plugin:core:copyRestApiSpecsTask
+> Task :libs:ip-location-api:compileJava
+> Task :libs:core:classes
+> Task :libs:ip-location-api:classes
+> Task :libs:arrow:compileJava
+> Task :libs:arrow:classes
+> Task :x-pack:plugin:blob-cache:extractForeignApiJar
+> Task :libs:arrow:jar
+> Task :test:test-clusters:classes
+> Task :libs:ip-location-api:jar
+> Task :test:vintage-randomized-runner:classes
+> Task :libs:core:jar
+> Task :test:vintage-randomized-runner:jar
+> Task :libs:cli:compileJava
+> Task :libs:cli:classes
+> Task :test:test-clusters:jar
+> Task :libs:cli:jar
+> Task :client:rest:compileJava
+> Task :client:rest:classes
+> Task :libs:user-agent-api:compileJava
+> Task :libs:user-agent-api:classes
+> Task :libs:foreign-library:compileJava
+> Task :libs:foreign-library:classes
+> Task :libs:lz4:compileJava
+> Task :libs:lz4:classes
+> Task :client:rest:jar
+
+> Task :libs:web-utils:compileJava
+Note: /home/oleksandrkolomiiets/elasticsearch/libs/web-utils/src/main/java/org/elasticsearch/web/UriParts.java uses or overrides a deprecated API.
+Note: Recompile with -Xlint:deprecation for details.
+
+> Task :libs:web-utils:classes
+> Task :libs:user-agent-api:jar
+> Task :libs:foreign-library:jar
+> Task :libs:lz4:jar
+> Task :libs:web-utils:jar
+> Task :libs:zstd:compileJava
+
+> Task :x-pack:plugin:sql:sql-proto:compileJava
+Note: Some input files use or override a deprecated API.
+Note: Recompile with -Xlint:deprecation for details.
+
+> Task :x-pack:plugin:sql:sql-proto:classes
+
+> Task :libs:native:compileJava
+Note: Some input files use preview features of Java SE 21.
+Note: Recompile with -Xlint:preview for details.
+
+> Task :x-pack:plugin:sql:sql-proto:jar
+> Task :libs:cli-terminal:compileMain22Java
+> Task :libs:cli-terminal:main22Classes
+> Task :libs:cli-terminal:jar
+> Task :libs:foreign-adapter:compileMain22Java
+> Task :libs:foreign-adapter:main22Classes
+> Task :libs:simdjson:compileJava
+> Task :libs:foreign-adapter:jar
+> Task :libs:x-content:compileJava
+
+> Task :x-pack:plugin:esql:compute:stringTemplates
+context [anonymous] 47:4 attribute partitioned isn't defined
+context [anonymous] 58:4 attribute partitioned isn't defined
+context [anonymous] 641:4 attribute partitioned isn't defined
+context [anonymous] 661:4 attribute partitioned isn't defined
+context [anonymous] 47:4 attribute partitioned isn't defined
+context [anonymous] 58:4 attribute partitioned isn't defined
+context [anonymous] 641:4 attribute partitioned isn't defined
+context [anonymous] 661:4 attribute partitioned isn't defined
+
+> Task :x-pack:plugin:esql:compute:gen:compileJava
+> Task :x-pack:plugin:esql:compute:gen:classes
+> Task :x-pack:plugin:esql:compute:gen:jar
+> Task :libs:plugin-analysis-api:compileJava
+> Task :libs:lucene-store:compileJava
+> Task :libs:lucene-store:classes
+> Task :libs:plugin-analysis-api:classes
+> Task :libs:lucene-store:jar
+> Task :libs:plugin-analysis-api:jar
+> Task :libs:tdigest:compileJava
+> Task :libs:tdigest:classes
+> Task :libs:exponential-histogram:compileJava
+> Task :libs:exponential-histogram:classes
+
+> Task :libs:x-content:impl:compileJava
+Note: Some input files use or override a deprecated API.
+Note: Recompile with -Xlint:deprecation for details.
+
+> Task :libs:x-content:impl:classes
+> Task :libs:tdigest:jar
+> Task :libs:exponential-histogram:jar
+> Task :libs:x-content:impl:jar
+> Task :libs:x-content:generateImplProviderManifest
+> Task :libs:x-content:generateImplProviderImpl
+> Task :libs:x-content:classes
+> Task :libs:x-content:jar
+
+> Task :libs:simdvec:compileJava
+Note: Some input files use or override a deprecated API.
+Note: Recompile with -Xlint:deprecation for details.
+
+> Task :libs:entitlement:compileJava
+Note: Some input files use or override a deprecated API.
+Note: Recompile with -Xlint:deprecation for details.
+Note: /home/oleksandrkolomiiets/elasticsearch/libs/entitlement/src/main/java/org/elasticsearch/entitlement/config/ThreadInstrumentation.java uses or overrides a deprecated API that is marked for removal.
+Note: Recompile with -Xlint:removal for details.
+Note: Some input files use preview features of Java SE 21.
+Note: Recompile with -Xlint:preview for details.
+
+> Task :libs:entitlement:agent:compileJava
+> Task :libs:entitlement:agent:classes
+> Task :libs:entitlement:agent:jar
+> Task :libs:entitlement:asm-provider:compileJava
+> Task :libs:entitlement:asm-provider:classes
+> Task :libs:entitlement:asm-provider:jar
+> Task :libs:entitlement:generateAsm-providerProviderManifest
+> Task :libs:entitlement:generateAsm-providerProviderImpl
+> Task :libs:entitlement:classes
+> Task :libs:ssl-config:compileJava
+> Task :libs:ssl-config:classes
+> Task :libs:ssl-config:jar
+> Task :libs:columnar:compileJava
+> Task :libs:columnar:classes
+> Task :libs:columnar:jar
+> Task :libs:foreign-library:processor:compileJava
+> Task :libs:foreign-library:processor:classes
+> Task :libs:foreign-library:processor:jar
+
+> Task :libs:entitlement:compileMain25Java
+Note: /home/oleksandrkolomiiets/elasticsearch/libs/entitlement/src/main25/java/org/elasticsearch/entitlement/config/StructuredTaskScopeInstrumentation.java uses preview features of Java SE 25.
+Note: Recompile with -Xlint:preview for details.
+
+> Task :libs:entitlement:main25Classes
+> Task :libs:native:processForeignAnnotations
+> Task :libs:native:classes
+> Task :libs:native:augmentForeignModuleInfo
+> Task :libs:native:jar
+> Task :libs:zstd:processForeignAnnotations
+> Task :libs:zstd:classes
+> Task :libs:zstd:augmentForeignModuleInfo
+> Task :libs:zstd:jar
+> Task :libs:simdjson:processForeignAnnotations
+> Task :libs:simdjson:classes
+> Task :libs:simdjson:augmentForeignModuleInfo
+> Task :libs:simdjson:jar
+
+> Task :libs:entitlement:compileMain26Java
+Note: /home/oleksandrkolomiiets/elasticsearch/libs/entitlement/src/main26/java/org/elasticsearch/entitlement/config/StructuredTaskScopeInstrumentation.java uses preview features of Java SE 26.
+Note: Recompile with -Xlint:preview for details.
+
+> Task :libs:entitlement:main26Classes
+> Task :libs:simdvec:processForeignAnnotations
+> Task :libs:simdvec:classes
+> Task :libs:simdvec:augmentForeignModuleInfo
+> Task :libs:simdvec:jar
+
+> Task :libs:entitlement:compileMain27Java
+Note: /home/oleksandrkolomiiets/elasticsearch/libs/entitlement/src/main27/java/org/elasticsearch/entitlement/config/StructuredTaskScopeInstrumentation.java uses preview features of Java SE 27.
+Note: Recompile with -Xlint:preview for details.
+
+> Task :libs:entitlement:main27Classes
+> Task :libs:entitlement:jar
+
+> Task :server:compileJava
+Note: PluginProcessor: writing plugin descriptor for 13 Log4j Plugins to `META-INF/org/apache/logging/log4j/core/config/plugins/Log4j2Plugins.dat`.
+Note: Some input files use or override a deprecated API.
+Note: Recompile with -Xlint:deprecation for details.
+Note: Some input files use or override a deprecated API that is marked for removal.
+Note: Recompile with -Xlint:removal for details.
+
+> Task :server:generateTestBuildInfo
+> Task :server:processResources
+> Task :server:classes
+> Task :server:jar
+
+> Task :modules:lang-mustache:compileJava
+Note: /home/oleksandrkolomiiets/elasticsearch/modules/lang-mustache/src/main/java/org/elasticsearch/script/mustache/MustacheScriptEngine.java uses or overrides a deprecated API.
+Note: Recompile with -Xlint:deprecation for details.
+
+> Task :distribution:tools:cli-launcher:compileJava
+
+> Task :modules:bitmap:compileJava
+Note: /home/oleksandrkolomiiets/elasticsearch/modules/bitmap/src/main/java/org/elasticsearch/index/query/bitmapterms/BitmapTermsQueryBuilder.java uses or overrides a deprecated API.
+Note: Recompile with -Xlint:deprecation for details.
+
+> Task :modules:health-shards-availability:compileJava
+> Task :modules:health-shards-availability:generateTestBuildInfo
+> Task :modules:lang-painless:spi:compileJava
+
+> Task :modules:rank-eval:compileJava
+Note: /home/oleksandrkolomiiets/elasticsearch/modules/rank-eval/src/main/java/org/elasticsearch/index/rankeval/TransportRankEvalAction.java uses or overrides a deprecated API.
+Note: Recompile with -Xlint:deprecation for details.
+
+> Task :modules:parent-join:compileJava
+Note: /home/oleksandrkolomiiets/elasticsearch/modules/parent-join/src/main/java/org/elasticsearch/join/ParentJoinPlugin.java uses or overrides a deprecated API.
+Note: Recompile with -Xlint:deprecation for details.
+
+> Task :libs:swisshash:compileJava
+> Task :libs:swisshash:classes
+> Task :modules:lang-mustache:generateTestBuildInfo
+
+> Task :modules:transport-netty4:compileJava
+Note: Some input files use or override a deprecated API.
+Note: Recompile with -Xlint:deprecation for details.
+
+> Task :modules:mapper-extras:compileJava
+> Task :libs:swisshash:jar
+> Task :modules:mapper-extras:generateTestBuildInfo
+> Task :modules:parent-join:generateTestBuildInfo
+
+> Task :modules:reindex:compileJava
+Note: Some input files use or override a deprecated API.
+Note: Recompile with -Xlint:deprecation for details.
+
+> Task :modules:lang-mustache:pluginProperties
+> Task :modules:rank-eval:generateTestBuildInfo
+> Task :modules:parent-join:pluginProperties
+> Task :modules:lang-mustache:processResources
+> Task :modules:lang-mustache:classes
+> Task :modules:parent-join:processResources
+> Task :modules:parent-join:classes
+> Task :modules:mapper-extras:pluginProperties
+> Task :modules:health-shards-availability:pluginProperties
+> Task :modules:mapper-extras:processResources
+> Task :modules:mapper-extras:classes
+
+> Task :modules:repository-gcs:compileJava
+Note: Some input files use or override a deprecated API.
+Note: Recompile with -Xlint:deprecation for details.
+
+> Task :modules:parent-join:jar
+> Task :modules:health-shards-availability:processResources
+> Task :modules:lang-mustache:jar
+> Task :modules:health-shards-availability:classes
+> Task :modules:mapper-extras:jar
+> Task :modules:health-shards-availability:jar
+> Task :modules:lang-painless:spi:classes
+> Task :modules:lang-painless:spi:jar
+
+> Task :modules:data-streams:compileJava
+Note: Some input files use or override a deprecated API.
+Note: Recompile with -Xlint:deprecation for details.
+
+> Task :modules:reindex:generateTestBuildInfo
+
+> Task :modules:repository-s3:compileJava
+Note: Some input files use or override a deprecated API.
+Note: Recompile with -Xlint:deprecation for details.
+
+> Task :modules:rank-eval:pluginProperties
+> Task :modules:data-streams:generateTestBuildInfo
+> Task :modules:reindex:pluginProperties
+> Task :modules:rank-eval:processResources
+> Task :modules:rank-eval:classes
+> Task :x-pack:plugin:blob-cache:compileJava
+> Task :modules:reindex:processResources
+> Task :modules:reindex:classes
+> Task :x-pack:plugin:blob-cache:generateTestBuildInfo
+> Task :modules:data-streams:pluginProperties
+> Task :modules:rank-eval:jar
+> Task :modules:rest-root:compileJava
+> Task :modules:data-streams:processResources
+> Task :modules:data-streams:classes
+> Task :modules:reindex:jar
+> Task :modules:rest-root:generateTestBuildInfo
+> Task :modules:bitmap:generateTestBuildInfo
+> Task :x-pack:plugin:blob-cache:pluginProperties
+> Task :x-pack:plugin:blob-cache:processResources
+> Task :x-pack:plugin:blob-cache:classes
+> Task :modules:data-streams:jar
+> Task :modules:bitmap:pluginProperties
+> Task :x-pack:plugin:blob-cache:jar
+> Task :modules:bitmap:processResources
+> Task :modules:bitmap:classes
+
+> Task :modules:aggregations:compileJava
+Note: Some input files use or override a deprecated API.
+Note: Recompile with -Xlint:deprecation for details.
+
+> Task :modules:rest-root:pluginProperties
+> Task :modules:aggregations:generateTestBuildInfo
+> Task :x-pack:plugin:encryption:spi:compileJava
+> Task :x-pack:plugin:encryption:spi:classes
+> Task :modules:aggregations:pluginProperties
+> Task :modules:bitmap:jar
+> Task :modules:rest-root:processResources
+> Task :modules:aggregations:processResources
+> Task :modules:aggregations:classes
+> Task :modules:rest-root:classes
+> Task :x-pack:plugin:encryption:spi:jar
+> Task :modules:reindex-management:compileJava
+> Task :modules:rest-root:jar
+> Task :modules:reindex-management:generateTestBuildInfo
+> Task :modules:aggregations:jar
+> Task :modules:reindex-management:pluginProperties
+> Task :modules:reindex-management:processResources
+> Task :modules:reindex-management:classes
+> Task :modules:reindex-management:jar
+
+> Task :modules:analysis-common:compileJava
+Note: Some input files use or override a deprecated API.
+Note: Recompile with -Xlint:deprecation for details.
+
+> Task :modules:analysis-common:generateTestBuildInfo
+> Task :modules:transport-netty4:pluginProperties
+> Task :modules:analysis-common:pluginProperties
+> Task :modules:analysis-common:processResources
+> Task :modules:analysis-common:classes
+> Task :modules:repository-gcs:pluginProperties
+> Task :modules:transport-netty4:generateTestBuildInfo
+> Task :modules:transport-netty4:processResources
+> Task :modules:transport-netty4:classes
+> Task :modules:analysis-common:jar
+> Task :modules:transport-netty4:jar
+> Task :modules:repository-gcs:generateTestBuildInfo
+> Task :modules:repository-gcs:processResources
+> Task :modules:repository-gcs:classes
+> Task :modules:repository-gcs:jar
+> Task :modules:repository-s3:pluginProperties
+> Task :modules:repository-s3:generateTestBuildInfo
+> Task :modules:repository-s3:processResources
+> Task :modules:repository-s3:classes
+> Task :modules:repository-s3:jar
+
+> Task :modules:lang-painless:compileJava
+Note: Some input files use or override a deprecated API.
+Note: Recompile with -Xlint:deprecation for details.
+
+> Task :modules:lang-painless:generateTestBuildInfo
+> Task :modules:lang-painless:pluginProperties
+> Task :modules:lang-painless:processResources
+> Task :modules:lang-painless:classes
+> Task :modules:lang-painless:jar
+
+> Task :modules:repository-azure:compileJava
+Note: /home/oleksandrkolomiiets/elasticsearch/modules/repository-azure/src/main/java/org/elasticsearch/repositories/azure/AzureBlobStore.java uses or overrides a deprecated API.
+Note: Recompile with -Xlint:deprecation for details.
+
+> Task :modules:repository-azure:pluginProperties
+> Task :modules:repository-azure:generateTestBuildInfo
+> Task :modules:repository-azure:processResources
+> Task :modules:repository-azure:classes
+> Task :modules:repository-azure:jar
+
+> Task :test:framework:compileJava
+Note: PluginProcessor: writing plugin descriptor for 1 Log4j Plugins to `META-INF/org/apache/logging/log4j/core/config/plugins/Log4j2Plugins.dat`.
+Note: Some input files use or override a deprecated API.
+Note: Recompile with -Xlint:deprecation for details.
+Note: Some input files use or override a deprecated API that is marked for removal.
+Note: Recompile with -Xlint:removal for details.
+
+> Task :test:framework:classes
+
+> Task :x-pack:plugin:core:compileJava
+Note: Some input files use or override a deprecated API.
+Note: Recompile with -Xlint:deprecation for details.
+Note: Some input files use or override a deprecated API that is marked for removal.
+Note: Recompile with -Xlint:removal for details.
+
+> Task :test:framework:jar
+> Task :test:fixtures:aws-fixture-utils:compileJava
+> Task :test:fixtures:aws-fixture-utils:classes
+> Task :test:fixtures:aws-fixture-utils:jar
+> Task :test:fixtures:gcs-fixture:compileJava
+> Task :test:fixtures:gcs-fixture:classes
+> Task :test:fixtures:gcs-fixture:jar
+> Task :x-pack:plugin:core:pluginProperties
+> Task :x-pack:plugin:core:generateTestBuildInfo
+> Task :x-pack:plugin:core:processResources
+> Task :x-pack:plugin:core:classes
+> Task :libs:exponential-histogram:compileTestJava
+> Task :x-pack:plugin:blob-cache:compileTestJava
+> Task :libs:exponential-histogram:testClasses
+> Task :libs:exponential-histogram:testJar
+> Task :x-pack:plugin:blob-cache:testClasses
+> Task :x-pack:plugin:blob-cache:testJar
+> Task :x-pack:plugin:async:compileJava
+> Task :x-pack:plugin:core:jar
+> Task :x-pack:plugin:async:generateTestBuildInfo
+> Task :x-pack:license-tools:compileJava
+> Task :x-pack:license-tools:classes
+
+> Task :x-pack:plugin:secure-settings:compileJava
+Note: Some input files use or override a deprecated API.
+Note: Recompile with -Xlint:deprecation for details.
+
+> Task :x-pack:license-tools:jar
+> Task :x-pack:plugin:secure-settings:generateTestBuildInfo
+> Task :x-pack:plugin:async:pluginProperties
+> Task :x-pack:plugin:async:processResources
+> Task :x-pack:plugin:async:classes
+> Task :x-pack:plugin:secure-settings:pluginProperties
+> Task :x-pack:plugin:ml-package-loader:compileJava
+
+> Task :x-pack:plugin:async-search:compileJava
+Note: Some input files use or override a deprecated API.
+Note: Recompile with -Xlint:deprecation for details.
+
+> Task :x-pack:plugin:async-search:generateTestBuildInfo
+> Task :x-pack:plugin:async-search:pluginProperties
+> Task :x-pack:plugin:async-search:processResources
+> Task :x-pack:plugin:async-search:classes
+> Task :x-pack:plugin:encryption:compileJava
+> Task :x-pack:plugin:async-search:jar
+> Task :x-pack:plugin:encryption:generateTestBuildInfo
+> Task :x-pack:plugin:encryption:pluginProperties
+> Task :x-pack:plugin:encryption:processResources
+> Task :x-pack:plugin:encryption:classes
+> Task :x-pack:plugin:encryption:jar
+
+> Task :x-pack:plugin:mapper-version:compileJava
+Note: /home/oleksandrkolomiiets/elasticsearch/x-pack/plugin/mapper-version/src/main/java/org/elasticsearch/xpack/versionfield/VersionEncoder.java uses or overrides a deprecated API.
+Note: Recompile with -Xlint:deprecation for details.
+
+> Task :x-pack:plugin:secure-settings:processResources
+> Task :x-pack:plugin:secure-settings:classes
+> Task :x-pack:plugin:secure-settings:jar
+
+> Task :x-pack:plugin:shutdown:compileJava
+Note: /home/oleksandrkolomiiets/elasticsearch/x-pack/plugin/shutdown/src/main/java/org/elasticsearch/xpack/shutdown/TransportGetShutdownStatusAction.java uses or overrides a deprecated API that is marked for removal.
+Note: Recompile with -Xlint:removal for details.
+
+> Task :x-pack:plugin:shutdown:generateTestBuildInfo
+> Task :x-pack:plugin:shutdown:pluginProperties
+> Task :x-pack:plugin:shutdown:processResources
+> Task :x-pack:plugin:shutdown:classes
+> Task :x-pack:plugin:shutdown:jar
+
+> Task :x-pack:plugin:autoscaling:compileJava
+Note: Some input files use or override a deprecated API.
+Note: Recompile with -Xlint:deprecation for details.
+Note: Some input files use or override a deprecated API that is marked for removal.
+Note: Recompile with -Xlint:removal for details.
+
+> Task :x-pack:plugin:searchable-snapshots:compileJava
+Note: Some input files use or override a deprecated API that is marked for removal.
+Note: Recompile with -Xlint:removal for details.
+
+> Task :x-pack:plugin:searchable-snapshots:generateTestBuildInfo
+> Task :x-pack:plugin:searchable-snapshots:pluginProperties
+> Task :x-pack:plugin:searchable-snapshots:processResources
+> Task :x-pack:plugin:searchable-snapshots:classes
+
+> Task :x-pack:plugin:mapper-aggregate-metric:compileJava
+Note: /home/oleksandrkolomiiets/elasticsearch/x-pack/plugin/mapper-aggregate-metric/src/main/java/org/elasticsearch/xpack/aggregatemetric/aggregations/support/AggregateMetricsValuesSourceType.java uses or overrides a deprecated API.
+Note: Recompile with -Xlint:deprecation for details.
+
+> Task :x-pack:plugin:searchable-snapshots:jar
+> Task :test:fixtures:tls-utils:compileJava
+> Task :test:fixtures:tls-utils:classes
+
+> Task :x-pack:plugin:analytics:compileJava
+Note: Some input files use or override a deprecated API.
+Note: Recompile with -Xlint:deprecation for details.
+
+> Task :x-pack:plugin:esql-core:compileJava
+> Task :x-pack:plugin:esql-core:pluginProperties
+> Task :x-pack:plugin:esql-core:generateTestBuildInfo
+> Task :x-pack:plugin:esql-core:processResources
+> Task :x-pack:plugin:esql-core:classes
+> Task :x-pack:plugin:esql-core:jar
+> Task :test:fixtures:tls-utils:jar
+> Task :test:fixtures:azure-fixture:compileJava
+> Task :test:fixtures:azure-fixture:classes
+> Task :test:fixtures:s3-fixture:compileJava
+> Task :test:fixtures:s3-fixture:classes
+> Task :test:fixtures:azure-fixture:jar
+> Task :test:fixtures:s3-fixture:jar
+
+> Task :x-pack:plugin:transform:compileJava
+Note: /home/oleksandrkolomiiets/elasticsearch/x-pack/plugin/transform/src/main/java/org/elasticsearch/xpack/transform/persistence/IndexBasedTransformConfigManager.java uses or overrides a deprecated API.
+Note: Recompile with -Xlint:deprecation for details.
+Note: Some input files use or override a deprecated API that is marked for removal.
+Note: Recompile with -Xlint:removal for details.
+
+> Task :x-pack:plugin:transform:generateTestBuildInfo
+> Task :x-pack:plugin:transform:pluginProperties
+> Task :x-pack:plugin:transform:processResources
+> Task :x-pack:plugin:transform:classes
+> Task :x-pack:plugin:transform:jar
+
+> Task :x-pack:plugin:searchable-snapshots:compileTestJava
+Note: /home/oleksandrkolomiiets/elasticsearch/x-pack/plugin/searchable-snapshots/src/test/java/org/elasticsearch/xpack/searchablesnapshots/cache/blob/BlobStoreCacheServiceTests.java uses or overrides a deprecated API.
+Note: Recompile with -Xlint:deprecation for details.
+Note: Some input files use or override a deprecated API that is marked for removal.
+Note: Recompile with -Xlint:removal for details.
+
+> Task :x-pack:plugin:searchable-snapshots:testClasses
+> Task :x-pack:plugin:searchable-snapshots:testJar
+
+> Task :x-pack:plugin:ql:compileJava
+Note: /home/oleksandrkolomiiets/elasticsearch/x-pack/plugin/ql/src/main/java/org/elasticsearch/xpack/ql/expression/predicate/regex/RLikePattern.java uses or overrides a deprecated API.
+Note: Recompile with -Xlint:deprecation for details.
+
+> Task :x-pack:plugin:kql:compileJava
+> Task :x-pack:plugin:async:jar
+> Task :x-pack:plugin:ql:generateTestBuildInfo
+> Task :x-pack:plugin:ql:pluginProperties
+> Task :x-pack:plugin:ql:processResources
+> Task :x-pack:plugin:ql:classes
+> Task :x-pack:plugin:kql:generateTestBuildInfo
+> Task :x-pack:plugin:kql:pluginProperties
+> Task :x-pack:plugin:kql:processResources
+> Task :x-pack:plugin:kql:classes
+> Task :x-pack:plugin:kql:jar
+> Task :x-pack:plugin:ql:jar
+> Task :x-pack:plugin:sql:sql-action:compileJava
+> Task :x-pack:plugin:sql:sql-action:classes
+> Task :x-pack:plugin:sql:sql-action:jar
+
+> Task :x-pack:plugin:downsample:compileJava
+Note: /home/oleksandrkolomiiets/elasticsearch/x-pack/plugin/downsample/src/main/java/org/elasticsearch/xpack/downsample/TransportDownsampleAction.java uses or overrides a deprecated API that is marked for removal.
+Note: Recompile with -Xlint:removal for details.
+
+> Task :x-pack:plugin:stateless:compileJava
+Note: Some input files use or override a deprecated API.
+Note: Recompile with -Xlint:deprecation for details.
+Note: Some input files use or override a deprecated API that is marked for removal.
+Note: Recompile with -Xlint:removal for details.
+
+> Task :x-pack:plugin:eql:compileJava
+Note: Some input files use or override a deprecated API.
+Note: Recompile with -Xlint:deprecation for details.
+
+> Task :x-pack:plugin:eql:generateTestBuildInfo
+> Task :x-pack:plugin:eql:pluginProperties
+> Task :x-pack:plugin:eql:processResources
+> Task :x-pack:plugin:eql:classes
+> Task :x-pack:plugin:eql:jar
+> Task :x-pack:plugin:stateless:generateTestBuildInfo
+> Task :x-pack:plugin:stateless:pluginProperties
+> Task :x-pack:plugin:stateless:processResources
+> Task :x-pack:plugin:stateless:classes
+
+> Task :x-pack:plugin:sql:compileJava
+Note: Some input files use or override a deprecated API.
+Note: Recompile with -Xlint:deprecation for details.
+
+> Task :x-pack:plugin:sql:generateTestBuildInfo
+> Task :x-pack:plugin:sql:pluginProperties
+> Task :x-pack:plugin:sql:processResources
+> Task :x-pack:plugin:sql:classes
+> Task :x-pack:plugin:sql:jar
+
+> Task :x-pack:plugin:ml:compileJava
+Note: Some input files use or override a deprecated API.
+Note: Recompile with -Xlint:deprecation for details.
+Note: Some input files use or override a deprecated API that is marked for removal.
+Note: Recompile with -Xlint:removal for details.
+
+> Task :x-pack:plugin:esql:compute:compileJava
+Note: Some input files use or override a deprecated API.
+Note: Recompile with -Xlint:deprecation for details.
+Note: Some input files use preview features of Java SE 21.
+Note: Recompile with -Xlint:preview for details.
+
+> Task :x-pack:plugin:esql:compute:classes
+> Task :x-pack:plugin:esql:compute:jar
+> Task :server:compileTestJava
+
+> Task :x-pack:plugin:esql:compileJava
+Note: Some input files use or override a deprecated API.
+Note: Recompile with -Xlint:deprecation for details.
+Note: Some input files use or override a deprecated API that is marked for removal.
+Note: Recompile with -Xlint:removal for details.
+
+> Task :x-pack:plugin:esql:pluginProperties
+> Task :x-pack:plugin:esql:generateTestBuildInfo
+> Task :x-pack:plugin:esql:processResources
+> Task :x-pack:plugin:esql:classes
+> Task :x-pack:plugin:esql:jar
+
+> Task :server:compileTestJava
+Note: Some input files use or override a deprecated API.
+Note: Recompile with -Xlint:deprecation for details.
+Note: Some input files use or override a deprecated API that is marked for removal.
+Note: Recompile with -Xlint:removal for details.
+
+> Task :server:testClasses
+> Task :server:testJar
+
+> Task :x-pack:plugin:stateless:compileTestJava
+Note: Some input files use or override a deprecated API.
+Note: Recompile with -Xlint:deprecation for details.
+Note: Some input files use or override a deprecated API that is marked for removal.
+Note: Recompile with -Xlint:removal for details.
+
+> Task :x-pack:plugin:stateless:testClasses
+
+> Task :x-pack:plugin:core:compileTestJava
+Note: Some input files use or override a deprecated API.
+Note: Recompile with -Xlint:deprecation for details.
+Note: Some input files use or override a deprecated API that is marked for removal.
+Note: Recompile with -Xlint:removal for details.
+
+> Task :x-pack:plugin:core:testClasses
+> Task :x-pack:plugin:core:testJar
+> Task :x-pack:plugin:encryption:compileTestJava
+> Task :x-pack:plugin:encryption:testClasses
+> Task :x-pack:plugin:encryption:testJar
+
+> Task :x-pack:plugin:stateless:compileInternalClusterTestJava
+Note: Some input files use or override a deprecated API.
+Note: Recompile with -Xlint:deprecation for details.
+Note: Some input files use or override a deprecated API that is marked for removal.
+Note: Recompile with -Xlint:removal for details.
+
+> Task :x-pack:plugin:stateless:internalClusterTestClasses
+
+> Task :x-pack:plugin:stateless:internalClusterTest
+WARNING: module-info.class ignored in patch: /home/oleksandrkolomiiets/elasticsearch/libs/entitlement/bridge/build/distributions/elasticsearch-entitlement-bridge-9.7.0-SNAPSHOT.jar
+WARNING: Using incubator modules: jdk.incubator.vector
+
+REPRODUCE WITH: ./gradlew ":x-pack:plugin:stateless:internalClusterTest" --tests "org.elasticsearch.xpack.stateless.reshard.StatelessReshardDisruptionIT.testReshardWithDisruption" -Dtests.seed=40BE8226D7BC10E3:561E0B41471E420B -Dtests.locale=ar-TN -Dtests.timezone=America/Miquelon -Druntime.java=27
+
+StatelessReshardDisruptionIT > testReshardWithDisruption FAILED
+    java.lang.IllegalArgumentException: Cannot register setting [reshard.split.target_shard_start_split_retry_timeout] twice
+        at __randomizedtesting.SeedInfo.seed([40BE8226D7BC10E3:561E0B41471E420B]:0)
+        at org.elasticsearch.common.settings.SettingsModule.registerSetting(SettingsModule.java:167)
+        at org.elasticsearch.common.settings.SettingsModule.<init>(SettingsModule.java:78)
+        at org.elasticsearch.common.settings.SettingsModule.<init>(SettingsModule.java:53)
+        at org.elasticsearch.node.NodeConstruction.validateSettings(NodeConstruction.java:604)
+        at org.elasticsearch.node.NodeConstruction.prepareConstruction(NodeConstruction.java:358)
+        at org.elasticsearch.node.MockNode.<init>(MockNode.java:346)
+        at org.elasticsearch.node.MockNode.<init>(MockNode.java:337)
+        at org.elasticsearch.test.InternalTestCluster.newMockNode(InternalTestCluster.java:1026)
+        at org.elasticsearch.test.InternalTestCluster.buildNode(InternalTestCluster.java:841)
+        at org.elasticsearch.test.InternalTestCluster.startNodes(InternalTestCluster.java:2391)
+        at org.elasticsearch.test.InternalTestCluster.startNode(InternalTestCluster.java:2331)
+        at org.elasticsearch.test.InternalTestCluster.startMasterOnlyNode(InternalTestCluster.java:2432)
+        at org.elasticsearch.xpack.stateless.AbstractStatelessPluginIntegTestCase.startMasterOnlyNode(AbstractStatelessPluginIntegTestCase.java:698)
+        at org.elasticsearch.xpack.stateless.AbstractStatelessPluginIntegTestCase.startMasterOnlyNode(AbstractStatelessPluginIntegTestCase.java:694)
+        at org.elasticsearch.xpack.stateless.reshard.StatelessReshardDisruptionIT.testReshardWithDisruption(StatelessReshardDisruptionIT.java:35)
+
+
+Suite: Test class org.elasticsearch.xpack.stateless.reshard.StatelessReshardDisruptionIT
+  1> [2026-12-23T17:49:46,438][INFO ][o.e.n.NativeAccess       ][[SUITE-StatelessReshardDisruptionIT-seed#[40BE8226D7BC10E3]]] Using native methods for [Linux]
+  2> WARNING: module-info.class ignored in patch: /home/oleksandrkolomiiets/elasticsearch/libs/entitlement/bridge/build/distributions/elasticsearch-entitlement-bridge-9.7.0-SNAPSHOT.jar
+  2> WARNING: A Java agent has been loaded dynamically (/home/oleksandrkolomiiets/elasticsearch/libs/entitlement/agent/build/distributions/elasticsearch-entitlement-agent-9.7.0-SNAPSHOT.jar)
+  2> WARNING: If a serviceability tool is in use, please run with -XX:+EnableDynamicAgentLoading to hide this warning
+  2> WARNING: If a serviceability tool is not in use, please run with -Djdk.instrument.traceUsage for more information
+  2> WARNING: Dynamic loading of agents will be disallowed by default in a future release
+  1> [2026-12-23T17:49:47,639][INFO ][o.e.e.b.EntitlementBootstrap][[SUITE-StatelessReshardDisruptionIT-seed#[40BE8226D7BC10E3]]] Entitlement agent attached in [420ms] (attach=[121ms], loadAgent+detach=[299ms])
+  1> [2026-12-23T17:49:48,029][INFO ][o.e.c.u.FeatureFlag      ][[SUITE-StatelessReshardDisruptionIT-seed#[40BE8226D7BC10E3]]] The current build is a snapshot, feature flag [batch_indexing] is enabled
+  1> [2026-12-23T17:49:48,030][INFO ][o.e.c.u.FeatureFlag      ][[SUITE-StatelessReshardDisruptionIT-seed#[40BE8226D7BC10E3]]] The current build is a snapshot, feature flag [tsdb_batch_indexing] is enabled
+  1> [2026-12-23T17:49:48,031][INFO ][o.e.c.u.FeatureFlag      ][[SUITE-StatelessReshardDisruptionIT-seed#[40BE8226D7BC10E3]]] The current build is a snapshot, feature flag [binary_numeric_doc_values] is enabled
+  1> [2026-12-23T17:49:48,081][INFO ][o.e.c.u.FeatureFlag      ][[SUITE-StatelessReshardDisruptionIT-seed#[40BE8226D7BC10E3]]] The current build is a snapshot, feature flag [ignored_source_fields_per_entry] is enabled
+  1> [2026-12-23T17:49:48,090][INFO ][o.e.c.u.FeatureFlag      ][[SUITE-StatelessReshardDisruptionIT-seed#[40BE8226D7BC10E3]]] The current build is a snapshot, feature flag [flattened_unmapped_fields] is enabled
+  2> Dec 23, 2026 5:49:48 PM org.apache.lucene.internal.vectorization.PanamaVectorizationProvider <init>
+  2> INFO: Java vector incubator API enabled; uses preferredBitSize=512; FMA enabled
+  1> [2026-12-23T17:49:48,385][INFO ][o.e.c.u.FeatureFlag      ][suite] The current build is a snapshot, feature flag [columnar_membership_filter] is enabled
+  1> [2026-12-23T17:49:48,416][INFO ][o.e.s.VecCaps            ][suite] vec_caps=1
+  1> [2026-12-23T17:49:48,449][INFO ][o.e.s.SimdVecLibrary     ][suite] Using native vector library; to disable start with -Dorg.elasticsearch.nativeaccess.enableVectorLibrary=false
+  1> [2026-12-23T17:49:48,450][INFO ][o.e.s.ESVectorizationProvider][suite] Java vector incubator API enabled; uses preferredBitSize=512
+  1> [2026-12-23T17:49:48,469][INFO ][o.e.x.s.r.StatelessReshardDisruptionIT][testReshardWithDisruption] [seed=[40BE8226D7BC10E3:561E0B41471E420B]] before test
+  1> [2026-12-23T17:49:48,470][INFO ][o.e.x.s.r.StatelessReshardDisruptionIT][testReshardWithDisruption] [StatelessReshardDisruptionIT#testReshardWithDisruption {seed=[40BE8226D7BC10E3:561E0B41471E420B]}]: setting up test
+  1> [2026-12-23T17:49:48,500][INFO ][o.e.t.InternalTestCluster][testReshardWithDisruption] Setup InternalTestCluster [TEST-TEST_WORKER_VM=[10]-CLUSTER_SEED=[125319702687905822]-HASH=[5ACD4B8D6C]-cluster] with seed [1BD399B0A11F81E] using [0] dedicated masters, [0] (data) nodes and [0] coord only nodes (master nodes are [auto-managed])
+  1> [2026-12-23T17:49:48,526][INFO ][o.e.x.s.r.StatelessReshardDisruptionIT][testReshardWithDisruption] [StatelessReshardDisruptionIT#testReshardWithDisruption {seed=[40BE8226D7BC10E3:561E0B41471E420B]}]: all set up test
+  1> [2026-12-23T17:49:48,544][INFO ][o.e.c.u.FeatureFlag      ][testReshardWithDisruption] The current build is a snapshot, feature flag [merge_blobs] is enabled
+  1> [2026-12-23T17:49:48,633][WARN ][o.e.d.n.Node             ][testReshardWithDisruption] data_stream.dataset="elasticsearch.deprecation" data_stream.namespace="default" data_stream.type="logs" elasticsearch.event.category="settings" event.code="shared-data-path" message="setting [path.shared_data] is deprecated and will be removed in a future release"
+  1> [2026-12-23T17:49:48,662][INFO ][o.e.x.s.StatelessPlugin  ][testReshardWithDisruption] [stateless] is enabled
+  1> [2026-12-23T17:49:48,683][INFO ][o.e.c.u.FeatureFlag      ][testReshardWithDisruption] The current build is a snapshot, feature flag [write_load_decider] is enabled
+  1> [2026-12-23T17:49:48,739][CRITICAL][o.e.d.c.s.Settings       ][testReshardWithDisruption] data_stream.dataset="elasticsearch.deprecation" data_stream.namespace="default" data_stream.type="logs" elasticsearch.event.category="settings" event.code="indices.merge.scheduler.use_thread_pool" message="[indices.merge.scheduler.use_thread_pool] setting was deprecated in Elasticsearch and will be removed in a future release. See the breaking changes documentation for the next major version."
+  1> [2026-12-23T17:49:48,796][INFO ][o.e.c.u.FeatureFlag      ][testReshardWithDisruption] The current build is a snapshot, feature flag [query_search_shard_information] is enabled
+  1> [2026-12-23T17:49:48,946][INFO ][o.e.c.u.FeatureFlag      ][testReshardWithDisruption] The current build is a snapshot, feature flag [dlm_searchable_snapshots] is enabled
+  1> [2026-12-23T17:49:49,006][INFO ][o.e.c.u.FeatureFlag      ][testReshardWithDisruption] The current build is a snapshot, feature flag [shared_analyzers] is enabled
+  1> [2026-12-23T17:49:49,056][INFO ][o.e.x.s.r.StatelessReshardDisruptionIT][testReshardWithDisruption] [StatelessReshardDisruptionIT#testReshardWithDisruption {seed=[40BE8226D7BC10E3:561E0B41471E420B]}]: cleaning up after test
+  1> [2026-12-23T17:49:49,060][INFO ][o.e.x.s.r.StatelessReshardDisruptionIT][testReshardWithDisruption] [StatelessReshardDisruptionIT#testReshardWithDisruption {seed=[40BE8226D7BC10E3:561E0B41471E420B]}]: cleaned up after test
+  1> [2026-12-23T17:49:49,062][INFO ][o.e.x.s.r.StatelessReshardDisruptionIT][testReshardWithDisruption] [seed=[40BE8226D7BC10E3:561E0B41471E420B]] after test
+  2> REPRODUCE WITH: ./gradlew ":x-pack:plugin:stateless:internalClusterTest" --tests "org.elasticsearch.xpack.stateless.reshard.StatelessReshardDisruptionIT.testReshardWithDisruption" -Dtests.seed=40BE8226D7BC10E3:561E0B41471E420B -Dtests.locale=ar-TN -Dtests.timezone=America/Miquelon -Druntime.java=27
+  2> java.lang.IllegalArgumentException: Cannot register setting [reshard.split.target_shard_start_split_retry_timeout] twice
+        at __randomizedtesting.SeedInfo.seed([40BE8226D7BC10E3:561E0B41471E420B]:0)
+        at org.elasticsearch.common.settings.SettingsModule.registerSetting(SettingsModule.java:167)
+        at org.elasticsearch.common.settings.SettingsModule.<init>(SettingsModule.java:78)
+        at org.elasticsearch.common.settings.SettingsModule.<init>(SettingsModule.java:53)
+        at org.elasticsearch.node.NodeConstruction.validateSettings(NodeConstruction.java:604)
+        at org.elasticsearch.node.NodeConstruction.prepareConstruction(NodeConstruction.java:358)
+        at org.elasticsearch.node.MockNode.<init>(MockNode.java:346)
+        at org.elasticsearch.node.MockNode.<init>(MockNode.java:337)
+        at org.elasticsearch.test.InternalTestCluster.newMockNode(InternalTestCluster.java:1026)
+        at org.elasticsearch.test.InternalTestCluster.buildNode(InternalTestCluster.java:841)
+        at org.elasticsearch.test.InternalTestCluster.startNodes(InternalTestCluster.java:2391)
+        at org.elasticsearch.test.InternalTestCluster.startNode(InternalTestCluster.java:2331)
+        at org.elasticsearch.test.InternalTestCluster.startMasterOnlyNode(InternalTestCluster.java:2432)
+        at org.elasticsearch.xpack.stateless.AbstractStatelessPluginIntegTestCase.startMasterOnlyNode(AbstractStatelessPluginIntegTestCase.java:698)
+        at org.elasticsearch.xpack.stateless.AbstractStatelessPluginIntegTestCase.startMasterOnlyNode(AbstractStatelessPluginIntegTestCase.java:694)
+        at org.elasticsearch.xpack.stateless.reshard.StatelessReshardDisruptionIT.testReshardWithDisruption(StatelessReshardDisruptionIT.java:35)
+  2> SLF4J(W): Class path contains multiple SLF4J providers.
+  2> SLF4J(W): Found provider [org.apache.logging.slf4j.SLF4JServiceProvider@2699de6b]
+  2> SLF4J(W): Found provider [org.slf4j.nop.NOPServiceProvider@1eff08f7]
+  2> SLF4J(W): See https://www.slf4j.org/codes.html#multiple_bindings for an explanation.
+  2> SLF4J(I): Actual provider is of type [org.apache.logging.slf4j.SLF4JServiceProvider@2699de6b]
+  2> NOTE: leaving temporary files on disk at: /home/oleksandrkolomiiets/elasticsearch/x-pack/plugin/stateless/build/testrun/internalClusterTest/nodesTemp/org.elasticsearch.xpack.stateless.reshard.StatelessReshardDisruptionIT_40BE8226D7BC10E3-001
+  2> NOTE: test params are: codec=CheapBastard, sim=Asserting(RandomSimilarity(queryNorm=true): {}), locale=ar-TN, timezone=America/Miquelon
+  2> NOTE: Linux 7.0.0-1011-gcp amd64/Oracle Corporation 27 (64-bit)/cpus=16,threads=1,free=417596336,total=536870912
+  2> NOTE: All tests run in this JVM: [StatelessReshardDisruptionIT]
+
+Tests with failures:
+ - org.elasticsearch.xpack.stateless.reshard.StatelessReshardDisruptionIT.testReshardWithDisruption
+
+20 tests completed, 1 failed, 19 skipped
+
+> Task :x-pack:plugin:stateless:internalClusterTest FAILED
+
+[Incubating] Problems report is available at: file:///home/oleksandrkolomiiets/elasticsearch/build/reports/problems/problems-report.html
+
+FAILURE: Build failed with an exception.
+
+* What went wrong:
+Execution failed for task ':x-pack:plugin:stateless:internalClusterTest'.
+> There were failing tests. See the report at: file:///home/oleksandrkolomiiets/elasticsearch/x-pack/plugin/stateless/build/reports/tests/internalClusterTest/index.html
+
+BUILD FAILED in 4m 16s
+369 actionable tasks: 369 executed
+Configuration cache entry stored.

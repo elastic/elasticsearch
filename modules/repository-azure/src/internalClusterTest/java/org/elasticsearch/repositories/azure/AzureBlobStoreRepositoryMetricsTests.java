@@ -253,14 +253,10 @@ public class AzureBlobStoreRepositoryMetricsTests extends AzureBlobStoreReposito
                 exchange.sendResponseHeaders(RestStatus.CREATED.getStatus(), -1);
             }
         });
+        final OperationPurpose purpose = randomPurpose();
         final IOException e = expectThrows(
             IOException.class,
-            () -> blobContainer.writeBlob(
-                randomPurpose(),
-                randomIdentifier(),
-                new BytesArray(randomByteArrayOfLength(between(1, 1024))),
-                false
-            )
+            () -> blobContainer.writeBlob(purpose, randomIdentifier(), new BytesArray(randomByteArrayOfLength(between(1, 1024))), false)
         );
         assertThat(e.getMessage(), containsString("failed its CRC-64 check"));
 
@@ -269,7 +265,17 @@ public class AzureBlobStoreRepositoryMetricsTests extends AzureBlobStoreReposito
         );
         assertThat(measurements, hasSize(1));
         assertEquals(1L, measurements.get(0).getLong());
-        assertEquals(missing ? "missing" : "mismatch", measurements.get(0).attributes().get(AzureRepositoriesMetrics.CRC64_FAILURE_REASON));
+        assertEquals(
+            Map.of(
+                AzureRepositoriesMetrics.CRC64_FAILURE_REASON,
+                missing ? "missing" : "mismatch",
+                AzureRepositoriesMetrics.REPOSITORY_NAME,
+                repository,
+                AzureRepositoriesMetrics.PURPOSE,
+                purpose.getKey()
+            ),
+            measurements.get(0).attributes()
+        );
     }
 
     public void testBatchDeleteFailure() throws IOException {

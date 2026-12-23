@@ -22,11 +22,16 @@ public record AzureRepositoriesMetrics(RepositoriesMetrics common, LongCounter u
 
     /**
      * Counts upload requests that failed their CRC-64 check, with the reason in {@link #CRC64_FAILURE_REASON}. It should always be
-     * zero: anything else means a request stored, or tried to store, bytes other than the ones we read.
+     * zero: anything else means a request stored, or tried to store, bytes other than the ones we read. Each count also carries the
+     * {@link #REPOSITORY_NAME} and {@link #PURPOSE} of the upload.
      */
     public static final String METRIC_UPLOAD_CRC64_FAILURES_TOTAL = "es.repositories.azure.upload.crc64.failure.total";
     /** Why the check failed: {@code read}, {@code rejected}, {@code missing} or {@code mismatch}. */
     public static final String CRC64_FAILURE_REASON = "es_repositories_failure_reason";
+    /** The name of the repository, such as {@code stateless}, like {@code repo_name} on the other repository metrics. */
+    public static final String REPOSITORY_NAME = "es_repositories_name";
+    /** What the upload was for, such as {@code Translog}, like {@code purpose} on the other repository metrics. */
+    public static final String PURPOSE = "es_repositories_purpose";
 
     public AzureRepositoriesMetrics(RepositoriesMetrics common) {
         this(

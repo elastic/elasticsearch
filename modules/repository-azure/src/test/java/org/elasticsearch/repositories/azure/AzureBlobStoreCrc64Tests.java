@@ -22,6 +22,7 @@ import com.sun.net.httpserver.HttpExchange;
 
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.common.blobstore.BlobContainer;
+import org.elasticsearch.common.blobstore.OperationPurpose;
 import org.elasticsearch.common.blobstore.OptionalBytesReference;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
@@ -140,26 +141,20 @@ public class AzureBlobStoreCrc64Tests extends AbstractAzureServerTestCase {
         BYTES,
         METADATA;
 
-        void write(BlobContainer container, byte[] data) throws IOException {
+        void write(BlobContainer container, OperationPurpose purpose, byte[] data) throws IOException {
             switch (this) {
                 case ATOMIC_PROVIDER -> container.writeBlobAtomic(
-                    randomPurpose(),
+                    purpose,
                     BLOB_NAME,
                     data.length,
                     (offset, length) -> new ByteArrayInputStream(data, Math.toIntExact(offset), Math.toIntExact(length)),
                     false,
                     Runnable::run
                 );
-                case ATOMIC_STREAM -> container.writeBlobAtomic(
-                    randomPurpose(),
-                    BLOB_NAME,
-                    new ByteArrayInputStream(data),
-                    data.length,
-                    false
-                );
-                case STREAM -> container.writeBlob(randomPurpose(), BLOB_NAME, new ByteArrayInputStream(data), data.length, false);
-                case BYTES -> container.writeBlob(randomPurpose(), BLOB_NAME, new BytesArray(data), false);
-                case METADATA -> container.writeMetadataBlob(randomPurpose(), BLOB_NAME, false, false, out -> out.write(data));
+                case ATOMIC_STREAM -> container.writeBlobAtomic(purpose, BLOB_NAME, new ByteArrayInputStream(data), data.length, false);
+                case STREAM -> container.writeBlob(purpose, BLOB_NAME, new ByteArrayInputStream(data), data.length, false);
+                case BYTES -> container.writeBlob(purpose, BLOB_NAME, new BytesArray(data), false);
+                case METADATA -> container.writeMetadataBlob(purpose, BLOB_NAME, false, false, out -> out.write(data));
             }
         }
     }
@@ -169,18 +164,20 @@ public class AzureBlobStoreCrc64Tests extends AbstractAzureServerTestCase {
         final byte[] previous = maybeWritePreviousBlob(container);
         faults = randomCorruption();
         final Write write = randomValueOtherThan(Write.STREAM, () -> randomFrom(Write.values()));
-        assertCrcCheckFailed(() -> write.write(container, randomBlobBytes()));
+        final OperationPurpose purpose = randomPurpose();
+        assertCrcCheckFailed(() -> write.write(container, purpose, randomBlobBytes()));
         assertBlobIs(container, previous);
         // a body in memory sends its CRC-64, so Azure rejects it; a streamed body is stored, and its CRC-64 is compared
-        assertFailuresCounted("rejected", "mismatch");
+        assertFailuresCounted(purpose, "rejected", "mismatch");
     }
 
     public void testCorruptedNonAtomicStreamWriteFails() {
         // the corrupted blob may be stored, but the write fails before its caller can use it
         final BlobContainer container = createBlobContainer(between(1, 3));
         faults = randomCorruption();
-        assertCrcCheckFailed(() -> Write.STREAM.write(container, randomBlobBytes()));
-        assertFailuresCounted("mismatch");
+        final OperationPurpose purpose = randomPurpose();
+        assertCrcCheckFailed(() -> Write.STREAM.write(container, purpose, randomBlobBytes()));
+        assertFailuresCounted(purpose, "mismatch");
     }
 
     public void testRetryAfterFailedAttemptSucceeds() throws IOException {
@@ -188,7 +185,7 @@ public class AzureBlobStoreCrc64Tests extends AbstractAzureServerTestCase {
         final BlobContainer container = createBlobContainer(between(1, 3));
         faults = attempt -> attempt == 1 ? randomFrom(Fault.DROP, Fault.FAIL) : Fault.NONE;
         final byte[] data = randomBlobBytes();
-        randomFrom(Write.values()).write(container, data);
+        randomFrom(Write.values()).write(container, randomPurpose(), data);
         assertBlobIs(container, data);
         assertThat(failureMeasurements(), empty());
     }
@@ -197,8 +194,9 @@ public class AzureBlobStoreCrc64Tests extends AbstractAzureServerTestCase {
         // every upload needs Azure to return the CRC-64 of what it stored, and it must match ours
         final BlobContainer container = createBlobContainer(between(1, 3));
         faults = attempt -> randomFrom(Fault.NO_CRC_HEADER, Fault.WRONG_CRC_HEADER);
-        assertCrcCheckFailed(() -> randomFrom(Write.values()).write(container, randomBlobBytes()));
-        assertFailuresCounted("missing", "mismatch");
+        final OperationPurpose purpose = randomPurpose();
+        assertCrcCheckFailed(() -> randomFrom(Write.values()).write(container, purpose, randomBlobBytes()));
+        assertFailuresCounted(purpose, "missing", "mismatch");
     }
 
     public void testCorruptedRegisterUploadIsNotStored() {
@@ -207,13 +205,14 @@ public class AzureBlobStoreCrc64Tests extends AbstractAzureServerTestCase {
         final String key = randomIdentifier();
         final BytesReference previous = randomBoolean() ? BytesArray.EMPTY : new BytesArray(randomByteArrayOfLength(between(1, 32)));
         if (previous.length() > 0) {
-            assertThat(compareAndExchangeRegister(container, key, BytesArray.EMPTY, previous), equalTo(BytesArray.EMPTY));
+            assertThat(compareAndExchangeRegister(container, randomPurpose(), key, BytesArray.EMPTY, previous), equalTo(BytesArray.EMPTY));
             attempts.clear(); // so the faults only count attempts of the write under test
         }
         faults = attempt -> Fault.CORRUPT;
         final BytesReference updated = new BytesArray(randomByteArrayOfLength(between(1, 32)));
-        assertCrcCheckFailed(expectThrows(Exception.class, () -> compareAndExchangeRegister(container, key, previous, updated)));
-        assertFailuresCounted("rejected");
+        final OperationPurpose purpose = randomPurpose();
+        assertCrcCheckFailed(expectThrows(Exception.class, () -> compareAndExchangeRegister(container, purpose, key, previous, updated)));
+        assertFailuresCounted(purpose, "rejected");
         faults = attempt -> Fault.NONE;
         final PlainActionFuture<OptionalBytesReference> current = new PlainActionFuture<>();
         container.getRegister(randomPurpose(), key, current);
@@ -234,8 +233,9 @@ public class AzureBlobStoreCrc64Tests extends AbstractAzureServerTestCase {
         );
         final Mono<Response<Void>> answer = Mono.just(new SimpleResponse<>(null, RestStatus.CREATED.getStatus(), headers, null));
 
+        final OperationPurpose purpose = randomPurpose();
         final Throwable e = Exceptions.unwrap(
-            expectThrows(RuntimeException.class, () -> blobStore.sendChecked(BLOB_NAME, "upload", body, answer).block())
+            expectThrows(RuntimeException.class, () -> blobStore.sendChecked(purpose, BLOB_NAME, "upload", body, answer).block())
         );
         assertThat(e, instanceOf(IOException.class));
         assertThat(e.getMessage(), containsString("failed its CRC-64 check"));
@@ -243,7 +243,7 @@ public class AzureBlobStoreCrc64Tests extends AbstractAzureServerTestCase {
         final List<Measurement> measurements = failureMeasurements();
         assertThat(measurements, hasSize(1));
         assertEquals(1L, measurements.get(0).getLong());
-        assertEquals("read", measurements.get(0).attributes().get(AzureRepositoriesMetrics.CRC64_FAILURE_REASON));
+        assertEquals(failureAttributes(purpose, "read"), measurements.get(0).attributes());
     }
 
     /** Either every attempt is corrupted, or the first is clean but fails, so the client sends the body again, corrupted. */
@@ -277,12 +277,13 @@ public class AzureBlobStoreCrc64Tests extends AbstractAzureServerTestCase {
 
     private static BytesReference compareAndExchangeRegister(
         BlobContainer container,
+        OperationPurpose purpose,
         String key,
         BytesReference expected,
         BytesReference updated
     ) {
         final PlainActionFuture<OptionalBytesReference> witness = new PlainActionFuture<>();
-        container.compareAndExchangeRegister(randomPurpose(), key, expected, updated, witness);
+        container.compareAndExchangeRegister(purpose, key, expected, updated, witness);
         return witness.actionGet().bytesReference();
     }
 
@@ -291,13 +292,26 @@ public class AzureBlobStoreCrc64Tests extends AbstractAzureServerTestCase {
             .getMeasurements(InstrumentType.LONG_COUNTER, AzureRepositoriesMetrics.METRIC_UPLOAD_CRC64_FAILURES_TOTAL);
     }
 
-    /** Checks that the failed checks were counted, each with one of {@code reasons}. */
-    private void assertFailuresCounted(String... reasons) {
+    /** Checks that the failed checks were counted, each with one of {@code reasons}, the repository name and {@code purpose}. */
+    private void assertFailuresCounted(OperationPurpose purpose, String... reasons) {
         final List<Measurement> measurements = failureMeasurements();
         assertThat(measurements, not(empty()));
         for (Measurement measurement : measurements) {
-            assertThat(measurement.attributes().get(AzureRepositoriesMetrics.CRC64_FAILURE_REASON), oneOf((Object[]) reasons));
+            final Object reason = measurement.attributes().get(AzureRepositoriesMetrics.CRC64_FAILURE_REASON);
+            assertThat(reason, oneOf((Object[]) reasons));
+            assertEquals(failureAttributes(purpose, (String) reason), measurement.attributes());
         }
+    }
+
+    private static Map<String, Object> failureAttributes(OperationPurpose purpose, String reason) {
+        return Map.of(
+            AzureRepositoriesMetrics.CRC64_FAILURE_REASON,
+            reason,
+            AzureRepositoriesMetrics.REPOSITORY_NAME,
+            "repository", // the name AbstractAzureServerTestCase gives its repository
+            AzureRepositoriesMetrics.PURPOSE,
+            purpose.getKey()
+        );
     }
 
     private static void assertCrcCheckFailed(ThrowingRunnable upload) {

@@ -1272,6 +1272,12 @@ public class EsqlCapabilities {
         JOIN_ON_SUBQUERY_UNMAPPED_FIELDS(JOIN_ON_SUBQUERY.isEnabled()),
 
         /**
+         * A filter on subquery columns after a {@code JOIN} on a subquery runs inside the subquery when the join is, or can become, an
+         * {@code INNER} join. It then sees every row of the subquery, so its warnings can come from rows that no left row matches.
+         */
+        JOIN_ON_SUBQUERY_FILTER_PUSHDOWN(JOIN_ON_SUBQUERY.isEnabled()),
+
+        /**
          * LOOKUP JOIN with TEXT fields on the right (right side of the join) (#119473)
          */
         LOOKUP_JOIN_TEXT(JOIN_LOOKUP_V12.isEnabled()),

@@ -1,0 +1,4 @@
+FROM employees
+| EVAL language_code = languages
+| LEFT OUTER JOIN (FROM languages) ON language_code
+| WHERE language_name IS NULL OR language_name == "English"

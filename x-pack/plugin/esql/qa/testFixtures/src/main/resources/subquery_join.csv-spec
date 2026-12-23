@@ -417,6 +417,144 @@ emp_no:integer | language_name:keyword
 10002          | null
 ;
 
+leftOuterJoinSubqueryThenNullRejectingFilterOnSubqueryColumn
+required_capability: join_on_subquery
+// The filter drops the left rows without a match, so the join becomes an INNER join and the filter runs inside the subquery.
+
+FROM employees
+| WHERE emp_no <= 10010
+| EVAL language_code = languages
+| LEFT OUTER JOIN (FROM languages_lookup) ON language_code
+| WHERE language_name != "French"
+| KEEP emp_no, language_name
+| SORT emp_no
+;
+
+emp_no:integer | language_name:keyword
+10003          | German
+10005          | English
+10006          | Spanish
+10007          | German
+10009          | English
+10010          | German
+;
+
+leftOuterJoinSubqueryThenNullAcceptingFilterOnSubqueryColumn
+required_capability: join_on_subquery
+// The filter keeps the left rows without a match, so it stays above the join.
+
+FROM employees
+| WHERE emp_no <= 10010
+| EVAL language_code = languages
+| LEFT OUTER JOIN (FROM languages_lookup) ON language_code
+| WHERE language_name IS NULL OR language_name == "German"
+| KEEP emp_no, language_code, language_name
+| SORT emp_no
+;
+
+emp_no:integer | language_code:integer | language_name:keyword
+10002          | 5                     | null
+10003          | 4                     | German
+10004          | 5                     | null
+10007          | 4                     | German
+10010          | 4                     | German
+;
+
+leftOuterJoinSubqueryThenNullRejectingAndNullAcceptingFilters
+required_capability: join_on_subquery
+// The first filter drops the left rows without a match, so both filters run inside the subquery.
+
+FROM employees
+| WHERE emp_no <= 10010
+| EVAL language_code = languages
+| LEFT OUTER JOIN (FROM languages_lookup) ON language_code
+| WHERE language_name != "French" AND (language_name IS NULL OR language_name < "S")
+| KEEP emp_no, language_name
+| SORT emp_no
+;
+
+emp_no:integer | language_name:keyword
+10003          | German
+10005          | English
+10007          | German
+10009          | English
+10010          | German
+;
+
+leftOuterJoinSubqueryWithRepeatedKeysThenFilterOnSubqueryColumn
+required_capability: join_on_subquery
+required_capability: join_on_subquery_filter_pushdown
+// The filter drops the left rows without a match, so it runs inside the subquery, on every row of it. The rows with a multivalued
+// country warn, though no left row matches them, and the filter drops the rows with a multivalued key before they reach the join.
+
+FROM employees
+| WHERE emp_no == 10002 OR emp_no == 10005 OR emp_no == 10009
+| EVAL language_code = languages
+| LEFT OUTER JOIN (FROM languages_lookup_non_unique_key | KEEP language_code, country) ON language_code
+| WHERE country LIKE "United*"
+| KEEP emp_no, country
+| SORT emp_no, country
+;
+warningRegex:evaluation of \[country LIKE \\"United\*\\"\] failed, treating result as null. Only first 20 failures recorded.
+warningRegex:java.lang.IllegalArgumentException: single-value function encountered multi-value
+
+emp_no:integer | country:text
+10005          | United Kingdom
+10005          | United States of America
+10009          | United Kingdom
+10009          | United States of America
+;
+
+leftOuterJoinSubqueryThenFilterOnSubqueryScore
+required_capability: join_on_subquery
+required_capability: metadata_score
+// The filter on the subquery's _score runs inside the subquery, after its search, and keeps the same rows and scores as above the
+// join.
+
+FROM employees
+| WHERE emp_no <= 10010
+| EVAL language_code = languages
+| LEFT OUTER JOIN (
+    FROM languages_lookup METADATA _score
+    | WHERE MATCH(language_name, "French")
+    | KEEP language_code, language_name, _score
+  ) ON language_code
+| WHERE _score > 0
+| KEEP emp_no, language_name, _score
+| SORT emp_no
+;
+
+emp_no:integer | language_name:keyword | _score:double
+10001          | French                | 1.2039728164672852
+10008          | French                | 1.2039728164672852
+;
+
+leftOuterJoinSubqueryThenFilterOnScoreFromNestedJoin
+required_capability: join_on_subquery
+required_capability: join_on_subquery_filter_pushdown
+required_capability: metadata_score
+required_capability: fn_match_runtime_score
+// Below the nested join, _score is still 0.0 because MATCH needs the language_name that the join adds.
+
+FROM employees
+| WHERE emp_no <= 10010
+| LEFT OUTER JOIN (
+    FROM employees METADATA _score
+    | EVAL language_code = languages
+    | LEFT OUTER JOIN (FROM languages_lookup) ON language_code
+    | WHERE MATCH(TO_TEXT(language_name), "French")
+    | KEEP emp_no, language_name, _score
+  ) ON emp_no
+| WHERE _score > 0
+| KEEP emp_no, language_name, _score
+| SORT emp_no
+;
+
+emp_no:integer | language_name:keyword | _score:double
+10001          | French                | 1.0
+10008          | French                | 1.0
+;
+
 leftOuterJoinSubqueryThenSearchOnLeftField
 required_capability: join_on_subquery
 required_capability: match_function
@@ -859,6 +997,26 @@ FROM employees
 | EVAL language_code = languages
 | INNER JOIN (FROM languages_lookup | WHERE language_code == 4) ON language_code
 | LIMIT 3
+| KEEP emp_no, language_name
+| SORT emp_no
+;
+
+emp_no:integer | language_name:keyword
+10003          | German
+10007          | German
+10010          | German
+;
+
+innerJoinSubqueryThenFilterOnSubqueryColumn
+required_capability: join_on_subquery
+required_capability: inner_join_on_subquery
+// Each row carries the values of the subquery row it matched, so the filter runs inside the subquery.
+
+FROM employees
+| WHERE emp_no <= 10010
+| EVAL language_code = languages
+| INNER JOIN (FROM languages_lookup) ON language_code
+| WHERE language_name IS NULL OR language_name == "German"
 | KEEP emp_no, language_name
 | SORT emp_no
 ;

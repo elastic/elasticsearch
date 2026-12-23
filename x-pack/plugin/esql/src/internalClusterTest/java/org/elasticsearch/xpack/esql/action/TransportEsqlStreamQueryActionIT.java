@@ -32,7 +32,6 @@ import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.DriverSleeps;
 import org.elasticsearch.compute.operator.DriverStatus;
 import org.elasticsearch.compute.operator.DriverTaskRunner;
-import org.elasticsearch.compute.operator.StreamFooter;
 import org.elasticsearch.core.RestApiVersion;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.IndexNotFoundException;
@@ -99,6 +98,8 @@ import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.notNullValue;
+import static org.hamcrest.Matchers.nullValue;
 import static org.hamcrest.Matchers.sameInstance;
 
 public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase {
@@ -157,6 +158,7 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
             0,
             GetStreamResultRequest.NO_LIMIT,
             GetStreamResultRequest.NO_LIMIT,
+            null,
             null
         );
         Exception e = expectThrows(
@@ -307,6 +309,8 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
             assertThat(query, task.getAction(), equalTo(EsqlStreamQueryAction.NAME));
             assertThat("the stream is started with the id of the task", task.streamId(), equalTo(idOfStartedStream.get()));
             assertThat("the id names the task that holds it", task.streamId().taskId().getId(), equalTo(task.getId()));
+            assertThat("the task is told of the writer of its stream", task.writerCompletion(), notNullValue());
+            safeAwait(task.writerCompletion());
 
             String streamId = (String) parseJson(lines.getFirst()).get(STREAM_ID_FIELD);
             assertThat("the response returns the id of the task", streamId, equalTo(task.streamId().encoded()));
@@ -345,8 +349,9 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
             }
         );
 
-        as(taskAtStart.get(), EsqlStreamQueryRequestTask.class);
+        EsqlStreamQueryRequestTask task = as(taskAtStart.get(), EsqlStreamQueryRequestTask.class);
         assertThat("the owner is empty when the stream starts, not missing", ownerAtStart.get(), equalTo(Map.of()));
+        assertThat("a stream that stores nothing has no writer", task.writerCompletion(), nullValue());
     }
 
     public void testConsumerFailureFailsTheAction() {
@@ -370,7 +375,7 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
             public void onComplete(StreamFooter footer) {}
 
             @Override
-            public void onError(StreamFooter footer, Throwable throwable) {}
+            public void onError(StreamFooter footer, Exception e) {}
         };
         EsqlQueryRequest request = EsqlQueryRequest.syncEsqlQueryRequest("FROM " + SOURCE_INDEX + " | LIMIT " + docCount)
             .pragmas(new QueryPragmas(Settings.builder().put(QueryPragmas.PAGE_SIZE.getKey(), 10).build()));
@@ -387,7 +392,7 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
 
     public void testConsumerFailureAfterTheQueryFinishedFailsTheAction() throws Exception {
         AtomicReference<EsqlStreamSubscription> subscriptionRef = new AtomicReference<>();
-        AtomicReference<Throwable> streamError = new AtomicReference<>();
+        AtomicReference<Exception> streamError = new AtomicReference<>();
         AtomicReference<StreamFooter> errorFooter = new AtomicReference<>();
         CountDownLatch firstPage = new CountDownLatch(1);
         var consumer = new EsqlStreamListener() {
@@ -407,9 +412,9 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
             public void onComplete(StreamFooter footer) {}
 
             @Override
-            public void onError(StreamFooter footer, Throwable throwable) {
+            public void onError(StreamFooter footer, Exception e) {
                 errorFooter.set(footer);
-                streamError.set(throwable);
+                streamError.set(e);
             }
         };
         long tookBefore = tookCount();
@@ -431,7 +436,7 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
     }
 
     public void testCancellationAfterTheQueryFinishedFailsTheAction() throws Exception {
-        AtomicReference<Throwable> streamError = new AtomicReference<>();
+        AtomicReference<Exception> streamError = new AtomicReference<>();
         CountDownLatch firstPage = new CountDownLatch(1);
         CountDownLatch errored = new CountDownLatch(1);
         var consumer = new EsqlStreamListener() {
@@ -450,8 +455,8 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
             public void onComplete(StreamFooter footer) {}
 
             @Override
-            public void onError(StreamFooter footer, Throwable throwable) {
-                streamError.set(throwable);
+            public void onError(StreamFooter footer, Exception e) {
+                streamError.set(e);
                 errored.countDown();
             }
         };
@@ -500,7 +505,7 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
             }
 
             @Override
-            public void onError(StreamFooter footer, Throwable throwable) {}
+            public void onError(StreamFooter footer, Exception e) {}
         };
         EsqlQueryRequest request = EsqlQueryRequest.syncEsqlQueryRequest("FROM " + SOURCE_INDEX + " | LIMIT " + docCount)
             .pragmas(new QueryPragmas(Settings.builder().put(QueryPragmas.PAGE_SIZE.getKey(), 10).build()));
@@ -678,8 +683,15 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
     }
 
     public void testStoreFailureIsReportedInTheLastLine() throws Exception {
+        assertStoreFailureIsReportedInTheLastLine(false);
+    }
+
+    public void testStoreFailureAtTheLimitIsReportedInTheLastLine() throws Exception {
+        assertStoreFailureIsReportedInTheLastLine(true);
+    }
+
+    private void assertStoreFailureIsReportedInTheLastLine(boolean limited) throws Exception {
         int docCount = indexDocs();
-        boolean limited = randomBoolean();
         int maxRows = limited ? randomIntBetween(10, docCount - 1) : docCount;
         StreamOptions options = new StreamOptions(
             randomFrom(StreamOptions.Store.OVERFLOW, StreamOptions.Store.ALL),
@@ -687,11 +699,15 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
             StreamOptions.NO_LIMIT
         );
 
-        List<String> lines = executeStream(
+        AtomicReference<Task> taskAtStart = new AtomicReference<>();
+        List<String> lines = StreamQueryTestUtils.executeStreamRequestOverRest(
+            client(),
             failingClient(),
             directExecutorBulks(),
-            "FROM " + SOURCE_INDEX + " | LIMIT " + docCount,
-            options
+            internalCluster().getInstance(CircuitBreakerService.class).getBreaker(CircuitBreaker.REQUEST),
+            EsqlQueryRequest.syncEsqlQueryRequest("FROM " + SOURCE_INDEX + " | LIMIT " + docCount),
+            options,
+            started -> taskAtStart.set(StreamQueryTestUtils.taskOfStream(internalCluster(), started.streamId()))
         );
 
         assertThat(lines, hasSize(maxRows + 2));
@@ -699,6 +715,10 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
         assertThat(last.get("complete"), equalTo(false));
         assertThat(last.get("status"), equalTo(500));
         assertThat(last, hasKey("error"));
+        // Every bulk failed, so the writer writes nothing more and is done.
+        EsqlStreamQueryRequestTask task = as(taskAtStart.get(), EsqlStreamQueryRequestTask.class);
+        assertThat("a storing stream has a writer", task.writerCompletion(), notNullValue());
+        safeAwait(task.writerCompletion());
     }
 
     private Client failingClient() {
@@ -770,9 +790,6 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
         return executeStream(client(), storeClient, bulks, queryRequest, options);
     }
 
-    /**
-     * @param queryClient the client that runs the query, which carries the headers of the user who starts it
-     */
     private List<String> executeStream(
         Client queryClient,
         Client storeClient,

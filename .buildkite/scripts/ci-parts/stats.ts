@@ -120,7 +120,7 @@ export const numberAt = (value: unknown, ...path: string[]): number | null => {
 const P50_AGG = { d: { percentiles: { field: "duration", percents: [50] } } };
 const p50 = (bucket: CompositeBucket): number | null => numberAt(bucket, "d", "values", "50.0");
 
-/** Median executed duration of every task path (test or not) in the selected jobs. */
+/** Median executed duration and run count of every task path and type (test or not) in the selected jobs. */
 export const taskRows = async (client: SearchClient, jobs: JobSelection): Promise<TaskRow[]> => {
   const buckets = await compositeSearch(
     client,
@@ -131,6 +131,6 @@ export const taskRows = async (client: SearchClient, jobs: JobSelection): Promis
   );
   return buckets.flatMap((b) => {
     const v = p50(b);
-    return v === null ? [] : [{ path: b.key.p, type: b.key.t, p50Ms: v }];
+    return v === null ? [] : [{ path: b.key.p, type: b.key.t, p50Ms: v, runs: b.doc_count }];
   });
 };

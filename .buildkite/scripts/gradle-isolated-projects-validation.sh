@@ -13,13 +13,13 @@ readonly WORKSPACE_DIR="${WORKSPACE:-$REPO_ROOT}"
 # headroom for CI-specific setups (extra init scripts, agents, environment) that can
 # surface a few more.
 #
-# :server:precommit: measured 493 violations on Gradle 9.9.
-readonly DEFAULT_MAX_ISOLATED_PROJECTS_VIOLATIONS=550
+# :server:precommit: measured 189 violations on Gradle 9.9.
+readonly DEFAULT_MAX_ISOLATED_PROJECTS_VIOLATIONS=217
 readonly MAX_ISOLATED_PROJECTS_VIOLATIONS="${GRADLE_ISOLATED_PROJECTS_MAX_VIOLATIONS:-$DEFAULT_MAX_ISOLATED_PROJECTS_VIOLATIONS}"
 # checkPart1 --dry-run: CI runs part tasks, which configure every project and resolve the
 # part's task graph, so this catches violations that :server:precommit never reaches.
-# Measured 647 violations on Gradle 9.9.
-readonly DEFAULT_MAX_PART_TASK_ISOLATED_PROJECTS_VIOLATIONS=700
+# Measured 234 violations on Gradle 9.9.
+readonly DEFAULT_MAX_PART_TASK_ISOLATED_PROJECTS_VIOLATIONS=267
 readonly MAX_PART_TASK_ISOLATED_PROJECTS_VIOLATIONS="${GRADLE_ISOLATED_PROJECTS_PART_TASK_MAX_VIOLATIONS:-$DEFAULT_MAX_PART_TASK_ISOLATED_PROJECTS_VIOLATIONS}"
 
 # Written by the gradle-runner (.ci/scripts/run-gradle.sh) at the end of every invocation

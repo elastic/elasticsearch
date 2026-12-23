@@ -1,7 +1,7 @@
 {
   "security.bulk_delete_role": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-security-bulk-delete-role",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-security-bulk-delete-role",
       "description": "Bulk delete roles"
     },
     "stability": "stable",

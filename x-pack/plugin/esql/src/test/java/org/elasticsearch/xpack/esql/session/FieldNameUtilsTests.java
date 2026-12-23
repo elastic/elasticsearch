@@ -109,6 +109,30 @@ public class FieldNameUtilsTests extends ESTestCase {
         assertThat(nestedScope(query), is(true));
     }
 
+    public void testNestedExpandOfAnAliasAsksForTheAliasedCollection() {
+        assumeTrue("NESTED_EXPAND required", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
+        String query = "from test | eval o = items | nested_expand o | keep id";
+        assertFieldNames(query, Set.of("id", "id.*", "items", "items.*", "o", "o.*", "_index"));
+        assertThat(nestedScope(query), is(true));
+    }
+
+    public void testNestedPredicateOverAnAliasAsksForTheAliasedCollection() {
+        String query = "from test | eval o = items | where nested_any(o, o.price > 1) | keep id";
+        assertFieldNames(query, Set.of("id", "id.*", "items", "items.*", "o", "o.*", "o.price", "o.price.*", "_index"));
+        assertThat(nestedScope(query), is(true));
+    }
+
+    public void testNestedExpandOfARenamedCollectionAsksForTheCollection() {
+        assumeTrue("NESTED_EXPAND required", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
+        String query = "from test | rename items as i | nested_expand i | keep id";
+        assertFieldNames(query, Set.of("id", "id.*", "items", "items.*", "i", "i.*", "_index"));
+        assertThat(nestedScope(query), is(true));
+    }
+
+    public void testAliasWithoutANestedCommandDoesNotAskForTheNestedScope() {
+        assertThat(nestedScope("from test | eval o = items | keep id"), is(false));
+    }
+
     public void testAQueryWithoutNestedPredicatesIsNotNestedScoped() {
         assertThat(nestedScope("from test | where id > 1 | keep id"), is(false));
     }
@@ -3162,6 +3186,14 @@ public class FieldNameUtilsTests extends ESTestCase {
                 | SORT _fork, a, type, b""",
             Set.of("_index", "a", "type", "b", "emp_no", "salary", "type.*", "a.*", "salary.*", "b.*", "emp_no.*")
         );
+    }
+
+    public void testDecisionInputNamedLikeAField() {
+        assumeTrue("DECISION command required", EsqlCapabilities.Cap.DECISION_COMMAND.isEnabled());
+        assertFieldNames("""
+            FROM employees
+            | DECISION urgent = PREDICATE("Is it urgent?") ON first_name = CONCAT(first_name, " ", last_name) WITH { "inference_id" : "x" }
+            | KEEP first_name, urgent""", Set.of("_index", "first_name", "first_name.*", "last_name", "last_name.*", "urgent", "urgent.*"));
     }
 
     public void testForkBeforeCompletion() {

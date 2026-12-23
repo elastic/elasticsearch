@@ -316,14 +316,18 @@ public class EscfEncoderTests extends ESTestCase {
         List<BytesReference> sources = new ArrayList<>(docs);
         for (String token : tokens) {
             String array = "[" + randomFloatingPointToken() + "," + randomFloatingPointToken() + "]";
-            sources.add(new BytesArray("{\"d\":" + token + ",\"a\":" + array + "}"));
+            String objects = "[{\"k\":" + randomFloatingPointToken() + "}]";
+            String mixed = "[" + randomFloatingPointToken() + ",\"x\"]";
+            sources.add(new BytesArray("{\"d\":" + token + ",\"a\":" + array + ",\"o\":" + objects + ",\"m\":" + mixed + "}"));
         }
         for (boolean allowSimd : new boolean[] { true, false }) {
             try (EscfBatch batch = encode(sources, allowSimd)) {
                 EscfDoubleColumn d = (EscfDoubleColumn) column(batch, "d");
+                EscfDoubleColumn.DoubleCursor spellings = new EscfDoubleColumn.DoubleCursor(d);
                 for (int i = 0; i < docs; i++) {
                     boolean canonical = tokens[i].equals(Double.toString(Double.parseDouble(tokens[i])));
-                    assertEquals(tokens[i], canonical ? null : new BytesRef(tokens[i]), d.lexicalForm(i));
+                    assertTrue(spellings.next());
+                    assertEquals(tokens[i], canonical ? null : new BytesRef(tokens[i]), spellings.lexicalFormBytes(new BytesRef()));
                     assertEquals(tokens[i], d.getStringValue(i).string());
                     assertEquals(sources.get(i).utf8ToString(), rebuildJson(batch, i));
                 }
@@ -561,7 +565,7 @@ public class EscfEncoderTests extends ESTestCase {
     /** The JSON source that {@code row} is rebuilt as, which keeps the spellings the batch stored. */
     private static String rebuildJson(EscfBatch batch, int row) throws IOException {
         try (XContentBuilder builder = JsonXContent.contentBuilder()) {
-            SourceRowToXContent.writeRow(batch.row(row), batch.schema(), builder);
+            SourceRowToXContent.writeRow(batch.rowCursor().advanceTo(row), batch.schema(), builder);
             return BytesReference.bytes(builder).utf8ToString();
         }
     }

@@ -602,6 +602,29 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
         assertThat(predicate(plan).relativePaths(), equalTo(List.of("v")));
     }
 
+    /**
+     * A name under a copy of the collection reads the field of the nested objects, an ordinary field attribute named as the index
+     * names it, so its errors name that field.
+     */
+    public void testAChildReadThroughACopyIsTheFieldOfTheIndex() {
+        nestedAnalyzer().error(
+            "FROM ne_types | EVAL o = items | WHERE NESTED_ANY(o, o.v == \"a\")",
+            containsString(
+                "Cannot use field [items.v] due to ambiguities being mapped as [2] incompatible types: "
+                    + "[integer] in [ne_types_a], [keyword] in [ne_types_b]"
+            )
+        );
+        LogicalPlan cast = nestedAnalyzer().statement("FROM ne_types | EVAL o = items | WHERE NESTED_ANY(o, TO_LONG(o.v) == 1)");
+        assertThat(predicate(cast).path(), equalTo("items"));
+        FieldAttribute sku = as(
+            predicate(nestedAnalyzer().statement("FROM ne | EVAL o = items | WHERE NESTED_ANY(o, o.sku == \"a\")")).inputs().getFirst(),
+            FieldAttribute.class
+        );
+        assertThat(sku.name(), equalTo("items.sku"));
+        assertThat(sku.fieldName().string(), equalTo("items.sku"));
+        assertFalse(sku.synthetic());
+    }
+
     public void testUncastConflictInsideACastedBodyIsStillAmbiguous() {
         nestedAnalyzer().error(
             "FROM ne_types | WHERE NESTED_ANY(TO_LONG(items.v) == 1 AND items.n > 1)",

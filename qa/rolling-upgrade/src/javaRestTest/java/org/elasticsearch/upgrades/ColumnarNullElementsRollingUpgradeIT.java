@@ -14,6 +14,7 @@ import com.carrotsearch.randomizedtesting.annotations.Name;
 import org.elasticsearch.client.Request;
 import org.elasticsearch.client.Response;
 import org.elasticsearch.common.Strings;
+import org.elasticsearch.common.TriConsumer;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.test.rest.ObjectPath;
 
@@ -101,8 +102,8 @@ public class ColumnarNullElementsRollingUpgradeIT extends AbstractRollingUpgrade
         String nullOnlyId = "phase-" + upgradedNodes + "-null-only";
         indexDocs(OLD_INDEX, valuedId, nullOnlyId);
         ensureGreen(OLD_INDEX);
-        assertValuedOnEveryCopy(OLD_INDEX, oldClusterDropsNulls, valuedId);
-        assertNullOnlyOnEveryCopy(OLD_INDEX, oldClusterDropsNulls, nullOnlyId);
+        assertOnEveryCopy(OLD_INDEX, oldClusterDropsNulls, valuedId, ColumnarNullElementsRollingUpgradeIT::assertValued);
+        assertOnEveryCopy(OLD_INDEX, oldClusterDropsNulls, nullOnlyId, ColumnarNullElementsRollingUpgradeIT::assertNullOnly);
         if (isUpgradedCluster() == false) {
             return;
         }
@@ -113,8 +114,18 @@ public class ColumnarNullElementsRollingUpgradeIT extends AbstractRollingUpgrade
         forceMerge(OLD_INDEX);
         assertDocuments(OLD_INDEX, oldClusterDropsNulls, "1", "2");
         for (int phase = 1; phase <= upgradedNodes; phase++) {
-            assertValuedOnEveryCopy(OLD_INDEX, oldClusterDropsNulls, "phase-" + phase + "-valued");
-            assertNullOnlyOnEveryCopy(OLD_INDEX, oldClusterDropsNulls, "phase-" + phase + "-null-only");
+            assertOnEveryCopy(
+                OLD_INDEX,
+                oldClusterDropsNulls,
+                "phase-" + phase + "-valued",
+                ColumnarNullElementsRollingUpgradeIT::assertValued
+            );
+            assertOnEveryCopy(
+                OLD_INDEX,
+                oldClusterDropsNulls,
+                "phase-" + phase + "-null-only",
+                ColumnarNullElementsRollingUpgradeIT::assertNullOnly
+            );
         }
 
         createIndexWithNullElements(NEW_INDEX);
@@ -167,12 +178,9 @@ public class ColumnarNullElementsRollingUpgradeIT extends AbstractRollingUpgrade
         assertNullOnly(index + "/" + nullOnlyId, dropsNulls, source(index, nullOnlyId));
     }
 
-    private void assertValuedOnEveryCopy(String index, boolean dropsNulls, String id) throws Exception {
-        readEveryCopy(index, id).forEach((node, source) -> assertValued(index + "/" + id + " on " + node, dropsNulls, source));
-    }
-
-    private void assertNullOnlyOnEveryCopy(String index, boolean dropsNulls, String id) throws Exception {
-        readEveryCopy(index, id).forEach((node, source) -> assertNullOnly(index + "/" + id + " on " + node, dropsNulls, source));
+    private void assertOnEveryCopy(String index, boolean dropsNulls, String id, TriConsumer<String, Boolean, Map<String, Object>> assertion)
+        throws Exception {
+        readEveryCopy(index, id).forEach((node, source) -> assertion.apply(index + "/" + id + " on " + node, dropsNulls, source));
     }
 
     /**

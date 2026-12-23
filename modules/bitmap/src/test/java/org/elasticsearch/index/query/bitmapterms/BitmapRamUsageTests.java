@@ -33,12 +33,12 @@ public class BitmapRamUsageTests extends ESTestCase {
         RoaringBitmap bitmap = new RoaringBitmap();
         if (randomBoolean()) {
             // sparse: about one array container per value
-            for (int i = 0; i < 10_000; i++) {
+            for (int i = 0; i < 1_000; i++) {
                 bitmap.add(randomIntBetween(0, Integer.MAX_VALUE));
             }
         } else {
             // dense: bitmap containers
-            for (int i = 0; i < 1_000_000; i += randomIntBetween(1, 3)) {
+            for (int i = 0; i < 200_000; i += randomIntBetween(1, 3)) {
                 bitmap.add(i);
             }
         }

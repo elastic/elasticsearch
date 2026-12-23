@@ -24,6 +24,7 @@ import org.elasticsearch.search.fetch.subphase.FetchSourceContext;
 
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.TreeSet;
@@ -153,18 +154,49 @@ final class BitmapLookupFetch extends QueryRewriteAsyncAction<Optional<String>, 
         if (response.isExists() == false || response.isSourceEmpty()) {
             return Optional.empty();
         }
-        Object extracted = XContentMapValues.extractValue(lookup.path(), response.getSourceAsMap());
+        Object extracted = singleValue(XContentMapValues.extractValue(lookup.path(), response.getSourceAsMap()));
         if (extracted == null) {
             return Optional.empty();
         }
         if (extracted instanceof String base64) {
+            // A binary field that is neither stored nor has doc values does not parse its values, so the source can hold any string.
+            // The limit counts one byte per character, which holds for base64 but not for the characters rejected here.
+            for (int i = 0; i < base64.length(); i++) {
+                if (base64.charAt(i) > 0x7F) {
+                    throw invalidValue("a string that is not base64");
+                }
+            }
             return Optional.of(base64);
         }
         if (extracted instanceof byte[] bytes) {
-            // A document indexed as CBOR or SMILE can hold the bitmap as raw bytes rather than as a base64 string.
+            // A document indexed as CBOR or SMILE can hold the bitmap as raw bytes rather than as a base64 string. Checked against
+            // the limit before encoding, so that a bitmap over the limit is not also copied.
+            lookups.checkFits(4L * ((bytes.length + 2) / 3));
             return Optional.of(Base64.getEncoder().encodeToString(bytes));
         }
-        throw new IllegalArgumentException(
+        throw invalidValue("a value of type [" + extracted.getClass().getSimpleName() + "]");
+    }
+
+    // A path through an array of objects can also end in nested arrays. Count only their values, ignoring empty arrays.
+    private Object singleValue(Object value) {
+        if (value instanceof List<?> list) {
+            Object result = null;
+            for (Object item : list) {
+                Object candidate = singleValue(item);
+                if (candidate != null) {
+                    if (result != null) {
+                        throw invalidValue("an array");
+                    }
+                    result = candidate;
+                }
+            }
+            return result;
+        }
+        return value;
+    }
+
+    private IllegalArgumentException invalidValue(String found) {
+        return new IllegalArgumentException(
             "["
                 + BitmapTermsQueryBuilder.NAME
                 + "] lookup path ["
@@ -174,7 +206,7 @@ final class BitmapLookupFetch extends QueryRewriteAsyncAction<Optional<String>, 
                 + "] in index ["
                 + lookup.index()
                 + "] must hold a single base64-encoded bitmap, but holds "
-                + (extracted instanceof Iterable<?> ? "an array" : "a value of type [" + extracted.getClass().getSimpleName() + "]")
+                + found
         );
     }
 

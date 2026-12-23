@@ -161,16 +161,26 @@ public class LogicalPlanOptimizerSubqueryJoinGoldenTests extends GoldenTestCase 
      * pushed down to Lucene.
      */
     public void testFilterOnSubqueryColumnTurnsJoinIntoInnerJoin() {
-        runGoldenTest(JOIN_LANGUAGES + "| WHERE language_name == \"English\"", STAGES);
+        runGoldenTest("""
+            FROM employees
+            | EVAL language_code = languages
+            | LEFT OUTER JOIN (FROM languages) ON language_code
+            | WHERE language_name == "English"
+            """, STAGES);
     }
 
     /**
-     * A filter that keeps the left rows without a match stays above the join, which stays a {@code LEFT OUTER} join. No copy is
-     * pushed into the subquery as for {@code LOOKUP JOIN}: the subquery's own rules would move it below its projections, so the next
-     * pass would push it again.
+     * A filter that keeps the left rows without a match stays above the join, which stays a {@code LEFT OUTER} join. As for
+     * {@code LOOKUP JOIN}, no copy goes into the subquery: a copy would drop French, and the employees who speak French would then
+     * have {@code null} in {@code language_name} and pass the filter.
      */
     public void testNullAcceptingFilterOnSubqueryColumnStaysAboveJoin() {
-        runGoldenTest(JOIN_LANGUAGES + "| WHERE language_name IS NULL OR language_name == \"English\"", STAGES);
+        runGoldenTest("""
+            FROM employees
+            | EVAL language_code = languages
+            | LEFT OUTER JOIN (FROM languages) ON language_code
+            | WHERE language_name IS NULL OR language_name == "English"
+            """, STAGES);
     }
 
     /**
@@ -178,7 +188,10 @@ public class LogicalPlanOptimizerSubqueryJoinGoldenTests extends GoldenTestCase 
      * that would keep the rows without a match. A filter on columns of both sides stays above the join.
      */
     public void testAllSubqueryFiltersMoveOnceJoinIsInner() {
-        runGoldenTest(JOIN_LANGUAGES + """
+        runGoldenTest("""
+            FROM employees
+            | EVAL language_code = languages
+            | LEFT OUTER JOIN (FROM languages) ON language_code
             | WHERE language_name != "German"
               AND (language_name IS NULL OR language_name < "S")
               AND first_name != language_name
@@ -204,8 +217,10 @@ public class LogicalPlanOptimizerSubqueryJoinGoldenTests extends GoldenTestCase 
     }
 
     /**
-     * Turned into an {@code INNER} join, the join no longer copies the {@code LIMIT} to its left side, so the {@code SORT} before
-     * it moves above it, as for a join written as {@code INNER}.
+     * Kept a {@code LEFT OUTER} join, the join would leave the {@code SORT} before it unbounded: the {@code WHERE} between the join
+     * and the {@code LIMIT} keeps the {@code LIMIT} from being copied below the join, so the query would fail. Turned into an
+     * {@code INNER} join, the join lets the {@code SORT} move above it, as for a join written as {@code INNER}, and the {@code LIMIT}
+     * bounds it.
      */
     public void testSortBeforeJoinMovesAboveItOnceJoinIsInner() {
         runGoldenTest("""

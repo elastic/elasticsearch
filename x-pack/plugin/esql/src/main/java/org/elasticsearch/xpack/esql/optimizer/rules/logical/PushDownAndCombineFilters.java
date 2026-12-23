@@ -275,7 +275,7 @@ public final class PushDownAndCombineFilters extends OptimizerRules.Parameterize
                 SubqueryJoin pushed = pushIntoSubquery(subqueryJoin, scoped.rightFilters, foldCtx);
                 if (pushed != null) {
                     join = pushed;
-                    scoped = new ScopedFilter(scoped.commonFilters, List.of(), keptAboveSubqueryJoin(scoped.rightFilters));
+                    scoped = new ScopedFilter(scoped.commonFilters, List.of(), filtersKeptAboveSubqueryJoin(scoped.rightFilters));
                     optimizationApplied = true;
                 }
             }
@@ -289,9 +289,8 @@ public final class PushDownAndCombineFilters extends OptimizerRules.Parameterize
             // motivation does not apply. The duplicate filter above the join already enforces the
             // predicate. The only producer today is AbstractInSubqueryJoin.inlineAsHashJoin's sentinel filter
             // (which is a no-op against the constant-TRUE sentinel column anyway).
-            // Nor do we push into the subquery of an IndependentSubqueryJoin: the subquery's own rules move the pushed filter below
-            // its projections, so the right side would never be recognized as already filtered, and the filter would be pushed again
-            // on every pass.
+            // Nor do we copy a filter into the subquery of an IndependentSubqueryJoin: pushIntoSubquery has already moved there every
+            // filter that may go, and the ones left must stay above the join.
             if (scoped.rightFilters.isEmpty() == false
                 && join instanceof InlineJoin == false
                 && join instanceof IndependentSubqueryJoin == false
@@ -357,8 +356,9 @@ public final class PushDownAndCombineFilters extends OptimizerRules.Parameterize
      * subquery row it matched, so a filter on those values gives the same rows inside the subquery as above the join, and the subquery
      * then builds a smaller table and the join emits fewer rows. A {@code LEFT OUTER} join becomes an {@code INNER} join when one of
      * the filters rejects the left rows that matched nothing, which have {@code null} in every subquery column (see
-     * {@link #isRightPushableFilter}). Otherwise the filters stay above the join to keep those rows, and none is copied into the
-     * subquery: the subquery's own rules move a copy below its projections, so the next pass wouldn't find it and would push it again.
+     * {@link #isRightPushableFilter}). Otherwise every filter keeps those rows, so the filters stay above the join and, as for a
+     * {@code LOOKUP JOIN}, none is copied into the subquery: a copy would drop the subquery rows that the filter rejects, and the left
+     * rows that matched them would then have {@code null} in the subquery columns and pass the filter.
      * <p>
      * Full-text functions stay above the join. They only reach a subquery column through a conversion that searches the converted
      * values row by row, which inside the subquery could become a Lucene query on the original field.
@@ -380,7 +380,7 @@ public final class PushDownAndCombineFilters extends OptimizerRules.Parameterize
         return join.withConfig(inner).replaceChildren(join.left(), subqueryFilter);
     }
 
-    private static List<Expression> keptAboveSubqueryJoin(List<Expression> rightFilters) {
+    private static List<Expression> filtersKeptAboveSubqueryJoin(List<Expression> rightFilters) {
         return rightFilters.stream().filter(PushDownAndCombineFilters::keptAboveSubqueryJoin).toList();
     }
 

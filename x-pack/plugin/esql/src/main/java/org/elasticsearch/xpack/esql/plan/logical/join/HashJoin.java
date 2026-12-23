@@ -244,14 +244,14 @@ public class HashJoin extends Join implements SubPlanJoin, SortPreserving {
     }
 
     /**
-     * The ES|QL command this join runs, which names it in the errors of its checks, or {@code null} for a PromQL vector match,
-     * whose command checks it.
+     * How the errors of this join's checks name it, or {@code null} for a PromQL vector match, whose command checks it. Both ES|QL
+     * kinds name it the same way: the optimizer turns a {@code LEFT OUTER JOIN} into an inner join when a filter drops the rows
+     * without a match, so the kind isn't always the command the query wrote.
      */
-    private String esqlCommand() {
+    private String nameInErrors() {
         return switch (kind) {
             case PROMQL_ONE_TO_ONE, PROMQL_MANY_TO_ONE -> null;
-            case ESQL_LEFT_OUTER_JOIN -> "LEFT OUTER JOIN";
-            case ESQL_INNER_JOIN -> "INNER JOIN";
+            case ESQL_LEFT_OUTER_JOIN, ESQL_INNER_JOIN -> "JOIN on a subquery";
         };
     }
 
@@ -324,8 +324,8 @@ public class HashJoin extends Join implements SubPlanJoin, SortPreserving {
     @Override
     public void postOptimizationVerification(Failures failures) {
         super.postOptimizationVerification(failures);
-        String command = esqlCommand();
-        if (command == null) {
+        String name = nameInErrors();
+        if (name == null) {
             return;
         }
         for (Attribute field : addedFields) {
@@ -334,7 +334,7 @@ public class HashJoin extends Join implements SubPlanJoin, SortPreserving {
                     fail(
                         field,
                         "{} cannot return column [{}] of type [{}]; remove it from the subquery with KEEP or DROP",
-                        command,
+                        name,
                         field.name(),
                         field.dataType()
                     )

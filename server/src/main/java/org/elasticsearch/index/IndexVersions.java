@@ -326,6 +326,7 @@ public class IndexVersions {
     public static final IndexVersion TIME_BASED_MERGE_POLICY_REQUIRES_DATA_STREAM = def(9_151_0_00, Version.LUCENE_10_5_2);
     public static final IndexVersion COLUMNAR_RANGE_ARRAY_ORDER = def(9_152_0_00, Version.LUCENE_10_5_2);
     public static final IndexVersion COLUMNAR_WILDCARD_PAYLOAD = def(9_153_0_00, Version.LUCENE_10_5_2);
+    public static final IndexVersion COLUMNAR_PLAIN_CHUNK_RANGE_SKIP = def(9_154_0_00, Version.LUCENE_10_5_2);
 
     /*
      * STOP! READ THIS FIRST! No, really,

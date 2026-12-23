@@ -15,6 +15,7 @@ import org.elasticsearch.xpack.esql.generator.QueryExecuted;
 import org.elasticsearch.xpack.esql.generator.command.CommandGenerator;
 import org.elasticsearch.xpack.esql.generator.command.pipe.LimitGenerator;
 
+import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -39,7 +40,11 @@ public class IntoRoundTripTests extends ESTestCase {
     }
 
     private static IntoRoundTrip.Attempt attempt(List<Column> schema, List<List<Object>> rows, IndexMode mode) {
-        return new IntoRoundTrip.Attempt(new QueryExecuted("FROM employees", 0, schema, rows, null), schema, mode);
+        return attempt(schema, rows, mode, false);
+    }
+
+    private static IntoRoundTrip.Attempt attempt(List<Column> schema, List<List<Object>> rows, IndexMode mode, boolean mayBeCut) {
+        return new IntoRoundTrip.Attempt(new QueryExecuted("FROM employees", 0, schema, rows, null), schema, mode, mayBeCut);
     }
 
     private static QueryExecuted result(int rows) {
@@ -75,8 +80,27 @@ public class IntoRoundTripTests extends ESTestCase {
             + "'11054572642507476486'";
         List<Column> unsigned = List.of(column("bytes_in", "unsigned_long"));
         List<Column> signed = List.of(column("bytes_in", "long"));
-        assertThat(IntoRoundTrip.refusalIsExplained(error, attempt(unsigned, List.of(row(1L)), IndexMode.STANDARD)), equalTo(true));
+        List<List<Object>> outOfRange = List.of(row(1L), row(new BigInteger("11054572642507476486")));
+        assertThat(IntoRoundTrip.refusalIsExplained(error, attempt(unsigned, outOfRange, IndexMode.STANDARD)), equalTo(true));
         assertThat(IntoRoundTrip.refusalIsExplained(error, attempt(signed, List.of(row(1L)), IndexMode.STANDARD)), equalTo(false));
+    }
+
+    public void testParseFailureIsNotExplainedByAnUnsignedLongThatFits() {
+        String error = "failed to parse field [bytes_in] of type [long] in document with id 'x'";
+        List<Column> schema = List.of(column("bytes_in", "unsigned_long"));
+        List<List<Object>> inRange = List.of(row(1L), row(BigInteger.valueOf(Long.MAX_VALUE)));
+        assertThat(IntoRoundTrip.refusalIsExplained(error, attempt(schema, inRange, IndexMode.STANDARD)), equalTo(false));
+        // Unless a limit cut the rows, as the value can then be in one of the rows that are not there.
+        assertThat(IntoRoundTrip.refusalIsExplained(error, attempt(schema, inRange, IndexMode.STANDARD, true)), equalTo(true));
+    }
+
+    public void testParseFailureOfAnotherFieldIsNotExplainedByAnUnsignedLong() {
+        List<Column> schema = List.of(column("bytes_in", "unsigned_long"), column("other", "long"));
+        List<List<Object>> rows = List.of(row(new BigInteger("11054572642507476486"), 1L));
+        IntoRoundTrip.Attempt attempt = attempt(schema, rows, IndexMode.STANDARD);
+        assertThat(IntoRoundTrip.refusalIsExplained("failed to parse field [other] of type [long]", attempt), equalTo(false));
+        assertThat(IntoRoundTrip.refusalIsExplained("failed to parse field [bytes_in] of type [keyword]", attempt), equalTo(false));
+        assertThat(IntoRoundTrip.refusalIsExplained("document_parsing_exception", attempt), equalTo(false));
     }
 
     public void testDuplicateIdsExplainAVersionConflict() {
@@ -142,6 +166,19 @@ public class IntoRoundTripTests extends ESTestCase {
         assertThat(IntoRoundTrip.comparison(belowKeyword, DataType.KEYWORD, written), equalTo(IntoRoundTrip.Comparison.VALUE));
         assertThat(IntoRoundTrip.comparison(keyword, DataType.KEYWORD, written), equalTo(IntoRoundTrip.Comparison.VALUE));
         assertThat(IntoRoundTrip.comparison(flattened, DataType.FLATTENED, written), equalTo(IntoRoundTrip.Comparison.NONE));
+    }
+
+    public void testAColumnNamedLikeTheMultiFieldOfAStringIsNotCompared() {
+        Column author = new Column("author", "text", List.of());
+        Column multiField = new Column("author.keyword", "keyword", List.of());
+        Column number = new Column("pages", "long", List.of());
+        Column belowNumber = new Column("pages.keyword", "keyword", List.of());
+        Column other = new Column("author.first", "keyword", List.of());
+        List<Column> written = List.of(author, multiField, number, belowNumber, other);
+        assertThat(IntoRoundTrip.comparison(multiField, DataType.KEYWORD, written), equalTo(IntoRoundTrip.Comparison.NONE));
+        assertThat(IntoRoundTrip.comparison(author, DataType.TEXT, written), equalTo(IntoRoundTrip.Comparison.VALUE));
+        assertThat(IntoRoundTrip.comparison(belowNumber, DataType.KEYWORD, written), equalTo(IntoRoundTrip.Comparison.VALUE));
+        assertThat(IntoRoundTrip.comparison(other, DataType.KEYWORD, written), equalTo(IntoRoundTrip.Comparison.VALUE));
     }
 
     public void testAnObjectColumnWithoutAColumnBelowItIsComparedByPresence() {
@@ -216,26 +253,22 @@ public class IntoRoundTripTests extends ESTestCase {
         assertThat(IntoRoundTrip.sourcesMatch("from (from employees),books metadata _id | eval into_target_3 = 1", target), equalTo(false));
     }
 
-    /** INTO writes rows past the implicit limit of the plain query, so one of those can be the row that explains a refusal. */
-    public void testRowsCutByTheImplicitLimitExplainARefusalByTheirColumn() {
+    /** When a limit may have cut the rows, one of those that are not there can be the row that explains a refusal. */
+    public void testRowsThatMayBeCutExplainARefusalByTheirColumn() {
         List<Column> schema = List.of(column("_id", "keyword"), column("@timestamp", "date"));
-        List<List<Object>> cut = new ArrayList<>();
-        for (int i = 0; i < 1000; i++) {
-            cut.add(row(Integer.toString(i), "2020-01-01T00:00:00.000Z"));
-        }
-        List<List<Object>> whole = cut.subList(0, 999);
+        List<List<Object>> rows = List.of(row("1", "2020-01-01T00:00:00.000Z"), row("2", "2020-01-01T00:00:00.000Z"));
         for (String error : List.of(
             "version conflict, document already exists",
             "timestamp field [@timestamp] is missing",
             "data stream timestamp field [@timestamp] encountered multiple values"
         )) {
-            assertThat(error, IntoRoundTrip.refusalIsExplained(error, attempt(schema, cut, IndexMode.LOGSDB)), equalTo(true));
-            assertThat(error, IntoRoundTrip.refusalIsExplained(error, attempt(schema, whole, IndexMode.LOGSDB)), equalTo(false));
+            assertThat(error, IntoRoundTrip.refusalIsExplained(error, attempt(schema, rows, IndexMode.LOGSDB, true)), equalTo(true));
+            assertThat(error, IntoRoundTrip.refusalIsExplained(error, attempt(schema, rows, IndexMode.LOGSDB, false)), equalTo(false));
         }
         // Without the column that the refusal is about, rows that were cut explain nothing.
         List<Column> other = List.of(column("a", "keyword"), column("b", "date"));
         assertThat(
-            IntoRoundTrip.refusalIsExplained("version conflict, document already exists", attempt(other, cut, IndexMode.LOGSDB)),
+            IntoRoundTrip.refusalIsExplained("version conflict, document already exists", attempt(other, rows, IndexMode.LOGSDB, true)),
             equalTo(false)
         );
     }

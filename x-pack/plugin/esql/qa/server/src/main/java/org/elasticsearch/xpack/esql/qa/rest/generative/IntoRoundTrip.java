@@ -26,6 +26,7 @@ import org.elasticsearch.xpack.esql.generator.command.CommandGenerator;
 import org.elasticsearch.xpack.esql.generator.command.source.FromGenerator;
 
 import java.io.IOException;
+import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
@@ -34,7 +35,9 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.BiPredicate;
 import java.util.function.Predicate;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
@@ -112,8 +115,13 @@ final class IntoRoundTrip {
         DataType.DATE_NANOS
     );
 
-    /** What a round trip was asked to write: the plain query, the columns it writes, its rows, and the mode of the target. */
-    record Attempt(QueryExecuted ref, List<Column> written, IndexMode mode) {}
+    /**
+     * What a round trip was asked to write: a query with the rows, the columns it writes, and the mode of the target.
+     *
+     * @param mayBeCut whether {@code INTO} may have written rows that are not among those of {@code ref}, because a limit cut them.
+     *                 A refusal can then be explained by a row that is not there, so the column the refusal is about is enough.
+     */
+    record Attempt(QueryExecuted ref, List<Column> written, IndexMode mode, boolean mayBeCut) {}
 
     /** Whether the destination's {@code error} is one of the refusals that the rows of the {@code attempt} explain. */
     static boolean refusalIsExplained(String error, Attempt attempt) {
@@ -132,13 +140,19 @@ final class IntoRoundTrip {
      * themselves explain it. An error that matches but that the rows do not explain is a failure of the test, so that a regression
      * that makes writes fail with the same error cannot hide behind it.
      */
-    private record Refusal(Pattern message, Predicate<Attempt> explainedByRows) {
+    private record Refusal(Pattern message, BiPredicate<Matcher, Attempt> explainedByRows) {
         Refusal(String message, Predicate<Attempt> explainedByRows) {
-            this(Pattern.compile(message), explainedByRows);
+            this(Pattern.compile(message), (match, attempt) -> explainedByRows.test(attempt));
+        }
+
+        /** A refusal whose {@code message} names the field it is about in its first group, which the rows of that field explain. */
+        static Refusal ofField(String message, BiPredicate<String, Attempt> explainedByField) {
+            return new Refusal(Pattern.compile(message), (match, attempt) -> explainedByField.test(match.group(1), attempt));
         }
 
         boolean explains(String error, Attempt attempt) {
-            return message.matcher(error).find() && explainedByRows.test(attempt);
+            Matcher match = message.matcher(error);
+            return match.find() && explainedByRows.test(match, attempt);
         }
     }
 
@@ -150,7 +164,7 @@ final class IntoRoundTrip {
             attempt -> hasDottedConflict(attempt.written())
         ),
         // Dynamic mapping types a whole number as long, which cannot take an unsigned long above Long.MAX_VALUE.
-        new Refusal("failed to parse field|document_parsing_exception", attempt -> hasUnsignedLong(attempt.written())),
+        Refusal.ofField("failed to parse field \\[([^\\]]+)] of type \\[long]", IntoRoundTrip::hasUnsignedLongOutOfLongRange),
         // Dynamic mapping types a fraction as float, which cannot take a double that is out of its range.
         new Refusal("failed to parse field \\[[^\\]]+] of type \\[float]", IntoRoundTrip::hasDoubleOutOfFloatRange),
         // A flattened value is written as an object, and dynamic mapping types each of its keys by the first row that has it. A later
@@ -162,12 +176,12 @@ final class IntoRoundTrip {
         new Refusal("version conflict, document already exists", IntoRoundTrip::hasDuplicateIds),
         new Refusal(
             "timestamp field \\[@timestamp\\] is missing",
-            attempt -> LOGSDB_MODES.contains(attempt.mode()) && hasNullTimestamp(attempt.ref())
+            attempt -> LOGSDB_MODES.contains(attempt.mode()) && hasNullTimestamp(attempt)
         ),
         // The timestamp of a logsdb index has one value, and an aggregation such as TOP can leave several in a column of that name.
         new Refusal(
             "data stream timestamp field \\[@timestamp\\] encountered multiple values",
-            attempt -> LOGSDB_MODES.contains(attempt.mode()) && hasMultiValuedTimestamp(attempt.ref())
+            attempt -> LOGSDB_MODES.contains(attempt.mode()) && hasMultiValuedTimestamp(attempt)
         ),
         new Refusal("INTO column \\[_id\\] must be of type", IntoRoundTrip::idIsNotAString)
     );
@@ -335,13 +349,12 @@ final class IntoRoundTrip {
             QueryExecuted into = test.execute(producer + " | INTO " + target, ref.depth());
             if (into.exception() != null) {
                 String message = into.exception().getMessage();
-                Attempt attempt = new Attempt(ref, written, mode);
                 if (DESTINATION_IS_READ.matcher(message).find() && sourcesMatch(ref.query(), target)) {
                     refusedByRule++;
                     return;
                 }
                 writesAtDestination++;
-                if (GenerativeRestTest.isAllowedError(message) || refusalIsExplained(message, attempt)) {
+                if (GenerativeRestTest.isAllowedError(message) || refusalIsExplained(message, attempt(ref, producer, written, mode))) {
                     refused++;
                     logger.info("INTO [{}] refused {}: {}", mode, ref.query(), shortReason(into.exception()));
                     return;
@@ -371,7 +384,9 @@ final class IntoRoundTrip {
             checkStats(into, (int) totalWritten, mode);
             if (totalWritten == MAX_RESULT_ROWS) {
                 // The write was cut at the limit, so which rows were kept is arbitrary, and one row more than was written cannot be
-                // asked for.
+                // asked for. How many there are can still be counted, on both sides.
+                checkCountAtTheLimit("the query that INTO ran", producer, mode, ref.depth());
+                checkCountAtTheLimit("the INTO target", "FROM " + target, mode, ref.depth());
                 return;
             }
             // The plain query carries the implicit limit while INTO does not, so the rows to compare with are asked for explicitly,
@@ -433,6 +448,46 @@ final class IntoRoundTrip {
         } finally {
             test.deleteIntoTarget(target);
         }
+    }
+
+    /**
+     * The rows that a refusal is explained with. Those of the plain query do when its implicit limit did not cut them. When it may
+     * have, {@code INTO} wrote rows that are not among them, so the query that {@code INTO} ran is run again for all of its rows.
+     */
+    private Attempt attempt(QueryExecuted ref, String producer, List<Column> written, IndexMode mode) {
+        if (IMPLICIT_LIMITS.contains(ref.result().size()) == false) {
+            return new Attempt(ref, written, mode, false);
+        }
+        QueryExecuted all = test.execute(producer, ref.depth());
+        if (all.exception() != null || all.result() == null || all.outputSchema() == null) {
+            return new Attempt(ref, written, mode, true);
+        }
+        // At the limit of the producer, the rows that INTO kept may still be other rows than these.
+        return new Attempt(all, written, mode, all.result().size() >= MAX_RESULT_ROWS);
+    }
+
+    /** Checks that {@code query} has as many rows as a write that was cut at the limit reports. */
+    private void checkCountAtTheLimit(String what, String query, IndexMode mode, int depth) {
+        QueryExecuted count = test.execute(query + " | STATS c = COUNT(*)", depth);
+        if (count.exception() != null && GenerativeRestTest.isAllowedError(count.exception().getMessage())) {
+            logger.info("INTO [{}] not counted, as {} fails: {}", mode, count.query(), shortReason(count.exception()));
+            return;
+        }
+        if (count.exception() != null) {
+            throw new AssertionError(
+                Strings.format(
+                    "counting the rows of %s failed\n  mode: %s\n%s",
+                    what,
+                    mode.getName(),
+                    test.failureReport(count.query(), count.exception().getMessage())
+                )
+            );
+        }
+        assertEquals(
+            Strings.format("rows of %s, for a write at the limit\n  mode: %s\n  query: %s", what, mode.getName(), count.query()),
+            (long) MAX_RESULT_ROWS,
+            ((Number) count.result().get(0).get(0)).longValue()
+        );
     }
 
     /**
@@ -525,23 +580,31 @@ final class IntoRoundTrip {
         return names.stream().anyMatch(name -> names.stream().anyMatch(other -> other.startsWith(name + ".")));
     }
 
-    private static boolean hasUnsignedLong(List<Column> written) {
-        return written.stream().anyMatch(column -> dataType(column) == DataType.UNSIGNED_LONG);
+    /** Whether {@code field} is a written unsigned long column that holds a value above {@code Long.MAX_VALUE}. */
+    private static boolean hasUnsignedLongOutOfLongRange(String field, Attempt attempt) {
+        List<Column> schema = attempt.ref().outputSchema();
+        int index = indexOf(schema, field);
+        if (index < 0 || attempt.written().contains(schema.get(index)) == false || dataType(schema.get(index)) != DataType.UNSIGNED_LONG) {
+            return false;
+        }
+        return attempt.mayBeCut() || attempt.ref().result().stream().anyMatch(row -> outOfLongRange(row.get(index)));
+    }
+
+    private static boolean outOfLongRange(Object value) {
+        if (value instanceof List<?> values) {
+            return values.stream().anyMatch(IntoRoundTrip::outOfLongRange);
+        }
+        if (value instanceof BigInteger big) {
+            return big.bitLength() > 63;
+        }
+        return (value instanceof Double || value instanceof Float) && ((Number) value).doubleValue() >= 0x1p63;
     }
 
     private static boolean hasFlattened(List<Column> written) {
         return written.stream().anyMatch(column -> dataType(column) == DataType.FLATTENED);
     }
 
-    /**
-     * Whether the implicit limit may have cut the rows of the plain query. {@code INTO} writes rows past that limit, so a refusal can
-     * then be explained by a row that is not among them, and the column that the refusal is about is explanation enough.
-     */
-    private static boolean mayBeCut(QueryExecuted ref) {
-        return IMPLICIT_LIMITS.contains(ref.result().size());
-    }
-
-    /** Whether a double column holds a value that is not finite as a float, or may hold one in a row that the plain query cut. */
+    /** Whether a double column holds a value that is not finite as a float, or may hold one in a row that a limit cut. */
     private static boolean hasDoubleOutOfFloatRange(Attempt attempt) {
         List<Column> schema = attempt.ref().outputSchema();
         List<Integer> doubles = IntStream.range(0, schema.size())
@@ -551,7 +614,7 @@ final class IntoRoundTrip {
         if (doubles.isEmpty()) {
             return false;
         }
-        return mayBeCut(attempt.ref())
+        return attempt.mayBeCut()
             || attempt.ref().result().stream().anyMatch(row -> doubles.stream().anyMatch(i -> outOfFloatRange(row.get(i))));
     }
 
@@ -567,22 +630,25 @@ final class IntoRoundTrip {
         if (id < 0) {
             return false;
         }
-        if (mayBeCut(attempt.ref())) {
+        if (attempt.mayBeCut()) {
             return true;
         }
         List<Object> ids = attempt.ref().result().stream().map(row -> row.get(id)).filter(Objects::nonNull).toList();
         return ids.size() != new HashSet<>(ids).size();
     }
 
-    private static boolean hasNullTimestamp(QueryExecuted ref) {
+    private static boolean hasNullTimestamp(Attempt attempt) {
+        QueryExecuted ref = attempt.ref();
         int timestamp = indexOf(ref.outputSchema(), "@timestamp");
-        return timestamp >= 0 && (mayBeCut(ref) || ref.result().stream().anyMatch(row -> row.get(timestamp) == null));
+        return timestamp >= 0 && (attempt.mayBeCut() || ref.result().stream().anyMatch(row -> row.get(timestamp) == null));
     }
 
-    private static boolean hasMultiValuedTimestamp(QueryExecuted ref) {
+    private static boolean hasMultiValuedTimestamp(Attempt attempt) {
+        QueryExecuted ref = attempt.ref();
         int timestamp = indexOf(ref.outputSchema(), "@timestamp");
         return timestamp >= 0
-            && (mayBeCut(ref) || ref.result().stream().anyMatch(row -> row.get(timestamp) instanceof List<?> values && values.size() > 1));
+            && (attempt.mayBeCut()
+                || ref.result().stream().anyMatch(row -> row.get(timestamp) instanceof List<?> values && values.size() > 1));
     }
 
     private static boolean idIsNotAString(Attempt attempt) {
@@ -808,6 +874,9 @@ final class IntoRoundTrip {
          * are two columns of the query and one field of the document: a flattened column {@code a} with a key {@code b} is written as
          * the object {@code a}, so its value for {@code b} is in the field {@code a.b}, together with the value of the column
          * {@code a.b}. So a row where {@code a} is null and {@code a.b} is not reads back with a value below {@code a}.
+         * <p>
+         * Also for a column that is named like the keyword multi-field of a written string, such as {@code author.keyword} next to
+         * {@code author}; the string itself is still compared.
          */
         NONE
     }
@@ -829,7 +898,11 @@ final class IntoRoundTrip {
             .anyMatch(other -> column.name().startsWith(other.name() + ".") && WRITTEN_AS_OBJECTS.contains(dataType(other)));
         boolean anObjectAboveAColumn = WRITTEN_AS_OBJECTS.contains(dataType(column))
             && written.stream().anyMatch(other -> other.name().startsWith(column.name() + "."));
-        if (belowAnObject || anObjectAboveAColumn) {
+        // Dynamic mapping gives every string a keyword multi-field, so a column named like it shares the field: where the column is
+        // null, the field reads back with the value of the string. A write where it is not null is refused, as a dotted conflict.
+        boolean multiFieldOfAString = written.stream()
+            .anyMatch(other -> column.name().equals(other.name() + ".keyword") && STRING_LIKE_TYPES.contains(dataType(other)));
+        if (belowAnObject || anObjectAboveAColumn || multiFieldOfAString) {
             return Comparison.NONE;
         }
         return PRESENCE_ONLY_TYPES.contains(type) ? Comparison.PRESENCE : Comparison.VALUE;

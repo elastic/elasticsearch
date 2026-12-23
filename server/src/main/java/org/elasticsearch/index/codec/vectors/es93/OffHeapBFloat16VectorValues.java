@@ -34,6 +34,7 @@ import org.elasticsearch.index.codec.vectors.BFloat16;
 import org.elasticsearch.index.codec.vectors.VectorScoringUtils;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 
 public abstract class OffHeapBFloat16VectorValues extends BFloat16VectorValues implements HasIndexSlice {
 
@@ -188,8 +189,7 @@ public abstract class OffHeapBFloat16VectorValues extends BFloat16VectorValues i
 
     private static class SparseOffHeapVectorValues extends OffHeapBFloat16VectorValues {
         private final DirectMonotonicReader ordToDoc;
-        private final IndexedDISI disi;
-        // dataIn was used to init a new IndexedDIS for #randomAccess()
+        // used to create a new IndexedDISI for each #iterator()
         private final IndexInput dataIn;
         private final OrdToDocDISIReaderConfiguration configuration;
 
@@ -208,7 +208,6 @@ public abstract class OffHeapBFloat16VectorValues extends BFloat16VectorValues i
             this.configuration = configuration;
             this.dataIn = dataIn;
             this.ordToDoc = configuration.getDirectMonotonicReader(dataIn);
-            this.disi = configuration.getIndexedDISI(dataIn);
         }
 
         @Override
@@ -250,7 +249,11 @@ public abstract class OffHeapBFloat16VectorValues extends BFloat16VectorValues i
 
         @Override
         public DocIndexIterator iterator() {
-            return IndexedDISI.asDocIndexIterator(disi);
+            try {
+                return IndexedDISI.asDocIndexIterator(configuration.getIndexedDISI(dataIn));
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
         }
 
         @Override

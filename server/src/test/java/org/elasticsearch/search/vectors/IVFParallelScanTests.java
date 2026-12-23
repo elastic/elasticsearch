@@ -9,6 +9,7 @@
 
 package org.elasticsearch.search.vectors;
 
+import org.apache.lucene.codecs.KnnVectorsFormat;
 import org.apache.lucene.document.Document;
 import org.apache.lucene.document.Field;
 import org.apache.lucene.document.KnnByteVectorField;
@@ -33,15 +34,20 @@ import org.apache.lucene.search.join.QueryBitSetProducer;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.tests.util.TestUtil;
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.breaker.TrackingCircuitBreaker;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.SliceIndexing;
 import org.elasticsearch.index.codec.vectors.VectorTestUtils;
 import org.elasticsearch.index.codec.vectors.diskbbq.CentroidIndexFormat;
 import org.elasticsearch.index.codec.vectors.diskbbq.QuantEncoding;
 import org.elasticsearch.index.codec.vectors.diskbbq.TestIvfQueryConfigResolver;
 import org.elasticsearch.index.codec.vectors.diskbbq.es95.ES950DiskBBQVectorsFormat;
+import org.elasticsearch.index.codec.vectors.diskbbq.es97.ES970DiskBBQVectorsFormat;
 import org.elasticsearch.index.codec.vectors.diskbbq.next.ESNextDiskBBQVectorsFormat;
 import org.elasticsearch.index.engine.Engine;
 import org.elasticsearch.search.internal.ContextIndexSearcher;
+import org.elasticsearch.search.internal.ContextIndexSearcher.LeafCharger;
 import org.elasticsearch.search.vectors.AbstractIVFKnnVectorQuery.IVFCollectorManager;
 import org.elasticsearch.search.vectors.AbstractIVFKnnVectorQuery.LeafInput;
 import org.elasticsearch.test.ESTestCase;
@@ -59,6 +65,7 @@ import java.util.function.Supplier;
 
 import static org.apache.lucene.index.VectorSimilarityFunction.DOT_PRODUCT;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.lessThan;
@@ -141,6 +148,44 @@ public class IVFParallelScanTests extends ESTestCase {
                     int k = randomIntBetween(1, 50);
                     float visitRatio = randomFrom(0f, 0.05f, 0.3f, 0.5f);
                     assertParallelScanAtLeastMatchesPerLeaf(reader, query(randomVector(dims), k, randomFilter(), visitRatio));
+                }
+            }
+        }
+    }
+
+    /**
+     * The plan of a split leaf is charged to the request circuit breaker and released once the leaf is collected, whether its parts
+     * share quantized queries (ES970, ESNext) or not (ES950). If the breaker refuses, the leaf is searched whole and the hits are
+     * as good.
+     */
+    public void testPlansAreChargedToTheRequestBreaker() throws IOException {
+        int centroidsPerParent = randomIntBetween(2, 8);
+        for (KnnVectorsFormat format : List.of(
+            new ES950DiskBBQVectorsFormat(64, centroidsPerParent),
+            new ES970DiskBBQVectorsFormat(64, centroidsPerParent, null),
+            new ESNextDiskBBQVectorsFormat(64, centroidsPerParent, null)
+        )) {
+            int dims = randomIntBetween(8, 32);
+            try (Directory dir = newDirectory(); IndexWriter writer = new IndexWriter(dir, config(format))) {
+                for (int i = 0, docs = vectorsToSplit(0.3f) + randomInt(5_000); i < docs; i++) {
+                    Document doc = new Document();
+                    doc.add(floatField(dims));
+                    doc.add(new StringField("tag", randomFrom("a", "b", "c"), Field.Store.NO));
+                    if (randomInt(99) == 0) {
+                        doc.add(new StringField("rare", "yes", Field.Store.NO));
+                    }
+                    writer.addDocument(doc);
+                }
+                try (DirectoryReader reader = DirectoryReader.open(writer)) {
+                    for (int q = 0; q < 10; q++) {
+                        float visitRatio = randomFrom(0.3f, 0.5f);
+                        AbstractIVFKnnVectorQuery query = query(randomVector(dims), randomIntBetween(1, 50), randomFilter(), visitRatio);
+                        TrackingCircuitBreaker breaker = new TrackingCircuitBreaker();
+                        searchWith(reader, true, query, breaker);
+                        assertThat(format.getName() + " charged while searching", breaker.peak(), greaterThan(0L));
+                        assertThat(format.getName() + " released after searching", breaker.getUsed(), equalTo(0L));
+                        assertParallelScanAtLeastMatchesPerLeaf(reader, query, new TrackingCircuitBreaker(0));
+                    }
                 }
             }
         }
@@ -294,7 +339,11 @@ public class IVFParallelScanTests extends ESTestCase {
     }
 
     private static IndexWriterConfig randomConfig() {
-        return newIndexWriterConfig().setCodec(TestUtil.alwaysKnnVectorsFormat(new ES950DiskBBQVectorsFormat(64, randomIntBetween(2, 8))))
+        return config(new ES950DiskBBQVectorsFormat(64, randomIntBetween(2, 8)));
+    }
+
+    private static IndexWriterConfig config(KnnVectorsFormat format) {
+        return newIndexWriterConfig().setCodec(TestUtil.alwaysKnnVectorsFormat(format))
             .setMergePolicy(NoMergePolicy.INSTANCE)
             .setRAMBufferSizeMB(256)
             .setMaxBufferedDocs(IndexWriterConfig.DISABLE_AUTO_FLUSH);
@@ -331,6 +380,16 @@ public class IVFParallelScanTests extends ESTestCase {
 
     /** Searches with the ContextIndexSearcher Elasticsearch uses. */
     private static TopDocs searchWith(DirectoryReader reader, boolean parallelScan, AbstractIVFKnnVectorQuery query) throws IOException {
+        return searchWith(reader, parallelScan, query, null);
+    }
+
+    /** Searches with the ContextIndexSearcher Elasticsearch uses, with the given request circuit breaker. */
+    private static TopDocs searchWith(
+        DirectoryReader reader,
+        boolean parallelScan,
+        AbstractIVFKnnVectorQuery query,
+        @Nullable CircuitBreaker breaker
+    ) throws IOException {
         ContextIndexSearcher searcher = new ContextIndexSearcher(
             reader,
             IndexSearcher.getDefaultSimilarity(),
@@ -342,6 +401,7 @@ public class IVFParallelScanTests extends ESTestCase {
             1
         );
         searcher.setIvfParallelScan(parallelScan, MIN_VECTORS_TO_SCORE_PER_PART);
+        searcher.setCircuitBreaker(breaker);
         return searcher.search(query, query.k);
     }
 
@@ -351,7 +411,8 @@ public class IVFParallelScanTests extends ESTestCase {
         for (LeafReaderContext leaf : reader.leaves()) {
             inputs.add(new LeafInput(leaf, manager, false));
         }
-        return new IVFParallelScan(query, null, query.providedVisitRatio, inputs, 4, MIN_VECTORS_TO_SCORE_PER_PART).splitsALeaf();
+        return new IVFParallelScan(query, null, query.providedVisitRatio, inputs, 4, MIN_VECTORS_TO_SCORE_PER_PART, LeafCharger.NONE)
+            .splitsALeaf();
     }
 
     /**
@@ -361,10 +422,19 @@ public class IVFParallelScanTests extends ESTestCase {
      */
     private static void assertParallelScanAtLeastMatchesPerLeaf(DirectoryReader reader, AbstractIVFKnnVectorQuery query)
         throws IOException {
+        assertParallelScanAtLeastMatchesPerLeaf(reader, query, null);
+    }
+
+    /** Same as {@link #assertParallelScanAtLeastMatchesPerLeaf(DirectoryReader, AbstractIVFKnnVectorQuery)}, with the given breaker. */
+    private static void assertParallelScanAtLeastMatchesPerLeaf(
+        DirectoryReader reader,
+        AbstractIVFKnnVectorQuery query,
+        @Nullable CircuitBreaker breaker
+    ) throws IOException {
         for (int attempt = 0; attempt < 5; attempt++) {
-            Hits perLeaf = hits(reader, false, query);
-            Hits parallel = hits(reader, true, query);
-            if (parallel.atLeastAsGoodAs(perLeaf) || perLeaf.equals(hits(reader, false, query))) {
+            Hits perLeaf = hits(reader, false, query, null);
+            Hits parallel = hits(reader, true, query, breaker);
+            if (parallel.atLeastAsGoodAs(perLeaf) || perLeaf.equals(hits(reader, false, query, null))) {
                 assertThat(parallel + " is worse than " + perLeaf, parallel.atLeastAsGoodAs(perLeaf), is(true));
                 return;
             }
@@ -387,10 +457,15 @@ public class IVFParallelScanTests extends ESTestCase {
         }
     }
 
-    private static Hits hits(DirectoryReader reader, boolean parallelScan, AbstractIVFKnnVectorQuery query) throws IOException {
+    private static Hits hits(
+        DirectoryReader reader,
+        boolean parallelScan,
+        AbstractIVFKnnVectorQuery query,
+        @Nullable CircuitBreaker breaker
+    ) throws IOException {
         List<Integer> docs = new ArrayList<>();
         List<Float> scores = new ArrayList<>();
-        for (ScoreDoc hit : searchWith(reader, parallelScan, query).scoreDocs) {
+        for (ScoreDoc hit : searchWith(reader, parallelScan, query, breaker).scoreDocs) {
             docs.add(hit.doc);
             scores.add(hit.score);
         }

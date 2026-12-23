@@ -9,14 +9,20 @@
 
 package org.elasticsearch.index.codec.vectors.diskbbq;
 
+import org.apache.lucene.internal.hppc.IntHashSet;
 import org.apache.lucene.search.KnnCollector;
 import org.apache.lucene.search.ScoreDoc;
 import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.util.Bits;
+import org.apache.lucene.util.RamUsageEstimator;
+import org.elasticsearch.core.Nullable;
+import org.elasticsearch.index.codec.vectors.OptimizedScalarQuantizer.QuantizationResult;
 import org.elasticsearch.index.codec.vectors.diskbbq.IVFVectorsReader.PostingVisitor;
 import org.elasticsearch.index.codec.vectors.diskbbq.IVFVectorsReader.QueryQuantizerResult;
+import org.elasticsearch.simdvec.ScoringQuery;
 
 import java.io.IOException;
+import java.util.Map;
 import java.util.Queue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -42,11 +48,18 @@ public final class IVFSegmentScan {
 
     private static final PostingMetadata[] NO_LISTS = new PostingMetadata[0];
 
+    // heap of a shared quantized query besides its packed bytes: the result records, the scoring query, the key and the map entry
+    private static final long SHARED_QUERY_OVERHEAD_BYTES = RamUsageEstimator.shallowSizeOfInstance(QueryQuantizerResult.class)
+        + RamUsageEstimator.shallowSizeOfInstance(QuantizationResult.class) + RamUsageEstimator.shallowSizeOfInstance(ScoringQuery.class)
+        + RamUsageEstimator.shallowSizeOfInstance(Integer.class) + RamUsageEstimator.HASHTABLE_RAM_BYTES_PER_ENTRY;
+
     private final int parts; // as many posting lists are prefetched ahead, one for each part to take next
-    private final ConcurrentMap<Integer, QueryQuantizerResult> quantizedQueryCache = new ConcurrentHashMap<>();
     // set once, before the parts start
     private volatile SegmentSearchPlan plan; // null if the segment has nothing to search
     private volatile PostingMetadata[] order; // the posting lists the parts take, best first; null until planned
+    private ConcurrentMap<Integer, QueryQuantizerResult> sharedQuantizedQueries; // null unless the parts share quantized queries
+    private int sharedQueryCount;
+    private long ramBytesUsed;
 
     private final AtomicInteger nextList = new AtomicInteger(); // the place in the order of the next list to take
     private final AtomicLong budgetUsed = new AtomicLong(); // entries of the lists taken within the budget
@@ -62,22 +75,52 @@ public final class IVFSegmentScan {
         this.partsRunning = new AtomicInteger(parts);
     }
 
-    /** The query quantized per centroid, shared so that each centroid's is computed once. */
-    public ConcurrentMap<Integer, QueryQuantizerResult> quantizedQueryCache() {
-        return quantizedQueryCache;
-    }
-
     /**
      * Plans the scan, once, before the parts start ({@code IVFVectorsReader#planSegmentScan}): they take posting lists from
      * {@code order}, then the rest of the plan's centroid order. The first list each part takes is prefetched here.
+     * @param quantizedQueryBytes the size of the query quantized against one centroid if the parts share quantized queries, or 0
      */
-    void setPlan(SegmentSearchPlan plan, PostingMetadata[] order, IndexInput postingLists) throws IOException {
+    void setPlan(SegmentSearchPlan plan, PostingMetadata[] order, int quantizedQueryBytes, IndexInput postingLists) throws IOException {
         assert this.order == null : "a scan is planned once";
+        long bytes = RamUsageEstimator.shallowSizeOf(order) + order.length * RamUsageEstimator.shallowSizeOfInstance(PostingMetadata.class);
+        if (quantizedQueryBytes > 0) {
+            sharedQueryCount = countQueryCentroids(order);
+            sharedQuantizedQueries = new ConcurrentHashMap<>(sharedQueryCount);
+            long queryBytes = RamUsageEstimator.alignObjectSize((long) RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + quantizedQueryBytes);
+            bytes += sharedQueryCount * (queryBytes + SHARED_QUERY_OVERHEAD_BYTES);
+        }
+        ramBytesUsed = bytes;
         for (int list = 0; list < Math.min(parts, order.length); list++) {
             postingLists.prefetch(order[list].offset(), order[list].length());
         }
         this.plan = plan;
         this.order = order; // last: a part that reads it sees the plan
+    }
+
+    /**
+     * Returns the estimated heap the plan holds while the parts run: the order of posting lists and, if the parts share them, the
+     * quantized queries.
+     */
+    public long ramBytesUsed() {
+        return ramBytesUsed;
+    }
+
+    /**
+     * Returns how many centroids the query is quantized against to score these lists: their parents, or the segment's centroid for
+     * lists without one.
+     */
+    static int countQueryCentroids(PostingMetadata[] lists) {
+        IntHashSet ordinals = new IntHashSet();
+        for (PostingMetadata list : lists) {
+            ordinals.add(list.queryCentroidOrdinal());
+        }
+        return ordinals.size();
+    }
+
+    /** Returns the quantized queries the parts share, or null if each part quantizes the query on its own. */
+    @Nullable
+    Map<Integer, QueryQuantizerResult> sharedQuantizedQueries() {
+        return sharedQuantizedQueries;
     }
 
     /** Plans the scan of a segment with nothing to search: its parts return at once. */
@@ -173,10 +216,14 @@ public final class IVFSegmentScan {
      */
     private void finish(PostingVisitor visitor, IndexInput postingLists, KnnCollector collector) throws IOException {
         gatherHitsInto(collector);
+        // the shared cache is only accounted for the planned lists, so continue with the visitor's own
+        visitor.setQuantizedQueryCache(null);
         int firstNotTaken = Math.min(nextList.get(), order.length);
         // alone from here, so one posting list ahead is prefetched, as in a search on its own
         CentroidIterator postings = new PrefetchingCentroidIterator(postingsFrom(firstNotTaken), postingLists);
         visitPostingLists(postings, plan, visitor, collector, budgetUsed.get(), docsScored.get());
+        assert sharedQuantizedQueries == null || sharedQuantizedQueries.size() <= sharedQueryCount
+            : "shared " + sharedQuantizedQueries.size() + " quantized queries, accounted for " + sharedQueryCount;
     }
 
     /** The posting lists from the {@code from}-th of the order on: the rest of the order, then the rest of the centroid order. */

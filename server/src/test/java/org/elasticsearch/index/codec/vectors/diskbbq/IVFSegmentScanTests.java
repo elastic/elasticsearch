@@ -38,12 +38,15 @@ import java.util.function.Supplier;
 
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.everyItem;
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.in;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.notNullValue;
+import static org.hamcrest.Matchers.nullValue;
 
 /**
  * The parts of a scan, with visitors standing in for a format's: the scan only asks a visitor for a list's size and to visit
@@ -135,6 +138,42 @@ public class IVFSegmentScanTests extends ESTestCase {
         assertThat(inParts, equalTo(firstLists(inParts.size())));
     }
 
+    /**
+     * The plan's estimated heap: each list in the order, plus one quantized query per centroid the lists are quantized against if
+     * the parts share them.
+     */
+    public void testRamBytesUsed() throws IOException {
+        int queryCentroids = randomIntBetween(2, 20);
+        PostingMetadata[] order = new PostingMetadata[randomIntBetween(queryCentroids + 1, 4 * queryCentroids)];
+        for (int i = 0; i < order.length; i++) {
+            // every centroid at least once, with gaps between their ordinals
+            int centroid = i < queryCentroids ? i : randomInt(queryCentroids - 1);
+            order[i] = new PostingMetadata((long) i * LIST_BYTES, LIST_BYTES, 3 * centroid, 0f);
+        }
+        assertThat(IVFSegmentScan.countQueryCentroids(order), equalTo(queryCentroids));
+        // lists without a parent are all quantized against the segment's centroid
+        assertThat(IVFSegmentScan.countQueryCentroids(lists(5)), equalTo(1));
+
+        SegmentSearchPlan plan = new SegmentSearchPlan(iteratorOf(), 10, 100, 1f, null);
+        IndexInput postingLists = new ByteBuffersIndexInput(new ByteBuffersDataInput(List.of(ByteBuffer.allocate(1))), "lists");
+        IVFSegmentScan notShared = new IVFSegmentScan(2);
+        notShared.setPlan(plan, order, 0, postingLists);
+        assertThat(notShared.sharedQuantizedQueries(), nullValue());
+        // a list's metadata plus its slot in the order
+        long orderBytes = notShared.ramBytesUsed();
+        assertThat(orderBytes, greaterThanOrEqualTo(32L * order.length));
+        assertThat(orderBytes, lessThan(64L * (order.length + 1)));
+
+        int quantizedQueryBytes = randomIntBetween(1, 4096);
+        IVFSegmentScan shared = new IVFSegmentScan(2);
+        shared.setPlan(plan, order, quantizedQueryBytes, postingLists);
+        assertThat(shared.sharedQuantizedQueries(), notNullValue());
+        // a shared query's packed bytes plus the objects holding them
+        long sharedQueryBytes = shared.ramBytesUsed() - orderBytes;
+        assertThat(sharedQueryBytes, greaterThanOrEqualTo((long) queryCentroids * (quantizedQueryBytes + 100)));
+        assertThat(sharedQueryBytes, lessThan((long) queryCentroids * (quantizedQueryBytes + 300)));
+    }
+
     /** The lists a filtered search visits on its own, with a collector of k hits. */
     private static Set<Long> aloneVisits(PostingMetadata[] all, int k) throws IOException {
         Set<Long> visited = new HashSet<>();
@@ -154,7 +193,7 @@ public class IVFSegmentScanTests extends ESTestCase {
     /** Plans the scan with that order. It asks for the first list of each part through a view that logs "first prefetch". */
     private static void plan(IVFSegmentScan scan, SegmentSearchPlan plan, PostingMetadata[] order, List<String> events) throws IOException {
         IndexInput postingLists = new ByteBuffersIndexInput(new ByteBuffersDataInput(List.of(ByteBuffer.allocate(1))), "lists");
-        scan.setPlan(plan, order, new FilterIndexInput("logging", postingLists) {
+        scan.setPlan(plan, order, 0, new FilterIndexInput("logging", postingLists) {
             @Override
             public void prefetch(long offset, long length) {
                 events.add("first prefetch " + offset / LIST_BYTES);

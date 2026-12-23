@@ -659,10 +659,12 @@ public class ES940DiskBBQVectorsReader extends IVFVectorsReader<ES940DiskBBQVect
         return new MemorySegmentPostingsVisitor(queryQuantizer, quantEncoding, indexInput, fieldInfo, acceptDocs);
     }
 
+    private record QueryQuantizerResult(OptimizedScalarQuantizer.QuantizationResult queryCorrections, ScoringQuery quantizedTarget) {}
+
     private static final int QUERY_CACHE_SIZE = 16;
 
     private static class QueryQuantizer {
-        private Map<Integer, QueryQuantizerResult> cache;
+        private final LinkedHashMap<Integer, QueryQuantizerResult> cache;
         private final ES940DiskBBQVectorsFormat.QuantEncoding quantEncoding;
         private final float[] target;
         private final float[] scratch;
@@ -709,11 +711,6 @@ public class ES940DiskBBQVectorsReader extends IVFVectorsReader<ES940DiskBBQVect
             this.nextCentroidOrdinal = centroidOrdinal;
         }
 
-        /** Caches quantizations in the segment's shared map, which never evicts: no array another part reads is reused. */
-        void setCache(Map<Integer, QueryQuantizerResult> cache) {
-            this.cache = cache;
-        }
-
         void quantizeQueryIfNecessary() throws IOException {
             if (nextCentroidOrdinal != currentCentroidOrdinal) {
                 var quantized = cache.get(nextCentroidOrdinal);
@@ -744,10 +741,7 @@ public class ES940DiskBBQVectorsReader extends IVFVectorsReader<ES940DiskBBQVect
                 quantEncoding.packQuery(quantizationScratch, quantizedQuery);
                 currentCentroidOrdinal = nextCentroidOrdinal;
                 result = new QueryQuantizerResult(queryCorrections, new ScoringQuery(quantizedQuery));
-                QueryQuantizerResult published = cache.putIfAbsent(nextCentroidOrdinal, result);
-                if (published != null) {
-                    result = published; // another part of the segment quantized it first
-                }
+                cache.put(nextCentroidOrdinal, result);
             }
         }
 
@@ -818,11 +812,6 @@ public class ES940DiskBBQVectorsReader extends IVFVectorsReader<ES940DiskBBQVect
                 BULK_SIZE,
                 bitEncoding
             );
-        }
-
-        @Override
-        public void setQuantizedQueryCache(Map<Integer, QueryQuantizerResult> cache) {
-            queryQuantizer.setCache(cache);
         }
 
         @Override

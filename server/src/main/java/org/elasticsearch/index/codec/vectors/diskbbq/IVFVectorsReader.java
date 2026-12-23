@@ -31,6 +31,7 @@ import org.apache.lucene.store.IOContext;
 import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.util.Bits;
 import org.elasticsearch.core.IOUtils;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.codec.vectors.GenericFlatVectorReaders;
 import org.elasticsearch.index.codec.vectors.OptimizedScalarQuantizer;
 import org.elasticsearch.index.codec.vectors.cluster.ClusteringFloatVectorValues;
@@ -464,7 +465,12 @@ public abstract class IVFVectorsReader<E extends IVFVectorsReader.FieldEntry> ex
             ? budget
             : filteredContinuationBudget(budget, plan.percentFiltered(), knnCollector.k());
         final PostingListBounds bounds = postingListBounds(query.fieldInfo(), query.entry());
-        segmentScan.setPlan(plan, postingOrder(plan.centroidOrder(), listed, bounds), query.entry().postingListSlice(ivfClusters));
+        segmentScan.setPlan(
+            plan,
+            postingOrder(plan.centroidOrder(), listed, bounds),
+            sharedQuantizedQueryBytes(query.fieldInfo(), query.entry()),
+            query.entry().postingListSlice(ivfClusters)
+        );
     }
 
     /** A query of the segment's field: what planning a search and visiting posting lists both need. */
@@ -551,7 +557,10 @@ public abstract class IVFVectorsReader<E extends IVFVectorsReader.FieldEntry> ex
         // own live docs per part (Lucene's test readers check that the acquiring thread reads them); a filter's are shared
         Bits visitorBits = acceptDocs instanceof ESAcceptDocs.BitsAcceptDocs ? acceptDocs.bits() : plan.acceptBits();
         PostingVisitor visitor = postingVisitor(query, visitorBits);
-        visitor.setQuantizedQueryCache(scan.quantizedQueryCache());
+        Map<Integer, QueryQuantizerResult> sharedQuantizedQueries = scan.sharedQuantizedQueries();
+        if (sharedQuantizedQueries != null) {
+            visitor.setQuantizedQueryCache(sharedQuantizedQueries);
+        }
         scan.search(visitor, query.entry().postingListSlice(ivfClusters), knnCollector);
     }
 
@@ -654,6 +663,14 @@ public abstract class IVFVectorsReader<E extends IVFVectorsReader.FieldEntry> ex
      * them by, a list's entry count being only in its header.
      */
     protected abstract PostingListBounds postingListBounds(FieldInfo fieldInfo, E entry) throws IOException;
+
+    /**
+     * Returns the size of the query quantized against one centroid if the parts of a split search share quantized queries
+     * ({@link PostingVisitor#setQuantizedQueryCache}), or 0 if they don't.
+     */
+    protected int sharedQuantizedQueryBytes(FieldInfo fieldInfo, E entry) {
+        return 0;
+    }
 
     /**
      * The fewest entries a posting list holds, by its length in bytes.
@@ -955,10 +972,11 @@ public abstract class IVFVectorsReader<E extends IVFVectorsReader.FieldEntry> ex
         int resetPostingsScorer(PostingMetadata metadata) throws IOException;
 
         /**
-         * Quantizes the query through {@code cache} instead of the visitor's own: one that the parts of a segment's search share,
-         * so that each centroid's is computed once. Formats that don't quantize per centroid ignore it.
+         * Sets the cache of quantized queries shared by the parts of a split search, so that the query is quantized once per
+         * centroid; {@code null} goes back to the visitor's own cache. Only formats that report
+         * {@link IVFVectorsReader#sharedQuantizedQueryBytes} use it.
          */
-        default void setQuantizedQueryCache(Map<Integer, QueryQuantizerResult> cache) {}
+        default void setQuantizedQueryCache(@Nullable Map<Integer, QueryQuantizerResult> cache) {}
 
         /** returns the number of scored documents */
         int visit(KnnCollector collector) throws IOException;

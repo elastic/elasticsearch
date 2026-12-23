@@ -249,7 +249,8 @@ abstract class AbstractIVFKnnVectorQuery extends Query implements QueryProfilerP
                 visitRatio,
                 leafInputs,
                 maxParallelTasks,
-                ContextIndexSearcher.ivfParallelScanMinVectorsToScorePerPart(indexSearcher)
+                ContextIndexSearcher.ivfParallelScanMinVectorsToScorePerPart(indexSearcher),
+                ContextIndexSearcher.getLeafCharger(indexSearcher)
             )
             : null;
         TopDocs[] perLeafResults = parallelScan != null && parallelScan.splitsALeaf()

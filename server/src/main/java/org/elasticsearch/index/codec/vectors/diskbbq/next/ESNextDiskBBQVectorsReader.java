@@ -21,6 +21,7 @@ import org.apache.lucene.util.Bits;
 import org.apache.lucene.util.LongValues;
 import org.apache.lucene.util.packed.DirectReader;
 import org.apache.lucene.util.packed.DirectWriter;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.codec.vectors.GenericFlatVectorReaders;
 import org.elasticsearch.index.codec.vectors.OptimizedScalarQuantizer;
 import org.elasticsearch.index.codec.vectors.cluster.ClusteringVectorValues;
@@ -443,6 +444,11 @@ public class ESNextDiskBBQVectorsReader extends IVFVectorsReader<ESNextDiskBBQVe
     }
 
     @Override
+    protected int sharedQuantizedQueryBytes(FieldInfo fieldInfo, NextFieldEntry entry) {
+        return entry.quantEncoding().getQueryPackedLength(fieldInfo.getVectorDimension());
+    }
+
+    @Override
     public PostingVisitor getPostingVisitor(
         FieldInfo fieldInfo,
         KnnVectorValues values,
@@ -529,6 +535,7 @@ public class ESNextDiskBBQVectorsReader extends IVFVectorsReader<ESNextDiskBBQVe
     private static final int QUERY_CACHE_SIZE = 16;
 
     private static class QueryQuantizer {
+        private final LinkedHashMap<Integer, QueryQuantizerResult> localCache;
         private Map<Integer, QueryQuantizerResult> cache;
         private final QuantEncoding quantEncoding;
         private final float[] target;
@@ -554,7 +561,7 @@ public class ESNextDiskBBQVectorsReader extends IVFVectorsReader<ESNextDiskBBQVe
             this.parentsSlice = parentsSlice;
             this.globalCentroid = globalCentroid;
 
-            this.cache = new LinkedHashMap<>(QUERY_CACHE_SIZE, 0.75f, true) {
+            this.localCache = new LinkedHashMap<>(QUERY_CACHE_SIZE, 0.75f, true) {
                 @Override
                 protected boolean removeEldestEntry(Map.Entry<Integer, QueryQuantizerResult> eldest) {
                     if (size() > QUERY_CACHE_SIZE) {
@@ -564,15 +571,18 @@ public class ESNextDiskBBQVectorsReader extends IVFVectorsReader<ESNextDiskBBQVe
                     return false;
                 }
             };
+            this.cache = localCache;
         }
 
         void reset(int centroidOrdinal) {
             this.nextCentroidOrdinal = centroidOrdinal;
         }
 
-        /** Caches quantizations in the segment's shared map, which never evicts: no array another part reads is reused. */
-        void setCache(Map<Integer, QueryQuantizerResult> cache) {
-            this.cache = cache;
+        /** Uses {@code sharedCache}, shared by the parts of a split search, instead of the local cache; {@code null} switches back. */
+        void setCache(@Nullable Map<Integer, QueryQuantizerResult> sharedCache) {
+            this.cache = sharedCache != null ? sharedCache : localCache;
+            // the shared cache never evicts, so a leftover evicted array would be reused for every new entry
+            this.evictedQuantizedQuery = null;
         }
 
         void quantizeQueryIfNecessary() throws IOException {
@@ -778,7 +788,7 @@ public class ESNextDiskBBQVectorsReader extends IVFVectorsReader<ESNextDiskBBQVe
         }
 
         @Override
-        public void setQuantizedQueryCache(Map<Integer, QueryQuantizerResult> cache) {
+        public void setQuantizedQueryCache(@Nullable Map<Integer, QueryQuantizerResult> cache) {
             queryQuantizer.setCache(cache);
         }
 

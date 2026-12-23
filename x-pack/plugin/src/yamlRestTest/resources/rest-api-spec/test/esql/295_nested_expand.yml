@@ -524,6 +524,66 @@ setup:
   - match: { values.1: [null] }
 
 ---
+"An object where another index nests reads no source-only flattened key of the inner nested objects":
+  - requires:
+      test_runner_features: [capabilities, allowed_warnings_regex]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [nested_type_conflicts, flattened_keys]
+      reason: "an object where another index nests is no conflict, and flattened keys are behind a feature flag"
+  - do:
+      indices.create:
+        index: ne_scope_key_object
+        body:
+          mappings:
+            properties:
+              items:
+                type: nested
+                properties:
+                  sub:
+                    properties:
+                      attrs:
+                        type: flattened
+                        index: false
+                        doc_values: false
+  - do:
+      indices.create:
+        index: ne_scope_key_nested
+        body:
+          mappings:
+            properties:
+              items:
+                type: nested
+                properties:
+                  sub:
+                    type: nested
+                    properties:
+                      attrs:
+                        type: flattened
+                        index: false
+                        doc_values: false
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - { "index": { "_index": "ne_scope_key_object", "_id": "a" } }
+          - { "items": [ { "sub": { "attrs": { "color": "o" } } } ] }
+          - { "index": { "_index": "ne_scope_key_nested", "_id": "b" } }
+          - { "items": [ { "sub": [ { "attrs": { "color": "n" } } ] } ] }
+  - match: { errors: false }
+  - do:
+      allowed_warnings_regex:
+        - "No limit defined, adding default limit of \\[.*\\]"
+      esql.query:
+        body:
+          query: 'FROM ne_scope_key_object, ne_scope_key_nested | NESTED_EXPAND items | KEEP items.sub.attrs.color | SORT items.sub.attrs.color'
+  - length: { values: 2 }
+  - match: { values.0: ["o"] }
+  - match: { values.1: [null] }
+
+---
 "A collection that another index nests inside another collection is only a child":
   - requires:
       test_runner_features: [capabilities, allowed_warnings_regex]

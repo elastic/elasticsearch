@@ -16,11 +16,13 @@ import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
+import org.elasticsearch.xpack.esql.core.type.NestedEsField;
 
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.hamcrest.Matchers.aMapWithSize;
@@ -81,6 +83,41 @@ public class IndexNestedFieldsTests extends ESTestCase {
             assertThat(resolve(responses), aMapWithSize(n));
             assertThat("mappings: " + n, lookups.get(), lessThanOrEqualTo(10L * n));
         }
+    }
+
+    /** Whether other nested objects hold a child too is known from collecting the children, not looked for in every collection. */
+    public void testBuildingTheChildrenDoesNotSearchTheOtherCollections() {
+        assumeTrue("the nested type needs the nested feature flag", DataType.NESTED.supportedVersion().supportedLocally());
+        int n = 100;
+        List<FieldCapabilitiesIndexResponse> responses = new ArrayList<>();
+        Map<String, EsField> columns = new HashMap<>();
+        for (int i = 0; i < n; i++) {
+            responses.add(response("idx" + i, "mapping" + i, byName(field("p" + i, "nested"), field("p" + i + ".v", "keyword"))));
+            columns.put("p" + i, new EsField("p" + i, DataType.NESTED, Map.of(), false, EsField.TimeSeriesFieldType.NONE));
+        }
+        IndexNestedFields.Children children = IndexNestedFields.Children.collect(responses, Set.of());
+        AtomicLong searches = new AtomicLong();
+        children.byCollection().replaceAll((collection, names) -> new HashMap<>(names) {
+            @Override
+            public boolean containsKey(Object key) {
+                searches.incrementAndGet();
+                return super.containsKey(key);
+            }
+        });
+        IndexNestedFields.giveCollectionsTheirChildren(
+            columns,
+            null,
+            children,
+            (name, fullName, collection, occurrences) -> new EsField(
+                name,
+                DataType.KEYWORD,
+                Map.of(),
+                true,
+                EsField.TimeSeriesFieldType.NONE
+            )
+        );
+        assertThat(((NestedEsField) columns.get("p0")).children(), aMapWithSize(1));
+        assertThat(searches.get(), lessThanOrEqualTo((long) n));
     }
 
     private static Map<String, EsField> resolve(List<FieldCapabilitiesIndexResponse> responses) {

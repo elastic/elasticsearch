@@ -140,15 +140,17 @@ final class IndexNestedFields {
      *
      * @param byCollection the fields of the nested objects of each collection, by their full name
      * @param runtimeFields the runtime fields that some index names under each collection, which are fields of the top-level documents
+     * @param inManyCollections the names that are a field of the nested objects of more than one collection
      */
     record Children(
         List<FieldCapabilitiesIndexResponse> responses,
         Map<String, Map<String, List<IndexFieldCapabilities>>> byCollection,
-        Map<String, Set<String>> runtimeFields
+        Map<String, Set<String>> runtimeFields,
+        Set<String> inManyCollections
     ) {
         /** @param keyNames the names the query uses that may be keys of a {@code flattened} field under a nested object */
         static Children collect(List<FieldCapabilitiesIndexResponse> responses, Set<String> keyNames) {
-            Children children = new Children(responses, new HashMap<>(), new HashMap<>());
+            Children children = new Children(responses, new HashMap<>(), new HashMap<>(), new HashSet<>());
             if (NESTED.supportedVersion().supportedLocally() == false) {
                 return children;
             }
@@ -185,13 +187,21 @@ final class IndexNestedFields {
             // A name that an index maps as a field is that field in the indices where it is a key: they read the key as its type
             Set<String> mappedNames = new HashSet<>();
             children.byCollection.values().forEach(names -> names.forEach((name, caps) -> {
-                if (caps.stream().anyMatch(fc -> isObject(fc) == false && isNested(fc) == false)) {
+                if (caps.stream().anyMatch(fc -> isObject(fc) == false)) {
                     mappedNames.add(name);
                 }
             }));
             for (ChildKey key : keys) {
                 if (mappedNames.contains(key.name()) == false) {
                     children.occurrences(key.collection(), key.name()).add(key.key());
+                }
+            }
+            Set<String> names = new HashSet<>();
+            for (Map<String, List<IndexFieldCapabilities>> fields : children.byCollection.values()) {
+                for (String name : fields.keySet()) {
+                    if (names.add(name) == false) {
+                        children.inManyCollections.add(name);
+                    }
                 }
             }
             return children;
@@ -231,7 +241,7 @@ final class IndexNestedFields {
                     name = name.substring(dot + 1);
                 }
                 EsField leaf = merger.merge(name, fullName, path, names.get(fullName));
-                if (child && ownerCount(fullName) > 1) {
+                if (child && inManyCollections.contains(fullName)) {
                     leaf = new InvalidMappedRoleField(leaf.getName(), ownershipConflict(fullName), leaf.getProperties());
                 } else if (leaf.getDataType() == NESTED) {
                     leaf = collection(fullName, leaf, merger);
@@ -239,16 +249,6 @@ final class IndexNestedFields {
                 fields.put(name, leaf);
             }
             return new NestedEsField(field, nestedFields, runtimeFields.getOrDefault(path, Set.of()));
-        }
-
-        private int ownerCount(String name) {
-            int owners = 0;
-            for (Map<String, List<IndexFieldCapabilities>> names : byCollection.values()) {
-                if (names.containsKey(name)) {
-                    owners++;
-                }
-            }
-            return owners;
         }
 
         /**

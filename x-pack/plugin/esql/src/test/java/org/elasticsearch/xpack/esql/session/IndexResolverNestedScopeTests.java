@@ -19,6 +19,7 @@ import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.InvalidMappedRoleField;
 import org.elasticsearch.xpack.esql.core.type.NestedEsField;
 import org.elasticsearch.xpack.esql.core.type.PotentiallyUnmappedSingleTypeEsField;
+import org.elasticsearch.xpack.esql.core.type.TextEsField;
 import org.elasticsearch.xpack.esql.core.type.TypeConflictedField;
 
 import java.util.ArrayList;
@@ -34,6 +35,7 @@ import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasKey;
+import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.not;
 
@@ -144,6 +146,70 @@ public class IndexResolverNestedScopeTests extends ESTestCase {
         );
         assertThat(mapping.get("a").getProperties().get("b").getDataType(), equalTo(DataType.LONG));
         assertThat(((NestedEsField) mapping.get("a")).children().get("b").getDataType(), equalTo(DataType.LONG));
+    }
+
+    /** A nested mapping that is no collection, as another index nests the name deeper, is no type of the field. */
+    public void testANestedMappingThatIsNoCollectionTakesNoPartInTheConflictOfTheOthers() {
+        assumeNestedType();
+        Map<String, EsField> mapping = resolve(
+            true,
+            index("a", field("a", "object"), field("a.b", "nested"), field("a.b.v", "keyword")),
+            index("b", field("a", "nested"), field("a.b", "long")),
+            index("c", field("a", "object"), field("a.b", "long")),
+            index("d", field("a", "object"), field("a.b", "keyword"))
+        );
+        assertThat(
+            ((TypeConflictedField) mapping.get("a").getProperties().get("b")).getTypesToIndices(),
+            equalTo(Map.of("long", Set.of("c"), "keyword", Set.of("d")))
+        );
+    }
+
+    /** As for its types, the analyzers of a text field are those of the indices it is merged from. */
+    public void testANestedMappingThatIsNoCollectionHasNoAnalyzer() {
+        assumeNestedType();
+        FieldCapabilitiesResponse caps = FieldCapabilitiesResponse.builder()
+            .withIndexResponses(
+                List.of(
+                    index("a", field("a", "object"), field("a.b", "nested"), field("a.b.v", "keyword")),
+                    index("b", field("a", "nested"), field("a.b", "long")),
+                    index("c", field("a", "object"), new IndexFieldCapabilitiesBuilder("a.b", "text").indexAnalyzer("standard").build()),
+                    index("d", field("a", "object"), new IndexFieldCapabilitiesBuilder("a.b", "text").indexAnalyzer("english").build())
+                )
+            )
+            .build();
+        Map<String, EsField> mapping = IndexResolver.mergedMappings(
+            "*",
+            false,
+            new IndexResolver.FieldsInfo(caps, TransportVersion.current(), false, false, false, false, true, false, true, null, true),
+            false,
+            IndexResolver.DO_NOT_GROUP
+        ).get().mapping();
+        assertThat(((TextEsField) mapping.get("a").getProperties().get("b")).analyzerGroups(), hasSize(2));
+    }
+
+    /** A name that some index maps as a field, of the nested type as of any other, is no key of a flattened field in the others. */
+    public void testANameThatIsNestedInOneIndexIsNoKeyOfAFlattenedFieldInAnother() {
+        assumeNestedType();
+        Map<String, EsField> mapping = resolve(
+            new IndexResolver.NamedFields(Set.of("p.q"), Set.of()),
+            true,
+            index("a", field("p", "object"), field("p.q", "nested"), field("p.q.v", "keyword")),
+            index("b", field("p", "flattened"))
+        );
+        NestedEsField q = (NestedEsField) mapping.get("p").getProperties().get("q");
+        assertThat(q.children().keySet(), contains("v"));
+    }
+
+    public void testANameThatIsNestedInsideACollectionIsNoKeyOfAFlattenedChildInAnother() {
+        assumeNestedType();
+        Map<String, EsField> mapping = resolve(
+            new IndexResolver.NamedFields(Set.of("items.p.q"), Set.of()),
+            true,
+            index("a", field("items", "nested"), field("items.p", "object"), field("items.p.q", "nested"), field("items.p.q.v", "keyword")),
+            index("b", field("items", "nested"), field("items.p", "flattened"))
+        );
+        NestedEsField q = (NestedEsField) nestedLeaf(mapping, "items", "p").getProperties().get("q");
+        assertThat(q.children().keySet(), contains("v"));
     }
 
     public void testPartiallyMappedNestedParentIsNotWrappedAsPotentiallyUnmapped() {

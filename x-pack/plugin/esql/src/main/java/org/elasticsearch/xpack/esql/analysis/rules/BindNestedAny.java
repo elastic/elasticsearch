@@ -545,7 +545,6 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
         return datasetOwner(attribute, input.output());
     }
 
-    /** Whether the predicate names a dataset's list column, or reads a field of one. */
     /**
      * The name of the collection column of {@code output} that {@code nested} reads: its collection argument, or the longest leading
      * part of a name of its body that is one. {@code null} if it reads none.
@@ -571,6 +570,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
         return column != null && column.dataType() == DataType.NESTED;
     }
 
+    /** Whether the predicate names a dataset's list column, or reads a field of one. */
     private static boolean readsDataset(NestedAny nested, LogicalPlan input) {
         if (nested.collection() instanceof DatasetNestedAttribute) {
             return true;

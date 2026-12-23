@@ -618,7 +618,7 @@ public class IndexResolver {
         private boolean isLeaf(String name) {
             for (FieldCapabilitiesIndexResponse response : caps.getIndexResponses()) {
                 IndexFieldCapabilities fc = response.get().get(name);
-                if (fc != null && isObject(fc) == false && isNested(fc) == false && nestedOwner(fc, response.get()) == null) {
+                if (fc != null && isObject(fc) == false && nestedOwner(fc, response.get()) == null) {
                     return true;
                 }
             }
@@ -935,7 +935,7 @@ public class IndexResolver {
                 // A nested parent that the nodes cannot use yet is unsupported in every mapping, not a conflict between them.
                 boolean unsupportedNestedParent = type == UNSUPPORTED && isNested(first) && isNested(fc);
                 if (type != EsqlDataTypeRegistry.INSTANCE.fromEs(fc.type(), fc.metricType()) && unsupportedNestedParent == false) {
-                    return conflictingTypes(name, fullName, fieldsInfo, indexDedupCache, timeSeriesFieldType, collection);
+                    return conflictingTypes(name, fullName, fcs, fieldsInfo, indexDedupCache, timeSeriesFieldType, collection);
                 }
             }
             for (IndexFieldCapabilities fc : rest) {
@@ -1009,7 +1009,7 @@ public class IndexResolver {
         } else if (analyzer != null || fcs.stream().anyMatch(fc -> fc.indexAnalyzer() != null)) {
             // A non-null first analyzer that is not shared is already a conflict; otherwise look for any named peer.
             unknown = TextEsField.UnknownAnalyzer.CONFLICT;
-            groups = fieldsInfo.needsAnalyzerGroups() ? analyzerGroups(fullName, fieldsInfo, collection) : null;
+            groups = fieldsInfo.needsAnalyzerGroups() ? analyzerGroups(fullName, fcs, fieldsInfo, collection) : null;
         } else if (fcs.stream().anyMatch(IndexFieldCapabilities::indexLocalAnalyzer)) {
             unknown = TextEsField.UnknownAnalyzer.INDEX_LOCAL;
         } else {
@@ -1019,11 +1019,16 @@ public class IndexResolver {
     }
 
     /** Like {@link #conflictingTypes}, walks every index response since {@code fcs} is deduplicated by mapping hash. */
-    private static List<IndexAnalyzerGroup> analyzerGroups(String fullName, FieldsInfo fieldsInfo, @Nullable String collection) {
+    private static List<IndexAnalyzerGroup> analyzerGroups(
+        String fullName,
+        List<IndexFieldCapabilities> fcs,
+        FieldsInfo fieldsInfo,
+        @Nullable String collection
+    ) {
         Map<String, IndexAnalyzerGroup.Analyzer> analyzerByIndex = new LinkedHashMap<>();
         for (FieldCapabilitiesIndexResponse ir : fieldsInfo.caps().getIndexResponses()) {
             IndexFieldCapabilities fc = ir.get().get(fullName);
-            if (fc != null && isLeaf(fc, fieldsInfo) && Objects.equals(fieldsInfo.nestedOwner(fc, ir.get()), collection)) {
+            if (fc != null && givesItsType(fc, ir.get(), fcs, fieldsInfo, collection)) {
                 // IndexFieldCapabilities already normalizes the gap to the default when the name is null.
                 analyzerByIndex.put(
                     ir.getIndexName(),
@@ -1120,6 +1125,7 @@ public class IndexResolver {
     private static EsField conflictingTypes(
         String name,
         String fullName,
+        List<IndexFieldCapabilities> fcs,
         FieldsInfo fieldsInfo,
         // If this isn't null, it also means we need to create CompactInvalidMappedField instead of InvalidMappedField.
         @Nullable Map<Set<String>, Set<String>> indexDedupCache,
@@ -1129,7 +1135,7 @@ public class IndexResolver {
         Map<DataType, Set<String>> typesToIndices = new TreeMap<>();
         for (FieldCapabilitiesIndexResponse ir : fieldsInfo.caps().getIndexResponses()) {
             IndexFieldCapabilities fc = ir.get().get(fullName);
-            if (fc != null && isLeaf(fc, fieldsInfo) && Objects.equals(fieldsInfo.nestedOwner(fc, ir.get()), collection)) {
+            if (fc != null && givesItsType(fc, ir.get(), fcs, fieldsInfo, collection)) {
                 DataType type = EsqlDataTypeRegistry.INSTANCE.fromEs(fc.type(), fc.metricType());
                 if (type == UNSUPPORTED) {
                     return unsupported(name, fc);
@@ -1143,6 +1149,23 @@ public class IndexResolver {
         Map<String, Set<String>> stringKeyed = new TreeMap<>();
         typesToIndices.forEach((type, indices) -> stringKeyed.put(type.typeName(), indices));
         return new InvalidMappedField(name, stringKeyed, timeSeriesFieldType);
+    }
+
+    /**
+     * Whether the field made of {@code fcs}, the occurrences in {@code collection}, takes its type from {@code fc}, what one of
+     * the indices maps. A nested mapping that {@link IndexNestedFields#dropNestedParentsOfNamesMappedOtherwise} dropped is not
+     * among the occurrences.
+     */
+    private static boolean givesItsType(
+        IndexFieldCapabilities fc,
+        Map<String, IndexFieldCapabilities> fields,
+        List<IndexFieldCapabilities> fcs,
+        FieldsInfo fieldsInfo,
+        @Nullable String collection
+    ) {
+        return isLeaf(fc, fieldsInfo)
+            && Objects.equals(fieldsInfo.nestedOwner(fc, fields), collection)
+            && (isNested(fc) == false || fcs.stream().anyMatch(IndexResolver::isNested));
     }
 
     /** The field of {@code fields} that {@code name} is under and that holds it as a key, if any. */

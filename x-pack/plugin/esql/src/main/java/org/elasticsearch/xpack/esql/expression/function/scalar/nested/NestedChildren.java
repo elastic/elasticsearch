@@ -132,16 +132,16 @@ public final class NestedChildren implements Releasable {
                     // As for a top-level column, an unsupported child reads as nulls without asking its mapper for a loader
                     return ValuesSourceReaderOperator.LOAD_CONSTANT_NULLS;
                 }
+                if (path.equals(context.executionContext().nestedLookup().getNestedParent(name)) == false) {
+                    // This shard holds the field in a nested object inside the children, which its _source would otherwise leak
+                    return ValuesSourceReaderOperator.LOAD_CONSTANT_NULLS;
+                }
                 MappedFieldType fieldType = context.fieldType(name);
                 if (fieldType instanceof FlattenedFieldMapper.KeyedFlattenedFieldType) {
                     return keyChild(context, driverContext, name, type, union, settings, configuration);
                 }
                 if (fieldType instanceof AbstractScriptFieldType) {
                     // A script field type, such as a runtime field, runs on the parent documents, so this shard has no such child
-                    return ValuesSourceReaderOperator.LOAD_CONSTANT_NULLS;
-                }
-                if (path.equals(context.executionContext().nestedLookup().getNestedParent(name)) == false) {
-                    // This shard holds the field in a nested object inside the children, which its _source would otherwise leak
                     return ValuesSourceReaderOperator.LOAD_CONSTANT_NULLS;
                 }
                 BlockLoader loader = context.nestedChildBlockLoader(

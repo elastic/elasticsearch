@@ -1829,6 +1829,7 @@ public class FileSplitProvider implements SplitProvider {
         if (cache == null || cache.isEnabled() == false || storageRegistry == null || pattern == null) {
             return null;
         }
+        int maxFiles = listingService.maxDiscoveredFiles();
         FileList cached;
         ExternalSourceCacheService.PrefixListingEntry prefix = null;
         QueryListing listing = null;
@@ -1839,6 +1840,9 @@ public class FileSplitProvider implements SplitProvider {
             }
             ListingCacheKey key = unboundedListingCacheKey(listing);
             cached = cache.getListingIfPresent(key);
+            if (cached == null && canReuseHandedCompleteListing(handedContext, cache, key, maxFiles)) {
+                cached = handedContext.fileList();
+            }
             if (cached == null && listing.provider().supportsDurableContinuation()) {
                 prefix = cache.getPrefixListingIfPresent(key);
             }
@@ -1847,7 +1851,6 @@ public class FileSplitProvider implements SplitProvider {
         } finally {
             StorageProviderCache.closeLease(listing == null ? null : listing.provider());
         }
-        int maxFiles = listingService.maxDiscoveredFiles();
         final FileList snapshot;
         final ListingResume tailResume;
         if (cached != null) {
@@ -1902,6 +1905,40 @@ public class FileSplitProvider implements SplitProvider {
                 pager.close();
             }
         }
+    }
+
+    /**
+     * Reuses the query's complete Phase-1 {@link FileList} on a canonical cache miss when its
+     * query-local provenance matches both {@code scanKey} and the current invalidation generation.
+     * Accepted divergences from shared-cache residency: entry-ceiling, idle-flight, and TTL checks
+     * are skipped because this is the same query's own Phase-1 snapshot and remains guarded by the
+     * query memory breaker ({@code reservePage(snapshotBytes)}).
+     */
+    private boolean canReuseHandedCompleteListing(
+        SplitDiscoveryContext handedContext,
+        ExternalSourceCacheService cache,
+        ListingCacheKey scanKey,
+        int maxFiles
+    ) {
+        if (handedContext.resume() != null
+            || isReducingPagedScan(handedContext)
+            || FileOrderConfig.forListing(handedContext.config()).equals(FileOrderConfig.DEFAULT) == false
+            || ExternalSourceResolver.effectiveSchemaResolution(handedContext.config()) != FormatReader.SchemaResolution.FIRST_FILE_WINS
+            || isRangeAwareShape(handedContext)) {
+            return false;
+        }
+        FileList handed = handedContext.fileList();
+        if (handed == null
+            || handed.isResolved() == false
+            || handed.isEmpty()
+            || DatasetDiscovery.shared(handed).schemaListingIsComplete() == false
+            || handed.fileCount() > maxFiles) {
+            return false;
+        }
+        FileList.CanonicalListingProvenance provenance = handed.canonicalListingProvenance();
+        return provenance != null
+            && scanKey.equals(provenance.canonicalKey())
+            && cache.captureListingGeneration(scanKey) == provenance.generation();
     }
 
     @Nullable

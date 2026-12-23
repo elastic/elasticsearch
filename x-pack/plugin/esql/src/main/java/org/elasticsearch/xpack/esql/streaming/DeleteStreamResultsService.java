@@ -116,7 +116,7 @@ public class DeleteStreamResultsService {
             if (hasCancelTaskPrivilege) {
                 deleteStream(streamId, task, forceDelete, l);
             } else {
-                checkOwner(id, task, l.delegateFailureAndWrap((l2, owner) -> deleteStream(streamId, task, forceDelete, l2)));
+                checkOwner(id, task, l.delegateFailureAndWrap((l2, ignored) -> deleteStream(streamId, task, forceDelete, l2)));
             }
         }));
     }

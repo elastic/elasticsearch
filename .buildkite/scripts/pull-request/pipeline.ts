@@ -6,6 +6,7 @@ import { execSync } from "child_process";
 import type { BuildkitePipeline, BuildkiteRetry, BuildkiteStep, EsPipeline, EsPipelineConfig } from "./types.ts";
 import { getBwcVersions, getSnapshotBwcVersions } from "./bwc-versions.ts";
 import { getLaterBranches } from "./later-branches.ts";
+import { DEFAULT_TEST_PARTS_DIR, expandPartPlaceholders, partNumbers } from "../ci-parts/parts.ts";
 
 // Auto-retry configuration for PR pipelines.
 // - exit_status "-1": Agent/infrastructure failures (2 retries)
@@ -26,6 +27,29 @@ const AUTO_RETRY_CONFIG: BuildkiteRetry = {
 };
 
 const PROJECT_ROOT = resolve(`${import.meta.dirname}/../../..`);
+
+let TEST_PARTS_DIR = DEFAULT_TEST_PARTS_DIR;
+
+export const setTestPartsDir = (dir: string | undefined): void => {
+  TEST_PARTS_DIR = dir ?? DEFAULT_TEST_PARTS_DIR;
+};
+
+// `part-N<variant>.yml` is the template of the pull request pipelines `part-1<variant>` to `part-<parts><variant>`,
+// one per check part, with `$PART` standing for the part number.
+const PART_TEMPLATE_FILE = /^part-N(.*)\.yml$/;
+
+const pipelineSources = (directory: string, file: string): { name: string; yaml: string }[] => {
+  const yaml = readFileSync(`${directory}/${file}`, "utf-8");
+  const template = file.match(PART_TEMPLATE_FILE);
+  if (template) {
+    return partNumbers("check", TEST_PARTS_DIR).map((part) => ({
+      name: `part-${part}${template[1]}`,
+      yaml: yaml.replace(/\$PART\b/g, String(part)),
+    }));
+  }
+  // '.../build-benchmark.yml' => 'build-benchmark'
+  return [{ name: basename(file).split(".", 2)[0], yaml }];
+};
 
 const getArray = (strOrArray: string | string[] | undefined): string[] => {
   if (typeof strOrArray === "undefined") {
@@ -155,32 +179,34 @@ export const generatePipelines = (
       continue;
     }
 
-    let yaml = readFileSync(`${directory}/${file}`, "utf-8");
-    yaml = yaml.replaceAll("$SNAPSHOT_BWC_VERSIONS", JSON.stringify(getSnapshotBwcVersions()));
+    for (const source of pipelineSources(directory, file)) {
+      let yaml = source.yaml.replaceAll("$SNAPSHOT_BWC_VERSIONS", JSON.stringify(getSnapshotBwcVersions()));
 
-    if (yaml.includes("$LATER_BRANCHES")) {
-      const laterBranches = getLaterBranches(process.env["GITHUB_PR_TARGET_BRANCH"]);
-      if (laterBranches.length === 0) {
-        // Nothing is ahead of this branch, so there is no later branch to run bwc tests from.
-        // Also guards against an empty matrix dimension, which buildkite rejects.
-        continue;
+      if (yaml.includes("$LATER_BRANCHES")) {
+        const laterBranches = getLaterBranches(process.env["GITHUB_PR_TARGET_BRANCH"]);
+        if (laterBranches.length === 0) {
+          // Nothing is ahead of this branch, so there is no later branch to run bwc tests from.
+          // Also guards against an empty matrix dimension, which buildkite rejects.
+          continue;
+        }
+        yaml = yaml.replaceAll("$LATER_BRANCHES", JSON.stringify(laterBranches));
       }
-      yaml = yaml.replaceAll("$LATER_BRANCHES", JSON.stringify(laterBranches));
+
+      yaml = expandPartPlaceholders(yaml, TEST_PARTS_DIR);
+
+      const pipeline: EsPipeline = parse(yaml) || {};
+
+      pipeline.config = { ...defaults.config, ...(pipeline.config || {}) };
+      if (defaults.env) {
+        pipeline.env = { ...defaults.env, ...(pipeline.env || {}) };
+      }
+
+      const name = source.name;
+      pipeline.name = name;
+      pipeline.config["trigger-phrase"] = pipeline.config["trigger-phrase"] || `.*run\\W+elasticsearch-ci/${name}.*`;
+
+      pipelines.push(pipeline);
     }
-
-    const pipeline: EsPipeline = parse(yaml) || {};
-
-    pipeline.config = { ...defaults.config, ...(pipeline.config || {}) };
-    if (defaults.env) {
-      pipeline.env = { ...defaults.env, ...(pipeline.env || {}) };
-    }
-
-    // '.../build-benchmark.yml' => 'build-benchmark'
-    const name = basename(file).split(".", 2)[0];
-    pipeline.name = name;
-    pipeline.config["trigger-phrase"] = pipeline.config["trigger-phrase"] || `.*run\\W+elasticsearch-ci/${name}.*`;
-
-    pipelines.push(pipeline);
   }
 
   const labels = (process.env["GITHUB_PR_LABELS"] || "")

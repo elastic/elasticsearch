@@ -327,6 +327,114 @@ public class CachingStorageObjectTests extends ESTestCase {
         }
     }
 
+    public void testPartialHitEvictedBeforeReadFallsBackSingleBlockAndReleasesLeases() throws Exception {
+        Path dir = createTempDir("caching-obj-evicted-hit");
+        int blockSize = 4096;
+        byte[] content = randomByteArrayOfLength(3 * blockSize);
+        StorageIdentity id = StorageIdentity.unique();
+        AtomicInteger openBuffers = new AtomicInteger();
+        DirectBufferFactory trackingFactory = len -> {
+            openBuffers.incrementAndGet();
+            return new DirectReadBuffer(ByteBuffer.allocate(len), openBuffers::decrementAndGet);
+        };
+        List<long[]> seenGets = java.util.Collections.synchronizedList(new java.util.ArrayList<>());
+        FakeStorageObject delegate = new FakeStorageObject(id, "s3://bucket/evicted.parquet", content, "v1", content.length, 0L) {
+            @Override
+            public Releasable startReadBytesAsync(
+                long position,
+                long length,
+                DirectBufferFactory factory,
+                Executor executor,
+                ActionListener<DirectReadBuffer> listener
+            ) {
+                seenGets.add(new long[] { position, length });
+                return super.startReadBytesAsync(position, length, factory, executor, listener);
+            }
+        };
+
+        DiskSlabByteCache cache = newBlockCache(dir, 16 * 1024, blockSize, DiskSlabByteCache.DataAdmission.ALWAYS);
+        try {
+            CachingStorageObject cached = new CachingStorageObject(delegate, cache, null, 4 * blockSize);
+            // Warm blocks 0 and 2 (leave block 1 missing -> PARTIAL_HIT with hitBlocks=[0,2], missRuns=[1]).
+            assertArrayEquals(Arrays.copyOfRange(content, 0, blockSize), readAsync(cached, 0, blockSize, Runnable::run));
+            assertArrayEquals(
+                Arrays.copyOfRange(content, 2 * blockSize, 3 * blockSize),
+                readAsync(cached, 2 * blockSize, blockSize, Runnable::run)
+            );
+            cache.awaitPendingWritesForTests(5_000);
+            seenGets.clear();
+
+            // Saturate disk-read workers so the PARTIAL_HIT ReadTask queues after planning [0,2] as hits.
+            int threads = cache.readThreadsForTests();
+            CountDownLatch entered = new CountDownLatch(threads);
+            CountDownLatch release = new CountDownLatch(1);
+            for (int i = 0; i < threads; i++) {
+                cache.submitRead(new DiskSlabByteCache.ReadTask() {
+                    @Override
+                    public void run() {
+                        entered.countDown();
+                        try {
+                            release.await(10, TimeUnit.SECONDS);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
+
+                    @Override
+                    public void abort() {}
+                });
+            }
+            assertTrue("expected all disk-read workers to be occupied", entered.await(5, TimeUnit.SECONDS));
+
+            CountDownLatch latch = new CountDownLatch(1);
+            AtomicReference<byte[]> out = new AtomicReference<>();
+            AtomicReference<Exception> err = new AtomicReference<>();
+            cached.readBytesAsync(0, 3 * blockSize, trackingFactory, Runnable::run, ActionListener.wrap(buf -> {
+                try {
+                    byte[] bytes = new byte[buf.buffer().remaining()];
+                    buf.buffer().get(bytes);
+                    out.set(bytes);
+                } finally {
+                    buf.close();
+                    latch.countDown();
+                }
+            }, e -> {
+                err.set(e);
+                latch.countDown();
+            }));
+
+            // Evict only block 0 before the queued ReadTask calls tryAcquireRead.
+            DiskSlabByteCache.BlockKey block0Key = new DiskSlabByteCache.BlockKey(
+                id,
+                "s3://bucket/evicted.parquet",
+                "v1",
+                content.length,
+                0L
+            );
+            cache.invalidate(block0Key);
+            release.countDown();
+
+            assertTrue("partial hit read timed out", latch.await(5, TimeUnit.SECONDS));
+            assertNull(err.get());
+            assertArrayEquals(content, out.get());
+            assertEquals(0, openBuffers.get());
+            assertEquals(1L, cache.blockPartialHits());
+
+            // Exactly 2 backing GETs: planned interior miss block 1 + single late aligned fallback for evicted block 0.
+            // Block 2 stayed cached and was served from disk without re-fetching.
+            assertEquals(2, seenGets.size());
+            List<long[]> sorted = new java.util.ArrayList<>(seenGets);
+            sorted.sort(java.util.Comparator.comparingLong(a -> a[0]));
+            assertArrayEquals(new long[] { 0L, blockSize }, sorted.get(0));
+            assertArrayEquals(new long[] { blockSize, blockSize }, sorted.get(1));
+
+            cache.close();
+            assertEquals("all physical slabs must be deleted (no leaked ReadLease)", 0, cache.physicalSlabCount());
+        } finally {
+            cache.close();
+        }
+    }
+
     public void testScatterGatherFailureAndCancellationReleaseAllBuffersAndCallListenerOnce() throws Exception {
         Path dir = createTempDir("caching-obj-sg-cancel");
         int blockSize = 4096;

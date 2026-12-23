@@ -39,7 +39,6 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasItems;
 import static org.hamcrest.Matchers.hasKey;
 import static org.hamcrest.Matchers.hasSize;
-import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.notNullValue;
 
 public class CCSFieldCapabilitiesIT extends AbstractMultiClustersTestCase {
@@ -259,19 +258,18 @@ public class CCSFieldCapabilitiesIT extends AbstractMultiClustersTestCase {
                 .prepareCreate("index")
                 .setMapping("@timestamp", "type=date", "field1", "type=keyword", "field2", "type=long")
         );
+        var allLocal = client().prepareFieldCaps().setFields("*").get();
+        assertThat(allLocal.getIndices(), arrayContaining("index"));
+        assertThat(allLocal.get().keySet(), hasItems("@timestamp", "field1", "field2"));
+
+        var noLocal = client().prepareFieldCaps().setFields("*").setReturnLocalAll(false).get();
+        assertThat(noLocal.getIndices(), emptyArray());
+        assertThat(noLocal.get(), anEmptyMap());
+
         for (var pattern : List.of("fake-remote*:index", "fake-remote*:*")) {
-            {
-                // returnLocalAll = true by default
-                var response = client().prepareFieldCaps(pattern).setFields("*").get();
-                assertThat(response.getIndices(), arrayContaining("index"));
-                assertThat(response.get().keySet(), hasItems("@timestamp", "field1", "field2"));
-            }
-            {
-                // user can opt out by explicitly setting returnLocalAll=false
-                var response = client().prepareFieldCaps(pattern).setFields("*").setReturnLocalAll(false).get();
-                assertThat(response.getIndices(), emptyArray());
-                assertThat(response.get().keySet(), not(hasItems("@timestamp", "field1", "field2")));
-            }
+            var response = client().prepareFieldCaps(pattern).setFields("*").setReturnLocalAll(randomBoolean()).get();
+            assertThat(response.getIndices(), emptyArray());
+            assertThat(response.get(), anEmptyMap());
         }
     }
 

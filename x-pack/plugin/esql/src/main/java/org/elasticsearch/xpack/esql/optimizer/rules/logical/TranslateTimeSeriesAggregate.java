@@ -23,7 +23,6 @@ import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.expression.function.Function;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.CollectionUtils;
 import org.elasticsearch.xpack.esql.core.util.Holder;
@@ -44,6 +43,7 @@ import org.elasticsearch.xpack.esql.expression.function.scalar.date.DateTrunc;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.BinaryPlan;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
+import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.PackDims;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
@@ -166,6 +166,22 @@ import java.util.function.Consumer;
  * | STATS rate_$1=rate(post_requests), rate_$2=rate(post_requests) BY _tsid, time_bucket=bucket(@timestamp, 1minute)
  * | STATS max(rate_$1 + rate_$2) BY host_values, time_bucket
  * </pre>
+ *
+ * Dimensions are packed into a single grouping key for the second pass, and only exist again once they are unpacked. An expression
+ * that reads one next to an aggregate function is evaluated after that:
+ *
+ * <pre>
+ * TS k8s | STATS m = max(rate(request)) + length(host) BY host
+ *
+ * becomes
+ *
+ * TS k8s
+ * | STATS rate_$1=rate(request), packed=PACK_DIMS(host) BY _tsid
+ * | STATS max_$1=max(rate_$1) BY packed
+ * | UNPACK_DIMS packed INTO host
+ * | EVAL m = max_$1 + length(host)
+ * | KEEP m, host
+ * </pre>
  */
 public final class TranslateTimeSeriesAggregate extends AnalyzerRules.ParameterizedAnalyzerRule<TimeSeriesAggregate, AnalyzerContext> {
 
@@ -203,17 +219,16 @@ public final class TranslateTimeSeriesAggregate extends AnalyzerRules.Parameteri
         Holder<Boolean> requiredTimeSeriesSource = new Holder<>(Boolean.FALSE);
         TemporaryNameGenerator internalNames = new TemporaryNameGenerator.Monotonic();
         for (NamedExpression agg : aggregate.aggregates()) {
-            if (agg instanceof Alias alias && alias.child() instanceof Function function) {
-                // due to InsertDefaultInnerTimeSeriesAggregate, we'll always have a TimeSeriesAggregateFunction here
-                Expression outerAgg = function.transformDown(AggregateFunction.class, af -> {
+            if (agg instanceof Alias alias) {
+                // due to InsertDefaultInnerTimeSeriesAggregate, every input column is read by a TimeSeriesAggregateFunction here.
+                // What is left outside of them are literals and references to groupings.
+                Expression outerAgg = alias.child().transformDown(AggregateFunction.class, af -> {
                     if (af instanceof TimeSeriesAggregateFunction tsAgg) {
                         return addToFirstPass(tsAgg, timeSeriesAggs, firstPassAggs, internalNames, requiredTimeSeriesSource);
                     }
                     return withLossySummation(withoutInlineFilter(af));
                 });
                 secondPassAggs.add(new Alias(alias.source(), alias.name(), outerAgg, agg.id()));
-            } else if (agg instanceof Alias alias && alias.child() instanceof Literal) {
-                secondPassAggs.add(agg);
             }
         }
         // time-series aggregates must be grouped by _tsid (and time-bucket) first and re-group by users key
@@ -365,18 +380,33 @@ public final class TranslateTimeSeriesAggregate extends AnalyzerRules.Parameteri
             Alias packedGrouping = PackDims.newPackedGrouping(aggregate.source(), packDims.packed());
             secondPassGroupings.add(packedGrouping);
 
+            Map<NameId, Attribute> unpackedGroupings = new HashMap<>();
+            for (Expression group : aggregate.groupings()) {
+                if (Alias.unwrap(group) instanceof Attribute a && unpackDimensions.get(a.id()) instanceof Attribute unpacked) {
+                    unpackedGroupings.put(((NamedExpression) group).id(), unpacked);
+                }
+            }
+            List<NamedExpression> aggsBeforeUnpack = new ArrayList<>();
+            List<Alias> evalsAfterUnpack = new ArrayList<>();
+            for (NamedExpression agg : secondPassAggs) {
+                splitAtUnpack((Alias) agg, unpackedGroupings, internalNames, aggsBeforeUnpack, evalsAfterUnpack);
+            }
+
             var secondPhase = new Aggregate(
                 aggregate.source(),
                 packDims,
                 secondPassGroupings,
-                mergeExpressions(secondPassAggs, secondPassGroupings)
+                mergeExpressions(aggsBeforeUnpack, secondPassGroupings)
             );
-            UnpackDims unpackDims = new UnpackDims(
+            LogicalPlan unpacked = new UnpackDims(
                 aggregate.source(),
                 secondPhase,
                 packedGrouping.toAttribute(),
                 List.copyOf(unpackDimensions.values())
             );
+            if (evalsAfterUnpack.isEmpty() == false) {
+                unpacked = new Eval(aggregate.source(), unpacked, evalsAfterUnpack);
+            }
             List<NamedExpression> projects = new ArrayList<>();
             for (NamedExpression agg : secondPassAggs) {
                 projects.add(Expressions.attribute(agg));
@@ -384,14 +414,44 @@ public final class TranslateTimeSeriesAggregate extends AnalyzerRules.Parameteri
             int groupPos = 0;
             for (Expression group : aggregate.groupings()) {
                 NamedExpression g = (NamedExpression) group;
-                if (Alias.unwrap(g) instanceof Attribute a && unpackDimensions.get(a.id()) instanceof Attribute unpacked) {
-                    projects.add(unpacked.id().equals(g.id()) ? unpacked : new Alias(g.source(), g.name(), unpacked, g.id()));
+                Attribute dimension = unpackedGroupings.get(g.id());
+                if (dimension != null) {
+                    projects.add(dimension.id().equals(g.id()) ? dimension : new Alias(g.source(), g.name(), dimension, g.id()));
                 } else {
                     projects.add(Expressions.attribute(secondPassGroupings.get(groupPos++)));
                 }
             }
-            return new Project(newChild.source(), unpackDims, projects);
+            return new Project(newChild.source(), unpacked, projects);
         }
+    }
+
+    /**
+     * Adds {@code agg} to {@code aggsBeforeUnpack} as it is, unless it reads a dimension grouping outside its aggregate functions. The
+     * second pass only has the packed dimensions, so then only the aggregate functions stay there, and the expression over them moves
+     * to {@code evalsAfterUnpack}.
+     *
+     * @param unpackedGroupings the output of {@link UnpackDims} for each dimension grouping, by the id of the grouping
+     */
+    private static void splitAtUnpack(
+        Alias agg,
+        Map<NameId, Attribute> unpackedGroupings,
+        TemporaryNameGenerator internalNames,
+        List<NamedExpression> aggsBeforeUnpack,
+        List<Alias> evalsAfterUnpack
+    ) {
+        List<Alias> aggregateFunctions = new ArrayList<>();
+        Expression overAggregates = agg.child().transformDown(AggregateFunction.class, af -> {
+            Alias extracted = new Alias(af.source(), internalNames.next(af.functionName()), af, null, true);
+            aggregateFunctions.add(extracted);
+            return extracted.toAttribute();
+        });
+        if (overAggregates.anyMatch(e -> e instanceof Attribute a && unpackedGroupings.containsKey(a.id())) == false) {
+            aggsBeforeUnpack.add(agg);
+            return;
+        }
+        aggsBeforeUnpack.addAll(aggregateFunctions);
+        Expression overUnpacked = overAggregates.transformUp(Attribute.class, a -> unpackedGroupings.getOrDefault(a.id(), a));
+        evalsAfterUnpack.add(agg.replaceChild(overUnpacked));
     }
 
     /**

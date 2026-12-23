@@ -5600,6 +5600,13 @@ public class EsqlCapabilities {
          */
         FIX_TS_STATS_DUPLICATE_GROUPING_NAMES,
 
+        /**
+         * The aggregates of a {@code TS} {@code STATS} can read its groupings like those of a regular {@code STATS}, such as
+         * {@code max(rate(x)) + LENGTH(pod) BY pod} or {@code COUNT(p) BY p = TO_UPPER(pod)}. It used to fail with
+         * "optimized incorrectly".
+         */
+        FIX_TS_STATS_GROUPING_IN_AGGREGATES,
+
         // Last capability should still have a comma for fewer merge conflicts when adding new ones :)
         // This comment prevents the semicolon from being on the previous capability when Spotless formats the file.
         ;

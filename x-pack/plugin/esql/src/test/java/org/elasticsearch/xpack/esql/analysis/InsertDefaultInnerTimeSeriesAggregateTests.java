@@ -22,6 +22,7 @@ import org.elasticsearch.xpack.esql.expression.function.aggregate.Earliest;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.First;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Last;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Latest;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.TimeSeriesAggregateFunction;
 import org.elasticsearch.xpack.esql.optimizer.AbstractLogicalPlanOptimizerTests;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
@@ -34,6 +35,8 @@ import java.util.Map;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.equalToIgnoringIds;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.ignoreIds;
+import static org.hamcrest.Matchers.hasItem;
+import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.sameInstance;
 
 public class InsertDefaultInnerTimeSeriesAggregateTests extends AbstractLogicalPlanOptimizerTests {
@@ -122,6 +125,32 @@ public class InsertDefaultInnerTimeSeriesAggregateTests extends AbstractLogicalP
         );
     }
 
+    public void testGroupingOutsideAggregateFunctionIsNotWrapped() {
+        assertStatsEqual("max(network.cost) + length(pod)", "max(last_over_time(network.cost)) + length(pod)", "pod");
+        assertNoTimeSeriesAggregateOver("pod", "max(network.cost) + length(pod)", "pod");
+    }
+
+    public void testAliasedGroupingOutsideAggregateFunctionIsNotWrapped() {
+        assertNoTimeSeriesAggregateOver("p", "max(network.cost) + length(p)", "p = to_upper(pod)");
+    }
+
+    public void testConvertedGroupingOutsideAggregateFunctionIsNotWrapped() {
+        assertNoTimeSeriesAggregateOver("b", "max(network.cost) + to_long(b)", "b = tbucket(1 hour)");
+    }
+
+    public void testAliasedGroupingInsideAggregateFunctionReadsItsExpression() {
+        assertStatsEqual("count(p)", "count(to_upper(last_over_time(pod)))", "p = to_upper(pod)");
+        assertStatsEqual("max(last_over_time(p))", "max(last_over_time(to_upper(pod)))", "p = to_upper(pod)");
+    }
+
+    public void testAliasedGroupingInInlineFilterReadsItsExpression() {
+        assertStatsEqual(
+            "max(network.cost) where p == \"ONE\"",
+            "max(last_over_time(network.cost)) where to_upper(pod) == \"ONE\"",
+            "p = to_upper(pod)"
+        );
+    }
+
     /**
      * Regression test for a bug where {@link InsertDefaultInnerTimeSeriesAggregate} would throw
      * {@code unresolved_exception} instead of leaving the plan untouched when the sort argument of
@@ -205,16 +234,25 @@ public class InsertDefaultInnerTimeSeriesAggregateTests extends AbstractLogicalP
         assertThat(resultFirst.sort(), sameInstance(unresolvedSort));
     }
 
+    private void assertNoTimeSeriesAggregateOver(String grouping, String stats, String by) {
+        LogicalPlan plan = metricsAnalyzer().query(String.format(Locale.ROOT, "TS k8s | STATS s = %s BY %s", stats, by));
+        plan.forEachExpressionDown(TimeSeriesAggregateFunction.class, ts -> assertThat(ts.references().names(), not(hasItem(grouping))));
+    }
+
     private void assertStatsEqual(String stats1, String stats2) {
+        assertStatsEqual(stats1, stats2, "bucket(@timestamp, 1 minute)");
+    }
+
+    private void assertStatsEqual(String stats1, String stats2, String by) {
         var baseQuery = """
             TS k8s
-            | STATS s=%s BY bucket(@timestamp, 1 minute)
+            | STATS s=%s BY %s
             | SORT s
             | LIMIT 10
             """;
         var analyzer = metricsAnalyzer();
-        var plan1 = analyzer.query(String.format(Locale.ROOT, baseQuery, stats1));
-        var plan2 = analyzer.query(String.format(Locale.ROOT, baseQuery, stats2));
+        var plan1 = analyzer.query(String.format(Locale.ROOT, baseQuery, stats1, by));
+        var plan2 = analyzer.query(String.format(Locale.ROOT, baseQuery, stats2, by));
         assertThat(ignoreIds(normalize(plan1)), equalToIgnoringIds(normalize(plan2)));
     }
 

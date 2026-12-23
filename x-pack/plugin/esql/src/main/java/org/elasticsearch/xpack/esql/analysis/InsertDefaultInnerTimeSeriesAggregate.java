@@ -9,8 +9,10 @@ package org.elasticsearch.xpack.esql.analysis;
 
 import org.elasticsearch.common.PentaFunction;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
+import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
+import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.TypedAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
@@ -27,13 +29,18 @@ import org.elasticsearch.xpack.esql.expression.function.aggregate.Latest;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.MaxOverTime;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.MinOverTime;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.TimeSeriesAggregateFunction;
+import org.elasticsearch.xpack.esql.expression.function.grouping.GroupingFunction;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ConvertFunction;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesAggregate;
 import org.elasticsearch.xpack.esql.rule.Rule;
 
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 
 /**
  * Ensures that {@link TypedAttribute}s used inside a {@link TimeSeriesAggregate} are wrapped in a
@@ -61,6 +68,15 @@ import java.util.List;
  * EARLIEST(field) ->
  * EARLIEST(FIRST_OVER_TIME(field), MIN_OVER_TIME(@timestamp))
  * </pre>
+ * A reference to a grouping is not an input column. Outside an aggregate function it is the value of the group, so it is not wrapped.
+ * Inside one it stands for the expression of the grouping, which is computed from the input like any other argument:
+ * <pre>
+ * STATS MAX(foo) + LENGTH(p) BY p = TO_UPPER(pod) ->
+ * STATS MAX(LAST_OVER_TIME(foo)) + LENGTH(p) BY p = TO_UPPER(pod)
+ *
+ * STATS COUNT(p) BY p = TO_UPPER(pod) ->
+ * STATS COUNT(TO_UPPER(LAST_OVER_TIME(pod))) BY p = TO_UPPER(pod)
+ * </pre>
  */
 public class InsertDefaultInnerTimeSeriesAggregate extends Rule<LogicalPlan, LogicalPlan> {
     @Override
@@ -83,11 +99,24 @@ public class InsertDefaultInnerTimeSeriesAggregate extends Rule<LogicalPlan, Log
              */
             return aggregate;
         }
+        Set<NameId> groupingIds = new HashSet<>();
+        Map<NameId, Expression> aliasedGroupings = new HashMap<>();
+        for (Expression grouping : aggregate.groupings()) {
+            if (grouping instanceof NamedExpression named) {
+                groupingIds.add(named.id());
+            }
+            // The first pass groups by the time bucket, so its aggregates can read the bucket. A histogram bucket only exists in the
+            // second pass. Neither can be replaced by its expression.
+            if (grouping instanceof Alias alias && alias.child().anyMatch(GroupingFunction.class::isInstance) == false) {
+                aliasedGroupings.put(alias.id(), alias.child());
+            }
+        }
         Holder<Boolean> changed = new Holder<>(false);
         List<NamedExpression> newAggregates = aggregate.aggregates().stream().map(agg -> {
             // The actual aggregation functions in aggregates will be aliases, while the groupings in aggregates will be Attributes
             if (agg instanceof Alias alias) {
-                return alias.replaceChild(addDefaultInnerAggs(alias.child(), aggregate.timestamp(), changed));
+                Expression child = inlineGroupingsReadByAggregates(alias.child(), aliasedGroupings, changed);
+                return alias.replaceChild(addDefaultInnerAggs(child, groupingIds, aggregate.timestamp(), changed));
             } else {
                 return agg;
             }
@@ -98,7 +127,50 @@ public class InsertDefaultInnerTimeSeriesAggregate extends Rule<LogicalPlan, Log
         return aggregate.with(aggregate.groupings(), newAggregates);
     }
 
-    private static Expression addDefaultInnerAggs(Expression expression, Expression timestamp, Holder<Boolean> changed) {
+    /**
+     * Replaces references to aliased groupings with the expression of the grouping wherever they are evaluated per document: in
+     * aggregate functions and in inline filters. The alias itself is not a column of the input.
+     */
+    private static Expression inlineGroupingsReadByAggregates(
+        Expression expression,
+        Map<NameId, Expression> aliasedGroupings,
+        Holder<Boolean> changed
+    ) {
+        if (aliasedGroupings.isEmpty()) {
+            return expression;
+        }
+        return expression.transformDown(e -> switch (e) {
+            case AggregateFunction af -> inlineGroupings(af, aliasedGroupings, changed);
+            case FilteredExpression filtered -> new FilteredExpression(
+                filtered.source(),
+                filtered.delegate(),
+                inlineGroupings(filtered.filter(), aliasedGroupings, changed)
+            );
+            default -> e;
+        });
+    }
+
+    private static Expression inlineGroupings(Expression expression, Map<NameId, Expression> aliasedGroupings, Holder<Boolean> changed) {
+        return expression.transformUp(Attribute.class, attribute -> {
+            Expression grouping = aliasedGroupings.get(attribute.id());
+            if (grouping == null) {
+                return attribute;
+            }
+            changed.set(true);
+            return grouping;
+        });
+    }
+
+    /**
+     * @param groupValues ids of the groupings whose value {@code expression} reads. Empty inside an aggregate function, which reads
+     *                    the input instead.
+     */
+    private static Expression addDefaultInnerAggs(
+        Expression expression,
+        Set<NameId> groupValues,
+        Expression timestamp,
+        Holder<Boolean> changed
+    ) {
         return expression.transformDownSkipBranch((expr, skipBranch) -> {
             // the default is to end the traversal here as we're either done or a recursive call will handle it
             skipBranch.set(true);
@@ -141,12 +213,17 @@ public class InsertDefaultInnerTimeSeriesAggregate extends Rule<LogicalPlan, Log
                 );
                 case AggregateFunction af -> {
                     List<Expression> newFields = new ArrayList<>(af.fields());
-                    newFields.replaceAll(field -> addDefaultInnerAggs(field, timestamp, changed));
+                    newFields.replaceAll(field -> addDefaultInnerAggs(field, Set.of(), timestamp, changed));
                     yield af.withFields(newFields);
                 }
                 // avoid modifying filter conditions, just the delegate
-                case FilteredExpression filtered -> filtered.withDelegate(addDefaultInnerAggs(filtered.delegate(), timestamp, changed));
-                case ConvertFunction convert when expr.allMatch(e -> e instanceof ConvertFunction || e instanceof TypedAttribute) -> {
+                case FilteredExpression filtered -> filtered.withDelegate(
+                    addDefaultInnerAggs(filtered.delegate(), groupValues, timestamp, changed)
+                );
+                case TypedAttribute ta when groupValues.contains(ta.id()) -> ta;
+                case ConvertFunction convert when expr.allMatch(
+                    e -> e instanceof ConvertFunction || e instanceof TypedAttribute ta && groupValues.contains(ta.id()) == false
+                ) -> {
                     changed.set(true);
                     yield new DefaultTimeSeriesAggregateFunction(expr, timestamp);
                 }

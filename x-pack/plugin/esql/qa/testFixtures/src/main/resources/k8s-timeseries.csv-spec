@@ -1724,6 +1724,74 @@ tx:integer | pod:keyword
 967        | TWO
 ;
 
+// Same values as tsLatestByDimension, plus the length of the pod
+tsDimensionGroupingNextToAggregate
+skip_flattened_rewrite: aggregate_reads_grouping_alias
+required_capability: ts_command_v0
+required_capability: fix_aggs_multiple_input_fields
+required_capability: fix_ts_stats_grouping_in_aggregates
+
+TS k8s
+| WHERE cluster IS NOT NULL AND cluster != "" AND network.eth0.tx IS NOT NULL
+| STATS tx = LATEST(network.eth0.tx) + LENGTH(pod), len = LENGTH(pod) BY pod
+| SORT pod
+;
+
+tx:integer | len:integer | pod:keyword
+1383       | 3           | one
+1246       | 5           | three
+970        | 3           | two
+;
+
+tsExpressionGroupingNextToAggregate
+required_capability: ts_command_v0
+required_capability: fix_aggs_multiple_input_fields
+required_capability: fix_ts_stats_grouping_in_aggregates
+
+TS k8s
+| WHERE cluster IS NOT NULL AND cluster != "" AND network.eth0.tx IS NOT NULL
+| STATS tx = LATEST(network.eth0.tx) + CASE(p == "ONE", 1000, 0) BY p = TO_UPPER(pod)
+| SORT p
+;
+
+tx:integer | p:keyword
+2380       | ONE
+1241       | THREE
+967        | TWO
+;
+
+tsGroupingNextToRateMatchesEval
+skip_flattened_rewrite: aggregate_reads_grouping_alias
+required_capability: ts_command_v0
+required_capability: fix_ts_stats_grouping_in_aggregates
+
+TS k8s
+| STATS actual = MAX(RATE(network.total_cost)) + LENGTH(pod) + DATE_EXTRACT("minute_of_hour", b),
+        max_rate = MAX(RATE(network.total_cost)) BY pod, b = TBUCKET(10 minutes)
+| EVAL expected = max_rate + LENGTH(pod) + DATE_EXTRACT("minute_of_hour", b)
+| STATS matches = COUNT(*) WHERE actual == expected, differs = COUNT(*) WHERE actual != expected
+;
+
+matches:long | differs:long
+9            | 0
+;
+
+// Each pod has one time series per cluster
+tsExpressionGroupingInsideAggregate
+required_capability: ts_command_v0
+required_capability: fix_ts_stats_grouping_in_aggregates
+
+TS k8s
+| STATS series = COUNT(p), one = COUNT(p) WHERE p == "ONE" BY p = TO_UPPER(pod)
+| SORT p
+;
+
+series:long | one:long | p:keyword
+3           | 3        | ONE
+3           | 0        | THREE
+3           | 0        | TWO
+;
+
 // EARLIEST and LATEST must match FIRST and LAST sorted by @timestamp
 tsEarliestAndLatestMatchFirstAndLast
 required_capability: ts_command_v0

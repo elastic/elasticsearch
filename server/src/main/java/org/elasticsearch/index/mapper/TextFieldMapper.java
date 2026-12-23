@@ -607,6 +607,9 @@ public final class TextFieldMapper extends FieldMapper {
             index.toXContent(builder, includeDefaults);
             store.toXContent(builder, includeDefaults);
             docValuesParameters.toXContent(builder, includeDefaults);
+            docValuesParameters.multiValue().toXContent(builder, includeDefaults);
+            docValuesParameters.nullability().toXContent(builder, includeDefaults);
+            docValuesParameters.onFailure().toXContent(builder, includeDefaults);
             multiFieldsBuilder.toXContent(builder, params);
             copyTo.toXContent(builder);
             if (sourceKeepMode.isPresent()) {

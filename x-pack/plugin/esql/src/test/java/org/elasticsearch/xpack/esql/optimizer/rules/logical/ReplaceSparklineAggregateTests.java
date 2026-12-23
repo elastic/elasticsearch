@@ -13,6 +13,7 @@ import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Count;
@@ -20,6 +21,7 @@ import org.elasticsearch.xpack.esql.expression.function.aggregate.FromPartial;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Sum;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.ToPartial;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Top;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nulls.Coalesce;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThan;
 import org.elasticsearch.xpack.esql.optimizer.AbstractLogicalPlanOptimizerTests;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
@@ -38,7 +40,9 @@ import java.util.List;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_FUNCTION_REGISTRY;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
+import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
@@ -127,7 +131,7 @@ public class ReplaceSparklineAggregateTests extends AbstractLogicalPlanOptimizer
         validateSparklineGenerateEmptyBuckets(sparkline, sparklineAggregateNames);
 
         Aggregate secondPhase = as(sparkline.child(), Aggregate.class);
-        Aggregate firstPhase = as(secondPhase.child(), Aggregate.class);
+        Aggregate firstPhase = as(as(secondPhase.child(), Eval.class).child(), Aggregate.class);
         validateAggregates(secondPhase, firstPhase, sparklineAggregateNames, List.of(), List.of());
     }
 
@@ -141,7 +145,7 @@ public class ReplaceSparklineAggregateTests extends AbstractLogicalPlanOptimizer
         validateSparklineGenerateEmptyBuckets(sparkline, sparklineAggregateNames);
 
         Aggregate secondPhase = as(sparkline.child(), Aggregate.class);
-        Aggregate firstPhase = as(secondPhase.child(), Aggregate.class);
+        Aggregate firstPhase = as(as(secondPhase.child(), Eval.class).child(), Aggregate.class);
         validateAggregates(secondPhase, firstPhase, sparklineAggregateNames, List.of(), List.of("last_name"));
     }
 
@@ -160,7 +164,7 @@ public class ReplaceSparklineAggregateTests extends AbstractLogicalPlanOptimizer
         validateSparklineGenerateEmptyBuckets(sparkline, sparklineAggregateNames);
 
         Aggregate secondPhase = as(sparkline.child(), Aggregate.class);
-        Aggregate firstPhase = as(secondPhase.child(), Aggregate.class);
+        Aggregate firstPhase = as(as(secondPhase.child(), Eval.class).child(), Aggregate.class);
         validateAggregates(
             secondPhase,
             firstPhase,
@@ -168,6 +172,37 @@ public class ReplaceSparklineAggregateTests extends AbstractLogicalPlanOptimizer
             List.of("c", "total", "maximum"),
             List.of("last_name", "first_name")
         );
+    }
+
+    public void testNullableAggregateIsCoalescedToZero() {
+        UnaryPlan plan = as(plan("""
+            from test
+            | stats s1 = sparkline(max(salary), hire_date, 10, "2024-01-01", "2024-12-31"),
+                    s2 = sparkline(count(salary), hire_date, 10, "2024-01-01", "2024-12-31"),
+                    s3 = sparkline(avg(salary), hire_date, 10, "2024-01-01", "2024-12-31")
+            """), UnaryPlan.class);
+        SparklineGenerateEmptyBuckets sparkline = as(plan.child(), SparklineGenerateEmptyBuckets.class);
+        Aggregate secondPhase = as(sparkline.child(), Aggregate.class);
+        // The AVG surrogate (SUM / COUNT) is in the same Eval.
+        List<Alias> nonNullValues = as(secondPhase.child(), Eval.class).fields()
+            .stream()
+            .filter(field -> field.child() instanceof Coalesce)
+            .toList();
+
+        // COUNT is never null, so only MAX and AVG need the COALESCE.
+        assertThat(Expressions.names(nonNullValues), contains("s1", "s3"));
+        for (Alias field : nonNullValues) {
+            Coalesce coalesce = as(field.child(), Coalesce.class);
+            assertThat(coalesce.children(), hasSize(2));
+            Literal zero = as(coalesce.children().get(1), Literal.class);
+            assertThat(zero.dataType(), equalTo(field.dataType()));
+            assertThat(((Number) zero.value()).doubleValue(), equalTo(0.0));
+
+            // The values TOP must read the COALESCE, or a null value shifts the values after it.
+            NamedExpression topAlias = secondPhase.aggregates().stream().filter(agg -> agg.name().equals(field.name())).findFirst().get();
+            Top top = as(as(topAlias, Alias.class).child(), Top.class);
+            assertThat(top.fields().get(1), equalTo(field.toAttribute()));
+        }
     }
 
     public void testBucketCountExceedsLimit() {
@@ -435,7 +470,7 @@ public class ReplaceSparklineAggregateTests extends AbstractLogicalPlanOptimizer
         );
         SparklineGenerateEmptyBuckets sparkline = as(plan.child(), SparklineGenerateEmptyBuckets.class);
         Aggregate secondPhase = as(sparkline.child(), Aggregate.class);
-        Aggregate firstPhase = as(secondPhase.child(), Aggregate.class);
+        Aggregate firstPhase = as(as(secondPhase.child(), Eval.class).child(), Aggregate.class);
 
         // The SUM in phase 1 must reference an Attribute (pointing to an Eval-extracted SIN alias),
         // not the raw SIN(salary) expression. If this assertion fails, the physical planner assigns

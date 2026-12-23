@@ -524,7 +524,7 @@ setup:
   - match: { values.1: [null] }
 
 ---
-"A collection that another index nests inside another collection has no children there":
+"A collection that another index nests inside another collection is only a child":
   - requires:
       test_runner_features: [capabilities, allowed_warnings_regex]
       capabilities:
@@ -572,39 +572,17 @@ setup:
           - { "id": "a", "items": { "sub": [ { "v": "t" } ] } }
           - { "index": { "_index": "ne_depth_inner", "_id": "b" } }
           - { "id": "b", "items": [ { "sub": [ { "v": "i" } ] } ] }
-  # In ne_depth_inner the nested objects of items.sub belong to those of items, not to the top-level documents
+  # In ne_depth_inner the nested objects of items.sub belong to those of items, so items.sub is no collection of the documents
   - do:
-      allowed_warnings_regex:
-        - "No limit defined, adding default limit of \\[.*\\]"
+      catch: /NESTED_EXPAND supports one nesting level/
       esql.query:
         body:
-          query: 'FROM ne_depth_top, ne_depth_inner | NESTED_EXPAND items.sub | KEEP id, items.sub.v | SORT id'
-  - length: { values: 2 }
-  - match: { values.0: ["a", "t"] }
-  - match: { values.1: ["b", null] }
+          query: 'FROM ne_depth_top, ne_depth_inner | NESTED_EXPAND items.sub | KEEP id, items.sub.v'
   - do:
-      allowed_warnings_regex:
-        - "No limit defined, adding default limit of \\[.*\\]"
+      catch: /NESTED_ANY supports one nesting level/
       esql.query:
         body:
-          query: 'FROM ne_depth_top, ne_depth_inner | WHERE NESTED_ANY(items.sub, true) | KEEP id | SORT id'
-  - length: { values: 1 }
-  - match: { values.0: ["a"] }
-  - do:
-      allowed_warnings_regex:
-        - "No limit defined, adding default limit of \\[.*\\]"
-      esql.query:
-        body:
-          query: 'FROM ne_depth_top, ne_depth_inner | WHERE NESTED_ANY(items.sub, items.sub.v == "i") | KEEP id'
-  - length: { values: 0 }
-  # A predicate Lucene cannot run is evaluated over the children read for each top-level document
-  - do:
-      allowed_warnings_regex:
-        - "No limit defined, adding default limit of \\[.*\\]"
-      esql.query:
-        body:
-          query: 'FROM ne_depth_top, ne_depth_inner | WHERE NESTED_ANY(items.sub, CONCAT(items.sub.v, "") == "i") | KEEP id'
-  - length: { values: 0 }
+          query: 'FROM ne_depth_top, ne_depth_inner | WHERE NESTED_ANY(items.sub.v == "i") | KEEP id'
 
 ---
 "A source-only runtime field under a nested name reads the parent's synthetic source":

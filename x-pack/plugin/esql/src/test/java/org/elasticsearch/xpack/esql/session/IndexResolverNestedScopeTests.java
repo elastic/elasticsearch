@@ -119,18 +119,18 @@ public class IndexResolverNestedScopeTests extends ESTestCase {
 
     /**
      * A name that is a collection of the top-level documents in one index and a field of another collection's objects in another is
-     * resolved by its owner in each: the collection of the first index, with its children, and a child of the second's collection.
+     * only the child of the second's collection: a name that some index maps under a nested object is no collection of the
+     * top-level documents.
      */
-    public void testNameThatIsNestedInOneIndexAndAChildOfNestedInAnotherIsTheCollectionOfTheFirst() {
+    public void testNameThatIsNestedInOneIndexAndAChildOfNestedInAnotherIsOnlyTheChild() {
         assumeNestedType();
         Map<String, EsField> mapping = resolve(
             true,
             index("a", field("a", "object"), field("a.b", "nested"), field("a.b.v", "keyword")),
             index("b", field("a", "nested"), field("a.b", "long"))
         );
-        NestedEsField b = (NestedEsField) mapping.get("a").getProperties().get("b");
-        assertThat(b.children().get("v").getDataType(), equalTo(DataType.KEYWORD));
         assertThat(((NestedEsField) mapping.get("a")).children().get("b").getDataType(), equalTo(DataType.LONG));
+        assertThat(mapping.get("a").getProperties(), not(hasKey("b")));
     }
 
     /** The field of the top-level documents merges the occurrences of the indices where they own it, as any field does. */
@@ -142,10 +142,8 @@ public class IndexResolverNestedScopeTests extends ESTestCase {
             index("b", field("a", "nested"), field("a.b", "long")),
             index("c", field("a", "object"), field("a.b", "long"))
         );
-        assertThat(
-            ((TypeConflictedField) mapping.get("a").getProperties().get("b")).getTypesToIndices(),
-            equalTo(Map.of("long", Set.of("c"), "nested", Set.of("a")))
-        );
+        assertThat(mapping.get("a").getProperties().get("b").getDataType(), equalTo(DataType.LONG));
+        assertThat(((NestedEsField) mapping.get("a")).children().get("b").getDataType(), equalTo(DataType.LONG));
     }
 
     public void testPartiallyMappedNestedParentIsNotWrappedAsPotentiallyUnmapped() {

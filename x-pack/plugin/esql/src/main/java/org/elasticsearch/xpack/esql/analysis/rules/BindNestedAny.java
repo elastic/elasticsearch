@@ -284,7 +284,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
         String collection = collection(nested, input);
         Schema schema = Schema.of(input.output(), input.outputSet());
         Reads reads = readChildren(nested, body, collection, schema);
-        if (schema.onlyInsideACollection(reads.path())) {
+        if (schema.innerPaths().contains(reads.path())) {
             throw error(nested, "NESTED_ANY supports one nesting level");
         }
         rejectRuntimeFields(nested, reads, schema);
@@ -349,31 +349,15 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
      * conflict already, which reading it reports. The fields the predicate reads are bound by {@link #scope}, so this only describes
      * them.
      */
-    private record Schema(
-        Map<String, Child> byName,
-        Set<String> innerPaths,
-        Set<String> columnPaths,
-        Set<String> parentRuntimeFields,
-        AttributeSet columns
-    ) {
+    private record Schema(Map<String, Child> byName, Set<String> innerPaths, Set<String> parentRuntimeFields, AttributeSet columns) {
         static Schema of(List<Attribute> columns, AttributeSet columnSet) {
-            Schema schema = new Schema(new HashMap<>(), new HashSet<>(), new HashSet<>(), new HashSet<>(), columnSet);
+            Schema schema = new Schema(new HashMap<>(), new HashSet<>(), new HashSet<>(), columnSet);
             for (Attribute column : columns) {
                 if (NestedAttribute.of(column) instanceof IndexNestedAttribute collection) {
-                    schema.columnPaths.add(collection.fieldPath());
                     schema.addCollection(collection.fieldPath(), collection.field());
                 }
             }
             return schema;
-        }
-
-        /**
-         * Whether the nested objects at {@code path} are only inside another collection's. Where an index maps it as a collection
-         * of the top-level documents, it is a column, and the predicate reads one nesting level: another index that nests it
-         * deeper has none of its nested objects under the top-level documents.
-         */
-        boolean onlyInsideACollection(String path) {
-            return innerPaths.contains(path) && columnPaths.contains(path) == false;
         }
 
         private void addCollection(String path, NestedEsField collection) {

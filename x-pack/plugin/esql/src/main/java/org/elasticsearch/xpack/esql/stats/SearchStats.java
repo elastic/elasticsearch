@@ -49,12 +49,10 @@ public interface SearchStats {
     }
 
     /**
-     * Whether every shard here accepts a {@code nested} query for {@code path} at the top level. Lucene's nested query is refused
-     * where {@code search.allow_expensive_queries} is {@code false}, and one for a path nested inside another nested object joins
-     * the nested objects to the top-level documents rather than to those holding them, so a predicate may only become one when
-     * this holds.
+     * Whether every shard here accepts {@code nested} queries. Lucene's nested query is refused where
+     * {@code search.allow_expensive_queries} is {@code false}, so a predicate may only become one when this holds.
      */
-    default boolean nestedQueriesAllowed(String path) {
+    default boolean nestedQueriesAllowed() {
         return false;
     }
 

@@ -49,7 +49,6 @@ import org.elasticsearch.xpack.esql.core.type.IndexAnalyzerGroup;
 import org.elasticsearch.xpack.esql.core.type.InvalidMappedField;
 import org.elasticsearch.xpack.esql.core.type.InvalidMappedRoleField;
 import org.elasticsearch.xpack.esql.core.type.KeywordEsField;
-import org.elasticsearch.xpack.esql.core.type.NestedEsField;
 import org.elasticsearch.xpack.esql.core.type.PotentiallyUnmappedKeywordEsField;
 import org.elasticsearch.xpack.esql.core.type.PotentiallyUnmappedSingleTypeEsField;
 import org.elasticsearch.xpack.esql.core.type.SupportedVersion;
@@ -65,12 +64,12 @@ import org.elasticsearch.xpack.esql.view.IndexViewOrigins;
 
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
@@ -84,7 +83,10 @@ import static org.elasticsearch.xpack.esql.core.type.DataType.NESTED;
 import static org.elasticsearch.xpack.esql.core.type.DataType.OBJECT;
 import static org.elasticsearch.xpack.esql.core.type.DataType.TEXT;
 import static org.elasticsearch.xpack.esql.core.type.DataType.UNSUPPORTED;
-import static org.elasticsearch.xpack.esql.session.IndexNestedFields.nestedOwner;
+import static org.elasticsearch.xpack.esql.session.IndexNestedFields.dropNestedParentsOfNamesMappedOtherwise;
+import static org.elasticsearch.xpack.esql.session.IndexNestedFields.giveCollectionsTheirChildren;
+import static org.elasticsearch.xpack.esql.session.IndexNestedFields.inNestedScope;
+import static org.elasticsearch.xpack.esql.session.IndexNestedFields.isTopLevelNested;
 
 public class IndexResolver {
 
@@ -572,17 +574,25 @@ public class IndexResolver {
             );
         }
 
+        /** The nested object whose documents hold {@code fc} in its index, or {@code null} for a field of the top-level documents. */
+        @Nullable
+        String nestedOwner(IndexFieldCapabilities fc, Map<String, IndexFieldCapabilities> fields) {
+            return nestedScope ? IndexNestedFields.nestedOwner(fc, fields) : null;
+        }
+
         /** Whether an object is not a leaf, so it neither maps its name nor gives a column its type. */
         boolean objectsAreNotLeaves() {
             return minTransportVersion != null && minTransportVersion.supports(ESQL_OBJECTS_ARE_NOT_LEAVES);
         }
 
         /**
-         * The names the query uses that may be keys: in an index where such a name is under a {@code flattened} field, it is the
-         * {@code keyword} key of that name, unless an index maps it as a leaf of the same documents. Empty unless every node reads
-         * keys.
+         * The names the query uses that no index maps as a leaf: in an index where such a name is under a {@code flattened} field,
+         * it is the {@code keyword} key of that name. Empty unless every node reads keys.
+         *
+         * @param ofTheTopLevelDocuments whether the keys are those of the top-level documents, which their leaves hide, rather than
+         *                               of nested objects, whose own leaves hide them there
          */
-        Set<String> keyNames() {
+        Set<String> keyNames(boolean ofTheTopLevelDocuments) {
             if (namedFields == null || flattenedDataTypeEnabled == false || minTransportVersion == null) {
                 return Set.of();
             }
@@ -591,7 +601,7 @@ public class IndexResolver {
             }
             Set<String> keys = new HashSet<>();
             for (String name : namedFields.names()) {
-                if (name.indexOf('.') > 0) {
+                if (name.indexOf('.') > 0 && (ofTheTopLevelDocuments == false || isLeaf(name) == false)) {
                     keys.add(name);
                 }
             }
@@ -606,6 +616,16 @@ public class IndexResolver {
             return namedFields != null
                 && namedFields.parentPaths().contains(name)
                 && fcs.stream().noneMatch(IndexResolver::holdsNamesBelow);
+        }
+
+        private boolean isLeaf(String name) {
+            for (FieldCapabilitiesIndexResponse response : caps.getIndexResponses()) {
+                IndexFieldCapabilities fc = response.get().get(name);
+                if (fc != null && isObject(fc) == false && isNested(fc) == false && nestedOwner(fc, response.get()) == null) {
+                    return true;
+                }
+            }
+            return false;
         }
     }
 
@@ -629,23 +649,93 @@ public class IndexResolver {
             fieldsInfo.caps,
             trackUnmappedFieldIndices,
             fieldsInfo.objectsAreNotLeaves(),
-            fieldsInfo.keyNames(),
+            fieldsInfo.keyNames(true),
             fieldsInfo.nestedScope()
         );
+        Map<String, IndexFieldCapabilitiesWithSourceHash> fieldsCaps = collectedFieldCaps.fieldsCaps;
+
+        // Build hierarchical fields - it's easier to do it in sorted order so the object fields come first.
+        // TODO flattened is simpler - could we get away with that?
+        String[] names = fieldsCaps.keySet().toArray(new String[0]);
+        Arrays.sort(names);
+        Map<String, EsField> rootFields = new HashMap<>();
         Map<String, FieldSemantics> fieldSemantics = fieldsInfo.needsFieldSemantics()
-            ? Maps.newMapWithExpectedSize(collectedFieldCaps.fieldsCaps.size())
+            ? Maps.newMapWithExpectedSize(names.length)
             : Map.of();
         Map<Set<String>, Set<String>> indexDedupCache = useCompactInvalidMappedField(fieldsInfo.minTransportVersion())
             ? new HashMap<>()
             : null;
-        Map<String, EsField> rootFields = resolveFields(
-            fieldsInfo,
-            collectedFieldCaps,
-            trackUnmappedFieldIndices,
-            numberOfIndices,
-            fieldSemantics,
-            indexDedupCache
-        );
+        for (String name : names) {
+            if (fieldsInfo.isOnlyAParentPath(name, fieldsCaps.get(name).fieldCapabilities)) {
+                continue;
+            }
+            Map<String, EsField> fields = rootFields;
+            String fullName = name;
+            boolean isAlias = false;
+            UnsupportedEsField firstUnsupportedParent = null;
+            while (true) {
+                int nextDot = name.indexOf('.');
+                if (nextDot < 0) {
+                    break;
+                }
+                String parent = name.substring(0, nextDot);
+                EsField obj = fields.get(parent);
+                if (obj == null) {
+                    // Object fields can't be dimensions, so we can safely hard code that here
+                    obj = new EsField(parent, OBJECT, new HashMap<>(), false, true, EsField.TimeSeriesFieldType.NONE);
+                    isAlias = true;
+                    fields.put(parent, obj);
+                } else if (firstUnsupportedParent == null && obj instanceof UnsupportedEsField unsupportedParent) {
+                    // Fields under a nested parent the nodes cannot use yet are fields of the parent documents, such as runtime
+                    // fields, and keep their own type: the fields of the nested documents are only children of a collection
+                    if (unsupportedParent.isCollection() == false) {
+                        firstUnsupportedParent = unsupportedParent;
+                    }
+                }
+                fields = obj.getProperties();
+                name = name.substring(nextDot + 1);
+            }
+            // TODO we're careful to make isAlias match IndexResolver - but do we use it?
+
+            var fieldCap = fieldsCaps.get(fullName);
+            List<IndexFieldCapabilities> fcs = fieldCap.fieldCapabilities;
+            if (fieldsInfo.needsFieldSemantics()) {
+                fieldSemantics.put(fullName, FieldSemantics.from(fullName, fcs));
+            }
+            EsField field = firstUnsupportedParent == null
+                ? createField(fieldsInfo, name, fullName, fcs, isAlias, indexDedupCache, null)
+                : new UnsupportedEsField(
+                    fullName,
+                    firstUnsupportedParent.getOriginalTypes(),
+                    firstUnsupportedParent.getName(),
+                    new HashMap<>()
+                );
+            if (trackUnmappedFieldIndices) {
+                Set<String> mappedIndices = collectedFieldCaps.fieldToMappedIndices.getOrDefault(fullName, Set.of());
+                field = wrapIfPartiallyUnmapped(field, name, fullName, mappedIndices, numberOfIndices, indexDedupCache);
+            }
+            fields.put(name, field);
+        }
+
+        if (fieldsInfo.nestedScope()) {
+            giveCollectionsTheirChildren(
+                rootFields,
+                null,
+                IndexNestedFields.Children.collect(indexResponses, fieldsInfo.keyNames(false)),
+                (name, fullName, collection, occurrences) -> createField(
+                    fieldsInfo,
+                    name,
+                    fullName,
+                    fieldsInfo.objectsAreNotLeaves() && mapsAsALeafToo(occurrences)
+                        ? occurrences.stream().filter(fc -> isObject(fc) == false).toList()
+                        : occurrences,
+                    false,
+                    indexDedupCache,
+                    collection
+                )
+            );
+        }
+
         boolean allEmpty = true;
         Map<String, IndexProperties> indexProperties = Maps.newMapWithExpectedSize(indexResponses.size());
         Map<String, List<String>> concreteIndices = Maps.newHashMapWithExpectedSize(8);
@@ -681,215 +771,16 @@ public class IndexResolver {
         return IndexResolution.valid(index, indexProperties.keySet(), failures);
     }
 
-    /**
-     * A name field caps gives, with the nested objects whose documents hold it in an index, outermost first: none for a field of
-     * the top-level documents. The occurrences of a name that the same documents hold are merged into one field.
-     */
-    record ScopedName(List<String> scopes, String name) {}
-
-    /** What holds a field comes before it, and a field of the top-level documents before a field of nested objects of that name. */
-    private static final Comparator<ScopedName> SCOPED_NAME_ORDER = Comparator.comparing(ScopedName::name)
-        .thenComparingInt(n -> n.scopes().size())
-        .thenComparing(n -> n.scopes().toString());
-
-    /**
-     * Builds the fields of the names field caps gave, as a tree of properties. A field of the nested objects of a collection goes to
-     * the children of that collection, and is a role conflict where other indices map the name as a field of other nested objects.
-     */
-    private static Map<String, EsField> resolveFields(
-        FieldsInfo fieldsInfo,
-        CollectedFieldCaps collectedFieldCaps,
-        boolean trackUnmappedFieldIndices,
-        int numberOfIndices,
-        Map<String, FieldSemantics> fieldSemantics,
-        @Nullable Map<Set<String>, Set<String>> indexDedupCache
-    ) {
-        Map<ScopedName, IndexFieldCapabilitiesWithSourceHash> fieldsCaps = collectedFieldCaps.fieldsCaps;
-        // Build hierarchical fields - it's easier to do it in sorted order so the object fields come first.
-        // TODO flattened is simpler - could we get away with that?
-        ScopedName[] names = fieldsCaps.keySet().toArray(new ScopedName[0]);
-        Arrays.sort(names, SCOPED_NAME_ORDER);
-        Map<String, Set<String>> ownersOfChildNames = ownersOfChildNames(names);
-        Map<String, EsField> rootFields = new HashMap<>();
-        for (ScopedName scopedName : names) {
-            String fullName = scopedName.name();
-            List<IndexFieldCapabilities> fcs = fieldsCaps.get(scopedName).fieldCapabilities;
-            if (fieldsInfo.isOnlyAParentPath(fullName, fcs)) {
-                continue;
-            }
-            List<String> scopes = scopedName.scopes();
-            Map<String, EsField> fields = rootFields;
-            String name = fullName;
-            String path = null;
-            int scope = 0;
-            // Whether the field is one of the nested objects of a collection, rather than one of the documents that hold it
-            boolean child = false;
-            boolean isAlias = false;
-            UnsupportedEsField firstUnsupportedParent = null;
-            while (true) {
-                int nextDot = name.indexOf('.');
-                if (nextDot < 0) {
-                    break;
-                }
-                String parent = name.substring(0, nextDot);
-                path = path == null ? parent : path + "." + parent;
-                EsField obj = fields.get(parent);
-                if (scope < scopes.size() && path.equals(scopes.get(scope))) {
-                    // The collection whose nested objects hold the field. Where the name is no collection, such as where the
-                    // indices map it with different types, the field has no place
-                    if (obj instanceof NestedEsField collection) {
-                        fields = collection.children();
-                        scope++;
-                        child = true;
-                    } else {
-                        fields = null;
-                        break;
-                    }
-                } else {
-                    if (obj == null) {
-                        // Object fields can't be dimensions, so we can safely hard code that here
-                        obj = new EsField(parent, OBJECT, new HashMap<>(), false, true, EsField.TimeSeriesFieldType.NONE);
-                        isAlias = true;
-                        fields.put(parent, obj);
-                    } else if (firstUnsupportedParent == null && obj instanceof UnsupportedEsField unsupportedParent) {
-                        // Fields under a nested parent the nodes cannot use yet are fields of the parent documents, such as runtime
-                        // fields, and keep their own type: the fields of the nested documents are only children of a collection
-                        if (unsupportedParent.isCollection() == false) {
-                            firstUnsupportedParent = unsupportedParent;
-                        }
-                    }
-                    // The properties of a collection are fields of the documents that hold it
-                    if (obj instanceof NestedEsField) {
-                        child = false;
-                    }
-                    fields = obj.getProperties();
-                }
-                name = name.substring(nextDot + 1);
-            }
-            if (fields == null) {
-                continue;
-            }
-            assert scope == scopes.size() : "[" + fullName + "] is under " + scopes;
-            // TODO we're careful to make isAlias match IndexResolver - but do we use it?
-
-            if (fieldsInfo.needsFieldSemantics() && scopes.isEmpty()) {
-                fieldSemantics.put(fullName, FieldSemantics.from(fullName, fcs));
-            }
-            EsField field = firstUnsupportedParent == null
-                ? createField(fieldsInfo, name, fullName, scopes, fcs, isAlias, indexDedupCache)
-                : new UnsupportedEsField(
-                    fullName,
-                    firstUnsupportedParent.getOriginalTypes(),
-                    firstUnsupportedParent.getName(),
-                    new HashMap<>()
-                );
-            field = nestedField(fullName, child, field, ownersOfChildNames, collectedFieldCaps.runtimeFieldsByCollection, fieldsInfo);
-            if (trackUnmappedFieldIndices && scopes.isEmpty()) {
-                Set<String> mappedIndices = collectedFieldCaps.fieldToMappedIndices.getOrDefault(fullName, Set.of());
-                field = wrapIfPartiallyUnmapped(field, name, fullName, mappedIndices, numberOfIndices, indexDedupCache);
-            }
-            fields.put(name, field);
-        }
-        return rootFields;
-    }
-
     record IndexFieldCapabilitiesWithSourceHash(List<IndexFieldCapabilities> fieldCapabilities, String indexMappingHash) {}
 
     private record CollectedFieldCaps(
-        Map<ScopedName, IndexFieldCapabilitiesWithSourceHash> fieldsCaps,
+        Map<String, IndexFieldCapabilitiesWithSourceHash> fieldsCaps,
         // The map won't contain entries without duplicates, i.e., it's number of occurrences - 1.
         Map<String, Integer> indexMappingHashDuplicates,
-        Map<String, Set<String>> fieldToMappedIndices,
-        // The runtime fields that some index names under each of its nested objects, which are fields of the top-level documents
-        Map<String, Set<String>> runtimeFieldsByCollection
+        Map<String, Set<String>> fieldToMappedIndices
     ) {}
 
     /**
-     * The nested objects that hold each name that some index maps as a field of nested objects, the nearest above it in each index.
-     * Where an index maps the name as a field of the top-level documents, that field is a column of its own, and no conflict.
-     */
-    private static Map<String, Set<String>> ownersOfChildNames(ScopedName[] names) {
-        Map<String, Set<String>> owners = new HashMap<>();
-        for (ScopedName name : names) {
-            if (name.scopes().isEmpty() == false) {
-                owners.computeIfAbsent(name.name(), k -> new HashSet<>()).add(name.scopes().getLast());
-            }
-        }
-        return owners;
-    }
-
-    /**
-     * The field of {@code fullName}, as its occurrences resolve to {@code field}: a role conflict for a {@code child} of a collection
-     * that other indices map as a field of other nested objects, and a collection, with children and the runtime fields named under
-     * it, for a field of the nested type.
-     *
-     * @param child whether the field is placed among the children of a collection, rather than among the fields of the documents
-     *              that hold one
-     */
-    private static EsField nestedField(
-        String fullName,
-        boolean child,
-        EsField field,
-        Map<String, Set<String>> ownersOfChildNames,
-        Map<String, Set<String>> runtimeFieldsByCollection,
-        FieldsInfo fieldsInfo
-    ) {
-        if (child && ownersOfChildNames.get(fullName).size() > 1) {
-            return new InvalidMappedRoleField(field.getName(), ownershipConflict(fullName, fieldsInfo), field.getProperties());
-        }
-        return field.getDataType() == NESTED
-            ? new NestedEsField(field, new HashMap<>(), runtimeFieldsByCollection.getOrDefault(fullName, Set.of()))
-            : field;
-    }
-
-    /**
-     * How the indices disagree on the nested objects that hold {@code name}. It holds one value per document of a different kind in
-     * each. Like {@link #conflictingTypes}, walks every index response, as the occurrences are deduplicated by mapping hash, so it is
-     * only built for a name in conflict.
-     */
-    private static String ownershipConflict(String name, FieldsInfo fieldsInfo) {
-        Map<String, Set<String>> indicesByOwner = new TreeMap<>(Comparator.reverseOrder());
-        for (FieldCapabilitiesIndexResponse ir : fieldsInfo.caps().getIndexResponses()) {
-            Map<String, IndexFieldCapabilities> fields = ir.get();
-            IndexFieldCapabilities fc = fields.get(name);
-            // A key is held by the documents that hold its field
-            IndexFieldCapabilities holder = fc != null ? fc : flattenedRoot(fields, name);
-            List<String> scopes = holder == null ? null : scopes(holder, fields);
-            if (scopes != null && scopes.isEmpty() == false) {
-                indicesByOwner.computeIfAbsent(scopes.getLast(), k -> new TreeSet<>()).add(ir.getIndexName());
-            }
-        }
-        StringBuilder message = new StringBuilder("it is a field of ");
-        boolean first = true;
-        for (Map.Entry<String, Set<String>> entry : indicesByOwner.entrySet()) {
-            if (first == false) {
-                message.append(" and of ");
-            }
-            first = false;
-            message.append("nested [").append(entry.getKey()).append("] in ").append(sample(entry.getValue()));
-        }
-        return message.toString();
-    }
-
-    /** How many indices of each owner a role conflict names before it counts the others, as a type conflict does. */
-    private static final int MAX_INDICES_TO_DISPLAY = 3;
-
-    private static String sample(Set<String> indices) {
-        if (indices.size() <= MAX_INDICES_TO_DISPLAY) {
-            return indices.toString();
-        }
-        int others = indices.size() - MAX_INDICES_TO_DISPLAY;
-        return indices.stream().limit(MAX_INDICES_TO_DISPLAY).toList()
-            + " and ["
-            + others
-            + "] other "
-            + (others == 1 ? "index" : "indices");
-    }
-
-    /**
-     * Groups the occurrences of each name by the documents that hold it. Indices with the same mapping hash have the same fields, so
-     * the fields of one mapping are looked at once.
-     *
      * @param objectsAreNotLeaves whether an object neither maps its name nor gives a column its type
      * @param keyNames the names that an index maps as the keys of a {@code flattened} field they are under
      */
@@ -901,82 +792,66 @@ public class IndexResolver {
         boolean nestedScope
     ) {
         Map<String, Integer> indexMappingHashToDuplicateCount = new HashMap<>();
-        Map<ScopedName, IndexFieldCapabilitiesWithSourceHash> fieldsCaps = new HashMap<>();
+        Map<String, IndexFieldCapabilitiesWithSourceHash> fieldsCaps = new HashMap<>();
         Map<String, Set<String>> fieldToMappedIndices = trackUnmappedFieldIndices ? new HashMap<>() : null;
-        // The names each mapping maps under a nested object, which are no fields of the top-level documents
-        Map<String, Set<String>> nestedNamesByMapping = new HashMap<>();
-        Map<String, Set<String>> runtimeFieldsByCollection = new HashMap<>();
+        Set<String> namesUnderNested = new HashSet<>();
+        // The names each mapping maps under a nested object, so that the indices that share the mapping do not look for them again
+        Map<String, Set<String>> namesUnderNestedByMapping = new HashMap<>();
 
         for (FieldCapabilitiesIndexResponse response : fieldCapsResponse.getIndexResponses()) {
             boolean isNew = indexMappingHashToDuplicateCount.compute(response.getIndexMappingHash(), (k, v) -> v == null ? 1 : v + 1) <= 1;
             String indexName = response.getIndexName();
-            Set<String> nestedNames = isNew ? new HashSet<>() : nestedNamesByMapping.getOrDefault(response.getIndexMappingHash(), Set.of());
+            Set<String> underNested = isNew
+                ? new HashSet<>()
+                : namesUnderNestedByMapping.getOrDefault(response.getIndexMappingHash(), Set.of());
             for (IndexFieldCapabilities fc : response.get().values()) {
                 if (fc.isMetadatafield()) {
                     // ESQL builds the metadata fields if they are asked for without using the resolution.
                     continue;
                 }
+                // What is under a nested object is a child of its collection, given to it below. The nested object itself is an
+                // ordinary field, of the nested type, unless it is itself under a nested object.
+                if (isNew && nestedScope && isTopLevelNested(fc, response.get()) == false && inNestedScope(fc, response.get())) {
+                    underNested.add(fc.name());
+                }
+                if (underNested.contains(fc.name())) {
+                    continue;
+                }
                 if (isNew) {
-                    ScopedName scopedName = scopedName(fc.name(), fc, response.get(), nestedScope);
-                    if (scopedName == null || scopedName.scopes().isEmpty() == false) {
-                        nestedNames.add(fc.name());
-                    }
-                    if (scopedName == null) {
-                        continue;
-                    }
-                    if (nestedScope && fc.isRuntimeField()) {
-                        String collection = IndexNestedFields.nestedObjectAbove(fc.name(), response.get());
-                        if (collection != null) {
-                            runtimeFieldsByCollection.computeIfAbsent(collection, k -> new HashSet<>()).add(fc.name());
-                        }
-                    }
                     List<IndexFieldCapabilities> all = fieldsCaps.computeIfAbsent(
-                        scopedName,
+                        fc.name(),
                         (_key) -> new IndexFieldCapabilitiesWithSourceHash(new ArrayList<>(), response.getIndexMappingHash())
                     ).fieldCapabilities;
                     all.add(fc);
                 }
-                if (trackUnmappedFieldIndices
-                    && nestedNames.contains(fc.name()) == false
-                    && (objectsAreNotLeaves == false || isObject(fc) == false)) {
+                if (trackUnmappedFieldIndices && (objectsAreNotLeaves == false || isObject(fc) == false)) {
                     fieldToMappedIndices.computeIfAbsent(fc.name(), k -> new HashSet<>()).add(indexName);
                 }
             }
-            if (isNew && nestedNames.isEmpty() == false) {
-                nestedNamesByMapping.put(response.getIndexMappingHash(), nestedNames);
+            if (isNew && underNested.isEmpty() == false) {
+                namesUnderNested.addAll(underNested);
+                namesUnderNestedByMapping.put(response.getIndexMappingHash(), underNested);
+            }
+            for (String name : keyNames) {
+                IndexFieldCapabilities root = flattenedRoot(response.get(), name);
+                // A key of a field under a nested object is a child's, like the field, so it is not an ordinary column either
+                if (root == null || underNested.contains(root.name())) {
+                    continue;
+                }
+                if (isNew) {
+                    fieldsCaps.computeIfAbsent(
+                        name,
+                        (_key) -> new IndexFieldCapabilitiesWithSourceHash(new ArrayList<>(), response.getIndexMappingHash())
+                    ).fieldCapabilities.add(key(name, root));
+                }
+                if (trackUnmappedFieldIndices) {
+                    fieldToMappedIndices.computeIfAbsent(name, k -> new HashSet<>()).add(indexName);
+                }
             }
         }
 
-        if (keyNames.isEmpty() == false) {
-            // A name that an index maps as a leaf of the documents that would hold the key is that field and no key
-            Map<ScopedName, Boolean> mappedAsALeaf = new HashMap<>();
-            Set<String> keyedMappings = new HashSet<>();
-            for (FieldCapabilitiesIndexResponse response : fieldCapsResponse.getIndexResponses()) {
-                boolean isNew = keyedMappings.add(response.getIndexMappingHash());
-                if (isNew == false && trackUnmappedFieldIndices == false) {
-                    continue;
-                }
-                for (String name : keyNames) {
-                    IndexFieldCapabilities root = flattenedRoot(response.get(), name);
-                    // A key is held by the documents that hold its field
-                    ScopedName key = root == null ? null : scopedName(name, root, response.get(), nestedScope);
-                    if (key == null) {
-                        continue;
-                    }
-                    if (mappedAsALeaf.computeIfAbsent(key, k -> mapsALeaf(fieldsCaps.get(k)))) {
-                        continue;
-                    }
-                    if (isNew) {
-                        fieldsCaps.computeIfAbsent(
-                            key,
-                            (_key) -> new IndexFieldCapabilitiesWithSourceHash(new ArrayList<>(), response.getIndexMappingHash())
-                        ).fieldCapabilities.add(key(name, root));
-                    }
-                    if (trackUnmappedFieldIndices && key.scopes().isEmpty()) {
-                        fieldToMappedIndices.computeIfAbsent(name, k -> new HashSet<>()).add(response.getIndexName());
-                    }
-                }
-            }
+        if (nestedScope) {
+            dropNestedParentsOfNamesMappedOtherwise(fieldsCaps, namesUnderNested);
         }
 
         if (objectsAreNotLeaves) {
@@ -998,60 +873,7 @@ public class IndexResolver {
             }
         }
 
-        return new CollectedFieldCaps(fieldsCaps, indexMappingHashToDuplicateCount, fieldToMappedIndices, runtimeFieldsByCollection);
-    }
-
-    /**
-     * The name {@code holder} gives {@code name} in this index, with the nested objects that hold it, or {@code null} for a field of
-     * a nested object in a build that does not know the nested type, where no collection holds it.
-     */
-    @Nullable
-    private static ScopedName scopedName(
-        String name,
-        IndexFieldCapabilities holder,
-        Map<String, IndexFieldCapabilities> fields,
-        boolean nestedScope
-    ) {
-        if (nestedScope == false) {
-            return new ScopedName(List.of(), name);
-        }
-        List<String> scopes = scopes(holder, fields);
-        return scopes == null ? null : new ScopedName(scopes, name);
-    }
-
-    /**
-     * The nested objects whose documents hold {@code fc} in this index, outermost first, or {@code null} for a field of a nested
-     * object in a build that does not know the nested type, where no collection holds it.
-     */
-    @Nullable
-    private static List<String> scopes(IndexFieldCapabilities fc, Map<String, IndexFieldCapabilities> fields) {
-        String owner = nestedOwner(fc, fields);
-        if (NESTED.supportedVersion().supportedLocally() == false) {
-            return owner == null && isNested(fc) == false ? List.of() : null;
-        }
-        if (owner == null) {
-            return List.of();
-        }
-        List<String> scopes = new ArrayList<>();
-        for (; owner != null; owner = nestedOwner(fields.get(owner), fields)) {
-            scopes.add(owner);
-        }
-        return scopes.reversed();
-    }
-
-    /** Whether {@code fc} is held by the documents of {@code scopes} in its index, as the field being resolved is. */
-    private static boolean heldBy(
-        List<String> scopes,
-        IndexFieldCapabilities fc,
-        Map<String, IndexFieldCapabilities> fields,
-        FieldsInfo fieldsInfo
-    ) {
-        return scopes.equals(fieldsInfo.nestedScope() ? scopes(fc, fields) : List.of());
-    }
-
-    /** Whether some occurrence of {@code caps} is a leaf, so a field with values of its own. */
-    private static boolean mapsALeaf(@Nullable IndexFieldCapabilitiesWithSourceHash caps) {
-        return caps != null && caps.fieldCapabilities.stream().anyMatch(fc -> isObject(fc) == false && isNested(fc) == false);
+        return new CollectedFieldCaps(fieldsCaps, indexMappingHashToDuplicateCount, fieldToMappedIndices);
     }
 
     /**
@@ -1090,11 +912,13 @@ public class IndexResolver {
         FieldsInfo fieldsInfo,
         String name,
         String fullName,
-        List<String> scopes,
         List<IndexFieldCapabilities> fcs,
         boolean isAlias,
         // If this isn't null, it also means we need to create CompactInvalidMappedField instead of InvalidMappedField.
-        @Nullable Map<Set<String>, Set<String>> indexDedupCache
+        @Nullable Map<Set<String>, Set<String>> indexDedupCache,
+        // The collection whose nested objects hold the occurrences, or null for the top-level documents: the occurrences of the
+        // same name that other documents hold are merged apart.
+        @Nullable String collection
     ) {
         IndexFieldCapabilities first = fcs.get(0);
         List<IndexFieldCapabilities> rest = fcs.subList(1, fcs.size());
@@ -1123,7 +947,7 @@ public class IndexResolver {
                 // A nested parent that the nodes cannot use yet is unsupported in every mapping, not a conflict between them.
                 boolean unsupportedNestedParent = type == UNSUPPORTED && isNested(first) && isNested(fc);
                 if (type != EsqlDataTypeRegistry.INSTANCE.fromEs(fc.type(), fc.metricType()) && unsupportedNestedParent == false) {
-                    return conflictingTypes(name, fullName, scopes, fieldsInfo, indexDedupCache, timeSeriesFieldType);
+                    return conflictingTypes(name, fullName, fieldsInfo, indexDedupCache, timeSeriesFieldType, collection);
                 }
             }
             for (IndexFieldCapabilities fc : rest) {
@@ -1137,7 +961,7 @@ public class IndexResolver {
         // TODO I think we only care about unmapped fields if we're aggregating on them. do we even then?
 
         if (type == TEXT) {
-            return textField(name, fullName, scopes, isAlias, timeSeriesFieldType, fcs, fieldsInfo);
+            return textField(name, fullName, isAlias, timeSeriesFieldType, fcs, fieldsInfo, collection);
         }
         if (type == KEYWORD) {
             int length = Short.MAX_VALUE;
@@ -1180,11 +1004,11 @@ public class IndexResolver {
     private static TextEsField textField(
         String name,
         String fullName,
-        List<String> scopes,
         boolean isAlias,
         EsField.TimeSeriesFieldType timeSeriesFieldType,
         List<IndexFieldCapabilities> fcs,
-        FieldsInfo fieldsInfo
+        FieldsInfo fieldsInfo,
+        @Nullable String collection
     ) {
         String analyzer = fcs.getFirst().indexAnalyzer();
         int gap = fcs.getFirst().indexAnalyzerPositionIncrementGap();
@@ -1197,7 +1021,7 @@ public class IndexResolver {
         } else if (analyzer != null || fcs.stream().anyMatch(fc -> fc.indexAnalyzer() != null)) {
             // A non-null first analyzer that is not shared is already a conflict; otherwise look for any named peer.
             unknown = TextEsField.UnknownAnalyzer.CONFLICT;
-            groups = fieldsInfo.needsAnalyzerGroups() ? analyzerGroups(fullName, scopes, fieldsInfo) : null;
+            groups = fieldsInfo.needsAnalyzerGroups() ? analyzerGroups(fullName, fieldsInfo, collection) : null;
         } else if (fcs.stream().anyMatch(IndexFieldCapabilities::indexLocalAnalyzer)) {
             unknown = TextEsField.UnknownAnalyzer.INDEX_LOCAL;
         } else {
@@ -1207,11 +1031,11 @@ public class IndexResolver {
     }
 
     /** Like {@link #conflictingTypes}, walks every index response since {@code fcs} is deduplicated by mapping hash. */
-    private static List<IndexAnalyzerGroup> analyzerGroups(String fullName, List<String> scopes, FieldsInfo fieldsInfo) {
+    private static List<IndexAnalyzerGroup> analyzerGroups(String fullName, FieldsInfo fieldsInfo, @Nullable String collection) {
         Map<String, IndexAnalyzerGroup.Analyzer> analyzerByIndex = new LinkedHashMap<>();
         for (FieldCapabilitiesIndexResponse ir : fieldsInfo.caps().getIndexResponses()) {
             IndexFieldCapabilities fc = ir.get().get(fullName);
-            if (fc != null && isLeaf(fc, fieldsInfo) && heldBy(scopes, fc, ir.get(), fieldsInfo)) {
+            if (fc != null && isLeaf(fc, fieldsInfo) && Objects.equals(fieldsInfo.nestedOwner(fc, ir.get()), collection)) {
                 // IndexFieldCapabilities already normalizes the gap to the default when the name is null.
                 analyzerByIndex.put(
                     ir.getIndexName(),
@@ -1308,16 +1132,16 @@ public class IndexResolver {
     private static EsField conflictingTypes(
         String name,
         String fullName,
-        List<String> scopes,
         FieldsInfo fieldsInfo,
         // If this isn't null, it also means we need to create CompactInvalidMappedField instead of InvalidMappedField.
         @Nullable Map<Set<String>, Set<String>> indexDedupCache,
-        EsField.TimeSeriesFieldType timeSeriesFieldType
+        EsField.TimeSeriesFieldType timeSeriesFieldType,
+        @Nullable String collection
     ) {
         Map<DataType, Set<String>> typesToIndices = new TreeMap<>();
         for (FieldCapabilitiesIndexResponse ir : fieldsInfo.caps().getIndexResponses()) {
             IndexFieldCapabilities fc = ir.get().get(fullName);
-            if (fc != null && isLeaf(fc, fieldsInfo) && heldBy(scopes, fc, ir.get(), fieldsInfo)) {
+            if (fc != null && isLeaf(fc, fieldsInfo) && Objects.equals(fieldsInfo.nestedOwner(fc, ir.get()), collection)) {
                 DataType type = EsqlDataTypeRegistry.INSTANCE.fromEs(fc.type(), fc.metricType());
                 if (type == UNSUPPORTED) {
                     return unsupported(name, fc);
@@ -1359,7 +1183,7 @@ public class IndexResolver {
     }
 
     /** The key {@code name} of the {@code flattened} field {@code root}, a {@code keyword}. */
-    private static IndexFieldCapabilities key(String name, IndexFieldCapabilities root) {
+    static IndexFieldCapabilities key(String name, IndexFieldCapabilities root) {
         return new IndexFieldCapabilities(
             name,
             KeywordFieldMapper.CONTENT_TYPE,
@@ -1385,7 +1209,7 @@ public class IndexResolver {
         return occurrences.stream().anyMatch(fc -> isObject(fc) == false);
     }
 
-    private static boolean isObject(IndexFieldCapabilities fc) {
+    static boolean isObject(IndexFieldCapabilities fc) {
         return ObjectMapper.CONTENT_TYPE.equals(fc.type());
     }
 

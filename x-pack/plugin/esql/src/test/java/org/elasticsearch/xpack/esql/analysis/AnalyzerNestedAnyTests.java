@@ -378,10 +378,10 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
     }
 
     /**
-     * A collection of the top-level documents in one index is read as one even where another index nests it inside another
-     * collection: there the top-level documents have none of its nested objects.
+     * A name that one index maps as a collection of the top-level documents and another nests inside another collection is only a
+     * child of that collection, so reading it is a second nesting level.
      */
-    public void testCollectionOfTheTopLevelDocumentsThatAnotherIndexNestsDeeperIsOneNestingLevel() {
+    public void testCollectionThatAnotherIndexNestsDeeperIsOnlyAChild() {
         TestAnalyzer analyzer = nestedAnalyzer().addIndex(
             "ne_depth",
             AnalyzerNestedExpandTests.resolution(
@@ -402,12 +402,8 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
                 )
             )
         );
-        String query = "FROM ne_depth | WHERE NESTED_ANY(items.sub, items.sub.v == \"x\")";
-        assertThat(predicate(analyzer.statement(query)).path(), equalTo("items.sub"));
-        analyzer.error(
-            "FROM ne_depth | KEEP items | WHERE NESTED_ANY(items.sub.v == \"x\")",
-            containsString("NESTED_ANY supports one nesting level")
-        );
+        analyzer.error("FROM ne_depth | WHERE NESTED_ANY(items.sub.v == \"x\")", containsString("NESTED_ANY supports one nesting level"));
+        analyzer.error("FROM ne_depth | NESTED_EXPAND items.sub", containsString("NESTED_EXPAND supports one nesting level"));
     }
 
     public void testParentFieldInTheBodyIsRejected() {

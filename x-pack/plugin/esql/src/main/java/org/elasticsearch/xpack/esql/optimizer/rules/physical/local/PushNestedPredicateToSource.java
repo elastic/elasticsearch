@@ -112,7 +112,7 @@ public final class PushNestedPredicateToSource extends PhysicalOptimizerRules.Pa
      * shard here. {@link Translation#exact} says the query matches exactly the parents the predicate does.
      */
     static Translation translate(NestedPredicate predicate, LucenePushdownPredicates children, SearchStats stats) {
-        if (stats.nestedQueriesAllowed(predicate.path()) == false) {
+        if (stats.nestedQueriesAllowed() == false) {
             return null;
         }
         NestedPredicate.ChildConjuncts childConjuncts = predicate.childConjuncts();

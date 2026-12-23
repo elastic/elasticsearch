@@ -53,6 +53,7 @@ import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.features.FeatureService;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.repositories.VerifyNodeRepositoryAction.Request;
@@ -132,6 +133,8 @@ public class RepositoriesService extends AbstractLifecycleComponent implements C
     private final ThreadPool threadPool;
     private final NodeClient client;
 
+    private final FeatureService featureService;
+
     private final Map<ProjectId, Map<String, Repository>> internalRepositories = ConcurrentCollections.newConcurrentMap();
     private final Map<ProjectId, Map<String, Repository>> repositories = ConcurrentCollections.newConcurrentMap();
     private final RepositoriesStatsArchive repositoriesStatsArchive;
@@ -148,13 +151,15 @@ public class RepositoriesService extends AbstractLifecycleComponent implements C
         Map<String, Repository.Factory> internalTypesRegistry,
         ThreadPool threadPool,
         NodeClient client,
-        List<BiConsumer<Snapshot, IndexVersion>> preRestoreChecks
+        List<BiConsumer<Snapshot, IndexVersion>> preRestoreChecks,
+        FeatureService featureService
     ) {
         this.typesRegistry = typesRegistry;
         this.internalTypesRegistry = internalTypesRegistry;
         this.clusterService = clusterService;
         this.threadPool = threadPool;
         this.client = client;
+        this.featureService = featureService;
         // Doesn't make sense to maintain repositories on non-master and non-data nodes
         // Nothing happens there anyway
         if (DiscoveryNode.canContainData(settings) || DiscoveryNode.isMasterNode(settings)) {
@@ -413,7 +418,7 @@ public class RepositoriesService extends AbstractLifecycleComponent implements C
                     assert existing != null : "repository [" + newRepositoryMetadata.name() + "] must exist";
                     assert existing.getMetadata() == repositoryMetadata;
                     final RepositoryMetadata updatedMetadata;
-                    if (canUpdateInPlace(newRepositoryMetadata, existing)) {
+                    if (repositoriesService.canUpdateInPlace(currentState, newRepositoryMetadata, existing)) {
                         if (repositoryMetadata.settings().equals(newRepositoryMetadata.settings())) {
                             if (repositoryMetadata.generation() == RepositoryData.CORRUPTED_REPO_GEN) {
                                 // If recreating a corrupted repository with the same settings, reset the corrupt flag.
@@ -835,7 +840,7 @@ public class RepositoriesService extends AbstractLifecycleComponent implements C
             Repository repository = survivors.get(repositoryMetadata.name());
             if (repository != null) {
                 // Found previous version of this repository
-                if (canUpdateInPlace(repositoryMetadata, repository) == false) {
+                if (canUpdateInPlace(state.cluster(), repositoryMetadata, repository) == false) {
                     // Previous version is different from the version in settings
                     logger.debug("updating repository {}", projectRepoString(projectId, repositoryMetadata.name()));
                     closeRepository(repository);
@@ -902,10 +907,18 @@ public class RepositoriesService extends AbstractLifecycleComponent implements C
         return survivors;
     }
 
-    private static boolean canUpdateInPlace(RepositoryMetadata updatedMetadata, Repository repository) {
+    private boolean canUpdateInPlace(ClusterState state, RepositoryMetadata updatedMetadata, Repository repository) {
         assert updatedMetadata.name().equals(repository.getMetadata().name());
         return repository.getMetadata().type().equals(updatedMetadata.type())
+            && (changesMaxSnapshots(repository.getMetadata(), updatedMetadata) == false
+                || featureService.clusterHasFeature(state, RepositoriesFeatures.DYNAMIC_MAX_NUMBER_OF_SNAPSHOTS))
             && repository.canUpdateInPlace(updatedMetadata.settings(), Collections.emptySet());
+    }
+
+    // Until every node can apply this change in place it is treated like any other non-dynamic setting, including the in-use check
+    private static boolean changesMaxSnapshots(RepositoryMetadata current, RepositoryMetadata updated) {
+        final var key = BlobStoreRepository.MAX_SNAPSHOTS_SETTING.getKey();
+        return Objects.equals(current.settings().get(key), updated.settings().get(key)) == false;
     }
 
     /**

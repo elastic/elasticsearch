@@ -42,6 +42,7 @@ import org.elasticsearch.common.util.MockBigArrays;
 import org.elasticsearch.common.util.concurrent.DeterministicTaskQueue;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.env.Environment;
+import org.elasticsearch.features.FeatureService;
 import org.elasticsearch.indices.recovery.RecoverySettings;
 import org.elasticsearch.repositories.InvalidRepository;
 import org.elasticsearch.repositories.RepositoriesService;
@@ -129,7 +130,8 @@ public class S3RepositoryTests extends ESTestCase {
             s3Registry,
             threadPool,
             client,
-            List.of()
+            List.of(),
+            new FeatureService(List.of())
         );
         clusterService.start();
         repositoriesService.start();

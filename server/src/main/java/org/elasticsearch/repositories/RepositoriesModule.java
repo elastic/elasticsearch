@@ -17,6 +17,7 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.env.Environment;
+import org.elasticsearch.features.FeatureService;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.indices.recovery.RecoverySettings;
@@ -59,7 +60,8 @@ public final class RepositoriesModule {
         NamedXContentRegistry namedXContentRegistry,
         RecoverySettings recoverySettings,
         TelemetryProvider telemetryProvider,
-        ShardGenerationSizeListener shardGenerationSizeListener
+        ShardGenerationSizeListener shardGenerationSizeListener,
+        FeatureService featureService
     ) {
         this.snapshotMetrics = new SnapshotMetrics(
             telemetryProvider.getMeterRegistry(),
@@ -161,7 +163,8 @@ public final class RepositoriesModule {
             internalRepositoryTypes,
             threadPool,
             client,
-            preRestoreChecks
+            preRestoreChecks,
+            featureService
         );
     }
 

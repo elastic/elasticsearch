@@ -24,6 +24,7 @@ import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.MockBigArrays;
 import org.elasticsearch.env.Environment;
+import org.elasticsearch.features.FeatureService;
 import org.elasticsearch.indices.recovery.RecoverySettings;
 import org.elasticsearch.repositories.InvalidRepository;
 import org.elasticsearch.repositories.RepositoriesService;
@@ -74,7 +75,8 @@ public class GoogleCloudStorageRepositorySettingsTests extends ESTestCase {
             Map.of(),
             repositoryServiceThreadPool,
             client,
-            List.of()
+            List.of(),
+            new FeatureService(List.of())
         );
         repositoryServiceClusterService.start();
         repositoriesService.start();

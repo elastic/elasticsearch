@@ -744,7 +744,8 @@ public class SnapshotResiliencyTestHelper {
                     emptyMap(),
                     threadPool,
                     client,
-                    List.of()
+                    List.of(),
+                    new FeatureService(List.of())
                 );
                 snapshotsService = new SnapshotsService(
                     settings,

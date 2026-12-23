@@ -20,6 +20,7 @@ import org.elasticsearch.cluster.ClusterChangedEvent;
 import org.elasticsearch.cluster.ClusterName;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.ClusterStateUpdateTask;
+import org.elasticsearch.cluster.SnapshotDeletionsInProgress;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.Metadata;
 import org.elasticsearch.cluster.metadata.ProjectId;
@@ -29,6 +30,7 @@ import org.elasticsearch.cluster.metadata.RepositoryMetadata;
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.node.DiscoveryNodeRole;
 import org.elasticsearch.cluster.node.DiscoveryNodeUtils;
+import org.elasticsearch.cluster.node.DiscoveryNodes;
 import org.elasticsearch.cluster.project.TestProjectResolvers;
 import org.elasticsearch.cluster.routing.GlobalRoutingTable;
 import org.elasticsearch.cluster.service.ClusterService;
@@ -43,6 +45,7 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.MockBigArrays;
 import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.features.FeatureService;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.index.snapshots.IndexShardSnapshotStatus;
@@ -148,7 +151,9 @@ public class RepositoriesServiceTests extends ESTestCase {
             MeteredRepositoryTypeA.TYPE,
             (projectId, metadata) -> new MeteredRepositoryTypeA(projectId, metadata, clusterService),
             MeteredRepositoryTypeB.TYPE,
-            (projectId, metadata) -> new MeteredRepositoryTypeB(projectId, metadata, clusterService)
+            (projectId, metadata) -> new MeteredRepositoryTypeB(projectId, metadata, clusterService),
+            InPlaceUpdatableRepository.TYPE,
+            (projectId, metadata) -> new InPlaceUpdatableRepository(projectId, metadata)
         );
         repositoriesService = new RepositoriesService(
             Settings.EMPTY,
@@ -157,7 +162,8 @@ public class RepositoriesServiceTests extends ESTestCase {
             typesRegistry,
             threadPool,
             client,
-            List.of()
+            List.of(),
+            new FeatureService(List.of())
         );
 
         clusterService.start();
@@ -608,6 +614,80 @@ public class RepositoriesServiceTests extends ESTestCase {
         });
     }
 
+    public void testMaxSnapshotsChangeRecreatesRepositoryUnlessAllNodesCanApplyItInPlace() {
+        final var repoName = randomAlphaOfLengthBetween(10, 25);
+        for (final boolean allNodesSupportIt : new boolean[] { true, false }) {
+            final var initialState = stateWithMaxSnapshots(repoName, 500, allNodesSupportIt);
+            repositoriesService.applyClusterState(new ClusterChangedEvent("add", initialState, emptyState()));
+            final var repository = repositoriesService.repository(projectId, repoName);
+
+            final var updatedState = stateWithMaxSnapshots(repoName, 1000, allNodesSupportIt);
+            repositoriesService.applyClusterState(new ClusterChangedEvent("update", updatedState, initialState));
+
+            assertEquals(allNodesSupportIt, repository == repositoriesService.repository(projectId, repoName));
+            repositoriesService.applyClusterState(new ClusterChangedEvent("remove", emptyState(), updatedState));
+        }
+    }
+
+    public void testMaxSnapshotsChangeWhileRepositoryInUseRequiresSupportOnAllNodes() {
+        final var repoName = randomAlphaOfLengthBetween(10, 25);
+        final var request = new PutRepositoryRequest(TEST_REQUEST_TIMEOUT, TEST_REQUEST_TIMEOUT, repoName).type(
+            InPlaceUpdatableRepository.TYPE
+        ).settings(Settings.builder().put(BlobStoreRepository.MAX_SNAPSHOTS_SETTING.getKey(), 1000));
+        for (final boolean allNodesSupportIt : new boolean[] { true, false }) {
+            final var idleState = stateWithMaxSnapshots(repoName, 500, allNodesSupportIt);
+            repositoriesService.applyClusterState(new ClusterChangedEvent("add", idleState, emptyState()));
+            final var busyState = ClusterState.builder(idleState)
+                .putCustom(
+                    SnapshotDeletionsInProgress.TYPE,
+                    SnapshotDeletionsInProgress.of(
+                        List.of(
+                            new SnapshotDeletionsInProgress.Entry(
+                                projectId,
+                                repoName,
+                                List.of(),
+                                0L,
+                                0L,
+                                SnapshotDeletionsInProgress.State.WAITING
+                            )
+                        )
+                    )
+                )
+                .build();
+            final var task = new RepositoriesService.RegisterRepositoryTask(repositoriesService, projectId, request);
+
+            if (allNodesSupportIt) {
+                final var updatedState = task.execute(busyState);
+                final var updated = RepositoriesMetadata.get(updatedState.projectState(projectId).metadata()).repository(repoName);
+                assertEquals(1000, BlobStoreRepository.MAX_SNAPSHOTS_SETTING.get(updated.settings()).intValue());
+            } else {
+                expectThrows(RepositoryConflictException.class, () -> task.execute(busyState));
+            }
+            repositoriesService.applyClusterState(new ClusterChangedEvent("remove", emptyState(), idleState));
+        }
+    }
+
+    /**
+     * A two node cluster where one node always has the feature for in place updates of {@code max_number_of_snapshots} and the other
+     * has it only if {@code allNodesSupportIt}
+     */
+    private ClusterState stateWithMaxSnapshots(String repoName, int maxSnapshots, boolean allNodesSupportIt) {
+        final var feature = Set.of(RepositoriesFeatures.DYNAMIC_MAX_NUMBER_OF_SNAPSHOTS.id());
+        final var repository = new RepositoryMetadata(
+            repoName,
+            InPlaceUpdatableRepository.TYPE,
+            Settings.builder().put(BlobStoreRepository.MAX_SNAPSHOTS_SETTING.getKey(), maxSnapshots).build()
+        );
+        return ClusterState.builder(new ClusterName("test"))
+            .nodes(DiscoveryNodes.builder().add(DiscoveryNodeUtils.create("new")).add(DiscoveryNodeUtils.create("other")))
+            .putNodeFeatures("new", feature)
+            .putNodeFeatures("other", allNodesSupportIt ? feature : Set.of())
+            .putProjectMetadata(
+                ProjectMetadata.builder(projectId).putCustom(RepositoriesMetadata.TYPE, new RepositoriesMetadata(List.of(repository)))
+            )
+            .build();
+    }
+
     private ClusterState createClusterStateWithRepo(String repoName, String repoType) {
         ClusterState.Builder state = ClusterState.builder(new ClusterName("test"));
         state.putProjectMetadata(
@@ -634,6 +714,20 @@ public class RepositoriesServiceTests extends ESTestCase {
                 null
             )
         );
+    }
+
+    private static class InPlaceUpdatableRepository extends TestRepository {
+
+        private static final String TYPE = "in-place-updatable";
+
+        private InPlaceUpdatableRepository(ProjectId projectId, RepositoryMetadata metadata) {
+            super(projectId, metadata);
+        }
+
+        @Override
+        public boolean canUpdateInPlace(Settings updatedSettings, Set<String> ignoredSettings) {
+            return true;
+        }
     }
 
     private static class TestRepository implements Repository {

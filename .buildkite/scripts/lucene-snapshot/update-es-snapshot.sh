@@ -49,3 +49,7 @@ else
   git commit -m "[Automated] Update Lucene snapshot to $LUCENE_SNAPSHOT_VERSION"
   git push origin "$BUILDKITE_BRANCH"
 fi
+
+# The build's own commit is the pre-bump commit. Publish the commit that carries this Lucene
+# snapshot so consumers such as ES Perf nightlies can resolve it.
+buildkite-agent meta-data set es-commit "$(git rev-parse HEAD)"

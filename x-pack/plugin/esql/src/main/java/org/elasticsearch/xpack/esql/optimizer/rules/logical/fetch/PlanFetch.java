@@ -25,6 +25,7 @@ import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.CollectionUtils;
+import org.elasticsearch.xpack.esql.expression.Foldables;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.First;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.FirstDocId;
 import org.elasticsearch.xpack.esql.expression.function.blockloader.BlockLoaderExpression;
@@ -60,6 +61,7 @@ import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.TreeMap;
 
@@ -113,8 +115,7 @@ import static org.elasticsearch.transport.RemoteClusterAware.isRemoteIndexName;
  * merge passes {@code _doc} on when every branch carries one, so the fetch goes above the first cut after the merge. Each
  * branch runs as an execution of its own, which may end before that fetch starts. So the documents name the readers of
  * the query's snapshot, which stay open until the query ends, and the rule plans such a fetch only for a query that can
- * take a snapshot, see {@link QuerySnapshots#available}. Its cost is not modeled yet, so only {@link FetchPhaseMode#ALWAYS}
- * plans it.
+ * take a snapshot, see {@link QuerySnapshots#available}.
  * <p>
  * {@code FUSE} groups the rows of the branches by {@code _id} and {@code _index}, so the rows of a group are one
  * document, once for each branch that found it, and takes the {@code FIRST} of every other column. The aggregation keeps
@@ -230,7 +231,8 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
      *                     see {@link #standingFor}
      * @param relabeled    columns computed from the fetched ones right after the fetch, under the ids of the columns of
      *                     the cut they replace. Each takes the name of a fetched column, and hides it.
-     * @param fromAFork    whether the rows of the cut come from the branches of a {@code FORK}
+     * @param branchRows   how many rows the cuts of the branches of a {@code FORK} keep together at most, or empty if the
+     *                     rows of the cut come from no {@code FORK}
      */
     private record Candidate(
         UnaryPlan cut,
@@ -240,7 +242,7 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
         List<Attribute> eager,
         List<Attribute> fetched,
         List<Alias> relabeled,
-        boolean fromAFork
+        OptionalLong branchRows
     ) implements Shape {}
 
     /**
@@ -348,7 +350,7 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
         // the input carries _doc from the relation up. Nothing above the narrowed cut reads the deferred columns from it,
         // so they don't cross the exchange
         Project narrowed = new Project(cut.source(), cut.replaceChild(input), CollectionUtils.prependToCopy(doc, demand.eager()));
-        return new Candidate(cut, narrowed, doc, relation, demand.eager(), demand.deferred(), List.of(), false);
+        return new Candidate(cut, narrowed, doc, relation, demand.eager(), demand.deferred(), List.of(), OptionalLong.empty());
     }
 
     /** Why the fetch phase can't read {@code relation} yet, or {@code null} if it can. */
@@ -377,11 +379,14 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
      *
      * @param root            the projection that ends the branch, whose output lines up with the merge's
      * @param relation        the relation the branch reads
+     * @param limit           how many rows the cut of the branch keeps at most
      * @param demand          the columns the branch would defer on its own, see {@link #demand}
      * @param readAfterTheCut the columns the branch reads between its cut and its root, other than to pass them on, and
      *                        the ones it overwrites there, see {@link #readOrOverwritten}
      */
-    private record Branch(Project root, EsRelation relation, Demand demand, AttributeSet readAfterTheCut) implements BranchShape {}
+    private record Branch(Project root, EsRelation relation, int limit, Demand demand, AttributeSet readAfterTheCut)
+        implements
+            BranchShape {}
 
     /**
      * Checks a plan whose cut reads the rows of a {@code FORK}, and splits the columns of the merge.
@@ -516,7 +521,8 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
         AttributeSet notMerged = droppedColumns.build();
         LogicalPlan narrowed = input.transformUp(Fork.class, carried -> withoutColumns(carried, dropped))
             .transformUp(Aggregate.class, aggregate -> withoutTheAggregatesOf(aggregate, notMerged));
-        return new Candidate(cut, cut.replaceChild(narrowed), doc, relation, eager, fetched, relabeled, true);
+        OptionalLong branchRows = OptionalLong.of(branches.stream().mapToLong(Branch::limit).sum());
+        return new Candidate(cut, cut.replaceChild(narrowed), doc, relation, eager, fetched, relabeled, branchRows);
     }
 
     /**
@@ -692,7 +698,7 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
             }
         }
         UnaryPlan cut = chain.get(cutIndex);
-        return new Branch(root, relation, demand(root, cut, relation), readAfterTheCut.build());
+        return new Branch(root, relation, limitOf(cut), demand(root, cut, relation), readAfterTheCut.build());
     }
 
     /**
@@ -975,21 +981,32 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
      * sending the deferred columns of the rows the data nodes keep and the coordinator drops. It costs one more round
      * trip after the coordinator cut, which nothing overlaps. With few or small deferred columns the round trip costs
      * more than it saves.
+     * <p>
+     * Once the round trip is paid, the fetch defers every column {@link #demand} allows, not only the large ones.
+     * <p>
+     * A fetch from a remote cluster pays for a round trip between the clusters. No benchmark shows yet when that is worth
+     * it, so such a plan stays eager.
+     */
+    private static Shape paysOff(Candidate candidate) {
+        // the branches of a FORK read the same indices, so the relation of the first one tells for all of them
+        if (isLocal(candidate.relation()) == false) {
+            return new Declined("the cost of the fetch phase across clusters is not modeled yet");
+        }
+        return candidate.branchRows().isPresent()
+            ? paysOffAfterAFork(candidate, candidate.branchRows().getAsLong())
+            : paysOffOverOneRelation(candidate);
+    }
+
+    /**
+     * {@link #paysOff} for a cut over the rows of one relation.
      * <ul>
      *     <li>The relation must have more than one shard. The data node that holds a single shard cuts its rows down to
      *     the global winners, and node-level late materialization already loads the deferred columns of those only.</li>
      *     <li>The fetch must defer {@code _source}. It is usually the largest column per row and the most expensive to
      *     load, stored or synthetic, so skipping it for the dropped rows is what pays for the round trip.</li>
      * </ul>
-     * Once the round trip is paid, the fetch defers every column {@link #demand} allows, not only {@code _source}.
      */
-    private static Shape paysOff(Candidate candidate) {
-        if (isLocal(candidate.relation()) == false) {
-            return new Declined("the cost of the fetch phase across clusters is not modeled yet");
-        }
-        if (candidate.fromAFork()) {
-            return new Declined("the cost of the fetch phase of a [FORK] is not modeled yet");
-        }
+    private static Shape paysOffOverOneRelation(Candidate candidate) {
         if (hasOneShard(candidate.relation())) {
             return new Declined("the relation has one shard, whose node loads the deferred columns of the winners only");
         }
@@ -997,6 +1014,47 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
             return new Declined("the fetch defers no [_source], so it saves too little to pay for its round trip");
         }
         return candidate;
+    }
+
+    /**
+     * {@link #paysOff} for a cut over the rows of a {@code FORK}.
+     * <ul>
+     *     <li>The branches must keep at least twice the rows of the cut. When they fill their limits, the cut drops at least
+     *     half of the rows whose columns the eager plan loads.</li>
+     *     <li>The fetch must load {@code _source} or a {@code text} field. A {@code text} field has no doc values, so the
+     *     eager plan usually parses the {@code _source} of every row for it. {@code FUSE} can't return {@code _source}, so
+     *     with it a {@code text} field is the only large column.</li>
+     * </ul>
+     * One shard is enough, unlike for {@link #paysOffOverOneRelation}. Its data node cuts the rows of each branch, but only
+     * the coordinator cuts them again after the merge.
+     *
+     * @param branchRows how many rows the branches keep together at most
+     */
+    private static Shape paysOffAfterAFork(Candidate candidate, long branchRows) {
+        long rowsOfTheCut = limitOf(candidate.cut());
+        if (branchRows < 2 * rowsOfTheCut) {
+            return new Declined(
+                "the branches of the [FORK] keep ["
+                    + branchRows
+                    + "] rows, fewer than twice the ["
+                    + rowsOfTheCut
+                    + "] rows of the cut, so the fetch saves too little to pay for its round trip"
+            );
+        }
+        if (candidate.fetched().stream().noneMatch(PlanFetch::isLarge)) {
+            return new Declined("the fetch loads no [_source] or [text] field, so it saves too little to pay for its round trip");
+        }
+        return candidate;
+    }
+
+    private static boolean isLarge(Attribute fetched) {
+        return fetched.dataType() == DataType.SOURCE || fetched.dataType() == DataType.TEXT;
+    }
+
+    /** How many rows {@code cut} keeps at most. Every cut is a {@code TopN}, see {@link #isCut}. */
+    private static int limitOf(UnaryPlan cut) {
+        TopN topN = (TopN) cut;
+        return Foldables.limitValue(topN.limit(), topN.sourceText());
     }
 
     /** Whether the shards of the relation add up to one. An index that doesn't report its shards counts as 0, unknown. */

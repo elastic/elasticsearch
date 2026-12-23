@@ -565,7 +565,7 @@ public class EscfEncoderTests extends ESTestCase {
     /** The JSON source that {@code row} is rebuilt as, which keeps the spellings the batch stored. */
     private static String rebuildJson(EscfBatch batch, int row) throws IOException {
         try (XContentBuilder builder = JsonXContent.contentBuilder()) {
-            SourceRowToXContent.writeRow(batch.row(row), batch.schema(), builder);
+            SourceRowToXContent.writeRow(batch.rowCursor().advanceTo(row), batch.schema(), builder);
             return BytesReference.bytes(builder).utf8ToString();
         }
     }

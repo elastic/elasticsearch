@@ -21,11 +21,13 @@ import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.bytes.CompositeBytesReference;
 import org.elasticsearch.common.util.ByteUtils;
+import org.elasticsearch.sourcebatch.SourceValueType;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xcontent.XContentString;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 
 public class EscfCursorsTests extends ESTestCase {
@@ -171,7 +173,7 @@ public class EscfCursorsTests extends ESTestCase {
     }
 
     public void testLongTupleCursorConsecutiveAbsentRows() {
-        // [10, absent, absent, 40] — toSkip accumulates to 2 before the single skip() call.
+        // [10, absent, absent, 40]
         FixedBitSet validity = new FixedBitSet(4);
         validity.set(0); // row 0 present
         validity.set(3); // row 3 present; rows 1 and 2 absent (bits clear)
@@ -184,8 +186,7 @@ public class EscfCursorsTests extends ESTestCase {
 
     public void testLongTupleCursorAbsentRowsSpanChunkBoundary() {
         // [10, absent, absent, 40], chunk split after row 1: [10, 0] | [0, 40].
-        // skip(2) must call nextChunk() mid-skip (exhausts chunk 1 after skipping row 1,
-        // then skips row 2 from chunk 2), and nextLong() reads row 3's value from chunk 2.
+        // The absent rows end the first chunk and start the second, which row 3's value is read from.
         FixedBitSet validity = new FixedBitSet(4);
         validity.set(0); // row 0 present
         validity.set(3); // row 3 present; rows 1 and 2 absent (bits clear)
@@ -483,7 +484,7 @@ public class EscfCursorsTests extends ESTestCase {
         // Rows: [0x01], absent, absent, [0x02, 0x03, 0x04]
         // offsets: {0, 1, 1, 1, 4} — absent rows are zero-width
         // Data split: first chunk [0x01], second chunk [0x02, 0x03, 0x04].
-        // skip(2) must walk past the two absent (zero-width) rows, then nextValue() crosses into the second chunk.
+        // The value after the two absent (zero-width) rows is the first of the second chunk.
         byte[] chunk1 = { 0x01 };
         byte[] chunk2 = { 0x02, 0x03, 0x04 };
         BytesReference data = CompositeBytesReference.of(new BytesArray(chunk1), new BytesArray(chunk2));
@@ -500,6 +501,40 @@ public class EscfCursorsTests extends ESTestCase {
         assertArrayEquals(chunk1, bytesOf((BytesRef) tuples.get(0)[1]));
         assertEquals(3, tuples.get(1)[0]);
         assertArrayEquals(chunk2, bytesOf((BytesRef) tuples.get(1)[1]));
+    }
+
+    /** Values that span chunks, of a string and of a union column, stay valid when retained and are read correctly when not. */
+    public void testVarTupleCursorValuesSpanChunks() {
+        // Rows: "abc", absent, "de", "fgh", with every value split over two chunks
+        final BytesReference data = CompositeBytesReference.of(
+            new BytesArray("ab".getBytes(StandardCharsets.UTF_8)),
+            new BytesArray("cd".getBytes(StandardCharsets.UTF_8)),
+            new BytesArray("ef".getBytes(StandardCharsets.UTF_8)),
+            new BytesArray("gh".getBytes(StandardCharsets.UTF_8))
+        );
+        final int[] offsets = { 0, 3, 3, 5, 8 };
+        final FixedBitSet validity = new FixedBitSet(4);
+        validity.set(0, 4);
+        validity.clear(1);
+        final byte[] types = new byte[4];
+        Arrays.fill(types, SourceValueType.STRING);
+        for (EscfColumn column : List.of(
+            new EscfStringColumn(4, validity, data, intsRef(offsets)),
+            new EscfUnionColumn(4, validity, new BytesRef(types), intsRef(offsets), data)
+        )) {
+            final ObjectTupleCursor<BytesRef> retaining = column.bytesRefCursor(true);
+            final List<BytesRef> retained = new ArrayList<>();
+            while (retaining.nextDoc() != DocIdSetIterator.NO_MORE_DOCS) {
+                retained.add(retaining.value()); // intentionally no deepCopyOf
+            }
+            assertEquals(List.of(new BytesRef("abc"), new BytesRef("de"), new BytesRef("fgh")), retained);
+
+            final List<Object[]> tuples = drainBytesRefTuples(column.bytesRefCursor(false));
+            assertEquals(3, tuples.size());
+            assertBytesRefTuple(0, "abc", tuples.get(0));
+            assertBytesRefTuple(2, "de", tuples.get(1));
+            assertBytesRefTuple(3, "fgh", tuples.get(2));
+        }
     }
 
     public void testTupleCursorsMatchRandomValidity() {

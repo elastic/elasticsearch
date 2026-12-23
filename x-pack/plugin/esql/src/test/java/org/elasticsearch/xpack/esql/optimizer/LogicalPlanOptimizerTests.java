@@ -12,6 +12,7 @@ import org.elasticsearch.Build;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.logging.LoggerMessageFormat;
 import org.elasticsearch.common.lucene.BytesRefs;
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.compute.aggregation.QuantileStates;
 import org.elasticsearch.compute.data.BooleanBlock;
 import org.elasticsearch.compute.data.IntBlock;
@@ -119,6 +120,7 @@ import org.elasticsearch.xpack.esql.index.EsIndex;
 import org.elasticsearch.xpack.esql.index.EsIndexGenerator;
 import org.elasticsearch.xpack.esql.index.IndexProperties;
 import org.elasticsearch.xpack.esql.index.IndexResolution;
+import org.elasticsearch.xpack.esql.inference.InferenceSettings;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.LiteralsOnTheRight;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.OptimizerRules;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.PruneRedundantOrderBy;
@@ -160,6 +162,7 @@ import org.elasticsearch.xpack.esql.plan.logical.UnpackDims;
 import org.elasticsearch.xpack.esql.plan.logical.UriParts;
 import org.elasticsearch.xpack.esql.plan.logical.UserAgent;
 import org.elasticsearch.xpack.esql.plan.logical.inference.Completion;
+import org.elasticsearch.xpack.esql.plan.logical.inference.Decision;
 import org.elasticsearch.xpack.esql.plan.logical.inference.Rerank;
 import org.elasticsearch.xpack.esql.plan.logical.join.InlineJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.Join;
@@ -10083,6 +10086,90 @@ public class LogicalPlanOptimizerTests extends AbstractLogicalPlanOptimizerTests
         var knn = knns.get(0);
         assertThat(knn.isRuntimeSearch(), is(true));
         assertThat(knn.implicitK(), nullValue());
+    }
+
+    public void testDecisionIsBoundedByItsRowLimit() {
+        assumeTrue("DECISION command required", EsqlCapabilities.Cap.DECISION_COMMAND.isEnabled());
+        var query = """
+            from types
+            | where keyword != "x"
+            | decision p = predicate("P?") on text with { "inference_id" : "decision-inference-id" }
+            | limit 5000
+            """;
+
+        var decision = as(planDecision(query), Decision.class);
+        var limit = as(decision.child(), Limit.class);
+        assertThat(
+            limit.limit().fold(FoldContext.small()),
+            equalTo(InferenceSettings.DECISION_ROW_LIMIT_SETTING.getDefault(Settings.EMPTY))
+        );
+        as(limit.child(), Filter.class);
+    }
+
+    public void testDecisionKeepsASmallerLimitAfterIt() {
+        assumeTrue("DECISION command required", EsqlCapabilities.Cap.DECISION_COMMAND.isEnabled());
+        var query = """
+            from types
+            | where keyword != "x"
+            | decision p = predicate("P?") on text with { "inference_id" : "decision-inference-id" }
+            | limit 5
+            """;
+
+        var decision = as(planDecision(query), Decision.class);
+        var limit = as(decision.child(), Limit.class);
+        assertThat(limit.limit().fold(FoldContext.small()), equalTo(5));
+        as(limit.child(), Filter.class);
+    }
+
+    public void testDecisionFilterPushedBelow() {
+        assumeTrue("DECISION command required", EsqlCapabilities.Cap.DECISION_COMMAND.isEnabled());
+        var query = """
+            from types
+            | decision p = predicate("P?") on text with { "inference_id" : "decision-inference-id" }
+            | where keyword != "x" and p > 0.5
+            """;
+
+        var optimized = planDecision(query);
+
+        var limit = as(optimized, Limit.class);
+        var filterAbove = as(limit.child(), Filter.class);
+        var decision = as(filterAbove.child(), Decision.class);
+        assertThat(Expressions.names(filterAbove.condition().references()), contains("p"));
+        as(decision.child(), Filter.class);
+    }
+
+    public void testDecisionLimitAfterSortBoundsTheRequests() {
+        assumeTrue("DECISION command required", EsqlCapabilities.Cap.DECISION_COMMAND.isEnabled());
+        var query = """
+            from types
+            | sort keyword
+            | decision p = predicate("P?") on text with { "inference_id" : "decision-inference-id" }
+            | limit 10
+            """;
+
+        var decision = as(planDecision(query), Decision.class);
+        var topN = as(decision.child(), TopN.class);
+        assertThat(as(topN.limit(), Literal.class).value(), equalTo(10));
+    }
+
+    public void testDecisionLimitAfterSortAndKeepBoundsTheRequests() {
+        assumeTrue("DECISION command required", EsqlCapabilities.Cap.DECISION_COMMAND.isEnabled());
+        var query = """
+            from types
+            | sort keyword
+            | decision p = predicate("P?") on text with { "inference_id" : "decision-inference-id" }
+            | eval q = p * 2
+            | keep keyword, q
+            | limit 10
+            """;
+
+        var decision = as(planDecision(query).collect(Decision.class).getFirst(), Decision.class);
+        var topN = as(decision.child(), TopN.class);
+        assertThat(as(topN.limit(), Literal.class).value(), equalTo(10));
+    }
+
+    private LogicalPlan planDecision(String query) {
+        return logicalOptimizerWithLatestVersion.optimize(typesAnalyzer().minimumTransportVersion(TransportVersion.current()).query(query));
     }
 
     public void testKnnWithRerankWithoutLimit() {

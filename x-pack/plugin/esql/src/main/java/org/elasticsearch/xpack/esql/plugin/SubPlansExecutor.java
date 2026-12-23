@@ -8,7 +8,6 @@
 package org.elasticsearch.xpack.esql.plugin;
 
 import org.elasticsearch.action.ActionListener;
-import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.concurrent.RunOnce;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.lucene.EmptyIndexedByShardId;
@@ -36,6 +35,7 @@ import org.elasticsearch.xpack.esql.planner.SubPlan;
 import org.elasticsearch.xpack.esql.plugin.ComputeContext.CpuCap;
 import org.elasticsearch.xpack.esql.session.Configuration;
 import org.elasticsearch.xpack.esql.session.Result;
+import org.elasticsearch.xpack.esql.session.SubPlanResultLimit;
 import org.elasticsearch.xpack.esql.streaming.PageStreamPublisher;
 
 import java.util.ArrayList;
@@ -121,8 +121,8 @@ final class SubPlansExecutor {
     private final ExecutionMerge rootExecution;
 
     /**
-     * @param maxResultSize limit on the root's collected result pages, or {@code null} for no limit, see
-     *                      {@link BoundedPageCollector}
+     * @param resultLimit limit on the root's collected result pages, or {@code null} for no limit, see
+     *                    {@link BoundedPageCollector}
      */
     SubPlansExecutor(
         ComputeService computeService,
@@ -137,7 +137,7 @@ final class SubPlansExecutor {
         Runnable warnIndexCoordinatorOnce,
         PlanTimeProfile planTimeProfile,
         SubPlan.Merge rootPlan,
-        @Nullable ByteSizeValue maxResultSize,
+        @Nullable SubPlanResultLimit resultLimit,
         ActionListener<Result> listener
     ) {
         this.computeService = computeService;
@@ -153,7 +153,7 @@ final class SubPlansExecutor {
         this.executionPermits = new AtomicInteger(queryPragmas.branchParallelDegree());
         this.cancelOnFailure = new RunOnce(computeService.cancelQueryOnFailure(rootTask));
         this.rootPlanTimeProfile = planTimeProfile;
-        final BoundedPageCollector pageCollector = new BoundedPageCollector(maxResultSize);
+        final BoundedPageCollector pageCollector = new BoundedPageCollector(resultLimit);
         final List<Page> collectedPages = pageCollector.pages();
         final PageStreamPublisher streamPublisher = rootPlan.plan() instanceof StreamingOutputExec streaming
             ? streaming.pageStream()

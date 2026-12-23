@@ -59,6 +59,8 @@ public final class DatasetListingService {
     private final IntSupplier maxGlobExpansion;
     private final IntSupplier maxListedObjects;
     private final IntSupplier maxDirectoryListings;
+    private final BooleanSupplier keyRangeSplitEnabled;
+    private final int keyRangeConcurrencyCap;
     @Nullable
     private volatile Consumer<RefreshedListing> listingRefreshObserver;
 
@@ -76,7 +78,7 @@ public final class DatasetListingService {
         @Nullable IntSupplier maxGlobExpansion,
         @Nullable IntSupplier maxListedObjects
     ) {
-        this(settings, cacheService, maxDiscoveredFiles, maxGlobExpansion, maxListedObjects, null);
+        this(settings, cacheService, maxDiscoveredFiles, maxGlobExpansion, maxListedObjects, null, null);
     }
 
     /**
@@ -91,12 +93,34 @@ public final class DatasetListingService {
         @Nullable IntSupplier maxListedObjects,
         @Nullable IntSupplier maxDirectoryListings
     ) {
+        this(settings, cacheService, maxDiscoveredFiles, maxGlobExpansion, maxListedObjects, maxDirectoryListings, null);
+    }
+
+    /**
+     * @param keyRangeSplitEnabled live {@link ExternalSourceSettings#KEY_RANGE_SPLIT_ENABLED} flag; {@code null} reads
+     *        the node's own settings, same fallback as the caps.
+     */
+    public DatasetListingService(
+        Settings settings,
+        @Nullable ExternalSourceCacheService cacheService,
+        @Nullable IntSupplier maxDiscoveredFiles,
+        @Nullable IntSupplier maxGlobExpansion,
+        @Nullable IntSupplier maxListedObjects,
+        @Nullable IntSupplier maxDirectoryListings,
+        @Nullable BooleanSupplier keyRangeSplitEnabled
+    ) {
         Settings effective = settings != null ? settings : Settings.EMPTY;
         this.cacheService = cacheService;
         this.maxDiscoveredFiles = capOrSettings(maxDiscoveredFiles, ExternalSourceSettings.MAX_DISCOVERED_FILES, effective);
         this.maxGlobExpansion = capOrSettings(maxGlobExpansion, ExternalSourceSettings.MAX_GLOB_EXPANSION, effective);
         this.maxListedObjects = capOrSettings(maxListedObjects, ExternalSourceSettings.MAX_LISTED_OBJECTS, effective);
         this.maxDirectoryListings = capOrSettings(maxDirectoryListings, ExternalSourceSettings.MAX_DIRECTORY_LISTINGS, effective);
+        this.keyRangeSplitEnabled = keyRangeSplitEnabled != null
+            ? keyRangeSplitEnabled
+            : () -> ExternalSourceSettings.KEY_RANGE_SPLIT_ENABLED.get(effective);
+        // Reserve half of the node's object-store permits for concurrent queries and Phase-2 footer reads.
+        int permits = ExternalSourceSettings.blobStoreConcurrency(effective);
+        this.keyRangeConcurrencyCap = permits > 0 ? Math.max(1, permits / 2) : Integer.MAX_VALUE;
     }
 
     private static IntSupplier capOrSettings(@Nullable IntSupplier supplied, Setting<Integer> setting, Settings settings) {
@@ -216,6 +240,39 @@ public final class DatasetListingService {
         ActionListener<FileList> listener,
         @Nullable FolderRangePredicate folderRange
     ) {
+        int keyRangeConcurrency = keyRangeSplitEnabled.getAsBoolean() ? Math.min(concurrency, keyRangeConcurrencyCap) : 0;
+        expandAsync(
+            path,
+            provider,
+            hints,
+            config,
+            storagePath,
+            extents,
+            memory,
+            cancelled,
+            concurrency,
+            executor,
+            listener,
+            folderRange,
+            keyRangeConcurrency
+        );
+    }
+
+    private void expandAsync(
+        String path,
+        StorageProvider provider,
+        @Nullable List<PartitionFilterHintExtractor.PartitionFilterHint> hints,
+        Map<String, Object> config,
+        StoragePath storagePath,
+        ListingExtents extents,
+        PlanningMemory memory,
+        BooleanSupplier cancelled,
+        int concurrency,
+        Executor executor,
+        ActionListener<FileList> listener,
+        @Nullable FolderRangePredicate folderRange,
+        int keyRangeConcurrency
+    ) {
         GlobExpander.expandAndCompactAsync(
             path,
             provider,
@@ -232,7 +289,8 @@ public final class DatasetListingService {
             executor,
             listener,
             folderRange,
-            maxDirectoryListings.getAsInt()
+            maxDirectoryListings.getAsInt(),
+            keyRangeConcurrency
         );
     }
 
@@ -337,6 +395,13 @@ public final class DatasetListingService {
                 }
             }) : innerListener;
             try {
+                boolean keyRangeEnabled = keyRangeSplitEnabled.getAsBoolean();
+                int keyRangeConcurrency = keyRangeEnabled ? Math.min(concurrency, keyRangeConcurrencyCap) : 0;
+                // Background warming shares node permits with live queries, so cap only its key-range
+                // fan-out at 2; normal folder fan-out keeps the caller's full concurrency.
+                if (leaderFailureAsCancellation && keyRangeEnabled) {
+                    keyRangeConcurrency = Math.min(keyRangeConcurrency, 2);
+                }
                 expandAsync(
                     path,
                     provider,
@@ -349,7 +414,8 @@ public final class DatasetListingService {
                     concurrency,
                     executor,
                     expandListener,
-                    folderRange
+                    folderRange,
+                    keyRangeConcurrency
                 );
             } catch (Exception e) {
                 expandListener.onFailure(e);

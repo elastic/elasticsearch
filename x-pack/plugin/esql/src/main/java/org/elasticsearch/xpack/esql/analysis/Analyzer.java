@@ -5677,11 +5677,11 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             // unsupported / unresolved fields can be explicitly retained
             return cleanPlan.transformUp(
                 LogicalPlan.class,
-                p -> p.transformExpressionsOnly(FieldAttribute.class, UnionTypesCleanup::cleanTypeConflicts)
+                p -> p.transformExpressionsOnly(FieldAttribute.class, fa -> cleanTypeConflicts(fa, p))
             );
         }
 
-        private static Attribute cleanTypeConflicts(FieldAttribute fa) {
+        private static Attribute cleanTypeConflicts(FieldAttribute fa, LogicalPlan plan) {
             EsField field = fa.field();
             FieldAttribute shipped;
             if (field instanceof PotentiallyUnmappedSingleTypeEsField punk) {
@@ -5689,6 +5689,10 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 shipped = fallbackToMappedType(fa, punk);
             } else if (field instanceof TypeConflictedField) {
                 // A top-level conflict is representable as an UnsupportedAttribute; its properties never ship.
+                // A nested field read is named as the index names it, so its error quotes the name the query gives it instead.
+                if (BindNestedAny.nestedFieldReads(plan).contains(fa.id())) {
+                    return ((FieldAttribute) fa.withName(fa.sourceText())).flagTypeConflicts();
+                }
                 return fa.flagTypeConflicts();
             } else {
                 shipped = fa;

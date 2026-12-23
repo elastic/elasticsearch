@@ -185,7 +185,8 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
     /**
      * The field {@code relative} below one nested object of the collection {@code column}, as the column describes it, see
      * {@link NestedEsField#child}: an attribute of the field as an index maps it, named as the index names it, whatever the query
-     * calls the collection. {@code null} if the collection has no such field.
+     * calls the collection. Errors quote its source text, the name the query gives it. {@code null} if the collection has no such
+     * field.
      */
     @Nullable
     private static Attribute indexChild(
@@ -289,7 +290,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
         List<String> relativePaths = new ArrayList<>();
         for (Attribute attribute : reads.children().values()) {
             Read read = readOf((FieldAttribute) attribute, schema);
-            requireValue(nested, read.name(), read.child().isValue());
+            requireValue(nested, attribute.sourceText(), read.child().isValue());
             relativePaths.add(read.name().substring(reads.path().length() + 1));
         }
         checkSearchesChildren(nested, body, reads);
@@ -329,12 +330,11 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
      */
     private static void rejectFieldsOfTheParent(NestedAny nested, Reads reads, Schema schema) {
         for (Attribute attribute : reads.children().values()) {
-            String name = readOf((FieldAttribute) attribute, schema).name();
-            if (schema.parentFields().contains(name)) {
+            if (schema.parentFields().contains(readOf((FieldAttribute) attribute, schema).name())) {
                 throw error(
                     nested,
                     "NESTED_ANY cannot read ["
-                        + name
+                        + attribute.sourceText()
                         + "]: it is a field of the parent documents in some indices; exclude those indices to read the nested field"
                 );
             }
@@ -435,12 +435,13 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
             Read read = field == null ? null : readOf(field, schema);
             if (read != null) {
                 if (field.hasTypeConflicts()) {
-                    throw error(field, ((UnsupportedAttribute) field.flagTypeConflicts()).unresolvedMessage());
+                    FieldAttribute named = (FieldAttribute) field.withName(field.sourceText());
+                    throw error(field, ((UnsupportedAttribute) named.flagTypeConflicts()).unresolvedMessage());
                 }
                 if (read.child().conflict() != null) {
-                    throw error(nested, "NESTED_ANY cannot read [" + read.name() + "]: " + read.child().conflict());
+                    throw error(nested, "NESTED_ANY cannot read [" + attribute.sourceText() + "]: " + read.child().conflict());
                 }
-                path.read(read.child().path(), read.name());
+                path.read(read.child().path(), attribute.sourceText());
                 children.put(attribute.id(), attribute);
             } else if (CollectionColumnBoundary.namesACollection(attribute)) {
                 requireValue(nested, attribute.name(), false);

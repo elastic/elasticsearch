@@ -606,11 +606,11 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
      * A name under a copy of the collection reads the field of the nested objects, an ordinary field attribute named as the index
      * names it, so its errors name that field.
      */
-    public void testAChildReadThroughACopyIsTheFieldOfTheIndex() {
+    public void testAChildReadThroughACopyIsTheFieldOfTheIndexAndErrorsQuoteTheQueryName() {
         nestedAnalyzer().error(
             "FROM ne_types | EVAL o = items | WHERE NESTED_ANY(o, o.v == \"a\")",
             containsString(
-                "Cannot use field [items.v] due to ambiguities being mapped as [2] incompatible types: "
+                "Cannot use field [o.v] due to ambiguities being mapped as [2] incompatible types: "
                     + "[integer] in [ne_types_a], [keyword] in [ne_types_b]"
             )
         );
@@ -623,6 +623,10 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
         assertThat(sku.name(), equalTo("items.sku"));
         assertThat(sku.fieldName().string(), equalTo("items.sku"));
         assertFalse(sku.synthetic());
+        nestedAnalyzer().error(
+            "FROM ne_rt_mix | EVAL o = items | WHERE NESTED_ANY(o, o.calc == 1)",
+            containsString("NESTED_ANY cannot read [o.calc]: it is a field of the parent documents in some indices")
+        );
     }
 
     public void testUncastConflictInsideACastedBodyIsStillAmbiguous() {

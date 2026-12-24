@@ -7,7 +7,6 @@
 
 package org.elasticsearch.xpack.esql.plugin;
 
-import org.elasticsearch.Build;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.index.IndexRequest;
@@ -104,7 +103,6 @@ public class EqlCommandIT extends AbstractEsqlIntegTestCase {
 
     @Before
     public void setupIndex() {
-        assumeTrue("EQL command is snapshot-only", Build.current().isSnapshot());
         assertAcked(
             client().admin()
                 .indices()
@@ -247,6 +245,7 @@ public class EqlCommandIT extends AbstractEsqlIntegTestCase {
     }
 
     public void testProfileCountsEveryEqlPage() {
+        assumeTrue("requires query pragmas", canUseQueryPragmas());
         QueryPragmas onePerPage = new QueryPragmas(Settings.builder().put(QueryPragmas.PAGE_SIZE.getKey(), 1).build());
         String query = "EQL " + INDEX + " \"sequence by process.pid [process where true] [network where true]\"";
         try (EsqlQueryResponse resp = run(syncEsqlQueryRequest(query).profile(true).pragmas(onePerPage))) {
@@ -323,6 +322,7 @@ public class EqlCommandIT extends AbstractEsqlIntegTestCase {
     }
 
     public void testRowsConvertedOneRowPerPageMatchTheDefaultPages() {
+        assumeTrue("requires query pragmas", canUseQueryPragmas());
         QueryPragmas onePerPage = new QueryPragmas(Settings.builder().put(QueryPragmas.PAGE_SIZE.getKey(), 1).build());
         String sequence = "\"sequence by process.pid [process where true] [network where true]\"";
         for (String query : List.of(

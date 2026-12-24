@@ -6,7 +6,7 @@ setup:
           path: /_query
           parameters: [method, path, parameters, capabilities]
           capabilities: [eql_command, eql_command_metadata]
-      reason: "EQL source command (with METADATA) is snapshot-only, gated on the eql_command capabilities"
+      reason: "EQL source command (with METADATA) requires the eql_command capabilities"
 
   - do:
       indices.create:
@@ -379,6 +379,8 @@ setup:
         body:
           query: 'EQL eql_events "process where nope == 1"'
   - match: { error.type: verification_exception }
-  - match: { error.reason: "/^line.1:1:.EQL.query.failed:.line.1:15.of.the.EQL.query:.Unknown.column.\\[nope\\].*/" }
+  # an async query that fails at run time returns the stored failure, whose reason starts with its type
+  # (https://github.com/elastic/elasticsearch-serverless/issues/8418)
+  - match: { error.reason: "/^(verification_exception:.)?line.1:1:.EQL.query.failed:.line.1:15.of.the.EQL.query:.Unknown.column.\\[nope\\].*/" }
   - match: { error.root_cause.0.type: verification_exception }
-  - match: { error.root_cause.0.reason: "/^line.1:1:.EQL.query.failed:.line.1:15.of.the.EQL.query:.Unknown.column.\\[nope\\].*/" }
+  - match: { error.root_cause.0.reason: "/^(verification_exception:.)?line.1:1:.EQL.query.failed:.line.1:15.of.the.EQL.query:.Unknown.column.\\[nope\\].*/" }

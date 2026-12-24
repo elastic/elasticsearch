@@ -58,7 +58,6 @@ import org.elasticsearch.useragent.api.UserAgentParserRegistry;
 import org.elasticsearch.xpack.encryption.spi.EncryptionService;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.VerificationException;
-import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo;
 import org.elasticsearch.xpack.esql.action.EsqlQueryRequest;
 import org.elasticsearch.xpack.esql.action.EsqlResolveFieldsAction;
@@ -325,21 +324,18 @@ public class EsqlSessionQueryTimeFilterTests extends ESTestCase {
     }
 
     public void testEqlSourceIsResolvedWithoutTheTimeRangeOfAFromOnItsPattern() {
-        assumeTrue("requires EQL command support", EsqlCapabilities.Cap.EQL_COMMAND.isEnabled());
         List<String> columns = columns(analyze("FROM (FROM logs-*" + TIME_RANGE + "), (EQL logs-* \"any where true\")", null));
         assertThat(indexFilters, containsInAnyOrder(TIME_FILTER, null));
         assertThat(columns, hasItem("old_only"));
     }
 
     public void testTimeRangeAfterEqlSourceDoesNotFilterItsResolution() {
-        assumeTrue("requires EQL command support", EsqlCapabilities.Cap.EQL_COMMAND.isEnabled());
         List<String> columns = columns(analyze("EQL logs-* \"any where true\"" + TIME_RANGE, null));
         assertThat(indexFilters, contains(nullValue()));
         assertThat(columns, hasItem("old_only"));
     }
 
     public void testEqlSourceConflictsWithATimeSeriesSourceOnItsPatternUnderARequestFilterOrATimeRange() {
-        assumeTrue("Requires EQL command support", EsqlCapabilities.Cap.EQL_COMMAND.isEnabled());
         assertTimeSeriesConflict("FROM (TS logs-*" + TIME_RANGE + "), (EQL logs-* \"any where true\")", null);
         assertTimeSeriesConflict("FROM (TS logs-*), (EQL logs-* \"any where true\")", REQUEST_FILTER);
     }

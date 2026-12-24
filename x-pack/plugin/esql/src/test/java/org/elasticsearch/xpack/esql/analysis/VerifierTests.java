@@ -5997,7 +5997,6 @@ public class VerifierTests extends AnalyzerTestCase {
 
     public void testDedupIgnoresColumnEqlCannotExtract() {
         assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
-        assumeTrue("requires EQL command support", EsqlCapabilities.Cap.EQL_COMMAND.isEnabled());
         Map<String, EsField> mapping = Map.of(
             "name",
             new EsField("name", KEYWORD, Map.of(), true, EsField.TimeSeriesFieldType.NONE),

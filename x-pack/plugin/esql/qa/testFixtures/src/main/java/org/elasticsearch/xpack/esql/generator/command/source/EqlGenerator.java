@@ -7,7 +7,6 @@
 
 package org.elasticsearch.xpack.esql.generator.command.source;
 
-import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.generator.Column;
 import org.elasticsearch.xpack.esql.generator.EsqlQueryGenerator;
@@ -128,14 +127,12 @@ public class EqlGenerator implements CommandGenerator {
         QueryExecutor executor,
         GenerationContext context
     ) {
-        if (EsqlCapabilities.Cap.EQL_COMMAND.isEnabled()) {
-            List<String> indices = schema.baseIndices();
-            for (String index : randomSubsetOf(Math.min(MAX_INDEX_ATTEMPTS, indices.size()), indices)) {
-                IndexSample sample = sampleIndex(index, executor);
-                CommandDescription description = sample == null ? null : generateFromSample(sample, context);
-                if (description != null) {
-                    return description;
-                }
+        List<String> indices = schema.baseIndices();
+        for (String index : randomSubsetOf(Math.min(MAX_INDEX_ATTEMPTS, indices.size()), indices)) {
+            IndexSample sample = sampleIndex(index, executor);
+            CommandDescription description = sample == null ? null : generateFromSample(sample, context);
+            if (description != null) {
+                return description;
             }
         }
         return FromGenerator.INSTANCE.generate(previousCommands, previousOutput, schema, executor, context);
@@ -189,10 +186,8 @@ public class EqlGenerator implements CommandGenerator {
             return null;
         }
         boolean topLevel = context.isWithinASubquery() == false;
-        boolean useUnmappedFields = topLevel
-            && EsqlCapabilities.Cap.EQL_COMMAND_UNMAPPED_FIELDS.isEnabled()
-            && shouldAddUnmappedFieldWithProbabilityIncrease(3);
-        boolean inSubquery = topLevel && EsqlCapabilities.Cap.EQL_IN_SUBQUERY.isEnabled() && randomDouble() < SUBQUERY_PROBABILITY;
+        boolean useUnmappedFields = topLevel && shouldAddUnmappedFieldWithProbabilityIncrease(3);
+        boolean inSubquery = topLevel && randomDouble() < SUBQUERY_PROBABILITY;
 
         StringBuilder query = new StringBuilder();
         if (useUnmappedFields) {
@@ -429,9 +424,7 @@ public class EqlGenerator implements CommandGenerator {
             maxMatches = Math.min(maxMatches, limit);
         }
 
-        List<String> metadata = EsqlCapabilities.Cap.EQL_COMMAND_METADATA.isEnabled() && randomDouble() < METADATA_PROBABILITY
-            ? randomNonEmptySubsetOf(METADATA_FIELDS)
-            : List.of();
+        List<String> metadata = randomDouble() < METADATA_PROBABILITY ? randomNonEmptySubsetOf(METADATA_FIELDS) : List.of();
 
         StringBuilder text = new StringBuilder("EQL ").append(sample.index()).append(" ").append(quoteString(eql.toString()));
         if (metadata.isEmpty() == false) {

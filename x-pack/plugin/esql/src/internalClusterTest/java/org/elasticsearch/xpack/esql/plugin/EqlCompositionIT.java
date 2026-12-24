@@ -7,7 +7,6 @@
 
 package org.elasticsearch.xpack.esql.plugin;
 
-import org.elasticsearch.Build;
 import org.elasticsearch.ResourceNotFoundException;
 import org.elasticsearch.action.index.IndexRequest;
 import org.elasticsearch.action.support.WriteRequest;
@@ -62,7 +61,6 @@ public class EqlCompositionIT extends AbstractEsqlIntegTestCase {
 
     @Before
     public void setupIndex() {
-        assumeTrue("EQL command is snapshot-only", Build.current().isSnapshot());
         assertAcked(
             client().admin()
                 .indices()
@@ -281,9 +279,6 @@ public class EqlCompositionIT extends AbstractEsqlIntegTestCase {
         // Views are project-custom metadata and survive the framework index wipe, so delete explicitly. Tests
         // that never created the view raise ResourceNotFoundException on delete — ignore it (mirrors
         // FromDatasetSubqueryIT#cleanupViews).
-        if (Build.current().isSnapshot() == false) {
-            return;
-        }
         for (String view : List.of(EQL_VIEW, EQL_SEQUENCE_VIEW, EQL_IN_VIEW, EQL_FAILING_VIEW)) {
             try {
                 client().execute(DeleteViewAction.INSTANCE, new DeleteViewAction.Request(TIMEOUT, TIMEOUT, new String[] { view }))

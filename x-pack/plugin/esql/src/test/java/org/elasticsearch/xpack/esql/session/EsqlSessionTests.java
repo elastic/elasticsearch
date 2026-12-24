@@ -54,7 +54,6 @@ import org.elasticsearch.transport.RemoteClusterAware;
 import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.useragent.api.UserAgentParserRegistry;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
-import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo;
 import org.elasticsearch.xpack.esql.action.EsqlQueryRequest;
 import org.elasticsearch.xpack.esql.action.PlanningCpuTracker;
@@ -1103,8 +1102,6 @@ public class EsqlSessionTests extends ESTestCase {
     }
 
     public void testComputeLookupJoinIndexScopeEqlSource() {
-        assumeTrue("Requires EQL in subqueries", EsqlCapabilities.Cap.EQL_IN_SUBQUERY.isEnabled());
-
         String local = RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY;
         for (String eqlPattern : List.of("events", "remote:events")) {
             String eql = "EQL " + eqlPattern + " \"process where true\"";
@@ -1153,8 +1150,6 @@ public class EsqlSessionTests extends ESTestCase {
     }
 
     public void testComputeEnrichScopeEqlSource() {
-        assumeTrue("Requires EQL in subqueries", EsqlCapabilities.Cap.EQL_IN_SUBQUERY.isEnabled());
-
         String local = RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY;
         for (String eqlPattern : List.of("events", "remote:events")) {
             String eql = "EQL " + eqlPattern + " \"process where true\"";
@@ -1787,7 +1782,6 @@ public class EsqlSessionTests extends ESTestCase {
     }
 
     public void testEqlPatternConflictsWithATimeSeriesSourceOnItsPatternEvenUnderARequestFilterOrATimeRange() {
-        assumeTrue("Requires EQL command support", EsqlCapabilities.Cap.EQL_COMMAND.isEnabled());
         LogicalPlan plan = TEST_PARSER.parseQuery(
             randomFrom("FROM (TS p), (EQL p \"any where true\")", "FROM (EQL p \"any where true\"), (TS p)")
         );

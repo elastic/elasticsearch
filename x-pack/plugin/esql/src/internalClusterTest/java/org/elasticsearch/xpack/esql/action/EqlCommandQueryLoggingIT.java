@@ -87,7 +87,6 @@ public class EqlCommandQueryLoggingIT extends AbstractEsqlIntegTestCase {
 
     @Before
     public void setupIndex() {
-        assumeTrue("requires EQL command support", EsqlCapabilities.Cap.EQL_COMMAND.isEnabled());
         assertAcked(
             client().admin()
                 .indices()

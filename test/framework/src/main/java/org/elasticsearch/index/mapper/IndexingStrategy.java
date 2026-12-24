@@ -117,7 +117,6 @@ public enum IndexingStrategy {
                     escfBatch,
                     new TestShardContext(mapperService),
                     0,
-                    count,
                     resolution,
                     Engine.Operation.Origin.PRIMARY,
                     new BytesRefRecycler(new MockPageCacheRecycler(Settings.EMPTY)),

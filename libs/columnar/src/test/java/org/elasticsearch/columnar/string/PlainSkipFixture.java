@@ -186,7 +186,7 @@ final class PlainSkipFixture implements Closeable {
                         }
                     }
                 }
-                skipper = writer.finish(out);
+                skipper = writer.finish(out, true);
             }
         }
         return new PlainSkipFixture(docSlots, owners, skipper, dir.openInput("fixture.cns", IOContext.DEFAULT), leading);

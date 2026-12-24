@@ -75,6 +75,11 @@ final class BloomSkip implements PlainSkipKind {
     }
 
     @Override
+    public boolean serves(PlainSkipQuery query) {
+        return query.terms() != null;
+    }
+
+    @Override
     public byte id() {
         return id;
     }

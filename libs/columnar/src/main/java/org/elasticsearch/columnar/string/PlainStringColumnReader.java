@@ -41,7 +41,7 @@ public final class PlainStringColumnReader extends StringColumnReader {
 
     private final StringColumnMetadata.Plain.Skipper skipper;
 
-    private final StringColumnMetadata.Plain.Skipper chunkRanges;
+    private final StringColumnMetadata.Plain.Skipper[] skippers;
 
     private final IndexInput skipIndex;
 
@@ -53,7 +53,7 @@ public final class PlainStringColumnReader extends StringColumnReader {
         this.values = column.numDocsWithField() == 0 ? null : column.values().open(inputs);
         this.hasNullSlots = column.hasNullSlots();
         this.skipper = column.skipper();
-        this.chunkRanges = column.chunkRanges();
+        this.skippers = column.skippers();
         this.skipIndex = skipIndex;
         this.numValues = column.values() == null ? 0 : column.values().numValues();
     }
@@ -86,13 +86,15 @@ public final class PlainStringColumnReader extends StringColumnReader {
         );
     }
 
-    /**
-     * The reader of the skip region that serves {@code query}: the bounds of the chunks for a range or prefix query when
-     * the column has them, else the region that serves terms and order. Null for a column with neither.
-     */
+    /** The reader of the first skip region whose kind serves {@code query}, or null if there is none. */
     private PlainSkipKind.Reader skipReader(PlainSkipQuery query) throws IOException {
-        final StringColumnMetadata.Plain.Skipper region = chunkRanges != null && query.terms() == null ? chunkRanges : skipper;
-        return region == null ? null : PlainSkipKind.forId(region.kind()).newReader(region, numValues, skipIndex);
+        for (StringColumnMetadata.Plain.Skipper region : skippers) {
+            final PlainSkipKind kind = PlainSkipKind.forId(region.kind());
+            if (kind.serves(query)) {
+                return kind.newReader(region, numValues, skipIndex);
+            }
+        }
+        return null;
     }
 
     /** Whether the skip region proves that no value matches, which spares a window over the column. */

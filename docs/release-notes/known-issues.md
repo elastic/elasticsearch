@@ -59,6 +59,10 @@ The fix in [#162786](https://github.com/elastic/elasticsearch/pull/162786) enfor
 
   This issue is fixed in [#169433](https://github.com/elastic/elasticsearch/pull/169433), released in {{es}} 9.5.9, 9.6.1, and 9.7.0. To avoid the issue on an affected version, set `index_options` explicitly, for example `"index_options": { "type": "hnsw" }`, and reindex existing data.
 
+* A node can stop indexing into a _time series data stream_ (TSDS) when its indexing threads deadlock waiting for mapping update permits. This happens when the master rejects the combined dynamic mapping update of a bulk request (`index.mapping.combine_dynamic_updates`, enabled by default on TSDS backing indices). To recover, restart the affected node. To avoid it, upgrade to at least {{es}} 9.6.1, or as a temporary workaround set `index.mapping.combine_dynamic_updates` to `false` in the data stream's index template and on its existing backing indices.
+
+  This issue is fixed in [#171062](https://github.com/elastic/elasticsearch/pull/171062), released in {{es}} 9.6.1.
+
 ## 9.5.8 [elasticsearch-9.5.8-known-issues]
 
 * Clusters that use the `azure` repository type can, under certain rare conditions, store snapshot data incorrectly even though snapshot creation reports success. The problem might only surface when you [restore from a snapshot](https://www.elastic.co/docs/deploy-manage/tools/snapshot-and-restore/restore-snapshot), causing the restore to fail. Other repository types are not affected.

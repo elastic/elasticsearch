@@ -1,0 +1,2 @@
+      - label: $BWC_VERSION / bwc
+        command: run -Djava=$$JAVA v$BWC_VERSION#bwcTest

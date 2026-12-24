@@ -1685,6 +1685,96 @@ public class RemoteClusterSecurityEsqlIT extends AbstractRemoteClusterSecurityTe
     }
 
     /**
+     * The API key and the user may read the remote index only through its alias, so neither can name the index. The snapshot of
+     * the query opens on the alias, and its renewals keep the readers open for three times their keep-alive.
+     */
+    public void testQuerySnapshotOnTheRemoteClusterThroughAFilteredAlias() throws Exception {
+        assumeTrue("needs the query snapshot", EsqlFlags.QUERY_SNAPSHOT_FEATURE_FLAG.isEnabled());
+        assumeTrue("delay() is only available in snapshot builds", Build.current().isSnapshot());
+        configureRemoteCluster();
+        populateData();
+        createStaffIndexReadableThroughItsAlias("{\"filter\": {\"term\": {\"emp_id\": \"1\"}}}");
+        updateClusterSettings(Settings.builder().put("search.default_keep_alive", "1s").put("search.max_keep_alive", "2s").build());
+        try {
+            ResponseException denied = expectThrows(
+                ResponseException.class,
+                () -> performRequestWithRemoteSearchUser(esqlRequest("FROM my_remote_cluster:staff | LIMIT 10"))
+            );
+            assertThat("the user can't name the index", denied.getMessage(), containsString("staff"));
+
+            Response response = performRequestWithRemoteSearchUser(esqlRequest("""
+                FROM my_remote_cluster:alias-*
+                | WHERE emp_id IN (FROM my_remote_cluster:alias-staff | SORT emp_id | LIMIT 1 | WHERE delay(6s) | KEEP emp_id)
+                | KEEP emp_id
+                | LIMIT 10"""));
+            assertOK(response);
+            Map<String, Object> result = entityAsMap(response);
+            assertThat(result.get("values"), equalTo(List.of(List.of("1"))));
+            assertThat(ObjectPath.evaluate(result, "_clusters.details.my_remote_cluster.status"), equalTo("successful"));
+        } finally {
+            updateClusterSettings(Settings.builder().putNull("search.default_keep_alive").putNull("search.max_keep_alive").build());
+            performRequestAgainstFulfillingCluster(new Request("DELETE", "/staff"));
+        }
+        assertNoOpenContextsOnTheFulfillingCluster();
+    }
+
+    /**
+     * A point in time names the index itself when it opens a remote shard behind an alias without a filter, like any search that
+     * reaches the remote shards directly. So a user who may read it only through that alias can't open the snapshot. A query
+     * that needs none reads through the alias.
+     */
+    public void testQuerySnapshotOnTheRemoteClusterThroughAnAliasWithoutAFilterIsDenied() throws Exception {
+        assumeTrue("needs the query snapshot", EsqlFlags.QUERY_SNAPSHOT_FEATURE_FLAG.isEnabled());
+        configureRemoteCluster();
+        populateData();
+        createStaffIndexReadableThroughItsAlias("{}");
+        try {
+            Response response = performRequestWithRemoteSearchUser(
+                esqlRequest("FROM my_remote_cluster:alias-staff | STATS c = COUNT(*) | LIMIT 10")
+            );
+            assertThat(entityAsMap(response).get("values"), equalTo(List.of(List.of(2))));
+
+            ResponseException denied = expectThrows(
+                ResponseException.class,
+                () -> performRequestWithRemoteSearchUser(
+                    esqlRequest("FROM my_remote_cluster:alias-staff | INLINE STATS c = COUNT(*) | KEEP emp_id, c | LIMIT 10")
+                )
+            );
+            assertThat(denied.getResponse().getStatusLine().getStatusCode(), equalTo(403));
+            assertThat(denied.getMessage(), containsString("indices:data/read/open_reader_context"));
+        } finally {
+            performRequestAgainstFulfillingCluster(new Request("DELETE", "/staff"));
+        }
+    }
+
+    /**
+     * Creates {@code staff} with two documents on the fulfilling cluster, and lets the user read it through {@code alias-staff}
+     * only.
+     */
+    private static void createStaffIndexReadableThroughItsAlias(String alias) throws IOException {
+        final var createIndex = new Request("PUT", "/staff");
+        createIndex.setJsonEntity(
+            "{\"mappings\": {\"properties\": {\"emp_id\": {\"type\": \"keyword\"}}}, \"aliases\": {\"alias-staff\": " + alias + "}}"
+        );
+        assertOK(performRequestAgainstFulfillingCluster(createIndex));
+        final var bulk = new Request("POST", "/staff/_bulk?refresh=true");
+        bulk.setJsonEntity("""
+            {"index": {}}
+            {"emp_id": "1"}
+            {"index": {}}
+            {"emp_id": "2"}
+            """);
+        assertOK(performRequestAgainstFulfillingCluster(bulk));
+        final var putRoleRequest = new Request("PUT", "/_security/role/" + REMOTE_SEARCH_ROLE);
+        putRoleRequest.setJsonEntity("""
+            {
+              "indices": [{"names": [""], "privileges": ["read"]}],
+              "remote_indices": [{"names": ["alias-*"], "privileges": ["read"], "clusters": ["my_remote_cluster"]}]
+            }""");
+        assertOK(adminClient().performRequest(putRoleRequest));
+    }
+
+    /**
      * A query that runs longer than the keep-alive of its snapshot's readers renews them on the fulfilling cluster with the
      * cross cluster API key. The subquery waits on the query cluster for three times the keep-alive, after its read of the
      * remote cluster ended, and before the main query reads it again. Without the renewals, the readers would be gone by

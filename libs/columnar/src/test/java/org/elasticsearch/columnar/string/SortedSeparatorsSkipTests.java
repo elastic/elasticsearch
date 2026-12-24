@@ -234,7 +234,7 @@ public class SortedSeparatorsSkipTests extends ESTestCase {
                 for (int slot = 0; slot < values.size(); slot++) {
                     writer.add(slot, slot, slot / 2, new BytesRef(values.get(slot)), false);
                 }
-                assertNull(values.toString(), writer.finish(skipIndex));
+                assertNull(values.toString(), writer.finish(skipIndex, true));
                 assertEquals("nothing is written to the skip index", 0, skipIndex.getFilePointer());
                 assertNoStagedFiles(dir);
             }
@@ -265,7 +265,7 @@ public class SortedSeparatorsSkipTests extends ESTestCase {
                 IndexOutput skipIndex = dir.createOutput("skip", IOContext.DEFAULT)
             ) {
                 writer.add(0, 0, 0, new BytesRef("a"), false);
-                expectThrows(IllegalStateException.class, () -> writer.finish(skipIndex));
+                expectThrows(IllegalStateException.class, () -> writer.finish(skipIndex, true));
             }
             assertNoStagedFiles(dir);
         }
@@ -277,7 +277,7 @@ public class SortedSeparatorsSkipTests extends ESTestCase {
             for (int slot = 0; slot < 3; slot++) {
                 writer.add(slot, slot, 0, null, false);
             }
-            assertNull(writer.finish(skipIndex));
+            assertNull(writer.finish(skipIndex, true));
             assertNoStagedFiles(dir);
         }
     }
@@ -410,7 +410,7 @@ public class SortedSeparatorsSkipTests extends ESTestCase {
                             writer.add(slot, slot, slot / 2, new BytesRef(values.get(slot)), repeat);
                         }
                         assertEquals(values.toString(), ascending.get(i), writer.ascending());
-                        skippers[flagged] = writer.finish(skipIndex);
+                        skippers[flagged] = writer.finish(skipIndex, true);
                     }
                     try (IndexInput in = dir.openInput(name, IOContext.READONCE)) {
                         written[flagged] = new byte[(int) in.length()];

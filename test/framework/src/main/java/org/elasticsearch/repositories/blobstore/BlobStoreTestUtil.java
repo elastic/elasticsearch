@@ -226,7 +226,7 @@ public final class BlobStoreTestUtil {
                 .map(id -> Strings.format(METADATA_NAME_FORMAT, repositoryData.indexMetaDataGenerations().indexMetaBlobId(id, idx)))
                 .distinct()
                 .toArray(String[]::new);
-            // TODO: assert exact equality; requires cleanup functionality for index meta generations blobs
+            // Subset check rather than exact equality: unreferenced index metadata blobs may still be present
             assertThat(indexMetaBlobsFound, hasItems(indexMetaBlobsExpected));
         }
     }

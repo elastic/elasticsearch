@@ -13,11 +13,15 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.gpu.CuVSGPUSupport;
 import org.elasticsearch.gpu.GPUSupport;
+import org.elasticsearch.gpu.codec.ES92GpuHnswSQVectorsFormat;
+import org.elasticsearch.gpu.codec.ES92GpuHnswVectorsFormat;
 import org.elasticsearch.gpu.codec.ES97GpuHnswBBQVectorsFormat;
 import org.elasticsearch.index.codec.CodecService;
 import org.elasticsearch.index.codec.PerFieldMapperCodec;
 import org.elasticsearch.index.mapper.MapperService;
 import org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper;
+import org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper.ElementType;
+import org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper.VectorIndexType;
 import org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper.VectorSimilarity;
 import org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapperTests;
 import org.elasticsearch.plugins.Plugin;
@@ -107,6 +111,39 @@ public class GPUDenseVectorFieldMapperTests extends DenseVectorFieldMapperTests 
         return super.onDiskMergeIndexTypes().stream()
             .filter(type -> type.equals("hnsw") == false && type.equals("int8_hnsw") == false)
             .toList();
+    }
+
+    /**
+     * {@link GPUPlugin} replaces the formats of float fields with hnsw, int8_hnsw and bbq_hnsw index types with GPU formats,
+     * which report their own names and translate {@code m} and {@code ef_construction} to CAGRA graph degrees.
+     */
+    @Override
+    protected String expectedHnswFormatPrefix(
+        ElementType elementType,
+        VectorIndexType indexType,
+        String formatName,
+        int maxConn,
+        int beamWidth
+    ) {
+        if (elementType != ElementType.FLOAT || indexType == null) {
+            return super.expectedHnswFormatPrefix(elementType, indexType, formatName, maxConn, beamWidth);
+        }
+        String gpuFormatName = switch (indexType) {
+            case HNSW -> ES92GpuHnswVectorsFormat.NAME;
+            case INT8_HNSW -> ES92GpuHnswSQVectorsFormat.NAME;
+            case BBQ_HNSW -> ES97GpuHnswBBQVectorsFormat.NAME;
+            case INT4_HNSW, FLAT, INT8_FLAT, INT4_FLAT, BBQ_FLAT, BBQ_DISK -> null;
+        };
+        if (gpuFormatName == null) {
+            return super.expectedHnswFormatPrefix(elementType, indexType, formatName, maxConn, beamWidth);
+        }
+        return super.expectedHnswFormatPrefix(
+            elementType,
+            indexType,
+            gpuFormatName,
+            ES92GpuHnswVectorsFormat.cagraGraphDegree(maxConn),
+            ES92GpuHnswVectorsFormat.cagraIntermediateGraphDegree(maxConn, beamWidth)
+        );
     }
 
     @Override

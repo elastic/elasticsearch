@@ -8,6 +8,9 @@
 package org.elasticsearch.xpack.querysampling;
 
 import org.apache.lucene.util.SetOnce;
+import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver;
+import org.elasticsearch.cluster.project.ProjectResolver;
+import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.Randomness;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Setting;
@@ -16,13 +19,16 @@ import org.elasticsearch.common.util.FeatureFlag;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.indices.SystemIndexDescriptor;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.plugins.Plugin;
+import org.elasticsearch.plugins.SystemIndexPlugin;
 import org.elasticsearch.threadpool.ExecutorBuilder;
 import org.elasticsearch.threadpool.FixedExecutorBuilder;
 import org.elasticsearch.xpack.querysampling.capture.CaptureHandoff;
 import org.elasticsearch.xpack.querysampling.capture.QueryCaptureSink;
+import org.elasticsearch.xpack.querysampling.capture.SearchIndexResolver;
 import org.elasticsearch.xpack.querysampling.dedup.MultiplicityTracker;
 import org.elasticsearch.xpack.querysampling.sampling.PickBudget;
 import org.elasticsearch.xpack.querysampling.sampling.QuerySampler;
@@ -35,7 +41,7 @@ import java.util.List;
  * picks distinct queries from them off the search path. Disabled by default: it needs the feature flag, and then the
  * {@code xpack.query_sampling.enabled} setting. For now it runs on clusters with a single project only.
  */
-public class KnnQuerySamplingPlugin extends Plugin {
+public class KnnQuerySamplingPlugin extends Plugin implements SystemIndexPlugin {
 
     public static final FeatureFlag QUERY_SAMPLING_FEATURE_FLAG = new FeatureFlag("query_sampling");
 
@@ -98,8 +104,34 @@ public class KnnQuerySamplingPlugin extends Plugin {
             pipeline,
             services.threadPool()::relativeTimeInMillis
         );
-        captureSink.set(new QueryCaptureSink(clusterSettings, handoff::offer, services.threadPool()::relativeTimeInMillis));
+        IndexNameExpressionResolver resolver = services.indexNameExpressionResolver();
+        ClusterService clusterService = services.clusterService();
+        ProjectResolver projectResolver = services.projectResolver();
+        captureSink.set(
+            new QueryCaptureSink(
+                clusterSettings,
+                handoff::offer,
+                services.threadPool()::relativeTimeInMillis,
+                new SearchIndexResolver(resolver, () -> projectResolver.getProjectMetadata(clusterService.state()))
+            )
+        );
         return List.of();
+    }
+
+    // without the feature flag the plugin does nothing, so it does not claim the names of the sample indices either
+    @Override
+    public Collection<SystemIndexDescriptor> getSystemIndexDescriptors(Settings settings) {
+        return QUERY_SAMPLING_FEATURE_FLAG.isEnabled() ? List.of(SampleIndex.descriptor()) : List.of();
+    }
+
+    @Override
+    public String getFeatureName() {
+        return SampleIndex.FEATURE_NAME;
+    }
+
+    @Override
+    public String getFeatureDescription() {
+        return "Query vectors sampled from production kNN searches, to measure and tune recall";
     }
 
     /**

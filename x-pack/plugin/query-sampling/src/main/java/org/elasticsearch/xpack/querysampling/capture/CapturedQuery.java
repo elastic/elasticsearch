@@ -7,7 +7,6 @@
 
 package org.elasticsearch.xpack.querysampling.capture;
 
-import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.core.Nullable;
 
 import java.util.List;
@@ -15,7 +14,9 @@ import java.util.List;
 /**
  * A kNN search copied out of the request so it can be processed off the search thread.
  *
- * @param indicesOptions how the index expressions resolve: the same expressions with other options can search other indices
+ * @param indices        the concrete indices the search ran on, sorted: the capture resolves the index expressions of the request
+ *                       (wildcards, aliases, date math, data streams) with the options of the request, so neither the expressions
+ *                       nor the options need to be kept to search the same documents again
  * @param k              the {@code k} of the kNN search, which decides its quality, e.g. how many candidates are rescored
  * @param size           hits returned, which recall is measured on: the {@code k}, or fewer if the search asks for fewer hits
  * @param filters        the filters of the kNN search, as JSON: written on the search thread because the query builders belong to
@@ -24,7 +25,6 @@ import java.util.List;
  */
 public record CapturedQuery(
     String[] indices,
-    IndicesOptions indicesOptions,
     String field,
     float[] queryVector,
     int k,

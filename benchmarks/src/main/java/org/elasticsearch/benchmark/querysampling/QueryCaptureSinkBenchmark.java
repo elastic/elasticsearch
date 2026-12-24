@@ -31,6 +31,7 @@ import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.xpack.querysampling.QuerySamplingSettings;
 import org.elasticsearch.xpack.querysampling.capture.QueryCaptureSink;
+import org.elasticsearch.xpack.querysampling.capture.ResolvedIndices;
 import org.openjdk.jmh.annotations.Benchmark;
 import org.openjdk.jmh.annotations.BenchmarkMode;
 import org.openjdk.jmh.annotations.Fork;
@@ -124,7 +125,8 @@ public class QueryCaptureSinkBenchmark {
                 return true;
             },
             () -> 0L, // only read to log a failure at most once a minute
-            ThreadLocalRandom::current // Randomness.get() fails in this JVM, which has the test framework but no test
+            ThreadLocalRandom::current, // Randomness.get() fails in this JVM, which has the test framework but no test
+            request -> new ResolvedIndices(request.indices(), false) // no cluster here: the expressions stand for the indices
         );
 
         SearchRequest request;

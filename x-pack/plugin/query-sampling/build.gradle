@@ -5,10 +5,16 @@ esplugin {
   name = 'x-pack-query-sampling'
   description = 'Elasticsearch Expanded Pack Plugin - Query sampling for kNN search'
   classname = 'org.elasticsearch.xpack.querysampling.KnnQuerySamplingPlugin'
+  extendedPlugins = ['x-pack-core']
 }
 
 base {
   archivesName = 'x-pack-query-sampling'
+}
+
+dependencies {
+  compileOnly project(path: xpackModule('core'))
+  testImplementation project(path: xpackModule('core'))
 }
 
 tasks.named('internalClusterTest') {

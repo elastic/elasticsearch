@@ -939,15 +939,16 @@ public class IndexSettingsTests extends ESTestCase {
     public void testDocValuesFormatSettingsRejectedWhenExplicitInStrictColumnarMode() {
         for (IndexMode columnarMode : strictColumnarIndexModes()) {
             for (Setting<Boolean> setting : docValuesFormatSettings()) {
-                verifyDocValuesFormatSettingRejectedForMode(setting, columnarMode);
+                verifyDocValuesFormatSettingRejectedForMode(setting, columnarMode, IndexVersion.current());
             }
         }
     }
 
-    private static void verifyDocValuesFormatSettingRejectedForMode(Setting<Boolean> setting, IndexMode columnarMode) {
+    private static void verifyDocValuesFormatSettingRejectedForMode(Setting<Boolean> setting, IndexMode columnarMode,
+                                                                    IndexVersion indexVersion) {
         Settings explicit = Settings.builder()
             .put(IndexSettings.MODE.getKey(), columnarMode.getName())
-            .put(SETTING_INDEX_VERSION_CREATED.getKey(), IndexVersion.current())
+            .put(SETTING_INDEX_VERSION_CREATED.getKey(), indexVersion)
             .put(setting.getKey(), randomBoolean())
             .build();
         IllegalArgumentException error = expectThrows(IllegalArgumentException.class, () -> setting.get(explicit));
@@ -958,6 +959,27 @@ public class IndexSettingsTests extends ESTestCase {
             columnarMode.getName()
         );
         assertThat(error.getMessage(), equalTo(expectedErrorMessage));
+    }
+
+    public void testDocValuesFormatSettingsRejectedExactlyFromCutoffIndexVersion() {
+        IndexVersion cutoff = IndexVersions.COLUMNAR_REJECTS_DOC_VALUES_FORMAT_SETTINGS;
+        IndexVersion priorCutoff = IndexVersionUtils.getPreviousVersion(cutoff);
+        for (IndexMode columnarMode : strictColumnarIndexModes()) {
+            for (Setting<Boolean> setting : docValuesFormatSettings()) {
+                verifyDocValuesFormatSettingRejectedForMode(setting, columnarMode, cutoff);
+                verifyDocValuesFormatSettingAcceptedForMode(setting, columnarMode, priorCutoff);
+            }
+        }
+    }
+
+    private static void verifyDocValuesFormatSettingAcceptedForMode(Setting<Boolean> setting, IndexMode columnarMode,
+                                                                    IndexVersion indexVersion) {
+        Settings justBefore = Settings.builder()
+            .put(IndexSettings.MODE.getKey(), columnarMode.getName())
+            .put(SETTING_INDEX_VERSION_CREATED.getKey(), indexVersion)
+            .put(setting.getKey(), randomBoolean())
+            .build();
+        assertNotNull(setting.get(justBefore));
     }
 
     public void testDocValuesFormatSettingsDefaultAllowedInStrictColumnarMode() {
@@ -989,15 +1011,10 @@ public class IndexSettingsTests extends ESTestCase {
     }
 
     public void testDocValuesFormatSettingsAllowedInStrictColumnarModeOnOlderIndices() {
+        IndexVersion olderVersion = IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_REJECTS_DOC_VALUES_FORMAT_SETTINGS);
         for (IndexMode columnarMode : strictColumnarIndexModes()) {
-            IndexVersion olderVersion = IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_REJECTS_DOC_VALUES_FORMAT_SETTINGS);
             for (Setting<Boolean> setting : docValuesFormatSettings()) {
-                Settings explicit = Settings.builder()
-                    .put(IndexSettings.MODE.getKey(), columnarMode.getName())
-                    .put(SETTING_INDEX_VERSION_CREATED.getKey(), olderVersion)
-                    .put(setting.getKey(), randomBoolean())
-                    .build();
-                assertNotNull(setting.get(explicit));
+                verifyDocValuesFormatSettingAcceptedForMode(setting, columnarMode, olderVersion);
             }
         }
     }

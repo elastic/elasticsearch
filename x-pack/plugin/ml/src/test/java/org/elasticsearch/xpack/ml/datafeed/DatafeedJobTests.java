@@ -27,7 +27,6 @@ import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
-import org.elasticsearch.common.xcontent.XContentElasticsearchExtension;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.rest.RestStatus;
@@ -98,6 +97,7 @@ import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.nullValue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.same;
@@ -427,11 +427,10 @@ public class DatafeedJobTests extends ESTestCase {
         when(dataExtractorFactory.newExtractor(anyLong(), anyLong())).thenReturn(dataExtractor);
         datafeedJob.runRealtime();
 
-        String msg = Messages.getMessage(
-            Messages.JOB_AUDIT_DATAFEED_MISSING_DATA,
-            10,
-            XContentElasticsearchExtension.DEFAULT_FORMATTER.format(Instant.ofEpochMilli(2000))
-        );
+        String msg = "Datafeed has missed 10 documents due to ingest latency, "
+            + "latest bucket with missing data is [1970-01-01T00:00:02.000Z]. "
+            + "Find the cause of the delay or increase query_delay (currently [1s]).";
+        verify(auditor).warning(jobId, msg);
 
         long annotationCreateTime = currentTime;
         {  // What we expect the created annotation to be indexed as
@@ -478,11 +477,9 @@ public class DatafeedJobTests extends ESTestCase {
         when(dataExtractorFactory.newExtractor(anyLong(), anyLong())).thenReturn(dataExtractor);
         datafeedJob.runRealtime();
 
-        msg = Messages.getMessage(
-            Messages.JOB_AUDIT_DATAFEED_MISSING_DATA,
-            15,
-            XContentElasticsearchExtension.DEFAULT_FORMATTER.format(Instant.ofEpochMilli(6000))
-        );
+        msg = "Datafeed has missed 15 documents due to ingest latency, "
+            + "latest bucket with missing data is [1970-01-01T00:00:06.000Z]. "
+            + "Find the cause of the delay or increase query_delay (currently [1s]).";
 
         long annotationUpdateTime = currentTime;
         {  // What we expect the updated annotation to be indexed as
@@ -524,6 +521,47 @@ public class DatafeedJobTests extends ESTestCase {
 
         // We should not get 3 index requests for the annotations
         verify(client, atMost(2)).index(any());
+    }
+
+    public void testRealtimeRunShouldNotPrintTheRecommendedQueryDelayYet() throws Exception {
+        flushJobResponse = new FlushJobAction.Response(true, Instant.ofEpochMilli(2000));
+        when(flushJobFuture.actionGet()).thenReturn(flushJobResponse);
+        when(client.execute(same(FlushJobAction.INSTANCE), flushJobRequests.capture())).thenReturn(flushJobFuture);
+        Bucket bucket = mock(Bucket.class);
+        when(bucket.getTimestamp()).thenReturn(new Date(2000));
+        when(bucket.getEpoch()).thenReturn(2L);
+        when(bucket.getBucketSpan()).thenReturn(4L);
+        currentTime = DELAYED_DATA_FREQ_HALF;
+        DatafeedJob datafeedJob = createDatafeedJob(100, 1000, 1000, -1, false, DELAYED_DATA_FREQ);
+
+        // The consecutive bucket throttle writes the first three checks. A higher value does not write the fourth.
+        for (int missing = 1; missing <= 4; missing++) {
+            runDelayedDataCheck(datafeedJob, bucket, missing, MINUTE_MS * 4 * missing);
+        }
+
+        verify(auditor).warning(
+            jobId,
+            "Datafeed has missed 3 documents due to ingest latency, latest bucket with missing data is [1970-01-01T00:00:02.000Z]. "
+                + "Find the cause of the delay or increase query_delay (currently [1s])."
+        );
+        verify(auditor, times(3)).warning(eq(jobId), anyString());
+    }
+
+    private void runDelayedDataCheck(DatafeedJob datafeedJob, Bucket bucket, long missing, long observedDelayMs) throws Exception {
+        when(delayedDataDetector.detectMissingData(2000)).thenReturn(
+            List.of(BucketWithMissingData.fromMissingAndBucket(missing, bucket, observedDelayMs))
+        );
+        currentTime = currentTime + DELAYED_DATA_WINDOW + 1;
+        when(dataExtractor.hasNext()).thenReturn(true).thenReturn(false);
+        when(dataExtractor.next()).thenReturn(
+            new DataExtractor.DataResult(
+                new SearchInterval(1000L, 2000L),
+                Optional.of(new ByteArrayInputStream("content".getBytes(StandardCharsets.UTF_8))),
+                List.of()
+            )
+        );
+        when(dataExtractorFactory.newExtractor(anyLong(), anyLong())).thenReturn(dataExtractor);
+        datafeedJob.runRealtime();
     }
 
     public void testEmptyDataCountGivenlookback() {
@@ -913,6 +951,74 @@ public class DatafeedJobTests extends ESTestCase {
         expectThrows(DatafeedJob.AnalysisProblemException.class, () -> datafeedJob.runLookBack(0L, 1000L));
 
         verify(auditor, never()).warning(any(), any());
+    }
+
+    public void testSearchCountsOfAllChunksShouldBeRecordedByBucketAfterACleanRun() throws Exception {
+        when(dataExtractor.hasNext()).thenReturn(true).thenReturn(true).thenReturn(false);
+        when(dataExtractor.next()).thenReturn(
+            contentResult(Map.of(100L, new DataExtractor.DocCounts(3, 3, false))),
+            contentResult(
+                Map.of(700L, new DataExtractor.DocCounts(5, 2, false), bucketSpanMs + 5, new DataExtractor.DocCounts(1, 1, false))
+            )
+        );
+
+        createDatafeedJob(1000, 500, -1, -1, false).runLookBack(0L, 1000L);
+
+        verify(delayedDataDetector).recordSearchRun(
+            eq(0L),
+            eq(Map.of(0L, new DataExtractor.DocCounts(8, 5, false), bucketSpanMs, new DataExtractor.DocCounts(1, 1, false)))
+        );
+        verify(delayedDataDetector, never()).markCountsUnknown(anyLong(), anyLong());
+    }
+
+    public void testChunkThatFailsToExtractShouldMarkTheRunCountsUnknown() throws Exception {
+        when(dataExtractor.hasNext()).thenReturn(true);
+        when(dataExtractor.next()).thenReturn(contentResult(Map.of(100L, new DataExtractor.DocCounts(3, 3, false))))
+            .thenThrow(new IOException());
+
+        DatafeedJob datafeedJob = createDatafeedJob(1000, 500, -1, -1, false);
+        expectThrows(DatafeedJob.ExtractionProblemException.class, () -> datafeedJob.runLookBack(0L, 1000L));
+
+        verify(delayedDataDetector, never()).recordSearchRun(anyLong(), any());
+        verify(delayedDataDetector).markCountsUnknown(0L, 1000L);
+    }
+
+    public void testRunThatFailedAfterPostingShouldMarkItsCountsUnknownAndRecordNone() throws Exception {
+        when(dataExtractor.next()).thenReturn(contentResult(Map.of(100L, new DataExtractor.DocCounts(3, 3, false))));
+        when(postDataFuture.actionGet()).thenThrow(new RuntimeException("post failed"));
+
+        DatafeedJob datafeedJob = createDatafeedJob(1000, 500, -1, -1, false);
+        expectThrows(DatafeedJob.AnalysisProblemException.class, () -> datafeedJob.runLookBack(0L, 1000L));
+
+        verify(delayedDataDetector).markCountsUnknown(0L, 1000L);
+        verify(delayedDataDetector, never()).recordSearchRun(anyLong(), any());
+    }
+
+    public void testRealtimeRunShouldGiveTheDetectorItsSearchStart() throws Exception {
+        currentTime = 10 * HOUR_MS;
+
+        createDatafeedJob(100, 1000, 1000, -1, false, DELAYED_DATA_FREQ).runRealtime();
+
+        // A bucket that starts before the first search start has only been searched in part. The detector decides on it.
+        verify(delayedDataDetector).recordSearchRun(eq(1001L), any());
+    }
+
+    public void testSearchCountsShouldBeDroppedWhenTheDetectorHasNoWindow() throws Exception {
+        when(delayedDataDetector.getWindow()).thenReturn(0L);
+        when(dataExtractor.next()).thenReturn(contentResult(Map.of(100L, new DataExtractor.DocCounts(3, 3, false))));
+
+        createDatafeedJob(1000, 500, -1, -1, false).runLookBack(0L, 1000L);
+
+        verify(delayedDataDetector).recordSearchRun(0L, Map.of());
+    }
+
+    private static DataExtractor.Result contentResult(Map<Long, DataExtractor.DocCounts> docCounts) {
+        return new DataExtractor.DataResult(
+            new SearchInterval(0L, 1000L),
+            Optional.of(new ByteArrayInputStream("content".getBytes(StandardCharsets.UTF_8))),
+            List.of(),
+            docCounts
+        );
     }
 
     public void testEsqlTruncatedChunkWithPostFailureShouldNotAudit() {

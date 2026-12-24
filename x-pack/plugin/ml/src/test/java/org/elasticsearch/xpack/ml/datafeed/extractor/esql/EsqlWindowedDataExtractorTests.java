@@ -24,6 +24,7 @@ import org.elasticsearch.xpack.core.ml.datafeed.SearchInterval;
 import org.elasticsearch.xpack.ml.datafeed.DatafeedTimingStatsReporter;
 import org.elasticsearch.xpack.ml.datafeed.LinkedClusterState;
 import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractor.DataSummary;
+import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractor.DocCounts;
 import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractor.Result;
 
 import java.io.IOException;
@@ -32,6 +33,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.BiFunction;
 
 import static org.hamcrest.Matchers.contains;
@@ -82,6 +84,45 @@ public class EsqlWindowedDataExtractorTests extends ESTestCase {
             )
         );
         assertThat(extractor.getIncompleteSearchInterval().isPresent(), equalTo(false));
+    }
+
+    public void testRowsShouldCountTheSummaryCountAsInScopeAndSentPerBucket() throws IOException {
+        FakeEsql esql = rawRows(List.of(10L, 20L, 30L, SPAN + 10, SPAN + 20));
+        esql.summaryCountField = "count";
+        esql.rowSummaryCount = 4;
+        EsqlWindowedDataExtractor extractor = extractor(esql, 0, 2 * SPAN, 10_000);
+
+        EsqlResult result = (EsqlResult) extractor.next();
+
+        assertThat(result.docCounts(), equalTo(Map.of(0L, new DocCounts(12, 12, false), SPAN, new DocCounts(8, 8, false))));
+    }
+
+    public void testRowsWithoutASummaryCountFieldShouldCountOneDocumentPerRow() throws IOException {
+        FakeEsql esql = rawRows(List.of(10L, 20L));
+        EsqlWindowedDataExtractor extractor = extractor(esql, 0, SPAN, 10_000);
+
+        EsqlResult result = (EsqlResult) extractor.next();
+
+        assertThat(result.docCounts(), equalTo(Map.of(0L, new DocCounts(2, 2, false))));
+    }
+
+    public void testTruncatedWindowShouldMarkItsBucketsIncomplete() throws IOException {
+        FakeEsql esql = new FakeEsql((start, end) -> manyRows(start, 5_000));
+        EsqlWindowedDataExtractor extractor = extractor(esql, 0, 2 * SPAN, 5_000);
+
+        EsqlResult first = (EsqlResult) extractor.next();
+
+        assertThat(first.searchInterval(), equalTo(new SearchInterval(0, SPAN)));
+        assertThat(first.docCounts().keySet(), equalTo(Set.of(0L)));
+        assertThat(first.docCounts().get(0L).incomplete(), equalTo(true));
+    }
+
+    public void testWindowBelowTheRowLimitShouldNotBeIncomplete() throws IOException {
+        EsqlWindowedDataExtractor extractor = extractor(rawRows(List.of(10L)), 0, SPAN, 10_000);
+
+        EsqlResult result = (EsqlResult) extractor.next();
+
+        assertThat(result.docCounts().get(0L).incomplete(), equalTo(false));
     }
 
     public void testLookbackSummaryShouldSizeTheFirstWindowToHalfTheRowLimit() throws IOException {
@@ -397,6 +438,10 @@ public class EsqlWindowedDataExtractorTests extends ESTestCase {
         int skippedOnSummary = -1;
         int breakerFromSummary = -1;
         int skippedOnRead = -1;
+        /** The summary count column of the job, or {@code null} for a job without one. */
+        String summaryCountField;
+        /** The value of the count column in every row. */
+        long rowSummaryCount = 1L;
         /** ES|QL returns at most this many rows for a window query. */
         int esqlRowLimit = Integer.MAX_VALUE;
         Runnable beforeResponse = () -> {};
@@ -412,7 +457,7 @@ public class EsqlWindowedDataExtractorTests extends ESTestCase {
             }
             Client client = mock(Client.class);
             when(client.threadPool()).thenReturn(mock(ThreadPool.class));
-            var context = new EsqlDataExtractorContext("job", query, TIME_FIELD, start, end, Map.of(), null, null, null);
+            var context = new EsqlDataExtractorContext("job", query, TIME_FIELD, start, end, Map.of(), summaryCountField, null, null);
             queries = new EsqlDataExtractor(client, context, mock(DatafeedTimingStatsReporter.class), (sent, filter, params) -> {
                 RangeQueryBuilder range = (RangeQueryBuilder) filter;
                 long from = ((Number) range.from()).longValue();
@@ -436,7 +481,7 @@ public class EsqlWindowedDataExtractorTests extends ESTestCase {
                 for (long time : timesForWindow.apply(from, to)) {
                     if (time >= from && time < to && rows.size() < esqlRowLimit) {
                         String iso = Instant.ofEpochMilli(time).toString();
-                        rows.add(List.of(iso, 1L));
+                        rows.add(List.of(iso, rowSummaryCount));
                     }
                 }
                 beforeResponse.run();

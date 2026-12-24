@@ -25,6 +25,7 @@ import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.json.JsonXContent;
 import org.elasticsearch.xpack.core.ml.datafeed.DatafeedConfig;
 import org.elasticsearch.xpack.core.ml.job.messages.Messages;
+import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractor.DocCounts;
 
 import java.io.IOException;
 import java.io.OutputStream;
@@ -32,6 +33,7 @@ import java.time.ZonedDateTime;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -61,6 +63,7 @@ class AggregationToJsonProcessor {
     private long keyValueWrittenCount;
     private long writtenDocumentCount;
     private final SortedMap<Long, List<Map<String, Object>>> docsByBucketTimestamp;
+    private final Map<Long, DocCounts> docCounts = new HashMap<>();
     private final long startTime;
     private final String compositeAggDateValueSourceName;
 
@@ -221,8 +224,8 @@ class AggregationToJsonProcessor {
         // start time we no longer need to check the time.
         boolean checkBucketTime = true;
         for (Histogram.Bucket bucket : agg.getBuckets()) {
+            long bucketTime = toHistogramKeyToEpoch(bucket.getKey());
             if (checkBucketTime) {
-                long bucketTime = toHistogramKeyToEpoch(bucket.getKey());
                 if (bucketTime < startTime) {
                     // skip buckets outside the required time range
                     LOGGER.debug("Skipping bucket at [{}], startTime is [{}]", bucketTime, startTime);
@@ -232,6 +235,8 @@ class AggregationToJsonProcessor {
                 }
             }
 
+            // The histogram bucket holds every document in scope, even those the sub-aggregations leave out.
+            docCounts.merge(bucketTime, DocCounts.scopeOnly(bucket.getDocCount()), DocCounts::plus);
             List<InternalAggregation> childAggs = bucket.getAggregations().asList();
             processAggs(bucket.getDocCount(), childAggs);
             keyValuePairs.remove(timeField);
@@ -302,7 +307,7 @@ class AggregationToJsonProcessor {
      * Date Histograms have a {@link ZonedDateTime} object as the key,
      * Histograms have either a Double or Long.
      */
-    private static long toHistogramKeyToEpoch(Object key) {
+    static long toHistogramKeyToEpoch(Object key) {
         if (key instanceof ZonedDateTime) {
             return ((ZonedDateTime) key).toInstant().toEpochMilli();
         } else if (key instanceof Double) {
@@ -432,6 +437,7 @@ class AggregationToJsonProcessor {
             }
 
             docsByBucketTimestamp.computeIfAbsent(timeStamp, (t) -> new ArrayList<>()).add(copy);
+            docCounts.merge(timeStamp, DocCounts.sentOnly(docCount), DocCounts::plus);
         }
     }
 
@@ -492,6 +498,13 @@ class AggregationToJsonProcessor {
      */
     public long getWrittenDocumentCount() {
         return writtenDocumentCount;
+    }
+
+    /**
+     * The documents of the processed aggregations per time key: those sent to the job, and for a date_histogram those in scope.
+     */
+    Map<Long, DocCounts> getDocCounts() {
+        return docCounts;
     }
 
     private static List<InternalAggregation> asList(@Nullable InternalAggregations aggs) {

@@ -7,6 +7,7 @@
 package org.elasticsearch.xpack.ml.datafeed.delayeddatacheck;
 
 import org.elasticsearch.client.internal.Client;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.xcontent.NamedXContentRegistry;
 import org.elasticsearch.xpack.core.ml.datafeed.DatafeedConfig;
@@ -111,15 +112,34 @@ public class DelayedDataDetectorFactory {
     public static class BucketWithMissingData {
 
         private final long missingDocumentCount;
+        private final long lateDocumentCount;
         private final Bucket bucket;
+        @Nullable
+        private final Long observedDelayMs;
 
         public static BucketWithMissingData fromMissingAndBucket(long missingDocumentCount, Bucket bucket) {
-            return new BucketWithMissingData(missingDocumentCount, bucket);
+            return new BucketWithMissingData(missingDocumentCount, missingDocumentCount, bucket, null);
         }
 
-        private BucketWithMissingData(long missingDocumentCount, Bucket bucket) {
+        /** A bucket without search-time counts: the whole gap counts as late. */
+        public static BucketWithMissingData fromMissingAndBucket(long missingDocumentCount, Bucket bucket, @Nullable Long observedDelayMs) {
+            return new BucketWithMissingData(missingDocumentCount, missingDocumentCount, bucket, observedDelayMs);
+        }
+
+        public static BucketWithMissingData fromMissingLateAndBucket(
+            long missingDocumentCount,
+            long lateDocumentCount,
+            Bucket bucket,
+            @Nullable Long observedDelayMs
+        ) {
+            return new BucketWithMissingData(missingDocumentCount, lateDocumentCount, bucket, observedDelayMs);
+        }
+
+        private BucketWithMissingData(long missingDocumentCount, long lateDocumentCount, Bucket bucket, @Nullable Long observedDelayMs) {
             this.missingDocumentCount = missingDocumentCount;
+            this.lateDocumentCount = lateDocumentCount;
             this.bucket = bucket;
+            this.observedDelayMs = observedDelayMs;
         }
 
         public long getTimeStamp() {
@@ -134,6 +154,23 @@ public class DelayedDataDetectorFactory {
             return missingDocumentCount;
         }
 
+        /**
+         * Returns the part of the missing documents that became searchable after the datafeed searched the bucket. The rest is outside
+         * the datafeed scope or was not analyzed by the job, and a later query delay does not recover it.
+         */
+        public long getLateDocumentCount() {
+            return lateDocumentCount;
+        }
+
+        /**
+         * Returns the time from the bucket end to the check that last saw its event count rise,
+         * or {@code null} when no check since the detector started saw that rise.
+         */
+        @Nullable
+        public Long getObservedDelayMs() {
+            return observedDelayMs;
+        }
+
         @Override
         public boolean equals(Object other) {
             if (other == this) {
@@ -146,12 +183,15 @@ public class DelayedDataDetectorFactory {
 
             BucketWithMissingData that = (BucketWithMissingData) other;
 
-            return Objects.equals(that.bucket, bucket) && Objects.equals(that.missingDocumentCount, missingDocumentCount);
+            return Objects.equals(that.bucket, bucket)
+                && Objects.equals(that.missingDocumentCount, missingDocumentCount)
+                && lateDocumentCount == that.lateDocumentCount
+                && Objects.equals(that.observedDelayMs, observedDelayMs);
         }
 
         @Override
         public int hashCode() {
-            return Objects.hash(bucket, missingDocumentCount);
+            return Objects.hash(bucket, missingDocumentCount, lateDocumentCount, observedDelayMs);
         }
     }
 

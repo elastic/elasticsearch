@@ -38,6 +38,8 @@ import org.elasticsearch.xpack.core.security.user.InternalUsers;
 import org.elasticsearch.xpack.ml.annotations.AnnotationPersister;
 import org.elasticsearch.xpack.ml.datafeed.delayeddatacheck.DelayedDataDetector;
 import org.elasticsearch.xpack.ml.datafeed.delayeddatacheck.DelayedDataDetectorFactory.BucketWithMissingData;
+import org.elasticsearch.xpack.ml.datafeed.delayeddatacheck.QueryDelayRecommender;
+import org.elasticsearch.xpack.ml.datafeed.delayeddatacheck.QueryDelayRecommender.Recommendation;
 import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractor;
 import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractorFactory;
 import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractorUtils;
@@ -52,8 +54,10 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.time.Instant;
 import java.util.Date;
+import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
@@ -404,10 +408,19 @@ class DatafeedJob {
                 // Get the end of the last bucket and make it milliseconds
                 Date endTime = new Date((lastBucket.getEpoch() + lastBucket.getBucketSpan()) * 1000);
 
-                String msg = Messages.getMessage(
-                    Messages.JOB_AUDIT_DATAFEED_MISSING_DATA,
+                Recommendation recommendation = QueryDelayRecommender.recommend(
+                    missingDataBuckets,
+                    queryDelayMs,
+                    delayedDataDetector.getWindow(),
+                    delayedDataCheckInterval()
+                );
+                // The value is not in the message yet. The current schedule reads a bucket too seldom to measure the delay closely.
+                LOGGER.debug("[{}] delayed data check recommends query_delay [{}]", jobId, recommendation);
+                String msg = QueryDelayRecommender.message(
                     totalRecordsMissing,
-                    XContentElasticsearchExtension.DEFAULT_FORMATTER.format(lastBucket.getTimestamp().toInstant())
+                    XContentElasticsearchExtension.DEFAULT_FORMATTER.format(lastBucket.getTimestamp().toInstant()),
+                    null,
+                    queryDelayMs
                 );
 
                 Annotation annotation = createDelayedDataAnnotation(missingDataBuckets.get(0).getBucket().getTimestamp(), endTime, msg);
@@ -498,7 +511,11 @@ class DatafeedJob {
      * probably not even be noticeable at such a large timescale.
      */
     private boolean checkForMissingDataTriggered() {
-        return this.currentTimeSupplier.get() > this.lastDataCheckTimeMs + Math.min(delayedDataCheckFreq, delayedDataDetector.getWindow());
+        return this.currentTimeSupplier.get() > this.lastDataCheckTimeMs + delayedDataCheckInterval();
+    }
+
+    private long delayedDataCheckInterval() {
+        return Math.min(delayedDataCheckFreq, delayedDataDetector.getWindow());
     }
 
     /**
@@ -531,6 +548,8 @@ class DatafeedJob {
 
         long recordCount = 0;
         List<LinkedClusterState> linkedClusterStates = List.of();
+        // The documents the extractor counted at search time, per job bucket. The delayed data check gets them after a clean run.
+        Map<Long, DataExtractor.DocCounts> searchCounts = new HashMap<>();
         DataExtractor dataExtractor = dataExtractorFactory.newExtractor(start, end);
         activeDataExtractor = dataExtractor;
         try {
@@ -547,6 +566,7 @@ class DatafeedJob {
                     DataExtractor.Result result = dataExtractor.next();
                     extractedData = result.data();
                     searchInterval = result.searchInterval();
+                    collectSearchCounts(result.docCounts(), end, searchCounts);
                     if (result.linkedClusterStates().isEmpty() == false) {
                         linkedClusterStates = DataExtractorUtils.preferRicherLinkedClusterStates(
                             linkedClusterStates,
@@ -569,6 +589,8 @@ class DatafeedJob {
                         return;
                     }
                     LOGGER.warn(() -> "[" + jobId + "] error while extracting data", e);
+                    // Earlier batches of this run may be posted already, and the retry starts after them.
+                    delayedDataDetector.markCountsUnknown(start, end);
                     // When extraction problems are encountered, we do not want to advance time.
                     // Instead, it is preferable to retry the given interval next time an extraction
                     // is triggered.
@@ -683,7 +705,11 @@ class DatafeedJob {
 
             // We can now throw any stored error as we have updated time.
             if (error != null) {
+                delayedDataDetector.markCountsUnknown(start, end);
                 throw error;
+            }
+            if (dataExtractor.isCancelled() == false) {
+                delayedDataDetector.recordSearchRun(start, searchCounts);
             }
 
             // If the datafeed was stopped, then it is possible that by the time
@@ -732,6 +758,24 @@ class DatafeedJob {
             dataExtractor.destroy();
             activeDataExtractor = null;
         }
+    }
+
+    /** Adds the counts of one batch to the counts of the run by job bucket. Buckets that the check window never reaches are dropped. */
+    private void collectSearchCounts(
+        Map<Long, DataExtractor.DocCounts> countsByTime,
+        long runEndMs,
+        Map<Long, DataExtractor.DocCounts> into
+    ) {
+        long oldestBucketMs = runEndMs - delayedDataDetector.getWindow() - bucketSpanMs;
+        if (bucketSpanMs <= 0 || delayedDataDetector.getWindow() <= 0) {
+            return;
+        }
+        countsByTime.forEach((timeMs, counts) -> {
+            long bucketStartMs = Intervals.alignToFloor(timeMs, bucketSpanMs);
+            if (bucketStartMs >= oldestBucketMs) {
+                into.merge(bucketStartMs, counts, DataExtractor.DocCounts::plus);
+            }
+        });
     }
 
     /**

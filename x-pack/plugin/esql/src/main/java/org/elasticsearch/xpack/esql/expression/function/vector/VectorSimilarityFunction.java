@@ -236,37 +236,24 @@ public abstract class VectorSimilarityFunction extends BinaryScalarFunction
             return null;
         }
         List<?> vectorList = (List<?>) literal.value();
-        DenseVectorFieldMapper.ElementType elementType = null;
-        var fieldType = stats.fieldType(field.fieldName());
-        if (fieldType instanceof DenseVectorFieldMapper.DenseVectorFieldType) {
-            elementType = ((DenseVectorFieldMapper.DenseVectorFieldType) fieldType).getElementType();
+        float[] floatVector = new float[vectorList.size()];
+        byte[] byteVector = new byte[vectorList.size()];
+        boolean bytesOnly = true;
+        for (int i = 0; i < vectorList.size(); i++) {
+            Number value = (Number) vectorList.get(i);
+            floatVector[i] = value.floatValue();
+            byteVector[i] = value.byteValue();
+            // the evaluator keeps a fraction, and a byte field would truncate it
+            bytesOnly &= value.doubleValue() == byteVector[i];
         }
-        if (elementType == null
-            || elementType == DenseVectorFieldMapper.ElementType.FLOAT
-            || elementType == DenseVectorFieldMapper.ElementType.BFLOAT16) {
-            float[] floatVector = new float[vectorList.size()];
-            for (int i = 0; i < vectorList.size(); i++) {
-                floatVector[i] = ((Number) vectorList.get(i)).floatValue();
-            }
-            return new PushedBlockLoaderExpression(
-                field,
-                new DenseVectorFieldMapper.VectorSimilarityFunctionConfig(getSimilarityFunction(), floatVector)
-            );
-        } else {
-            byte[] byteVector = new byte[vectorList.size()];
-            for (int i = 0; i < vectorList.size(); i++) {
-                Number value = (Number) vectorList.get(i);
-                if (value.doubleValue() != value.byteValue()) {
-                    // the evaluator keeps the fraction, and the loader would truncate it
-                    return null;
-                }
-                byteVector[i] = value.byteValue();
-            }
-            return new PushedBlockLoaderExpression(
-                field,
-                new DenseVectorFieldMapper.VectorSimilarityFunctionConfig(getSimilarityFunction(), byteVector)
-            );
-        }
+        return new PushedBlockLoaderExpression(
+            field,
+            new DenseVectorFieldMapper.VectorSimilarityFunctionConfig(
+                getEvaluatorSimilarityFunction(),
+                floatVector,
+                bytesOnly ? byteVector : null
+            )
+        );
     }
 
     interface VectorValueProvider extends Releasable {

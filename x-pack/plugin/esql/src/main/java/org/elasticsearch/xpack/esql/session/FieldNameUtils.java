@@ -423,7 +423,7 @@ public class FieldNameUtils {
                 }
 
                 p.forEachExpression(UnresolvedFunction.class, uf -> {
-                    if (FUNCTIONS_REQUIRING_TIMESTAMP.contains(uf.name().toLowerCase(Locale.ROOT))) {
+                    if (requiresTimestamp(uf)) {
                         referencesBuilder.get().add(UnresolvedTimestamp.withSource(uf.source()));
                     }
                 });
@@ -471,6 +471,7 @@ public class FieldNameUtils {
                 // also remove other down-the-tree references to the extracted fields from "grok" and "dissect"
                 AttributeSet planRefs = p.references();
                 Set<String> fieldNames = planRefs.names();
+                boolean readsImplicitTimestamp = readsImplicitTimestamp(p);
                 p.forEachExpressionDown(NamedExpression.class, ne -> {
                     if ((ne instanceof Alias || ne instanceof ReferenceAttribute) == false) {
                         return;
@@ -478,6 +479,10 @@ public class FieldNameUtils {
                     // do not remove the UnresolvedAttribute that has the same name as its alias, ie "rename id AS id"
                     // or the UnresolvedAttributes that are used in Functions that have aliases "STATS id = MAX(id)"
                     if (fieldNames.contains(ne.name())) {
+                        return;
+                    }
+                    // nor the implicit @timestamp, which reads the input of the command, ie "STATS LATEST(x) BY @timestamp = y"
+                    if (readsImplicitTimestamp && ne.name().equals(MetadataAttribute.TIMESTAMP_FIELD)) {
                         return;
                     }
                     referencesBuilder.get()
@@ -688,6 +693,23 @@ public class FieldNameUtils {
             || p instanceof TopN
             || p instanceof UnresolvedMetadata
             || p instanceof UnresolvedSourceRelation) == false;
+    }
+
+    /**
+     * Whether the function reads the {@code @timestamp} column without naming it, like {@code LATEST(x)}.
+     */
+    private static boolean requiresTimestamp(UnresolvedFunction function) {
+        return FUNCTIONS_REQUIRING_TIMESTAMP.contains(function.name().toLowerCase(Locale.ROOT));
+    }
+
+    private static boolean readsImplicitTimestamp(LogicalPlan plan) {
+        Holder<Boolean> reads = new Holder<>(false);
+        plan.forEachExpression(UnresolvedFunction.class, function -> {
+            if (requiresTimestamp(function)) {
+                reads.set(true);
+            }
+        });
+        return reads.get();
     }
 
     private static boolean matchByName(Attribute attr, String other, boolean skipIfPattern) {

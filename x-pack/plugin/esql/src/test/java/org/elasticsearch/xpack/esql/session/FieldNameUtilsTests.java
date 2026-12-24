@@ -5036,6 +5036,39 @@ public class FieldNameUtilsTests extends ESTestCase {
         return FieldNameUtils.resolveFieldNames(parsed, false, includePrefixFields).nestedScope();
     }
 
+    /**
+     * The implicit {@code @timestamp} of {@code LATEST} reads the {@code STATS} input, so a grouping named
+     * {@code @timestamp} does not stand in for the {@code @timestamp} field.
+     */
+    public void testLatestByGroupingNamedTimestamp() {
+        assertFieldNames(
+            """
+                FROM sample_data
+                | STATS latest_message = LATEST(message) BY @timestamp = client_ip""",
+            Set.of("_index", "message", "message.*", "client_ip", "client_ip.*", "@timestamp", "@timestamp.*")
+        );
+    }
+
+    public void testLatestByGroupingNamedTimestampInInlineStats() {
+        assertFieldNames(
+            """
+                FROM sample_data
+                | INLINE STATS latest_message = LATEST(message) BY @timestamp = client_ip
+                | KEEP latest_message, @timestamp""",
+            Set.of("_index", "message", "message.*", "client_ip", "client_ip.*", "@timestamp", "@timestamp.*")
+        );
+    }
+
+    /**
+     * An {@code EVAL} before {@code STATS} defines the {@code @timestamp} that {@code LATEST} reads, so the field is not needed.
+     */
+    public void testLatestAfterEvalOfTimestamp() {
+        assertFieldNames("""
+            FROM sample_data
+            | EVAL @timestamp = TO_DATETIME(event_duration)
+            | STATS latest_message = LATEST(message)""", Set.of("_index", "message", "message.*", "event_duration", "event_duration.*"));
+    }
+
     private void assertFieldNames(String query, Set<String> expected) {
         assertFieldNames(query, false, expected, Set.of());
     }

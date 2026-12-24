@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.optimizer;
 
 import org.elasticsearch.xpack.esql.VerificationException;
+import org.elasticsearch.xpack.esql.analysis.rules.RenameShadowingGroupings;
 import org.elasticsearch.xpack.esql.common.Failure;
 import org.elasticsearch.xpack.esql.common.Failures;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
@@ -198,6 +199,10 @@ public class LogicalPlanOptimizer extends ParameterizedRuleExecutor<LogicalPlan,
     }
 
     public LogicalPlan optimize(LogicalPlan verified) {
+        // The analyzer renames each grouping named like a column that the rest of its command reads. Rules that move a grouping
+        // into an Eval below the aggregation rely on that, as the Eval would hide the column from what stays above it.
+        assert RenameShadowingGroupings.shadowingGroupings(verified).isEmpty()
+            : "the analyzer must rename " + RenameShadowingGroupings.shadowingGroupings(verified);
         var optimized = execute(verified);
 
         Failures failures = verifier.verify(

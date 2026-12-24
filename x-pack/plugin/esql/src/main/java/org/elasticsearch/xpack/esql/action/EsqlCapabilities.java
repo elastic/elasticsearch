@@ -5156,6 +5156,15 @@ public class EsqlCapabilities {
         FIX_IMPLICIT_TIMESTAMP_SHADOWED_BY_GROUPING,
 
         /**
+         * A {@code STATS} or {@code INLINE STATS} grouping named like a column that the aggregations or the other groupings
+         * read no longer fails the query with "optimized incorrectly due to missing references". For example, in
+         * {@code STATS latest(x) BY @timestamp = BUCKET(@timestamp, 1 hour)} the grouping shadowed the {@code @timestamp}
+         * column that {@code latest(x)} reads, and in {@code STATS count() BY @timestamp = BUCKET(@timestamp, 1 hour),
+         * t = @timestamp} it shadowed the column that {@code t} reads.
+         */
+        FIX_GROUPING_SHADOWING_READ_COLUMN,
+
+        /**
          * Run time-series aggregation single pass on data nodes when possible
          */
         TIME_SERIES_SINGLE_PASS,

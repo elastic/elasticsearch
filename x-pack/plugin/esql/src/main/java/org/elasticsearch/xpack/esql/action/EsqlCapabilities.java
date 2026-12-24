@@ -3852,6 +3852,9 @@ public class EsqlCapabilities {
          */
         TS_KEEP_TEXT_TYPE_WHEN_GROUPED_ON,
 
+        /** Arithmetic comparison rewrites skip typed nulls and list literals. */
+        FIX_ARITHMETIC_COMPARISON_LITERALS,
+
         // Last capability should still have a comma for fewer merge conflicts when adding new ones :)
         // This comment prevents the semicolon from being on the previous capability when Spotless formats the file.
         ;

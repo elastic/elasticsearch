@@ -1,0 +1,3 @@
+SET approximation={"rows": 10000};
+TS many_series
+  | STATS a = AVG(COUNT_OVER_TIME(value)) BY group

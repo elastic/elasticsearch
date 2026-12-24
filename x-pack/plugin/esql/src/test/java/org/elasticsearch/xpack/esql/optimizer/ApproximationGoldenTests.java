@@ -234,6 +234,23 @@ public class ApproximationGoldenTests extends GoldenTestCase {
             .run();
     }
 
+    /**
+     * The AVG after the time-series aggregate sums the COUNT_OVER_TIME of the time series. Like a SUM of them, it reads
+     * their not rounded values, so that the rounding errors of the time series don't add up.
+     */
+    public void testTimeSeriesAvgOfCountOverTime() {
+        assumeTrue("needs approximation of time series", EsqlCapabilities.Cap.APPROXIMATION_TIME_SERIES.isEnabled());
+        builder("""
+            SET approximation={"rows": 10000};
+            TS many_series
+              | STATS a = AVG(COUNT_OVER_TIME(value)) BY group
+            """).stages(STAGES)
+            .since(ESQL_APPROXIMATION_TIME_SERIES)
+            .sampleProbability(SAMPLE_PROBABILITY)
+            .timeseriesSampleProbability(TIME_SERIES_SAMPLE_PROBABILITY)
+            .run();
+    }
+
     // Regression for local-stage pruning of _fork sort key — see PruneConstantSortKeysFromOrderBy.
     public void testForkWithStatsInJustOneBranch() {
         assumeTrue("needs approximation fork", EsqlCapabilities.Cap.APPROXIMATION_FORK.isEnabled());

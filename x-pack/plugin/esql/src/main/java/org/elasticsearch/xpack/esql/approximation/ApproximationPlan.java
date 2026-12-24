@@ -432,17 +432,25 @@ public class ApproximationPlan {
             if (aggFn instanceof Count count) {
                 aggFn = new CountApproximate(count.source(), count.field(), count.filter(), count.window());
                 needsRounding = true;
-            } else if (aggFn instanceof Sum sum && sum.dataType().isWholeNumber()) {
-                Alias doubleField = new Alias(
-                    Source.EMPTY,
-                    Attribute.rawTemporaryName(agg.name(), "todouble"),
-                    new ToDouble(Source.EMPTY, sum.field()),
-                    null,
-                    true
-                );
-                preEvals.add(doubleField);
-                aggFn = new Sum(sum.source(), doubleField.toAttribute(), sum.filter(), sum.window(), sum.summationMode());
-                needsRounding = true;
+            } else if (aggFn instanceof Sum sum) {
+                // The field can be a COUNT or an integer SUM of the time-series aggregate before this aggregate. Its not
+                // rounded value is summed then, so that the rounding errors of the time series don't add up.
+                Attribute doubleField = sum.field() instanceof NamedExpression field ? notRoundedExpressions.get(field.id()) : null;
+                needsRounding = sum.dataType().isWholeNumber();
+                if (needsRounding && doubleField == null) {
+                    Alias toDouble = new Alias(
+                        Source.EMPTY,
+                        Attribute.rawTemporaryName(agg.name(), "todouble"),
+                        new ToDouble(Source.EMPTY, sum.field()),
+                        null,
+                        true
+                    );
+                    preEvals.add(toDouble);
+                    doubleField = toDouble.toAttribute();
+                }
+                if (doubleField != null) {
+                    aggFn = new Sum(sum.source(), doubleField, sum.filter(), sum.window(), sum.summationMode());
+                }
             } else {
                 needsRounding = false;
             }
@@ -454,6 +462,8 @@ public class ApproximationPlan {
                 postEvals.add(agg.replaceChild(new ToLong(Source.EMPTY, notRoundedAgg.toAttribute())));
                 agg = notRoundedAgg;
                 projections.add(notRoundedAgg.toAttribute());
+            } else {
+                agg = agg.replaceChild(aggFn);
             }
             originalAggregates.add(agg);
 

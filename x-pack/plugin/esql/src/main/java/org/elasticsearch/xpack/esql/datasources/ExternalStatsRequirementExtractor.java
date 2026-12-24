@@ -91,11 +91,12 @@ public final class ExternalStatsRequirementExtractor {
 
     /**
      * Returns every {@link UnresolvedExternalRelation} under an <b>ungrouped</b> {@link Aggregate}
-     * with no {@link Filter}, {@link Limit}, or {@link Sample} on the walk down to the relation,
+     * whose outputs may contain an aggregate function (or are empty for synthetic plan tests), with
+     * no {@link Filter}, {@link Limit}, or {@link Sample} on the walk down to the relation,
      * regardless of whether the aggregate itself is servable from file statistics. This preserves
      * unbounded listing warming and cache reuse for unservable aggregates such as {@code SUM} and
      * {@code AVG} while {@link #specsRequiringEagerStats(LogicalPlan)} defers their eager footer
-     * reads.
+     * reads and literal-only {@code STATS} stays bounded.
      *
      * @param unresolvedPlan the root of the unresolved logical plan
      * @return the specs whose resolution should keep unbounded listing behavior
@@ -124,7 +125,9 @@ public final class ExternalStatsRequirementExtractor {
 
         if (node instanceof Aggregate aggregate
             && aggregate.groupings().isEmpty()
-            && (requireServable == false || allAggregatesServableFromStats(aggregate.aggregates()))) {
+            && (requireServable
+                ? allAggregatesServableFromStats(aggregate.aggregates())
+                : mayContainAggregateFunction(aggregate.aggregates()))) {
             // Covers Aggregate and its subclass TimeSeriesAggregate; a grouped/TS aggregate has
             // non-empty groupings, so it does not set the flag.
             ungroupedAggAbove = true;
@@ -251,8 +254,25 @@ public final class ExternalStatsRequirementExtractor {
         return true;
     }
 
+    /**
+     * Checks whether an unresolved aggregate's output expressions may contain an aggregate function.
+     * Pre-analysis runs before function resolution, so {@code COUNT(*)} appears as {@link UnresolvedFunction}.
+     * Empty aggregate lists are allowed to preserve synthetic plan tests.
+     */
+    private static boolean mayContainAggregateFunction(List<? extends NamedExpression> aggregates) {
+        if (aggregates.isEmpty()) {
+            return true;
+        }
+        for (NamedExpression agg : aggregates) {
+            if (agg.anyMatch(e -> e instanceof UnresolvedFunction || e instanceof AggregateFunction)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static boolean isCountArgServable(Expression arg) {
-        return arg.foldable() || arg instanceof Attribute;
+        return arg instanceof Attribute || (arg.resolved() && arg.foldable());
     }
 
 }

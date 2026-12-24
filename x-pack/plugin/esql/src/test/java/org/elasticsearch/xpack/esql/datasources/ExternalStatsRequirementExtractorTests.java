@@ -246,6 +246,7 @@ public class ExternalStatsRequirementExtractorTests extends ESTestCase {
         NamedExpression literalOnly = new Alias(SRC, "x", intLiteral(1));
         LogicalPlan plan = new Aggregate(SRC, externalRelation(PATH), List.of(), List.of(literalOnly));
         assertTrue(ExternalStatsRequirementExtractor.specsRequiringEagerStats(plan).isEmpty());
+        assertTrue(ExternalStatsRequirementExtractor.specsRequiringUnboundedListing(plan).isEmpty());
     }
 
     public void testUnresolvedAggregateFunctionRequiresEagerStats() {
@@ -286,6 +287,7 @@ public class ExternalStatsRequirementExtractorTests extends ESTestCase {
             "EXTERNAL \"" + PATH + "\" | STATS s = SUM(UserID)",
             "EXTERNAL \"" + PATH + "\" | STATS cd = COUNT_DISTINCT(UserID)",
             "EXTERNAL \"" + PATH + "\" | STATS c = COUNT(TO_LONG(x))",
+            "EXTERNAL \"" + PATH + "\" | STATS c = COUNT(x IN (1, 2))",
             "EXTERNAL \"" + PATH + "\" | STATS m = MIN(TO_DOUBLE(x))",
             "EXTERNAL \"" + PATH + "\" | STATS m = MAX(x + 1)",
             "EXTERNAL \"" + PATH + "\" | STATS c = COUNT(*) WHERE x > 5",

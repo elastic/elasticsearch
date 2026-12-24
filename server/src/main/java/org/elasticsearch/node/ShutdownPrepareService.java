@@ -26,6 +26,7 @@ import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.http.HttpServerTransport;
 import org.elasticsearch.index.reindex.BulkByPaginatedSearchTask;
 import org.elasticsearch.index.reindex.ReindexAction;
+import org.elasticsearch.index.reindex.ResumeReindexAction;
 import org.elasticsearch.node.internal.TerminationHandler;
 import org.elasticsearch.plugins.ShutdownAwarePlugin;
 import org.elasticsearch.tasks.CancellableTask;
@@ -100,7 +101,7 @@ public class ShutdownPrepareService {
      */
     private static final TimeValue REINDEXING_CANCELLATION_TIMEOUT = TimeValue.timeValueSeconds(10);
 
-    private static final Set<String> REINDEX_ACTIONS = Set.of(ReindexAction.NAME);
+    private static final Set<String> REINDEX_ACTIONS = Set.of(ReindexAction.NAME, ResumeReindexAction.NAME);
 
     /**
      * The actions of the server whose tasks graceful shutdown waits for, whatever the plugins declare. The node-level field caps task
@@ -600,6 +601,8 @@ public class ShutdownPrepareService {
     }
 
     private void relocateReindexTasksAndAwaitComplete(TimeValue asyncReindexTimeout, TaskManager taskManager) {
+        // An in-flight resume can still register a delegate. Wait for both actions after closing admission.
+        taskManager.startReindexDrain();
         awaitTasksComplete(
             asyncReindexTimeout,
             sleeper,
@@ -628,7 +631,7 @@ public class ShutdownPrepareService {
                                 logger.debug(() -> Strings.format("Unable to cancel reindex task %s", t), e);
                             }
                         }
-                    } else {
+                    } else if (ResumeReindexAction.NAME.equals(t.getAction()) == false) {
                         assert false : "Expected reindex tasks to be cancellable";
                     }
                 });

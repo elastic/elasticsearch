@@ -5598,6 +5598,13 @@ public class EsqlCapabilities {
          */
         FIX_TS_STATS_DUPLICATE_GROUPING_NAMES,
 
+        /**
+         * In an approximated query with a {@code FORK}, the {@code INLINE STATS} in a branch and the {@code STATS} in the
+         * other branches each get their own sample probability. They used to share the one of the {@code INLINE STATS}.
+         * See <a href="https://github.com/elastic/elasticsearch/issues/171624">#171624</a>.
+         */
+        APPROXIMATION_FIX_FORK_WITH_INLINE_STATS,
+
         // Last capability should still have a comma for fewer merge conflicts when adding new ones :)
         // This comment prevents the semicolon from being on the previous capability when Spotless formats the file.
         ;

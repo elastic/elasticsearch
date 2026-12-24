@@ -1473,6 +1473,7 @@ Fork with exact stats and approximate inline stats in branches
 required_capability: approximation_v7
 required_capability: approximation_fork
 required_capability: approximation_inline_stats_v2
+required_capability: approximation_fix_fork_with_inline_stats
 request_stored: skip
 
 SET approximation={"rows":20000}\;
@@ -1497,6 +1498,7 @@ Fork with approximate stats and exact inline stats in branches
 required_capability: approximation_v7
 required_capability: approximation_fork
 required_capability: approximation_inline_stats_v2
+required_capability: approximation_fix_fork_with_inline_stats
 request_stored: skip
 
 SET approximation={"rows":20000}\;
@@ -1521,6 +1523,7 @@ Fork with approximate and exact inline stats in branches
 required_capability: approximation_v7
 required_capability: approximation_fork
 required_capability: approximation_inline_stats_v2
+required_capability: approximation_fix_fork_with_inline_stats
 request_stored: skip
 
 SET approximation={"rows":20000}\;

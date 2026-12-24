@@ -28,6 +28,7 @@ import org.elasticsearch.xpack.esql.io.stream.PlanStreamOutput;
 import java.io.IOException;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.elasticsearch.xpack.esql.expression.function.ReferenceAttributeTestUtils.randomReferenceAttribute;
 import static org.hamcrest.Matchers.containsString;
@@ -142,7 +143,8 @@ public class ReferenceAttributeTests extends AbstractNamedExpressionSerializatio
     public void testIndexNestedAttributeIsWrittenAsReferenceAttribute() throws IOException {
         NestedEsField field = new NestedEsField(
             new EsField("items", DataType.NESTED, Map.of(), false, EsField.TimeSeriesFieldType.NONE),
-            Map.of("qty", new EsField("qty", DataType.LONG, Map.of(), true, EsField.TimeSeriesFieldType.NONE))
+            Map.of("qty", new EsField("qty", DataType.LONG, Map.of(), true, EsField.TimeSeriesFieldType.NONE)),
+            Set.of()
         );
         NameId id = new NameId();
         ReferenceAttribute column = new IndexNestedAttribute(Source.EMPTY, null, "items", field, "items", Nullability.TRUE, id, false);

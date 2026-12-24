@@ -707,6 +707,7 @@ public class IndexResolver {
             fields.put(name, field);
         }
 
+        // Ordinary queries have no collections, so skip looking for their children.
         if (fieldsInfo.nestedScope()) {
             giveCollectionsTheirChildren(
                 rootFields,
@@ -796,6 +797,7 @@ public class IndexResolver {
                 }
                 // What is under a nested object is a child of its collection, given to it below. The nested object itself is an
                 // ordinary field, of the nested type, unless it is itself under a nested object.
+                // Field caps already excludes nested fields when nestedScope is false. Skip the ownership lookup for ordinary queries.
                 if (nestedScope && nestedOwner(fc, response.get()) != null) {
                     if (isNew) {
                         namesUnderNested.add(fc.name());
@@ -816,6 +818,7 @@ public class IndexResolver {
             for (String name : keyNames) {
                 IndexFieldCapabilities root = flattenedRoot(response.get(), name);
                 // A key of a field under a nested object is a child's, like the field, so it is not an ordinary column either
+                // As above, ordinary queries skip the ownership lookup.
                 if (root == null || (nestedScope && nestedOwner(root, response.get()) != null)) {
                     continue;
                 }
@@ -831,6 +834,7 @@ public class IndexResolver {
             }
         }
 
+        // Ordinary queries have no nested fields to drop, so skip the pass over all fields.
         if (nestedScope) {
             dropNestedParentsOfNamesMappedOtherwise(fieldsCaps, namesUnderNested);
         }

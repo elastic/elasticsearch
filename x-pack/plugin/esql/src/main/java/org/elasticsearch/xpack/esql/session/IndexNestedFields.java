@@ -190,7 +190,7 @@ final class IndexNestedFields {
          * other indices map as a field of other nested objects is a role conflict, as it holds one value per document of a different
          * kind in each.
          */
-        private NestedEsField collection(String path, EsField field, ChildMerger merger) {
+        private NestedEsField resolveCollection(String path, EsField field, ChildMerger merger) {
             Map<String, EsField> nestedFields = new HashMap<>();
             Map<String, List<IndexFieldCapabilities>> names = byCollection.getOrDefault(path, Map.of());
             // Build hierarchical fields in sorted order so the object fields come first
@@ -218,7 +218,7 @@ final class IndexNestedFields {
                 if (child && inManyCollections.contains(fullName)) {
                     leaf = new InvalidMappedRoleField(leaf.getName(), ownershipConflict(fullName), leaf.getProperties());
                 } else if (leaf.getDataType() == NESTED) {
-                    leaf = collection(fullName, leaf, merger);
+                    leaf = resolveCollection(fullName, leaf, merger);
                 }
                 fields.put(name, leaf);
             }
@@ -282,7 +282,7 @@ final class IndexNestedFields {
             EsField field = entry.getValue();
             String fullName = path == null ? entry.getKey() : path + "." + entry.getKey();
             if (field.getDataType() == NESTED) {
-                entry.setValue(children.collection(fullName, field, merger));
+                entry.setValue(children.resolveCollection(fullName, field, merger));
             }
             if (field.getProperties().isEmpty() == false) {
                 giveCollectionsTheirChildren(field.getProperties(), fullName, children, merger);

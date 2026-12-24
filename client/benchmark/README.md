@@ -54,9 +54,10 @@ Example invocation:
 
 The parameters are in order:
 
-* Client type: Always "rest"
+* Client type: Use "rest" to ask Elasticsearch for gzip responses, or "rest-uncompressed" for responses without compression
 * Benchmark type: Use either "bulk" or "search"
 * Benchmark target host IP (the host where Elasticsearch is running)
 * name of the index
 * a search request body (remember to escape double quotes).
 * A comma-separated list of target throughput rates
+* Optionally the search endpoint. The default is `_noop_search`. Use `_search` to run the search against the index.

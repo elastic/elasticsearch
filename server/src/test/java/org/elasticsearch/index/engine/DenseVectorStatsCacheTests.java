@@ -40,16 +40,17 @@ public class DenseVectorStatsCacheTests extends ESTestCase {
 
     /** A segment is inspected once, however many times its stats are asked for. */
     public void testSegmentIsInspectedOnce() throws Exception {
-        final AtomicInteger prefetches = new AtomicInteger();
-        try (Directory directory = new PrefetchCountingDirectory(newDirectory(), prefetches)) {
+        final AtomicInteger accesses = new AtomicInteger();
+        try (Directory directory = new AccessCountingDirectory(newDirectory(), accesses)) {
             indexVectors(directory, 32);
             try (DirectoryReader reader = DirectoryReader.open(directory)) {
                 final LeafReader leafReader = reader.leaves().get(0).reader();
                 final DenseVectorStatsCache cache = new DenseVectorStatsCache();
 
+                final int beforeFirst = accesses.get();
                 final DenseVectorStats first = cache.get(leafReader, List.of(FIELD), true);
-                final int afterFirst = prefetches.get();
-                assertThat("opening the vector values should have prefetched", afterFirst, greaterThan(0));
+                final int afterFirst = accesses.get();
+                assertThat("opening the vector values should have touched the directory", afterFirst, greaterThan(beforeFirst));
                 assertThat(first.getValueCount(), greaterThan(0L));
 
                 for (int i = 0; i < 5; i++) {
@@ -57,7 +58,7 @@ public class DenseVectorStatsCacheTests extends ESTestCase {
                     assertEquals(first.getValueCount(), repeated.getValueCount());
                     assertEquals(first.offHeapStats(), repeated.offHeapStats());
                 }
-                assertEquals("repeated stats calls must not touch the directory again", afterFirst, prefetches.get());
+                assertEquals("repeated stats calls must not touch the directory again", afterFirst, accesses.get());
                 assertEquals(1, cache.cachedSegments());
             }
         }
@@ -65,8 +66,8 @@ public class DenseVectorStatsCacheTests extends ESTestCase {
 
     /** A refresh reuses unchanged segment cores, so their entries survive and only the new segment is inspected. */
     public void testEntriesSurviveRefresh() throws Exception {
-        final AtomicInteger prefetches = new AtomicInteger();
-        try (Directory directory = new PrefetchCountingDirectory(newDirectory(), prefetches)) {
+        final AtomicInteger accesses = new AtomicInteger();
+        try (Directory directory = new AccessCountingDirectory(newDirectory(), accesses)) {
             try (IndexWriter writer = new IndexWriter(directory, new IndexWriterConfig().setMergePolicy(NoMergePolicy.INSTANCE))) {
                 addVectorDocs(writer, 16);
                 writer.commit();
@@ -89,14 +90,14 @@ public class DenseVectorStatsCacheTests extends ESTestCase {
 
                     // the segment that was already inspected is still cached, so asking for it again is free
                     final LeafReader carriedOver = leafWithCoreKey(reader, originalSegment);
-                    final int beforeCarriedOver = prefetches.get();
+                    final int beforeCarriedOver = accesses.get();
                     cache.get(carriedOver, List.of(FIELD), true);
-                    assertEquals("the surviving segment must not be inspected again", beforeCarriedOver, prefetches.get());
+                    assertEquals("the surviving segment must not be inspected again", beforeCarriedOver, accesses.get());
 
                     // the new segment is inspected, and contributes to the count
                     final long countAfter = statsFor(cache, reader);
                     assertThat(countAfter, greaterThan(countBefore));
-                    assertThat(prefetches.get(), greaterThan(beforeCarriedOver));
+                    assertThat(accesses.get(), greaterThan(beforeCarriedOver));
                     assertEquals(2, cache.cachedSegments());
                 } finally {
                     reader.close();
@@ -107,8 +108,8 @@ public class DenseVectorStatsCacheTests extends ESTestCase {
 
     /** A segment closing drops its entry, so the cache does not grow as segments are merged away. */
     public void testEntryDroppedWhenSegmentCloses() throws Exception {
-        final AtomicInteger prefetches = new AtomicInteger();
-        try (Directory directory = new PrefetchCountingDirectory(newDirectory(), prefetches)) {
+        final AtomicInteger accesses = new AtomicInteger();
+        try (Directory directory = new AccessCountingDirectory(newDirectory(), accesses)) {
             indexVectors(directory, 16);
             final DenseVectorStatsCache cache = new DenseVectorStatsCache();
             try (DirectoryReader reader = DirectoryReader.open(directory)) {
@@ -121,31 +122,31 @@ public class DenseVectorStatsCacheTests extends ESTestCase {
 
     /** A field the segment does not have contributes nothing, and costs nothing. */
     public void testUnknownFieldIsIgnored() throws Exception {
-        final AtomicInteger prefetches = new AtomicInteger();
-        try (Directory directory = new PrefetchCountingDirectory(newDirectory(), prefetches)) {
+        final AtomicInteger accesses = new AtomicInteger();
+        try (Directory directory = new AccessCountingDirectory(newDirectory(), accesses)) {
             indexVectors(directory, 16);
             try (DirectoryReader reader = DirectoryReader.open(directory)) {
                 final DenseVectorStatsCache cache = new DenseVectorStatsCache();
-                final int before = prefetches.get();
+                final int before = accesses.get();
                 final DenseVectorStats stats = cache.get(reader.leaves().get(0).reader(), List.of("no_such_field"), true);
                 assertEquals(0L, stats.getValueCount());
-                assertEquals(before, prefetches.get());
+                assertEquals(before, accesses.get());
             }
         }
     }
 
     /** With counts excluded the values are never opened, but the off-heap sizes are still reported. */
     public void testOffHeapReportedWithoutCounts() throws Exception {
-        final AtomicInteger prefetches = new AtomicInteger();
-        try (Directory directory = new PrefetchCountingDirectory(newDirectory(), prefetches)) {
+        final AtomicInteger accesses = new AtomicInteger();
+        try (Directory directory = new AccessCountingDirectory(newDirectory(), accesses)) {
             indexVectors(directory, 32);
             try (DirectoryReader reader = DirectoryReader.open(directory)) {
                 final LeafReader leafReader = reader.leaves().get(0).reader();
                 final DenseVectorStatsCache cache = new DenseVectorStatsCache();
 
-                final int before = prefetches.get();
+                final int before = accesses.get();
                 final DenseVectorStats stats = cache.get(leafReader, List.of(FIELD), false);
-                assertEquals("the vector values must not be opened", before, prefetches.get());
+                assertEquals("the vector values must not be opened", before, accesses.get());
                 assertEquals(0L, stats.getValueCount());
                 assertEquals(Set.of(FIELD), stats.offHeapStats().keySet());
                 assertThat(stats.offHeapStats().get(FIELD).values().stream().mapToLong(Long::longValue).sum(), greaterThan(0L));
@@ -189,45 +190,46 @@ public class DenseVectorStatsCacheTests extends ESTestCase {
         }
     }
 
-    /** Counts {@link IndexInput#prefetch} calls, including on slices and clones. */
-    private static class PrefetchCountingDirectory extends FilterDirectory {
+    /** Counts {@link IndexInput#slice} and {@link IndexInput#prefetch} calls, including on slices and clones. */
+    private static class AccessCountingDirectory extends FilterDirectory {
 
-        private final AtomicInteger prefetches;
+        private final AtomicInteger accesses;
 
-        PrefetchCountingDirectory(Directory in, AtomicInteger prefetches) {
+        AccessCountingDirectory(Directory in, AtomicInteger accesses) {
             super(in);
-            this.prefetches = prefetches;
+            this.accesses = accesses;
         }
 
         @Override
         public IndexInput openInput(String name, IOContext context) throws IOException {
-            return new CountingIndexInput(super.openInput(name, context), prefetches);
+            return new CountingIndexInput(super.openInput(name, context), accesses);
         }
     }
 
     private static class CountingIndexInput extends FilterIndexInput {
 
-        private final AtomicInteger prefetches;
+        private final AtomicInteger accesses;
 
-        CountingIndexInput(IndexInput in, AtomicInteger prefetches) {
+        CountingIndexInput(IndexInput in, AtomicInteger accesses) {
             super("CountingIndexInput(" + in + ")", in);
-            this.prefetches = prefetches;
+            this.accesses = accesses;
         }
 
         @Override
         public boolean prefetch(long offset, long length) throws IOException {
-            prefetches.incrementAndGet();
+            accesses.incrementAndGet();
             return in.prefetch(offset, length);
         }
 
         @Override
         public IndexInput slice(String sliceDescription, long offset, long length) throws IOException {
-            return new CountingIndexInput(in.slice(sliceDescription, offset, length), prefetches);
+            accesses.incrementAndGet();
+            return new CountingIndexInput(in.slice(sliceDescription, offset, length), accesses);
         }
 
         @Override
         public IndexInput clone() {
-            return new CountingIndexInput(in.clone(), prefetches);
+            return new CountingIndexInput(in.clone(), accesses);
         }
     }
 }

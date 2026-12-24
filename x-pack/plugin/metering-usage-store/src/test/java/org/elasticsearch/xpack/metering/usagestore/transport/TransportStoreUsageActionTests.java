@@ -20,6 +20,7 @@ import org.elasticsearch.xpack.metering.usagestore.StoreUsageAction;
 import org.elasticsearch.xpack.metering.usagestore.storage.UsageRecordStore;
 
 import java.time.Instant;
+import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -126,7 +127,21 @@ public class TransportStoreUsageActionTests extends ESTestCase {
 
     public void testAFailureOfTheStoreFailsTheBatch() {
         RuntimeException failure = new RuntimeException("simulated");
-        UsageRecordStore store = (records, listener) -> listener.onFailure(failure);
+        UsageRecordStore store = new UsageRecordStore() {
+            @Override
+            public void write(List<StoreUsageAction.UsageRecord> records, ActionListener<Void> listener) {
+                listener.onFailure(failure);
+            }
+
+            @Override
+            public void read(
+                LocalDate since,
+                LocalDate until,
+                ActionListener<Map<String, Map<String, GetUsageTotalsAction.UsageTotal>>> listener
+            ) {
+                throw new UnsupportedOperationException();
+            }
+        };
         ExecutionException e = expectThrows(
             ExecutionException.class,
             () -> execute(store, List.of(new StoreUsageAction.UsageRecord("id-1", Instant.now(), "workflows", null, 1)))
@@ -153,6 +168,15 @@ public class TransportStoreUsageActionTests extends ESTestCase {
             assertThat("one write per batch", written, nullValue());
             written = records;
             listener.onResponse(null);
+        }
+
+        @Override
+        public void read(
+            LocalDate since,
+            LocalDate until,
+            ActionListener<Map<String, Map<String, GetUsageTotalsAction.UsageTotal>>> listener
+        ) {
+            throw new UnsupportedOperationException();
         }
     }
 }

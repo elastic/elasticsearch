@@ -48,7 +48,7 @@ class ClientHit implements PaginatedHitSource.Hit {
             // starts with a comment. The primary rejects a source like that when it is indexed, so make it recognisable first, so
             // that reindex copies the document and update by query rewrites it, instead of failing it. Neither fix changes a value.
             if (type == XContentType.YAML) {
-                sourceRef = CompositeBytesReference.of(YAML_MARKER, sourceRef);
+                sourceRef = withLeadingMarker(sourceRef);
             } else {
                 assert type == XContentType.JSON : type;
                 BytesReference withoutComments = withoutComments(sourceRef);
@@ -59,6 +59,47 @@ class ClientHit implements PaginatedHitSource.Hit {
         }
         this.source = sourceRef;
         this.sourceType = type;
+    }
+
+    /**
+     * Makes YAML recognisable by its first bytes. Nothing but the marker is added, so every value keeps the text it had. If the source
+     * already has its own marker after some comments or blank lines, the lines before it are dropped instead: a second marker would
+     * start an empty document in front of the real one, and the source would no longer start with an object.
+     */
+    private static BytesReference withLeadingMarker(BytesReference source) {
+        final int marker = documentMarkerOffset(source);
+        return marker >= 0 ? source.slice(marker, source.length() - marker) : CompositeBytesReference.of(YAML_MARKER, source);
+    }
+
+    /**
+     * @return the offset of the line that holds the document marker, if only blank lines and comments come before it, or {@code -1}.
+     * The first line with anything else on it ends the search: a marker must be in the first column, so one after content is not
+     * the start of the first document.
+     */
+    private static int documentMarkerOffset(BytesReference source) {
+        final int length = source.length();
+        int lineStart = 0;
+        while (lineStart < length) {
+            int lineEnd = lineStart;
+            while (lineEnd < length && source.get(lineEnd) != '\n') {
+                lineEnd++;
+            }
+            int first = lineStart;
+            while (first < lineEnd && (source.get(first) == ' ' || source.get(first) == '\t' || source.get(first) == '\r')) {
+                first++;
+            }
+            if (first < lineEnd && source.get(first) != '#') {
+                final boolean marker = first == lineStart
+                    && lineEnd - first >= 3
+                    && source.get(first) == '-'
+                    && source.get(first + 1) == '-'
+                    && source.get(first + 2) == '-'
+                    && (lineEnd - first == 3 || Character.isWhitespace((char) source.get(first + 3)));
+                return marker ? lineStart : -1;
+            }
+            lineStart = lineEnd + 1;
+        }
+        return -1;
     }
 
     /**

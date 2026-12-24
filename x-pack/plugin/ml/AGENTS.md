@@ -85,7 +85,7 @@ Cross-cutting infrastructure: `process/` (native process management), `notificat
 
 ## Testing conventions specific to ML
 
-- Unit-test base classes: `ESTestCase`, `MlSingleNodeTestCase`, `org.elasticsearch.xpack.ml.support.BaseMlIntegTestCase` (multi-node), `CategorizationTestCase`.
+- Unit-test base classes: `ESTestCase`, `MlSingleNodeTestCase`, `org.elasticsearch.xpack.ml.support.BaseMlIntegTestCase` (multi-node), `CategorizationTestCase` (in x-pack core tests).
 - Internal cluster tests are in `src/internalClusterTest/java/.../integration/` and named `*IT`.
 - Do not spawn native processes in unit tests — use the `BlackHole*` process implementations.
 - This plugin requires a Platinum/Trial license; test clusters set `xpack.license.self_generated.type = trial`.

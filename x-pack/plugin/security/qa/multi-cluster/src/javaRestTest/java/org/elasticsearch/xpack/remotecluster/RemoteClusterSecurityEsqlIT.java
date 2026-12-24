@@ -56,6 +56,7 @@ import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
+import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.not;
 
 // uses RCS 2.0
@@ -1719,32 +1720,51 @@ public class RemoteClusterSecurityEsqlIT extends AbstractRemoteClusterSecurityTe
     }
 
     /**
-     * A point in time names the index itself when it opens a remote shard behind an alias without a filter, like any search that
-     * reaches the remote shards directly. So a user who may read it only through that alias can't open the snapshot. A query
-     * that needs none reads through the alias.
+     * The remote cluster doesn't report an alias without a filter. The snapshot of the query opens on the name of the request.
      */
-    public void testQuerySnapshotOnTheRemoteClusterThroughAnAliasWithoutAFilterIsDenied() throws Exception {
+    public void testQuerySnapshotOnTheRemoteClusterThroughAnAliasWithoutAFilter() throws Exception {
         assumeTrue("needs the query snapshot", EsqlFlags.QUERY_SNAPSHOT_FEATURE_FLAG.isEnabled());
         configureRemoteCluster();
         populateData();
         createStaffIndexReadableThroughItsAlias("{}");
         try {
-            Response response = performRequestWithRemoteSearchUser(
-                esqlRequest("FROM my_remote_cluster:alias-staff | STATS c = COUNT(*) | LIMIT 10")
-            );
-            assertThat(entityAsMap(response).get("values"), equalTo(List.of(List.of(2))));
-
-            ResponseException denied = expectThrows(
-                ResponseException.class,
-                () -> performRequestWithRemoteSearchUser(
-                    esqlRequest("FROM my_remote_cluster:alias-staff | INLINE STATS c = COUNT(*) | KEEP emp_id, c | LIMIT 10")
-                )
-            );
-            assertThat(denied.getResponse().getStatusLine().getStatusCode(), equalTo(403));
-            assertThat(denied.getMessage(), containsString("indices:data/read/open_reader_context"));
+            for (String from : List.of("my_remote_cluster:alias-staff", "my_remote_cluster:alias-*")) {
+                Response response = performRequestWithRemoteSearchUser(
+                    esqlRequest("FROM " + from + " | INLINE STATS c = COUNT(*) | KEEP emp_id, c | SORT emp_id | LIMIT 10")
+                );
+                assertThat(from, entityAsMap(response).get("values"), equalTo(List.of(List.of("1", 2), List.of("2", 2))));
+            }
         } finally {
             performRequestAgainstFulfillingCluster(new Request("DELETE", "/staff"));
         }
+        assertNoOpenContextsOnTheFulfillingCluster();
+    }
+
+    /**
+     * The user may name one remote index, and reads the other only through an alias without a filter.
+     */
+    public void testQuerySnapshotOnARemoteIndexNextToAnAliasWithoutAFilter() throws Exception {
+        assumeTrue("needs the query snapshot", EsqlFlags.QUERY_SNAPSHOT_FEATURE_FLAG.isEnabled());
+        configureRemoteCluster();
+        populateData();
+        createStaffIndexReadableThroughItsAlias("{}");
+        putRemoteSearchRole("alias-*", "employees");
+        try {
+            String from = "FROM my_remote_cluster:alias-staff,my_remote_cluster:employees METADATA _index";
+            Response response = performRequestWithRemoteSearchUser(
+                esqlRequest(
+                    from + " | INLINE STATS c = COUNT(*) BY _index | STATS rows = COUNT(*), c = MAX(c) BY _index | SORT _index | LIMIT 10"
+                )
+            );
+            Map<String, Object> result = entityAsMap(response);
+            assertThat("no shard is denied", result.get("is_partial"), equalTo(false));
+            List<?> rows = (List<?>) result.get("values");
+            assertThat("both indices", rows, hasSize(2));
+            assertThat(rows.get(1), equalTo(List.of(2, 2, "my_remote_cluster:staff")));
+        } finally {
+            performRequestAgainstFulfillingCluster(new Request("DELETE", "/staff"));
+        }
+        assertNoOpenContextsOnTheFulfillingCluster();
     }
 
     /**
@@ -1765,12 +1785,19 @@ public class RemoteClusterSecurityEsqlIT extends AbstractRemoteClusterSecurityTe
             {"emp_id": "2"}
             """);
         assertOK(performRequestAgainstFulfillingCluster(bulk));
+        putRemoteSearchRole("alias-*");
+    }
+
+    /**
+     * Lets the user read {@code names} on the fulfilling cluster.
+     */
+    private static void putRemoteSearchRole(String... names) throws IOException {
         final var putRoleRequest = new Request("PUT", "/_security/role/" + REMOTE_SEARCH_ROLE);
-        putRoleRequest.setJsonEntity("""
+        putRoleRequest.setJsonEntity(Strings.format("""
             {
               "indices": [{"names": [""], "privileges": ["read"]}],
-              "remote_indices": [{"names": ["alias-*"], "privileges": ["read"], "clusters": ["my_remote_cluster"]}]
-            }""");
+              "remote_indices": [{"names": ["%s"], "privileges": ["read"], "clusters": ["my_remote_cluster"]}]
+            }""", String.join("\", \"", names)));
         assertOK(adminClient().performRequest(putRoleRequest));
     }
 

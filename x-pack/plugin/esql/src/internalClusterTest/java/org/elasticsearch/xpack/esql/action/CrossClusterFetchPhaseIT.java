@@ -16,6 +16,7 @@ import org.elasticsearch.action.search.TransportOpenPointInTimeAction;
 import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.action.support.WriteRequest;
 import org.elasticsearch.client.internal.Client;
+import org.elasticsearch.cluster.metadata.View;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.compute.operator.DriverProfile;
 import org.elasticsearch.compute.operator.OperatorStatus;
@@ -30,6 +31,8 @@ import org.elasticsearch.xpack.esql.fetch.FetchOperator;
 import org.elasticsearch.xpack.esql.fetch.FetchService;
 import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
+import org.elasticsearch.xpack.esql.view.DeleteViewAction;
+import org.elasticsearch.xpack.esql.view.PutViewAction;
 import org.junit.After;
 import org.junit.Before;
 
@@ -142,6 +145,38 @@ public class CrossClusterFetchPhaseIT extends AbstractCrossClusterTestCase {
     }
 
     /**
+     * The query names only a view and a subquery. The remote cluster is in them, so the query still asks for the names its snapshot
+     * opens on.
+     */
+    public void testFetchesThroughAViewAndASubqueryOverARemoteCluster() {
+        String view = "remote_fetch_ccs";
+        assertAcked(
+            client(LOCAL_CLUSTER).execute(
+                PutViewAction.INSTANCE,
+                new PutViewAction.Request(
+                    TEST_REQUEST_TIMEOUT,
+                    TEST_REQUEST_TIMEOUT,
+                    new View(view, "FROM " + REMOTE_CLUSTER_1 + ":" + INDEX)
+                )
+            )
+        );
+        try {
+            for (String source : List.of(view, "(FROM " + REMOTE_CLUSTER_1 + ":" + INDEX + " | WHERE ts >= 0)")) {
+                int before = served.get(REMOTE_CLUSTER_1).get();
+                assertSameRowsAsTheEagerQuery("FROM " + source + " | SORT ts DESC | LIMIT 8 | KEEP ts, a, t", 8);
+                assertThat(source, served.get(REMOTE_CLUSTER_1).get(), greaterThan(before));
+            }
+        } finally {
+            assertAcked(
+                client(LOCAL_CLUSTER).execute(
+                    DeleteViewAction.INSTANCE,
+                    new DeleteViewAction.Request(TEST_REQUEST_TIMEOUT, TEST_REQUEST_TIMEOUT, new String[] { view })
+                )
+            );
+        }
+    }
+
+    /**
      * A query that reads remote clusters only has no local data nodes, and fetches from the remote ones alone.
      */
     public void testAQueryOfRemoteClustersOnlyFetchesFromThem() {
@@ -209,11 +244,15 @@ public class CrossClusterFetchPhaseIT extends AbstractCrossClusterTestCase {
     public void testAGatewayForwardsTheFetches() throws Exception {
         TransportService gateway = cluster(REMOTE_CLUSTER_1).getInstance(TransportService.class);
         connectThroughProxy(REMOTE_CLUSTER_1, gateway.boundAddress().publishAddress().toString());
+        try {
+            assertSameRowsAsTheEagerQuery(LOCAL_AND_REMOTE + " | SORT ts DESC | LIMIT 12 | KEEP ts, a, t", 12);
 
-        assertSameRowsAsTheEagerQuery(LOCAL_AND_REMOTE + " | SORT ts DESC | LIMIT 12 | KEEP ts, a, t", 12);
-
-        assertThat(served.get(REMOTE_CLUSTER_1).get(), greaterThan(0));
-        assertThat("every remote fetch", forwarded.get(REMOTE_CLUSTER_1).get(), equalTo(served.get(REMOTE_CLUSTER_1).get()));
+            assertThat(served.get(REMOTE_CLUSTER_1).get(), greaterThan(0));
+            assertThat("every remote fetch", forwarded.get(REMOTE_CLUSTER_1).get(), equalTo(served.get(REMOTE_CLUSTER_1).get()));
+        } finally {
+            // the other tests reuse the clusters
+            configureRemoteCluster(REMOTE_CLUSTER_1, List.of(cluster(REMOTE_CLUSTER_1).getNodeNames()));
+        }
     }
 
     /**

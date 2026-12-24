@@ -84,6 +84,22 @@ public class FetchNodeDirectoryTests extends ESTestCase {
     }
 
     /**
+     * Two requests wait for the same collection, and it has neither of their nodes. The first one starts another collection. The
+     * second one still holds the old collection, and waits for that new one instead of starting a third.
+     */
+    public void testRequestsThatMissTheirNodesCollectAgainOnce() {
+        PlainActionFuture<DiscoveryNode> joined = find(new FetchNode(REMOTE, "remote-2"));
+        PlainActionFuture<DiscoveryNode> left = find(new FetchNode(REMOTE, "remote-9"));
+        remote.complete(0, Map.of("remote-1", REMOTE_NODE));
+        assertThat(remote.started, hasSize(2));
+
+        remote.complete(1, Map.of("remote-1", REMOTE_NODE, "remote-2", JOINED_NODE));
+        assertThat(joined.actionGet(), sameInstance(JOINED_NODE));
+        expectThrows(NoNodeAvailableException.class, left::actionGet);
+        assertThat(remote.started, hasSize(2));
+    }
+
+    /**
      * A node that isn't among the nodes of its remote cluster, even when they are collected again, left the cluster.
      */
     public void testANodeThatLeftARemoteClusterIsNotFound() {

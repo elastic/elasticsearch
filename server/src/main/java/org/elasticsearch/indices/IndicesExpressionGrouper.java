@@ -28,10 +28,7 @@ import java.util.Map;
 public interface IndicesExpressionGrouper {
 
     /**
-     * An explicit expression that selects no clusters does not imply all local indices.
-     * The result is a mutable map, even when it is empty.
-     *
-     * @see org.elasticsearch.transport.RemoteClusterService#groupIndices(IndicesOptions, String[], boolean)
+     * See {@link org.elasticsearch.transport.RemoteClusterService#groupIndices} for details
      */
     Map<String, OriginalIndices> groupIndices(IndicesOptions indicesOptions, String[] indexExpressions, boolean returnLocalAll);
 }

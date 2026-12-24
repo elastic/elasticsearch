@@ -120,7 +120,7 @@ public final class RemoteClusterService extends RemoteClusterAware
      *        then a map containing only the local cluster with an empty index array is returned.
      *        If false, omitted indices and the explicit match-none expression ({@code *,-*}) produce an empty map.
      *        Match-none also produces an empty map if wildcard expansion is disabled and {@code allow_no_indices} is true.
-     * @return a new mutable map from cluster alias to its {@link OriginalIndices}, even when empty
+     * @return a new mutable map from cluster alias to its {@link OriginalIndices} (can be empty)
      */
     Map<String, OriginalIndices> groupIndices(
         Set<String> remoteClusterNames,

@@ -9,7 +9,9 @@
 
 package org.elasticsearch.action.search;
 
+import org.apache.lucene.search.TotalHits;
 import org.elasticsearch.client.internal.Client;
+import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.CollectionUtils;
@@ -490,22 +492,26 @@ public class CCSPointInTimeIT extends AbstractMultiClustersTestCase {
     public void testOpenPITWithAllRequestedClustersExcluded() {
         var localClient = client(LOCAL_CLUSTER);
         indexDocs(localClient, "local-pit", 1);
-        indexDocs(client(REMOTE_CLUSTER), "remote-pit", 1);
+        indexDocs(client(REMOTE_CLUSTER), "logs-1", 1);
         assertResponse(localClient.prepareSearch(), response -> assertHitCount(response, 1));
 
-        for (String[] expressions : List.of(
-            new String[] { "no-local-pit-*" },
-            new String[] { REMOTE_CLUSTER + ":remote-pit", "-" + REMOTE_CLUSTER + ":*" }
-        )) {
+        var emptyExpressions = new ArrayList<>(emptyIndexExpressions());
+        emptyExpressions.add(new String[] { "no-local-pit-*" });
+        for (String[] expressions : emptyExpressions) {
+            String pattern = Strings.arrayToCommaDelimitedString(expressions);
             var request = new OpenPointInTimeRequest(expressions).keepAlive(TimeValue.timeValueMinutes(1));
             var response = localClient.execute(TransportOpenPointInTimeAction.TYPE, request).actionGet();
             BytesReference pitId = response.getPointInTimeId();
             try {
-                assertEquals(0, response.getTotalShards());
-                assertEquals(0, response.getClusters().getTotal());
+                assertEquals("PIT shards should be empty for [" + pattern + "]", 0, response.getTotalShards());
+                assertEquals("PIT clusters should be empty for [" + pattern + "]", 0, response.getClusters().getTotal());
                 assertNoFailuresAndResponse(localClient.prepareSearch().setPointInTime(new PointInTimeBuilder(pitId)), result -> {
-                    assertHitCount(result, 0);
-                    assertEquals(0, result.getTotalShards());
+                    assertEquals(
+                        "PIT search hits should be empty for [" + pattern + "]",
+                        new TotalHits(0, TotalHits.Relation.EQUAL_TO),
+                        result.getHits().getTotalHits()
+                    );
+                    assertEquals("PIT search shards should be empty for [" + pattern + "]", 0, result.getTotalShards());
                 });
             } finally {
                 closePointInTime(pitId);

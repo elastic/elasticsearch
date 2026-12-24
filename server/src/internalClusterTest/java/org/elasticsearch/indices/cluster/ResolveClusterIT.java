@@ -19,6 +19,7 @@ import org.elasticsearch.action.admin.indices.resolve.TransportResolveClusterAct
 import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
+import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
@@ -30,6 +31,7 @@ import org.elasticsearch.transport.NoSuchRemoteClusterException;
 import org.elasticsearch.transport.RemoteClusterAware;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -69,7 +71,7 @@ public class ResolveClusterIT extends AbstractMultiClustersTestCase {
         return false;
     }
 
-    public void testClusterResolveWithIndices() throws IOException {
+    public void testClusterResolveWithIndices() {
         Map<String, Object> testClusterInfo = setupThreeClusters(false);
         String localIndex = (String) testClusterInfo.get("local.index");
         String remoteIndex1 = (String) testClusterInfo.get("remote1.index");
@@ -408,7 +410,7 @@ public class ResolveClusterIT extends AbstractMultiClustersTestCase {
     }
 
     // corresponds to the GET _resolve/cluster endpoint with no index expression specified
-    public void testClusterResolveWithNoIndexExpression() throws IOException {
+    public void testClusterResolveWithNoIndexExpression() {
         Map<String, Object> testClusterInfo = setupThreeClusters(false);
         boolean skipUnavailable1 = (Boolean) testClusterInfo.get("remote1.skip_unavailable");
         boolean skipUnavailable2 = true;
@@ -453,7 +455,7 @@ public class ResolveClusterIT extends AbstractMultiClustersTestCase {
         }
     }
 
-    public void testClusterResolveWithMatchingAliases() throws IOException {
+    public void testClusterResolveWithMatchingAliases() {
         Map<String, Object> testClusterInfo = setupThreeClusters(true);
         String localAlias = (String) testClusterInfo.get("local.alias");
         String remoteAlias1 = (String) testClusterInfo.get("remote1.alias");
@@ -570,7 +572,7 @@ public class ResolveClusterIT extends AbstractMultiClustersTestCase {
         }
     }
 
-    public void testClusterResolveWithNoMatchingClustersReturnsEmptyResult() throws Exception {
+    public void testClusterResolveWithNoMatchingClustersReturnsEmptyResult() {
         setupThreeClusters(false);
         {
             String[] indexExpressions = new String[] { "no_matching_cluster*:foo" };
@@ -588,30 +590,42 @@ public class ResolveClusterIT extends AbstractMultiClustersTestCase {
         }
     }
 
-    public void testClusterResolveWithAllRequestedClustersExcluded() throws IOException {
+    public void testClusterResolveWithAllRequestedClustersExcluded() {
         Map<String, Object> clusterInfo = setupThreeClusters(false);
         var client = client(LOCAL_CLUSTER);
         String remoteIndex = REMOTE_CLUSTER_1 + ":" + clusterInfo.get("remote1.index");
-        String[] cancelled = { remoteIndex, "-" + REMOTE_CLUSTER_1 + ":*" };
 
         var controlRequest = new ResolveClusterActionRequest(new String[] { remoteIndex });
         var control = client.execute(TransportResolveClusterAction.TYPE, controlRequest).actionGet(10, TimeUnit.SECONDS);
         assertEquals(Set.of(REMOTE_CLUSTER_1), control.getResolveClusterInfo().keySet());
         assertEquals(Boolean.TRUE, control.getResolveClusterInfo().get(REMOTE_CLUSTER_1).getMatchingIndices());
 
-        var response = client.execute(TransportResolveClusterAction.TYPE, new ResolveClusterActionRequest(cancelled))
-            .actionGet(10, TimeUnit.SECONDS);
-        assertTrue(response.getResolveClusterInfo().isEmpty());
-        assertEquals("{}", Strings.toString(response));
-
-        for (boolean ignoreUnavailable : List.of(false, true)) {
-            var strict = IndicesOptions.fromOptions(ignoreUnavailable, false, true, false);
-            for (String[] expressions : List.of(cancelled, new String[] { "no_matching_cluster*:foo" })) {
-                var request = new ResolveClusterActionRequest(expressions, strict, false, true);
-                expectThrows(
-                    IndexNotFoundException.class,
-                    () -> client.execute(TransportResolveClusterAction.TYPE, request).actionGet(10, TimeUnit.SECONDS)
-                );
+        var emptyExpressions = new ArrayList<>(emptyIndexExpressions());
+        emptyExpressions.add(new String[] { remoteIndex, "-" + REMOTE_CLUSTER_1 + ":*" });
+        emptyExpressions.add(new String[] { "no_matching_cluster*:foo" });
+        var strict = IndicesOptions.fromOptions(randomBoolean(), false, true, false);
+        for (String[] expressions : emptyExpressions) {
+            String pattern = Strings.arrayToCommaDelimitedString(expressions);
+            for (var options : List.of(ResolveClusterActionRequest.DEFAULT_INDICES_OPTIONS, strict)) {
+                var request = new ResolveClusterActionRequest(expressions, options, false, true);
+                var future = client.execute(TransportResolveClusterAction.TYPE, request);
+                if (IndexNameExpressionResolver.isNoneExpression(expressions)) {
+                    // The explicit match-none expression still requests information about the local cluster.
+                    var resolved = future.actionGet(10, TimeUnit.SECONDS).getResolveClusterInfo();
+                    String context = "pattern [" + pattern + "] with allow_no_indices=" + options.allowNoIndices();
+                    assertEquals(context, Set.of(LOCAL_CLUSTER), resolved.keySet());
+                    assertEquals(context, Boolean.FALSE, resolved.get(LOCAL_CLUSTER).getMatchingIndices());
+                } else if (options.allowNoIndices()) {
+                    var response = future.actionGet(10, TimeUnit.SECONDS);
+                    assertTrue("resolved clusters should be empty for [" + pattern + "]", response.getResolveClusterInfo().isEmpty());
+                    assertEquals("resolve cluster response for [" + pattern + "]", "{}", Strings.toString(response));
+                } else {
+                    expectThrows(
+                        IndexNotFoundException.class,
+                        "pattern [" + pattern + "] did not throw an exception",
+                        () -> future.actionGet(10, TimeUnit.SECONDS)
+                    );
+                }
             }
         }
     }

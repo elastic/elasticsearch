@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.security.transport;
 
+import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.ElasticsearchSecurityException;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
@@ -32,6 +33,7 @@ import org.elasticsearch.test.ClusterServiceUtils;
 import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
+import org.elasticsearch.transport.RefCountedTestRequest;
 import org.elasticsearch.transport.RemoteConnectionManager;
 import org.elasticsearch.transport.SendRequestTransportException;
 import org.elasticsearch.transport.Transport;
@@ -86,6 +88,7 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -347,6 +350,105 @@ public class CrossClusterAccessTransportInterceptorTests extends AbstractServerT
         assertThat(securityContext.getThreadContext().getHeader(CROSS_CLUSTER_ACCESS_SUBJECT_INFO_HEADER_KEY), nullValue());
         assertThat(securityContext.getThreadContext().getHeader(CROSS_CLUSTER_ACCESS_CREDENTIALS_HEADER_KEY), nullValue());
         assertThat(AuditUtil.extractRequestId(securityContext.getThreadContext()), equalTo(expectedRequestId));
+    }
+
+    /**
+     * The send to a remote cluster waits for the role descriptor lookup, so it happens after the transport's own reference is gone.
+     * The interceptor must hold the request until then, and release it whether the lookup succeeds, fails or throws.
+     */
+    public void testDeferredSendHoldsRequest() throws Exception {
+        final Authentication authentication = randomValueOtherThanMany(
+            authc -> authc.getAuthenticationType() == Authentication.AuthenticationType.INTERNAL,
+            () -> AuthenticationTestHelper.builder().build()
+        );
+        authentication.writeToContext(threadContext);
+        final String remoteClusterAlias = randomAlphaOfLengthBetween(5, 10);
+        final String encodedApiKey = randomAlphaOfLengthBetween(10, 42);
+        final AuthorizationService authzService = mock(AuthorizationService.class);
+        @SuppressWarnings("unchecked")
+        final ArgumentCaptor<ActionListener<RoleDescriptorsIntersection>> listenerCaptor = ArgumentCaptor.forClass(ActionListener.class);
+        // 0: lookup succeeds later, 1: lookup fails later, 2: lookup throws
+        final int outcome = between(0, 2);
+        doAnswer(i -> {
+            if (outcome == 2) {
+                throw new ElasticsearchException("simulated");
+            }
+            return null;
+        }).when(authzService).getRoleDescriptorsIntersectionForRemoteCluster(any(), any(), any(), listenerCaptor.capture());
+
+        final SecurityServerTransportInterceptor interceptor = newInterceptor(
+            authzService,
+            ignored -> Optional.of(
+                new RemoteConnectionManager.RemoteClusterAliasWithCredentials(
+                    remoteClusterAlias,
+                    new SecureString(encodedApiKey.toCharArray())
+                )
+            )
+        );
+
+        final var request = new RefCountedTestRequest();
+        final var referencedWhenSent = new AtomicReference<Boolean>();
+        final TransportInterceptor.AsyncSender sender = interceptor.interceptSender(new TransportInterceptor.AsyncSender() {
+            @Override
+            public <T extends TransportResponse> void sendRequest(
+                Transport.Connection connection,
+                String action,
+                TransportRequest sentRequest,
+                TransportRequestOptions options,
+                TransportResponseHandler<T> handler
+            ) {
+                referencedWhenSent.set(sentRequest.hasReferences());
+                handler.handleResponse(null);
+            }
+        });
+        final Transport.Connection connection = mock(Transport.Connection.class);
+        when(connection.getTransportVersion()).thenReturn(TransportVersion.current());
+
+        final var failure = new AtomicReference<TransportException>();
+        sender.sendRequest(connection, randomAlphaOfLengthBetween(5, 30), request, null, new TransportResponseHandler<>() {
+            @Override
+            public Executor executor() {
+                return TransportResponseHandler.TRANSPORT_WORKER;
+            }
+
+            @Override
+            public void handleResponse(TransportResponse response) {}
+
+            @Override
+            public void handleException(TransportException exp) {
+                failure.set(exp);
+            }
+
+            @Override
+            public TransportResponse read(StreamInput in) {
+                return null;
+            }
+        });
+        request.decRef(); // the caller is done with it
+
+        switch (outcome) {
+            case 0 -> {
+                assertTrue(request.hasReferences());
+                listenerCaptor.getValue()
+                    .onResponse(
+                        new RoleDescriptorsIntersection(randomList(1, 3, () -> Set.copyOf(randomUniquelyNamedRoleDescriptors(0, 1))))
+                    );
+                assertThat(referencedWhenSent.get(), is(true));
+                assertThat(failure.get(), nullValue());
+            }
+            case 1 -> {
+                assertTrue(request.hasReferences());
+                listenerCaptor.getValue().onFailure(new ElasticsearchException("simulated"));
+                assertThat(referencedWhenSent.get(), nullValue());
+                assertThat(failure.get(), notNullValue());
+            }
+            case 2 -> {
+                assertThat(referencedWhenSent.get(), nullValue());
+                assertThat(failure.get(), notNullValue());
+            }
+            default -> throw new AssertionError("unexpected outcome " + outcome);
+        }
+        assertFalse(request.hasReferences());
     }
 
     public void testSendWithUserIfCrossClusterAccessHeadersConditionNotMet() throws Exception {
@@ -716,15 +818,11 @@ public class CrossClusterAccessTransportInterceptorTests extends AbstractServerT
      */
     private record SendOutcome(boolean senderCalled, Exception exception, AuthorizationService authzService) {}
 
-    private SendOutcome sendToRemoteCluster(
-        Authentication authentication,
-        Function<Transport.Connection, Optional<RemoteConnectionManager.RemoteClusterAliasWithCredentials>> credentialsResolver,
-        TransportVersion connectionTransportVersion,
-        String action
-    ) throws Exception {
-        authentication.writeToContext(threadContext);
-        final AuthorizationService authzService = mock(AuthorizationService.class);
-        final SecurityServerTransportInterceptor interceptor = new SecurityServerTransportInterceptor(
+    private SecurityServerTransportInterceptor newInterceptor(
+        AuthorizationService authzService,
+        Function<Transport.Connection, Optional<RemoteConnectionManager.RemoteClusterAliasWithCredentials>> credentialsResolver
+    ) {
+        return new SecurityServerTransportInterceptor(
             settings,
             threadPool,
             mock(AuthenticationService.class),
@@ -744,6 +842,17 @@ public class CrossClusterAccessTransportInterceptorTests extends AbstractServerT
                 credentialsResolver
             )
         );
+    }
+
+    private SendOutcome sendToRemoteCluster(
+        Authentication authentication,
+        Function<Transport.Connection, Optional<RemoteConnectionManager.RemoteClusterAliasWithCredentials>> credentialsResolver,
+        TransportVersion connectionTransportVersion,
+        String action
+    ) throws Exception {
+        authentication.writeToContext(threadContext);
+        final AuthorizationService authzService = mock(AuthorizationService.class);
+        final SecurityServerTransportInterceptor interceptor = newInterceptor(authzService, credentialsResolver);
 
         final AtomicBoolean senderCalled = new AtomicBoolean(false);
         final TransportInterceptor.AsyncSender sender = interceptor.interceptSender(new TransportInterceptor.AsyncSender() {

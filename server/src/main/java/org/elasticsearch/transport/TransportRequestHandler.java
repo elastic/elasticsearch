@@ -13,5 +13,9 @@ import org.elasticsearch.tasks.Task;
 
 public interface TransportRequestHandler<T extends TransportRequest> {
 
+    /**
+     * Handles the request and responds on the channel. The transport holds a reference to the request until the handler responds or
+     * throws, so it must not do both. The handler needs its own reference only for work that runs after it responds.
+     */
     void messageReceived(T request, TransportChannel channel, Task task) throws Exception;
 }

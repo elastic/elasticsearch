@@ -82,11 +82,17 @@ public class RequestHandlerRegistry<Request extends TransportRequest> implements
                 final Releasable stopTracking = taskManager.startTrackingCancellableChannelTask(tcpChannel, cancellableTask);
                 unregisterTask = Releasables.wrap(unregisterTask, stopTracking);
             }
-            final TaskTransportChannel taskTransportChannel = new TaskTransportChannel(task.getId(), channel, assertOnce(unregisterTask));
-            handler.messageReceived(request, taskTransportChannel, task);
-            unregisterTask = null;
-        } finally {
-            Releasables.close(unregisterTask);
+            request.mustIncRef();
+            unregisterTask = assertOnce(Releasables.wrap(unregisterTask, request::decRef));
+            handler.messageReceived(request, new TaskTransportChannel(task.getId(), channel, unregisterTask), task);
+        } catch (Throwable t) {
+            // keep the handler's failure primary if the release fails, for instance when assertOnce trips because it also responded
+            try {
+                unregisterTask.close();
+            } catch (Throwable e) {
+                t.addSuppressed(e);
+            }
+            throw t;
         }
     }
 

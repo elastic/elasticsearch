@@ -493,26 +493,19 @@ public class MasterService extends AbstractLifecycleComponent {
         // initialize routing nodes and the indices lookup concurrently, we will need both of them for the cluster state
         // application and can compute them while we wait for the other nodes during publication
         newClusterState.initializeAsync(threadPool.generic());
+        final var taskAckListeners = executionResults.stream()
+            .map(ExecutionResult::getContextPreservingAckListener)
+            .filter(Objects::nonNull)
+            .map(ackListener -> new TaskAckListener(ackListener, newClusterState.version(), newClusterState.nodes(), threadPool))
+            .toList();
         publish(
             clusterStatePublicationEvent,
-            new CompositeTaskAckListener(
-                executionResults.stream()
-                    .map(ExecutionResult::getContextPreservingAckListener)
-                    .filter(Objects::nonNull)
-                    .map(
-                        contextPreservingAckListener -> new TaskAckListener(
-                            contextPreservingAckListener,
-                            newClusterState.version(),
-                            newClusterState.nodes(),
-                            threadPool
-                        )
-                    )
-                    .toList()
-            ),
+            new CompositeTaskAckListener(taskAckListeners),
             ActionListener.runAfter(new ActionListener<>() {
                 @Override
                 public void onResponse(Void unused) {
                     final long notificationStartTime = threadPool.rawRelativeTimeInMillis();
+                    taskAckListeners.forEach(TaskAckListener::onPublicationSuccess);
                     for (final var executionResult : executionResults) {
                         executionResult.onPublishSuccess(newClusterState);
                     }
@@ -544,6 +537,7 @@ public class MasterService extends AbstractLifecycleComponent {
 
                 @Override
                 public void onFailure(Exception exception) {
+                    taskAckListeners.forEach(TaskAckListener::onPublicationFailure);
                     if (exception instanceof FailedToCommitClusterStateException || exception instanceof NotMasterException) {
                         final long notificationStartTime = threadPool.rawRelativeTimeInMillis();
                         final long version = newClusterState.version();
@@ -865,20 +859,22 @@ public class MasterService extends AbstractLifecycleComponent {
     }
 
     /**
-     * A wrapper around a {@link ContextPreservingAckListener} which keeps track of acks received during publication and notifies the inner
-     * listener when sufficiently many have been received. One of these is created for each {@link ContextPreservingAckListener} once the
-     * state for publication has been computed.
+     * Tracks acks for one task. A publication can fail even after commit and the last ack or timeout. In that case
+     * {@link ExecutionResult#onPublishFailure} notifies the task and the ack listener must not be notified.
      */
     private static class TaskAckListener {
 
         private final ContextPreservingAckListener contextPreservingAckListener;
         private final TimeValue ackTimeout;
         private final CountDown countDown;
+        // One for successful publication and one for the ack outcome, which can arrive in either order.
+        private final CountDown readyToNotify = new CountDown(2);
         private final DiscoveryNode masterNode;
         private final ThreadPool threadPool;
         private final long clusterStateVersion;
         private volatile Scheduler.Cancellable ackTimeoutCallback;
         private Exception lastFailure;
+        private boolean timedOut;
 
         TaskAckListener(
             ContextPreservingAckListener contextPreservingAckListener,
@@ -942,21 +938,43 @@ public class MasterService extends AbstractLifecycleComponent {
 
         private void finish() {
             logger.trace("all expected nodes acknowledged cluster_state update (version: {})", clusterStateVersion);
+            cancelTimeout();
+            maybeNotify();
+        }
+
+        private void onPublicationSuccess() {
+            maybeNotify();
+        }
+
+        private void onPublicationFailure() {
+            if (countDown.fastForward()) {
+                cancelTimeout();
+            }
+        }
+
+        private void cancelTimeout() {
             if (ackTimeoutCallback != null) {
                 ackTimeoutCallback.cancel();
-            }
-            final var failure = lastFailure;
-            if (failure == null) {
-                contextPreservingAckListener.onAckSuccess();
-            } else {
-                contextPreservingAckListener.onAckFailure(failure);
             }
         }
 
         public void onTimeout() {
             if (countDown.fastForward()) {
                 logger.trace("timeout waiting for acknowledgement for cluster_state update (version: {})", clusterStateVersion);
-                contextPreservingAckListener.onAckTimeout();
+                timedOut = true;
+                maybeNotify();
+            }
+        }
+
+        private void maybeNotify() {
+            if (readyToNotify.countDown()) {
+                if (timedOut) {
+                    contextPreservingAckListener.onAckTimeout();
+                } else if (lastFailure != null) {
+                    contextPreservingAckListener.onAckFailure(lastFailure);
+                } else {
+                    contextPreservingAckListener.onAckSuccess();
+                }
             }
         }
     }

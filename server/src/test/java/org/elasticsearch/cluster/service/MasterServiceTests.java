@@ -1776,6 +1776,39 @@ public class MasterServiceTests extends ESTestCase {
                 safeAwait(latch);
             }
 
+            // A committed publication can still fail on the master. Only the publication failure should reach the task,
+            // whether the last ack fails, the ack timeout elapses at commit, or a timeout is still pending.
+            for (var ackTimeout : List.of(TimeValue.MINUS_ONE, TimeValue.ZERO, TimeValue.timeValueSeconds(1))) {
+                final var failure = new FailedToCommitClusterStateException("publication failed after commit");
+                publisherRef.set((event, publishListener, ackListener) -> {
+                    ackListener.onCommit(TimeValue.ZERO);
+                    ackListener.onNodeAck(node2, null);
+                    if (ackTimeout.millis() <= 0) {
+                        ackListener.onNodeAck(node3, null);
+                    }
+                    ackListener.onNodeAck(node1, failure);
+                    publishListener.onFailure(failure);
+                });
+
+                final var responses = new ArrayList<AcknowledgedResponse>();
+                final var failures = new ArrayList<Exception>();
+                masterService.submitUnbatchedStateUpdateTask(
+                    "publication failure after commit",
+                    new AckedClusterStateUpdateTask(
+                        ackedRequest(ackTimeout, MasterNodeRequest.INFINITE_MASTER_NODE_TIMEOUT),
+                        ActionListener.<AcknowledgedResponse>wrap(responses::add, failures::add)
+                    ) {
+                        @Override
+                        public ClusterState execute(ClusterState currentState) {
+                            return ClusterState.builder(currentState).build();
+                        }
+                    }
+                );
+                deterministicTaskQueue.runAllTasksInTimeOrder();
+                assertThat(failures, contains(failure));
+                assertThat(responses, empty());
+            }
+
             // check that we timeout if commit took too long
             {
                 final CountDownLatch latch = new CountDownLatch(2);

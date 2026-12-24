@@ -90,13 +90,21 @@ final class LuceneTopNCollector implements TopNCollector {
         this.sortKeys = sortKeys;
         this.needsScore = needsScore;
         this.shared = shared;
-        this.boundResolution = shared == null ? null : resolution(shardContext, shared.field());
-        this.collector = provider.newPerShardCollector(shardContext, boundResolution != null, matchesAllDocs);
-        this.skipShard = cannotBeatBound();
         this.breaker = breaker;
         this.reservedBytes = reservedBytes;
-        // Last, so nothing is charged if the constructor fails
+        // Before the queue of the collector is allocated
         breaker.addEstimateBytesAndMaybeBreak(reservedBytes, "esql lucene topn");
+        boolean built = false;
+        try {
+            this.boundResolution = shared == null ? null : resolution(shardContext, shared.field());
+            this.collector = provider.newPerShardCollector(shardContext, boundResolution != null, matchesAllDocs);
+            this.skipShard = cannotBeatBound();
+            built = true;
+        } finally {
+            if (built == false) {
+                breaker.addWithoutBreaking(-reservedBytes);
+            }
+        }
     }
 
     @Override

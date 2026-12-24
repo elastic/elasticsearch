@@ -944,8 +944,11 @@ public class IndexSettingsTests extends ESTestCase {
         }
     }
 
-    private static void verifyDocValuesFormatSettingRejectedForMode(Setting<Boolean> setting, IndexMode columnarMode,
-                                                                    IndexVersion indexVersion) {
+    private static void verifyDocValuesFormatSettingRejectedForMode(
+        Setting<Boolean> setting,
+        IndexMode columnarMode,
+        IndexVersion indexVersion
+    ) {
         Settings explicit = Settings.builder()
             .put(IndexSettings.MODE.getKey(), columnarMode.getName())
             .put(SETTING_INDEX_VERSION_CREATED.getKey(), indexVersion)
@@ -972,8 +975,11 @@ public class IndexSettingsTests extends ESTestCase {
         }
     }
 
-    private static void verifyDocValuesFormatSettingAcceptedForMode(Setting<Boolean> setting, IndexMode columnarMode,
-                                                                    IndexVersion indexVersion) {
+    private static void verifyDocValuesFormatSettingAcceptedForMode(
+        Setting<Boolean> setting,
+        IndexMode columnarMode,
+        IndexVersion indexVersion
+    ) {
         Settings justBefore = Settings.builder()
             .put(IndexSettings.MODE.getKey(), columnarMode.getName())
             .put(SETTING_INDEX_VERSION_CREATED.getKey(), indexVersion)

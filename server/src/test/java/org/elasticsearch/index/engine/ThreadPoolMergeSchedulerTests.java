@@ -36,6 +36,7 @@ import org.mockito.ArgumentCaptor;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
 import java.util.OptionalLong;
@@ -49,6 +50,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
@@ -58,6 +60,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.same;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -521,18 +524,27 @@ public class ThreadPoolMergeSchedulerTests extends ESTestCase {
                 OneMerge firstMerge = mockSizeTrackingMerge();
                 when(firstMerge.getStoreMergeInfo()).thenReturn(getNewMergeInfo(randomLongBetween(1L, 10L)));
                 when(firstMerge.getMergeProgress()).thenReturn(new MergePolicy.OneMergeProgress());
-                // at least one followup merge + null (i.e. no more followups)
-                int followUpMergeCount = randomIntBetween(2, 10);
+                // at least one followup merge
+                int followUpMergeCount = randomIntBetween(1, 9);
                 OneMerge[] followUpMerges = new OneMerge[followUpMergeCount];
-                followUpMerges[followUpMergeCount - 1] = null;
-                for (int i = 0; i < followUpMergeCount - 1; i++) {
+                for (int i = 0; i < followUpMergeCount; i++) {
                     OneMerge oneMerge = mockSizeTrackingMerge();
                     when(oneMerge.getStoreMergeInfo()).thenReturn(getNewMergeInfo(randomLongBetween(1L, 10L)));
                     when(oneMerge.getMergeProgress()).thenReturn(new MergePolicy.OneMergeProgress());
                     followUpMerges[i] = oneMerge;
                 }
-                // the merge source with follow-up merges
-                when(mergeSource.getNextMerge()).thenReturn(firstMerge, followUpMerges);
+                // The scheduler pulls merges from the merge source until it has none left. Like the IndexWriter would, the merge source
+                // only makes a follow-up merge available once the previous merge has finished, so that merges are produced one by one.
+                AtomicInteger pulledMerges = new AtomicInteger();
+                AtomicInteger finishedMerges = new AtomicInteger();
+                when(mergeSource.getNextMerge()).thenAnswer(invocation -> {
+                    int idx = pulledMerges.get();
+                    if (idx > finishedMerges.get() || idx > followUpMergeCount) {
+                        return null;
+                    }
+                    pulledMerges.incrementAndGet();
+                    return idx == 0 ? firstMerge : followUpMerges[idx - 1];
+                });
                 AtomicBoolean isMergeInProgress = new AtomicBoolean();
                 AtomicInteger runMergeIdx = new AtomicInteger();
                 Semaphore runMergeSemaphore = new Semaphore(0);
@@ -553,6 +565,8 @@ public class ThreadPoolMergeSchedulerTests extends ESTestCase {
                     nextMergeSemaphore.release();
                     runMergeSemaphore.acquire();
                     assertTrue(isMergeInProgress.compareAndSet(true, false));
+                    // only now the merge source can produce the follow-up merge
+                    finishedMerges.incrementAndGet();
                     return null;
                 }).when(mergeSource).merge(any(OneMerge.class));
                 // trigger run merges on the merge source
@@ -561,11 +575,106 @@ public class ThreadPoolMergeSchedulerTests extends ESTestCase {
                 while (done == false) {
                     // let merges run, but wait for the in-progress one to signal it is running
                     nextMergeSemaphore.acquire();
-                    done = runMergeIdx.get() >= followUpMergeCount;
+                    done = runMergeIdx.get() > followUpMergeCount;
                     runMergeSemaphore.release();
                 }
                 assertBusy(() -> assertTrue(threadPoolMergeExecutorService.allDone()));
             }
+        }
+    }
+
+    /**
+     * All the merges that are pending in the merge source must be submitted to the executor by a single invocation of
+     * {@link ThreadPoolMergeScheduler#merge}, rather than lingering in the merge source (the IndexWriter's queue), where they would not
+     * count towards the node merge queue, or towards the indexing throttling.
+     */
+    public void testAllPendingMergesAreSubmittedEagerly() throws Exception {
+        final int maxThreadCount = randomIntBetween(1, 5);
+        final int maxMergeCount = maxThreadCount + randomIntBetween(0, 5);
+        List<MergeTask> submittedMergeTasks = new ArrayList<>();
+        // the merge IO rate is irrelevant when IO throttling is disabled
+        ThreadPoolMergeExecutorService threadPoolMergeExecutorService = mockThreadPoolMergeExecutorService(
+            submittedMergeTasks,
+            new AtomicBoolean(false)
+        );
+        Settings mergeSchedulerSettings = Settings.builder()
+            .put(MergeSchedulerConfig.MAX_THREAD_COUNT_SETTING.getKey(), maxThreadCount)
+            .put(MergeSchedulerConfig.MAX_MERGE_COUNT_SETTING.getKey(), maxMergeCount)
+            .put(MergeSchedulerConfig.AUTO_THROTTLE_SETTING.getKey(), false)
+            .build();
+        try (
+            TestThreadPoolMergeScheduler threadPoolMergeScheduler = new TestThreadPoolMergeScheduler(
+                new ShardId("index", "_na_", 1),
+                IndexSettingsModule.newIndexSettings("index", mergeSchedulerSettings),
+                threadPoolMergeExecutorService
+            )
+        ) {
+            // more pending merges than the max merge count, but all registered with the merge source before the scheduler is invoked
+            int pendingMergeCount = maxMergeCount + randomIntBetween(1, 10);
+            OneMerge[] pendingMerges = new OneMerge[pendingMergeCount + 1];
+            for (int i = 0; i < pendingMergeCount; i++) {
+                OneMerge oneMerge = mockSizeTrackingMerge();
+                when(oneMerge.getStoreMergeInfo()).thenReturn(getNewMergeInfo(randomLongBetween(1L, 10L)));
+                when(oneMerge.getMergeProgress()).thenReturn(new MergePolicy.OneMergeProgress());
+                pendingMerges[i] = oneMerge;
+            }
+            // the last element is null, i.e. the merge source has no more pending merges
+            MergeSource mergeSource = mock(MergeSource.class);
+            when(mergeSource.getNextMerge()).thenReturn(pendingMerges[0], Arrays.copyOfRange(pendingMerges, 1, pendingMerges.length));
+            assertThat(threadPoolMergeScheduler.isIndexingThrottlingEnabled(), is(false));
+
+            threadPoolMergeScheduler.merge(
+                mergeSource,
+                randomValueOtherThan(MergeTrigger.CLOSING, () -> randomFrom(MergeTrigger.values()))
+            );
+
+            // every pending merge made it to the executor, in the order in which they were pulled, and the merge source was drained
+            assertThat(submittedMergeTasks, hasSize(pendingMergeCount));
+            for (int i = 0; i < pendingMergeCount; i++) {
+                assertThat(submittedMergeTasks.get(i).getOnGoingMerge().getMerge(), is(pendingMerges[i]));
+            }
+            verify(mergeSource, times(pendingMergeCount + 1)).getNextMerge();
+            // the merges that would otherwise be hidden in the merge source are enough to throttle indexing
+            assertThat(threadPoolMergeScheduler.isIndexingThrottlingEnabled(), is(true));
+        }
+    }
+
+    /**
+     * The scheduler must stop pulling merges from the merge source as soon as it fails, the remaining pending merges are the
+     * responsibility of the IndexWriter, which aborts them when closing. The merge that was already pulled must still be aborted,
+     * because Lucene considers it as running.
+     */
+    public void testPullingMergesStopsAfterTragicEvent() throws Exception {
+        List<MergeTask> submittedMergeTasks = new ArrayList<>();
+        ThreadPoolMergeExecutorService threadPoolMergeExecutorService = mockThreadPoolMergeExecutorService(
+            submittedMergeTasks,
+            new AtomicBoolean(false)
+        );
+        try (
+            TestThreadPoolMergeScheduler threadPoolMergeScheduler = new TestThreadPoolMergeScheduler(
+                new ShardId("index", "_na_", 1),
+                IndexSettingsModule.newIndexSettings("index", Settings.EMPTY),
+                threadPoolMergeExecutorService
+            )
+        ) {
+            OneMerge pulledMerge = mockSizeTrackingMerge();
+            when(pulledMerge.getStoreMergeInfo()).thenReturn(getNewMergeInfo(randomLongBetween(1L, 10L)));
+            when(pulledMerge.getMergeProgress()).thenReturn(new MergePolicy.OneMergeProgress());
+            OneMerge neverPulledMerge = mockSizeTrackingMerge();
+            MergeSource mergeSource = mock(MergeSource.class);
+            when(mergeSource.getNextMerge()).thenAnswer(invocation -> {
+                // the scheduler fails after the first merge was pulled, but before it was submitted
+                threadPoolMergeScheduler.onTragicEvent(new IOException("tragedy"));
+                return pulledMerge;
+            }).thenReturn(neverPulledMerge, (OneMerge) null);
+
+            threadPoolMergeScheduler.merge(mergeSource, randomFrom(MergeTrigger.values()));
+
+            verify(mergeSource, times(1)).getNextMerge();
+            // the pulled merge is aborted instead of being submitted
+            assertThat(submittedMergeTasks, hasSize(0));
+            verify(pulledMerge).setAborted();
+            verify(neverPulledMerge, never()).setAborted();
         }
     }
 
@@ -759,7 +868,7 @@ public class ThreadPoolMergeSchedulerTests extends ESTestCase {
         when(oneMerge.getStoreMergeInfo()).thenReturn(getNewMergeInfo(randomNonNegativeLong()));
         when(oneMerge.getMergeProgress()).thenReturn(oneMergeProgress);
         MergeSource mergeSource = mock(MergeSource.class);
-        when(mergeSource.getNextMerge()).thenReturn(oneMerge);
+        when(mergeSource.getNextMerge()).thenReturn(oneMerge, (OneMerge) null);
         try (
             ThreadPoolMergeScheduler threadPoolMergeScheduler = new ThreadPoolMergeScheduler(
                 new ShardId("index", "_na_", 1),
@@ -789,7 +898,8 @@ public class ThreadPoolMergeSchedulerTests extends ESTestCase {
         when(oneMerge.getStoreMergeInfo()).thenReturn(getNewMergeInfo(randomNonNegativeLong(), randomNonNegativeInt()));
         when(oneMerge.getMergeProgress()).thenReturn(oneMergeProgress);
         MergeSource mergeSource = mock(MergeSource.class);
-        when(mergeSource.getNextMerge()).thenReturn(oneMerge);
+        // the merge scheduler pulls merges until the merge source has none left, so the single merge is re-stubbed before each use
+        when(mergeSource.getNextMerge()).thenReturn(oneMerge, (OneMerge) null);
         ThreadPoolMergeExecutorService threadPoolMergeExecutorService = mock(ThreadPoolMergeExecutorService.class);
         try (
             ThreadPoolMergeScheduler threadPoolMergeScheduler = new ThreadPoolMergeScheduler(
@@ -808,6 +918,7 @@ public class ThreadPoolMergeSchedulerTests extends ESTestCase {
         }
         // NOT a forced merge
         when(oneMerge.getStoreMergeInfo()).thenReturn(getNewMergeInfo(randomNonNegativeLong(), -1));
+        when(mergeSource.getNextMerge()).thenReturn(oneMerge, (OneMerge) null);
         threadPoolMergeExecutorService = mock(ThreadPoolMergeExecutorService.class);
         try (
             ThreadPoolMergeScheduler threadPoolMergeScheduler = new ThreadPoolMergeScheduler(
@@ -826,6 +937,7 @@ public class ThreadPoolMergeSchedulerTests extends ESTestCase {
             assertFalse(submittedMergeTaskCaptor.getValue().supportsIOThrottling());
         }
         // otherwise, merge tasks should be auto IO throttled
+        when(mergeSource.getNextMerge()).thenReturn(oneMerge, (OneMerge) null);
         threadPoolMergeExecutorService = mock(ThreadPoolMergeExecutorService.class);
         try (
             ThreadPoolMergeScheduler threadPoolMergeScheduler = new ThreadPoolMergeScheduler(

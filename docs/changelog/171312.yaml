@@ -1,0 +1,6 @@
+area: Engine
+issues:
+ - 166460
+pr: 171312
+summary: Eagerly pull all pending merges in `ThreadPoolMergeScheduler`
+type: enhancement

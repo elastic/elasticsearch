@@ -170,6 +170,10 @@
         "external_listing_empty_waits" : {
           "type" : "integer"
         },
+        "cache" : {
+          "type" : "object",
+          "additionalProperties" : { }
+        },
         "cost" : {
           "type" : "object",
           "properties" : {
@@ -628,6 +632,10 @@
         },
         "format_reader" : {
           "$ref" : "#/definitions/FormatReaderStatus"
+        },
+        "cache" : {
+          "type" : "object",
+          "additionalProperties" : { }
         },
         "failure" : {
           "type" : "string"

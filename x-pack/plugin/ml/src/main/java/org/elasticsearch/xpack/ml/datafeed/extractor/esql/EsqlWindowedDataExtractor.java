@@ -15,7 +15,6 @@ import org.elasticsearch.common.bytes.CompositeBytesReference;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.xpack.core.esql.action.ColumnInfo;
-import org.elasticsearch.xpack.core.esql.action.EsqlQueryRequestBuilder.EsqlQueryParam;
 import org.elasticsearch.xpack.core.esql.action.EsqlResponse;
 import org.elasticsearch.xpack.core.ml.datafeed.SearchInterval;
 import org.elasticsearch.xpack.ml.datafeed.LinkedClusterState;
@@ -30,8 +29,6 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.Optional;
-
-import static org.elasticsearch.xpack.core.esql.action.EsqlQueryRequestBuilder.EsqlQueryParam.ParamClassification.IDENTIFIER;
 
 /**
  * Reads an ES|QL datafeed in windows aligned to the job bucket span. Each window query has no {@code SORT}. The rows of a window are
@@ -193,10 +190,9 @@ final class EsqlWindowedDataExtractor implements DataExtractor {
 
     private List<BucketDocument> readWindow(SearchInterval window) throws IOException {
         try {
-            return queries.withResponse(
-                EsqlDataExtractorQueryUtils.buildWindowQuery(context.esqlQuery()),
+            return queries.withProjectedResponse(
+                projection -> EsqlDataExtractorQueryUtils.buildWindowQuery(context.esqlQuery(), projection),
                 EsqlDataExtractorQueryUtils.requestFilter(context.timeField(), window.startMs(), window.endMs(), context.extraFilters()),
-                List.of(new EsqlQueryParam("timeField", context.timeField(), IDENTIFIER)),
                 response -> toDocuments(window, response)
             );
         } finally {

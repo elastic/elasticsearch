@@ -186,9 +186,8 @@ public class EsqlDatafeedPreviewTierIT extends BaseMlIntegTestCase {
     private String preview(Long start, Long end) {
         Job.Builder job = new Job.Builder("esql-preview-tier-job");
         job.setAnalysisConfig(
-            new AnalysisConfig.Builder(Collections.singletonList(new Detector.Builder("count", null).build())).setBucketSpan(
-                TimeValue.timeValueDays(1)
-            )
+            new AnalysisConfig.Builder(Collections.singletonList(new Detector.Builder("count", null).setByFieldName("source").build()))
+                .setBucketSpan(TimeValue.timeValueDays(1))
         );
         job.setDataDescription(new DataDescription.Builder().setTimeField("@timestamp").setTimeFormat(DataDescription.EPOCH_MS));
         DatafeedConfig datafeed = new DatafeedConfig.Builder("esql-preview-tier-datafeed", "esql-preview-tier-job").setEsqlQuery(

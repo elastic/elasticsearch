@@ -244,8 +244,7 @@ public class EsqlDatafeedQueryValidator {
     }
 
     /**
-     * Runs {@code esqlQuery | DESCRIBE} filtered to the time column and, when given, the summary count column. The datafeed start probe
-     * and the task node's time column interval read share it.
+     * Runs {@code esqlQuery | DESCRIBE} filtered to the time column and, when given, the summary count column.
      */
     static void describeRequiredColumns(
         EsqlQueryRunner queryRunner,

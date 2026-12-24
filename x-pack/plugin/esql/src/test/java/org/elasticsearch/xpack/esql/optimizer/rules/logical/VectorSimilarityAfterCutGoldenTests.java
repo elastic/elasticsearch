@@ -25,7 +25,11 @@ public class VectorSimilarityAfterCutGoldenTests extends GoldenTestCase {
     private static final QueryPragmas PRAGMAS = new QueryPragmas(
         Settings.builder().put(QueryPragmas.EVALUATE_ON_DATA_NODES.getKey(), true).build()
     );
-    private static final EnumSet<Stage> STAGES = EnumSet.of(Stage.LOGICAL_OPTIMIZATION, Stage.NODE_REDUCE_LOCAL_PHYSICAL_OPTIMIZATION);
+    private static final EnumSet<Stage> STAGES = EnumSet.of(
+        Stage.LOGICAL_OPTIMIZATION,
+        Stage.PHYSICAL_OPTIMIZATION,
+        Stage.NODE_REDUCE_LOCAL_PHYSICAL_OPTIMIZATION
+    );
 
     @ParametersFactory(argumentFormatting = "%1$s")
     public static Iterable<Object[]> parameters() {

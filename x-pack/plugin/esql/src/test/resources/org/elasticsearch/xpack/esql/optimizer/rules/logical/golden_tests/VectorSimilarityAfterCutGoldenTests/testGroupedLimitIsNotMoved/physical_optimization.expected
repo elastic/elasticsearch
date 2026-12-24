@@ -1,0 +1,9 @@
+ProjectExec[[long{f}#0, s{r}#1]]
+\_TopNExec[[Order[s{r}#1,DESC,FIRST], Order[long{f}#0,ASC,LAST]],5[INTEGER],null]
+  \_EvalExec[[COSINESIMILARITY(dense_vector{f}#2,[0.78354394, 0.089722395, 0.88437265][DENSE_VECTOR]) AS s#1]]
+    \_TopNByExec[[Order[long{f}#0,DESC,FIRST]],2[INTEGER],[keyword{f}#3],null]
+      \_ExchangeExec[[dense_vector{f}#2, keyword{f}#3, long{f}#0],false]
+        \_FragmentExec[filter=null, estimatedRowSize=0, reducer=[], fragment=[<>
+Project[[dense_vector{f}#2, keyword{f}#3, long{f}#0]]
+\_TopNBy[[Order[long{f}#0,DESC,FIRST]],2[INTEGER],[keyword{f}#3]]
+  \_EsRelation[all_types][!alias_integer, boolean{f}#4, byte{f}#5, constant_keyword-foo{f}#6, date{f}#7, date_nanos{f}#8, dense_vector{f}#2, double{f}#9, float{f}#10, half_float{f}#11, integer{f}#12, ip{f}#13, keyword{f}#3, long{f}#0, scaled_float{f}#14, semantic_text{f}#15, short{f}#16, text{f}#17, unsigned_long{f}#18, version{f}#19, wildcard{f}#20]<>]]

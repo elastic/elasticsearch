@@ -1,0 +1,10 @@
+ProjectExec[[long{f}#0, s{r}#1]]
+\_TopNExec[[Order[s{r}#1,DESC,FIRST], Order[long{f}#0,ASC,LAST]],10[INTEGER],null]
+  \_EvalExec[[_score{m}#2 + DOTPRODUCT(dense_vector{f}#3,[0.78354394, 0.089722395, 0.88437265][DENSE_VECTOR]) AS s#1]]
+    \_FilterExec[MATCH(TOTEXT(CONCAT(keyword{f}#4, hello[KEYWORD])),hello[KEYWORD])]
+      \_TopNExec[[Order[long{f}#0,DESC,FIRST]],100[INTEGER],null]
+        \_ExchangeExec[[dense_vector{f}#3, keyword{f}#4, long{f}#0, _score{m}#2],false]
+          \_FragmentExec[filter=null, estimatedRowSize=0, reducer=[], fragment=[<>
+Project[[dense_vector{f}#3, keyword{f}#4, long{f}#0, _score{m}#2]]
+\_TopN[[Order[long{f}#0,DESC,FIRST]],100[INTEGER],false]
+  \_EsRelation[all_types][!alias_integer, boolean{f}#5, byte{f}#6, constant_keyword-foo{f}#7, date{f}#8, date_nanos{f}#9, dense_vector{f}#3, double{f}#10, float{f}#11, half_float{f}#12, integer{f}#13, ip{f}#14, keyword{f}#4, long{f}#0, scaled_float{f}#15, semantic_text{f}#16, short{f}#17, text{f}#18, unsigned_long{f}#19, version{f}#20, wildcard{f}#21, _score{m}#2]<>]]

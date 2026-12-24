@@ -802,17 +802,15 @@ public class SystemIndexDescriptor implements IndexPatternMatcher, SystemResourc
         final String patternAsRegex = patternToRegex(pattern);
         final String aliasAsRegex = alias == null ? null : patternToRegex(alias);
 
-        // TODO: LUCENE11 stop-gap (https://github.com/elastic/elasticsearch/issues/162974): rewrite
-        // system-index patterns so they do not use
-        // ~ (e.g. .fleet-actions~(-results*)), then compile with new RegExp(..., ALL) and
-        // delete RegexpComplement.
-        final Automaton patternAutomaton = RegexpComplement.toAutomaton(patternAsRegex, DEFAULT_DETERMINIZE_WORK_LIMIT);
+        // TODO: LUCENE11 (https://github.com/elastic/elasticsearch/issues/162974): rewrite system-index patterns so they
+        // do not use ~ (e.g. .fleet-actions~(-results*)), then compile with new RegExp(..., ALL).
+        final Automaton patternAutomaton = RegexpComplement.toAutomaton(patternAsRegex, RegexpComplement.ALL, 0);
 
         if (aliasAsRegex == null) {
             return patternAutomaton;
         }
 
-        final Automaton aliasAutomaton = RegexpComplement.toAutomaton(aliasAsRegex, DEFAULT_DETERMINIZE_WORK_LIMIT);
+        final Automaton aliasAutomaton = RegexpComplement.toAutomaton(aliasAsRegex, RegexpComplement.ALL, 0);
 
         return Operations.determinize(Operations.union(List.of(patternAutomaton, aliasAutomaton)), DEFAULT_DETERMINIZE_WORK_LIMIT);
     }

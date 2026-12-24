@@ -293,10 +293,9 @@ public final class Automatons {
                 );
             }
             String regex = pattern.substring(1, pattern.length() - 1);
-            // TODO: LUCENE11 stop-gap (https://github.com/elastic/elasticsearch/issues/162974):
-            // rewrite shipped /regex/ privileges so they
-            // do not use ~, then compile with new RegExp(regex, ALL) and delete RegexpComplement.
-            return Operations.determinize(RegexpComplement.toAutomaton(regex, maxDeterminizedStates), DEFAULT_DETERMINIZE_WORK_LIMIT);
+            // Lucene 11 removed the ~ (complement) operator; role patterns, built-in and user-written, still use it
+            // (https://github.com/elastic/elasticsearch/issues/162974)
+            return Operations.determinize(RegexpComplement.toAutomaton(regex, RegexpComplement.ALL, 0), DEFAULT_DETERMINIZE_WORK_LIMIT);
         } else if (pattern.equals("*")) {
             return MATCH_ALL;
         } else {

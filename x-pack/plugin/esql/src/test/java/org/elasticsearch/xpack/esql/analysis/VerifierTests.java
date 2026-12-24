@@ -6148,7 +6148,7 @@ public class VerifierTests extends AnalyzerTestCase {
         );
         Map<String, EsField> roleConflict = Map.of(
             "x",
-            new InvalidMappedRoleField("x", "it is a dimension in [test1] and a metric in [test2]"),
+            new InvalidMappedRoleField("x", "Cannot use field [x], it is a dimension in [test1] and a metric in [test2]"),
             "name",
             name
         );

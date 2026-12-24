@@ -241,7 +241,7 @@ final class IndexNestedFields {
                     indicesByOwner.computeIfAbsent(owner, k -> new TreeSet<>()).add(ir.getIndexName());
                 }
             }
-            StringBuilder message = new StringBuilder("it is a field of ");
+            StringBuilder message = new StringBuilder("Cannot use field [").append(name).append("]: it is a field of ");
             boolean first = true;
             for (Map.Entry<String, Set<String>> entry : indicesByOwner.entrySet()) {
                 if (first == false) {

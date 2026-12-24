@@ -537,7 +537,7 @@ public class IndexResolverNestedScopeTests extends ESTestCase {
         Map<String, EsField> mapping = resolve(true, innerOwner("a"), outerOwner("b"), innerOwner("c"));
         assertThat(
             ((InvalidMappedRoleField) ((NestedEsField) nestedLeaf(mapping, "p", "q")).children().get("v")).errorMessage(),
-            equalTo("it is a field of nested [p.q] in [a, c] and of nested [p] in [b]")
+            equalTo("Cannot use field [p.q.v]: it is a field of nested [p.q] in [a, c] and of nested [p] in [b]")
         );
     }
 
@@ -619,7 +619,7 @@ public class IndexResolverNestedScopeTests extends ESTestCase {
         NestedEsField q = (NestedEsField) nestedLeaf(mapping, "p", "q");
         assertThat(
             ((InvalidMappedRoleField) q.children().get("v")).errorMessage(),
-            equalTo("it is a field of nested [p.q] in [a] and of nested [p] in [b]")
+            equalTo("Cannot use field [p.q.v]: it is a field of nested [p.q] in [a] and of nested [p] in [b]")
         );
         assertThat(q.children().get("w").getDataType(), equalTo(DataType.KEYWORD));
         assertThat(q.getProperties().get("v").getDataType(), equalTo(DataType.KEYWORD));
@@ -636,7 +636,10 @@ public class IndexResolverNestedScopeTests extends ESTestCase {
         Map<String, EsField> mapping = resolve(true, indices.toArray(FieldCapabilitiesIndexResponse[]::new));
         assertThat(
             ((InvalidMappedRoleField) ((NestedEsField) nestedLeaf(mapping, "p", "q")).children().get("v")).errorMessage(),
-            equalTo("it is a field of nested [p.q] in [c0, c1, c2] and [2] other indices and of nested [p] in [o]")
+            equalTo(
+                "Cannot use field [p.q.v]: it is a field of nested [p.q] in [c0, c1, c2] and [2] other indices "
+                    + "and of nested [p] in [o]"
+            )
         );
     }
 

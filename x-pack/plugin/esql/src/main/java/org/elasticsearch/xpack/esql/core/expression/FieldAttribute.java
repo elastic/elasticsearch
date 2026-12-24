@@ -312,7 +312,7 @@ public sealed class FieldAttribute extends TypedAttribute permits TimeSeriesMeta
             // Convert the role conflict directly to an UnsupportedAttribute with a meaningful message.
             // The original types don't matter. We pass a custom error message, anyway, which will fail the query in the verifier.
             var carrier = new UnsupportedEsField(role.getName(), List.of(), null, role.getProperties());
-            return new UnsupportedAttribute(source, name, carrier, "Cannot use field [" + name + "]: " + role.errorMessage());
+            return new UnsupportedAttribute(source, name, carrier, role.errorMessage());
         }
         return new FieldAttribute(source, parentName, null, name, field, synthetic);
     }

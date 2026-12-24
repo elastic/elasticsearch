@@ -447,11 +447,7 @@ public class Aggregate extends UnaryPlan
         // unwrap filtered expression
         if (e instanceof FilteredExpression fe) {
             e = fe.delegate();
-            // make sure they work on aggregate functions
-            if (e.anyMatch(AggregateFunction.class::isInstance) == false) {
-                Expression filter = fe.filter();
-                failures.add(fail(filter, "WHERE clause allowed only for aggregate functions, none found in [{}]", fe.sourceText()));
-            }
+            checkFilterAppliesToAggregateFunction(fe, failures);
             Expression f = fe.filter();
             // check filter's data type
             checkFilterConditionDataType(f, failures);
@@ -540,6 +536,14 @@ public class Aggregate extends UnaryPlan
             for (Expression child : e.children()) {
                 checkInvalidNamedExpressionUsage(child, groups, groupRefs, failures, level + 1);
             }
+        }
+    }
+
+    static void checkFilterAppliesToAggregateFunction(FilteredExpression filtered, Failures failures) {
+        if (filtered.delegate().anyMatch(AggregateFunction.class::isInstance) == false) {
+            failures.add(
+                fail(filtered.filter(), "WHERE clause allowed only for aggregate functions, none found in [{}]", filtered.sourceText())
+            );
         }
     }
 

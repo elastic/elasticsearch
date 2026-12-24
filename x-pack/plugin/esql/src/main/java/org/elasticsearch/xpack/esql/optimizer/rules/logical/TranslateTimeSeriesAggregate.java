@@ -439,19 +439,25 @@ public final class TranslateTimeSeriesAggregate extends AnalyzerRules.Parameteri
         List<NamedExpression> aggsBeforeUnpack,
         List<Alias> evalsAfterUnpack
     ) {
-        List<Alias> aggregateFunctions = new ArrayList<>();
-        Expression overAggregates = agg.child().transformDown(AggregateFunction.class, af -> {
-            Alias extracted = new Alias(af.source(), internalNames.next(af.functionName()), af, null, true);
-            aggregateFunctions.add(extracted);
-            return extracted.toAttribute();
-        });
-        if (overAggregates.anyMatch(e -> e instanceof Attribute a && unpackedGroupings.containsKey(a.id())) == false) {
+        if (readsOutsideAggregateFunctions(agg.child(), unpackedGroupings.keySet()) == false) {
             aggsBeforeUnpack.add(agg);
             return;
         }
-        aggsBeforeUnpack.addAll(aggregateFunctions);
+        Expression overAggregates = agg.child().transformDown(AggregateFunction.class, af -> {
+            Alias extracted = new Alias(af.source(), internalNames.next(af.functionName()), af, null, true);
+            aggsBeforeUnpack.add(extracted);
+            return extracted.toAttribute();
+        });
         Expression overUnpacked = overAggregates.transformUp(Attribute.class, a -> unpackedGroupings.getOrDefault(a.id(), a));
         evalsAfterUnpack.add(agg.replaceChild(overUnpacked));
+    }
+
+    private static boolean readsOutsideAggregateFunctions(Expression expression, Set<NameId> ids) {
+        return switch (expression) {
+            case AggregateFunction af -> false;
+            case Attribute attribute -> ids.contains(attribute.id());
+            default -> expression.children().stream().anyMatch(child -> readsOutsideAggregateFunctions(child, ids));
+        };
     }
 
     /**

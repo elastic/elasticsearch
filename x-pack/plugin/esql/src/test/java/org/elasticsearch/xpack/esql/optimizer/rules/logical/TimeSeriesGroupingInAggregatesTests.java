@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.optimizer.rules.logical;
 
+import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.Length;
@@ -105,12 +106,54 @@ public class TimeSeriesGroupingInAggregatesTests extends AbstractLogicalPlanOpti
         assertOutput(planStats("m = COUNT(p) BY p = pod"), "m", "p");
     }
 
+    public void testTimeBucketInsideAggregateFunction() {
+        String bucket = randomFrom("TBUCKET(1h)", "BUCKET(@timestamp, 1h)", "DATE_TRUNC(1h, @timestamp)");
+        assertOutput(planStats("m = COUNT(b) BY b = " + bucket), "m", "b");
+    }
+
+    public void testWithoutInsideAggregateFunction() {
+        assertOutput(planStats("m = COUNT(w) BY w = WITHOUT(pod)"), "m", "w");
+        assertOutput(planStats("m = COUNT(_timeseries) BY WITHOUT(pod)"), "m", "_timeseries");
+    }
+
+    public void testWithoutInInlineFilter() {
+        assertOutput(planStats("m = max(network.cost) + LENGTH(w) WHERE w IS NOT NULL BY w = WITHOUT(pod)"), "m", "w");
+    }
+
+    /**
+     * A histogram bucket is a range, which has no default time-series aggregation.
+     */
+    public void testHistogramBucketInsideAggregateFunctionIsRejected() {
+        var error = expectThrows(
+            VerificationException.class,
+            () -> optimizeMetricsQuery(
+                "TS exp_histo_sample | STATS c = COUNT(responseTime, b), m = COUNT(b) BY b = BUCKET(responseTime, 1)"
+            )
+        );
+        assertThat(error.getMessage(), containsString("found value [b] type [double_range]"));
+    }
+
+    /**
+     * There is no aggregate function to push the filter into, so the translation would drop it.
+     */
+    public void testInlineFilterWithoutAggregateFunctionIsRejected() {
+        var error = expectThrows(VerificationException.class, () -> planStats("len = LENGTH(pod) WHERE false BY pod"));
+        assertThat(
+            error.getMessage(),
+            containsString("WHERE clause allowed only for aggregate functions, none found in [len = LENGTH(pod) WHERE false]")
+        );
+    }
+
     public void testGroupingInInlineFilter() {
         assertOutput(planStats("m = max(network.cost) + LENGTH(p) WHERE p == \"ONE\" BY p = TO_UPPER(pod)"), "m", "p");
     }
 
     private LogicalPlan planStats(String stats) {
-        return logicalOptimizer.optimize(metricsAnalyzer().query("TS k8s | STATS " + stats));
+        return optimizeMetricsQuery("TS k8s | STATS " + stats);
+    }
+
+    private LogicalPlan optimizeMetricsQuery(String query) {
+        return logicalOptimizer.optimize(metricsAnalyzer().query(query));
     }
 
     private static void assertOutput(LogicalPlan plan, String... names) {

@@ -5696,6 +5696,32 @@ public class LogicalPlanOptimizerTests extends AbstractLogicalPlanOptimizerTests
         return randomFrom(EsqlBinaryComparison.BinaryComparisonOperation.values()).symbol();
     }
 
+    /** Typed nulls introduced after FoldNull must survive arithmetic simplification until the next pass. */
+    public void testSimplifyComparisonArithmeticWithNullLiteral() {
+        for (String query : List.of(
+            "FROM types | EVAL n = null::integer | WHERE integer * 2 > n",
+            "FROM types | EVAL n = null::integer | WHERE integer * n > 4",
+            "FROM types | EVAL n = null::integer | WHERE float * 2 > n"
+        )) {
+            var local = as(planTypes(query), LocalRelation.class);
+            assertThat(query, local.supplier(), equalTo(LocalSupplier.EMPTY));
+        }
+        doTestSimplifyComparisonArithmetics("integer * 3 > 12", "integer", GT, 4);
+    }
+
+    /** A failed fold must retain its warning even when the filter eliminates all rows. */
+    public void testSimplifyComparisonArithmeticWithFailedFold() {
+        var query = "FROM types | WHERE integer * 2 > 1/0";
+        var local = as(planTypes(query), LocalRelation.class);
+        assertThat(local.supplier(), equalTo(LocalSupplier.EMPTY));
+        var column = query.indexOf("1/0") + 1;
+        assertWarnings(
+            "No limit defined, adding default limit of [1000]",
+            "Line 1:" + column + ": evaluation of [1/0] failed, treating result as null. Only first 20 failures recorded.",
+            "Line 1:" + column + ": java.lang.ArithmeticException: / by zero"
+        );
+    }
+
     public void testSimplifyComparisonArithmeticCommutativeVsNonCommutativeOps() {
         doTestSimplifyComparisonArithmetics("integer + 2 > 3", "integer", GT, 1);
         doTestSimplifyComparisonArithmetics("2 + integer > 3", "integer", GT, 1);

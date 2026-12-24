@@ -16,6 +16,8 @@ import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.compress.CompressedXContent;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.xcontent.XContentHelper;
+import org.elasticsearch.common.xcontent.support.XContentMapValues;
 import org.elasticsearch.core.CheckedFunction;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
@@ -30,6 +32,7 @@ import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.test.index.IndexVersionUtils;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentFactory;
+import org.elasticsearch.xcontent.XContentType;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -45,6 +48,8 @@ import static org.elasticsearch.index.mapper.MapperService.INDEX_MAPPING_IGNORE_
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.hasEntry;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.nullValue;
@@ -54,6 +59,64 @@ public class MapperServiceTests extends MapperServiceTestCase {
     @Override
     protected Collection<? extends Plugin> getPlugins() {
         return List.of(new FeatureProbeFieldMapper.Plugin());
+    }
+
+    public void testTextFieldMapperDocValuesSerialisation() throws IOException {
+        Settings settings = Settings.builder()
+            .put("index.mode", IndexMode.LOGSDB_COLUMNAR.getName())
+            .put("index.mapping.source.mode", "synthetic")
+            .put("index.mapping.doc_values.on_failure", FieldMapper.DocValuesParameter.Values.OnFailure.FAIL.toString())
+            .build();
+        MapperService ms = createMapperService(settings, mapping(b -> {
+            b.startObject("obj").startObject("properties").startObject("field");
+            b.field("type", "text")
+                .field("multi_value", false)
+                .field("nullability", false)
+                .field("on_failure", FieldMapper.DocValuesParameter.Values.OnFailure.IGNORE.toString());
+            b.endObject().endObject().endObject();
+        }));
+        assertSerializedDocValuesParameters(serializedField(ms, "obj.field"));
+
+        ParsedDocument sibling = ms.documentMapper().parse(source("""
+            {
+
+                "@timestamp": "2023-11-14T22:13:17.000Z",
+                "obj":{
+                    "field": "x",
+                    "sibling": "y"
+                }
+            }"""));
+        Map<String, Object> beforeMerge = serializedField(ms, "obj.field");
+        ms.merge(null, sibling.dynamicMappingsUpdate(), MapperService.MergeReason.MAPPING_UPDATE);
+        // the merge re-serializes the whole mapping: it must keep the doc_values parameters of the existing field
+        Map<String, Object> afterMerge = serializedField(ms, "obj.field");
+        assertSerializedDocValuesParameters(afterMerge);
+        assertThat(afterMerge, equalTo(beforeMerge));
+        // proves the merge was applied: obj.sibling is only added by the dynamic update
+        assertThat(serializedField(ms, "obj.sibling"), hasEntry("type", "keyword"));
+    }
+
+    private static void assertSerializedDocValuesParameters(Map<String, Object> field) {
+        assertThat(field, hasEntry("type", "text"));
+        assertThat(field, hasEntry("multi_value", false));
+        assertThat(field, hasEntry("nullability", false));
+        assertThat(field, hasEntry("on_failure", FieldMapper.DocValuesParameter.Values.OnFailure.IGNORE.toString()));
+    }
+
+    /**
+     * Returns the serialized (as persisted in the mapping source) definition of the field with the given full name.
+     */
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> serializedField(MapperService ms, String path) {
+        Map<String, Object> mapping = XContentHelper.convertToMap(
+            XContentType.JSON.xContent(),
+            ms.documentMapper().mappingSource().string(),
+            true
+        );
+        // strict columnar index modes flatten objects, so the dotted path is a single key of "properties", not a nested object path
+        Map<String, Object> properties = (Map<String, Object>) XContentMapValues.extractValue("_doc.properties", mapping);
+        // a field definition is always an object
+        return (Map<String, Object>) properties.get(path);
     }
 
     /**

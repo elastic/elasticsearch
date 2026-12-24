@@ -8,14 +8,18 @@ package org.elasticsearch.xpack.ml.datafeed.extractor.esql;
 
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.index.query.BoolQueryBuilder;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.RangeQueryBuilder;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.transport.NodeDisconnectedException;
 import org.elasticsearch.xpack.core.esql.action.ColumnInfo;
+import org.elasticsearch.xpack.core.esql.action.EsqlClusterInfo;
 import org.elasticsearch.xpack.core.esql.action.EsqlQueryRequestBuilder.EsqlQueryParam;
 import org.elasticsearch.xpack.core.esql.action.EsqlQueryResponse;
 import org.elasticsearch.xpack.core.esql.action.EsqlResponse;
+import org.elasticsearch.xpack.ml.datafeed.delayeddatacheck.BucketEventCounter;
+import org.elasticsearch.xpack.ml.datafeed.delayeddatacheck.DelayedDataCheckSchedule.ReadRange;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -217,6 +221,96 @@ public class EsqlBucketEventCounterTests extends ESTestCase {
         expectThrows(IllegalStateException.class, () -> response.get().response());
     }
 
+    public void testSeveralRangesShouldBeReadInOneQueryWithAnOrFilter() {
+        AtomicReference<QueryBuilder> filter = new AtomicReference<>();
+        AtomicInteger calls = new AtomicInteger();
+        EsqlBucketEventCounter counter = newCounter((query, timeFilter, params) -> {
+            calls.incrementAndGet();
+            filter.set(timeFilter);
+            return responseWithRows(List.of());
+        });
+
+        counter.countBucketEvents(List.of(new ReadRange(START_MS, BUCKET_TWO_MIN_MS), new ReadRange(BUCKET_THREE_MIN_MS, END_MS)));
+
+        assertThat(calls.get(), equalTo(1));
+        assertThat(filter.get(), instanceOf(BoolQueryBuilder.class));
+        BoolQueryBuilder bool = (BoolQueryBuilder) filter.get();
+        assertThat(bool.minimumShouldMatch(), equalTo("1"));
+        assertThat(
+            bool.should(),
+            equalTo(
+                List.of(
+                    EsqlDataExtractorQueryUtils.timeRangeFilter(TIME_FIELD, START_MS, BUCKET_TWO_MIN_MS),
+                    EsqlDataExtractorQueryUtils.timeRangeFilter(TIME_FIELD, BUCKET_THREE_MIN_MS, END_MS)
+                )
+            )
+        );
+    }
+
+    public void testRawCountShouldReadTheDescribedSourcesWithoutTheUserQuery() {
+        AtomicReference<String> probeQuery = new AtomicReference<>();
+        AtomicReference<String> rawQuery = new AtomicReference<>();
+        AtomicReference<QueryBuilder> rawFilter = new AtomicReference<>();
+        EsqlBucketEventCounter counter = new EsqlBucketEventCounter(
+            "test-job",
+            BUCKET_SPAN_MS,
+            TIME_FIELD,
+            COUNT_FIELD,
+            USER_QUERY + " | WHERE level == \"error\"",
+            (query, filter, params) -> {
+                rawQuery.set(query);
+                rawFilter.set(filter);
+                return responseWithRows(List.<List<Object>>of(countsRow(bucketIndex(BUCKET_TWO_MIN_MS), 9L)));
+            },
+            (query, filter, params) -> {
+                probeQuery.set(query);
+                return responseWithRows(
+                    List.of(),
+                    List.of(
+                        new EsqlClusterInfo(EsqlClusterInfo.LOCAL_CLUSTER_ALIAS, "logs-*,metrics", EsqlClusterInfo.Status.SUCCESSFUL),
+                        new EsqlClusterInfo("remote", "logs-*", EsqlClusterInfo.Status.SUCCESSFUL)
+                    )
+                );
+            }
+        );
+
+        BucketEventCounter.BucketEventCounts counts = counter.countRawSourceEvents(START_MS, END_MS);
+
+        assertThat(probeQuery.get(), equalTo(USER_QUERY + " | WHERE level == \"error\"\n| DESCRIBE\n| LIMIT 1"));
+        assertThat(
+            rawQuery.get(),
+            equalTo(
+                "FROM logs-*, metrics, remote:logs-*\n| STATS __ml_count = COUNT(*)\n   BY __ml_bucket = BUCKET(??timeField, "
+                    + BUCKET_SPAN_MS
+                    + " milliseconds)\n| EVAL __ml_bucket = TO_LONG(__ml_bucket) / ?bucketSpan\n| LIMIT 10000"
+            )
+        );
+        assertThat(rawFilter.get(), equalTo(EsqlDataExtractorQueryUtils.timeRangeFilter(TIME_FIELD, START_MS, END_MS)));
+        assertThat(counts, equalTo(new BucketEventCounter.BucketEventCounts(Map.of(BUCKET_TWO_MIN_MS, 9L), true)));
+    }
+
+    public void testRawCountShouldBeUnavailableWhenAClusterReportsNoIndexExpression() {
+        AtomicInteger rawCalls = new AtomicInteger();
+        EsqlBucketEventCounter counter = new EsqlBucketEventCounter(
+            "test-job",
+            BUCKET_SPAN_MS,
+            TIME_FIELD,
+            COUNT_FIELD,
+            USER_QUERY,
+            (query, filter, params) -> {
+                rawCalls.incrementAndGet();
+                return responseWithRows(List.of());
+            },
+            (query, filter, params) -> responseWithRows(
+                List.of(),
+                randomFrom(List.of(), List.of(new EsqlClusterInfo("remote", null, EsqlClusterInfo.Status.SKIPPED)))
+            )
+        );
+
+        assertThat(counter.countRawSourceEvents(START_MS, END_MS), equalTo(null));
+        assertThat(rawCalls.get(), equalTo(0));
+    }
+
     private static String expectedSuffix() {
         return EsqlBucketEventCounter.bucketEventCountQuery("", true);
     }
@@ -240,12 +334,50 @@ public class EsqlBucketEventCounterTests extends ESTestCase {
         return row;
     }
 
-    @SuppressWarnings("unchecked")
+    public void testResponseWithOnlySuccessfulClustersShouldBeComplete() {
+        EsqlBucketEventCounter counter = newCounter(
+            (query, filter, params) -> responseWithRows(
+                List.<List<Object>>of(countsRow(bucketIndex(BUCKET_TWO_MIN_MS), 4L)),
+                List.of(new EsqlClusterInfo(EsqlClusterInfo.LOCAL_CLUSTER_ALIAS, "logs", EsqlClusterInfo.Status.SUCCESSFUL))
+            )
+        );
+
+        assertThat(counter.countBucketEvents(START_MS, END_MS).complete(), is(true));
+    }
+
+    public void testPartialOrSkippedClusterShouldMakeTheReadIncomplete() {
+        EsqlClusterInfo.Status status = randomFrom(
+            EsqlClusterInfo.Status.PARTIAL,
+            EsqlClusterInfo.Status.SKIPPED,
+            EsqlClusterInfo.Status.FAILED
+        );
+        EsqlBucketEventCounter counter = newCounter(
+            (query, filter, params) -> responseWithRows(
+                List.<List<Object>>of(countsRow(bucketIndex(BUCKET_TWO_MIN_MS), 4L)),
+                List.of(
+                    new EsqlClusterInfo(EsqlClusterInfo.LOCAL_CLUSTER_ALIAS, "logs", EsqlClusterInfo.Status.SUCCESSFUL),
+                    new EsqlClusterInfo("remote", "logs", status)
+                )
+            )
+        );
+
+        BucketEventCounter.BucketEventCounts counts = counter.countBucketEvents(START_MS, END_MS);
+
+        assertThat(counts.complete(), is(false));
+        assertThat(counts.counts(), equalTo(Map.of(BUCKET_TWO_MIN_MS, 4L)));
+    }
+
     private static TestEsqlQueryResponse responseWithRows(List<List<Object>> rows) {
+        return responseWithRows(rows, List.of());
+    }
+
+    @SuppressWarnings("unchecked")
+    private static TestEsqlQueryResponse responseWithRows(List<List<Object>> rows, List<EsqlClusterInfo> clusters) {
         List<? extends ColumnInfo> columns = List.of(mockColumn(ML_COUNT_COLUMN), mockColumn(ML_BUCKET_COLUMN));
         EsqlResponse esqlResponse = mock(EsqlResponse.class);
         doReturn(columns).when(esqlResponse).columns();
         when(esqlResponse.rows()).thenReturn((Iterable<Iterable<Object>>) (Iterable<?>) rows);
+        when(esqlResponse.clusters()).thenReturn(clusters);
         return new TestEsqlQueryResponse(esqlResponse);
     }
 

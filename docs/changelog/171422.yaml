@@ -1,0 +1,5 @@
+area: Machine Learning
+issues: []
+pr: 171422
+summary: "ES|QL delayed data check counts the raw source documents first and replays only the buckets whose count changed"
+type: enhancement

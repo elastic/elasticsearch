@@ -1057,6 +1057,52 @@ sv:integer | SUM(sv):long        | _approximation_confidence_interval(SUM(sv)):l
 ;
 
 
+Exact inline stats after where
+required_capability: approximation_v7
+required_capability: approximation_inline_stats_v2
+request_stored: skip
+
+SET approximation={"rows":20000}\;
+FROM many_numbers
+| KEEP sv
+| WHERE sv <= 100
+| INLINE STATS sum = SUM(sv), avg = AVG(sv)
+| SORT sv DESC
+| LIMIT 1
+;
+
+// 5050 for inline stats, plus a few for results
+documents_found: 5050..5100
+approximation_applied: false
+
+sv:integer | sum:long | avg:double | _approximation_confidence_interval(sum):long | _approximation_certified(sum):boolean | _approximation_confidence_interval(avg):double | _approximation_certified(avg):boolean
+100        | 338350   | 67.0       | [338350,338350]                              | true                                  | [67.0,67.0]                                    | true
+;
+
+
+Inline stats and where after
+required_capability: approximation_v7
+required_capability: approximation_inline_stats_v2
+request_stored: skip
+
+SET approximation={"rows":10000}\;
+FROM many_numbers
+| KEEP sv
+| INLINE STATS avg = AVG(sv)
+| WHERE sv <= 100
+| SORT sv DESC
+| LIMIT 1
+;
+
+// 8000..12000 for inline stats, plus a few for results
+documents_found: 8000..12100
+approximation_applied: true
+
+sv:integer | avg:double | _approximation_confidence_interval(avg):double | _approximation_certified(avg):boolean
+100        | 440..490   | [440..490,440..490]                            | {any}
+;
+
+
 Inline stats by
 required_capability: approximation_v7
 required_capability: approximation_inline_stats_v2
@@ -1541,6 +1587,29 @@ approximation_applied: true
 sv:integer | avg:double | _fork:keyword | sum:long | _approximation_confidence_interval(avg):double | _approximation_certified(avg):boolean | _approximation_confidence_interval(sum):long | _approximation_certified(sum):boolean
 700        | 440..490   | fork1         | null     | [440..490,440..490]                            | {any}                                 | null                                         | null
 100        | null       | fork2         | 338350   | null                                           | null                                  | [338350,338350]                              | true
+;
+
+Fork with exact inline stats count distinct and approximate stats in branches
+required_capability: approximation_v7
+required_capability: approximation_fork
+required_capability: approximation_inline_stats_v2
+request_stored: skip
+
+SET approximation={"rows":20000}\;
+FROM many_numbers
+| KEEP sv
+| FORK (WHERE sv <= 100 | INLINE STATS distinct_sv = COUNT_DISTINCT(sv) | SORT sv DESC | LIMIT 1)
+       (STATS total = SUM(sv))
+| SORT _fork
+;
+
+// 5050 for inline stats, 16000..24000 for stats, plus a few for results
+documents_found: 21000..29200
+approximation_applied: true
+
+sv:integer | distinct_sv:long | _fork:keyword | total:long          | _approximation_confidence_interval(total):long | _approximation_certified(total):boolean
+100        | 100              | fork1         | null                | null                                           | null
+null       | null             | fork2         | 90000000..140000000 | [90000000..140000000,90000000..140000000]      | {any}
 ;
 
 Subqueries before stats

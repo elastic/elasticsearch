@@ -13,6 +13,7 @@ import org.apache.lucene.search.ScoreDoc;
 import org.apache.lucene.search.TopDocs;
 import org.apache.lucene.search.TotalHits;
 import org.elasticsearch.TransportVersion;
+import org.elasticsearch.common.breaker.ChildMemoryCircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
@@ -25,6 +26,7 @@ import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.common.lucene.Lucene;
 import org.elasticsearch.common.lucene.search.TopDocsAndMaxScore;
+import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.BigArrays;
@@ -36,6 +38,9 @@ import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.common.util.concurrent.EsThreadPoolExecutor;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.shard.ShardId;
+import org.elasticsearch.indices.breaker.BreakerSettings;
+import org.elasticsearch.indices.breaker.CircuitBreakerMetrics;
+import org.elasticsearch.indices.breaker.HierarchyCircuitBreakerService;
 import org.elasticsearch.search.DocValueFormat;
 import org.elasticsearch.search.SearchHit;
 import org.elasticsearch.search.SearchHits;
@@ -48,6 +53,8 @@ import org.elasticsearch.search.aggregations.AggregationReduceContext;
 import org.elasticsearch.search.aggregations.BucketOrder;
 import org.elasticsearch.search.aggregations.InternalAggregation;
 import org.elasticsearch.search.aggregations.InternalAggregations;
+import org.elasticsearch.search.aggregations.bucket.histogram.HistogramAggregationBuilder;
+import org.elasticsearch.search.aggregations.bucket.histogram.InternalHistogram;
 import org.elasticsearch.search.aggregations.bucket.terms.LongTerms;
 import org.elasticsearch.search.aggregations.bucket.terms.TermsAggregationBuilder;
 import org.elasticsearch.search.aggregations.metrics.InternalTopHits;
@@ -86,10 +93,14 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
 import static java.util.Collections.emptyList;
+import static org.hamcrest.Matchers.both;
+import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.endsWith;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.lessThan;
+import static org.hamcrest.Matchers.not;
 import static org.mockito.Mockito.mock;
 
 public class QueryPhaseResultConsumerTests extends ESTestCase {
@@ -359,6 +370,245 @@ public class QueryPhaseResultConsumerTests extends ESTestCase {
             assertEquals(estimate, circuitBreaker.getUsed());
         }
         assertEquals(0L, circuitBreaker.getUsed());
+    }
+
+    /**
+     * The final reduce of six nested histograms of empty buckets returns about a thousand objects that stand for about 160 billion
+     * buckets, since the empty buckets of one histogram share their sub-aggregations. Sizing every bucket would take minutes, so the
+     * sizing stops at the limit of the breaker, and the search is rejected with the size counted until then.
+     */
+    public void testFinalReduceStopsSizingAResultFarOverTheLimit() throws Exception {
+        long limit = ByteSizeValue.ofMb(between(1, 64)).getBytes();
+        CircuitBreaker circuitBreaker = newRequestBreaker(limit, 1.0);
+        CircuitBreakingException e = expectSixNestedHistogramsRejected(circuitBreaker);
+        assertThat(
+            e.getMessage(),
+            containsString("[request] Data too large, data for [<reduce_aggs>] would be [" + e.getBytesWanted() + "/")
+        );
+        assertThat(e.getMessage(), endsWith(stoppedNote(limit)));
+        // Every object counts for at least 80 bytes, so this bounds the objects that were visited.
+        assertThat(e.getBytesWanted(), both(greaterThan(limit)).and(lessThan(2 * limit)));
+        assertEquals(limit, e.getByteLimit());
+        assertEquals(1L, circuitBreaker.getTrippedCount());
+    }
+
+    /**
+     * Once the sizing stopped at the limit it read, the result is rejected even if the breaker would accept it by now, charged only
+     * what was counted.
+     */
+    public void testFinalReduceRejectsAStoppedSizingAfterTheLimitIsRaised() throws Exception {
+        long limit = ByteSizeValue.ofMb(1).getBytes();
+        long raised = ByteSizeValue.ofMb(64).getBytes();
+        CircuitBreaker circuitBreaker = new ChildMemoryCircuitBreaker(
+            CircuitBreakerMetrics.NOOP,
+            new BreakerSettings(CircuitBreaker.REQUEST, limit, 1.0),
+            logger,
+            newBreakerService(),
+            CircuitBreaker.REQUEST
+        ) {
+            // Raises the limit right after the final reduce read it, like a settings update that arrives while the result is sized.
+            @Override
+            public long getLimit() {
+                long read = super.getLimit();
+                setLimitAndOverhead(raised, 1.0);
+                return read;
+            }
+        };
+        CircuitBreakingException e = expectSixNestedHistogramsRejected(circuitBreaker);
+        assertThat(e.getMessage(), containsString("data for [<reduce_aggs>] would be [" + e.getBytesWanted() + "/"));
+        assertThat(e.getMessage(), endsWith(stoppedNote(limit)));
+        assertThat(e.getBytesWanted(), both(greaterThan(limit)).and(lessThan(2 * limit)));
+        assertEquals(1L, circuitBreaker.getTrippedCount());
+    }
+
+    /**
+     * A breaker that does nothing when it is told to trip still rejects a result whose sizing stopped.
+     */
+    public void testFinalReduceRejectsAStoppedSizingWhenTheBreakerDoesNotThrow() throws Exception {
+        ByteSizeValue limit = ByteSizeValue.ofMb(between(1, 64));
+        // The breaker of the other tests, which trips only on a checked add, with a limit to read.
+        CircuitBreaker circuitBreaker = new LimitedBreaker(CircuitBreaker.REQUEST, limit) {
+            @Override
+            public long getLimit() {
+                return limit.getBytes();
+            }
+
+            @Override
+            public double getOverhead() {
+                return 1.0;
+            }
+        };
+        CircuitBreakingException e = expectSixNestedHistogramsRejected(circuitBreaker);
+        assertThat(
+            e.getMessage(),
+            containsString("[request] Data too large, data for [<reduce_aggs>] would be [" + e.getBytesWanted() + "]")
+        );
+        assertThat(e.getMessage(), endsWith(stoppedNote(limit.getBytes())));
+        assertThat(e.getBytesWanted(), both(greaterThan(limit.getBytes())).and(lessThan(2 * limit.getBytes())));
+        assertEquals(limit.getBytes(), e.getByteLimit());
+    }
+
+    private static String stoppedNote(long limit) {
+        return " (sizing the reduced aggregations stopped at [" + limit + "] bytes, so they take more than reported)";
+    }
+
+    /**
+     * Runs a search with six nested histograms of 100, 200, 1, 400, 100 and 200 keys over a shard without documents, and expects the
+     * final reduce to be rejected, to leave the charge held before it and to release that charge when the consumer is closed.
+     */
+    private CircuitBreakingException expectSixNestedHistogramsRejected(CircuitBreaker circuitBreaker) throws Exception {
+        int[] keys = { 100, 200, 1, 400, 100, 200 };
+        HistogramAggregationBuilder histograms = null;
+        // What a shard without documents sends: histograms without buckets that know which empty buckets to add.
+        InternalAggregations shardAggregations = InternalAggregations.EMPTY;
+        for (int level = keys.length - 1; level >= 0; level--) {
+            HistogramAggregationBuilder histogram = new HistogramAggregationBuilder("l" + level).field("l" + level)
+                .interval(1)
+                .minDocCount(0)
+                .extendedBounds(0, keys[level] - 1);
+            histograms = histograms == null ? histogram : histogram.subAggregation(histograms);
+            shardAggregations = InternalAggregations.from(
+                new InternalHistogram(
+                    "l" + level,
+                    List.of(),
+                    BucketOrder.key(true),
+                    0,
+                    new InternalHistogram.EmptyBucketInfo(1, 0, 0, keys[level] - 1, shardAggregations),
+                    DocValueFormat.RAW,
+                    false,
+                    null
+                )
+            );
+        }
+        SearchRequest searchRequest = new SearchRequest("index");
+        searchRequest.source(new SearchSourceBuilder().aggregation(histograms));
+
+        CircuitBreakingException e;
+        try (QueryPhaseResultConsumer consumer = newReducingConsumer(searchRequest, circuitBreaker, 1)) {
+            QuerySearchResult result = queryResultWithAggs(0, new TotalHits(0, TotalHits.Relation.EQUAL_TO), shardAggregations);
+            consumer.consumeResult(result, () -> {});
+            result.decRef();
+            long serialized = circuitBreaker.getUsed();
+            e = expectThrows(CircuitBreakingException.class, consumer::reduce);
+            assertEquals("nothing must stay charged for the result", serialized + Math.round(0.5d * serialized), circuitBreaker.getUsed());
+        }
+        assertEquals(0L, circuitBreaker.getUsed());
+        return e;
+    }
+
+    /**
+     * The sizing of the reduced aggregations stops only where the breaker is sure to reject them, so a result that it accepts is
+     * charged its whole estimate.
+     */
+    public void testFinalReduceChargesTheWholeEstimateOfAnAcceptedResult() throws Exception {
+        int numShards = randomIntBetween(1, 2);
+        long estimate = sumEstimate(numShards);
+        // A limit that the estimate fills.
+        assertEquals(estimate, chargeAfterReduceOfSums(newRequestBreaker(estimate, 1.0), numShards));
+        // No limit.
+        assertEquals(estimate, chargeAfterReduceOfSums(newRequestBreaker(-1, 1.0), numShards));
+        // Counts half of every charge, so the estimate just fits a limit that it is far over.
+        assertEquals(estimate, chargeAfterReduceOfSums(newRequestBreaker(estimate / 2 + 1, 0.5), numShards));
+    }
+
+    /**
+     * A result that takes less than the charge held before the final reduce shrinks that charge, which is not checked. It is sized as a
+     * whole even if it is over the limit, as it is here once the limit drops to half its estimate.
+     */
+    public void testFinalReduceChargesTheWholeEstimateBelowAHeldChargeOverTheLimit() throws Exception {
+        long estimate = sumEstimate(1);
+        SearchRequest searchRequest = new SearchRequest("index");
+        searchRequest.source(new SearchSourceBuilder().aggregation(new SumAggregationBuilder("test")));
+        int numShards = randomIntBetween(20, 40);
+        CircuitBreaker circuitBreaker = newRequestBreaker(ByteSizeValue.ofMb(64).getBytes(), 1.0);
+        try (
+            QueryPhaseResultConsumer consumer = newReducingConsumer(
+                searchRequest,
+                circuitBreaker,
+                numShards,
+                () -> circuitBreaker.setLimitAndOverhead(estimate / 2, 1.0)
+            )
+        ) {
+            consumeResultsWithAggs(consumer, numShards);
+            assertThat(circuitBreaker.getUsed(), greaterThan(estimate));
+            consumer.reduce();
+            assertEquals(estimate, circuitBreaker.getUsed());
+            assertEquals(0L, circuitBreaker.getTrippedCount());
+        }
+        assertEquals(0L, circuitBreaker.getUsed());
+    }
+
+    /**
+     * A result that is sized as a whole and then rejected fails with the message of the breaker, which reports its size, and nothing
+     * about a sizing that stopped. One byte over the limit takes no aggregation or list of them over it, so the sizing doesn't stop.
+     */
+    public void testFinalReduceRejectionOfAWholeEstimateIsTheBreakers() throws Exception {
+        int numShards = randomIntBetween(1, 2);
+        long estimate = sumEstimate(numShards);
+        assertRejectedWithTheBreakersMessage(newRequestBreaker(estimate - 1, 1.0), numShards, estimate);
+        // Counts every charge twice.
+        assertRejectedWithTheBreakersMessage(newRequestBreaker(2 * estimate - 1, 2.0), numShards, 2 * estimate);
+    }
+
+    private void assertRejectedWithTheBreakersMessage(CircuitBreaker circuitBreaker, int numShards, long wanted) throws Exception {
+        SearchRequest searchRequest = new SearchRequest("index");
+        searchRequest.source(new SearchSourceBuilder().aggregation(new SumAggregationBuilder("test")));
+        try (QueryPhaseResultConsumer consumer = newReducingConsumer(searchRequest, circuitBreaker, numShards)) {
+            consumeResultsWithAggs(consumer, numShards);
+            CircuitBreakingException e = expectThrows(CircuitBreakingException.class, consumer::reduce);
+            assertEquals(wanted, e.getBytesWanted());
+            assertThat(e.getMessage(), containsString("data for [<reduce_aggs>] would be [" + wanted + "/"));
+            assertThat(e.getMessage(), not(containsString("sizing")));
+            assertEquals(1L, circuitBreaker.getTrippedCount());
+        }
+        assertEquals(0L, circuitBreaker.getUsed());
+    }
+
+    /** The estimate of the reduced {@code sum} of {@code numShards} shards. */
+    private long sumEstimate(int numShards) throws Exception {
+        SearchRequest searchRequest = new SearchRequest("index");
+        searchRequest.source(new SearchSourceBuilder().aggregation(new SumAggregationBuilder("test")));
+        try (QueryPhaseResultConsumer consumer = newReducingConsumer(searchRequest, NoopCircuitBreaker.INSTANCE, numShards)) {
+            consumeResultsWithAggs(consumer, numShards);
+            return consumer.reduce().aggregations().estimateHeapBytes();
+        }
+    }
+
+    /** The bytes that {@code circuitBreaker} holds after the final reduce of the {@code sum} of {@code numShards} shards. */
+    private long chargeAfterReduceOfSums(CircuitBreaker circuitBreaker, int numShards) throws Exception {
+        SearchRequest searchRequest = new SearchRequest("index");
+        searchRequest.source(new SearchSourceBuilder().aggregation(new SumAggregationBuilder("test")));
+        long charge;
+        try (QueryPhaseResultConsumer consumer = newReducingConsumer(searchRequest, circuitBreaker, numShards)) {
+            consumeResultsWithAggs(consumer, numShards);
+            consumer.reduce();
+            charge = circuitBreaker.getUsed();
+        }
+        assertEquals(0L, circuitBreaker.getUsed());
+        return charge;
+    }
+
+    /**
+     * The request breaker as a node has it, which has a limit to read, unlike a {@link LimitedBreaker}.
+     */
+    private CircuitBreaker newRequestBreaker(long limit, double overhead) {
+        return new ChildMemoryCircuitBreaker(
+            CircuitBreakerMetrics.NOOP,
+            new BreakerSettings(CircuitBreaker.REQUEST, limit, overhead),
+            logger,
+            newBreakerService(),
+            CircuitBreaker.REQUEST
+        );
+    }
+
+    /** The parent of a request breaker, which never rejects by itself here. */
+    private static HierarchyCircuitBreakerService newBreakerService() {
+        return new HierarchyCircuitBreakerService(
+            CircuitBreakerMetrics.NOOP,
+            Settings.builder().put(HierarchyCircuitBreakerService.USE_REAL_MEMORY_USAGE_SETTING.getKey(), false).build(),
+            List.of(),
+            new ClusterSettings(Settings.EMPTY, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS)
+        );
     }
 
     private QueryPhaseResultConsumer newReducingConsumer(SearchRequest searchRequest, CircuitBreaker circuitBreaker, int numShards) {
@@ -907,13 +1157,21 @@ public class QueryPhaseResultConsumerTests extends ESTestCase {
     }
 
     private static QuerySearchResult queryResultWithAggs(int shardIndex, TotalHits totalHits) {
+        return queryResultWithAggs(
+            shardIndex,
+            totalHits,
+            InternalAggregations.from(List.of(new Sum("test", 1.0D, DocValueFormat.RAW, Map.of())))
+        );
+    }
+
+    private static QuerySearchResult queryResultWithAggs(int shardIndex, TotalHits totalHits, InternalAggregations aggregations) {
         QuerySearchResult result = new QuerySearchResult(
             new ShardSearchContextId("", shardIndex),
             new SearchShardTarget("node", new ShardId("index", "uuid", shardIndex), null),
             null
         );
         result.topDocs(new TopDocsAndMaxScore(new TopDocs(totalHits, new ScoreDoc[0]), Float.NaN), new DocValueFormat[0]);
-        result.aggregations(InternalAggregations.from(List.of(new Sum("test", 1.0D, DocValueFormat.RAW, Map.of()))));
+        result.aggregations(aggregations);
         result.setShardIndex(shardIndex);
         return result;
     }

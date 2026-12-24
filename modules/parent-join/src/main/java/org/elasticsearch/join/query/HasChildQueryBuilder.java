@@ -537,7 +537,8 @@ public class HasChildQueryBuilder extends LeafQueryBuilder<HasChildQueryBuilder>
                 arrayBytes(LongBitSet.bits2words(valueCount), Long.BYTES) + (scores ? blockPointers : 0) + (counts ? blockPointers : 0),
                 breakerLabel
             );
-            long blockBytes = (scores ? arrayBytes(JOIN_BLOCK_SIZE, Float.BYTES) : 0) + (counts
+            // Lucene keeps the scores as doubles
+            long blockBytes = (scores ? arrayBytes(JOIN_BLOCK_SIZE, Double.BYTES) : 0) + (counts
                 ? arrayBytes(JOIN_BLOCK_SIZE, Integer.BYTES)
                 : 0);
             return blockBytes == 0

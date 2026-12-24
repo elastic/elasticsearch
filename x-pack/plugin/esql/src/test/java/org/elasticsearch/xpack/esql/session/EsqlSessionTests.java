@@ -105,6 +105,7 @@ import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equ
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.In;
 import org.elasticsearch.xpack.esql.expression.promql.function.PromqlFunctionRegistry;
 import org.elasticsearch.xpack.esql.index.EsIndex;
+import org.elasticsearch.xpack.esql.index.GrantedNames;
 import org.elasticsearch.xpack.esql.index.IndexProperties;
 import org.elasticsearch.xpack.esql.index.IndexResolution;
 import org.elasticsearch.xpack.esql.index.MappingException;
@@ -1627,6 +1628,7 @@ public class EsqlSessionTests extends ESTestCase {
             false,
             false,
             false,
+            false,
             List.of(path),
             List.of(),
             Set.of()
@@ -1661,6 +1663,25 @@ public class EsqlSessionTests extends ESTestCase {
             capturedFolderRanges.get(),
             capturedPagedReducers.get()
         );
+    }
+
+    /**
+     * A later analysis replaces the names of the patterns it resolved again, and keeps those of the others.
+     */
+    public void testALaterAnalysisKeepsTheGrantedNamesOfOtherPatterns() {
+        GrantedNames before = new GrantedNames(Map.of("", List.of()), false);
+        GrantedNames after = new GrantedNames(Map.of("", List.of()), true);
+        Map<String, GrantedNames> first = EsqlSession.withGrantedNames(
+            Map.of(),
+            List.of(resolvedIndex("again").withGrantedNames(before), resolvedIndex("once").withGrantedNames(before)),
+            List.of()
+        );
+        Map<String, GrantedNames> second = EsqlSession.withGrantedNames(
+            first,
+            List.of(resolvedIndex("again").withGrantedNames(after), IndexResolution.invalid("the filter left no index")),
+            List.of()
+        );
+        assertThat(second, equalTo(Map.of("again", after, "once", before)));
     }
 
     private static IndexResolution resolvedIndex(String indexName) {

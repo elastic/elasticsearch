@@ -12,9 +12,13 @@ import org.elasticsearch.action.ActionRequestBuilder;
 import org.elasticsearch.action.search.SearchRequest;
 import org.elasticsearch.action.search.SearchResponse;
 import org.elasticsearch.client.internal.Client;
+import org.elasticsearch.search.aggregations.InternalAggregation;
 import org.elasticsearch.search.aggregations.InternalAggregations;
 import org.elasticsearch.search.aggregations.bucket.composite.CompositeAggregation;
 import org.elasticsearch.search.aggregations.bucket.composite.CompositeAggregationBuilder;
+import org.elasticsearch.search.aggregations.bucket.histogram.DateHistogramAggregationBuilder;
+import org.elasticsearch.search.aggregations.bucket.histogram.DateHistogramInterval;
+import org.elasticsearch.search.aggregations.bucket.histogram.Histogram;
 import org.elasticsearch.search.builder.SearchSourceBuilder;
 import org.elasticsearch.xpack.core.ml.datafeed.DatafeedConfigUtils;
 import org.elasticsearch.xpack.core.ml.datafeed.SearchInterval;
@@ -30,6 +34,7 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
@@ -50,6 +55,8 @@ import static org.elasticsearch.core.Strings.format;
 class CompositeAggregationDataExtractor implements DataExtractor {
 
     private static final Logger LOGGER = LogManager.getLogger(CompositeAggregationDataExtractor.class);
+    /** The name of the sibling date_histogram that counts the documents in scope on the first page of a chunk. */
+    static final String SCOPE_COUNT_AGG_NAME = "_ml_scope_doc_count";
 
     private volatile Map<String, Object> afterKey = null;
     private final CompositeAggregationBuilder compositeAggregationBuilder;
@@ -65,6 +72,8 @@ class CompositeAggregationDataExtractor implements DataExtractor {
     private List<LinkedClusterState> lastLinkedClusterStates = List.of();
     private boolean fullPagePending;
     private final int compositePageSize;
+    private Map<Long, DocCounts> scopeDocCounts = Map.of();
+    private Map<Long, DocCounts> pageDocCounts = Map.of();
 
     CompositeAggregationDataExtractor(
         CompositeAggregationBuilder compositeAggregationBuilder,
@@ -127,7 +136,8 @@ class CompositeAggregationDataExtractor implements DataExtractor {
             afterKey = null;
             return new DataResult(searchInterval, Optional.empty(), lastLinkedClusterStates);
         }
-        return new DataResult(searchInterval, Optional.of(processAggs(aggs)), lastLinkedClusterStates);
+        InputStream data = processAggs(aggs);
+        return new DataResult(searchInterval, Optional.of(data), lastLinkedClusterStates, pageDocCounts);
     }
 
     private InternalAggregations search() {
@@ -157,8 +167,16 @@ class CompositeAggregationDataExtractor implements DataExtractor {
         if (context.queryContext.runtimeMappings.isEmpty() == false) {
             searchSourceBuilder.runtimeMappings(context.queryContext.runtimeMappings);
         }
+        scopeDocCounts = Map.of();
         if (afterKey != null) {
             compositeAggregationBuilder.aggregateAfter(afterKey);
+        } else {
+            // The composite pages hold only the documents with every source field. This count of the documents in scope is needed once.
+            searchSourceBuilder.aggregation(
+                new DateHistogramAggregationBuilder(SCOPE_COUNT_AGG_NAME).field(context.queryContext.timeField)
+                    .fixedInterval(new DateHistogramInterval(interval + "ms"))
+                    .minDocCount(1)
+            );
         }
         searchSourceBuilder.aggregation(compositeAggregationBuilder);
         ActionRequestBuilder<SearchRequest, SearchResponse> searchRequest = requestBuilder.build(
@@ -197,7 +215,17 @@ class CompositeAggregationDataExtractor implements DataExtractor {
             if (compositeAgg == null || compositeAgg.getBuckets().isEmpty()) {
                 return null;
             }
-            return aggregations;
+            if (aggregations.get(SCOPE_COUNT_AGG_NAME) instanceof Histogram scope) {
+                scopeDocCounts = new HashMap<>();
+                for (Histogram.Bucket bucket : scope.getBuckets()) {
+                    scopeDocCounts.put(
+                        AggregationToJsonProcessor.toHistogramKeyToEpoch(bucket.getKey()),
+                        DocCounts.scopeOnly(bucket.getDocCount())
+                    );
+                }
+            }
+            // The processor must see the composite aggregation alone.
+            return InternalAggregations.from(List.of((InternalAggregation) compositeAgg));
         } finally {
             searchResponse.decRef();
         }
@@ -219,6 +247,8 @@ class CompositeAggregationDataExtractor implements DataExtractor {
             )
         );
         aggregationToJsonProcessor.process(aggs);
+        pageDocCounts = new HashMap<>(scopeDocCounts);
+        aggregationToJsonProcessor.getDocCounts().forEach((time, counts) -> pageDocCounts.merge(time, counts, DocCounts::plus));
         CompositeAggregation compositeAgg = aggs.get(compositeAggregationBuilder.getName());
         int bucketCount = compositeAgg.getBuckets().size();
         if (fullPagePending) {

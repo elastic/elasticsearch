@@ -31,8 +31,12 @@ public class ASCIIFoldingTokenFilterFactory extends AbstractTokenFilterFactory i
     private final Object sharingKey;
 
     public ASCIIFoldingTokenFilterFactory(IndexSettings indexSettings, Environment environment, String name, Settings settings) {
+        this(name, settings.getAsBoolean(PRESERVE_ORIGINAL.getPreferredName(), DEFAULT_PRESERVE_ORIGINAL));
+    }
+
+    private ASCIIFoldingTokenFilterFactory(String name, boolean preserveOriginal) {
         super(name);
-        preserveOriginal = settings.getAsBoolean(PRESERVE_ORIGINAL.getPreferredName(), DEFAULT_PRESERVE_ORIGINAL);
+        this.preserveOriginal = preserveOriginal;
         this.sharingKey = new Key(preserveOriginal);
     }
 
@@ -46,18 +50,8 @@ public class ASCIIFoldingTokenFilterFactory extends AbstractTokenFilterFactory i
         if (preserveOriginal == false) {
             return this;
         } else {
-            // See https://issues.apache.org/jira/browse/LUCENE-7536 for the reasoning
-            return new TokenFilterFactory() {
-                @Override
-                public String name() {
-                    return ASCIIFoldingTokenFilterFactory.this.name();
-                }
-
-                @Override
-                public TokenStream create(TokenStream tokenStream) {
-                    return new ASCIIFoldingFilter(tokenStream, false);
-                }
-            };
+            // Synonym parsing must not emit the original too. See https://issues.apache.org/jira/browse/LUCENE-7536.
+            return new ASCIIFoldingTokenFilterFactory(name(), false);
         }
     }
 

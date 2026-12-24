@@ -42,10 +42,13 @@ import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.tasks.TaskManager;
 import org.elasticsearch.threadpool.ThreadPool;
+import org.elasticsearch.transport.RemoteClusterAware;
+import org.elasticsearch.xpack.esql.index.GrantedNames;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Fetch;
 import org.elasticsearch.xpack.esql.plan.logical.Fork;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.MayNeedSnapshot;
 import org.elasticsearch.xpack.esql.plan.logical.join.SubPlanJoin;
 import org.elasticsearch.xpack.esql.planner.PlannerUtils;
 import org.elasticsearch.xpack.esql.session.Configuration;
@@ -135,6 +138,16 @@ public final class QuerySnapshots {
     }
 
     /**
+     * Whether the plan of {@code query}, parsed but not analyzed, can turn out to {@link #needed need} a snapshot. Its indices are
+     * resolved before that is known, and only a query that may need a snapshot pays for the names it opens on, see
+     * {@link GrantedNames}. So this must hold for every query whose plan needs one. It also holds for some whose plan doesn't, like
+     * a {@code FORK} that doesn't fetch.
+     */
+    public static boolean mayBeNeeded(LogicalPlan query) {
+        return EsqlFlags.QUERY_SNAPSHOT_FEATURE_FLAG.isEnabled() && query.anyMatch(p -> p instanceof MayNeedSnapshot);
+    }
+
+    /**
      * Whether {@code plan} can read its indices through a snapshot: the build has {@link EsqlFlags#QUERY_SNAPSHOT_FEATURE_FLAG},
      * every node of the query can read one, and the plan reads an index.
      */
@@ -151,6 +164,9 @@ public final class QuerySnapshots {
     /**
      * The point in time of the snapshot of {@code plan}, on the indices its relations resolved to. See
      * {@link PlannerUtils#snapshotFilter} for the shards it holds.
+     *
+     * @param grantedNames the names under which the query may read the indices of each pattern. The point in time opens on
+     *                     them where the user can't name an index itself, for example one behind an alias.
      */
     public static OpenPointInTimeRequest openRequest(
         LogicalPlan plan,
@@ -158,11 +174,19 @@ public final class QuerySnapshots {
         Configuration configuration,
         TransportVersion minimumVersion,
         @Nullable QueryBuilder requestFilter,
-        TimeValue keepAlive
+        TimeValue keepAlive,
+        Map<String, GrantedNames> grantedNames
     ) {
         List<EsRelation> relations = PlannerUtils.snapshotRelations(plan);
         Set<String> indices = new TreeSet<>();
-        relations.forEach(relation -> indices.addAll(PlannerUtils.qualifiedIndices(relation)));
+        for (EsRelation relation : relations) {
+            GrantedNames names = grantedNames.getOrDefault(relation.indexPattern(), GrantedNames.UNKNOWN);
+            relation.concreteIndices().forEach((cluster, concrete) -> {
+                for (String name : names.namesOf(cluster, concrete)) {
+                    indices.add(RemoteClusterAware.buildRemoteIndexName(cluster.isEmpty() ? null : cluster, name));
+                }
+            });
+        }
         QueryBuilder filter = PlannerUtils.snapshotFilter(flags, configuration, minimumVersion, plan, requestFilter);
         OpenPointInTimeRequest request = openRequest(
             indices.toArray(String[]::new),

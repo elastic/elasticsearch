@@ -8,11 +8,13 @@
 package org.elasticsearch.xpack.esql.optimizer.rules.logical.fetch;
 
 import org.elasticsearch.TransportVersion;
+import org.elasticsearch.common.Strings;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.mapper.IdFieldMapper;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
+import org.elasticsearch.transport.RemoteClusterAware;
 import org.elasticsearch.xpack.esql.approximation.ApproximationPlan;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
@@ -45,10 +47,12 @@ import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.Fork;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.MayNeedSnapshot;
 import org.elasticsearch.xpack.esql.plan.logical.PipelineBreaker;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.TopN;
 import org.elasticsearch.xpack.esql.plan.logical.UnaryPlan;
+import org.elasticsearch.xpack.esql.plan.logical.UnresolvedRelation;
 import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
 import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.elasticsearch.xpack.esql.plugin.EsqlFlags.FetchPhaseMode;
@@ -195,6 +199,23 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
             return pragma ? FetchPhaseMode.ALWAYS : FetchPhaseMode.DISABLED;
         }
         return clusterMode;
+    }
+
+    /**
+     * Whether the rule may plan a fetch from a remote cluster for {@code query}, parsed but not analyzed. Such a fetch reads the
+     * query's snapshot, also in a query that runs once. So the query needs the names its snapshot opens on, like one with a
+     * {@link MayNeedSnapshot} command. {@link FetchPhaseMode#AUTO} never plans it, see {@link #paysOff}.
+     *
+     * @param clusterMode see {@link #mode}
+     * @param pragma      see {@link #mode}
+     */
+    public static boolean mayFetchFromARemoteCluster(LogicalPlan query, FetchPhaseMode clusterMode, @Nullable Boolean pragma) {
+        return mode(clusterMode, pragma) == FetchPhaseMode.ALWAYS
+            && query.anyMatch(
+                command -> command instanceof UnresolvedRelation relation
+                    && Arrays.stream(Strings.splitStringByCommaToArray(relation.indexPattern().indexPattern()))
+                        .anyMatch(RemoteClusterAware::isRemoteIndexName)
+            );
     }
 
     private static LogicalPlan declined(LogicalPlan plan, String reason) {

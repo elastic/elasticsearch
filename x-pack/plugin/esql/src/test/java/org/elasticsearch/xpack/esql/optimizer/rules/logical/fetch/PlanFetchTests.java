@@ -90,6 +90,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.elasticsearch.compute.operator.topn.TopNOperator.InputOrdering.SORTED;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_PARSER;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
@@ -1312,6 +1313,18 @@ public class PlanFetchTests extends ESTestCase {
         assertThat(applyTo(remote, ALWAYS, PlanFetch.REMOTE_MINIMUM).collect(Fetch.class), hasSize(1));
         LogicalPlan local = topNPlan(returned, Map.of("", List.of("idx")));
         assertThat(applyTo(local, ALWAYS, tooOld).collect(Fetch.class), hasSize(1));
+    }
+
+    /** Only a query that can fetch from a remote cluster pays for the names its snapshot opens on. */
+    public void testOnlyThePragmaMayFetchFromARemoteCluster() {
+        for (String from : List.of("remote:idx", "idx,remote:idx", "*:idx", "(FROM idx), (FROM remote:idx)")) {
+            LogicalPlan query = TEST_PARSER.parseQuery("FROM " + from + " | SORT a | LIMIT 10");
+            assertTrue(from, PlanFetch.mayFetchFromARemoteCluster(query, randomFrom(FetchPhaseMode.values()), true));
+            assertFalse(from, PlanFetch.mayFetchFromARemoteCluster(query, randomFrom(FetchPhaseMode.values()), false));
+            assertFalse(from, PlanFetch.mayFetchFromARemoteCluster(query, FetchPhaseMode.AUTO, null));
+        }
+        LogicalPlan local = TEST_PARSER.parseQuery("FROM idx | SORT a | LIMIT 10");
+        assertFalse(PlanFetch.mayFetchFromARemoteCluster(local, FetchPhaseMode.ALWAYS, true));
     }
 
     /** With {@code AUTO}, a query across clusters stays eager, also one that loads {@code _source}. */

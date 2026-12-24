@@ -1,0 +1,27 @@
+# Version catalog for third-party dependencies of the Elasticsearch build (accessed as `libs` in build scripts).
+#
+# Dependencies are migrated into this catalog one family at a time, so that Renovate can keep them current.
+# Versions of Elasticsearch, Lucene and the bundled JDK stay in build-tools-internal/version.properties.
+# Build logic dependencies live in build.versions.toml.
+#
+# Once a family is listed here, its coordinates must not be declared with a literal version in any
+# .gradle file (enforced by the validateVersionCatalogUsage task, part of checkBuildLogic).
+
+[versions]
+netty = "4.1.138.Final"
+
+[libraries]
+netty-buffer = { module = "io.netty:netty-buffer", version.ref = "netty" }
+netty-codec = { module = "io.netty:netty-codec", version.ref = "netty" }
+netty-codec-dns = { module = "io.netty:netty-codec-dns", version.ref = "netty" }
+netty-codec-http = { module = "io.netty:netty-codec-http", version.ref = "netty" }
+netty-codec-http2 = { module = "io.netty:netty-codec-http2", version.ref = "netty" }
+netty-codec-socks = { module = "io.netty:netty-codec-socks", version.ref = "netty" }
+netty-common = { module = "io.netty:netty-common", version.ref = "netty" }
+netty-handler = { module = "io.netty:netty-handler", version.ref = "netty" }
+netty-handler-proxy = { module = "io.netty:netty-handler-proxy", version.ref = "netty" }
+netty-resolver = { module = "io.netty:netty-resolver", version.ref = "netty" }
+netty-resolver-dns = { module = "io.netty:netty-resolver-dns", version.ref = "netty" }
+netty-transport = { module = "io.netty:netty-transport", version.ref = "netty" }
+netty-transport-classes-epoll = { module = "io.netty:netty-transport-classes-epoll", version.ref = "netty" }
+netty-transport-native-unix-common = { module = "io.netty:netty-transport-native-unix-common", version.ref = "netty" }

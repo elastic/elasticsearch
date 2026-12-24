@@ -65,6 +65,7 @@ import org.elasticsearch.common.logging.activity.ActivityLogWriterProvider;
 import org.elasticsearch.common.logging.activity.QueryCaptureContext;
 import org.elasticsearch.common.logging.activity.QueryInterceptor;
 import org.elasticsearch.common.logging.activity.QueryLogger;
+import org.elasticsearch.common.logging.activity.QueryMetrics;
 import org.elasticsearch.common.logging.activity.QuerySinkRegistry;
 import org.elasticsearch.common.regex.Regex;
 import org.elasticsearch.common.settings.Setting;
@@ -224,6 +225,7 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
         NamedWriteableRegistry namedWriteableRegistry,
         ExecutorSelector executorSelector,
         SearchResponseMetrics searchResponseMetrics,
+        QueryMetrics queryMetrics,
         Client client,
         UsageService usageService,
         QuerySinkRegistry querySinkRegistry,
@@ -284,7 +286,7 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
             systemNamePredicate
         );
         this.queryInterceptor = querySinkRegistry.createInterceptor(
-            List.of(queryLogger, new SearchMetricsSink(searchResponseMetrics, systemNamePredicate))
+            List.of(queryLogger, new SearchMetricsSink(searchResponseMetrics, queryMetrics, systemNamePredicate))
         );
     }
 

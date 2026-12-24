@@ -137,6 +137,8 @@ public class MetricValidator {
         // Shared with the search metrics, so that one filter covers Query DSL and ES|QL queries.
         static final Set<String> ESQL_QUERY_ATTRIBUTES = Set.of("time_range_filter_from");
 
+        static final Set<String> QUERY_ATTRIBUTES = Set.of("time_range_filter_from");
+
         static final Set<String> ESQL_RESOLVED_SETTINGS_ATTRIBUTES = Set.of("feature_name", "setting_value", "success");
 
         static final Set<String> DOWNSAMPLE_ATTRIBUTES = Set.of("status");
@@ -223,6 +225,8 @@ public class MetricValidator {
             Map.entry("es.ml.trained_models.adaptive_allocations.actual_number_of_allocations.current", ML_ATTRIBUTES),
             Map.entry("es.ml.trained_models.adaptive_allocations.needed_number_of_allocations.current", ML_ATTRIBUTES),
             Map.entry("es.projects.linked.connections.error.total", LINKED_PROJECT_ATTRIBUTES),
+            Map.entry("es.query.duration.histogram", QUERY_ATTRIBUTES),
+            Map.entry("es.query.total", QUERY_ATTRIBUTES),
             Map.entry("es.recovery.translog.files.size", TRANSLOG_ATTRIBUTES),
             Map.entry("es.recovery.translog.files.total", TRANSLOG_ATTRIBUTES),
             Map.entry("es.recovery.translog.operations.total", TRANSLOG_ATTRIBUTES),

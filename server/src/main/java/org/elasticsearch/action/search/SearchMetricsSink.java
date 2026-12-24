@@ -11,7 +11,9 @@ package org.elasticsearch.action.search;
 
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ShardOperationFailedException;
+import org.elasticsearch.common.logging.activity.QueryMetrics;
 import org.elasticsearch.common.logging.activity.QuerySink;
+import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.rest.action.search.SearchResponseMetrics;
@@ -28,11 +30,13 @@ final class SearchMetricsSink extends QuerySink<SearchCaptureContext> {
     private static final Logger logger = LogManager.getLogger(SearchMetricsSink.class);
 
     private final SearchResponseMetrics metrics;
+    private final QueryMetrics queryMetrics;
     private final Predicate<String> systemChecker;
 
-    SearchMetricsSink(SearchResponseMetrics metrics, Predicate<String> systemChecker) {
+    SearchMetricsSink(SearchResponseMetrics metrics, QueryMetrics queryMetrics, Predicate<String> systemChecker) {
         super(() -> "search_metrics");
         this.metrics = metrics;
+        this.queryMetrics = queryMetrics;
         this.systemChecker = systemChecker;
     }
 
@@ -62,6 +66,14 @@ final class SearchMetricsSink extends QuerySink<SearchCaptureContext> {
             metrics.incrementResponseCount(status(response), attributes);
         }
         metrics.recordDirectoryMetrics(context.directoryMetrics(), attributes);
+        queryMetrics.record(context, attributes, outcome(context, response), TimeValue.timeValueNanos(context.getTookInNanos()));
+    }
+
+    private static QueryMetrics.Outcome outcome(SearchCaptureContext context, SearchResponse response) {
+        if (context.isCancelled()) {
+            return QueryMetrics.Outcome.CANCELLED;
+        }
+        return response == null ? QueryMetrics.Outcome.FAILED : QueryMetrics.Outcome.SUCCESS;
     }
 
     private static ResponseCountTotalStatus status(SearchResponse response) {

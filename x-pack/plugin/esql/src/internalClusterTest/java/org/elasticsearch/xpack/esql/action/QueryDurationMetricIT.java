@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.action;
 
 import org.elasticsearch.action.support.WriteRequest;
 import org.elasticsearch.cluster.metadata.View;
+import org.elasticsearch.common.logging.activity.QueryMetrics;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.CollectionUtils;
 import org.elasticsearch.common.util.Maps;
@@ -27,6 +28,7 @@ import org.elasticsearch.xpack.esql.view.PutViewAction;
 import org.junit.Before;
 
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Function;
@@ -186,6 +188,17 @@ public class QueryDurationMetricIT extends AbstractEsqlIntegTestCase {
         List<Measurement> counts = measurements(p -> p.getLongCounterMeasurement(PlanTelemetryManager.QUERY_TOTAL));
         assertThat(counts, hasSize(1));
         assertThat(counts.getFirst().attributes(), equalTo(Maps.copyMapWithAddedEntry(attributes, OUTCOME, outcome)));
+
+        // The same query is also counted with the queries of every language.
+        List<Measurement> all = measurements(p -> p.getLongCounterMeasurement(QueryMetrics.QUERY_TOTAL));
+        assertThat(all, hasSize(1));
+        Map<String, Object> allAttributes = new HashMap<>(
+            Map.of(QueryMetrics.LANGUAGE_ATTRIBUTE, "esql", QueryMetrics.OUTCOME_ATTRIBUTE, outcome)
+        );
+        if (timeRangeFilterFrom != null) {
+            allAttributes.put(QueryMetrics.TIME_RANGE_ATTRIBUTE, timeRangeFilterFrom);
+        }
+        assertThat(all.getFirst().attributes(), equalTo(allAttributes));
 
         List<Measurement> durations = measurements(p -> p.getLongHistogramMeasurement(PlanTelemetryManager.QUERY_DURATION_HISTOGRAM));
         if (outcome.equals("success")) {

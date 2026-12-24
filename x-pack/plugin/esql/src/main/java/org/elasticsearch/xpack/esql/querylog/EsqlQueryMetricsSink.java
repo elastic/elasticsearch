@@ -7,11 +7,14 @@
 
 package org.elasticsearch.xpack.esql.querylog;
 
+import org.elasticsearch.common.logging.activity.QueryMetrics;
 import org.elasticsearch.common.logging.activity.QuerySink;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.xpack.core.esql.QueryMetricsListener;
 import org.elasticsearch.xpack.esql.execution.PlanExecutor;
 import org.elasticsearch.xpack.esql.telemetry.PlanTelemetryManager;
 
+import java.util.Map;
 import java.util.function.Predicate;
 
 /**
@@ -20,11 +23,13 @@ import java.util.function.Predicate;
  */
 public final class EsqlQueryMetricsSink extends QuerySink<EsqlCaptureContext> {
     private final PlanTelemetryManager planTelemetryManager;
+    private final QueryMetrics queryMetrics;
     private final Predicate<String> systemChecker;
 
-    public EsqlQueryMetricsSink(PlanTelemetryManager planTelemetryManager, Predicate<String> systemChecker) {
+    public EsqlQueryMetricsSink(PlanTelemetryManager planTelemetryManager, QueryMetrics queryMetrics, Predicate<String> systemChecker) {
         super(() -> "esql_query_metrics");
         this.planTelemetryManager = planTelemetryManager;
+        this.queryMetrics = queryMetrics;
         this.systemChecker = systemChecker;
     }
 
@@ -38,10 +43,21 @@ public final class EsqlQueryMetricsSink extends QuerySink<EsqlCaptureContext> {
         if (context.isSystemSearch(systemChecker)) {
             return;
         }
-        planTelemetryManager.recordQuery(
-            PlanTelemetryManager.queryAttributes(context.sourceCommand(), context.getRequestedTimeRange().orElse(null)),
-            PlanExecutor.outcomeOf(context.getError()),
-            TimeValue.timeValueNanos(context.getTookInNanos())
+        Map<String, Object> attributes = PlanTelemetryManager.queryAttributes(
+            context.sourceCommand(),
+            context.getRequestedTimeRange().orElse(null)
         );
+        QueryMetricsListener.Outcome outcome = PlanExecutor.outcomeOf(context.getError());
+        TimeValue took = TimeValue.timeValueNanos(context.getTookInNanos());
+        planTelemetryManager.recordQuery(attributes, outcome, took);
+        queryMetrics.record(context, attributes, queryOutcome(outcome), took);
+    }
+
+    private static QueryMetrics.Outcome queryOutcome(QueryMetricsListener.Outcome outcome) {
+        return switch (outcome) {
+            case SUCCESS -> QueryMetrics.Outcome.SUCCESS;
+            case FAILED -> QueryMetrics.Outcome.FAILED;
+            case CANCELLED -> QueryMetrics.Outcome.CANCELLED;
+        };
     }
 }

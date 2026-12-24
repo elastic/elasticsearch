@@ -31,6 +31,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 
+import static org.elasticsearch.sourcebatch.SliceTestUtils.slice;
+
 /** Checks typed arrays and older batches with inline boolean values against row indexing. */
 public class BooleanFieldMapperColumnarArrayKindTests extends MapperServiceTestCase {
 
@@ -81,7 +83,7 @@ public class BooleanFieldMapperColumnarArrayKindTests extends MapperServiceTestC
             for (String json : sources) {
                 encoder.addDocument(new BytesArray(json), XContentType.JSON, 0);
             }
-            try (EscfBatch batch = encoder.buildPartition(0); EscfBatch slice = (EscfBatch) batch.slice(1, batch.docCount())) {
+            try (EscfBatch batch = encoder.buildPartition(0); EscfBatch slice = (EscfBatch) slice(batch, 1, batch.docCount())) {
                 final EscfColumn column = slice.column(0);
                 assertEquals(expectedKind == EscfColumnKind.UNION ? EscfColumnKind.UNION : EscfColumnKind.ARRAY, column.kind());
                 assertEquals(expectedKind, column.leafValueKind());

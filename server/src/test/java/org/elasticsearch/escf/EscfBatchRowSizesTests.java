@@ -14,6 +14,7 @@ import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.sourcebatch.ArrayReader;
 import org.elasticsearch.sourcebatch.SourceBatch;
 import org.elasticsearch.sourcebatch.SourceRow;
+import org.elasticsearch.sourcebatch.SourceRowCursor;
 import org.elasticsearch.sourcebatch.SourceValueType;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.transport.BytesRefRecycler;
@@ -30,6 +31,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.function.Supplier;
 
+import static org.elasticsearch.sourcebatch.SliceTestUtils.slice;
 import static org.hamcrest.Matchers.equalTo;
 
 /**
@@ -43,8 +45,7 @@ public class EscfBatchRowSizesTests extends ESTestCase {
     private static final String[] STRINGS = { "", "plain", "héllo wörld", "✓ 日本語 🚀", "a somewhat longer ascii string value" };
 
     /** The sizing formula of the former {@code EscfRow#sizeInBytes()}, applied through the unchanged {@link SourceRow} getters. */
-    private static int oracleRowSize(EscfBatch batch, int doc) {
-        final SourceRow row = batch.row(doc);
+    private static int oracleRowSize(EscfBatch batch, SourceRow row) {
         int size = 0;
         for (int col = 0; col < batch.columnCount(); col++) {
             size += oracleCellSize(batch, row, col);
@@ -115,9 +116,9 @@ public class EscfBatchRowSizesTests extends ESTestCase {
 
     private static void assertKnownSize(String json, int expected) throws IOException {
         try (EscfBatch batch = EscfEncoder.encode(List.of(new BytesArray(json)), XContentType.JSON)) {
-            assertThat(json, oracleRowSize(batch, 0), equalTo(expected));
+            assertThat(json, oracleRowSize(batch, batch.rowCursor().advanceTo(0)), equalTo(expected));
             assertThat(json, batch.rowSizesInBytes(), equalTo(new int[] { expected }));
-            assertThat(json, batch.row(0).sizeInBytes(), equalTo(expected));
+            assertThat(json, batch.rowCursor().advanceTo(0).sizeInBytes(), equalTo(expected));
         }
     }
 
@@ -160,7 +161,7 @@ public class EscfBatchRowSizesTests extends ESTestCase {
                 for (int s = 0; s < 5; s++) {
                     final int from = randomIntBetween(0, docCount);
                     final int to = randomIntBetween(from, docCount);
-                    final SourceBatch slice = batch.slice(from, to);
+                    final SourceBatch slice = slice(batch, from, to);
                     assertSizesMatchOracle((EscfBatch) slice, sources.subList(from, to));
                     assertThat(
                         "slice [" + from + ", " + to + ")",
@@ -217,16 +218,17 @@ public class EscfBatchRowSizesTests extends ESTestCase {
             assertSizesMatchOracle(batch, sources);
             final int from = randomIntBetween(0, docCount / 2);
             final int to = randomIntBetween(from, docCount);
-            assertSizesMatchOracle((EscfBatch) batch.slice(from, to), sources.subList(from, to));
+            assertSizesMatchOracle((EscfBatch) slice(batch, from, to), sources.subList(from, to));
         }
     }
 
     private static void assertSizesMatchOracle(EscfBatch batch, List<BytesReference> sources) {
         final int[] sizes = batch.rowSizesInBytes();
         assertThat(sizes.length, equalTo(batch.docCount()));
+        final SourceRowCursor rows = batch.rowCursor();
         for (int d = 0; d < batch.docCount(); d++) {
             final String json = sources.get(d).utf8ToString();
-            final SourceRow row = batch.row(d);
+            final SourceRow row = rows.advanceTo(d);
             for (int col = 0; col < batch.columnCount(); col++) {
                 final EscfColumn column = batch.column(col);
                 assertThat(
@@ -235,7 +237,7 @@ public class EscfBatchRowSizesTests extends ESTestCase {
                     equalTo(oracleCellSize(batch, row, col))
                 );
             }
-            final int expected = oracleRowSize(batch, d);
+            final int expected = oracleRowSize(batch, row);
             assertThat(json, sizes[d], equalTo(expected));
             assertThat(json, row.sizeInBytes(), equalTo(expected));
         }

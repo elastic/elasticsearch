@@ -40,6 +40,7 @@ import java.util.Set;
 import java.util.stream.IntStream;
 
 import static org.elasticsearch.cluster.metadata.IndexMetadata.SETTING_INDEX_VERSION_CREATED;
+import static org.elasticsearch.sourcebatch.SliceTestUtils.slice;
 import static org.hamcrest.Matchers.equalTo;
 
 public class ColumnarTsidCalculatorTests extends ESTestCase {
@@ -166,7 +167,7 @@ public class ColumnarTsidCalculatorTests extends ESTestCase {
                     assertEquals(strategy.buildTsid(XContentType.JSON, sources.get(i)), actual[i]);
                 }
                 // The slice starts with a missing field and an empty array before the next run of bits.
-                try (EscfBatch slice = (EscfBatch) batch.slice(1, batch.docCount())) {
+                try (EscfBatch slice = (EscfBatch) slice(batch, 1, batch.docCount())) {
                     BytesRef[] sliced = ColumnarTsidCalculator.computeTsids(slice, strategy::matchesField, strategy.tsidLayout);
                     assertArrayEquals(Arrays.copyOfRange(actual, 1, actual.length), sliced);
                 }

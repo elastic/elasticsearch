@@ -20,7 +20,9 @@ import org.apache.lucene.util.RamUsageEstimator;
 import org.elasticsearch.columnar.string.StringBinaryPayload;
 import org.elasticsearch.columnar.string.StringColumnReader;
 import org.elasticsearch.columnar.string.StringColumnSource;
+import org.elasticsearch.core.BytesChargeable;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.index.mapper.blockloader.docvalues.tracking.TrackingBinaryDocValues;
 
 import java.io.IOException;
 import java.util.Arrays;
@@ -115,6 +117,11 @@ public final class ColumnarPayloadSortableBinaryDocValues extends SortableBinary
     @Nullable
     public StringColumnSource columnSource() {
         return source;
+    }
+
+    @Override
+    public long bytesToCharge() {
+        return binary instanceof BytesChargeable estimator ? estimator.bytesToCharge() : TrackingBinaryDocValues.ESTIMATED_SIZE;
     }
 
     @Override

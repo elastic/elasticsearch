@@ -205,8 +205,9 @@ final class EscfArrayColumn extends EscfColumn {
             }
             return;
         }
-        PresentDocIterator present = presentDocs();
-        for (int d = present.nextDoc(); d != DocIdSetIterator.NO_MORE_DOCS; d = present.nextDoc()) {
+        final EscfColumnCursor rows = cursor();
+        while (rows.nextPresent()) {
+            final int d = rows.row();
             sizes[d] += elementsSizeInBytes(childKind, offs[base + d], offs[base + d + 1]);
         }
     }
@@ -222,8 +223,9 @@ final class EscfArrayColumn extends EscfColumn {
             }
             return;
         }
-        PresentDocIterator present = presentDocs();
-        for (int d = present.nextDoc(); d != DocIdSetIterator.NO_MORE_DOCS; d = present.nextDoc()) {
+        final EscfColumnCursor rows = cursor();
+        while (rows.nextPresent()) {
+            final int d = rows.row();
             sizes[d] += meteredElements(childKind, offs[base + d], offs[base + d + 1], model);
         }
     }
@@ -396,7 +398,9 @@ final class EscfArrayColumn extends EscfColumn {
     }
 
     @Override
-    EscfColumn sliceInternal(int from, int count) {
+    EscfColumn sliceInternal(@Nullable EscfColumnCursor fromCursor, EscfColumnCursor toCursor) {
+        final int from = fromCursor == null ? 0 : fromCursor.row();
+        final int count = toCursor.row() - from;
         // Child stays full/unsliced — the element cursors walk it by absolute element indices.
         return new EscfArrayColumn(count, windowValidity(validity, from, count), child, sliceOffsets(rowOffsets, from, count));
     }
@@ -413,7 +417,13 @@ final class EscfArrayColumn extends EscfColumn {
         int elemFrom = intAt(rowOffsets, 0);
         int elemTo = intAt(rowOffsets, docCount);
         // Slice the child to the element range referenced by this window, then materialize it.
-        EscfColumnData childData = child.sliceInternal(elemFrom, elemTo - elemFrom).toColumnData();
+        // TODO: remove once sliceInternal slices the child too, so that it holds only the elements of this window: part 9 of
+        // https://github.com/elastic/elasticsearch/issues/170160
+        EscfColumnCursor elements = child.cursor();
+        elements.advanceTo(elemFrom);
+        EscfColumnCursor start = elements.copy();
+        elements.advanceTo(elemTo);
+        EscfColumnData childData = elements.slice(start).toColumnData();
         return EscfColumnData.ofArray(docCount, validity, newRowOffsets, childData);
     }
 }

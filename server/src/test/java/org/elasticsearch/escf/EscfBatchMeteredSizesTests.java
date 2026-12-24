@@ -34,6 +34,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.function.Supplier;
 
+import static org.elasticsearch.sourcebatch.SliceTestUtils.slice;
 import static org.hamcrest.Matchers.equalTo;
 
 /**
@@ -200,7 +201,7 @@ public class EscfBatchMeteredSizesTests extends ESTestCase {
                 for (int s = 0; s < 5; s++) {
                     final int from = randomIntBetween(0, docCount);
                     final int to = randomIntBetween(from, docCount);
-                    final SourceBatch slice = batch.slice(from, to);
+                    final SourceBatch slice = slice(batch, from, to);
                     assertSizesMatchSequential(slice, sources.subList(from, to), XContentType.JSON, model);
                     assertThat(
                         "slice [" + from + ", " + to + ")",

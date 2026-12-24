@@ -50,6 +50,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
+import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.hasSize;
@@ -623,8 +624,15 @@ public class CloneSnapshotIT extends AbstractSnapshotIntegTestCase {
         );
         assertThat(
             sne.getMessage(),
-            containsString(
-                "Can't clone index [" + getRepositoryData(repoName).resolveIndexId(testIndex) + "] because its snapshot was not successful."
+            allOf(
+                containsString(
+                    "Can't clone index ["
+                        + getRepositoryData(repoName).resolveIndexId(testIndex)
+                        + "] because its snapshot in ["
+                        + sourceSnapshot
+                        + "/"
+                ),
+                containsString("] was not successful.")
             )
         );
     }
@@ -683,8 +691,15 @@ public class CloneSnapshotIT extends AbstractSnapshotIntegTestCase {
         );
         assertThat(
             sne.getMessage(),
-            containsString(
-                "Can't clone index [" + getRepositoryData(repoName).resolveIndexId(testIndex) + "] because its snapshot was not successful."
+            allOf(
+                containsString(
+                    "Can't clone index ["
+                        + getRepositoryData(repoName).resolveIndexId(testIndex)
+                        + "] because its snapshot in ["
+                        + sourceSnapshot
+                        + "/"
+                ),
+                containsString("] was not successful.")
             )
         );
 

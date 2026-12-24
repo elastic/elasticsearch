@@ -2998,6 +2998,9 @@ public class EsqlSession {
         // resolver to selective eager stats: only the listed specs read every file's footer at
         // planning time; the rest defer (see ExternalStatsRequirementExtractor).
         Set<ExternalSourceSpec> specsRequiringStats = ExternalStatsRequirementExtractor.specsRequiringEagerStats(plan);
+        // Preserve unbounded listing warming and cache reuse for ungrouped aggregates whose eager footer stats are
+        // deferred (such as SUM and AVG).
+        Set<ExternalSourceSpec> specsRequiringUnboundedListing = ExternalStatsRequirementExtractor.specsRequiringUnboundedListing(plan);
 
         // Always non-null (empty when every relation is read for its rows). A spec in this set is one whose rows
         // the query all discards, so its resolution owes a schema and nothing else and may stop listing as soon
@@ -3010,6 +3013,7 @@ public class EsqlSession {
             filterHints.isEmpty() ? null : filterHints,
             declaredMappings.isEmpty() ? null : declaredMappings,
             specsRequiringStats,
+            specsRequiringUnboundedListing,
             specsReadingNoRows,
             folderRanges.isEmpty() ? null : folderRanges,
             configuration.pragmas().externalPagedReducers(),

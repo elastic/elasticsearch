@@ -85,11 +85,28 @@ public final class ExternalStatsRequirementExtractor {
      */
     public static Set<ExternalSourceSpec> specsRequiringEagerStats(LogicalPlan unresolvedPlan) {
         Set<ExternalSourceSpec> result = new HashSet<>();
-        collect(unresolvedPlan, false, result);
+        collect(unresolvedPlan, false, true, result);
         return result;
     }
 
-    private static void collect(Node<?> node, boolean ungroupedAggAbove, Set<ExternalSourceSpec> result) {
+    /**
+     * Returns every {@link UnresolvedExternalRelation} under an <b>ungrouped</b> {@link Aggregate}
+     * with no {@link Filter}, {@link Limit}, or {@link Sample} on the walk down to the relation,
+     * regardless of whether the aggregate itself is servable from file statistics. This preserves
+     * unbounded listing warming and cache reuse for unservable aggregates such as {@code SUM} and
+     * {@code AVG} while {@link #specsRequiringEagerStats(LogicalPlan)} defers their eager footer
+     * reads.
+     *
+     * @param unresolvedPlan the root of the unresolved logical plan
+     * @return the specs whose resolution should keep unbounded listing behavior
+     */
+    public static Set<ExternalSourceSpec> specsRequiringUnboundedListing(LogicalPlan unresolvedPlan) {
+        Set<ExternalSourceSpec> result = new HashSet<>();
+        collect(unresolvedPlan, false, false, result);
+        return result;
+    }
+
+    private static void collect(Node<?> node, boolean ungroupedAggAbove, boolean requireServable, Set<ExternalSourceSpec> result) {
         if (node instanceof Describe
             || (node instanceof Limit limit && SchemaDiscoveryPathExtractor.isLiteralZero(limit.limit()))
             || (node instanceof LimitBy limitBy && SchemaDiscoveryPathExtractor.isLiteralZero(limitBy.limitPerGroup()))
@@ -101,13 +118,13 @@ public final class ExternalStatsRequirementExtractor {
         // aggregate produces an InlineJoin, not the ungrouped-aggregate metadata fast path, so it
         // must not flip the flag — skip the Aggregate node and walk below it with the flag unchanged.
         if (node instanceof InlineStats inlineStats) {
-            collect(inlineStats.aggregate().child(), ungroupedAggAbove, result);
+            collect(inlineStats.aggregate().child(), ungroupedAggAbove, requireServable, result);
             return;
         }
 
         if (node instanceof Aggregate aggregate
             && aggregate.groupings().isEmpty()
-            && allAggregatesServableFromStats(aggregate.aggregates())) {
+            && (requireServable == false || allAggregatesServableFromStats(aggregate.aggregates()))) {
             // Covers Aggregate and its subclass TimeSeriesAggregate; a grouped/TS aggregate has
             // non-empty groupings, so it does not set the flag.
             ungroupedAggAbove = true;
@@ -130,7 +147,7 @@ public final class ExternalStatsRequirementExtractor {
         }
 
         for (Node<?> child : node.children()) {
-            collect(child, ungroupedAggAbove, result);
+            collect(child, ungroupedAggAbove, requireServable, result);
         }
     }
 

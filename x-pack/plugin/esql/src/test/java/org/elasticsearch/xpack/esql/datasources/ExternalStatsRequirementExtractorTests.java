@@ -373,6 +373,67 @@ public class ExternalStatsRequirementExtractorTests extends ESTestCase {
         assertEquals(Set.of(spec(PATH)), ExternalStatsRequirementExtractor.specsRequiringEagerStats(plan));
     }
 
+    public void testUnservableUngroupedAggregatesKeepUnboundedListing() {
+        Expression filterCond = new GreaterThan(SRC, unresolved("x"), intLiteral(5));
+        for (NamedExpression agg : List.of(
+            new Alias(SRC, "s", new UnresolvedFunction(SRC, "SUM", List.of(unresolved("x")))),
+            new Alias(SRC, "a", new UnresolvedFunction(SRC, "AVG", List.of(unresolved("x")))),
+            new Alias(
+                SRC,
+                "c_filt",
+                new FilteredExpression(SRC, new UnresolvedFunction(SRC, "COUNT", List.of(Literal.keyword(SRC, "*"))), filterCond)
+            ),
+            new Alias(
+                SRC,
+                "c_plus_x",
+                new UnresolvedFunction(
+                    SRC,
+                    "+",
+                    List.of(new UnresolvedFunction(SRC, "COUNT", List.of(Literal.keyword(SRC, "*"))), unresolved("x"))
+                )
+            )
+        )) {
+            LogicalPlan plan = new Aggregate(SRC, externalRelation(PATH), List.of(), List.of(agg));
+            assertTrue(
+                "expected deferred eager stats for " + agg,
+                ExternalStatsRequirementExtractor.specsRequiringEagerStats(plan).isEmpty()
+            );
+            assertEquals(
+                "expected unbounded listing for " + agg,
+                Set.of(spec(PATH)),
+                ExternalStatsRequirementExtractor.specsRequiringUnboundedListing(plan)
+            );
+        }
+
+        // Grouped STATS, INLINESTATS, and Filter/Limit/Sample below STATS stay out of both sets.
+        LogicalPlan sumAgg = new Aggregate(
+            SRC,
+            externalRelation(PATH),
+            List.of(unresolved("g")),
+            List.of(new Alias(SRC, "s", new UnresolvedFunction(SRC, "SUM", List.of(unresolved("x")))))
+        );
+        assertTrue(ExternalStatsRequirementExtractor.specsRequiringUnboundedListing(sumAgg).isEmpty());
+
+        LogicalPlan filteredBelow = new Aggregate(
+            SRC,
+            new Filter(SRC, externalRelation(PATH), filterCond),
+            List.of(),
+            List.of(new Alias(SRC, "s", new UnresolvedFunction(SRC, "SUM", List.of(unresolved("x")))))
+        );
+        assertTrue(ExternalStatsRequirementExtractor.specsRequiringUnboundedListing(filteredBelow).isEmpty());
+
+        LogicalPlan limitBelow = new Aggregate(
+            SRC,
+            new Limit(SRC, intLiteral(10), externalRelation(PATH)),
+            List.of(),
+            List.of(new Alias(SRC, "s", new UnresolvedFunction(SRC, "SUM", List.of(unresolved("x")))))
+        );
+        assertTrue(ExternalStatsRequirementExtractor.specsRequiringUnboundedListing(limitBelow).isEmpty());
+
+        LogicalPlan inlineStats = new InlineStats(SRC, ungroupedAggregate(externalRelation(PATH)));
+        assertTrue(ExternalStatsRequirementExtractor.specsRequiringUnboundedListing(inlineStats).isEmpty());
+    }
+
     private static LogicalPlan parse(String query) {
         return PARSER.createStatement(query).plan();
     }

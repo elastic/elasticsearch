@@ -47,7 +47,37 @@ public class ResolutionDemandTests extends ESTestCase {
         ResolutionDemand demand = ResolutionDemand.of(SPEC, Set.of(SPEC), Set.of());
         assertEquals(ResolutionDemand.EAGER_STATS, demand);
         assertTrue(demand.requiresStats());
+        assertTrue(demand.requiresUnboundedListing());
         assertFalse("an eagerly-aggregated path reads every file, so it cannot be bounded", demand.isSchemaDiscovery());
+    }
+
+    public void testPathUnderUnservableUngroupedAggregateNeedsFullListingWithoutEagerStats() {
+        ResolutionDemand demand = ResolutionDemand.of(SPEC, Set.of(), Set.of(SPEC), Set.of());
+        assertEquals(ResolutionDemand.FULL_LISTING, demand);
+        assertFalse(demand.requiresStats());
+        assertTrue(demand.requiresUnboundedListing());
+        assertFalse(demand.isSchemaDiscovery());
+
+        assertEquals(
+            "EAGER_STATS outranks FULL_LISTING",
+            ResolutionDemand.EAGER_STATS,
+            ResolutionDemand.of(SPEC, Set.of(SPEC), Set.of(SPEC), Set.of())
+        );
+        assertEquals(
+            "FULL_LISTING outranks SCHEMA_DISCOVERY",
+            ResolutionDemand.FULL_LISTING,
+            ResolutionDemand.of(SPEC, Set.of(), Set.of(SPEC), Set.of(SPEC))
+        );
+        assertEquals(
+            "null unbounded-listing set adds no extra FULL_LISTING specs",
+            ResolutionDemand.ROWS,
+            ResolutionDemand.of(SPEC, Set.of(), null, Set.of())
+        );
+        assertEquals(
+            "null unbounded-listing set leaves SCHEMA_DISCOVERY intact",
+            ResolutionDemand.SCHEMA_DISCOVERY,
+            ResolutionDemand.of(SPEC, Set.of(), null, Set.of(SPEC))
+        );
     }
 
     public void testPathReadingNoRowsNeedsSchemaDiscoveryOnly() {

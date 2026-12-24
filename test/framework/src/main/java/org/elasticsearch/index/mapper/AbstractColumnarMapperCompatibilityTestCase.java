@@ -25,6 +25,8 @@ import org.apache.lucene.document.column.LongValuesCursor;
 import org.apache.lucene.document.column.ObjectTupleCursor;
 import org.apache.lucene.document.column.TokenStreamColumn;
 import org.apache.lucene.document.column.VectorColumn;
+import org.apache.lucene.index.DocValuesType;
+import org.apache.lucene.index.IndexOptions;
 import org.apache.lucene.index.IndexableField;
 import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.util.BytesRef;
@@ -989,13 +991,43 @@ public abstract class AbstractColumnarMapperCompatibilityTestCase extends Mapper
         return terms;
     }
 
+    private static final FieldType BINARY_DOC_VALUES_ONLY = new FieldType();
+
+    static {
+        BINARY_DOC_VALUES_ONLY.setDocValuesType(DocValuesType.BINARY);
+        BINARY_DOC_VALUES_ONLY.freeze();
+    }
+
     /**
      * Asserts that two field-descriptor lists are equal as ordered-independent multisets (both are
      * sorted before comparison). Subclasses may override to adjust the comparison for known
      * acceptable divergences, but should call {@code super} for the unchanged portion.
      */
     protected void assertFieldSetsEqual(List<FieldDescriptor> expected, List<FieldDescriptor> actual, String message) {
-        assertEquals(message, sorted(expected), sorted(actual));
+        assertEquals(message, sorted(withBatchedIdIndexing(expected, actual)), sorted(actual));
+    }
+
+    /**
+     * An {@code _id} kept in an indexed column is two columns in the batch path: doc values, and a token stream column for the
+     * index, which this harness does not read. The x-content path has one field with both, so its {@code _id} is read as having
+     * doc values only when the batch one has, and the ids themselves are still compared.
+     */
+    private static List<FieldDescriptor> withBatchedIdIndexing(List<FieldDescriptor> expected, List<FieldDescriptor> actual) {
+        if (actual.stream().noneMatch(fd -> isId(fd) && fd.fieldType().indexOptions() == IndexOptions.NONE)) {
+            return expected;
+        }
+        return expected.stream()
+            .map(fd -> isId(fd) && fd.fieldType().indexOptions() != IndexOptions.NONE ? withDocValuesOnly(fd) : fd)
+            .toList();
+    }
+
+    /** The descriptor with its values and no index, as the batch path reads a field whose index is in a column the harness skips. */
+    protected static FieldDescriptor withDocValuesOnly(FieldDescriptor fd) {
+        return new FieldDescriptor(fd.name(), BINARY_DOC_VALUES_ONLY, fd.longValue(), fd.bytesValue());
+    }
+
+    private static boolean isId(FieldDescriptor fd) {
+        return IdFieldMapper.NAME.equals(fd.name()) && fd.fieldType().docValuesType() == DocValuesType.BINARY;
     }
 
     /**

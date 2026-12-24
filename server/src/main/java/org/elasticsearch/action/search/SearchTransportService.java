@@ -16,12 +16,10 @@ import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionListenerResponseHandler;
 import org.elasticsearch.action.ActionResponse;
-import org.elasticsearch.action.IndicesRequest;
 import org.elasticsearch.action.OriginalIndices;
 import org.elasticsearch.action.admin.cluster.node.tasks.cancel.CancelTasksRequest;
 import org.elasticsearch.action.admin.cluster.node.tasks.get.TransportGetTaskAction;
 import org.elasticsearch.action.support.ChannelActionListener;
-import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.client.internal.OriginSettingClient;
 import org.elasticsearch.client.internal.node.NodeClient;
 import org.elasticsearch.cluster.node.DiscoveryNode;
@@ -636,7 +634,7 @@ public class SearchTransportService {
     /**
      * Names the shard of each reader, as a shard search does.
      */
-    static class RenewContextsRequest extends AbstractTransportRequest implements IndicesRequest {
+    static class RenewContextsRequest extends AbstractTransportRequest {
         private final Map<ShardId, ShardSearchContextId> readers;
         private final TimeValue keepAlive;
 
@@ -656,16 +654,6 @@ public class SearchTransportService {
             super.writeTo(out);
             out.writeMap(readers, StreamOutput::writeWriteable, StreamOutput::writeWriteable);
             out.writeTimeValue(keepAlive);
-        }
-
-        @Override
-        public String[] indices() {
-            return readers.keySet().stream().map(ShardId::getIndexName).distinct().toArray(String[]::new);
-        }
-
-        @Override
-        public IndicesOptions indicesOptions() {
-            return IndicesOptions.STRICT_NO_EXPAND_FORBID_CLOSED;
         }
     }
 

@@ -4144,7 +4144,7 @@ public class EsqlCapabilities {
         DEDUP_COMMAND,
 
         /** Support for the {@code DECISION} command. */
-        DECISION_COMMAND(Build.current().isSnapshot()),
+        DECISION_COMMAND,
 
         /**
          * Support for VALUES with date_range type.
@@ -5314,6 +5314,14 @@ public class EsqlCapabilities {
         NESTED_RUNTIME_FIELDS(NESTED_EXPAND.isEnabled()),
 
         /**
+         * The nested type is a type like any other in a query that uses {@code NESTED_EXPAND} or {@code NESTED_ANY}: a name that is
+         * nested in some indices and a value in others is a type conflict, and one that is nested in some and an object in others is
+         * the collection, with the fields of the object as fields of the parent documents. The fields of the nested objects are
+         * resolved as those of an index are.
+         */
+        NESTED_TYPE_CONFLICTS(NESTED_EXPAND.isEnabled()),
+
+        /**
          * A runtime field named under a nested path is a column of the parent documents, rather than hidden with the nested object's
          * children.
          */
@@ -5597,6 +5605,9 @@ public class EsqlCapabilities {
          * one with a shadow warning, like a regular {@code STATS}. It used to fail with "optimized incorrectly".
          */
         FIX_TS_STATS_DUPLICATE_GROUPING_NAMES,
+
+        /** Arithmetic comparison rewrites skip typed nulls and list literals. */
+        FIX_ARITHMETIC_COMPARISON_LITERALS,
 
         // Last capability should still have a comma for fewer merge conflicts when adding new ones :)
         // This comment prevents the semicolon from being on the previous capability when Spotless formats the file.

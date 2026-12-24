@@ -582,7 +582,7 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
         var field = as(project.child(), FieldExtractExec.class);
         var query = as(field.child(), EsQueryExec.class);
         assertThat(as(query.limit(), Literal.class).value(), is(1000));
-        var expected = boolQuery().mustNot(unscore(existsQuery("emp_no")));
+        var expected = unscore(boolQuery().mustNot(unscore(existsQuery("emp_no"))));
         assertThat(query.query().toString(), is(expected.toString()));
     }
 
@@ -631,7 +631,7 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
         var project = as(exchange.child(), ProjectExec.class);
         var fieldExtract = as(project.child(), FieldExtractExec.class);
         var query = as(fieldExtract.child(), EsQueryExec.class);
-        var expected = boolQuery().mustNot(unscore(existsQuery(textField)));
+        var expected = unscore(boolQuery().mustNot(unscore(existsQuery(textField))));
         assertThat(query.query().toString(), is(expected.toString()));
     }
 

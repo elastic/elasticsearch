@@ -1498,7 +1498,7 @@ public class FieldSubsetReaderTests extends MapperServiceTestCase {
             .put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName())
             .put(IndexSettings.INDEX_MAPPER_SOURCE_MODE_SETTING.getKey(), SourceFieldMapper.Mode.COLUMNAR_STORED.toString())
             // Without the time series doc values format the whole-document entry is a stored field rather than a binary doc value.
-//            .put(IndexSettings.USE_TIME_SERIES_DOC_VALUES_FORMAT_SETTING.getKey(), randomBoolean())
+            // .put(IndexSettings.USE_TIME_SERIES_DOC_VALUES_FORMAT_SETTING.getKey(), randomBoolean())
             .build();
         MapperService mapperService = createMapperService(settings, mapping(b -> {
             b.startObject("name").field("type", "keyword").endObject();

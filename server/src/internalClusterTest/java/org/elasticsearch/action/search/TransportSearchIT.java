@@ -70,10 +70,12 @@ import org.elasticsearch.search.fetch.StoredFieldsSpec;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.test.ESIntegTestCase;
 import org.elasticsearch.test.transport.MockTransportService;
+import org.elasticsearch.transport.Compression;
 import org.elasticsearch.transport.TestTransportChannels;
 import org.elasticsearch.transport.TransportChannel;
 import org.elasticsearch.transport.TransportResponse;
 import org.elasticsearch.transport.TransportService;
+import org.elasticsearch.transport.TransportSettings;
 import org.elasticsearch.xcontent.ObjectParser;
 import org.elasticsearch.xcontent.XContentBuilder;
 
@@ -669,7 +671,11 @@ public class TransportSearchIT extends ESIntegTestCase {
         }
         indicesAdmin().prepareRefresh("test").get();
         long minChargedBytes = 40_000;
-        String coordinator = internalCluster().startCoordinatingOnlyNode(Settings.EMPTY);
+        // A response is compressed as its request was, and the test cluster randomly compresses. The repeated text would then shrink to
+        // about one page, below what the assertions expect, so this coordinator does not compress the fetch requests it sends.
+        String coordinator = internalCluster().startCoordinatingOnlyNode(
+            Settings.builder().put(TransportSettings.TRANSPORT_COMPRESS.getKey(), Compression.Enabled.FALSE).build()
+        );
         List<String> dataNodes = clusterService().state().nodes().getDataNodes().values().stream().map(DiscoveryNode::getName).toList();
 
         // The charged breaker is null when the response was sent without one

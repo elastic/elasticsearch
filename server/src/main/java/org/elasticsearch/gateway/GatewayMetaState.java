@@ -562,7 +562,13 @@ public class GatewayMetaState implements Closeable {
 
         // Overridden by the in-memory disk simulation in the coordination tests.
         PersistedState writeFirstCommit(ClusterState committedState) throws IOException {
-            final var persistedState = new LucenePersistedState(persistedClusterStateService, committedState.term(), committedState);
+            final var persistedState = new LucenePersistedState(persistedClusterStateService, committedState.term(), committedState) {
+                @Override
+                protected void writeCurrentTermToDisk(long currentTerm) {
+                    // No need to persist term changes on data-only nodes: we're going to persist the last-accepted state immediately after,
+                    // and that write includes the current term.
+                }
+            };
             boolean success = false;
             try {
                 persistedClusterStateService.writeLegacyNodeMetadata(committedState);
@@ -597,10 +603,8 @@ public class GatewayMetaState implements Closeable {
                         assert committedState != null;
                         pendingCommittedState = null;
                     }
-                    // The committed state's term was the current term when the commit was received. Persist it before the state.
-                    if (persistedState.getCurrentTerm() < committedState.term()) {
-                        persistedState.setCurrentTerm(committedState.term());
-                    }
+                    assert persistedState.getCurrentTerm() <= committedState.term();
+                    persistedState.setCurrentTerm(committedState.term());
                     persistedState.setLastAcceptedState(resetVotingConfiguration(committedState));
                 }
             });

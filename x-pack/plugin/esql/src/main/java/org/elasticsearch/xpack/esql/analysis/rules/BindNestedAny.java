@@ -206,7 +206,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
         if (scope.leaf() instanceof UnsupportedEsField unsupported) {
             return new UnsupportedAttribute(attribute.source(), attribute.name(), unsupported);
         }
-        EsField read = scope.leaf() instanceof TypeConflictedField ? scope.leaf() : scope;
+        EsField read = scope.leaf() instanceof TypeConflictedField || scope.leaf() instanceof UnionTypeEsField ? scope.leaf() : scope;
         String mappedName = NestedScopeField.PREFIX + collection.fieldPath() + "." + relative;
         NameId id = ids.computeIfAbsent(attribute.name(), name -> new NameId());
         return new FieldAttribute(attribute.source(), mappedName, null, attribute.name(), read, Nullability.TRUE, id, true);

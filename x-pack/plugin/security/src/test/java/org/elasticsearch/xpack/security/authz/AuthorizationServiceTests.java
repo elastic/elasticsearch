@@ -1114,80 +1114,84 @@ public class AuthorizationServiceTests extends ESTestCase {
     }
 
     /**
-     * Renewing a point in time takes the privilege to search its indices.
+     * Renewing a point in time takes the privilege on some index. It can't be one of the point in time, since a user whose
+     * privileges come only through an alias couldn't name it.
      */
-    public void testRenewPITAgainstIndex() {
-        RoleDescriptor role = new RoleDescriptor(
-            "search_index",
-            null,
-            new IndicesPrivileges[] { IndicesPrivileges.builder().indices("index-*").privileges("read").build() },
-            null
-        );
-        roleMap.put(role.getName(), role);
-        final Authentication authentication = createAuthentication(new User("test renew user", role.getName()));
+    public void testRenewPITTakesThePrivilegeOnSomeIndex() {
+        final Authentication authentication = userWithPrivilegeOnPublicIndex("read");
+        final RenewPointInTimeRequest request = new RenewPointInTimeRequest(pointInTimeOnPrivateIndex(), TimeValue.timeValueMinutes(1));
         final String requestId = AuditUtil.getOrGenerateRequestId(threadContext);
-        final String indexName = "index-" + randomAlphaOfLengthBetween(1, 5);
-        final ClusterState clusterState = mockMetadataWithIndex(indexName);
-        final IndexMetadata indexMetadata = clusterState.metadata().getProject(projectId).index(indexName);
 
-        RenewPointInTimeRequest request = new RenewPointInTimeRequest(
-            createEncodedPIT(indexMetadata.getIndex()),
-            TimeValue.timeValueMinutes(1)
-        );
         authorize(authentication, TransportRenewPointInTimeAction.TYPE.name(), request);
+
         verify(auditTrail).accessGranted(
             eq(requestId),
             eq(authentication),
             eq(TransportRenewPointInTimeAction.TYPE.name()),
             eq(request),
-            authzInfoRoles(new String[] { role.getName() })
+            authzInfoRoles(new String[] { "public_role" })
         );
         verifyNoMoreInteractions(auditTrail);
     }
 
     /**
-     * A user who can't search the indices of a point in time can't renew it, but can close it.
+     * A user who may read nothing can't keep the readers of another user open.
      */
-    public void testRenewPITAgainstUnauthorizedIndexIsDenied() {
-        RoleDescriptor role = new RoleDescriptor(
-            "search_public",
-            null,
-            new IndicesPrivileges[] { IndicesPrivileges.builder().indices("public").privileges("read").build() },
-            null
-        );
-        roleMap.put(role.getName(), role);
-        final Authentication authentication = createAuthentication(new User("pit-renewer", role.getName()));
+    public void testRenewPITWithoutThePrivilegeOnAnyIndexIsDenied() {
+        final Authentication authentication = userWithPrivilegeOnPublicIndex("monitor");
+        final RenewPointInTimeRequest request = new RenewPointInTimeRequest(pointInTimeOnPrivateIndex(), TimeValue.timeValueMinutes(1));
         final String requestId = AuditUtil.getOrGenerateRequestId(threadContext);
-        final ClusterState clusterState = mockMetadataWithIndex("private");
-        final IndexMetadata indexMetadata = clusterState.metadata().getProject(projectId).index("private");
 
-        RenewPointInTimeRequest request = new RenewPointInTimeRequest(
-            createEncodedPIT(indexMetadata.getIndex()),
-            TimeValue.timeValueMinutes(1)
-        );
         assertThrowsAuthorizationException(
             () -> authorize(authentication, TransportRenewPointInTimeAction.TYPE.name(), request),
             TransportRenewPointInTimeAction.TYPE.name(),
-            "pit-renewer"
+            "pit-user"
         );
+
         verify(auditTrail).accessDenied(
             eq(requestId),
             eq(authentication),
             eq(TransportRenewPointInTimeAction.TYPE.name()),
             eq(request),
-            authzInfoRoles(new String[] { role.getName() })
+            authzInfoRoles(new String[] { "public_role" })
         );
+        verifyNoMoreInteractions(auditTrail);
+    }
 
-        ClosePointInTimeRequest close = new ClosePointInTimeRequest(createEncodedPIT(indexMetadata.getIndex()));
-        authorize(authentication, TransportClosePointInTimeAction.TYPE.name(), close);
+    /**
+     * Closing a point in time only releases resources, so it takes no index privilege.
+     */
+    public void testClosePITTakesNoIndexPrivilege() {
+        final Authentication authentication = userWithPrivilegeOnPublicIndex("monitor");
+        final ClosePointInTimeRequest request = new ClosePointInTimeRequest(pointInTimeOnPrivateIndex());
+        final String requestId = AuditUtil.getOrGenerateRequestId(threadContext);
+
+        authorize(authentication, TransportClosePointInTimeAction.TYPE.name(), request);
+
         verify(auditTrail).accessGranted(
             eq(requestId),
             eq(authentication),
             eq(TransportClosePointInTimeAction.TYPE.name()),
-            eq(close),
-            authzInfoRoles(new String[] { role.getName() })
+            eq(request),
+            authzInfoRoles(new String[] { "public_role" })
         );
         verifyNoMoreInteractions(auditTrail);
+    }
+
+    private Authentication userWithPrivilegeOnPublicIndex(String privilege) {
+        RoleDescriptor role = new RoleDescriptor(
+            "public_role",
+            null,
+            new IndicesPrivileges[] { IndicesPrivileges.builder().indices("public").privileges(privilege).build() },
+            null
+        );
+        roleMap.put(role.getName(), role);
+        return createAuthentication(new User("pit-user", role.getName()));
+    }
+
+    private BytesReference pointInTimeOnPrivateIndex() {
+        final ClusterState clusterState = mockMetadataWithIndex("private");
+        return createEncodedPIT(clusterState.metadata().getProject(projectId).index("private").getIndex());
     }
 
     public void testUnknownRoleCausesDenial() {

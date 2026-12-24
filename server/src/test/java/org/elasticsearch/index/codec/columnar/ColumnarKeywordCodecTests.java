@@ -474,7 +474,8 @@ public class ColumnarKeywordCodecTests extends ESSingleNodeTestCase {
             IndexVersions.COLUMNAR_CODEC_NO_FEATURE_FLAG,
             IndexVersions.COLUMNAR_PLAIN_SKIP_INDEX,
             IndexVersions.COLUMNAR_VALUES_LENGTH,
-            IndexVersions.COLUMNAR_PLAIN_CHUNK_RANGE_SKIP
+            IndexVersions.COLUMNAR_PLAIN_CHUNK_RANGE_SKIP,
+            IndexVersions.COLUMNAR_PLAIN_SKIP_LIST
         )) {
             final String index = INDEX + "-created-" + created.id();
             final Settings.Builder settings = Settings.builder()
@@ -518,6 +519,7 @@ public class ColumnarKeywordCodecTests extends ESSingleNodeTestCase {
             FormatVersion.VERSION_PLAIN_CHUNK_RANGES.version(),
             (int) formatVersions.get(IndexVersions.COLUMNAR_PLAIN_CHUNK_RANGE_SKIP)
         );
+        assertEquals(FormatVersion.VERSION_PLAIN_SKIP_LIST.version(), (int) formatVersions.get(IndexVersions.COLUMNAR_PLAIN_SKIP_LIST));
         assertThat(
             "only the newer index writes the bounds of its primary sort: " + bytes,
             bytes.get(IndexVersions.COLUMNAR_PLAIN_SKIP_INDEX),

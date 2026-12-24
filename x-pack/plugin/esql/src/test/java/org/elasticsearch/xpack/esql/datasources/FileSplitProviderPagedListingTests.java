@@ -11884,4 +11884,70 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
             assertNull(env.cache().getPrefixListingIfPresent(key));
         });
     }
+
+    /**
+     * Regression for PR #171491 comment 5032199223: untagged, truncated, and stale-generation
+     * handed listings must be rejected by the cheap eligibility and provenance checks before
+     * {@code isRangeAwareShape} resolves the format reader, while eligible listings still reuse.
+     */
+    public void testCanReuseHandedCompleteListingSkipsReaderResolutionUntilEligible() throws Exception {
+        List<StorageEntry> files = csvFiles(3);
+        ListingWalkHarness harness = new ListingWalkHarness(files, 10);
+        AtomicInteger readerResolutions = new AtomicInteger();
+        FormatReaderRegistry countingFormats = new FormatReaderRegistry(new DecompressionCodecRegistry());
+        countingFormats.registerLazy("csv", (s, bf) -> new CsvFormatReader(bf, CsvFormatOptions.DEFAULT, "csv", List.of(".csv")) {
+            @Override
+            public Configured<FormatReader> withConfigTrackingConsumedKeys(Map<String, Object> config) {
+                readerResolutions.incrementAndGet();
+                return super.withConfigTrackingConsumedKeys(config);
+            }
+        }, Settings.EMPTY, null);
+        countingFormats.registerExtension(".csv", "csv");
+        countingFormats.byName("csv");
+
+        try (
+            ExternalSourceCacheService cache = new ExternalSourceCacheService(CACHE_SETTINGS);
+            StorageProviderRegistry reg = registry(harness)
+        ) {
+            DatasetListingService ls = new DatasetListingService(CACHE_SETTINGS, cache, null, null, null);
+            FileSplitProvider fsp = warmProvider(reg, ls, countingFormats, 512L * 1024);
+            ListingCacheKey key = DatasetListingService.listingCacheKey(
+                PATTERN,
+                StoragePath.of(PATTERN),
+                "",
+                "",
+                null,
+                FFW,
+                ListingExtents.UNBOUNDED,
+                null
+            );
+            FileList rawComplete = GlobExpander.fileListOf(files, PATTERN);
+            long gen = cache.captureListingGeneration(key);
+            FileList tagged = FileList.withCanonicalListingProvenance(rawComplete, new FileList.CanonicalListingProvenance(key, gen));
+            FileList truncatedTagged = FileList.withCanonicalListingProvenance(
+                GlobExpander.truncatedFileListOf(files, PATTERN),
+                new FileList.CanonicalListingProvenance(key, gen)
+            );
+            FileList staleTagged = FileList.withCanonicalListingProvenance(
+                rawComplete,
+                new FileList.CanonicalListingProvenance(key, gen + 1L)
+            );
+
+            assertFalse(fsp.canReuseHandedCompleteListing(handedPagedCtx(rawComplete, FFW), cache, key, 100));
+            assertEquals("untagged handed listing must not resolve reader", 0, readerResolutions.get());
+
+            assertFalse(fsp.canReuseHandedCompleteListing(handedPagedCtx(truncatedTagged, FFW), cache, key, 100));
+            assertEquals("truncated handed listing must not resolve reader", 0, readerResolutions.get());
+
+            assertFalse(fsp.canReuseHandedCompleteListing(handedPagedCtx(staleTagged, FFW), cache, key, 100));
+            assertEquals("stale-generation handed listing must not resolve reader", 0, readerResolutions.get());
+
+            Map<String, Object> nonDefaultOrder = Map.of("schema_resolution", "first_file_wins", "file_order", "desc");
+            assertFalse(fsp.canReuseHandedCompleteListing(handedPagedCtx(tagged, nonDefaultOrder), cache, key, 100));
+            assertEquals("non-default file order must reject before reader resolution", 0, readerResolutions.get());
+
+            assertTrue(fsp.canReuseHandedCompleteListing(handedPagedCtx(tagged, FFW), cache, key, 100));
+            assertEquals("eligible handed listing must resolve reader once", 1, readerResolutions.get());
+        }
+    }
 }

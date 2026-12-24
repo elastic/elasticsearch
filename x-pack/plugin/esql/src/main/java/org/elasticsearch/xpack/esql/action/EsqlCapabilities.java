@@ -4848,6 +4848,9 @@ public class EsqlCapabilities {
          */
         FIX_SCORE_AND_OR_NULL_SIDE,
 
+        /** Arithmetic comparison rewrites skip typed nulls and list literals. */
+        FIX_ARITHMETIC_COMPARISON_LITERALS,
+
         // Last capability should still have a comma for fewer merge conflicts when adding new ones :)
         // This comment prevents the semicolon from being on the previous capability when Spotless formats the file.
         ;

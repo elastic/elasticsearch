@@ -111,7 +111,7 @@ public final class ResponseValueUtils {
     }
 
     /** Returns the value that the position and with the given data type, in the block. */
-    private static Object valueAtPosition(BlockValueExtractor valueExtractor, Block block, int position, BytesRef scratch) {
+    public static Object valueAtPosition(BlockValueExtractor valueExtractor, Block block, int position, BytesRef scratch) {
         if (block.isNull(position)) {
             return null;
         }
@@ -209,10 +209,11 @@ public final class ResponseValueUtils {
                 return TimeSeriesIdFieldMapper.encodeTsid(val);
             };
             case DENSE_VECTOR -> (block, offset, scratch) -> ((FloatBlock) block).getFloat(offset);
-            case FLATTENED -> (block, offset, scratch) -> ((BytesRefBlock) block).getBytesRef(offset, scratch).utf8ToString();
+            // A nested column holds the json array of the nested objects of its row, see NestedJsonPackOperator
+            case FLATTENED, NESTED -> (block, offset, scratch) -> ((BytesRefBlock) block).getBytesRef(offset, scratch).utf8ToString();
             case NULL, UNSUPPORTED -> (block, offset, scratch) -> null;
             case SHORT, BYTE, FLOAT, HALF_FLOAT, SCALED_FLOAT, OBJECT, DATE_PERIOD, TIME_DURATION, DOC_DATA_TYPE, PARTIAL_AGG,
-                TIME_SERIES_METADATA_DATA_TYPE, NESTED -> throw EsqlIllegalArgumentException.illegalDataType(dataType);
+                TIME_SERIES_METADATA_DATA_TYPE -> throw EsqlIllegalArgumentException.illegalDataType(dataType);
         };
     }
 }

@@ -257,6 +257,19 @@ public class ArrowResponseTests extends ESTestCase {
         }
     );
 
+    /** The json array of one nested object with a {@code long} field {@code n}, which Arrow gives as json, as it does flattened. */
+    static final ValueType NESTED_VALUES = new ValueTypeImpl<BytesRefBlock.Builder, BytesRefBlock, VarCharVector>(
+        "nested",
+        factory -> factory.newBytesRefBlockBuilder(0),
+        block -> block.appendBytesRef(new BytesRef("[{\"n\":" + randomIntBetween(-42, 42) + "}]")),
+        (b, i, s) -> b.getBytesRef(i, s).utf8ToString(),
+        (v, i) -> new String(v.get(i), StandardCharsets.UTF_8),
+        metadata -> {
+            assertEquals("arrow.json", metadata.get("ARROW:extension:name"));
+            assertEquals("", metadata.get("ARROW:extension:metadata"));
+        }
+    );
+
     /**
      * Expected Arrow value of an IP: IPv4-mapped IPv6 addresses are shortened to their 4 bytes.
      * See https://datatracker.ietf.org/doc/html/rfc4291#section-2.5.5.2
@@ -685,6 +698,7 @@ public class ArrowResponseTests extends ESTestCase {
         Map.entry(DataType.TSID_DATA_TYPE, BINARY_VALUES),
         Map.entry(DataType.SOURCE, SOURCE_VALUES),
         Map.entry(DataType.FLATTENED, FLATTENED_VALUES),
+        Map.entry(DataType.NESTED, NESTED_VALUES),
 
         Map.entry(DataType.NULL, NULL_VALUES),
         Map.entry(DataType.UNSUPPORTED, NULL_VALUES),

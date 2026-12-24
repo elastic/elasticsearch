@@ -1,0 +1,211 @@
+setup:
+  - requires:
+      test_runner_features: [capabilities, contains, allowed_warnings_regex]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [nested_collection_value]
+      reason: "the value of a nested column needs the nested feature flag"
+  - do:
+      indices.create:
+        index: dns
+        body:
+          settings:
+            number_of_shards: 1
+          mappings:
+            properties:
+              id:
+                type: keyword
+              answers:
+                type: nested
+                properties:
+                  name:
+                    type: keyword
+                  type:
+                    type: keyword
+                  ttl:
+                    type: long
+                  ip:
+                    type: ip
+                  seen:
+                    type: date
+                  meta:
+                    properties:
+                      source:
+                        type: keyword
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - { "index": { "_index": "dns", "_id": "1" } }
+          - { "id": "1", "answers": [ { "name": "a.example", "type": "A", "ttl": 60, "ip": "10.0.0.1", "seen": "2026-01-01T00:00:00Z", "meta": { "source": "cache" } }, { "name": ["b.example", "c.example"], "type": "CNAME" } ] }
+          - { "index": { "_index": "dns", "_id": "2" } }
+          - { "id": "2", "answers": [] }
+          - { "index": { "_index": "dns", "_id": "3" } }
+          - { "id": "3", "answers": { "name": "d.example", "type": "AAAA", "ttl": 30 } }
+          - { "index": { "_index": "dns", "_id": "4" } }
+          - { "id": "4" }
+
+# Only a query with NESTED_EXPAND or NESTED_ANY discovers the nested fields that the value of a nested parent is read from,
+# so each query that returns the value has a NESTED_ANY.
+---
+"Keeping the nested parent returns the nested objects of each row":
+  - do:
+      allowed_warnings_regex:
+        - "No limit defined, adding default limit of \\[.*\\]"
+      esql.query:
+        body:
+          query: 'FROM dns | WHERE id IS NOT NULL OR NESTED_ANY(answers.type IS NOT NULL) | KEEP id, answers | SORT id'
+
+  - match: { columns.0.name: id }
+  - match: { columns.1.name: answers }
+  - match: { columns.1.type: nested }
+  - length: { values: 4 }
+  - match: { values.0.0: "1" }
+  - length: { values.0.1: 2 }
+  - match: { values.0.1.0: { "ip": "10.0.0.1", "meta.source": "cache", "name": "a.example", "seen": "2026-01-01T00:00:00.000Z", "ttl": 60, "type": "A" } }
+  - match: { values.0.1.1: { "name": [ "b.example", "c.example" ], "type": "CNAME" } }
+  - match: { values.1: [ "2", null ] }
+  - match: { values.2.1: [ { "name": "d.example", "ttl": 30, "type": "AAAA" } ] }
+  - match: { values.3: [ "4", null ] }
+
+---
+"A copy or a rename of the nested parent returns its nested objects":
+  - do:
+      allowed_warnings_regex:
+        - "No limit defined, adding default limit of \\[.*\\]"
+      esql.query:
+        body:
+          query: 'FROM dns | WHERE NESTED_ANY(answers.type == "AAAA") | EVAL copy = answers | RENAME answers AS renamed | KEEP id, copy, renamed'
+
+  - match: { columns.1.name: copy }
+  - match: { columns.1.type: nested }
+  - match: { columns.2.name: renamed }
+  - match: { columns.2.type: nested }
+  - match: { values.0.1: [ { "name": "d.example", "ttl": 30, "type": "AAAA" } ] }
+  - match: { values.0.2: [ { "name": "d.example", "ttl": 30, "type": "AAAA" } ] }
+
+---
+"The nested objects are read for the rows that are left after sorting and limiting":
+  - do:
+      esql.query:
+        body:
+          query: 'FROM dns | WHERE id IS NOT NULL OR NESTED_ANY(answers.type IS NOT NULL) | SORT id DESC | LIMIT 2 | KEEP id, answers'
+
+  - length: { values: 2 }
+  - match: { values.0: [ "4", null ] }
+  - match: { values.1.0: "3" }
+  - match: { values.1.1: [ { "name": "d.example", "ttl": 30, "type": "AAAA" } ] }
+
+---
+"The nested objects of rows of several shards are read for the rows left after sorting and limiting":
+  - do:
+      indices.create:
+        index: dns_sharded
+        body:
+          settings:
+            number_of_shards: 3
+          mappings:
+            properties:
+              id:
+                type: long
+              answers:
+                type: nested
+                properties:
+                  name:
+                    type: keyword
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - { "index": { "_index": "dns_sharded", "_id": "1" } }
+          - { "id": 1, "answers": [ { "name": "one" } ] }
+          - { "index": { "_index": "dns_sharded", "_id": "2" } }
+          - { "id": 2, "answers": [ { "name": "two" }, { "name": "deux" } ] }
+          - { "index": { "_index": "dns_sharded", "_id": "3" } }
+          - { "id": 3, "answers": [ { "name": "three" } ] }
+          - { "index": { "_index": "dns_sharded", "_id": "4" } }
+          - { "id": 4, "answers": [ { "name": "four" } ] }
+          - { "index": { "_index": "dns_sharded", "_id": "5" } }
+          - { "id": 5 }
+  - do:
+      esql.query:
+        body:
+          query: 'FROM dns_sharded | WHERE id IS NOT NULL OR NESTED_ANY(answers.name IS NOT NULL) | SORT id DESC | LIMIT 3 | KEEP id, answers'
+
+  - match: { values: [ [ 5, null ], [ 4, [ { "name": "four" } ] ], [ 3, [ { "name": "three" } ] ] ] }
+
+---
+"The nested objects of the main index are read after a LOOKUP JOIN":
+  - do:
+      indices.create:
+        index: dns_notes
+        body:
+          settings:
+            index:
+              mode: lookup
+          mappings:
+            properties:
+              id:
+                type: keyword
+              note:
+                type: keyword
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - { "index": { "_index": "dns_notes", "_id": "3" } }
+          - { "id": "3", "note": "aaaa" }
+  - do:
+      allowed_warnings_regex:
+        - "No limit defined, adding default limit of \\[.*\\]"
+      esql.query:
+        body:
+          query: 'FROM dns | WHERE NESTED_ANY(answers.type == "AAAA") | LOOKUP JOIN dns_notes ON id | KEEP id, note, answers'
+
+  - match: { columns.2.name: answers }
+  - match: { columns.2.type: nested }
+  - match: { values: [ [ "3", "aaaa", [ { "name": "d.example", "ttl": 30, "type": "AAAA" } ] ] ] }
+
+---
+"NESTED_ANY filters the rows whose nested objects are returned":
+  - do:
+      allowed_warnings_regex:
+        - "No limit defined, adding default limit of \\[.*\\]"
+      esql.query:
+        body:
+          query: 'FROM dns | WHERE NESTED_ANY(answers, answers.type == "CNAME") | KEEP id, answers'
+
+  - length: { values: 1 }
+  - match: { values.0.0: "1" }
+  - length: { values.0.1: 2 }
+
+---
+"An expanded nested parent returns all the nested objects of its document in each row":
+  - do:
+      allowed_warnings_regex:
+        - "No limit defined, adding default limit of \\[.*\\]"
+      esql.query:
+        body:
+          query: 'FROM dns | NESTED_EXPAND answers | WHERE id == "1" | KEEP id, answers.type, answers | SORT answers.type'
+
+  - match: { columns: [{name: id, type: keyword}, {name: answers.type, type: keyword}, {name: answers, type: nested}] }
+  - length: { values: 2 }
+  - match: { values.0.1: "A" }
+  - match: { values.1.1: "CNAME" }
+  - length: { values.0.2: 2 }
+  - length: { values.1.2: 2 }
+  - match: { values.0.2.1: { "name": [ "b.example", "c.example" ], "type": "CNAME" } }
+  - match: { values.1.2.0: { "ip": "10.0.0.1", "meta.source": "cache", "name": "a.example", "seen": "2026-01-01T00:00:00.000Z", "ttl": 60, "type": "A" } }
+
+---
+"The nested parent cannot be read as a value":
+  - do:
+      catch: bad_request
+      esql.query:
+        body:
+          query: 'FROM dns | WHERE NESTED_ANY(answers.type == "A") AND answers IS NOT NULL'
+
+  - match: { error.type: verification_exception }
+  - contains: { error.reason: "[answers] is a nested collection [answers]; read it with NESTED_EXPAND or NESTED_ANY" }

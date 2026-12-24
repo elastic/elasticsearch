@@ -154,6 +154,7 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.FunctionEsField;
+import org.elasticsearch.xpack.esql.core.type.NestedEsField;
 import org.elasticsearch.xpack.esql.core.util.Holder;
 import org.elasticsearch.xpack.esql.datasources.AsyncConnectorSourceOperatorFactory;
 import org.elasticsearch.xpack.esql.datasources.AsyncExternalSourceOperatorFactory;
@@ -200,6 +201,7 @@ import org.elasticsearch.xpack.esql.expression.function.grouping.Bucket;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedChildSearch;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedChildren;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedExpandOperator;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedJsonPackOperator;
 import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
 import org.elasticsearch.xpack.esql.index.IndexProperties;
 import org.elasticsearch.xpack.esql.inference.InferenceService;
@@ -1114,7 +1116,71 @@ public class LocalExecutionPlanner {
     }
 
     private PhysicalOperation planFieldExtractNode(FieldExtractExec fieldExtractExec, LocalExecutionPlannerContext context) {
-        return physicalOperationProviders.fieldExtractPhysicalOperation(fieldExtractExec, plan(fieldExtractExec.child(), context), context);
+        List<FieldAttribute> nested = new ArrayList<>();
+        List<Attribute> others = new ArrayList<>();
+        for (Attribute attribute : fieldExtractExec.attributesToExtract()) {
+            if (attribute instanceof FieldAttribute field && field.dataType() == DataType.NESTED) {
+                nested.add(field);
+            } else {
+                others.add(attribute);
+            }
+        }
+        PhysicalOperation source = plan(fieldExtractExec.child(), context);
+        if (others.isEmpty() == false) {
+            source = physicalOperationProviders.fieldExtractPhysicalOperation(
+                nested.isEmpty() ? fieldExtractExec : fieldExtractExec.withAttributesToExtract(others),
+                source,
+                context
+            );
+        }
+        for (FieldAttribute parent : nested) {
+            source = planNestedValue(parent, source.layout.get(fieldExtractExec.sourceAttribute().id()).channel(), source, context);
+        }
+        return source;
+    }
+
+    /**
+     * Reads the value of the parent of nested objects: for each row, the json array of its nested objects with the fields the column
+     * carries, written by {@link NestedJsonPackOperator}. A parent read back without its fields, as one an older node planned, reads
+     * as nulls.
+     */
+    private PhysicalOperation planNestedValue(
+        FieldAttribute parent,
+        int docChannel,
+        PhysicalOperation source,
+        LocalExecutionPlannerContext context
+    ) {
+        List<String> names = new ArrayList<>();
+        List<DataType> types = new ArrayList<>();
+        if (parent.field() instanceof NestedEsField field) {
+            for (String name : NestedJsonPackOperator.keyOrder(field.childFields().keySet())) {
+                names.add(name);
+                types.add(field.childFields().get(name).getDataType());
+            }
+        }
+        NestedChildren.Factory children = names.isEmpty()
+            ? null
+            : NestedChildren.factory(
+                context.shardContexts,
+                parent.fieldName().string(),
+                names,
+                types,
+                Collections.nCopies(names.size(), null),
+                context.plannerSettings,
+                configuration
+            );
+        Layout layout = source.layout.builder().append(parent).build();
+        return source.with(
+            new NestedJsonPackOperator.Factory(
+                docChannel,
+                children,
+                names,
+                types,
+                QuerySettings.TIME_ZONE.get(configuration.resolvedSettings()),
+                NestedJsonPackOperator.MAX_BYTES
+            ),
+            layout
+        );
     }
 
     private PhysicalOperation planReadDimsNode(ReadDimsExec readDimsExec, LocalExecutionPlannerContext context) {

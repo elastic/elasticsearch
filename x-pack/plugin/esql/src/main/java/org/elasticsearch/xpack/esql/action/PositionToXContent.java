@@ -286,6 +286,21 @@ public abstract class PositionToXContent {
                     return copyStructure(builder, new BytesArray(((BytesRefBlock) block).getBytesRef(valueIndex, scratch)));
                 }
             };
+            case NESTED -> new PositionToXContent(block) {
+                /**
+                 * The value is the json array that {@code NestedJsonPackOperator} writes. The type is given rather than detected
+                 * because detection only takes a json value that starts with an object.
+                 */
+                @Override
+                protected XContentBuilder valueToXContent(XContentBuilder builder, ToXContent.Params params, int valueIndex)
+                    throws IOException {
+                    BytesArray bytes = new BytesArray(((BytesRefBlock) block).getBytesRef(valueIndex, scratch));
+                    try (XContentParser parser = XContentHelper.createParser(XContentParserConfiguration.EMPTY, bytes, XContentType.JSON)) {
+                        parser.nextToken();
+                        return builder.copyCurrentStructure(parser);
+                    }
+                }
+            };
             case DENSE_VECTOR -> new PositionToXContent(block) {
                 @Override
                 protected XContentBuilder valueToXContent(XContentBuilder builder, ToXContent.Params params, int valueIndex)
@@ -302,7 +317,7 @@ public abstract class PositionToXContent {
                 }
             };
             case DATE_PERIOD, TIME_DURATION, DOC_DATA_TYPE, SHORT, BYTE, OBJECT, FLOAT, HALF_FLOAT, SCALED_FLOAT, PARTIAL_AGG,
-                TIME_SERIES_METADATA_DATA_TYPE, NESTED -> throw new IllegalArgumentException(
+                TIME_SERIES_METADATA_DATA_TYPE -> throw new IllegalArgumentException(
                     "can't convert values of type [" + columnInfo.type() + "]"
                 );
         };

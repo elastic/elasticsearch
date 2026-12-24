@@ -462,13 +462,16 @@ public enum DataType implements Writeable {
         builder().typeName("_tsmd").estimatedSize(1024).underConstruction(TransportVersion.fromName("tsmd_data_type"))
     ),
     /**
-     * The parent of a mapped {@code nested} object, or a dataset's list of structs, as a column. It stands for the nested documents,
-     * or the elements, of a row and holds no value yet, so {@code NESTED_EXPAND} and {@code NESTED_ANY} read the collection through it
-     * and nothing else may read it. It is a column of nulls in execution, and the result shows it as an {@link #UNSUPPORTED} one.
+     * The parent of a mapped {@code nested} object, or a dataset's list of structs, as a column. It stands for the nested documents, or the
+     * elements, of a row, so {@code NESTED_EXPAND} and {@code NESTED_ANY} read the collection through it and nothing else may read it. The
+     * parent of an index's nested objects and its copies hold those objects as one value, the json array of the objects that the result
+     * returns, as it does a {@link #FLATTENED} value, and that {@code DEDUP} compares. Any other such column is a column of nulls, which
+     * the result shows as an {@link #UNSUPPORTED} one, see {@code Attribute#resultType}.
      */
     NESTED(
         builder().esType("nested")
             .estimatedSize(0)
+            .groupable()
             .underFeatureFlag(() -> EsqlPlugin.NESTED_FEATURE_FLAG, DataTypesTransportVersions.ESQL_NESTED_DATA_TYPE)
     ),
     PARTIAL_AGG(
@@ -889,8 +892,7 @@ public enum DataType implements Writeable {
         HALF_FLOAT,
         PARTIAL_AGG,
         DOC_DATA_TYPE,
-        TIME_SERIES_METADATA_DATA_TYPE,
-        NESTED
+        TIME_SERIES_METADATA_DATA_TYPE
     );
 
     /**
@@ -909,7 +911,7 @@ public enum DataType implements Writeable {
      * value inside the plan.
      */
     public static boolean isRepresentableInExpression(DataType t) {
-        return (isRepresentableInOutput(t) || t == TIME_SERIES_METADATA_DATA_TYPE || t == NESTED)
+        return (isRepresentableInOutput(t) || t == TIME_SERIES_METADATA_DATA_TYPE)
             && t.isCounter() == false
             && t != SOURCE
             && t != UNSUPPORTED;
@@ -988,10 +990,10 @@ public enum DataType implements Writeable {
     }
 
     /**
-     * The name we give to types on the response. A {@link #NESTED} column holds no value yet, so it is shown as unsupported.
+     * The name we give to types on the response.
      */
     public String outputType() {
-        return esType == null || this == NESTED ? "unsupported" : esType;
+        return esType == null ? "unsupported" : esType;
     }
 
     /**

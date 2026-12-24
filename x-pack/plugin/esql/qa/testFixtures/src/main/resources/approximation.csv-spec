@@ -1469,6 +1469,77 @@ null             | fork2         | 100..2000  | 700        | null               
 ;
 
 
+Fork with exact stats and approximate inline stats in branches
+required_capability: approximation_v7
+required_capability: approximation_fork
+required_capability: approximation_inline_stats_v2
+request_stored: skip
+
+SET approximation={"rows":20000}\;
+FROM many_numbers
+| KEEP sv
+| FORK (WHERE sv <= 100 | STATS sum = SUM(sv))
+       (INLINE STATS avg = AVG(sv) | SORT sv DESC | LIMIT 1)
+| SORT _fork
+;
+
+// 5050 for stats, 16000..24000 for inline stats
+documents_found: 21000..29100
+approximation_applied: true
+
+sum:long | _fork:keyword | sv:integer | avg:double | _approximation_confidence_interval(sum):long | _approximation_certified(sum):boolean | _approximation_confidence_interval(avg):double | _approximation_certified(avg):boolean
+338350   | fork1         | null       | null       | [338350,338350]                              | true                                  | null                                           | null
+null     | fork2         | 700        | 440..490   | null                                         | null                                  | [440..490,440..490]                            | {any}
+;
+
+
+Fork with approximate stats and exact inline stats in branches
+required_capability: approximation_v7
+required_capability: approximation_fork
+required_capability: approximation_inline_stats_v2
+request_stored: skip
+
+SET approximation={"rows":20000}\;
+FROM many_numbers
+| KEEP sv
+| FORK (STATS total = SUM(sv))
+       (WHERE sv <= 100 | INLINE STATS sum = SUM(sv) BY sv)
+| SORT _fork, sv DESC
+| LIMIT 2
+;
+
+// 16000..24000 for stats, 5050 for inline stats, plus 5050 for results
+documents_found: 26000..34000
+approximation_applied: true
+
+total:long          | _fork:keyword | sum:long | sv:integer | _approximation_confidence_interval(total):long | _approximation_certified(total):boolean | _approximation_confidence_interval(sum):long | _approximation_certified(sum):boolean
+90000000..140000000 | fork1         | null     | null       | [90000000..140000000,90000000..140000000]      | {any}                                   | null                                         | null
+null                | fork2         | 10000    | 100        | null                                           | null                                    | [10000,10000]                                | true
+;
+
+Fork with approximate and exact inline stats in branches
+required_capability: approximation_v7
+required_capability: approximation_fork
+required_capability: approximation_inline_stats_v2
+request_stored: skip
+
+SET approximation={"rows":20000}\;
+FROM many_numbers
+| KEEP sv
+| FORK (INLINE STATS avg = AVG(sv) | SORT sv DESC | LIMIT 1)
+       (WHERE sv <= 100 | INLINE STATS sum = SUM(sv) | SORT sv DESC | LIMIT 1)
+| SORT _fork
+;
+
+// 16000..24000 for the first inline stats, 5050 for the second
+documents_found: 21000..29100
+approximation_applied: true
+
+sv:integer | avg:double | _fork:keyword | sum:long | _approximation_confidence_interval(avg):double | _approximation_certified(avg):boolean | _approximation_confidence_interval(sum):long | _approximation_certified(sum):boolean
+700        | 440..490   | fork1         | null     | [440..490,440..490]                            | {any}                                 | null                                         | null
+100        | null       | fork2         | 338350   | null                                           | null                                  | [338350,338350]                              | true
+;
+
 Subqueries before stats
 required_capability: approximation_v7
 required_capability: approximation_fork

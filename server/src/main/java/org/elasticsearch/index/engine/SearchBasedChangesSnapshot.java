@@ -78,8 +78,6 @@ public abstract class SearchBasedChangesSnapshot implements Translog.Snapshot, C
     private final long scanWindowSize;
     private long nextWindowStart;
     private boolean windowsExhausted;
-    private SeqNoBatchCollector.SeqNoBatch scanWindow;
-    private int scanWindowPosition;
 
     /**
      * Constructs a new snapshot for fetching changes within a sequence number range.
@@ -230,35 +228,14 @@ public abstract class SearchBasedChangesSnapshot implements Translog.Snapshot, C
     }
 
     /**
-     * Retrieves the next batch of at most {@code searchBatchSize} documents, ordered by sequence
-     * number and then by doc id. Documents with the same sequence number can be split across two
-     * batches, so callers must skip repeated sequence numbers.
-     *
-     * @return the next batch, which is empty when there are no more documents in the requested
-     *         range.
-     */
-    protected SeqNoBatchCollector.SeqNoBatch nextBatch() throws IOException {
-        if (scanWindow == null || scanWindowPosition == scanWindow.size()) {
-            scanWindow = scanNextWindow();
-            scanWindowPosition = 0;
-        }
-        int length = Math.min(searchBatchSize, scanWindow.size() - scanWindowPosition);
-        SeqNoBatchCollector.SeqNoBatch batch = scanWindow.slice(scanWindowPosition, length);
-        scanWindowPosition += length;
-        return batch;
-    }
-
-    /**
      * Retrieves the next whole window of documents, ordered by sequence number and then by doc id.
      * A window holds every copy of the sequence numbers it covers, so repeated sequence numbers
-     * are never split across two windows. A snapshot must use either this method or
-     * {@link #nextBatch()}, not both.
+     * are never split across two windows.
      *
      * @return the next window, which is empty when there are no more documents in the requested
      *         range.
      */
     protected SeqNoBatchCollector.SeqNoBatch nextWindow() throws IOException {
-        assert scanWindow == null : "nextWindow() must not be mixed with nextBatch()";
         return scanNextWindow();
     }
 

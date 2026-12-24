@@ -9,6 +9,7 @@
 
 package org.elasticsearch.index.engine;
 
+import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.index.IndexSettings;
@@ -16,6 +17,7 @@ import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.mapper.MapperService;
 import org.elasticsearch.index.mapper.SourceFieldMapper;
 import org.elasticsearch.index.translog.Translog;
+import org.elasticsearch.indices.recovery.RecoverySettings;
 
 import java.io.IOException;
 
@@ -49,7 +51,9 @@ public class LuceneSyntheticSourceChangesSnapshotTests extends SearchBasedChange
             fromSeqNo,
             toSeqNo,
             requiredFullRange,
-            accessStats
+            accessStats,
+            RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes(),
+            NoopCircuitBreaker.INSTANCE
         );
     }
 }

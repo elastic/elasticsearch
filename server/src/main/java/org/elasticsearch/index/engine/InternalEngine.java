@@ -4278,7 +4278,9 @@ public class InternalEngine extends Engine {
                     fromSeqNo,
                     toSeqNo,
                     requiredFullRange,
-                    accessStats
+                    accessStats,
+                    maxPreloadedSourceBytes,
+                    requestBreaker()
                 );
             } else {
                 snapshot = new LuceneChangesSnapshot(

@@ -256,7 +256,9 @@ public class SemanticInferenceMetadataFieldsRecoveryTests extends EngineTestCase
                 fromSeqNo,
                 toSeqNo,
                 requiredFullRange,
-                accessStats
+                accessStats,
+                RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes(),
+                NoopCircuitBreaker.INSTANCE
             );
         } else {
             return new LuceneChangesSnapshot(

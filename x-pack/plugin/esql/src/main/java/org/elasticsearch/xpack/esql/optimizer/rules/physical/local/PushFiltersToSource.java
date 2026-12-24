@@ -277,17 +277,19 @@ public class PushFiltersToSource extends PhysicalOptimizerRules.ParameterizedOpt
         }
 
         FormatReader formatReader = resolveFormatReader(externalExec.sourceType(), ctx);
-        FilterPushdownSupport pushdownSupport = formatReader != null ? formatReader.filterPushdownSupport() : null;
+        Map<String, String> renames = externalExec.declaredReadSpec().renames();
+        Set<String> physicalMultivaluedColumns = PhysicalNames.translateColumnNames(externalExec.multivaluedColumnNames(), renames);
+        FilterPushdownSupport baseSupport = formatReader != null ? formatReader.filterPushdownSupport() : null;
+        FilterPushdownSupport pushdownSupport = baseSupport != null ? baseSupport.withMultivaluedColumns(physicalMultivaluedColumns) : null;
         if (pushdownSupport == null) {
             return filterExec;
         }
 
-        // Withhold pushdown when the reader cannot honour skip_row on its filtered decode path. Parquet turns on
-        // late materialization the moment a predicate reaches it, and that path emits pages without the row-drop
-        // compaction, so a coercion failure would silently null the cell and keep the row -- null_field semantics
-        // for a skip_row read. Leaving the predicate in the FilterExec above the source costs the row-group and
-        // page-index skipping but keeps results correct on both counts: the filter still runs, and every batch
-        // goes through the decode path that drops rows.
+        // Withhold pushdown when the reader cannot honour skip_row on its filtered decode path: a reader whose
+        // late materialization emits pages without the row-drop compaction would silently null the cell of a
+        // coercion failure and keep the row -- null_field semantics for a skip_row read. Leaving the predicate in
+        // the FilterExec above the source costs the row-group and page-index skipping but keeps results correct on
+        // both counts: the filter still runs, and every batch goes through the decode path that drops rows.
         //
         // This must happen here, at the mint, rather than at the operator factory. The pushed filter is the only
         // signal the reader keys late materialization off, and by the time the factory sees the plan the FilterExec
@@ -347,7 +349,6 @@ public class PushFiltersToSource extends PhysicalOptimizerRules.ParameterizedOpt
         // mints must reference the file's PHYSICAL columns. Physicalize only the conjuncts handed to the mint; map the
         // returned pushed/remainder expressions back to logical (via inverse, NameId-preserving) so the plan's FilterExec
         // and reconciliation stay logical. No-op when the dataset declares no rename.
-        Map<String, String> renames = externalExec.declaredReadSpec().renames();
         Map<String, String> toLogical = PhysicalNames.inverse(renames);
         List<Expression> mintInput = PhysicalNames.translateExpressionNames(pushableCandidates, renames);
         // Invariant: no logical rename-source name may survive into the opaque predicate the reader receives. This is the

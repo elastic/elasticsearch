@@ -1951,6 +1951,7 @@ unmapped_source_stored | 8          | null   | none        | none               
 fillNullNullifyModeAllFieldsNoValuePreservesNullTyped
 required_capability: fillnull
 required_capability: optional_fields_nullify_tech_preview
+required_capability: fillnull_default_advice_only_when_fillable
 
 SET unmapped_fields="nullify"\;
 FROM partial_mapping_sample_data
@@ -1959,7 +1960,8 @@ FROM partial_mapping_sample_data
 | SORT @timestamp DESC
 | LIMIT 3
 ;
-warning:Line 4:3: [FILLNULL] the following fields have no default fill value for their type and were left unchanged: [@timestamp, unmapped_message]; provide an explicit value
+warning:Line 4:3: [FILLNULL] the following fields have no default fill value for their type and were left unchanged: [@timestamp]; provide an explicit value
+warning:Line 4:3: [FILLNULL] the following fields cannot be filled with any value and were left unchanged: [unmapped_message]
 
 @timestamp:date          | message:keyword        | unmapped_message:null
 2024-10-23T13:55:01.543Z | Connected to 10.1.0.1! | null
@@ -2237,4 +2239,39 @@ FROM partial_mapping_sample_data
 
 message:keyword | language_code:null | language_name:keyword
 42              | null               | null
+;
+
+// An INLINE STATS grouping alias named like the unmapped field that its definition reads. The field in the definition is an input
+// field, which is nullified, and the aggregate of that name is over the grouping.
+nullifyInlineStatsGroupingAliasOfTheUnmappedFieldItReads
+required_capability: inline_stats_fix_grouping_named_like_a_column_it_reads
+
+SET unmapped_fields="nullify"\;
+FROM partial_mapping_sample_data
+| INLINE STATS c = COUNT(*), m = MAX(unmapped_message) BY unmapped_message = TO_UPPER(unmapped_message)
+| KEEP message, c, m, unmapped_message
+| SORT message
+| LIMIT 2
+;
+
+message:keyword        | c:long | m:keyword | unmapped_message:keyword
+42                     | 7      | null      | null
+Connected to 10.1.0.1! | 7      | null      | null
+;
+
+// The grouping has another type than the nullified field of the same name that it reads.
+nullifyInlineStatsGroupingAliasOfAnotherTypeThanTheUnmappedFieldItReads
+required_capability: inline_stats_fix_grouping_named_like_a_column_it_reads
+
+SET unmapped_fields="nullify"\;
+FROM partial_mapping_sample_data
+| INLINE STATS c = COUNT(*) BY unmapped_message = LENGTH(unmapped_message)
+| KEEP message, unmapped_message, c
+| SORT message
+| LIMIT 2
+;
+
+message:keyword        | unmapped_message:integer | c:long
+42                     | null                     | 7
+Connected to 10.1.0.1! | null                     | 7
 ;

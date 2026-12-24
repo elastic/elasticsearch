@@ -64,6 +64,47 @@
             }
           }
         },
+        "kibana": {
+          "properties": {
+            "object": {
+              "properties": {
+                "id": {
+                  "type": "keyword"
+                },
+                "type": {
+                  "type": "keyword"
+                }
+              }
+            },
+            "execution_context": {
+              "properties": {
+                "type": {
+                  "type": "keyword"
+                },
+                "name": {
+                  "type": "keyword"
+                },
+                "id": {
+                  "type": "keyword"
+                },
+                "leaf": {
+                  "properties": {
+                    "type": {
+                      "type": "keyword"
+                    },
+                    "name": {
+                      "type": "keyword"
+                    },
+                    "id": {
+                      "type": "keyword",
+                      "index": false
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
         "elasticsearch": {
           "properties": {
             "task": {
@@ -253,6 +294,10 @@
                       "index": false
                     }
                   }
+                },
+                "cancelled": {
+                  "type": "boolean",
+                  "index": false
                 },
                 "timed_out": {
                   "type": "boolean",

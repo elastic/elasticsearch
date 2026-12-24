@@ -53,7 +53,7 @@ public class ThirdPartyAuditPrecommitPlugin extends PrecommitPlugin {
         }
         TaskProvider<ExportElasticsearchBuildResourcesTask> resourcesTask = project.getTasks()
             .register("thirdPartyAuditResources", ExportElasticsearchBuildResourcesTask.class);
-        Path resourcesDir = project.getBuildDir().toPath().resolve("third-party-audit-config");
+        Path resourcesDir = project.getLayout().getBuildDirectory().dir("third-party-audit-config").get().getAsFile().toPath();
         resourcesTask.configure(t -> {
             t.setOutputDir(resourcesDir.toFile());
             t.copy("forbidden/third-party-audit.txt");

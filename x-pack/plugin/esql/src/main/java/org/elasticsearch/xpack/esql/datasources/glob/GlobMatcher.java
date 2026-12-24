@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.datasources.glob;
 
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 
 import java.util.ArrayList;
@@ -112,6 +113,81 @@ final class GlobMatcher {
 
     boolean needsRecursion() {
         return recursive;
+    }
+
+    /**
+     * A directory segment proved non-empty; {@code literal} is non-null only when the segment
+     * consists solely of literal characters and therefore matches one exact directory name.
+     */
+    record DirectorySegment(@Nullable String literal) {}
+
+    /**
+     * Returns one {@link DirectorySegment} per directory segment before the filename when this
+     * glob has no {@code **} globstar segments and every directory segment is provably non-empty
+     * (rejects bare {@code *}, {@code {a,}}, and empty {@code //}). Returns {@code null}
+     * otherwise, or if the filename segment is a globstar.
+     */
+    @Nullable
+    List<DirectorySegment> fixedNonEmptyDirectorySegments() {
+        for (Segment segment : segments) {
+            if (segment.globstar()) {
+                return null;
+            }
+        }
+        int dirCount = segments.size() - 1;
+        if (dirCount < 0) {
+            return null;
+        }
+        List<DirectorySegment> out = new ArrayList<>(dirCount);
+        for (int i = 0; i < dirCount; i++) {
+            List<Token> tokens = segments.get(i).tokens();
+            if (tokensMatchNonEmpty(tokens) == false) {
+                return null;
+            }
+            out.add(new DirectorySegment(exactLiteral(tokens)));
+        }
+        return out;
+    }
+
+    private static boolean tokensMatchNonEmpty(List<Token> tokens) {
+        for (Token token : tokens) {
+            boolean guaranteed = switch (token) {
+                case Literal(String text) -> text.isEmpty() == false;
+                case Star ignored -> false;
+                case AnyChar ignored -> true;
+                case CharClass ignored -> true;
+                case Alternation(List<List<Token>> alternatives) -> {
+                    if (alternatives.isEmpty()) {
+                        yield false;
+                    }
+                    boolean allNonEmpty = true;
+                    for (List<Token> alt : alternatives) {
+                        if (tokensMatchNonEmpty(alt) == false) {
+                            allNonEmpty = false;
+                            break;
+                        }
+                    }
+                    yield allNonEmpty;
+                }
+            };
+            if (guaranteed) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    @Nullable
+    private static String exactLiteral(List<Token> tokens) {
+        StringBuilder sb = new StringBuilder();
+        for (Token token : tokens) {
+            if (token instanceof Literal(String text)) {
+                sb.append(text);
+            } else {
+                return null;
+            }
+        }
+        return sb.toString();
     }
 
     /**

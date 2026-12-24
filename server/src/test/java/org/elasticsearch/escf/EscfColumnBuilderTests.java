@@ -29,6 +29,7 @@ import java.util.List;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
+import static org.elasticsearch.sourcebatch.SliceTestUtils.slice;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 
@@ -137,6 +138,27 @@ public class EscfColumnBuilderTests extends ESTestCase {
             spelled.addArray(SourceValueType.FIXED_ARRAY, packed, new XContentString.UTF8Bytes[] { utf8("1.50"), utf8("2.50") });
             plain.addArray(SourceValueType.FIXED_ARRAY, packed);
             assertThat(spelled.ramBytesUsed() - plain.ramBytesUsed(), greaterThanOrEqualTo((long) "1.502.50".length()));
+        }
+    }
+
+    /**
+     * A union keeps a spelling in the row's own bytes, so the union's pages count it. The spellings here fill whole pages, so the
+     * spelled union holds that many more pages than the plain one.
+     */
+    public void testRamBytesUsedCountsUnionSpellings() {
+        XContentString.UTF8Bytes spelling = utf8("1.50");
+        int doubles = PageCacheRecycler.BYTE_PAGE_SIZE;
+        try (EscfColumnBuilder spelled = builder(); EscfColumnBuilder plain = builder()) {
+            spelled.addString(utf8("x"));
+            plain.addString(utf8("x"));
+            for (int i = 0; i < doubles; i++) {
+                spelled.addDouble(1.5, spelling);
+                plain.addDouble(1.5);
+            }
+            assertThat(spelled.ramBytesUsed() - plain.ramBytesUsed(), greaterThanOrEqualTo((long) doubles * spelling.length()));
+            EscfColumn col = EscfColumn.from(spelled.finish(doubles + 1));
+            assertEquals(EscfColumnKind.UNION, col.kind());
+            assertEquals(SourceValueType.DOUBLE_TEXT, col.getTypeByte(1));
         }
     }
 
@@ -451,7 +473,7 @@ public class EscfColumnBuilderTests extends ESTestCase {
         assertTrue(sparseColumn.hasPresentDoc());
         // a window that does not contain the present document
         if (presentDoc > 0) {
-            assertFalse(sparseColumn.sliceInternal(0, presentDoc).hasPresentDoc());
+            assertFalse(slice(sparseColumn, 0, presentDoc).hasPresentDoc());
         }
 
         assertFalse(EscfColumn.from(builder().finish(0)).hasPresentDoc());
@@ -469,7 +491,7 @@ public class EscfColumnBuilderTests extends ESTestCase {
         assertNull("after from(), dense column still has null validity", col.validity);
 
         // Slice a dense column: the window must also be null.
-        EscfColumn slice = col.sliceInternal(1, 2);
+        EscfColumn slice = slice(col, 1, 3);
         assertNull("slicing a dense column produces a null validity", slice.validity);
 
         // Round-trip through codec; the validity stays null.
@@ -1272,24 +1294,117 @@ public class EscfColumnBuilderTests extends ESTestCase {
     }
 
     // A double's stored spelling lives in the sidecar of a dense DOUBLE column, or of an ARRAY column's DOUBLE child. A
-    // column that is promoted to a union drops its spellings, pinned below until union rows carry them.
+    // column that is promoted to a union keeps it in a DOUBLE_TEXT row or element.
 
-    public void testPromotionToUnionDropsTheSpelling() {
+    public void testPromotionToUnionKeepsTheSpelling() {
         EscfColumnBuilder b = new EscfColumnBuilder(CollisionPolicy.SPLIT);
         b.addDouble(1.9, utf8("1.90"));
         b.addDouble(2.5);
         b.addAbsent();
         b.addString(utf8("x"));
-        EscfColumnData data = b.finish(4);
+        b.addDouble(7.5, utf8("7.50"));
+        EscfColumnData data = b.finish(5);
         assertEquals(EscfColumnKind.UNION, data.kind());
         assertNull("a union has no spellings sidecar", data.lexicalForms());
         EscfColumn col = EscfColumn.from(data);
-        assertEquals(SourceValueType.DOUBLE, col.getTypeByte(0));
+        assertEquals(SourceValueType.DOUBLE_TEXT, col.getTypeByte(0));
         assertEquals(1.9, col.getDoubleValue(0), 0.0);
+        assertEquals("1.90", col.getStringValue(0).string());
         assertEquals(SourceValueType.DOUBLE, col.getTypeByte(1));
         assertEquals(2.5, col.getDoubleValue(1), 0.0);
+        assertEquals("2.5", col.getStringValue(1).string());
         assertTrue(col.isAbsent(2));
         assertEquals("x", col.getStringValue(3).string());
+        // added after the promotion
+        assertEquals(SourceValueType.DOUBLE_TEXT, col.getTypeByte(4));
+        assertEquals(7.5, col.getDoubleValue(4), 0.0);
+        assertEquals("7.50", col.getStringValue(4).string());
+    }
+
+    public void testArrayPromotedToUnionKeepsTheSpellings() {
+        EscfColumnBuilder b = new EscfColumnBuilder(CollisionPolicy.SPLIT);
+        b.beginArray(0);
+        b.appendFixedBits(EscfColumnKind.DOUBLE, Double.doubleToRawLongBits(1.9), bytesRef("1.90"));
+        b.appendFixedBits(EscfColumnKind.DOUBLE, Double.doubleToRawLongBits(2.5));
+        b.endArray();
+        b.beginArray(1);
+        b.appendFixedBits(EscfColumnKind.DOUBLE, Double.doubleToRawLongBits(3.5));
+        b.endArray();
+        b.addDouble(4.5);
+        EscfColumn col = EscfColumn.from(b.finish(3));
+        assertEquals(EscfColumnKind.UNION, col.kind());
+        assertEquals(SourceValueType.UNION_ARRAY, col.getTypeByte(0));
+        assertEquals(List.of(SourceValueType.DOUBLE_TEXT, SourceValueType.DOUBLE), arrayTypes(col, 0));
+        assertEquals(List.of("1.90", "2.5"), arrayTexts(col, 0));
+        // a row without spellings stays a fixed array
+        assertEquals(SourceValueType.FIXED_ARRAY, col.getTypeByte(1));
+        assertEquals(List.of("3.5"), arrayTexts(col, 1));
+        assertEquals(4.5, col.getDoubleValue(2), 0.0);
+    }
+
+    /** Spellings that fill several pages of their buffer are read at the right place when the array column becomes a union. */
+    public void testArrayPromotedToUnionKeepsSpellingsAcrossPages() {
+        int rows = PageCacheRecycler.BYTE_PAGE_SIZE / 2;
+        byte[] packed = packedDoubles(1.5, 2.5);
+        EscfColumnBuilder b = new EscfColumnBuilder(CollisionPolicy.SPLIT);
+        for (int r = 0; r < rows; r++) {
+            String second = "2.5" + "0".repeat(1 + r % 3);
+            b.addArray(SourceValueType.FIXED_ARRAY, packed, new XContentString.UTF8Bytes[] { utf8("1.50"), utf8(second) });
+        }
+        b.addDouble(7.5);
+        EscfColumn col = EscfColumn.from(b.finish(rows + 1));
+        assertEquals(EscfColumnKind.UNION, col.kind());
+        for (int r = 0; r < rows; r++) {
+            assertEquals("row " + r, List.of("1.50", "2.5" + "0".repeat(1 + r % 3)), arrayTexts(col, r));
+        }
+    }
+
+    public void testStringElementAfterSpelledElementKeepsTheSpelling() {
+        EscfColumnBuilder b = new EscfColumnBuilder(CollisionPolicy.SPLIT);
+        b.beginArray(0);
+        b.appendFixedBits(EscfColumnKind.DOUBLE, Double.doubleToRawLongBits(1.9), bytesRef("1.90"));
+        b.appendString(utf8("x"));
+        b.appendFixedBits(EscfColumnKind.DOUBLE, Double.doubleToRawLongBits(7.5), bytesRef("7.50"));
+        b.endArray();
+        EscfColumn col = EscfColumn.from(b.finish(1));
+        assertEquals(EscfColumnKind.UNION, col.kind());
+        assertEquals(List.of(SourceValueType.DOUBLE_TEXT, SourceValueType.STRING, SourceValueType.DOUBLE_TEXT), arrayTypes(col, 0));
+        assertEquals(List.of("1.90", "x", "7.50"), arrayTexts(col, 0));
+    }
+
+    public void testPackedArrayWithSpellingsGoesInlineOnAUnion() {
+        long[] bits = { Double.doubleToRawLongBits(12.4), Double.doubleToRawLongBits(1.9) };
+        byte[] packed = SourceBatchEncodeHelper.packFixedArray(SourceValueType.DOUBLE, bits, new Object[2], 2);
+        EscfColumnBuilder b = new EscfColumnBuilder(CollisionPolicy.SPLIT);
+        b.addString(utf8("x"));
+        b.addArray(SourceValueType.FIXED_ARRAY, packed, new XContentString.UTF8Bytes[] { utf8("12.40"), null });
+        EscfColumn col = EscfColumn.from(b.finish(2));
+        assertEquals(EscfColumnKind.UNION, col.kind());
+        assertEquals(SourceValueType.UNION_ARRAY, col.getTypeByte(1));
+        assertEquals(List.of(SourceValueType.DOUBLE_TEXT, SourceValueType.DOUBLE), arrayTypes(col, 1));
+        assertEquals(List.of("12.40", "1.9"), arrayTexts(col, 1));
+    }
+
+    public void testPackedFloatArrayWithSpellingsStaysFloatOnAUnion() {
+        EscfColumnBuilder b = new EscfColumnBuilder(CollisionPolicy.SPLIT);
+        b.addString(utf8("x"));
+        b.addArray(SourceValueType.FIXED_ARRAY, packedFloats(1.1f, 2.5f), new XContentString.UTF8Bytes[] { utf8("1.1"), null });
+        EscfColumn col = EscfColumn.from(b.finish(2));
+        assertEquals(EscfColumnKind.UNION, col.kind());
+        assertEquals(SourceValueType.FIXED_ARRAY, col.getTypeByte(1));
+        assertEquals(List.of(1.1f, 2.5f), arrayFloats(col, 1));
+    }
+
+    public void testPackedArrayOfDoubleTextBecomesColumnarChildWithSidecar() {
+        long[] bits = { Double.doubleToRawLongBits(12.4), Double.doubleToRawLongBits(1.9) };
+        Object[] spellings = { utf8("12.40"), utf8("1.90") };
+        byte[] packed = SourceBatchEncodeHelper.packFixedArray(SourceValueType.DOUBLE_TEXT, bits, spellings, 2);
+        EscfColumnBuilder b = new EscfColumnBuilder(CollisionPolicy.SPLIT);
+        b.addArray(SourceValueType.FIXED_ARRAY, packed);
+        EscfColumnData data = b.finish(1);
+        assertEquals(EscfColumnKind.ARRAY, data.kind());
+        assertEquals(EscfColumnKind.DOUBLE, data.child().kind());
+        assertEquals(List.of("12.40", "1.90"), arrayTexts(EscfColumn.from(data), 0));
     }
 
     public void testDoubleColumnWithSpellingStaysDouble() {
@@ -1404,6 +1519,15 @@ public class EscfColumnBuilderTests extends ESTestCase {
         List<String> out = new ArrayList<>();
         while (r.next()) {
             out.add(r.textValue().string());
+        }
+        return out;
+    }
+
+    private static List<Byte> arrayTypes(EscfColumn col, int row) {
+        ArrayReader r = col.getArrayValue(row);
+        List<Byte> out = new ArrayList<>();
+        while (r.next()) {
+            out.add(r.type());
         }
         return out;
     }
@@ -2092,7 +2216,7 @@ public class EscfColumnBuilderTests extends ESTestCase {
         assertFalse(r.next());
     }
 
-    /** A FIXED_ARRAY of FLOAT elements as the encoder packs it: the shared type byte, then the raw LE float bits. */
+    /** A FIXED_ARRAY of DOUBLE elements as the encoder packs it: the shared type byte, then the raw LE double bits. */
     private static byte[] packedDoubles(double... values) {
         long[] bits = new long[values.length];
         for (int i = 0; i < values.length; i++) {
@@ -2101,6 +2225,7 @@ public class EscfColumnBuilderTests extends ESTestCase {
         return SourceBatchEncodeHelper.packFixedArray(SourceValueType.DOUBLE, bits, new Object[values.length], values.length);
     }
 
+    /** A FIXED_ARRAY of FLOAT elements as the encoder packs it: the shared type byte, then the raw LE float bits. */
     private static byte[] packedFloats(float... values) {
         long[] bits = new long[values.length];
         for (int i = 0; i < values.length; i++) {

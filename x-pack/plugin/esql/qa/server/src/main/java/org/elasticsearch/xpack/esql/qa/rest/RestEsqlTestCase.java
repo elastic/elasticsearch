@@ -402,6 +402,45 @@ public abstract class RestEsqlTestCase extends ESRestTestCase {
         assertEquals(expectedTextBody("tsv", count, null), runEsqlAsTextWithFormat(builder, "tsv", null, mode));
     }
 
+    // In the Java literals below, \t and \n are a real tab and newline, and \\ is a backslash. Each test gives the value and
+    // the field that csv and tsv write for it.
+
+    public void testTextFormatsTab() throws IOException {
+        assertTextFormatsWrite("x\ty", "x\ty", "x\\ty");
+    }
+
+    public void testTextFormatsNewline() throws IOException {
+        assertTextFormatsWrite("x\ny", "\"x\ny\"", "x\\ny");
+    }
+
+    public void testTextFormatsBackslash() throws IOException {
+        assertTextFormatsWrite("x\\y", "x\\y", "x\\\\y");
+    }
+
+    public void testTextFormatsBackslashBeforeT() throws IOException {
+        assertTextFormatsWrite("x\\ty", "x\\ty", "x\\\\ty");
+    }
+
+    public void testTextFormatsBackslashBeforeN() throws IOException {
+        assertTextFormatsWrite("x\\ny", "x\\ny", "x\\\\ny");
+    }
+
+    /**
+     * Writes a one-column row that holds {@code value} as {@code csv} and as {@code tsv}, and checks the field each wrote for
+     * it. {@code csv} quotes a field that holds a newline and writes everything else as it is. {@code tsv} keeps the row on a
+     * single line by writing a tab as {@code \t}, a newline as {@code \n} and a backslash as {@code \\}, so a backslash
+     * followed by {@code t} or {@code n} stays apart from a tab or a newline.
+     */
+    private void assertTextFormatsWrite(String value, String csv, String tsv) throws IOException {
+        String query = "row v = " + esqlStringLiteral(value) + " | limit 1";
+        assertEquals("v\r\n" + csv + "\r\n", runEsqlAsTextWithFormat(requestObjectBuilder().query(query), "csv", null, mode));
+        assertEquals("v\n" + tsv + "\n", runEsqlAsTextWithFormat(requestObjectBuilder().query(query), "tsv", null, mode));
+    }
+
+    private static String esqlStringLiteral(String value) {
+        return '"' + value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\t", "\\t").replace("\n", "\\n") + '"';
+    }
+
     public void testCSVNoHeaderMode() throws IOException {
         bulkLoadTestData(1);
         var builder = requestObjectBuilder().query(fromIndex() + " | keep keyword, integer | sort integer asc | limit 100");
@@ -965,7 +1004,7 @@ public abstract class RestEsqlTestCase extends ESRestTestCase {
                         .params("[{\"cmd\" : {\"identifier\" : \"" + command.getKey() + "\"}}]")
                 )
             );
-            error = re.getMessage();
+            error = re.getMessage().replaceAll("\\\\\n\s+\\\\", "");
             assertThat(error, containsString("ParsingException"));
             assertThat(error, containsString("line 1:23: mismatched input '?cmd' expecting {"));
             assertThat(error, containsString("'dissect', 'eval', 'grok', 'limit', 'rerank', 'sample', 'sort'"));

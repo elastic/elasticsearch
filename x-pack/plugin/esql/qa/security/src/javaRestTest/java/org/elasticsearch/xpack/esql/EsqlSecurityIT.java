@@ -1107,12 +1107,12 @@ public class EsqlSecurityIT extends ESRestTestCase {
         );
         createIndex("eql-events", Settings.EMPTY, """
             "properties":{"@timestamp":{"type":"date"},"event":{"properties":{"category":{"type":"keyword"}}},\
-            "message":{"type":"keyword"}}
+            "message":{"type":"keyword"},"host":{"type":"keyword"}}
             """);
         for (String doc : List.of("""
-            {"@timestamp":"2024-01-01T00:00:01Z","event":{"category":"process"},"message":"a"}""", """
-            {"@timestamp":"2024-01-01T00:00:02Z","event":{"category":"process"},"message":"b"}""", """
-            {"@timestamp":"2024-01-01T00:00:03Z","event":{"category":"network"},"message":"c"}""")) {
+            {"@timestamp":"2024-01-01T00:00:01Z","event":{"category":"process"},"message":"a","host":"h1"}""", """
+            {"@timestamp":"2024-01-01T00:00:02Z","event":{"category":"process"},"message":"b","host":"h1"}""", """
+            {"@timestamp":"2024-01-01T00:00:03Z","event":{"category":"network"},"message":"c","host":"h1"}""")) {
             Request indexDoc = new Request("POST", "/eql-events/_doc");
             indexDoc.setJsonEntity(doc);
             assertOK(client().performRequest(indexDoc));
@@ -1131,6 +1131,30 @@ public class EsqlSecurityIT extends ESRestTestCase {
         Response network = runESQLCommand("eql_dls_user", "EQL eql-events \"network where true\" WITH {\"size\": 100} | KEEP message");
         assertOK(network);
         assertThat(entityAsMap(network).get("values"), equalTo(List.of()));
+
+        for (String mode : List.of("sample", "sequence")) {
+            String acrossCategories = "EQL eql-events \""
+                + mode
+                + " by host [process where true] [network where true]\" WITH {\"size\": 100}"
+                + " | KEEP _sequence_stage, event.category | SORT _sequence_stage";
+            Response admin = runESQLCommand("test-admin", acrossCategories);
+            assertOK(admin);
+            assertThat(mode, entityAsMap(admin).get("values"), equalTo(List.of(List.of(0, "process"), List.of(1, "network"))));
+
+            Response hidden = runESQLCommand("eql_dls_user", acrossCategories);
+            assertOK(hidden);
+            assertThat(mode, entityAsMap(hidden).get("values"), equalTo(List.of()));
+
+            Response visible = runESQLCommand(
+                "eql_dls_user",
+                "EQL eql-events \""
+                    + mode
+                    + " by host [process where true] [process where true]\" WITH {\"size\": 100} | KEEP message"
+                    + " | SORT message"
+            );
+            assertOK(visible);
+            assertThat(mode, entityAsMap(visible).get("values"), equalTo(List.of(List.of("a"), List.of("b"))));
+        }
 
         // user2 has no privilege on eql-events: the EQL command is denied at resolution exactly like FROM.
         ResponseException denied = expectThrows(

@@ -7,15 +7,21 @@
 
 package org.elasticsearch.xpack.esql.datasources;
 
+import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.env.Environment;
+import org.elasticsearch.env.NodeEnvironment;
+import org.elasticsearch.logging.LogManager;
+import org.elasticsearch.logging.Logger;
 import org.elasticsearch.telemetry.metric.MeterRegistry;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.watcher.ResourceWatcherService;
+import org.elasticsearch.xpack.esql.datasources.cache.DiskSlabByteCache;
+import org.elasticsearch.xpack.esql.datasources.cache.ExternalByteCache;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalSourceCacheSettings;
 import org.elasticsearch.xpack.esql.datasources.spi.AdmissionTracker;
 import org.elasticsearch.xpack.esql.datasources.spi.Configured;
@@ -38,10 +44,11 @@ import org.elasticsearch.xpack.esql.datasources.spi.StorageProviderFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageProviderServices;
 import org.elasticsearch.xpack.esql.datasources.spi.TableCatalog;
 import org.elasticsearch.xpack.esql.datasources.spi.TableCatalogFactory;
-import org.elasticsearch.xpack.esql.datasources.spi.TestConnectionNotSupportedException;
 
 import java.io.Closeable;
 import java.io.IOException;
+import java.nio.file.FileStore;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -65,6 +72,8 @@ import java.util.function.Consumer;
  */
 public final class DataSourceModule implements Closeable {
 
+    private static final Logger logger = LogManager.getLogger(DataSourceModule.class);
+
     private final StorageProviderRegistry storageProviderRegistry;
     private final FormatReaderRegistry formatReaderRegistry;
     private final Map<String, ExternalSourceFactory> sourceFactories;
@@ -84,6 +93,10 @@ public final class DataSourceModule implements Closeable {
     @Nullable
     private final AdmissionStallWatchdog admissionWatchdog;
     private final NodeByteBudget nodeByteBudget;
+    @Nullable
+    private final DatasetListingService listingService;
+    @Nullable
+    private final DiskSlabByteCache diskByteCache;
 
     public DataSourceModule(
         List<DataSourcePlugin> dataSourcePlugins,
@@ -279,6 +292,179 @@ public final class DataSourceModule implements Closeable {
         @Nullable DatasetListingService listingService,
         BooleanSupplier externalSourceCacheEnabled
     ) {
+        this(
+            dataSourcePlugins,
+            capabilities,
+            settings,
+            blockFactory,
+            executor,
+            credentials,
+            managedIdentityEnabled,
+            federatedIdentityEnabled,
+            threadPool,
+            environment,
+            resourceWatcherService,
+            meterRegistry,
+            localFileAccess,
+            splitDiscoveryExecutor,
+            listingService,
+            externalSourceCacheEnabled,
+            (NodeEnvironment) null
+        );
+    }
+
+    public DataSourceModule(
+        List<DataSourcePlugin> dataSourcePlugins,
+        DataSourceCapabilities capabilities,
+        Settings settings,
+        BlockFactory blockFactory,
+        ExecutorService executor,
+        DataSourceCredentials credentials,
+        BooleanSupplier managedIdentityEnabled,
+        BooleanSupplier federatedIdentityEnabled,
+        @Nullable ThreadPool threadPool,
+        @Nullable Environment environment,
+        @Nullable ResourceWatcherService resourceWatcherService,
+        @Nullable MeterRegistry meterRegistry,
+        LocalFileAccess localFileAccess,
+        @Nullable ExecutorService splitDiscoveryExecutor,
+        @Nullable DatasetListingService listingService,
+        BooleanSupplier externalSourceCacheEnabled,
+        @Nullable NodeEnvironment nodeEnvironment
+    ) {
+        this(
+            dataSourcePlugins,
+            capabilities,
+            settings,
+            blockFactory,
+            executor,
+            credentials,
+            managedIdentityEnabled,
+            federatedIdentityEnabled,
+            threadPool,
+            environment,
+            resourceWatcherService,
+            meterRegistry,
+            localFileAccess,
+            splitDiscoveryExecutor,
+            listingService,
+            externalSourceCacheEnabled,
+            nodeEnvironment,
+            null
+        );
+    }
+
+    public DataSourceModule(
+        List<DataSourcePlugin> dataSourcePlugins,
+        DataSourceCapabilities capabilities,
+        Settings settings,
+        BlockFactory blockFactory,
+        ExecutorService executor,
+        DataSourceCredentials credentials,
+        BooleanSupplier managedIdentityEnabled,
+        BooleanSupplier federatedIdentityEnabled,
+        @Nullable ThreadPool threadPool,
+        @Nullable Environment environment,
+        @Nullable ResourceWatcherService resourceWatcherService,
+        @Nullable MeterRegistry meterRegistry,
+        LocalFileAccess localFileAccess,
+        @Nullable ExecutorService splitDiscoveryExecutor,
+        @Nullable DatasetListingService listingService,
+        BooleanSupplier externalSourceCacheEnabled,
+        @Nullable NodeEnvironment nodeEnvironment,
+        @Nullable ClusterSettings clusterSettings
+    ) {
+        this(
+            dataSourcePlugins,
+            capabilities,
+            settings,
+            blockFactory,
+            executor,
+            credentials,
+            managedIdentityEnabled,
+            federatedIdentityEnabled,
+            threadPool,
+            environment,
+            resourceWatcherService,
+            meterRegistry,
+            localFileAccess,
+            splitDiscoveryExecutor,
+            listingService,
+            externalSourceCacheEnabled,
+            nodeEnvironment != null && nodeEnvironment.hasNodeFile() && nodeEnvironment.dataPaths().length > 0
+                ? nodeEnvironment.dataPaths()[0].path.resolve(DiskSlabByteCache.DIR_NAME)
+                : null,
+            nodeEnvironment != null && nodeEnvironment.hasNodeFile() && nodeEnvironment.dataPaths().length > 0
+                ? nodeEnvironment.dataPaths()[0].fileStore
+                : null,
+            clusterSettings
+        );
+    }
+
+    DataSourceModule(
+        List<DataSourcePlugin> dataSourcePlugins,
+        DataSourceCapabilities capabilities,
+        Settings settings,
+        BlockFactory blockFactory,
+        ExecutorService executor,
+        DataSourceCredentials credentials,
+        BooleanSupplier managedIdentityEnabled,
+        BooleanSupplier federatedIdentityEnabled,
+        @Nullable ThreadPool threadPool,
+        @Nullable Environment environment,
+        @Nullable ResourceWatcherService resourceWatcherService,
+        @Nullable MeterRegistry meterRegistry,
+        LocalFileAccess localFileAccess,
+        @Nullable ExecutorService splitDiscoveryExecutor,
+        @Nullable DatasetListingService listingService,
+        BooleanSupplier externalSourceCacheEnabled,
+        @Nullable Path diskCacheDir,
+        @Nullable FileStore diskCacheFileStore
+    ) {
+        this(
+            dataSourcePlugins,
+            capabilities,
+            settings,
+            blockFactory,
+            executor,
+            credentials,
+            managedIdentityEnabled,
+            federatedIdentityEnabled,
+            threadPool,
+            environment,
+            resourceWatcherService,
+            meterRegistry,
+            localFileAccess,
+            splitDiscoveryExecutor,
+            listingService,
+            externalSourceCacheEnabled,
+            diskCacheDir,
+            diskCacheFileStore,
+            null
+        );
+    }
+
+    DataSourceModule(
+        List<DataSourcePlugin> dataSourcePlugins,
+        DataSourceCapabilities capabilities,
+        Settings settings,
+        BlockFactory blockFactory,
+        ExecutorService executor,
+        DataSourceCredentials credentials,
+        BooleanSupplier managedIdentityEnabled,
+        BooleanSupplier federatedIdentityEnabled,
+        @Nullable ThreadPool threadPool,
+        @Nullable Environment environment,
+        @Nullable ResourceWatcherService resourceWatcherService,
+        @Nullable MeterRegistry meterRegistry,
+        LocalFileAccess localFileAccess,
+        @Nullable ExecutorService splitDiscoveryExecutor,
+        @Nullable DatasetListingService listingService,
+        BooleanSupplier externalSourceCacheEnabled,
+        @Nullable Path diskCacheDir,
+        @Nullable FileStore diskCacheFileStore,
+        @Nullable ClusterSettings clusterSettings
+    ) {
         this.capabilities = capabilities;
         this.credentials = credentials;
         // Always create a live accumulator so phone-home counters work even when APM is disabled.
@@ -299,6 +485,42 @@ public final class DataSourceModule implements Closeable {
             admissionTracker = watchdog;
         }
         this.admissionWatchdog = watchdog;
+
+        Settings effectiveSettings = settings != null ? settings : Settings.EMPTY;
+        boolean diskCacheEnabled = ExternalSourceCacheSettings.DISK_CACHE_ENABLED.get(effectiveSettings);
+        long diskCacheMaxSize = ExternalSourceCacheSettings.DISK_CACHE_MAX_SIZE.get(effectiveSettings).getBytes();
+        boolean diskCacheRangeReads = ExternalSourceCacheSettings.DISK_CACHE_RANGE_READS_ENABLED.get(effectiveSettings);
+        DiskSlabByteCache.DataAdmission diskCacheAdmission = DiskSlabByteCache.DataAdmission.parse(
+            ExternalSourceCacheSettings.DISK_CACHE_DATA_ADMISSION.get(effectiveSettings)
+        );
+        DiskSlabByteCache createdDiskCache = null;
+        if (diskCacheEnabled && diskCacheMaxSize > 0 && diskCacheDir != null) {
+            try {
+                createdDiskCache = DiskSlabByteCache.openFromDataPath(
+                    diskCacheDir,
+                    diskCacheFileStore,
+                    diskCacheMaxSize,
+                    diskCacheRangeReads,
+                    diskCacheAdmission,
+                    effectiveSettings,
+                    clusterSettings
+                );
+                if (createdDiskCache != null) {
+                    logger.info(
+                        "ES|QL disk byte cache enabled at [{}] (max_size=[{}], effective_max=[{}], range_reads=[{}], admission=[{}])",
+                        diskCacheDir,
+                        diskCacheMaxSize,
+                        createdDiskCache.maxWeightBytes(),
+                        diskCacheRangeReads,
+                        diskCacheAdmission
+                    );
+                }
+            } catch (IOException e) {
+                logger.warn(() -> "failed to initialize ES|QL disk byte cache at [" + diskCacheDir + "]; continuing without disk cache", e);
+            }
+        }
+        this.diskByteCache = createdDiskCache;
+
         this.storageProviderRegistry = new StorageProviderRegistry(
             settings,
             credentials,
@@ -306,209 +528,293 @@ public final class DataSourceModule implements Closeable {
             retryScheduler,
             effectiveLocalFileAccess,
             admissionTracker,
-            threadPool != null ? threadPool.getThreadContext() : null
+            threadPool != null ? threadPool.getThreadContext() : null,
+            this.diskByteCache,
+            diskCacheRangeReads
         );
 
         this.codecRegistry = new DecompressionCodecRegistry();
-        for (DataSourcePlugin plugin : dataSourcePlugins) {
-            for (DecompressionCodec codec : plugin.decompressionCodecs(settings, executor)) {
-                this.codecRegistry.register(codec);
-            }
-        }
-        this.nodeByteBudget = NodeByteBudgetService.forHeap();
-        this.formatReaderRegistry = new FormatReaderRegistry(this.codecRegistry, this.nodeByteBudget);
-        this.formatReaderRegistry.setAdmissionTracker(admissionTracker);
-
-        Map<String, ExternalSourceFactory> sourceFactoryMap = new LinkedHashMap<>();
-        Map<String, SourceOperatorFactoryProvider> operatorFactoryProviders = new HashMap<>();
         List<Closeable> closeables = new ArrayList<>();
-        Map<String, String> registeredSchemes = new HashMap<>();
-        Map<String, String> tcTypeToScheme = new HashMap<>();
-
-        for (DataSourcePlugin plugin : dataSourcePlugins) {
-            plugin.testConnectionSchemes().forEach((type, scheme) -> {
-                if (tcTypeToScheme.putIfAbsent(type, scheme) != null) {
-                    throw new IllegalStateException("duplicate testConnectionSchemes entry for type [" + type + "]");
+        if (this.diskByteCache != null) {
+            closeables.add(this.diskByteCache);
+        }
+        FormatReaderRegistry formatReaders = null;
+        try {
+            ExternalByteCache discoveredExternalByteCache = this.diskByteCache;
+            String externalByteCacheOwner = this.diskByteCache != null ? DiskSlabByteCache.class.getName() : null;
+            for (DataSourcePlugin plugin : dataSourcePlugins) {
+                for (DecompressionCodec codec : plugin.decompressionCodecs(settings, executor)) {
+                    this.codecRegistry.register(codec);
                 }
-            });
-
-            LazyPluginState state = new LazyPluginState(
-                plugin,
-                settings,
-                executor,
-                environment,
-                resourceWatcherService,
-                CredentialPolicy.of(managedIdentityEnabled, federatedIdentityEnabled)
-            );
-
-            // A DataSourcePlugin's storageProviders(StorageProviderServices) may allocate node-level
-            // resources (e.g. token-file watchers). This SPI-discovery instance never receives the
-            // node Plugin#close(), so close it here when the module shuts down. Anonymous test plugins
-            // that only implement DataSourcePlugin (not Plugin) are not Closeable and are skipped.
-            if (plugin instanceof Closeable closeablePlugin) {
-                closeables.add(closeablePlugin);
-            }
-
-            // Storage providers: register a delegating factory per declared scheme
-            for (String scheme : plugin.supportedSchemes()) {
-                String existing = registeredSchemes.put(scheme, plugin.getClass().getName());
-                if (existing != null) {
-                    throw new IllegalArgumentException("Storage provider for scheme [" + scheme + "] is already registered");
-                }
-                StorageProviderFactory delegating = new StorageProviderFactory() {
-                    @Override
-                    public StorageProvider create(Settings s) {
-                        return real(scheme).create(s);
+                ExternalByteCache candidateByteCache = plugin.externalByteCache(settings);
+                if (candidateByteCache != null) {
+                    if (candidateByteCache instanceof Closeable closeableByteCache) {
+                        closeables.add(closeableByteCache);
                     }
-
-                    @Override
-                    public Configured<StorageProvider> createTrackingConsumedKeys(Settings s, Map<String, Object> config) {
-                        return real(scheme).createTrackingConsumedKeys(s, config);
-                    }
-
-                    @Override
-                    public void testConnection(Map<String, Object> config) throws IOException {
-                        real(scheme).testConnection(config);
-                    }
-
-                    private StorageProviderFactory real(String scheme) {
-                        Map<String, StorageProviderFactory> factories = state.storageFactories();
-                        StorageProviderFactory real = factories.get(scheme);
-                        if (real == null) {
-                            throw new IllegalArgumentException(
-                                "Plugin "
-                                    + plugin.getClass().getName()
-                                    + " declared scheme ["
-                                    + scheme
-                                    + "] but storageProviders() did not return it"
-                            );
-                        }
-                        return real;
-                    }
-                };
-                storageProviderRegistry.registerFactory(scheme, delegating);
-            }
-
-            // Format readers: register a delegating factory per declared format,
-            // and pre-register extensions so hasExtension() works without triggering lazy init.
-            for (FormatSpec spec : plugin.formatSpecs()) {
-                String format = spec.format();
-                FormatReaderFactory delegating = (s, bf) -> {
-                    Map<String, FormatReaderFactory> factories = state.formatFactories();
-                    FormatReaderFactory real = factories.get(format);
-                    if (real == null) {
-                        throw new IllegalArgumentException(
-                            "Plugin "
+                    if (discoveredExternalByteCache != null) {
+                        throw new IllegalStateException(
+                            "Multiple ExternalByteCache implementations registered: ["
+                                + externalByteCacheOwner
+                                + "] and ["
                                 + plugin.getClass().getName()
-                                + " declared format ["
-                                + format
-                                + "] but formatReaders() did not return it"
+                                + "]"
                         );
                     }
-                    return real.create(s, bf);
-                };
-                formatReaderRegistry.registerLazy(format, delegating, settings, blockFactory);
-                for (String ext : spec.extensions()) {
-                    formatReaderRegistry.registerExtension(ext, format);
+                    discoveredExternalByteCache = candidateByteCache;
+                    externalByteCacheOwner = plugin.getClass().getName();
                 }
             }
+            this.nodeByteBudget = NodeByteBudgetService.forHeap();
+            formatReaders = new FormatReaderRegistry(this.codecRegistry, this.nodeByteBudget, discoveredExternalByteCache);
+            this.formatReaderRegistry = formatReaders;
+            this.listingService = listingService;
+            formatReaders.setAdmissionTracker(admissionTracker);
 
-            // Connectors: register lazy wrappers only for explicitly declared connector schemes
-            Set<String> connectorSchemes = plugin.supportedConnectorSchemes();
-            if (connectorSchemes.isEmpty() == false) {
-                LazyConnectorFactory lazyConnector = new LazyConnectorFactory(
-                    state,
-                    connectorSchemes,
-                    plugin.getClass().getName(),
-                    credentials
-                );
-                for (String scheme : connectorSchemes) {
-                    sourceFactoryMap.putIfAbsent(scheme, lazyConnector);
-                }
-            }
+            Map<String, ExternalSourceFactory> sourceFactoryMap = new LinkedHashMap<>();
+            Map<String, SourceOperatorFactoryProvider> operatorFactoryProviders = new HashMap<>();
+            Map<String, String> registeredSchemes = new HashMap<>();
+            Map<String, String> tcTypeToScheme = new HashMap<>();
 
-            // Table catalogs: register lazy wrappers
-            for (String catalogType : plugin.supportedCatalogs()) {
-                LazyTableCatalogWrapper lazyCatalog = new LazyTableCatalogWrapper(
-                    state,
-                    catalogType,
-                    closeables,
+            for (DataSourcePlugin plugin : dataSourcePlugins) {
+                plugin.testConnectionSchemes().forEach((type, scheme) -> {
+                    if (tcTypeToScheme.putIfAbsent(type, scheme) != null) {
+                        throw new IllegalStateException("duplicate testConnectionSchemes entry for type [" + type + "]");
+                    }
+                });
+
+                LazyPluginState state = new LazyPluginState(
+                    plugin,
                     settings,
-                    credentials,
-                    formatReaderRegistry
+                    executor,
+                    environment,
+                    resourceWatcherService,
+                    CredentialPolicy.of(managedIdentityEnabled, federatedIdentityEnabled)
                 );
-                if (sourceFactoryMap.put(catalogType, lazyCatalog) != null) {
-                    throw new IllegalArgumentException("Source factory for type [" + catalogType + "] is already registered");
+
+                // A DataSourcePlugin's storageProviders(StorageProviderServices) may allocate node-level
+                // resources (e.g. token-file watchers). This SPI-discovery instance never receives the
+                // node Plugin#close(), so close it here when the module shuts down. Anonymous test plugins
+                // that only implement DataSourcePlugin (not Plugin) are not Closeable and are skipped.
+                if (plugin instanceof Closeable closeablePlugin) {
+                    closeables.add(closeablePlugin);
                 }
+
+                // Storage providers: register a delegating factory per declared scheme
+                for (String scheme : plugin.supportedSchemes()) {
+                    String existing = registeredSchemes.put(scheme, plugin.getClass().getName());
+                    if (existing != null) {
+                        throw new IllegalArgumentException("Storage provider for scheme [" + scheme + "] is already registered");
+                    }
+                    StorageProviderFactory delegating = new StorageProviderFactory() {
+                        @Override
+                        public StorageProvider create(Settings s) {
+                            return real(scheme).create(s);
+                        }
+
+                        @Override
+                        public Configured<StorageProvider> createTrackingConsumedKeys(Settings s, Map<String, Object> config) {
+                            return real(scheme).createTrackingConsumedKeys(s, config);
+                        }
+
+                        @Override
+                        public void testConnection(Map<String, Object> config) throws IOException {
+                            real(scheme).testConnection(config);
+                        }
+
+                        @Override
+                        @Nullable
+                        public Set<String> configKeys() {
+                            return real(scheme).configKeys();
+                        }
+
+                        private StorageProviderFactory real(String scheme) {
+                            Map<String, StorageProviderFactory> factories = state.storageFactories();
+                            StorageProviderFactory real = factories.get(scheme);
+                            if (real == null) {
+                                throw new IllegalArgumentException(
+                                    "Plugin "
+                                        + plugin.getClass().getName()
+                                        + " declared scheme ["
+                                        + scheme
+                                        + "] but storageProviders() did not return it"
+                                );
+                            }
+                            return real;
+                        }
+                    };
+                    storageProviderRegistry.registerFactory(scheme, delegating);
+                }
+
+                // Format readers: register a delegating factory per declared format,
+                // and pre-register extensions so hasExtension() works without triggering lazy init.
+                for (FormatSpec spec : plugin.formatSpecs()) {
+                    String format = spec.format();
+                    FormatReaderFactory delegating = new FormatReaderFactory() {
+                        @Override
+                        public org.elasticsearch.xpack.esql.datasources.spi.FormatReader create(Settings s, BlockFactory bf) {
+                            return real(format).create(s, bf);
+                        }
+
+                        @Override
+                        public org.elasticsearch.xpack.esql.datasources.spi.FormatReader create(
+                            Settings s,
+                            BlockFactory bf,
+                            @Nullable NodeByteBudget budget
+                        ) {
+                            return real(format).create(s, bf, budget);
+                        }
+
+                        @Override
+                        public org.elasticsearch.xpack.esql.datasources.spi.FormatReader create(
+                            Settings s,
+                            BlockFactory bf,
+                            @Nullable NodeByteBudget budget,
+                            @Nullable ExternalByteCache byteCache
+                        ) {
+                            return real(format).create(s, bf, budget, byteCache);
+                        }
+
+                        private FormatReaderFactory real(String fmt) {
+                            Map<String, FormatReaderFactory> factories = state.formatFactories();
+                            FormatReaderFactory real = factories.get(fmt);
+                            if (real == null) {
+                                throw new IllegalArgumentException(
+                                    "Plugin "
+                                        + plugin.getClass().getName()
+                                        + " declared format ["
+                                        + fmt
+                                        + "] but formatReaders() did not return it"
+                                );
+                            }
+                            return real;
+                        }
+                    };
+                    formatReaderRegistry.registerLazy(format, delegating, settings, blockFactory);
+                    storageProviderRegistry.registerNonStorageKeys(spec.configKeys());
+                    for (String ext : spec.extensions()) {
+                        formatReaderRegistry.registerExtension(ext, format);
+                    }
+                }
+
+                // Connectors: register lazy wrappers only for explicitly declared connector schemes
+                Set<String> connectorSchemes = plugin.supportedConnectorSchemes();
+                if (connectorSchemes.isEmpty() == false) {
+                    LazyConnectorFactory lazyConnector = new LazyConnectorFactory(
+                        state,
+                        connectorSchemes,
+                        plugin.getClass().getName(),
+                        credentials
+                    );
+                    for (String scheme : connectorSchemes) {
+                        sourceFactoryMap.putIfAbsent(scheme, lazyConnector);
+                    }
+                }
+
+                // Table catalogs: register lazy wrappers
+                for (String catalogType : plugin.supportedCatalogs()) {
+                    LazyTableCatalogWrapper lazyCatalog = new LazyTableCatalogWrapper(
+                        state,
+                        catalogType,
+                        closeables,
+                        settings,
+                        credentials,
+                        formatReaderRegistry
+                    );
+                    if (sourceFactoryMap.put(catalogType, lazyCatalog) != null) {
+                        throw new IllegalArgumentException("Source factory for type [" + catalogType + "] is already registered");
+                    }
+                }
+
+                // TODO(#142815): operatorFactories() is a backward-compat bridge for plugins that haven't
+                // migrated to ExternalSourceFactory.operatorFactory(). Remove once table functions land.
+                Map<String, SourceOperatorFactoryProvider> newOperatorFactories = plugin.operatorFactories(settings);
+                if (newOperatorFactories.isEmpty() == false) {
+                    for (Map.Entry<String, SourceOperatorFactoryProvider> entry : newOperatorFactories.entrySet()) {
+                        String sourceType = entry.getKey();
+                        if (operatorFactoryProviders.put(sourceType, entry.getValue()) != null) {
+                            throw new IllegalArgumentException(
+                                "Operator factory for source type [" + sourceType + "] is already registered"
+                            );
+                        }
+                    }
+                }
+
             }
 
-            // TODO(#142815): operatorFactories() is a backward-compat bridge for plugins that haven't
-            // migrated to ExternalSourceFactory.operatorFactory(). Remove once table functions land.
-            Map<String, SourceOperatorFactoryProvider> newOperatorFactories = plugin.operatorFactories(settings);
-            if (newOperatorFactories.isEmpty() == false) {
-                for (Map.Entry<String, SourceOperatorFactoryProvider> entry : newOperatorFactories.entrySet()) {
-                    String sourceType = entry.getKey();
-                    if (operatorFactoryProviders.put(sourceType, entry.getValue()) != null) {
-                        throw new IllegalArgumentException("Operator factory for source type [" + sourceType + "] is already registered");
+            // Register the framework-internal FileSourceFactory as a catch-all fallback.
+            // It must be last so that plugin-provided factories (Iceberg, Flight) get priority.
+            // Producer-thread allocations use each operator's ProducerMemory factory, built in
+            // AsyncExternalSourceOperatorFactory.get(DriverContext); this factory no longer threads one in.
+            FileSourceFactory fileFallback = new FileSourceFactory(
+                storageProviderRegistry,
+                formatReaderRegistry,
+                codecRegistry,
+                settings,
+                splitDiscoveryExecutor != null ? splitDiscoveryExecutor : executor,
+                effectiveLocalFileAccess,
+                externalSourceMetrics,
+                listingService,
+                admissionTracker,
+                externalSourceCacheEnabled
+            );
+            sourceFactoryMap.put("file", fileFallback);
+            // Also register under each format name so OperatorFactoryRegistry can look up
+            // by the sourceType returned from FormatReader.formatName() (e.g. "parquet", "csv").
+            for (String formatName : capabilities.formats()) {
+                sourceFactoryMap.putIfAbsent(formatName, fileFallback);
+            }
+
+            // Insertion order is load-bearing, so this cannot be Map.copyOf: that returns a map whose iteration order the
+            // JDK documents as unspecified, silently discarding the "file factory last" ordering established above.
+            // ExternalSourceResolver picks the FIRST factory whose canHandle claims a path, and the claims genuinely
+            // overlap: the Iceberg catalog wrapper claims an extensionless s3 object (a table directory), and the file
+            // factory's config-aware canHandle claims that same object whenever an explicit `format` is configured. With
+            // an undefined order, which one resolves such a path would vary between nodes and restarts.
+            this.sourceFactories = Collections.unmodifiableMap(new LinkedHashMap<>(sourceFactoryMap));
+            // Pre-build the test-connection probe map keyed by user-facing PUT type names.
+            // Each entry is a delegating StorageProviderFactory that resolves the scheme-registered
+            // factory lazily (the registry is fully populated by the time testConnection() is called).
+            Map<String, StorageProviderFactory> tcProbes = new LinkedHashMap<>();
+            tcTypeToScheme.forEach((type, scheme) -> tcProbes.put(type, new StorageProviderFactory() {
+                @Override
+                public StorageProvider create(Settings s) {
+                    return storageProviderRegistry.getFactory(scheme).create(s);
+                }
+
+                @Override
+                public Configured<StorageProvider> createTrackingConsumedKeys(Settings s, Map<String, Object> config) {
+                    return storageProviderRegistry.getFactory(scheme).createTrackingConsumedKeys(s, config);
+                }
+
+                @Override
+                public void testConnection(Map<String, Object> config) throws IOException {
+                    storageProviderRegistry.getFactory(scheme).testConnection(config);
+                }
+            }));
+            this.testConnectionStorageProbes = Map.copyOf(tcProbes);
+            this.pluginFactories = Map.copyOf(operatorFactoryProviders);
+            this.managedCloseables = closeables;
+        } catch (Throwable t) {
+            List<Closeable> toClose = new ArrayList<>(closeables.size() + 3);
+            if (admissionWatchdog != null) {
+                toClose.add(admissionWatchdog);
+            }
+            if (formatReaders != null) {
+                toClose.add(formatReaders);
+            }
+            toClose.add(storageProviderRegistry);
+            toClose.addAll(closeables);
+            for (Closeable closeable : toClose) {
+                try {
+                    closeable.close();
+                } catch (Throwable closeEx) {
+                    if (closeEx != t) {
+                        t.addSuppressed(closeEx);
                     }
                 }
             }
-
+            throw t;
         }
-
-        // Register the framework-internal FileSourceFactory as a catch-all fallback.
-        // It must be last so that plugin-provided factories (Iceberg, Flight) get priority.
-        // Producer-thread allocations use each operator's ProducerMemory factory, built in
-        // AsyncExternalSourceOperatorFactory.get(DriverContext); this factory no longer threads one in.
-        FileSourceFactory fileFallback = new FileSourceFactory(
-            storageProviderRegistry,
-            formatReaderRegistry,
-            codecRegistry,
-            settings,
-            splitDiscoveryExecutor != null ? splitDiscoveryExecutor : executor,
-            effectiveLocalFileAccess,
-            externalSourceMetrics,
-            listingService,
-            admissionTracker,
-            externalSourceCacheEnabled
-        );
-        sourceFactoryMap.put("file", fileFallback);
-        // Also register under each format name so OperatorFactoryRegistry can look up
-        // by the sourceType returned from FormatReader.formatName() (e.g. "parquet", "csv").
-        for (String formatName : capabilities.formats()) {
-            sourceFactoryMap.putIfAbsent(formatName, fileFallback);
-        }
-
-        // Insertion order is load-bearing, so this cannot be Map.copyOf: that returns a map whose iteration order the
-        // JDK documents as unspecified, silently discarding the "file factory last" ordering established above.
-        // ExternalSourceResolver picks the FIRST factory whose canHandle claims a path, and the claims genuinely
-        // overlap: the Iceberg catalog wrapper claims an extensionless s3 object (a table directory), and the file
-        // factory's config-aware canHandle claims that same object whenever an explicit `format` is configured. With
-        // an undefined order, which one resolves such a path would vary between nodes and restarts.
-        this.sourceFactories = Collections.unmodifiableMap(new LinkedHashMap<>(sourceFactoryMap));
-        // Pre-build the test-connection probe map keyed by user-facing PUT type names.
-        // Each entry is a delegating StorageProviderFactory that resolves the scheme-registered
-        // factory lazily (the registry is fully populated by the time testConnection() is called).
-        Map<String, StorageProviderFactory> tcProbes = new LinkedHashMap<>();
-        tcTypeToScheme.forEach((type, scheme) -> tcProbes.put(type, new StorageProviderFactory() {
-            @Override
-            public StorageProvider create(Settings s) {
-                return storageProviderRegistry.getFactory(scheme).create(s);
-            }
-
-            @Override
-            public Configured<StorageProvider> createTrackingConsumedKeys(Settings s, Map<String, Object> config) {
-                return storageProviderRegistry.getFactory(scheme).createTrackingConsumedKeys(s, config);
-            }
-
-            @Override
-            public void testConnection(Map<String, Object> config) throws IOException {
-                storageProviderRegistry.getFactory(scheme).testConnection(config);
-            }
-        }));
-        this.testConnectionStorageProbes = Map.copyOf(tcProbes);
-        this.pluginFactories = Map.copyOf(operatorFactoryProviders);
-        this.managedCloseables = closeables;
     }
 
     /**
@@ -568,6 +874,18 @@ public final class DataSourceModule implements Closeable {
         return nodeByteBudget;
     }
 
+    /** Node-local SSD byte cache when enabled, or {@code null} otherwise. */
+    @Nullable
+    public DiskSlabByteCache diskByteCache() {
+        return diskByteCache;
+    }
+
+    /** Shared listing service when wired at module creation, or {@code null} in minimal test setups. */
+    @Nullable
+    public DatasetListingService datasetListingService() {
+        return listingService;
+    }
+
     /** Null when this module was built without a {@link ThreadPool} (unit-test constructors). */
     @Nullable
     public AdmissionStallWatchdog admissionWatchdog() {
@@ -611,14 +929,12 @@ public final class DataSourceModule implements Closeable {
      *
      * @param type the data source type identifier (e.g. {@code "s3"}, {@code "flight"})
      * @param rawSettings raw settings map; may be empty but must not be {@code null}
-     * @return {@link TestConnectionResult#SUCCESS} if the probe passed,
-     *         {@link TestConnectionResult#UNTESTABLE} if the type is valid but has no probe,
-     *         or {@link TestConnectionResult.Failure} if the probe ran but failed
-     * @throws IllegalArgumentException if no factory is registered for the data source type (HTTP 400)
+     * @throws IllegalArgumentException if no factory is registered for the data source type
+     * @throws IOException if the probe fails due to a network or I/O error
+     * @throws RuntimeException if the probe fails (e.g. authentication or permission errors); the message is the
+     *         storage library's, and is surfaced to the API caller. A type with no probe succeeds silently.
      */
-    public TestConnectionResult testConnection(String type, Map<String, Object> rawSettings) {
-        // Resolve the factory before entering the try block so that "unknown type" IAE is thrown
-        // unconditionally and always maps to HTTP 400 — not caught as a soft failure.
+    public void testConnection(String type, Map<String, Object> rawSettings) throws IOException {
         ExternalSourceFactory extFactory = sourceFactories.get(type);
         StorageProviderFactory spFactory = null;
         if (extFactory == null) {
@@ -633,23 +949,10 @@ public final class DataSourceModule implements Closeable {
         if (extFactory == null && spFactory == null) {
             throw new IllegalArgumentException("No factory registered for data source type [" + type + "]");
         }
-        try {
-            if (extFactory != null) {
-                extFactory.testConnection(rawSettings);
-            } else {
-                spFactory.testConnection(credentials.decryptInPlace(rawSettings));
-            }
-            return TestConnectionResult.SUCCESS;
-        } catch (TestConnectionNotSupportedException e) {
-            return new TestConnectionResult.Untestable(e.userReason());
-        } catch (IOException | RuntimeException e) {
-            // Surface the raw SDK message as the failure reason: probe failures carry user-relevant
-            // diagnostic info (e.g. "The AWS Access Key Id you provided does not exist in our records").
-            // Transport-level failures are intentionally NOT included here; they are mapped to
-            // untestable by the coordinator because they contain internal strings (action names, node
-            // addresses) that must not appear in a public response.
-            String msg = e.getMessage() != null ? e.getMessage() : e.getClass().getName();
-            return TestConnectionResult.failure(msg);
+        if (extFactory != null) {
+            extFactory.testConnection(rawSettings);
+        } else {
+            spFactory.testConnection(credentials.decryptInPlace(rawSettings));
         }
     }
 

@@ -1,12 +1,3 @@
-```yaml {applies_to}
-stack: preview 9.7+
-serverless: unavailable
-```
-
-::::{warning}
-The `EQL` command is in technical preview and only available in snapshot builds. It may change or be removed in a future release.
-::::
-
 The `EQL` source command runs an [EQL (Event Query Language)](docs-content://explore-analyze/query-filter/languages/eql.md)
 query and returns its matches as a table, so you can continue processing them with {{esql}}. Rather than
 re-implementing EQL, the command delegates execution to the EQL engine and exposes the matches as typed
@@ -15,19 +6,20 @@ columns that the rest of the query can filter, aggregate and reshape.
 ## Syntax
 
 ```esql
-EQL index_pattern [, index_pattern]* "eql_query" [METADATA fields] [WITH { "<option>": <value> [, ...] }]
+EQL index_pattern [, index_pattern]* eql_query [METADATA fields] [WITH { "<option>": <value> [, ...] }]
 ```
 
 ## Parameters
 
 `index_pattern`
 :   The indices, data streams or aliases to query, given as one or more comma-separated patterns
-    directly after the command name — the same leading position `FROM` uses. Supports wildcards, date
-    math and remote-cluster patterns (`<remote_cluster>:<target>`).
+    directly after the command name — the same leading position `FROM` uses. Supports wildcards, exclusions
+    (`-<target>`), date math and remote-cluster patterns (`<remote_cluster>:<target>`).
 
 `eql_query`
-:   The EQL query to run, as a string. Supports event queries, `sequence` queries and `sample` queries.
-    See the [EQL syntax reference](/reference/query-languages/eql/eql-syntax.md).
+:   The EQL query to run, as a string or a query parameter (such as `?query`). Supports event queries, `sequence`
+    queries and `sample` queries. See the [EQL syntax reference](/reference/query-languages/eql/eql-syntax.md).
+    A triple-quoted string (`"""…"""`) saves escaping the double quotes inside the EQL query.
 
 `fields`
 :   A comma-separated list of [metadata fields](/reference/query-languages/esql/esql-metadata-fields.md)
@@ -40,9 +32,21 @@ EQL index_pattern [, index_pattern]* "eql_query" [METADATA fields] [WITH { "<opt
 
 The `EQL` command runs its query on the coordinating node and turns the matches into an {{esql}} table
 whose columns are resolved from the target index mapping the same way `FROM` resolves its columns: each
-mapped event field becomes a typed column, and a field whose type {{esql}} cannot read surfaces as an
-`unsupported` column, exactly as it would under `FROM`. A field that an event does not contain is `null`
-in that row.
+mapped event field becomes a typed column. The command reads `keyword`, `text`, `date`, `ip`, `version`,
+`boolean` and numeric fields other than `unsigned_long` and time series counter metrics. A field of any other
+type, such as `date_nanos`, `unsigned_long`, a counter metric or a spatial type, is an `unsupported` column, `null`
+in every row, even where `FROM` can read it. So is a field whose types in the target indices {{esql}} treats as
+different, such as `long` and `keyword`, or `date` and `date_nanos`. A field that an event does not contain is
+`null` in that row. A multivalued field is a multivalued column, without `null` elements, as with `FROM`.
+
+The EQL query is always evaluated in UTC, as `_eql/search` evaluates it.
+[`SET time_zone`](/reference/query-languages/esql/directives/set.md) applies only to the {{esql}} commands after
+the `EQL` command.
+
+The EQL search runs with the privileges of the user who runs the query, so it needs the same `read` privilege
+on the target indices as an [EQL search](/reference/query-languages/eql.md). Document- and field-level security
+apply to the EQL search, including to `METADATA _source`. The rows follow the order of the EQL
+response; to rely on an order, add a [`SORT`](/reference/query-languages/esql/commands/sort.md).
 
 For **event queries**, the command returns one row per matching event.
 
@@ -54,14 +58,17 @@ mapped fields to identify the match each row belongs to:
 | --- | --- | --- |
 | `_sequence` | `long` | Which match this event belongs to (`0`, `1`, …). |
 | `_sequence_stage` | `integer` | The stage index of this event within the match (`0`-based). |
-| `join_keys` | `keyword` | The join-key values shared by the match, one per `by` field (multivalued). A `null` [optional field](/reference/query-languages/eql/eql-syntax.md#eql-syntax-optional-fields) value is the string `null`. |
+| `_join_keys` | `keyword` | The join-key values shared by the match, one per `by` field (multivalued), as strings: numbers as text and dates in ISO 8601 format (in a `sample` query, in the date field's mapping format). A `null` [optional field](/reference/query-languages/eql/eql-syntax.md#eql-syntax-optional-fields) value is the string `null`. |
 
 A `null` join key is the string `null` because a multivalued column cannot hold a `null` entry. It therefore does
-not match `IS NULL`, and it cannot be told apart from a key whose actual value is the string `null`. `join_keys`
+not match `IS NULL`, and it cannot be told apart from a key whose actual value is the string `null`. `_join_keys`
 itself is `null` only when the query has no `by` fields.
 
+A [missing event](/reference/query-languages/eql/eql-syntax.md#eql-missing-events) stage (`![…]`) of a `sequence`
+still has its row, with its `_sequence_stage` and `null` in every field and metadata column.
+
 Use `STATS ... BY _sequence` to aggregate or reconstruct whole matches. In a `sequence` or `sample` query, a
-mapped field named `_sequence`, `_sequence_stage` or `join_keys` is shadowed by the synthetic column of the
+mapped field named `_sequence`, `_sequence_stage` or `_join_keys` is shadowed by the synthetic column of the
 same name, with a warning. To read the field, query the index with `FROM`. If the document stores it, you can also
 add `METADATA _source` and extract it with
 [`JSON_EXTRACT`](/reference/query-languages/esql/functions-operators/string-functions/json_extract.md); field
@@ -70,10 +77,11 @@ aliases, runtime fields and `copy_to` targets are not stored in `_source`.
 ### Coordinator-only execution
 
 Unlike `FROM`, an `EQL` source is not distributed to data nodes. The command issues an EQL search from
-the coordinating node and materializes the whole response into a single table there, and the {{esql}}
-pipeline attached to it runs on the coordinator too, without data-node parallelism. Coordinator memory and
-CPU therefore bound the query, sized by the EQL result set. Keep that result set small with
-`WITH { "size": … }` (see below).
+the coordinating node and keeps the whole EQL response in memory there, converting it into pages as the
+pipeline reads them. The {{esql}} pipeline attached to it runs on the coordinator too, without data-node
+parallelism. Coordinator memory and CPU therefore bound the query, sized by the EQL result set. The response
+counts against the request circuit breaker until it is converted, so a large `size` can fail the query with a
+circuit breaker error. Keep the result set small with `WITH { "size": … }` (see below).
 
 ### Limiting the number of results
 
@@ -116,10 +124,15 @@ The setting defaults to `false`, which returns no sequences rather than the ones
 prefer resilience over completeness. Whenever a shard fails and the query still returns, even with no sequences,
 the response sets `is_partial` to `true` and lists the failed shards under `_clusters`, on the cluster each
 belongs to. A `sequence` or `sample` match is dropped, and reported the same way, when the fetch does not
-return one of its documents. Each EQL search lists at most five failed shards per cluster, so the list can
-be incomplete.
+return one of its documents; a `sequence` query then returns no sequences unless partial sequence results are
+allowed. Each EQL search lists at most five failed shards per cluster, so the list can be incomplete.
 
 ### Unavailable remote clusters
+
+```{applies_to}
+stack: ga 9.7+
+serverless: unavailable
+```
 
 A remote cluster that is unavailable follows its `skip_unavailable` setting. When the setting is `true`, the EQL
 search leaves the cluster out, or skips it if it becomes unavailable during the search, and returns the events of
@@ -132,12 +145,25 @@ allowed (see [Partial results](#partial-results)). A remote cluster lost while i
 as failed shards instead. When partial results are not allowed, a shard failure on a remote cluster fails the query
 whatever its `skip_unavailable` setting, while `FROM` skips that cluster when the setting is `true`.
 
+### Cross-project search
+
+```{applies_to}
+serverless: preview
+stack: unavailable
+```
+
+In [cross-project search](/reference/query-languages/esql/esql-cross-serverless-projects.md), the EQL search
+reads the projects the index pattern resolves to and honors the query's project routing. When partial results
+are allowed, a project the search skips is listed under `_clusters` with a `project [<alias>] was skipped`
+failure, and the response sets `is_partial` to `true`. Otherwise the query fails.
+
 ### Unmapped fields
 
 The command honors [`SET unmapped_fields`](/reference/query-languages/esql/esql-unmapped-fields.md) for
 fields a downstream {{esql}} command references but the mapping does not contain, the same as `FROM`: `nullify`
 adds a `null` column, and `load` adds a `keyword` column read from `_source`. Field references inside the
-EQL query string itself are resolved by the EQL engine, not by this setting.
+EQL query string itself are resolved by the EQL engine, not by this setting. `load_all` is not supported with the
+`EQL` command and fails the query.
 
 ### Errors
 
@@ -178,16 +204,17 @@ Any other metadata field (for example `_score` or `_version`), an unknown name, 
 ## `WITH` options [with-options]
 
 The `WITH` map tunes how the EQL query runs. `indices` is **not** an option — the target goes in the
-leading index pattern, and passing it here is rejected. Any unknown option, or an option given a
-wrong-typed value, is rejected when the query is parsed.
+leading index pattern, and passing it here is rejected. Any unknown option, a wrong-typed or `null` value, or a
+number that is not a whole number in the option's range is rejected when the query is parsed.
 
 `size`
 :   The maximum number of events (event queries) or whole matches (`sequence`/`sample` queries) to return.
-    Defaults to `10`.
+    Defaults to `10`. Must be `0` or greater.
     See [Limiting the number of results](#limiting-the-number-of-results) for how it interacts with `LIMIT`.
 
 `fetch_size`
 :   The number of events to search at a time when paging through `sequence` and `sample` matches. Defaults to `1000`.
+    Must be at least `2`. A `sample` query with a `fetch_size` greater than `1000` fails when it runs.
 
 `timestamp_field`
 :   The field used to sort events by time. Defaults to `@timestamp`.
@@ -200,7 +227,8 @@ wrong-typed value, is rejected when the query is parsed.
     in `process where …`). Defaults to `event.category`.
 
 `result_position`
-:   Whether to return results from the beginning (`head`) or the end (`tail`) of the timeline. Defaults to `tail`,
+:   Whether to return results from the beginning (`head`) or the end (`tail`) of the timeline, given as exactly
+    `head` or `tail`. Defaults to `tail`,
     the same as a standalone EQL search. Either way, the returned events are in ascending time order. Does not
     apply to `sample` queries.
 
@@ -210,81 +238,79 @@ wrong-typed value, is rejected when the query is parsed.
     (see [Partial results](#partial-results)).
 
 `max_samples_per_key`
-:   For `sample` queries, the maximum number of samples returned per set of join-key values.
+:   For `sample` queries, the maximum number of samples returned per set of join-key values. Defaults to `1`.
+    Must be at least `1`.
+
+The other `_eql/search` parameters have no `WITH` option, because the {{esql}} query decides them:
+
+| `_eql/search` parameter | With the `EQL` command |
+| --- | --- |
+| `filter` | The {{esql}} request `filter` (see [Limitations](#limitations)). |
+| `fields` | The columns the rest of the query uses. |
+| `runtime_mappings` | Not supported. Compute derived columns after the command with `EVAL`. |
+| `allow_partial_search_results` | The {{esql}} `allow_partial_results` setting (see [Partial results](#partial-results)). |
+| `project_routing` | The {{esql}} query's project routing (see [Cross-project search](#cross-project-search)). |
+| `wait_for_completion_timeout`, `keep_alive`, `keep_on_completion` | The {{esql}} [async query](/reference/query-languages/esql/esql-rest.md#esql-rest-async-query) parameters. |
+| `allow_no_indices`, `expand_wildcards`, `ignore_unavailable` | The index options {{esql}} resolves the pattern with, the same as `FROM`. |
+| `ccs_minimize_roundtrips` | Always `false`, so the response can report each cluster's status under `_clusters`. |
 
 ## Composition
 
-Because the `EQL` command is a first-class source, it can be used wherever `FROM` can:
+The `EQL` command is a source command, so you can also use it in these positions:
 
-* As a [subquery](/reference/query-languages/esql/esql-subquery.md) source — `FROM (EQL … | …)` — including
-  alongside `FROM` subqueries in the same clause.
+* As a [subquery](/reference/query-languages/esql/esql-subquery.md) source — `FROM (EQL … | …)` — alone or
+  alongside index patterns and other subqueries in the same `FROM`.
 * On the right-hand side of `IN` — `WHERE x IN (EQL … | KEEP col)`.
+* As the body of a [`LET`](/reference/query-languages/esql/directives/let.md) named subquery —
+  `LET name = (EQL … | …);`.
 * As the upstream of [`FORK`](/reference/query-languages/esql/commands/fork.md) — `EQL … | FORK (…) (…)`.
 * As the stored body of a [view](/reference/query-languages/esql/esql-views.md), read with `FROM <view>`.
 
-Under `FORK`, the EQL source is run once per branch, so `_sequence` numbers matches *within* a branch.
+Under `FORK`, the EQL source is run once per branch, each branch issuing its own EQL search, so `_sequence`
+numbers matches *within* a branch.
 Combine it with `_fork` — `… BY _fork, _sequence` — to identify a match across branches.
 
 ## Examples
 
-Count the process events matching an event query, up to the 1,000 most recent (`size` caps the matches that are counted):
+Count the `svchost.exe` process events, up to 1,000 (`size` caps the events that are counted). A triple-quoted string saves escaping the quotes inside the EQL query:
+
+:::{include} ../../generated/x-pack-esql/commands/examples/eql.csv-spec/docsEventQueryCount.md
+:::
+
+Return the matching events as typed columns and keep a few of the columns:
+
+:::{include} ../../generated/x-pack-esql/commands/examples/eql.csv-spec/docsEventQueryColumns.md
+:::
+
+Run a `sequence` query and count its events and its distinct matches:
+
+:::{include} ../../generated/x-pack-esql/commands/examples/eql.csv-spec/docsSequenceCount.md
+:::
+
+Inspect the events of each matched sequence, ordered by stage:
+
+:::{include} ../../generated/x-pack-esql/commands/examples/eql.csv-spec/docsSequenceStages.md
+:::
+
+Add the source index and document id with `METADATA`:
+
+:::{include} ../../generated/x-pack-esql/commands/examples/eql.csv-spec/docsMetadata.md
+:::
+
+Use an `EQL` source in an `IN` subquery, to count the events of the processes that matched a sequence, by event type:
+
+:::{include} ../../generated/x-pack-esql/commands/examples/eql.csv-spec/docsInSubquery.md
+:::
+
+Split an event query into two branches with `FORK`:
+
+:::{include} ../../generated/x-pack-esql/commands/examples/eql.csv-spec/docsFork.md
+:::
+
+{applies_to}`stack: ga 9.7+` {applies_to}`serverless: unavailable` Query a remote cluster by prefixing the leading pattern with the cluster name, here counting up to the 1,000 most recent matches:
 
 ```esql
-EQL logs-endpoint "process where process.name == \"cmd.exe\"" WITH { "size": 1000 }
-| STATS count = COUNT(*)
-```
-
-Return up to the 100 most recent matching events as typed columns and keep just a few:
-
-```esql
-EQL logs-endpoint "network where destination.port == 443" WITH { "size": 100 }
-| KEEP @timestamp, process.name, destination.port
-| SORT @timestamp
-```
-
-Run a `sequence` query and count the events and the distinct matches among the 1,000 most recent sequences:
-
-```esql
-EQL logs-endpoint "sequence by process.pid [process where true] [network where true]" WITH { "size": 1000 }
-| STATS events = COUNT(*), matches = COUNT_DISTINCT(_sequence)
-```
-
-Inspect the events of each matched sequence, ordered by stage (the default size returns the 10 most recent sequences):
-
-```esql
-EQL logs-endpoint "sequence by process.pid [process where true] [network where true]"
-| KEEP _sequence, _sequence_stage, join_keys, process.name
-| SORT _sequence, _sequence_stage
-```
-
-Add the source index and document id with `METADATA` (the default size returns the 10 most recent events):
-
-```esql
-EQL logs-endpoint "process where process.name == \"regsvr32.exe\"" METADATA _index, _id
-| KEEP _index, _id, process.name
-```
-
-Use an `EQL` source inside a subquery and feed a value set to `IN`, taken from the 1,000 most recent matches:
-
-```esql
-FROM logs-endpoint
-| WHERE process.pid IN (EQL logs-endpoint "process where process.name == \"cmd.exe\"" WITH { "size": 1000 } | KEEP process.pid)
-| STATS count = COUNT(*)
-```
-
-Split an event query into two branches with `FORK`, using up to the 1,000 most recent events:
-
-```esql
-EQL logs-endpoint "process where true" WITH { "size": 1000 }
-| FORK ( WHERE process.pid == 100 ) ( WHERE process.pid == 200 )
-| KEEP process.name, process.pid, _fork
-| SORT process.pid
-```
-
-Query a remote cluster by prefixing the leading pattern with the cluster name, here counting up to the 1,000 most recent matches:
-
-```esql
-EQL my_remote:logs-endpoint "process where process.name == \"regsvr32.exe\"" WITH { "size": 1000 }
+EQL my_remote:logs-endpoint """process where process.name == "regsvr32.exe" """ WITH { "size": 1000 }
 | STATS count = COUNT(*)
 ```
 
@@ -296,7 +322,7 @@ EQL my_remote:logs-endpoint "process where process.name == \"regsvr32.exe\"" WIT
 * **No remote `ENRICH` after the command.** The EQL events arrive on the coordinating node even when the
   pattern targets a remote cluster, so `ENRICH _remote:` after an `EQL` source is rejected. `LOOKUP JOIN`
   and the other `ENRICH` modes use the lookup index or enrich policy of the coordinating cluster.
-* **No per-cluster `took` from the EQL search.** Under `_clusters`, a cluster that only the command searches
+* **A cluster's `took` adds up its EQL searches.** Under `_clusters`, a cluster that only the command searches
   shows the `took` of the EQL searches that reported its shards, added up; a cluster a search skipped, or whose
   shards no search reported, shows the time since the query started.
 * **Compute derived columns after the command, not inside it.** The EQL predicate matches against the index
@@ -322,12 +348,20 @@ EQL my_remote:logs-endpoint "process where process.name == \"regsvr32.exe\"" WIT
   instead, and a wildcard does not match views. A view whose *body* is an EQL command is supported and read
   with `FROM <view>`.
 * **Nested fields cannot be searched.** As with `_eql/search`, the EQL query cannot search a
-  [`nested`](/reference/query-languages/eql/eql-syntax.md#eql-nested-fields) field or its sub-fields. The command can
-  reuse the field list {{esql}} resolved, which leaves out nested fields. When it does, a query that names one fails
+  [`nested`](/reference/query-languages/eql/eql-syntax.md#eql-nested-fields) field or its sub-fields. When the pattern
+  targets no remote cluster and the query is not a cross-project search, the command reuses the field list {{esql}}
+  resolved, which leaves out nested fields. Then a query that names one fails
   with a different error than `_eql/search` returns, and one named with the optional `?` syntax is treated as
   missing instead of failing the query.
-* **A remote cluster lost before the EQL search resolves its fields can fail the query.** The EQL search resolves
+* {applies_to}`stack: ga 9.7+` {applies_to}`serverless: unavailable` **A remote cluster lost before the EQL search resolves its fields can fail the query.** The EQL search resolves
   the fields of a pattern with a remote cluster again. If a remote cluster became unavailable after {{esql}}
   planned the query, the pattern also targets a cluster that is still available, and the EQL query uses a field
   mapped only on the lost cluster, the query fails with an unknown-column error instead of skipping the cluster
   under `skip_unavailable`.
+* **Full-text functions cannot search the columns of an `EQL` source.** `QSTR` and `KQL` are rejected after an
+  `EQL` source, and `MATCH` and `MATCH_PHRASE` on its columns fail when the query runs, because the events are
+  not read from an index on the node that runs the query.
+* **The EQL engine's rules apply.** As with `_eql/search`, event and `sequence` queries sort by the timestamp
+  field. A `sequence` query reads the timestamp from `_source` and needs a single value in it and in the
+  tiebreaker field. An event query searches with `size`, so `size` cannot exceed the target's
+  [`index.max_result_window`](/reference/elasticsearch/index-settings/index-modules.md#index-max-result-window).

@@ -41,7 +41,7 @@ The `unmapped_fields` setting accepts the following values, which range from str
 | `DEFAULT` | The query fails when it references a field that is not mapped in any queried index. For a partially mapped field, documents from indices where the field is not mapped return `null`. This is the default behavior. | You want strict schema enforcement and prefer an error when a field is completely unmapped. |
 | `NULLIFY` | When a query references a field that is not mapped in any queried index, that field returns `null`. Fully unmapped fields that the query never mentions do not appear in the output. Partially mapped fields behave as they do in `DEFAULT`: documents from indices where the field is not mapped return `null`. | You want a reusable query to continue working when a field is not available in a dataset. |
 | `LOAD` {applies_to}`stack: preview =9.4, ga 9.5+` | Loads the unmapped fields that the query names from [`_source`](/reference/elasticsearch/mapping-reference/mapping-source-field.md) as `keyword`, or `null` if absent. Also loads partially mapped fields in the indices where they're unmapped. | You need the real values of a fully or partially unmapped field, so that you can filter or aggregate on it. |
-| `LOAD_ALL` {applies_to}`stack: preview 9.6+` {applies_to}`serverless: preview` | Does everything `LOAD` does. In addition, returns all unmapped fields in a single `_unmapped_fields` column, so you can discover fields without knowing their names. | You want to explore documents whose fields you don't know yet. |
+| `LOAD_ALL` {applies_to}`stack: preview =9.6, ga 9.7+` {applies_to}`serverless: ga` | Does everything `LOAD` does. In addition, returns all unmapped fields in a single `_unmapped_fields` column, so you can discover fields without knowing their names. | You want to explore documents whose fields you don't know yet. |
 
 For the full syntax, refer to the [`SET unmapped_fields`](directives/set.md#esql-unmapped_fields) reference.
 
@@ -73,8 +73,8 @@ For a partially mapped field, one that is mapped in some queried indices but not
 ## Load all unmapped fields [esql-unmapped-fields-load-all]
 
 ```{applies_to}
-stack: preview 9.6+
-serverless: preview
+stack: preview =9.6, ga 9.7+
+serverless: ga
 ```
 
 `LOAD` only loads the unmapped fields that your query names. With `LOAD_ALL`, {{esql}} reads every unmapped field from [`_source`](/reference/elasticsearch/mapping-reference/mapping-source-field.md), so you can see what is in your documents without listing every field.
@@ -92,14 +92,18 @@ Mapped fields are returned as columns as usual. Every unmapped field is returned
 - **Fields you name become their own column, and stay part of `_unmapped_fields`, unless `KEEP` or `DROP` leaves them out.** A field that the query refers to, for example in `WHERE`, `KEEP`, or `EVAL`, is loaded the same way as with `LOAD`, as a `keyword` column. The field also stays in `_unmapped_fields`, with its value from `_source`. The same goes for a column that a command creates with the same name as an unmapped field, for example with `EVAL` or `RENAME`: it is a different column, and the unmapped field stays in `_unmapped_fields`.
   - A named field is always a `keyword` column, even when its value in `_source` is a number: `1` in `_unmapped_fields` becomes `"1"`, and an array of numbers becomes a multivalued `keyword`. To get the original type back, convert it, for example with `TO_LONG(field)` or `field::long`.
 - **Only `KEEP` and `DROP` change which fields `_unmapped_fields` holds.** `DROP unmapped_*` or `DROP unmapped_field` removes the matching fields from `_unmapped_fields`, as well as the columns that it matches. `KEEP @timestamp, unmapped_*` keeps only the matching fields in `_unmapped_fields`. A `KEEP` with only exact names doesn't return `_unmapped_fields` at all. An exact `DROP` resolves its name like any other reference: `DROP unmapped_message` removes the field from `_unmapped_fields`, even if no index maps it. But a name that the query no longer has fails with `Unknown column`: after `RENAME unmapped_message AS renamed`, the field stays in `_unmapped_fields`, but `DROP unmapped_message` fails, because no column has that name any more. A wildcard such as `DROP unmapped_mess*` removes the field from `_unmapped_fields` without dropping `renamed`.
+- **Commands that return one row per group drop `_unmapped_fields`.** Referencing an unmapped field afterward fails with `Unknown column` unless the command preserves it:
+  - `FUSE` passes regular columns through. Reference the field beforehand (for example, with `EVAL` or `KEEP`) to keep it as a `keyword` column.
+  - `STATS` outputs only grouping keys and aggregations. Group by the field (`STATS ... BY field`) or aggregate it (for example, `VALUES(field)`). Using `EVAL` or `KEEP` beforehand doesn't preserve it. Use `INLINE STATS` instead to keep `_unmapped_fields`.
+  - `METRICS_INFO` and `TS_INFO` output fixed metadata columns, so they don't preserve unmapped fields.
 - **Commands and functions that take field patterns don't see them.** For example, full-text search functions such as `KQL` and `QSTR` don't search the fields in `_unmapped_fields`.
 - **Partially mapped fields behave as in `LOAD`.** Where a field is mapped in some of the queried indices only, {{esql}} reads it from the mapping where it exists and from `_source` where it doesn't, as long as the value can be converted to the type of the field. For a field whose type has no implicit conversion from `keyword`, such as `text`, the column is `null` for the documents of an index that doesn't map it, and a warning says so. For the documents of an index that doesn't map the field, the field stays part of `_unmapped_fields` either way, with its value from `_source`.
 
 :::{note}
-`_unmapped_fields` isn't a reserved name. If your query already has a column named `_unmapped_fields`, because the query refers to or creates it, or because a view outputs it, that column is used instead and the unmapped fields aren't returned in it.
+`_unmapped_fields` isn't a reserved name. If your query already has a column with that name (because the query references or creates it, a view outputs it, or an index maps it), {{esql}} uses that column instead and omits the unmapped fields. A mapped `_unmapped_fields` field suppresses unmapped fields for every index in the same `FROM`, and renaming the column doesn't restore them.
 :::
 
-`LOAD_ALL` is a technical preview. For what it doesn't support yet, and what it costs, refer to [Limitations specific to `LOAD_ALL`](#esql-unmapped-fields-load-all-limitations).
+For what `LOAD_ALL` doesn't support, and what it costs, refer to [Limitations specific to `LOAD_ALL`](#esql-unmapped-fields-load-all-limitations).
 
 ## Limitations [esql-unmapped-fields-limitations]
 
@@ -168,8 +172,8 @@ Because the loaded values have no index behind them, this is a
 ### Limitations specific to `LOAD_ALL` [esql-unmapped-fields-load-all-limitations]
 
 ```{applies_to}
-stack: preview 9.6+
-serverless: preview
+stack: preview =9.6, ga 9.7+
+serverless: ga
 ```
 
 In addition to the restrictions above, `LOAD_ALL` has these limitations:
@@ -177,6 +181,9 @@ In addition to the restrictions above, `LOAD_ALL` has these limitations:
 - It supports most commands, and a query that uses another command fails with an error that lists the supported ones.
 - It doesn't apply inside [views](/reference/query-languages/esql/esql-views.md). The setting stops at a view's boundary: `LOAD_ALL` doesn't add an `_unmapped_fields` column to a view, and the query returns `null` with a warning for an unmapped field that the view doesn't output. To load such fields, the view definition must itself `SET unmapped_fields="load"` and reference them. A view definition can't use `LOAD_ALL`. Indices and subqueries next to a view are loaded as usual, with one exception:
   - A view can output a column named `_unmapped_fields` of its own. As for any column of that name in the query, that column is used and no `_unmapped_fields` column is generated, so the indices and subqueries next to the view don't return their unmapped fields in it. Fields that the query names are still loaded as usual.
+- The text formats (`csv`, `tsv` and `txt`) print the column as Java map text, such as `{obj.hid=h, arr=[1, 2]}`, not as JSON, as they do for [`METADATA _source`](/reference/query-languages/esql/esql-metadata-fields.md). Use the JSON format to get the column as JSON.
+- Because `_unmapped_fields` keys are flattened, a dotted path such as `obj.hid` is a single key name. With `filter_path`, match the full key using a wildcard such as `values.obj*`, because `values.obj.hid` doesn't match.
+- An index pattern that matches no indices returns an empty `_unmapped_fields` column (zero rows), whereas `LOAD` returns `<no-fields>`. Don't rely on the returned column name or type when no indices match.
 - Reading every unmapped field uses more memory than `LOAD`, especially on documents with many fields or large arrays. If you know which fields you need, name them and use `LOAD`.
 - The `_unmapped_fields` column can be larger than the `_source` it comes from. {{esql}} parses `_source` and rebuilds it in the flattened shape, so that `KEEP` and `DROP` can decide what the column holds, and every field of a nested object repeats the full dotted path of its parents. The more deeply nested the documents are, the larger the column is compared with `_source`, and the more it costs to build. To make the column smaller, narrow it with `KEEP` or `DROP`. If you need the document as it is, use [`METADATA _source`](/reference/query-languages/esql/esql-metadata-fields.md).
 

@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.datasource.parquet;
 
 import org.apache.parquet.hadoop.metadata.BlockMetaData;
 import org.apache.parquet.hadoop.metadata.ColumnChunkMetaData;
+import org.apache.parquet.hadoop.metadata.ColumnPath;
 import org.apache.parquet.internal.column.columnindex.OffsetIndex;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.common.breaker.CircuitBreaker;
@@ -28,6 +29,7 @@ import java.util.NavigableMap;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.Predicate;
 
 /**
  * Fetches column chunk data for a Parquet row group in parallel via {@link CoalescedRangeReader}.
@@ -123,8 +125,52 @@ final class ColumnChunkPrefetcher {
         ParquetIoWatermark.ByteGate byteGate,
         @Nullable ParquetIoWatermark.AdmitHold admitHold
     ) {
+        return fetchSyncMatching(
+            storageObject,
+            block,
+            columnMatcher(projectedColumns),
+            breaker,
+            ioWatermark,
+            footerBytes,
+            byteGate,
+            admitHold
+        );
+    }
+
+    static PrefetchedChunks fetchSyncForPaths(
+        StorageObject storageObject,
+        BlockMetaData block,
+        Set<ColumnPath> projectedColumns,
+        CircuitBreaker breaker,
+        ParquetIoWatermark ioWatermark,
+        @Nullable FooterByteCache footerBytes,
+        ParquetIoWatermark.ByteGate byteGate,
+        @Nullable ParquetIoWatermark.AdmitHold admitHold
+    ) {
+        return fetchSyncMatching(
+            storageObject,
+            block,
+            exactColumnMatcher(projectedColumns),
+            breaker,
+            ioWatermark,
+            footerBytes,
+            byteGate,
+            admitHold
+        );
+    }
+
+    private static PrefetchedChunks fetchSyncMatching(
+        StorageObject storageObject,
+        BlockMetaData block,
+        Predicate<ColumnPath> includes,
+        CircuitBreaker breaker,
+        ParquetIoWatermark ioWatermark,
+        @Nullable FooterByteCache footerBytes,
+        ParquetIoWatermark.ByteGate byteGate,
+        @Nullable ParquetIoWatermark.AdmitHold admitHold
+    ) {
         try {
-            List<CoalescedRangeReader.ByteRange> ranges = computeColumnChunkRanges(block, projectedColumns);
+            List<CoalescedRangeReader.ByteRange> ranges = computeColumnChunkRangesMatching(block, includes);
             if (ranges.isEmpty()) {
                 return new PrefetchedChunks(new TreeMap<>(), () -> {});
             }
@@ -134,7 +180,7 @@ final class ColumnChunkPrefetcher {
                 block.getStartingPos(),
                 block.getTotalByteSize()
             );
-            validateSyncRanges(block, projectedColumns, ranges);
+            validateSyncRanges(block, includes, ranges);
             return buildPrefetched(
                 CoalescedRangeReader.readCoalescedSync(
                     storageObject,
@@ -218,7 +264,51 @@ final class ColumnChunkPrefetcher {
         @Nullable FooterByteCache footerBytes,
         ParquetIoWatermark.ByteGate byteGate
     ) {
-        List<CoalescedRangeReader.ByteRange> ranges = computeColumnChunkRanges(block, projectedColumns);
+        return prefetchAsyncMatching(
+            storageObject,
+            block,
+            columnMatcher(projectedColumns),
+            breaker,
+            ioWatermark,
+            admitHold,
+            footerBytes,
+            byteGate
+        );
+    }
+
+    static CompletableFuture<PrefetchedChunks> prefetchAsyncForPaths(
+        StorageObject storageObject,
+        BlockMetaData block,
+        Set<ColumnPath> projectedColumns,
+        CircuitBreaker breaker,
+        ParquetIoWatermark ioWatermark,
+        ParquetIoWatermark.AdmitHold admitHold,
+        @Nullable FooterByteCache footerBytes,
+        ParquetIoWatermark.ByteGate byteGate
+    ) {
+        return prefetchAsyncMatching(
+            storageObject,
+            block,
+            exactColumnMatcher(projectedColumns),
+            breaker,
+            ioWatermark,
+            admitHold,
+            footerBytes,
+            byteGate
+        );
+    }
+
+    private static CompletableFuture<PrefetchedChunks> prefetchAsyncMatching(
+        StorageObject storageObject,
+        BlockMetaData block,
+        Predicate<ColumnPath> includes,
+        CircuitBreaker breaker,
+        ParquetIoWatermark ioWatermark,
+        ParquetIoWatermark.AdmitHold admitHold,
+        @Nullable FooterByteCache footerBytes,
+        ParquetIoWatermark.ByteGate byteGate
+    ) {
+        List<CoalescedRangeReader.ByteRange> ranges = computeColumnChunkRangesMatching(block, includes);
         if (ranges.isEmpty()) {
             return CompletableFuture.completedFuture(new PrefetchedChunks(new TreeMap<>(), () -> {}));
         }
@@ -243,6 +333,10 @@ final class ColumnChunkPrefetcher {
      */
     static long computePrefetchBytes(BlockMetaData block, Set<String> projectedColumns) {
         return computePrefetchBytes(computeColumnChunkRanges(block, projectedColumns));
+    }
+
+    static long computePrefetchBytesForPaths(BlockMetaData block, Set<ColumnPath> projectedColumns) {
+        return computePrefetchBytes(computeColumnChunkRangesForPaths(block, projectedColumns));
     }
 
     /**
@@ -286,14 +380,33 @@ final class ColumnChunkPrefetcher {
         return totalBytes;
     }
 
+    private static Predicate<ColumnPath> columnMatcher(@Nullable Set<String> projectedColumns) {
+        return projectedColumns == null ? path -> true : path -> projectedColumns.contains(path.toDotString());
+    }
+
+    private static Predicate<ColumnPath> exactColumnMatcher(@Nullable Set<ColumnPath> projectedColumns) {
+        return projectedColumns == null ? path -> true : projectedColumns::contains;
+    }
+
     /**
      * Computes the byte ranges for column chunks in a row group. Each column chunk has a
      * starting position and total size in the file metadata.
      */
     static List<CoalescedRangeReader.ByteRange> computeColumnChunkRanges(BlockMetaData block, Set<String> projectedColumns) {
+        return computeColumnChunkRangesMatching(block, columnMatcher(projectedColumns));
+    }
+
+    static List<CoalescedRangeReader.ByteRange> computeColumnChunkRangesForPaths(BlockMetaData block, Set<ColumnPath> projectedColumns) {
+        return computeColumnChunkRangesMatching(block, exactColumnMatcher(projectedColumns));
+    }
+
+    private static List<CoalescedRangeReader.ByteRange> computeColumnChunkRangesMatching(
+        BlockMetaData block,
+        Predicate<ColumnPath> includes
+    ) {
         List<CoalescedRangeReader.ByteRange> ranges = new ArrayList<>();
         for (ColumnChunkMetaData col : block.getColumns()) {
-            if (projectedColumns != null && projectedColumns.contains(col.getPath().toDotString()) == false) {
+            if (includes.test(col.getPath()) == false) {
                 continue;
             }
             long startPos = col.getStartingPos();
@@ -331,18 +444,53 @@ final class ColumnChunkPrefetcher {
         Set<String> projectedColumns,
         long rowGroupRowCount
     ) {
+        return computeFilteredPageRangesMatching(
+            block,
+            rowRanges,
+            metadata,
+            rowGroupOrdinal,
+            columnMatcher(projectedColumns),
+            rowGroupRowCount
+        );
+    }
+
+    static List<CoalescedRangeReader.ByteRange> computeFilteredPageRangesForPaths(
+        BlockMetaData block,
+        RowRanges rowRanges,
+        PreloadedRowGroupMetadata metadata,
+        int rowGroupOrdinal,
+        Set<ColumnPath> projectedColumns,
+        long rowGroupRowCount
+    ) {
+        return computeFilteredPageRangesMatching(
+            block,
+            rowRanges,
+            metadata,
+            rowGroupOrdinal,
+            exactColumnMatcher(projectedColumns),
+            rowGroupRowCount
+        );
+    }
+
+    private static List<CoalescedRangeReader.ByteRange> computeFilteredPageRangesMatching(
+        BlockMetaData block,
+        RowRanges rowRanges,
+        PreloadedRowGroupMetadata metadata,
+        int rowGroupOrdinal,
+        Predicate<ColumnPath> includes,
+        long rowGroupRowCount
+    ) {
         if (rowRanges == null || rowRanges.isAll()) {
-            return computeColumnChunkRanges(block, projectedColumns);
+            return computeColumnChunkRangesMatching(block, includes);
         }
 
         List<CoalescedRangeReader.ByteRange> ranges = new ArrayList<>();
         for (ColumnChunkMetaData col : block.getColumns()) {
-            String path = col.getPath().toDotString();
-            if (projectedColumns != null && projectedColumns.contains(path) == false) {
+            if (includes.test(col.getPath()) == false) {
                 continue;
             }
 
-            OffsetIndex oi = metadata.getOffsetIndex(rowGroupOrdinal, path);
+            OffsetIndex oi = metadata.getOffsetIndex(rowGroupOrdinal, col.getPath());
             if (oi == null) {
                 long totalSize = col.getTotalSize();
                 if (totalSize > 0) {
@@ -508,13 +656,73 @@ final class ColumnChunkPrefetcher {
         ParquetIoWatermark.ByteGate byteGate,
         @Nullable ParquetIoWatermark.AdmitHold admitHold
     ) {
+        return fetchSyncFilteredMatching(
+            storageObject,
+            block,
+            columnMatcher(projectedColumns),
+            rowRanges,
+            metadata,
+            rowGroupOrdinal,
+            rowGroupRowCount,
+            breaker,
+            ioWatermark,
+            footerBytes,
+            byteGate,
+            admitHold
+        );
+    }
+
+    static PrefetchedChunks fetchSyncForPaths(
+        StorageObject storageObject,
+        BlockMetaData block,
+        Set<ColumnPath> projectedColumns,
+        RowRanges rowRanges,
+        PreloadedRowGroupMetadata metadata,
+        int rowGroupOrdinal,
+        long rowGroupRowCount,
+        CircuitBreaker breaker,
+        ParquetIoWatermark ioWatermark,
+        @Nullable FooterByteCache footerBytes,
+        ParquetIoWatermark.ByteGate byteGate,
+        @Nullable ParquetIoWatermark.AdmitHold admitHold
+    ) {
+        return fetchSyncFilteredMatching(
+            storageObject,
+            block,
+            exactColumnMatcher(projectedColumns),
+            rowRanges,
+            metadata,
+            rowGroupOrdinal,
+            rowGroupRowCount,
+            breaker,
+            ioWatermark,
+            footerBytes,
+            byteGate,
+            admitHold
+        );
+    }
+
+    private static PrefetchedChunks fetchSyncFilteredMatching(
+        StorageObject storageObject,
+        BlockMetaData block,
+        Predicate<ColumnPath> includes,
+        RowRanges rowRanges,
+        PreloadedRowGroupMetadata metadata,
+        int rowGroupOrdinal,
+        long rowGroupRowCount,
+        CircuitBreaker breaker,
+        ParquetIoWatermark ioWatermark,
+        @Nullable FooterByteCache footerBytes,
+        ParquetIoWatermark.ByteGate byteGate,
+        @Nullable ParquetIoWatermark.AdmitHold admitHold
+    ) {
         try {
-            List<CoalescedRangeReader.ByteRange> ranges = computeFilteredPageRanges(
+            List<CoalescedRangeReader.ByteRange> ranges = computeFilteredPageRangesMatching(
                 block,
                 rowRanges,
                 metadata,
                 rowGroupOrdinal,
-                projectedColumns,
+                includes,
                 rowGroupRowCount
             );
             if (ranges.isEmpty()) {
@@ -527,7 +735,7 @@ final class ColumnChunkPrefetcher {
                 rowRanges != null ? rowRanges.selectedRowCount() : rowGroupRowCount,
                 rowGroupRowCount
             );
-            validateSyncRanges(block, projectedColumns, ranges);
+            validateSyncRanges(block, includes, ranges);
             return buildPrefetched(
                 CoalescedRangeReader.readCoalescedSync(
                     storageObject,
@@ -654,16 +862,76 @@ final class ColumnChunkPrefetcher {
         @Nullable FooterByteCache footerBytes,
         ParquetIoWatermark.ByteGate byteGate
     ) {
+        return prefetchAsyncFilteredMatching(
+            storageObject,
+            block,
+            columnMatcher(projectedColumns),
+            rowRanges,
+            metadata,
+            rowGroupOrdinal,
+            rowGroupRowCount,
+            breaker,
+            ioWatermark,
+            admitHold,
+            footerBytes,
+            byteGate
+        );
+    }
+
+    static CompletableFuture<PrefetchedChunks> prefetchAsyncForPaths(
+        StorageObject storageObject,
+        BlockMetaData block,
+        Set<ColumnPath> projectedColumns,
+        RowRanges rowRanges,
+        PreloadedRowGroupMetadata metadata,
+        int rowGroupOrdinal,
+        long rowGroupRowCount,
+        CircuitBreaker breaker,
+        ParquetIoWatermark ioWatermark,
+        ParquetIoWatermark.AdmitHold admitHold,
+        @Nullable FooterByteCache footerBytes,
+        ParquetIoWatermark.ByteGate byteGate
+    ) {
+        return prefetchAsyncFilteredMatching(
+            storageObject,
+            block,
+            exactColumnMatcher(projectedColumns),
+            rowRanges,
+            metadata,
+            rowGroupOrdinal,
+            rowGroupRowCount,
+            breaker,
+            ioWatermark,
+            admitHold,
+            footerBytes,
+            byteGate
+        );
+    }
+
+    private static CompletableFuture<PrefetchedChunks> prefetchAsyncFilteredMatching(
+        StorageObject storageObject,
+        BlockMetaData block,
+        Predicate<ColumnPath> includes,
+        RowRanges rowRanges,
+        PreloadedRowGroupMetadata metadata,
+        int rowGroupOrdinal,
+        long rowGroupRowCount,
+        CircuitBreaker breaker,
+        ParquetIoWatermark ioWatermark,
+        ParquetIoWatermark.AdmitHold admitHold,
+        @Nullable FooterByteCache footerBytes,
+        ParquetIoWatermark.ByteGate byteGate
+    ) {
         if (rowRanges == null || rowRanges.isAll()) {
-            return prefetchAsync(storageObject, block, projectedColumns, breaker, ioWatermark, admitHold, footerBytes, byteGate);
+            return prefetchAsyncMatching(storageObject, block, includes, breaker, ioWatermark, admitHold, footerBytes, byteGate);
         }
 
-        List<CoalescedRangeReader.ByteRange> ranges = computeFilteredPageRanges(
+        List<CoalescedRangeReader.ByteRange> ranges = computeFilteredPageRangesMatching(
             block,
             rowRanges,
             metadata,
             rowGroupOrdinal,
-            projectedColumns,
+            includes,
             rowGroupRowCount
         );
         if (ranges.isEmpty()) {
@@ -733,12 +1001,16 @@ final class ColumnChunkPrefetcher {
         return result;
     }
 
-    private static void validateSyncRanges(BlockMetaData block, Set<String> projectedColumns, List<CoalescedRangeReader.ByteRange> ranges) {
+    private static void validateSyncRanges(
+        BlockMetaData block,
+        Predicate<ColumnPath> includes,
+        List<CoalescedRangeReader.ByteRange> ranges
+    ) {
         for (CoalescedRangeReader.ByteRange range : ranges) {
             if (range.length() <= Integer.MAX_VALUE) {
                 continue;
             }
-            String column = columnForRangeOffset(block, projectedColumns, range.offset());
+            String column = columnForRangeOffset(block, includes, range.offset());
             String subject = column == null ? "Range at offset [" + range.offset() + "]" : "Range for column [" + column + "]";
             throw new IllegalArgumentException(
                 subject
@@ -751,14 +1023,13 @@ final class ColumnChunkPrefetcher {
         }
     }
 
-    private static String columnForRangeOffset(BlockMetaData block, Set<String> projectedColumns, long offset) {
+    private static String columnForRangeOffset(BlockMetaData block, Predicate<ColumnPath> includes, long offset) {
         for (ColumnChunkMetaData column : block.getColumns()) {
-            String path = column.getPath().toDotString();
-            if (projectedColumns != null && projectedColumns.contains(path) == false) {
+            if (includes.test(column.getPath()) == false) {
                 continue;
             }
             if (column.getStartingPos() == offset || (column.getDictionaryPageOffset() > 0 && column.getDictionaryPageOffset() == offset)) {
-                return path;
+                return column.getPath().toDotString();
             }
         }
         return null;

@@ -1,0 +1,5 @@
+area: EQL
+issues: []
+pr: 171437
+summary: Fix off-by-one column number reporting in the Source error message
+type: bug

@@ -46,7 +46,13 @@ public final class LoadAllFromLoad {
     /** Tests of {@code NESTED_EXPAND}, which {@code LOAD_ALL} doesn't support yet. */
     private static final Set<String> NESTED_EXPAND_UNSUPPORTED_BY_LOAD_ALL = Set.of(
         "nested_expand.dropUnmappedBeforeExpandLoad",
-        "nested_expand.dropUnmappedBeforeExpandInForkBranchesLoad"
+        "nested_expand.dropUnmappedBeforeExpandInForkBranchesLoad",
+        "nested_expand.parentColumnIsAColumnOfNullsWhenUnmappedFieldsAreLoaded",
+        "nested_expand.expandThroughARenameWhenUnmappedFieldsAreLoaded",
+        "nested_expand.keptCollectionColumnBesideAWildcardWhenUnmappedFieldsAreLoaded",
+        "nested_expand.droppedCollectionColumnWhenUnmappedFieldsAreLoaded",
+        "nested_expand.copyOfTheParentExpandsWhenUnmappedFieldsAreLoaded",
+        "nested_expand.expandAfterKeepingTheMappedParentWhenUnmappedFieldsAreLoaded"
     );
 
     public static final String UNMAPPED_FIELDS_COLUMN = "_unmapped_fields";

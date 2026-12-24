@@ -16,6 +16,7 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeMap;
+import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.type.DataType;
@@ -112,7 +113,7 @@ public final class ExternalSourceAggregatePushdown {
      * {@code intValue()}/{@code longValue()} coercion targets (its consumer), not the cache's harvest-time
      * coercion — each layer guards against its own type reference.
      */
-    static Object servableExtremum(Object value, DataType type) {
+    public static Object servableExtremum(Object value, DataType type) {
         if (value == null) {
             return null;
         }
@@ -217,7 +218,7 @@ public final class ExternalSourceAggregatePushdown {
      * reaching the footer-format implicit-nulls contract would serve {@code COUNT(col) = rowCount -
      * rowCount = 0} — wrong data — so the shared resolution carries the union of both rules' guards.
      */
-    static Object resolveFromStats(
+    public static Object resolveFromStats(
         Expression aggFunction,
         org.elasticsearch.xpack.esql.datasources.spi.SplitStats stats,
         boolean implicitNullsForAbsentColumn,
@@ -340,6 +341,41 @@ public final class ExternalSourceAggregatePushdown {
         return null;
     }
 
+    /**
+     * {@code true} when {@code MIN}/{@code MAX} over {@code stats} is SQL null: the split has no rows, or the
+     * column was observed and every value is null. An absent column on a non-empty split is not this case
+     * (the stat may simply be unharvested). The field must be a source attribute: a computed alias can share
+     * the column's name ({@code EVAL age = COALESCE(age, 0)}) and must not inherit its null count.
+     * A null from {@code resolveFromStats} is otherwise "do not fold".
+     */
+    public static boolean noValuesExtremum(
+        Expression aggExpr,
+        org.elasticsearch.xpack.esql.datasources.spi.SplitStats stats,
+        Set<String> pathDerivedColumns,
+        AttributeSet sourceOutput
+    ) {
+        Expression field = switch (aggExpr) {
+            case Min min -> min.field();
+            case Max max -> max.field();
+            default -> null;
+        };
+        if (field instanceof Attribute ref) {
+            if (PushdownPredicates.isVirtualColumn(ref) || pathDerivedColumns.contains(ref.name())) {
+                return false;
+            }
+            if (stats.rowCount() == 0) {
+                return true;
+            }
+            // Identity, not name: EVAL age = COALESCE(age, 0) reuses the name and is not this column.
+            if (sourceOutput.contains(ref) == false || stats.hasColumn(ref.name()) == false) {
+                return false;
+            }
+            long nulls = stats.columnNullCount(ref.name());
+            return nulls >= 0 && nulls == stats.rowCount();
+        }
+        return false;
+    }
+
     /** One constant block per resolved value — the FINAL-mode substitution shape. */
     static Block[] buildFinalBlocks(List<Object> values, List<DataType> dataTypes) {
         var blockFactory = PlannerUtils.NON_BREAKING_BLOCK_FACTORY;
@@ -351,7 +387,7 @@ public final class ExternalSourceAggregatePushdown {
     }
 
     /** Value + seen-flag block pairs — the INITIAL/intermediate-mode substitution shape. */
-    static Block[] buildIntermediateBlocks(List<Object> values, List<DataType> dataTypes) {
+    public static Block[] buildIntermediateBlocks(List<Object> values, List<DataType> dataTypes) {
         var blockFactory = PlannerUtils.NON_BREAKING_BLOCK_FACTORY;
         Block[] blocks = new Block[values.size() * 2];
         for (int i = 0; i < values.size(); i++) {
@@ -439,20 +475,36 @@ public final class ExternalSourceAggregatePushdown {
      * Returns null if the subtree doesn't match any recognized pattern.
      */
     static ExternalSourceInfo extractExternalSource(PhysicalPlan child) {
+        return extractExternalSource(child, false);
+    }
+
+    /**
+     * Variant of {@link #extractExternalSource(PhysicalPlan)} for {@link PushStatsToExternalSource}
+     * that retains {@link ExternalSourceExec} nodes carrying a {@code pushedFilter}: when
+     * {@code PushFiltersToSource} pushes only {@code YES} predicates and drops {@code FilterExec},
+     * {@link PushStatsToExternalSource#resolveExtraYesPushedPredicates} inspects
+     * {@code pushedExpressions()} and folds when all pushed conjuncts are {@code YES} (or bails
+     * when opaque/unverified).
+     */
+    static ExternalSourceInfo extractExternalSourceForStats(PhysicalPlan child) {
+        return extractExternalSource(child, true);
+    }
+
+    private static ExternalSourceInfo extractExternalSource(PhysicalPlan child, boolean allowPushedFilter) {
         if (child instanceof ExternalSourceExec ext) {
-            if (ext.pushedFilter() != null) {
+            if (allowPushedFilter == false && ext.pushedFilter() != null) {
                 return null;
             }
             return new ExternalSourceInfo(ext, AttributeMap.emptyAttributeMap(), null);
         }
         if (child instanceof EvalExec evalExec && evalExec.child() instanceof ExternalSourceExec ext) {
-            if (ext.pushedFilter() != null) {
+            if (allowPushedFilter == false && ext.pushedFilter() != null) {
                 return null;
             }
             return new ExternalSourceInfo(ext, PushFiltersToSource.getAliasReplacedBy(evalExec), null);
         }
         if (child instanceof ProjectExec projectExec && projectExec.child() instanceof ExternalSourceExec ext) {
-            if (ext.pushedFilter() != null) {
+            if (allowPushedFilter == false && ext.pushedFilter() != null) {
                 return null;
             }
             return new ExternalSourceInfo(ext, PushFiltersToSource.getAliasReplacedBy(projectExec), null);

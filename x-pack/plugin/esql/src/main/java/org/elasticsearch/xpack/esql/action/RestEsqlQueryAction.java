@@ -29,9 +29,15 @@ public class RestEsqlQueryAction extends BaseRestHandler {
     private static final Logger LOGGER = LogManager.getLogger(RestEsqlQueryAction.class);
 
     private final EsqlCapabilities capabilities;
+    private final EsqlResponseRenderer renderer;
 
     public RestEsqlQueryAction(EsqlCapabilities capabilities) {
+        this(capabilities, EsqlResponseRenderer.DISABLED);
+    }
+
+    public RestEsqlQueryAction(EsqlCapabilities capabilities, EsqlResponseRenderer renderer) {
         this.capabilities = capabilities;
+        this.renderer = renderer;
     }
 
     @Override
@@ -55,10 +61,19 @@ public class RestEsqlQueryAction extends BaseRestHandler {
         try (XContentParser parser = request.contentOrSourceParamParser()) {
             esqlRequest = RequestXContent.parseSync(parser);
         }
-        return restChannelConsumer(esqlRequest, request, client);
+        return restChannelConsumer(esqlRequest, request, client, renderer);
     }
 
     protected static RestChannelConsumer restChannelConsumer(EsqlQueryRequest esqlRequest, RestRequest request, NodeClient client) {
+        return restChannelConsumer(esqlRequest, request, client, EsqlResponseRenderer.DISABLED);
+    }
+
+    protected static RestChannelConsumer restChannelConsumer(
+        EsqlQueryRequest esqlRequest,
+        RestRequest request,
+        NodeClient client,
+        EsqlResponseRenderer renderer
+    ) {
         final Boolean partialResults = request.paramAsBoolean("allow_partial_results", null);
         if (partialResults != null) {
             esqlRequest.allowPartialResults(partialResults);
@@ -70,7 +85,7 @@ public class RestEsqlQueryAction extends BaseRestHandler {
             cancellableClient.execute(
                 EsqlQueryAction.INSTANCE,
                 esqlRequest,
-                new EsqlResponseListener(channel, request, esqlRequest).wrapWithLogging()
+                new EsqlResponseListener(channel, request, esqlRequest, renderer, client.threadPool()).wrapWithLogging()
             );
         };
     }

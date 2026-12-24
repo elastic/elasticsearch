@@ -1,0 +1,5 @@
+area: "ES|QL, Performance"
+issues: []
+pr: 171612
+summary: Render slow ES|QL responses off the network thread
+type: enhancement

@@ -1862,6 +1862,66 @@ public class TransportSearchActionTests extends ESTestCase {
         }
     }
 
+    /**
+     * A search that resolved lookup values and does not minimize round trips charges the search shards request that it sends to each
+     * remote cluster to the request breaker while the request is written. A trip while it is written is a trip on this node, not a failure
+     * of the remote cluster, so it fails the search even though every cluster can be skipped.
+     */
+    public void testCollectSearchShardsFailsWhenTheRequestTripsWhileWritten() throws Exception {
+        int numClusters = randomIntBetween(1, 3);
+        DiscoveryNode[] nodes = new DiscoveryNode[numClusters];
+        Map<String, OriginalIndices> remoteIndicesByCluster = new HashMap<>();
+        Settings.Builder builder = Settings.builder();
+        MockTransportService[] mockTransportServices = startTransport(numClusters, nodes, remoteIndicesByCluster, builder, true);
+        CircuitBreaker requestBreaker = newLimitedBreaker(ByteSizeValue.ZERO);
+        try (
+            MockTransportService service = MockTransportService.createNewService(
+                builder.build(),
+                VersionInformation.CURRENT,
+                TransportVersion.current(),
+                threadPool,
+                null
+            )
+        ) {
+            service.start();
+            service.acceptIncomingRequests();
+            CountDownLatch latch = new CountDownLatch(1);
+            AtomicReference<Exception> failure = new AtomicReference<>();
+            var clusters = new SearchResponse.Clusters(null, remoteIndicesByCluster, false, clusterAlias -> true);
+            TransportSearchAction.collectSearchShards(
+                new TaskId("n", 1),
+                IndicesOptions.lenientExpandOpen(),
+                null,
+                null,
+                false,
+                new MatchAllQueryBuilder(),
+                randomBoolean(),
+                null,
+                remoteIndicesByCluster,
+                clusters,
+                new TransportSearchAction.SearchTimeProvider(0, 0, () -> 0),
+                service,
+                new LatchedActionListener<>(ActionListener.wrap(r -> fail("no response expected"), failure::set), latch),
+                // Connects to a remote cluster that isn't connected yet, instead of skipping it.
+                TimeValue.timeValueSeconds(30),
+                false,
+                null,
+                null,
+                TransportRequestOptions.of(null, TransportRequestOptions.Type.REG, requestBreaker)
+            );
+            awaitLatch(latch, 30, TimeUnit.SECONDS);
+            assertThat(failure.get(), instanceOf(CircuitBreakingException.class));
+            assertThat(clusters.getClusterStateCount(SearchResponse.Cluster.Status.SKIPPED), equalTo(0));
+            assertThat(clusters.getClusterStateCount(SearchResponse.Cluster.Status.FAILED), equalTo(numClusters));
+            assertThat(requestBreaker.getTrippedCount(), greaterThan(0L));
+            assertThat(requestBreaker.getUsed(), equalTo(0L));
+        } finally {
+            for (MockTransportService mockTransportService : mockTransportServices) {
+                mockTransportService.close();
+            }
+        }
+    }
+
     public void testCreateSearchResponseMerger() {
         TransportSearchAction.SearchTimeProvider timeProvider = new TransportSearchAction.SearchTimeProvider(0, 0, () -> 0);
         {

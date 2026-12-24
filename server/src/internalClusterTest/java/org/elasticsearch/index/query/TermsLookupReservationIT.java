@@ -252,6 +252,32 @@ public class TermsLookupReservationIT extends ESIntegTestCase {
     }
 
     /**
+     * Like a search, explain, validate query and search shards fail with a 429 when the lookups of their query resolve more values than
+     * the request breaker has room for, and leave nothing charged. A breaker trip says nothing about the query, so validate query fails
+     * rather than reporting the query as invalid.
+     */
+    public void testLookupValuesOverTheRequestBreakerLimitFailOtherApis() throws Exception {
+        startCluster();
+        updateClusterSettings(Settings.builder().put(HierarchyCircuitBreakerService.REQUEST_CIRCUIT_BREAKER_LIMIT_SETTING.getKey(), "1mb"));
+        try {
+            assertLookupsTripTheRequestBreaker(query -> client(coordinatingNode).prepareExplain(INDEX, "1").setQuery(query).execute());
+            assertLookupsTripTheRequestBreaker(
+                query -> client(coordinatingNode).admin().indices().prepareValidateQuery(INDEX).setQuery(query).execute()
+            );
+            assertLookupsTripTheRequestBreaker(
+                query -> client(coordinatingNode).execute(
+                    TransportSearchShardsAction.TYPE,
+                    new SearchShardsRequest(new String[] { INDEX }, SearchRequest.DEFAULT_INDICES_OPTIONS, query, null, null, true, null)
+                )
+            );
+        } finally {
+            updateClusterSettings(
+                Settings.builder().putNull(HierarchyCircuitBreakerService.REQUEST_CIRCUIT_BREAKER_LIMIT_SETTING.getKey())
+            );
+        }
+    }
+
+    /**
      * Clauses that look up the same document each write a copy of its values into the request for the shard, which the transport charges
      * while it writes the request. A search whose values fit while it is rewritten, but whose request does not fit once it is written,
      * fails as a whole with a 429 rather than as failed shards, and leaves nothing charged.
@@ -631,6 +657,21 @@ public class TermsLookupReservationIT extends ESIntegTestCase {
         long chargedWithoutLookups = chargedWhileTheShardRequestWaits(shardAction, () -> send.apply(QueryBuilders.termQuery("id", "id-0")));
         long charged = chargedWhileTheShardRequestWaits(shardAction, () -> send.apply(lookups(lookups)));
         assertThat(shardAction, charged - chargedWithoutLookups, equalTo(lookups * chargedPerLookup));
+    }
+
+    /**
+     * Checks that a request that {@code send} sends for a query of two lookups fits the request breaker of the coordinating node, so the
+     * limit is not one that every request trips, while one for a query that looks up every lookup document fails with a 429 and leaves
+     * nothing charged.
+     */
+    private void assertLookupsTripTheRequestBreaker(Function<QueryBuilder, ActionFuture<?>> send) throws Exception {
+        CircuitBreaker breaker = requestBreaker(coordinatingNode);
+        long before = breaker.getUsed();
+        safeGet(send.apply(lookups(2)));
+        Exception e = expectThrows(Exception.class, send.apply(lookups(LOOKUP_DOCS))::actionGet);
+        assertThat(ExceptionsHelper.unwrap(e, CircuitBreakingException.class), notNullValue());
+        assertEquals(RestStatus.TOO_MANY_REQUESTS, ExceptionsHelper.status(e));
+        assertBusy(() -> assertThat(breaker.getUsed(), equalTo(before)));
     }
 
     /**

@@ -121,6 +121,7 @@ import org.elasticsearch.transport.RemoteClusterAware;
 import org.elasticsearch.transport.RemoteClusterService;
 import org.elasticsearch.transport.RemoteTransportException;
 import org.elasticsearch.transport.Transport;
+import org.elasticsearch.transport.TransportException;
 import org.elasticsearch.transport.TransportRequestOptions;
 import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.usage.UsageService;
@@ -1289,6 +1290,26 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
     }
 
     /**
+     * Reads a remote cluster's search shards response. A trip on this node while the request is written reaches the listener as the
+     * {@link CircuitBreakingException} itself rather than wrapped in a transport exception, as with {@link RemoteResponseHandler}, so that
+     * it fails the search even if the cluster can be skipped, see {@link #isTripOnThisNode}.
+     */
+    static final class SearchShardsResponseHandler extends ActionListenerResponseHandler<SearchShardsResponse> {
+        SearchShardsResponseHandler(ActionListener<? super SearchShardsResponse> listener, Executor executor) {
+            super(listener, SearchShardsResponse::new, executor);
+        }
+
+        @Override
+        public void handleException(TransportException e) {
+            if (ShardResponseReservation.sendTrip(e) instanceof CircuitBreakingException breakerTrip) {
+                listener.onFailure(breakerTrip);
+            } else {
+                super.handleException(e);
+            }
+        }
+    }
+
+    /**
      * Whether {@code e} is a circuit breaker trip on this node. Unlike a failure of the remote cluster, which arrives wrapped in a
      * transport exception, a 429 included, it fails the search even if the cluster can be skipped.
      */
@@ -1718,7 +1739,7 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
                         TransportSearchShardsAction.TYPE.name(),
                         searchShardsRequest,
                         remoteRequestOptions,
-                        new ActionListenerResponseHandler<>(responseListener, SearchShardsResponse::new, responseExecutor)
+                        new SearchShardsResponseHandler(responseListener, responseExecutor)
                     );
                 } else {
                     // does not do a can-match

@@ -49,7 +49,6 @@ import org.elasticsearch.search.internal.ShardSearchContextId;
 import org.elasticsearch.search.internal.ShardSearchRequest;
 import org.elasticsearch.search.scheduling.SearchLoadMetrics;
 import org.elasticsearch.snapshots.ShardRestoringException;
-import org.elasticsearch.transport.SendRequestTransportException;
 import org.elasticsearch.transport.Transport;
 
 import java.util.ArrayList;
@@ -491,8 +490,7 @@ public abstract class AbstractSearchAsyncAction<Result extends SearchPhaseResult
         if (failedOnCoordinatorTrip()) {
             return;
         }
-        if (e instanceof SendRequestTransportException
-            && ExceptionsHelper.unwrap(e, CircuitBreakingException.class) instanceof CircuitBreakingException breakerTrip) {
+        if (ShardResponseReservation.sendTrip(e) instanceof CircuitBreakingException breakerTrip) {
             // This node had no room for a request it was sending, such as for the copies of lookup values it writes, and the requests for
             // the other shards would trip the same way. Like a response this node cannot hold, that fails the whole search. The handler
             // of a request with a reservation reports such a trip first, see ShardResponseReservation#reportTrip, but a request through a

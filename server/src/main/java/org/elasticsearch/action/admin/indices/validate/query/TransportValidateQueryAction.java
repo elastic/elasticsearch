@@ -11,6 +11,7 @@ package org.elasticsearch.action.admin.indices.validate.query;
 
 import org.apache.lucene.search.MatchNoDocsQuery;
 import org.apache.lucene.search.Query;
+import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ResolvedIndices;
 import org.elasticsearch.action.support.ActionFilters;
@@ -42,6 +43,7 @@ import org.elasticsearch.index.query.QueryShardException;
 import org.elasticsearch.index.query.Rewriteable;
 import org.elasticsearch.indices.IndexClosedException;
 import org.elasticsearch.injection.guice.Inject;
+import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.search.SearchService;
 import org.elasticsearch.search.internal.AliasFilter;
 import org.elasticsearch.search.internal.SearchContext;
@@ -125,7 +127,11 @@ public class TransportValidateQueryAction extends TransportBroadcastAction<
             // Construction throws on cluster blocks; convert to listener failure.
             ActionListener.run(responseListener, l -> super.doExecute(task, request, l));
         }, ex -> {
-            if (ex instanceof IndexNotFoundException || ex instanceof IndexClosedException) {
+            // Failures that say nothing about the query fail the request: a missing or closed index, and a 429, such as a breaker trip
+            // while the lookups of the query are read. Any other failure to rewrite makes the query invalid.
+            if (ex instanceof IndexNotFoundException
+                || ex instanceof IndexClosedException
+                || ExceptionsHelper.status(ex) == RestStatus.TOO_MANY_REQUESTS) {
                 responseListener.onFailure(ex);
                 return;
             }

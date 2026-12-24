@@ -13,6 +13,7 @@ import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.common.breaker.ChildMemoryCircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.transport.SendRequestTransportException;
@@ -85,15 +86,27 @@ public final class ShardResponseReservation {
      */
     public boolean reportTrip(TransportException e) {
         CircuitBreakingException tripped = trip;
-        if (tripped == null
-            && e instanceof SendRequestTransportException
-            && ExceptionsHelper.unwrap(e, CircuitBreakingException.class) instanceof CircuitBreakingException sendTrip) {
-            tripped = sendTrip;
+        if (tripped == null) {
+            tripped = sendTrip(e);
         }
         if (tripped == null) {
             return false;
         }
         onTrip.accept(tripped);
         return true;
+    }
+
+    /**
+     * The trip on this node that failed writing a request, such as for the copies of lookup values it carries, which a response handler
+     * gets as the cause of a {@link SendRequestTransportException}.
+     *
+     * @return the trip, or {@code null} if {@code e} is not such a failure
+     */
+    @Nullable
+    static CircuitBreakingException sendTrip(Exception e) {
+        return e instanceof SendRequestTransportException
+            && ExceptionsHelper.unwrap(e, CircuitBreakingException.class) instanceof CircuitBreakingException breakerTrip
+                ? breakerTrip
+                : null;
     }
 }

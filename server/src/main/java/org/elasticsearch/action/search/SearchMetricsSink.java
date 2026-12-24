@@ -18,6 +18,7 @@ import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.rest.action.search.SearchResponseMetrics;
 import org.elasticsearch.rest.action.search.SearchResponseMetrics.ResponseCountTotalStatus;
+import org.elasticsearch.search.scheduling.SearchLoadMetrics;
 
 import java.util.Map;
 import java.util.function.Predicate;
@@ -67,6 +68,10 @@ final class SearchMetricsSink extends QuerySink<SearchCaptureContext> {
         }
         metrics.recordDirectoryMetrics(context.directoryMetrics(), attributes);
         queryMetrics.record(context, attributes, outcome(context, response), TimeValue.timeValueNanos(context.getTookInNanos()));
+        SearchLoadMetrics load = context.getSearchLoad();
+        if (load != null) {
+            queryMetrics.recordCost(context, load);
+        }
     }
 
     private static QueryMetrics.Outcome outcome(SearchCaptureContext context, SearchResponse response) {

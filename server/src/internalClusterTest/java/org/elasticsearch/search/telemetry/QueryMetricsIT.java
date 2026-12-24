@@ -13,6 +13,7 @@ import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.plugins.PluginsService;
 import org.elasticsearch.plugins.SearchPlugin;
 import org.elasticsearch.search.query.ThrowingQueryBuilder;
+import org.elasticsearch.tasks.Task;
 import org.elasticsearch.telemetry.Measurement;
 import org.elasticsearch.telemetry.TestTelemetryPlugin;
 import org.elasticsearch.test.ESIntegTestCase;
@@ -60,6 +61,36 @@ public class QueryMetricsIT extends ESIntegTestCase {
             () -> prepareSearch("logs").setQuery(new ThrowingQueryBuilder(randomLong(), new IllegalStateException(), 0)).get()
         );
         assertRecorded("failed", false);
+    }
+
+    public void testCostByKibanaContext() {
+        createIndex("logs", indexSettings(1, 0).build());
+        prepareIndex("logs").setId("1").setSource("field", "value").setRefreshPolicy(IMMEDIATE).get();
+        telemetryPlugins().forEach(TestTelemetryPlugin::resetMeter);
+
+        client().filterWithHeader(Map.of(Task.X_OPAQUE_ID_HTTP_HEADER, "r1;kibana:application:dashboards:d1;control:optionsList:c1"))
+            .prepareSearch("logs")
+            .setQuery(matchAllQuery())
+            .get()
+            .decRef();
+
+        List<Measurement> load = telemetryPlugins().stream()
+            .flatMap(p -> p.getLongCounterMeasurement(QueryMetrics.QUERY_LOAD_TIME).stream())
+            .toList();
+        assertThat(load, hasSize(1));
+        assertThat(
+            load.getFirst().attributes(),
+            equalTo(
+                Map.of(
+                    QueryMetrics.LANGUAGE_ATTRIBUTE,
+                    "dsl",
+                    QueryMetrics.KIBANA_CONTEXT_ATTRIBUTE,
+                    "dashboards",
+                    QueryMetrics.KIBANA_LEAF_ATTRIBUTE,
+                    "control"
+                )
+            )
+        );
     }
 
     private void assertRecorded(String outcome, boolean hasDuration) {

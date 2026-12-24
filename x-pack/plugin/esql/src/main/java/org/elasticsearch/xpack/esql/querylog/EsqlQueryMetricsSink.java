@@ -51,6 +51,7 @@ public final class EsqlQueryMetricsSink extends QuerySink<EsqlCaptureContext> {
         TimeValue took = TimeValue.timeValueNanos(context.getTookInNanos());
         planTelemetryManager.recordQuery(attributes, outcome, took);
         queryMetrics.record(context, attributes, queryOutcome(outcome), took);
+        context.getRollupCounters().ifPresent(rollup -> queryMetrics.recordCost(context, rollup.searchLoad()));
     }
 
     private static QueryMetrics.Outcome queryOutcome(QueryMetricsListener.Outcome outcome) {

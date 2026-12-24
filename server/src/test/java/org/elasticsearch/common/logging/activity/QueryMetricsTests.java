@@ -10,6 +10,7 @@ package org.elasticsearch.common.logging.activity;
 
 import org.elasticsearch.common.logging.activity.QueryMetrics.Outcome;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.search.scheduling.SearchLoadMetrics;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.telemetry.InstrumentType;
 import org.elasticsearch.telemetry.Measurement;
@@ -59,6 +60,8 @@ public class QueryMetricsTests extends ESTestCase {
     public void testPromql() {
         metrics.record(context("promql"), Map.of(), Outcome.SUCCESS, TimeValue.ZERO);
         assertThat(only(InstrumentType.LONG_COUNTER, QueryMetrics.QUERY_TOTAL).attributes().get(LANGUAGE_ATTRIBUTE), equalTo("promql"));
+        metrics.recordCost(context("promql"), new SearchLoadMetrics(3, 2, 1));
+        assertThat(only(InstrumentType.LONG_COUNTER, QueryMetrics.QUERY_LOAD_TIME).attributes().get(LANGUAGE_ATTRIBUTE), equalTo("promql"));
     }
 
     /** Only queries that returned results have a duration, as the others would bias the tail low. */
@@ -89,9 +92,64 @@ public class QueryMetricsTests extends ESTestCase {
         assertThat(only(InstrumentType.LONG_COUNTER, QueryMetrics.QUERY_TOTAL).attributes().get(TIME_RANGE_ATTRIBUTE), equalTo("other"));
     }
 
+    public void testCost() {
+        var load = new SearchLoadMetrics(randomLongBetween(1, 1000), randomLongBetween(1, 1000), randomLongBetween(1, 1000));
+        metrics.recordCost(context("esql", "r1;kibana:application:dashboards:d1;lens:lnsXY:l1"), load);
+
+        Map<String, Object> attributes = Map.of(
+            LANGUAGE_ATTRIBUTE,
+            "esql",
+            QueryMetrics.KIBANA_CONTEXT_ATTRIBUTE,
+            "dashboards",
+            QueryMetrics.KIBANA_LEAF_ATTRIBUTE,
+            "lens"
+        );
+        assertThat(
+            only(InstrumentType.LONG_COUNTER, QueryMetrics.QUERY_LOAD_TIME),
+            equalTo(new Measurement(load.loadNanos(), attributes, false))
+        );
+        assertThat(
+            only(InstrumentType.LONG_COUNTER, QueryMetrics.QUERY_CPU_TIME),
+            equalTo(new Measurement(load.cpuNanos(), attributes, false))
+        );
+        assertThat(
+            only(InstrumentType.LONG_COUNTER, QueryMetrics.QUERY_WAIT_TIME),
+            equalTo(new Measurement(load.waitingNanos(), attributes, false))
+        );
+    }
+
+    public void testCostWithoutKibana() {
+        metrics.recordCost(context("dsl"), new SearchLoadMetrics(3, 2, 1));
+        assertThat(
+            only(InstrumentType.LONG_COUNTER, QueryMetrics.QUERY_LOAD_TIME).attributes(),
+            equalTo(Map.of(LANGUAGE_ATTRIBUTE, "dsl"))
+        );
+    }
+
+    /** A rule run is run by a task, which is not recorded; the rule is the widget. */
+    public void testCostOfRule() {
+        metrics.recordCost(
+            context("esql", "r1;kibana:task%20manager:run%20alerting%3Asiem.queryRule:t;alert:execute%20siem.queryRule:r"),
+            new SearchLoadMetrics(3, 2, 1)
+        );
+        Map<String, Object> attributes = only(InstrumentType.LONG_COUNTER, QueryMetrics.QUERY_LOAD_TIME).attributes();
+        assertThat(attributes.get(QueryMetrics.KIBANA_CONTEXT_ATTRIBUTE), equalTo("other"));
+        assertThat(attributes.get(QueryMetrics.KIBANA_LEAF_ATTRIBUTE), equalTo("alert"));
+    }
+
+    /** Any client can send a Kibana context, so what Kibana does not send is not recorded. */
+    public void testCostOfUnknownKibanaContext() {
+        String name = randomAlphaOfLength(20);
+        metrics.recordCost(context("dsl", "r1;kibana:application:" + name + ":1;" + name + ":x:2"), new SearchLoadMetrics(3, 2, 1));
+        Map<String, Object> attributes = only(InstrumentType.LONG_COUNTER, QueryMetrics.QUERY_LOAD_TIME).attributes();
+        assertThat(attributes.get(QueryMetrics.KIBANA_CONTEXT_ATTRIBUTE), equalTo("other"));
+        assertThat(attributes.get(QueryMetrics.KIBANA_LEAF_ATTRIBUTE), equalTo("other"));
+    }
+
     /** Each attribute multiplies the series that every node exports, so a new one has to fit the budget. */
     public void testSeriesBudget() {
         assertThat(QueryMetrics.ATTRIBUTES.series(), lessThanOrEqualTo(500L));
+        assertThat(QueryMetrics.COST_ATTRIBUTES.series(), lessThanOrEqualTo(500L));
     }
 
     private Measurement only(InstrumentType type, String name) {
@@ -101,7 +159,12 @@ public class QueryMetricsTests extends ESTestCase {
     }
 
     private static QueryCaptureContext context(String language) {
-        return new QueryCaptureContext(new Task(1, "transport", "test", "", null, Map.of()), language, 0) {
+        return context(language, null);
+    }
+
+    private static QueryCaptureContext context(String language, String opaqueId) {
+        Map<String, String> headers = opaqueId == null ? Map.of() : Map.of(Task.X_OPAQUE_ID_HTTP_HEADER, opaqueId);
+        return new QueryCaptureContext(new Task(1, "transport", "test", "", null, headers), language, 0) {
             @Override
             public String getQuery(ToXContent.Params params) {
                 return "";

@@ -20,6 +20,7 @@ import org.elasticsearch.indices.SystemIndexDescriptor;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.plugins.PluginsService;
 import org.elasticsearch.plugins.SystemIndexPlugin;
+import org.elasticsearch.tasks.Task;
 import org.elasticsearch.telemetry.Measurement;
 import org.elasticsearch.telemetry.TestTelemetryPlugin;
 import org.elasticsearch.xpack.esql.telemetry.PlanTelemetryManager;
@@ -167,6 +168,22 @@ public class QueryDurationMetricIT extends AbstractEsqlIntegTestCase {
         // A query that also reads a user index is a user query.
         run(syncEsqlQueryRequest("FROM " + system + ",logs | LIMIT 1")).close();
         assertRecorded("FROM", null, "success");
+    }
+
+    public void testCostByKibanaContext() {
+        var request = syncEsqlQueryRequest("FROM logs | LIMIT 1");
+        client().filterWithHeader(Map.of(Task.X_OPAQUE_ID_HTTP_HEADER, "r1;kibana:application:discover:"))
+            .execute(EsqlQueryAction.INSTANCE, request)
+            .actionGet()
+            .close();
+
+        List<Measurement> load = measurements(p -> p.getLongCounterMeasurement(QueryMetrics.QUERY_LOAD_TIME));
+        assertThat(load, hasSize(1));
+        assertThat(
+            load.getFirst().attributes(),
+            equalTo(Map.of(QueryMetrics.LANGUAGE_ATTRIBUTE, "esql", QueryMetrics.KIBANA_CONTEXT_ATTRIBUTE, "discover"))
+        );
+        telemetryPlugins().forEach(TestTelemetryPlugin::resetMeter);
     }
 
     public void testStreaming() throws Exception {

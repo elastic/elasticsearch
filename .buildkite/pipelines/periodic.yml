@@ -71,13 +71,8 @@ steps:
         matrix:
           setup:
             ES_RUNTIME_JAVA:
-<<<<<<< HEAD
               - openjdk25
-            BWC_VERSION: ["8.19.28", "9.5.10", "9.6.1", "9.7.0"]
-=======
-              - openjdk21
             BWC_VERSION: $BWC_LIST
->>>>>>> fc3eecea2f9a9c324a741b4b89260b816c888b69
         agents:
           provider: gcp
           image: family/elasticsearch-ubuntu-2404
@@ -138,13 +133,8 @@ steps:
         matrix:
           setup:
             ES_RUNTIME_JAVA:
-<<<<<<< HEAD
               - openjdk25
-            BWC_VERSION: ["8.19.28", "9.5.10", "9.6.1", "9.7.0"]
-=======
-              - openjdk21
             BWC_VERSION: $BWC_LIST
->>>>>>> fc3eecea2f9a9c324a741b4b89260b816c888b69
         agents:
           provider: gcp
           image: family/elasticsearch-ubuntu-2404

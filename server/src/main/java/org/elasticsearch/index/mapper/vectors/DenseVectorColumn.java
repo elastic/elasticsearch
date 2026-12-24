@@ -14,7 +14,6 @@ import org.apache.lucene.document.KnnFloatVectorField;
 import org.apache.lucene.document.column.Column;
 import org.apache.lucene.document.column.ObjectTupleCursor;
 import org.apache.lucene.document.column.VectorColumn;
-import org.apache.lucene.document.column.VectorValuesCursor;
 import org.apache.lucene.index.IndexableField;
 import org.apache.lucene.index.VectorEncoding;
 import org.apache.lucene.search.DocIdSetIterator;
@@ -124,34 +123,6 @@ final class DenseVectorColumn<T> extends VectorColumn<T> implements LuceneColumn
     }
 
     @Override
-<<<<<<< HEAD
-    public VectorValuesCursor<T> values() {
-        if (density() == Density.SPARSE) {
-            return super.values();
-        }
-        return new VectorValuesCursor<>(count, luceneFieldType.vectorDimension()) {
-            private int doc = -1;
-
-            @Override
-            public T next() {
-                return vectors[offset + (++doc)];
-            }
-        };
-    }
-
-    @Override
-    public DenseVectorColumn<T> slice(int from, int sliceCount) {
-        assert from >= 0 && sliceCount >= 0 && from + sliceCount <= count;
-        return new DenseVectorColumn<>(
-            name(),
-            luceneFieldType,
-            vectors,
-            fieldFactory,
-            offset + from,
-            sliceCount,
-            windowValidity(filter, from, sliceCount)
-        );
-=======
     public Slicer<DenseVectorColumn<T>> slicer() {
         return new RowWindowSlicer<>(count) {
             @Override
@@ -167,7 +138,6 @@ final class DenseVectorColumn<T> extends VectorColumn<T> implements LuceneColumn
                 );
             }
         };
->>>>>>> fc3eecea2f9a9c324a741b4b89260b816c888b69
     }
 
     @Override

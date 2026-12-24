@@ -16,12 +16,12 @@ import org.elasticsearch.action.admin.cluster.remote.TransportRemoteInfoAction;
 import org.elasticsearch.action.admin.cluster.settings.ClusterUpdateSettingsResponse;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.client.internal.OriginSettingClient;
+import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.network.NetworkModule;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.transport.TransportAddress;
 import org.elasticsearch.common.util.MockPageCacheRecycler;
 import org.elasticsearch.core.IOUtils;
-import org.elasticsearch.core.Strings;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.test.transport.MockTransportService;
 import org.elasticsearch.transport.RemoteClusterAware;
@@ -354,6 +354,7 @@ public abstract class AbstractMultiClustersTestCase extends ESTestCase {
         };
     }
 
+    /** Returns a fresh, mutable list of expressions that select no CCS targets. */
     protected final List<String[]> emptyIndexExpressions() {
         return emptyIndexExpressions(remoteClusterAlias());
     }
@@ -376,6 +377,6 @@ public abstract class AbstractMultiClustersTestCase extends ESTestCase {
             }
         }
 
-        return patterns.stream().map(org.elasticsearch.common.Strings::commaDelimitedListToStringArray).toList();
+        return patterns.stream().map(Strings::commaDelimitedListToStringArray).collect(Collectors.toCollection(ArrayList::new));
     }
 }

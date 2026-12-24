@@ -32,7 +32,6 @@ import org.elasticsearch.xpack.inference.mock.TestInferenceServicePlugin;
 import org.junit.Before;
 
 import java.io.IOException;
-import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
@@ -141,7 +140,7 @@ public class GetInferenceFieldsCrossClusterIT extends AbstractMultiClustersTestC
         );
         assertInferenceResultsMap(localResponse.getInferenceResultsMap(), Map.of(INFERENCE_ID, TextExpansionResults.class));
 
-        var emptyExpressions = new ArrayList<>(emptyIndexExpressions());
+        var emptyExpressions = emptyIndexExpressions();
         emptyExpressions.add(new String[] { REMOTE_CLUSTER + ":" + INDEX_NAME, "-" + REMOTE_CLUSTER + ":*" });
         for (String[] expressions : emptyExpressions) {
             String pattern = Strings.arrayToCommaDelimitedString(expressions);

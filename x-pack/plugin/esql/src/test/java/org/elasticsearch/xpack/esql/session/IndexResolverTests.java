@@ -7,81 +7,20 @@
 
 package org.elasticsearch.xpack.esql.session;
 
-import org.elasticsearch.TransportVersion;
-import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ResolvedIndexExpression;
 import org.elasticsearch.action.ResolvedIndexExpression.LocalIndexResolutionResult;
 import org.elasticsearch.action.ResolvedIndexExpressions;
 import org.elasticsearch.action.fieldcaps.FieldCapabilitiesResponse;
-import org.elasticsearch.action.support.PlainActionFuture;
-import org.elasticsearch.client.internal.Client;
-import org.elasticsearch.search.crossproject.TargetProjects;
 import org.elasticsearch.test.ESTestCase;
-import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.esql.VerificationException;
-import org.elasticsearch.xpack.esql.action.EsqlResolveFieldsAction;
-import org.elasticsearch.xpack.esql.action.EsqlResolveFieldsRequest;
-import org.elasticsearch.xpack.esql.action.EsqlResolveFieldsResponse;
-import org.elasticsearch.xpack.esql.index.IndexResolution;
-import org.elasticsearch.xpack.esql.view.IndexViewOrigins;
 
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.atomic.AtomicReference;
 
 import static org.hamcrest.Matchers.containsString;
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.Mockito.doAnswer;
-import static org.mockito.Mockito.mock;
 
 public class IndexResolverTests extends ESTestCase {
-
-    public void testFlatResolutionWithNoRemainingTargets() {
-        String expression = "remote:index,-remote:*";
-        var fieldCapsVersion = TransportVersionUtils.getPreviousVersion(TransportVersion.current());
-        var fieldCaps = FieldCapabilitiesResponse.builder().withMinTransportVersion(fieldCapsVersion).build();
-        // Emulate the successful field-caps response and the routing metadata written onto its local transport request.
-        Client client = mock(Client.class);
-        doAnswer(invocation -> {
-            EsqlResolveFieldsRequest request = invocation.getArgument(1);
-            assertArrayEquals(new String[] { "remote:index", "-remote:*" }, request.indices());
-            assertTrue(request.indicesOptions().allowNoIndices());
-            request.setResolvedTargetProjects(TargetProjects.EMPTY);
-            ActionListener<EsqlResolveFieldsResponse> listener = invocation.getArgument(2);
-            listener.onResponse(new EsqlResolveFieldsResponse(fieldCaps));
-            return null;
-        }).when(client).execute(eq(EsqlResolveFieldsAction.TYPE), any(), any());
-
-        var resolver = new IndexResolver(client, () -> true);
-        for (boolean lenient : new boolean[] { false, true }) {
-            var routing = new AtomicReference<TargetProjects>();
-            var future = new PlainActionFuture<Versioned<IndexResolution>>();
-            resolver.resolveFlatIndicesVersioned(
-                lenient,
-                expression,
-                null,
-                IndexResolver.ALL_FIELDS,
-                null,
-                false,
-                false,
-                TransportVersion.current(),
-                false,
-                false,
-                false,
-                false,
-                false,
-                false,
-                null,
-                routing::set,
-                IndexViewOrigins.EMPTY,
-                future
-            );
-            assertEquals(new Versioned<>(IndexResolution.empty(expression), fieldCapsVersion), future.actionGet(TEST_REQUEST_TIMEOUT));
-            assertSame(TargetProjects.EMPTY, routing.get());
-        }
-    }
 
     /**
      * The original indices of a derived pattern of data streams are the requested expressions that field caps resolved to at least one

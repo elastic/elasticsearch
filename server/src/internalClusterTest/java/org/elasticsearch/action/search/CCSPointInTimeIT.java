@@ -495,7 +495,7 @@ public class CCSPointInTimeIT extends AbstractMultiClustersTestCase {
         indexDocs(client(REMOTE_CLUSTER), "logs-1", 1);
         assertResponse(localClient.prepareSearch(), response -> assertHitCount(response, 1));
 
-        var emptyExpressions = new ArrayList<>(emptyIndexExpressions());
+        var emptyExpressions = emptyIndexExpressions();
         emptyExpressions.add(new String[] { "no-local-pit-*" });
         for (String[] expressions : emptyExpressions) {
             String pattern = Strings.arrayToCommaDelimitedString(expressions);

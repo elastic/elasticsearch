@@ -30,7 +30,6 @@ import org.elasticsearch.test.InternalTestCluster;
 import org.elasticsearch.transport.NoSuchRemoteClusterException;
 import org.elasticsearch.transport.RemoteClusterAware;
 
-import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -599,7 +598,7 @@ public class ResolveClusterIT extends AbstractMultiClustersTestCase {
         assertEquals(Set.of(REMOTE_CLUSTER_1), control.getResolveClusterInfo().keySet());
         assertEquals(Boolean.TRUE, control.getResolveClusterInfo().get(REMOTE_CLUSTER_1).getMatchingIndices());
 
-        var emptyExpressions = new ArrayList<>(emptyIndexExpressions());
+        var emptyExpressions = emptyIndexExpressions();
         emptyExpressions.add(new String[] { remoteIndex, "-" + REMOTE_CLUSTER_1 + ":*" });
         emptyExpressions.add(new String[] { "no_matching_cluster*:foo" });
         var strict = IndicesOptions.fromOptions(randomBoolean(), false, true, false);

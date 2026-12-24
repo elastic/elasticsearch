@@ -5,12 +5,12 @@
  * 2.0.
  */
 
-package org.elasticsearch.xpack.ml.aggs.changepoint;
+package org.elasticsearch.xpack.core.ml.aggs.changepoint;
 
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
-import org.elasticsearch.xpack.ml.aggs.MlAggsHelper;
+import org.elasticsearch.xpack.core.ml.aggs.MlAggsHelper;
 
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -75,12 +75,12 @@ public class EventDetector {
     }
 
     // visible for testing
-    EventDetector(int minSegmentLength) {
+    public EventDetector(int minSegmentLength) {
         this(minSegmentLength, P_VALUE_THRESHOLD);
     }
 
     // visible for testing
-    EventDetector(int minSegmentLength, double pValueThreshold) {
+    public EventDetector(int minSegmentLength, double pValueThreshold) {
         this.minSegmentLength = minSegmentLength;
         // Minimum variance regime in value-index units (at least two windows, to absorb the sliding-window
         // smear and keep the over-detection guard honest), converted to channel samples via the stride.

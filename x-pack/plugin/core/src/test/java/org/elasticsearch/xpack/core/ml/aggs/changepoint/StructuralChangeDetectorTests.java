@@ -5,7 +5,7 @@
  * 2.0.
  */
 
-package org.elasticsearch.xpack.ml.aggs.changepoint;
+package org.elasticsearch.xpack.core.ml.aggs.changepoint;
 
 import org.elasticsearch.test.ESTestCase;
 
@@ -16,7 +16,7 @@ import java.util.Random;
 /**
  * Behavioural tests for {@link StructuralChangeDetector}: it runs on a single channel of values and returns the
  * verified step/trend boundaries. (Distribution changes, which are this same detector run on a dispersion channel,
- * and the merging of the channels, are exercised in {@link EventDetectorTests}.)
+ * and the merging of the channels, are exercised in {@code EventDetectorTests} (in the ML plugin).)
  */
 public class StructuralChangeDetectorTests extends ESTestCase {
 

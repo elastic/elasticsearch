@@ -16,26 +16,26 @@ import org.apache.lucene.index.PostingsEnum;
 import org.apache.lucene.index.SlowImpactsEnum;
 import org.apache.lucene.index.TermState;
 import org.apache.lucene.util.BytesRef;
-import org.elasticsearch.columnar.indexed.IndexedColumnReader;
+import org.elasticsearch.columnar.lookup.LookupColumnReader;
 
 import java.io.IOException;
 
 /**
- * Walks the terms of an indexed column, which are in term order and numbered, so it supports every seek, and a seek by exact
+ * Walks the terms of a lookup column, which are in term order and numbered, so it supports every seek, and a seek by exact
  * match is a bisection of the dictionary.
  */
 final class ColumnarIdTermsEnum extends BaseTermsEnum {
 
     private static final int UNPOSITIONED = -1;
 
-    private final IndexedColumnReader index;
+    private final LookupColumnReader index;
     private final int numTerms;
     private final BytesRef scratch = new BytesRef();
     private BytesRef term = scratch;
     /** The ordinal of the current term, {@link #UNPOSITIONED} before the first, and {@code numTerms} after the last. */
     private int ord = UNPOSITIONED;
 
-    ColumnarIdTermsEnum(IndexedColumnReader index) {
+    ColumnarIdTermsEnum(LookupColumnReader index) {
         this.index = index;
         this.numTerms = index.numTerms();
     }

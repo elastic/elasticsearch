@@ -7,7 +7,7 @@
  * License v3.0 only", or the "Server Side Public License, v 1".
  */
 
-package org.elasticsearch.columnar.indexed;
+package org.elasticsearch.columnar.lookup;
 
 import org.apache.lucene.codecs.BlockTermState;
 import org.apache.lucene.codecs.PostingsReaderBase;
@@ -30,7 +30,7 @@ import java.io.IOException;
 import java.util.Map;
 
 /**
- * The Lucene postings format an indexed column writes its doc lists with, on a frozen {@code byte} id recorded in the
+ * The Lucene postings format a lookup column writes its doc lists with, on a frozen {@code byte} id recorded in the
  * column's metadata. A column never indexes more than {@link IndexOptions#DOCS}, so the files of a format that has
  * positions are never created.
  */

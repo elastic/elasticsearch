@@ -16,8 +16,8 @@ import org.apache.lucene.index.FieldInfo;
 import org.apache.lucene.index.Terms;
 import org.apache.lucene.index.TermsEnum;
 import org.apache.lucene.util.BytesRef;
-import org.elasticsearch.columnar.indexed.IndexedColumnReader;
-import org.elasticsearch.columnar.indexed.IndexedColumnSource;
+import org.elasticsearch.columnar.lookup.LookupColumnReader;
+import org.elasticsearch.columnar.lookup.LookupColumnSource;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.index.mapper.IdFieldMapper;
 
@@ -26,7 +26,7 @@ import java.util.Iterator;
 import java.util.List;
 
 /**
- * The terms of {@code _id} are those of the indexed column the doc values producer serves, in term order, so every kind of seek
+ * The terms of {@code _id} are those of the lookup column the doc values producer serves, in term order, so every kind of seek
  * works. The index reader of a column is not thread safe, so each terms enum opens its own.
  */
 final class ColumnarIdFieldsProducer extends FieldsProducer {
@@ -68,10 +68,10 @@ final class ColumnarIdFieldsProducer extends FieldsProducer {
         IOUtils.close(docValuesProducer);
     }
 
-    private IndexedColumnReader openIndex() throws IOException {
+    private LookupColumnReader openIndex() throws IOException {
         final BinaryDocValues values = docValuesProducer.getBinary(idInfo);
-        if (values instanceof IndexedColumnSource source) {
-            return source.indexed();
+        if (values instanceof LookupColumnSource source) {
+            return source.lookup();
         }
         throw new IllegalStateException(
             "_id doc values of a segment read by [" + ColumnarIdPostingsFormat.FORMAT_NAME + "] are [" + values + "]"
@@ -81,7 +81,7 @@ final class ColumnarIdFieldsProducer extends FieldsProducer {
     private Stats stats() throws IOException {
         Stats current = stats;
         if (current == null) {
-            final IndexedColumnReader index = openIndex();
+            final LookupColumnReader index = openIndex();
             current = new Stats(index.numTerms(), index.docCount(), index.sumDocFreq());
             stats = current;
         }
@@ -139,13 +139,13 @@ final class ColumnarIdFieldsProducer extends FieldsProducer {
 
         @Override
         public BytesRef getMin() throws IOException {
-            final IndexedColumnReader index = openIndex();
+            final LookupColumnReader index = openIndex();
             return index.numTerms() == 0 ? null : BytesRef.deepCopyOf(index.term(0, new BytesRef()));
         }
 
         @Override
         public BytesRef getMax() throws IOException {
-            final IndexedColumnReader index = openIndex();
+            final LookupColumnReader index = openIndex();
             return index.numTerms() == 0 ? null : BytesRef.deepCopyOf(index.term(index.numTerms() - 1, new BytesRef()));
         }
     }

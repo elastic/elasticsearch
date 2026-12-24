@@ -7,7 +7,7 @@
  * License v3.0 only", or the "Server Side Public License, v 1".
  */
 
-package org.elasticsearch.columnar.indexed;
+package org.elasticsearch.columnar.lookup;
 
 import org.apache.lucene.codecs.PostingsReaderBase;
 import org.apache.lucene.index.FieldInfo;
@@ -20,10 +20,10 @@ import java.io.Closeable;
 import java.io.IOException;
 
 /**
- * What a segment's indexed columns share on the read side: the terms file, and the postings reader that opened the
- * postings files. Opened only for a segment that holds an indexed column.
+ * What a segment's lookup columns share on the read side: the terms file, and the postings reader that opened the
+ * postings files. Opened only for a segment that holds a lookup column.
  */
-public final class IndexedSegmentReader implements Closeable {
+public final class LookupSegmentReader implements Closeable {
 
     private final IndexInput terms;
     private final PostingsReaderBase postings;
@@ -31,7 +31,7 @@ public final class IndexedSegmentReader implements Closeable {
     /**
      * @param terms the terms file, positioned just past its header; the postings format reads its own header from it
      */
-    public IndexedSegmentReader(SegmentReadState state, PostingsCodec codec, IndexInput terms) throws IOException {
+    public LookupSegmentReader(SegmentReadState state, PostingsCodec codec, IndexInput terms) throws IOException {
         this.terms = terms;
         final SegmentReadState postingsState = PostingsCodec.readState(state);
         PostingsReaderBase postings = codec.newReader(postingsState);
@@ -48,9 +48,9 @@ public final class IndexedSegmentReader implements Closeable {
     }
 
     /** The reader of a column, which reads through the segment's inputs and the shared postings reader. */
-    public IndexedColumnReader open(FieldInfo field, IndexedColumnMetadata metadata, StringColumnReader values, IndexInput navigation)
+    public LookupColumnReader open(FieldInfo field, LookupColumnMetadata metadata, StringColumnReader values, IndexInput navigation)
         throws IOException {
-        return new IndexedColumnReader(metadata, values, terms, navigation, postings, PostingsCodec.fieldInfo(field.name, field.number));
+        return new LookupColumnReader(metadata, values, terms, navigation, postings, PostingsCodec.fieldInfo(field.name, field.number));
     }
 
     public void checkIntegrity() throws IOException {

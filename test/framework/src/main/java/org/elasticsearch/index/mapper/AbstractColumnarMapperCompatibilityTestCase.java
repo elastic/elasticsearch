@@ -1008,7 +1008,7 @@ public abstract class AbstractColumnarMapperCompatibilityTestCase extends Mapper
     }
 
     /**
-     * An {@code _id} kept in an indexed column is two columns in the batch path: doc values, and a token stream column for the
+     * An {@code _id} kept in a lookup column is two columns in the batch path: doc values, and a token stream column for the
      * index, which this harness does not read. The x-content path has one field with both, so its {@code _id} is read as having
      * doc values only when the batch one has, and the ids themselves are still compared.
      */

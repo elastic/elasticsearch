@@ -26,27 +26,27 @@ import org.apache.lucene.search.ScoreMode;
 import org.apache.lucene.search.ScorerSupplier;
 import org.apache.lucene.search.Weight;
 import org.apache.lucene.util.BytesRef;
-import org.elasticsearch.columnar.indexed.IndexedColumnReader;
-import org.elasticsearch.columnar.indexed.IndexedColumnSource;
+import org.elasticsearch.columnar.lookup.LookupColumnReader;
+import org.elasticsearch.columnar.lookup.LookupColumnSource;
 
 import java.io.IOException;
 import java.util.Objects;
 
 /**
- * Documents whose indexed column holds {@code term}, answered from the column's inverted index: the term is looked up in
+ * Documents whose lookup column holds {@code term}, answered from the column's inverted index: the term is looked up in
  * the dictionary and its doc list is read through the postings format, so no value is read.
  *
- * <p>A segment that holds the field as anything else — it was written before the field was indexed, or the field is an
+ * <p>A segment that holds the field as anything else — it was written before the field was a lookup column, or the field is an
  * overlay of an update — has no index to ask, and is answered as {@link ColumnarStringTermQuery#term} answers it.
  */
-public final class ColumnarIndexedTermQuery extends Query {
+public final class ColumnarLookupTermQuery extends Query {
 
     private final String field;
     private final BytesRef term;
     private final boolean singleValued;
     private final ScanBudget budget;
 
-    public ColumnarIndexedTermQuery(String field, BytesRef term, boolean singleValued, ScanBudget budget) {
+    public ColumnarLookupTermQuery(String field, BytesRef term, boolean singleValued, ScanBudget budget) {
         this.field = Objects.requireNonNull(field);
         this.term = BytesRef.deepCopyOf(Objects.requireNonNull(term));
         this.singleValued = singleValued;
@@ -59,7 +59,7 @@ public final class ColumnarIndexedTermQuery extends Query {
         return new ConstantScoreWeight(this, boost) {
             @Override
             public ScorerSupplier scorerSupplier(LeafReaderContext context) throws IOException {
-                final IndexedColumnReader index = indexOf(context.reader());
+                final LookupColumnReader index = indexOf(context.reader());
                 if (index == null) {
                     return scan.scorerSupplier(context);
                 }
@@ -88,7 +88,7 @@ public final class ColumnarIndexedTermQuery extends Query {
                 if (reader.numDocs() != reader.maxDoc()) {
                     return -1;
                 }
-                final IndexedColumnReader index = indexOf(reader);
+                final LookupColumnReader index = indexOf(reader);
                 if (index == null) {
                     return -1;
                 }
@@ -104,13 +104,13 @@ public final class ColumnarIndexedTermQuery extends Query {
     }
 
     /** The index of the field in this segment, or null where it has none to ask. */
-    private IndexedColumnReader indexOf(LeafReader reader) throws IOException {
+    private LookupColumnReader indexOf(LeafReader reader) throws IOException {
         final FieldInfo info = reader.getFieldInfos().fieldInfo(field);
         if (info == null || info.getDocValuesType() != DocValuesType.BINARY) {
             return null;
         }
         final BinaryDocValues values = reader.getBinaryDocValues(field);
-        return values instanceof IndexedColumnSource source ? source.indexed() : null;
+        return values instanceof LookupColumnSource source ? source.lookup() : null;
     }
 
     @Override
@@ -131,7 +131,7 @@ public final class ColumnarIndexedTermQuery extends Query {
         if (this == other) {
             return true;
         }
-        if (other instanceof ColumnarIndexedTermQuery q) {
+        if (other instanceof ColumnarLookupTermQuery q) {
             return singleValued == q.singleValued && field.equals(q.field) && term.bytesEquals(q.term);
         }
         return false;

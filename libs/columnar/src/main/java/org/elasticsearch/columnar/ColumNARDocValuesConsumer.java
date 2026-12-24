@@ -28,9 +28,9 @@ import org.apache.lucene.util.Bits;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.IOSupplier;
 import org.apache.lucene.util.IOUtils;
-import org.elasticsearch.columnar.indexed.IndexedColumnMetadata;
-import org.elasticsearch.columnar.indexed.IndexedColumnSource;
-import org.elasticsearch.columnar.indexed.IndexedColumnWriter;
+import org.elasticsearch.columnar.lookup.LookupColumnMetadata;
+import org.elasticsearch.columnar.lookup.LookupColumnSource;
+import org.elasticsearch.columnar.lookup.LookupColumnWriter;
 import org.elasticsearch.columnar.numeric.ColumnarNumericBinaryDocValues;
 import org.elasticsearch.columnar.numeric.NumericColumnMetadata;
 import org.elasticsearch.columnar.numeric.NumericColumnValues;
@@ -92,9 +92,9 @@ final class ColumNARDocValuesConsumer extends DocValuesConsumer {
     private final int blockWindowSize;
     private final SegmentWriteState state;
 
-    /** The terms file and what writes into it, created with the first indexed column, so a segment without one has neither. */
+    /** The terms file and what writes into it, created with the first lookup column, so a segment without one has neither. */
     private IndexOutput terms;
-    private IndexedColumnWriter indexed;
+    private LookupColumnWriter lookup;
 
     private boolean closed = false;
 
@@ -190,7 +190,7 @@ final class ColumNARDocValuesConsumer extends DocValuesConsumer {
                 final StringColumnOptions options = stringOptions(field, type);
                 writeStringColumn(field, type, options, () -> decodeBlobs(valuesProducer.getBinary(field), options), null);
             }
-            case INDEXED -> {
+            case LOOKUP -> {
                 final StringColumnOptions options = stringOptions(field, type);
                 writeInvertedColumn(field, type, options, () -> decodeBlobs(valuesProducer.getBinary(field), options));
             }
@@ -219,9 +219,9 @@ final class ColumNARDocValuesConsumer extends DocValuesConsumer {
                     vocabulary
                 );
             }
-            case INDEXED -> {
+            case LOOKUP -> {
                 final StringColumnOptions options = stringOptions(field, type);
-                final List<IndexedColumnWriter.MergeInput> inputs = indexedInputs(field, mergeState);
+                final List<LookupColumnWriter.MergeInput> inputs = lookupInputs(field, mergeState);
                 if (inputs == null) {
                     // A segment that holds the field in another shape has no index to merge, so the values are inverted.
                     writeInvertedColumn(
@@ -231,7 +231,7 @@ final class ColumNARDocValuesConsumer extends DocValuesConsumer {
                         () -> stringMergeCursor(field, mergeState, options, (source, binary) -> null)
                     );
                 } else {
-                    mergeIndexedColumn(field, type, options, mergeState, inputs);
+                    mergeLookupColumn(field, type, options, mergeState, inputs);
                 }
             }
         }
@@ -241,8 +241,8 @@ final class ColumNARDocValuesConsumer extends DocValuesConsumer {
      * The index of every segment holding {@code field}, or null where any of them holds it as anything else, which has no
      * terms and doc lists to merge.
      */
-    private static List<IndexedColumnWriter.MergeInput> indexedInputs(FieldInfo field, MergeState mergeState) throws IOException {
-        final List<IndexedColumnWriter.MergeInput> inputs = new ArrayList<>(mergeState.docValuesProducers.length);
+    private static List<LookupColumnWriter.MergeInput> lookupInputs(FieldInfo field, MergeState mergeState) throws IOException {
+        final List<LookupColumnWriter.MergeInput> inputs = new ArrayList<>(mergeState.docValuesProducers.length);
         for (int i = 0; i < mergeState.docValuesProducers.length; i++) {
             final DocValuesProducer producer = mergeState.docValuesProducers[i];
             if (producer == null) {
@@ -256,8 +256,8 @@ final class ColumNARDocValuesConsumer extends DocValuesConsumer {
             if (binary == null) {
                 continue;
             }
-            if (binary instanceof IndexedColumnSource source) {
-                inputs.add(new IndexedColumnWriter.MergeInput(i, source.indexed(), mergeState.docMaps[i]));
+            if (binary instanceof LookupColumnSource source) {
+                inputs.add(new LookupColumnWriter.MergeInput(i, source.lookup(), mergeState.docMaps[i]));
             } else {
                 return null;
             }
@@ -265,22 +265,22 @@ final class ColumNARDocValuesConsumer extends DocValuesConsumer {
         return inputs;
     }
 
-    private IndexedColumnWriter indexedWriter() throws IOException {
-        if (indexed == null) {
+    private LookupColumnWriter lookupWriter() throws IOException {
+        if (lookup == null) {
             terms = createOutput(state, ColumNARDocValuesFormat.TERMS_EXTENSION, ColumNARDocValuesFormat.TERMS_CODEC, writeVersion);
-            indexed = new IndexedColumnWriter(state, terms);
+            lookup = new LookupColumnWriter(state, terms);
         }
-        return indexed;
+        return lookup;
     }
 
-    /** Writes an indexed column from its values, which are inverted: every distinct value becomes a term. */
+    /** Writes a lookup column from its values, which are inverted: every distinct value becomes a term. */
     private void writeInvertedColumn(
         FieldInfo field,
         ColumnarFieldType type,
         StringColumnOptions options,
         IOSupplier<StringColumnValues> cursors
     ) throws IOException {
-        final IndexedColumnMetadata metadata = indexedWriter().writeInverted(
+        final LookupColumnMetadata metadata = lookupWriter().writeInverted(
             field,
             maxDoc,
             cursors,
@@ -293,18 +293,18 @@ final class ColumNARDocValuesConsumer extends DocValuesConsumer {
     }
 
     /**
-     * Merges indexed columns without inverting: the terms and their doc lists are merged first, which settles the merged
+     * Merges lookup columns without inverting: the terms and their doc lists are merged first, which settles the merged
      * dictionary and says what each input's ordinals become; the values are then written, as ordinals, from the inputs.
      */
-    private void mergeIndexedColumn(
+    private void mergeLookupColumn(
         FieldInfo field,
         ColumnarFieldType type,
         StringColumnOptions options,
         MergeState mergeState,
-        List<IndexedColumnWriter.MergeInput> inputs
+        List<LookupColumnWriter.MergeInput> inputs
     ) throws IOException {
-        final IndexedColumnWriter writer = indexedWriter();
-        final IndexedColumnWriter.Column column = writer.newColumn(field, outputs);
+        final LookupColumnWriter writer = lookupWriter();
+        final LookupColumnWriter.Column column = writer.newColumn(field, outputs);
         final int[][] ordinalMaps = writer.mergeTerms(column, inputs, mergeState.needsIndexSort, mergeState.docValuesProducers.length);
         final ValueStream.Metadata dictionary = column.finishDictionary();
         final IOSupplier<StringColumnValues> cursors = () -> stringMergeCursor(
@@ -314,7 +314,7 @@ final class ColumNARDocValuesConsumer extends DocValuesConsumer {
             (source, binary) -> ordinalMaps[source]
         );
         long valueBytes = 0;
-        for (IndexedColumnWriter.MergeInput input : inputs) {
+        for (LookupColumnWriter.MergeInput input : inputs) {
             valueBytes += input.index().valueBytes();
         }
         final StringColumnValues counter = cursors.get();
@@ -324,7 +324,7 @@ final class ColumNARDocValuesConsumer extends DocValuesConsumer {
             docsWithField = new DocsWithFieldSet();
             totals = count(counter, docsWithField);
         }
-        final StringColumnMetadata values = StringColumnWriter.writeIndexed(
+        final StringColumnMetadata values = StringColumnWriter.writeLookup(
             maxDoc,
             totals,
             valueBytes,
@@ -1012,15 +1012,15 @@ final class ColumNARDocValuesConsumer extends DocValuesConsumer {
             for (FieldEntry entry : fields) {
                 meta.writeInt(entry.fieldNumber());
                 meta.writeByte(entry.type().id());
-                if (entry.type() == ColumnarFieldType.STRING || entry.type() == ColumnarFieldType.INDEXED) {
+                if (entry.type() == ColumnarFieldType.STRING || entry.type() == ColumnarFieldType.LOOKUP) {
                     meta.writeByte(entry.singleValued() ? ColumNARDocValuesFormat.PLAIN : ColumNARDocValuesFormat.COLUMNAR_PAYLOAD);
                 }
                 entry.metadata().writeTo(meta, writeVersion);
             }
             meta.writeInt(-1);
-            if (indexed != null) {
+            if (lookup != null) {
                 // Finishes the postings files; the terms file is ours.
-                indexed.close();
+                lookup.close();
                 CodecUtil.writeFooter(terms);
             }
             CodecUtil.writeFooter(meta);
@@ -1034,7 +1034,7 @@ final class ColumNARDocValuesConsumer extends DocValuesConsumer {
             if (success) {
                 IOUtils.close(data, addressing, lengths, navigation, skipIndex, terms, meta);
             } else {
-                IOUtils.closeWhileHandlingException(indexed, data, addressing, lengths, navigation, skipIndex, terms, meta);
+                IOUtils.closeWhileHandlingException(lookup, data, addressing, lengths, navigation, skipIndex, terms, meta);
             }
         }
     }

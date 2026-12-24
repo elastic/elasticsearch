@@ -86,7 +86,7 @@ public class ColumNARDocValuesFormat extends DocValuesFormat {
     static final String NAVIGATION_CODEC = "ColumNARNavigation";
     static final String NAVIGATION_EXTENSION = "cnn";
 
-    /** The term states of indexed columns, which the postings format's own header follows. */
+    /** The term states of lookup columns, which the postings format's own header follows. */
     static final String TERMS_CODEC = "ColumNARTerms";
     static final String TERMS_EXTENSION = "cnt";
 

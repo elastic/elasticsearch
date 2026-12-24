@@ -207,8 +207,8 @@ public class PerFieldFormatSupplier {
             // it delegates that decision to the codec.
             return syntheticIdPostingsFormat;
         }
-        if (useColumnarIndexedId(field)) {
-            // The segment has no terms for _id: the indexed column of its doc values holds the ids.
+        if (useColumnarLookupId(field)) {
+            // The segment has no terms for _id: the lookup column of its doc values holds the ids.
             return columnarIdPostingsFormat;
         }
         if (useBloomFilter(field)) {
@@ -267,8 +267,8 @@ public class PerFieldFormatSupplier {
         return true;
     }
 
-    private boolean useColumnarIndexedId(String field) {
-        return mapperService != null && IdFieldMapper.NAME.equals(field) && mapperService.getIndexSettings().useColumnarIndexedId();
+    private boolean useColumnarLookupId(String field) {
+        return mapperService != null && IdFieldMapper.NAME.equals(field) && mapperService.getIndexSettings().useColumnarLookupId();
     }
 
     private boolean useTSDBSyntheticId(String field) {
@@ -470,8 +470,8 @@ public class PerFieldFormatSupplier {
         ColumnarFieldType fieldType(final FieldInfo fieldInfo) {
             final String field = fieldInfo.getName();
             if (stringOptionsOf(field) != null) {
-                return IdFieldMapper.NAME.equals(field) && mapperService.getIndexSettings().useColumnarIndexedId()
-                    ? ColumnarFieldType.INDEXED
+                return IdFieldMapper.NAME.equals(field) && mapperService.getIndexSettings().useColumnarLookupId()
+                    ? ColumnarFieldType.LOOKUP
                     : ColumnarFieldType.STRING;
             }
             final ColumnarFieldType numericType = numericTypeOf(field);
@@ -498,7 +498,7 @@ public class PerFieldFormatSupplier {
                 // TODO: choose ALP pipelines for double gauges and counters once doubles are stored here.
                 case DOUBLE -> NumericPipeline::defaultPipeline;
                 case STRING -> throw new IllegalStateException("field [" + field + "] is a string column, not a numeric one");
-                case INDEXED -> throw new IllegalStateException("field [" + field + "] is an indexed column, not a numeric one");
+                case LOOKUP -> throw new IllegalStateException("field [" + field + "] is a lookup column, not a numeric one");
             };
         }
 

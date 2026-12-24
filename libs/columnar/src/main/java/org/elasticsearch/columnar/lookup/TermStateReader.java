@@ -7,7 +7,7 @@
  * License v3.0 only", or the "Server Side Public License, v 1".
  */
 
-package org.elasticsearch.columnar.indexed;
+package org.elasticsearch.columnar.lookup;
 
 import org.apache.lucene.codecs.BlockTermState;
 import org.apache.lucene.codecs.PostingsReaderBase;
@@ -48,7 +48,7 @@ final class TermStateReader {
 
     TermStateReader(
         IndexInput terms,
-        IndexedColumnMetadata metadata,
+        LookupColumnMetadata metadata,
         IndexInput navigation,
         PostingsReaderBase postings,
         FieldInfo fieldInfo

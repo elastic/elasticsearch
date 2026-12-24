@@ -7,7 +7,7 @@
  * License v3.0 only", or the "Server Side Public License, v 1".
  */
 
-package org.elasticsearch.columnar.indexed;
+package org.elasticsearch.columnar.lookup;
 
 import org.apache.lucene.util.IOSupplier;
 import org.elasticsearch.columnar.string.ColumnarStringBinaryDocValues;
@@ -15,26 +15,26 @@ import org.elasticsearch.columnar.string.StringColumnReader;
 import org.elasticsearch.columnar.substrate.ColumnIterator;
 
 /**
- * An indexed column at the {@code BINARY} surface. Its values are served as those of any string column, since the column is
- * a dictionary column over the terms of its index; what this adds is the index itself, through {@link #indexed()}.
+ * A lookup column at the {@code BINARY} surface. Its values are served as those of any string column, since the column is
+ * a dictionary column over the terms of its index; what this adds is the index itself, through {@link #lookup()}.
  */
-public final class ColumnarIndexedBinaryDocValues extends ColumnarStringBinaryDocValues implements IndexedColumnSource {
+public final class ColumnarLookupBinaryDocValues extends ColumnarStringBinaryDocValues implements LookupColumnSource {
 
-    private final IndexedColumnReader indexed;
+    private final LookupColumnReader lookup;
 
-    public ColumnarIndexedBinaryDocValues(
+    public ColumnarLookupBinaryDocValues(
         StringColumnReader reader,
         ColumnIterator iterator,
         boolean singleValued,
         IOSupplier<StringColumnReader> prefetchColumn,
-        IndexedColumnReader indexed
+        LookupColumnReader lookup
     ) {
         super(reader, iterator, singleValued, prefetchColumn);
-        this.indexed = indexed;
+        this.lookup = lookup;
     }
 
     @Override
-    public IndexedColumnReader indexed() {
-        return indexed;
+    public LookupColumnReader lookup() {
+        return lookup;
     }
 }

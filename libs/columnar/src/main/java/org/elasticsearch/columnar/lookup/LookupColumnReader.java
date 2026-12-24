@@ -7,7 +7,7 @@
  * License v3.0 only", or the "Server Side Public License, v 1".
  */
 
-package org.elasticsearch.columnar.indexed;
+package org.elasticsearch.columnar.lookup;
 
 import org.apache.lucene.codecs.PostingsReaderBase;
 import org.apache.lucene.index.FieldInfo;
@@ -21,7 +21,7 @@ import org.elasticsearch.columnar.string.StringColumnReader;
 import java.io.IOException;
 
 /**
- * The inverted index of an indexed column: its terms in term order, and the documents of each. A term is named by its
+ * The inverted index of a lookup column: its terms in term order, and the documents of each. A term is named by its
  * ordinal in {@code [0, numTerms())}, which is one less than the ordinal the column stores for it, as the stored ones
  * start above the reserved null.
  *
@@ -30,17 +30,17 @@ import java.io.IOException;
  *
  * <p>Not thread safe, as the column reader it comes with is not.
  */
-public final class IndexedColumnReader {
+public final class LookupColumnReader {
 
     private final DictionaryStringColumnReader dictionary;
     private final TermStateReader states;
     private final PostingsReaderBase postings;
     private final FieldInfo fieldInfo;
-    private final IndexedColumnMetadata metadata;
+    private final LookupColumnMetadata metadata;
     private final int docCount;
 
-    IndexedColumnReader(
-        IndexedColumnMetadata metadata,
+    LookupColumnReader(
+        LookupColumnMetadata metadata,
         StringColumnReader values,
         IndexInput terms,
         IndexInput navigation,

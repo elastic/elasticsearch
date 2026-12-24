@@ -10,7 +10,7 @@
 package org.elasticsearch.columnar;
 
 import org.apache.lucene.store.DataOutput;
-import org.elasticsearch.columnar.indexed.IndexedColumnMetadata;
+import org.elasticsearch.columnar.lookup.LookupColumnMetadata;
 import org.elasticsearch.columnar.numeric.NumericColumnMetadata;
 import org.elasticsearch.columnar.string.StringColumnMetadata;
 import org.elasticsearch.columnar.substrate.DiskSpans;
@@ -25,7 +25,7 @@ import java.io.IOException;
  * <p>Sealed so that dispatch is a pattern switch the compiler checks for exhaustiveness: a new column type
  * fails to compile until every dispatch handles it, rather than needing a cast or a null-per-type union.
  */
-public sealed interface ColumnMetadata permits NumericColumnMetadata, StringColumnMetadata, IndexedColumnMetadata {
+public sealed interface ColumnMetadata permits NumericColumnMetadata, StringColumnMetadata, LookupColumnMetadata {
 
     /**
      * Writes this column's metadata in the layout of {@code formatVersion}; the matching {@code readFrom} on the
@@ -53,7 +53,7 @@ public sealed interface ColumnMetadata permits NumericColumnMetadata, StringColu
         visitor.docValuesData("lengths", spans.bytes(DiskSpans.File.LENGTHS));
         visitor.docValuesData("navigation", spans.bytes(DiskSpans.File.NAVIGATION));
         visitor.docValuesSkipperData(spans.bytes(DiskSpans.File.SKIP));
-        // Only an indexed column has them, so other columns report the components they always have.
+        // Only a lookup column has them, so other columns report the components they always have.
         if (spans.bytes(DiskSpans.File.TERMS) > 0) {
             visitor.docValuesData("terms", spans.bytes(DiskSpans.File.TERMS));
         }

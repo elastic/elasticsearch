@@ -9,7 +9,7 @@
 
 package org.elasticsearch.columnar;
 
-import org.elasticsearch.columnar.indexed.PostingsCodec;
+import org.elasticsearch.columnar.lookup.PostingsCodec;
 import org.elasticsearch.columnar.numeric.SkipIndexCodec;
 import org.elasticsearch.columnar.substrate.BlockBytesCodec;
 import org.elasticsearch.test.ESTestCase;
@@ -30,7 +30,7 @@ public class ColumnarFrozenIdsTests extends ESTestCase {
         assertEquals((byte) 0, ColumnarFieldType.LONG.id());
         assertEquals((byte) 1, ColumnarFieldType.DOUBLE.id());
         assertEquals((byte) 2, ColumnarFieldType.STRING.id());
-        assertEquals((byte) 3, ColumnarFieldType.INDEXED.id());
+        assertEquals((byte) 3, ColumnarFieldType.LOOKUP.id());
     }
 
     public void testPostingsCodecIds() {

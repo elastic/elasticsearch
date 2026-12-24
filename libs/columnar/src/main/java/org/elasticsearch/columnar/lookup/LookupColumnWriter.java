@@ -7,7 +7,7 @@
  * License v3.0 only", or the "Server Side Public License, v 1".
  */
 
-package org.elasticsearch.columnar.indexed;
+package org.elasticsearch.columnar.lookup;
 
 import org.apache.lucene.codecs.BlockTermState;
 import org.apache.lucene.codecs.PushPostingsWriterBase;
@@ -42,18 +42,18 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * Writes the indexed columns of a segment. The terms of each go to a dictionary, in term order, as the terms of a dictionary
+ * Writes the lookup columns of a segment. The terms of each go to a dictionary, in term order, as the terms of a dictionary
  * column do; each term's doc list goes through the postings format, and its state, which says where the doc list is, to the
  * terms file. The values are then written as ordinals of that dictionary, so the column is read as a dictionary column and
  * its terms are an index.
  *
- * <p>Two ways in. A flush {@link #writeInverted inverts} the values it is handed. A merge of columns that are all indexed
+ * <p>Two ways in. A flush {@link #writeInverted inverts} the values it is handed. A merge of columns that are all lookup columns
  * reads each one's terms and doc lists instead, through {@link #mergeTerms}, so no value is read until the terms are
  * settled, and no term is held.
  *
  * <p>One column is written at a time, as the postings format writes one field at a time.
  */
-public final class IndexedColumnWriter implements Closeable {
+public final class LookupColumnWriter implements Closeable {
 
     private final PushPostingsWriterBase postings;
     private final PostingsOutputTracker tracker;
@@ -63,7 +63,7 @@ public final class IndexedColumnWriter implements Closeable {
     /**
      * @param terms the terms file, positioned just past its header; the postings format writes its own header there
      */
-    public IndexedColumnWriter(SegmentWriteState state, IndexOutput terms) throws IOException {
+    public LookupColumnWriter(SegmentWriteState state, IndexOutput terms) throws IOException {
         this.terms = terms;
         this.tracker = new PostingsOutputTracker(state.directory);
         final SegmentWriteState postingsState = PostingsCodec.writeState(state, tracker);
@@ -146,11 +146,11 @@ public final class IndexedColumnWriter implements Closeable {
         }
 
         /** The column's metadata, once its values are written; {@code values} is empty when no term was added. */
-        public IndexedColumnMetadata complete(StringColumnMetadata values) throws IOException {
+        public LookupColumnMetadata complete(StringColumnMetadata values) throws IOException {
             if (states.numTerms() == 0) {
-                return IndexedColumnMetadata.empty(values);
+                return LookupColumnMetadata.empty(values);
             }
-            return new IndexedColumnMetadata(
+            return new LookupColumnMetadata(
                 values,
                 codec.id(),
                 states.numTerms(),
@@ -171,7 +171,7 @@ public final class IndexedColumnWriter implements Closeable {
      *
      * @param cursors supplies the column's slots; called once. A null slot is an error, as an index has no term for it
      */
-    public IndexedColumnMetadata writeInverted(
+    public LookupColumnMetadata writeInverted(
         FieldInfo field,
         int maxDoc,
         IOSupplier<StringColumnValues> cursors,
@@ -207,7 +207,7 @@ public final class IndexedColumnWriter implements Closeable {
             column.add(term, range.of(inversion.postings, inversion.postingsStart[ord], inversion.postingsStart[ord + 1]));
         }
         final ValueStream.Metadata dictionary = column.finishDictionary();
-        final StringColumnMetadata values = StringColumnWriter.writeIndexed(
+        final StringColumnMetadata values = StringColumnWriter.writeLookup(
             maxDoc,
             totals,
             inversion.valueBytes,
@@ -224,10 +224,10 @@ public final class IndexedColumnWriter implements Closeable {
     }
 
     /** One input of a merge: its index, and how its documents are numbered in the merged segment. */
-    public record MergeInput(int position, IndexedColumnReader index, MergeState.DocMap docMap) {}
+    public record MergeInput(int position, LookupColumnReader index, MergeState.DocMap docMap) {}
 
     /**
-     * Writes the terms of a merge of indexed columns to {@code column}, term by term: the inputs' dictionaries are read in
+     * Writes the terms of a merge of lookup columns to {@code column}, term by term: the inputs' dictionaries are read in
      * step, and for each distinct term the doc lists of the inputs that have it are merged, mapped to the merged documents.
      * A term none of whose documents survives is left out.
      *
@@ -440,9 +440,7 @@ public final class IndexedColumnWriter implements Closeable {
                     values.nextValue();
                     final BytesRef value = values.value();
                     if (value == null) {
-                        throw new IllegalStateException(
-                            "field [" + field.name + "] holds a null slot, which an indexed column cannot hold"
-                        );
+                        throw new IllegalStateException("field [" + field.name + "] holds a null slot, which a lookup column cannot hold");
                     }
                     int id = hash.add(value);
                     if (id >= 0) {

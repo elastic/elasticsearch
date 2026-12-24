@@ -46,11 +46,11 @@ import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertHitC
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 
-public class ColumnarIndexedIdTests extends ESSingleNodeTestCase {
+public class ColumnarLookupIdTests extends ESSingleNodeTestCase {
 
-    private static final String INDEX = "indexed-id";
+    private static final String INDEX = "lookup-id";
 
-    private void createIndexedIdIndex(String mapping) {
+    private void createLookupIdIndex(String mapping) {
         final IndexMode mode = randomFrom(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR);
         indicesAdmin().prepareCreate(INDEX)
             .setSettings(Settings.builder().put(IndexSettings.MODE.getKey(), mode))
@@ -61,8 +61,8 @@ public class ColumnarIndexedIdTests extends ESSingleNodeTestCase {
     private static final String MAPPING = """
         {"properties":{"@timestamp":{"type":"date"},"kw":{"type":"keyword"}}}""";
 
-    public void testIdsAreServedByTheIndexedColumn() throws IOException {
-        createIndexedIdIndex(MAPPING);
+    public void testIdsAreServedByTheLookupColumn() throws IOException {
+        createLookupIdIndex(MAPPING);
         final int numDocs = between(20, 300);
         final Set<String> ids = new TreeSet<>();
         final BulkRequestBuilder bulk = client().prepareBulk();
@@ -89,7 +89,7 @@ public class ColumnarIndexedIdTests extends ESSingleNodeTestCase {
     }
 
     public void testUpdatesAndDeletesFindTheDocumentById() throws IOException {
-        createIndexedIdIndex(MAPPING);
+        createLookupIdIndex(MAPPING);
         for (int round = 0; round < 3; round++) {
             for (int i = 0; i < 50; i++) {
                 prepareIndex(INDEX).setId("id-" + i).setSource("@timestamp", "2024-01-01T00:00:00Z", "kw", "round" + round).get();
@@ -121,7 +121,7 @@ public class ColumnarIndexedIdTests extends ESSingleNodeTestCase {
     }
 
     public void testNestedDocumentsFollowTheirRoot() throws IOException {
-        createIndexedIdIndex("""
+        createLookupIdIndex("""
             {"properties":{"@timestamp":{"type":"date"},"n":{"type":"nested","properties":{"v":{"type":"keyword"}}}}}""");
         for (int round = 0; round < 2; round++) {
             for (int i = 0; i < 20; i++) {
@@ -147,7 +147,7 @@ public class ColumnarIndexedIdTests extends ESSingleNodeTestCase {
         );
     }
 
-    public void testExplicitDocumentModeIsNotAnIndexedId() {
+    public void testExplicitDocumentModeIsNotALookupId() {
         final IndexMode mode = randomFrom(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR);
         expectThrows(
             Exception.class,

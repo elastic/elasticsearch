@@ -43,9 +43,9 @@ import org.apache.lucene.store.IOContext;
 import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.store.IndexOutput;
 import org.apache.lucene.util.BytesRef;
-import org.elasticsearch.columnar.indexed.ColumnarIndexedBinaryDocValues;
-import org.elasticsearch.columnar.indexed.IndexedColumnReader;
-import org.elasticsearch.columnar.indexed.IndexedColumnSource;
+import org.elasticsearch.columnar.lookup.ColumnarLookupBinaryDocValues;
+import org.elasticsearch.columnar.lookup.LookupColumnReader;
+import org.elasticsearch.columnar.lookup.LookupColumnSource;
 import org.elasticsearch.columnar.string.StringColumnSource;
 import org.elasticsearch.lucene.store.DocValuesDiskUsage;
 import org.elasticsearch.test.ESTestCase;
@@ -76,7 +76,7 @@ import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.not;
 
-public class IndexedColumnTests extends ESTestCase {
+public class LookupColumnTests extends ESTestCase {
 
     private static final String FIELD = "kw";
     private static final String[] FEW_TERMS = { "alpha", "alpine", "bravo", "charlie", "delta", "" };
@@ -136,7 +136,7 @@ public class IndexedColumnTests extends ESTestCase {
             docs.add(slots);
         }
         try (Directory dir = newDirectory()) {
-            try (IndexWriter writer = new IndexWriter(dir, config(columnarCodec(ColumnarFieldType.INDEXED)))) {
+            try (IndexWriter writer = new IndexWriter(dir, config(columnarCodec(ColumnarFieldType.LOOKUP)))) {
                 for (BytesRef[] slots : docs) {
                     final Document doc = new Document();
                     doc.add(new Field(FIELD, slotsPayload(slots), columnarBinaryFieldType()));
@@ -158,7 +158,7 @@ public class IndexedColumnTests extends ESTestCase {
 
     public void testNoDocumentHasTheField() throws IOException {
         try (Directory dir = newDirectory()) {
-            try (IndexWriter writer = new IndexWriter(dir, config(columnarCodec(ColumnarFieldType.INDEXED)))) {
+            try (IndexWriter writer = new IndexWriter(dir, config(columnarCodec(ColumnarFieldType.LOOKUP)))) {
                 for (int d = 0; d < 20; d++) {
                     final Document doc = new Document();
                     doc.add(new StringField("id", Integer.toString(d), Field.Store.NO));
@@ -172,16 +172,16 @@ public class IndexedColumnTests extends ESTestCase {
                 writer.forceMerge(1);
             }
             try (DirectoryReader reader = DirectoryReader.open(dir)) {
-                final IndexedColumnReader index = indexOf(reader.leaves().get(0).reader());
+                final LookupColumnReader index = indexOf(reader.leaves().get(0).reader());
                 assertEquals(1, index.numTerms());
                 assertEquals(1, index.docCount());
             }
         }
     }
 
-    public void testANullSlotCannotBeIndexed() throws IOException {
+    public void testANullSlotCannotBeInALookupColumn() throws IOException {
         try (Directory dir = newDirectory()) {
-            final IndexWriter writer = new IndexWriter(dir, config(columnarCodec(ColumnarFieldType.INDEXED)));
+            final IndexWriter writer = new IndexWriter(dir, config(columnarCodec(ColumnarFieldType.LOOKUP)));
             try {
                 final Document doc = new Document();
                 doc.add(new Field(FIELD, slotsPayload(new BytesRef("a"), null), columnarBinaryFieldType()));
@@ -211,7 +211,7 @@ public class IndexedColumnTests extends ESTestCase {
             }
         }
         try (Directory dir = newDirectory()) {
-            index(dir, columnarCodec(ColumnarFieldType.INDEXED), docs, between(30, 200), deleted, true);
+            index(dir, columnarCodec(ColumnarFieldType.LOOKUP), docs, between(30, 200), deleted, true);
             final List<String[]> survivors = new ArrayList<>();
             for (int d = 0; d < docs.size(); d++) {
                 if (deleted.contains(d) == false) {
@@ -228,7 +228,7 @@ public class IndexedColumnTests extends ESTestCase {
     public void testMergeWithoutDeletions() throws IOException {
         final List<String[]> docs = randomDocs(between(200, 1500), d -> "t" + (d % 300), 300);
         try (Directory dir = newDirectory()) {
-            index(dir, columnarCodec(ColumnarFieldType.INDEXED), docs, between(30, 200), Set.of(), true);
+            index(dir, columnarCodec(ColumnarFieldType.LOOKUP), docs, between(30, 200), Set.of(), true);
             try (DirectoryReader reader = DirectoryReader.open(dir)) {
                 assertEquals(1, reader.leaves().size());
                 assertLeaf(reader.leaves().get(0).reader(), docs);
@@ -245,7 +245,7 @@ public class IndexedColumnTests extends ESTestCase {
         }
         Collections.shuffle(order, random());
         try (Directory dir = newDirectory()) {
-            final IndexWriterConfig config = new IndexWriterConfig().setCodec(columnarCodecForField(FIELD, ColumnarFieldType.INDEXED))
+            final IndexWriterConfig config = new IndexWriterConfig().setCodec(columnarCodecForField(FIELD, ColumnarFieldType.LOOKUP))
                 .setMergePolicy(new LogDocMergePolicy())
                 .setIndexSort(new Sort(new SortField("order", SortField.Type.LONG)));
             try (IndexWriter writer = new IndexWriter(dir, config)) {
@@ -281,8 +281,8 @@ public class IndexedColumnTests extends ESTestCase {
                 }
                 writer.flush();
             }
-            // The field is indexed from here on: one segment is a string column, the other is indexed.
-            try (IndexWriter writer = new IndexWriter(dir, config(columnarCodec(ColumnarFieldType.INDEXED)))) {
+            // The field is a lookup column from here on: one segment is a string column, the other is a lookup column.
+            try (IndexWriter writer = new IndexWriter(dir, config(columnarCodec(ColumnarFieldType.LOOKUP)))) {
                 for (int d = 0; d < second.size(); d++) {
                     writer.addDocument(document(first.size() + d, second.get(d)));
                 }
@@ -298,11 +298,11 @@ public class IndexedColumnTests extends ESTestCase {
         }
     }
 
-    /** An indexed column is a string column to everything that merges one. */
+    /** A lookup column is a string column to everything that merges one. */
     public void testMergeIntoAStringColumn() throws IOException {
         final List<String[]> docs = randomDocs(between(50, 400), d -> "s" + (d % 30), 30);
         try (Directory dir = newDirectory()) {
-            try (IndexWriter writer = new IndexWriter(dir, config(columnarCodec(ColumnarFieldType.INDEXED)))) {
+            try (IndexWriter writer = new IndexWriter(dir, config(columnarCodec(ColumnarFieldType.LOOKUP)))) {
                 for (int d = 0; d < docs.size(); d++) {
                     writer.addDocument(document(d, docs.get(d)));
                     if (d % 60 == 59) {
@@ -318,7 +318,7 @@ public class IndexedColumnTests extends ESTestCase {
                 final LeafReader leaf = reader.leaves().get(0).reader();
                 final BinaryDocValues values = leaf.getBinaryDocValues(FIELD);
                 assertThat(values, instanceOf(StringColumnSource.class));
-                assertThat(values, not(instanceOf(IndexedColumnSource.class)));
+                assertThat(values, not(instanceOf(LookupColumnSource.class)));
                 assertValues(values, docs);
             }
         }
@@ -329,7 +329,7 @@ public class IndexedColumnTests extends ESTestCase {
     public void testTermQuery() throws IOException {
         final List<String[]> docs = randomDocs(between(200, 1500), d -> "t" + (d % 60), 60);
         try (Directory dir = newDirectory()) {
-            index(dir, columnarCodec(ColumnarFieldType.INDEXED), docs, between(50, 300), Set.of(), false);
+            index(dir, columnarCodec(ColumnarFieldType.LOOKUP), docs, between(50, 300), Set.of(), false);
             try (DirectoryReader reader = DirectoryReader.open(dir)) {
                 assertTermQueries(new IndexSearcher(reader), docs, Set.of());
             }
@@ -346,14 +346,14 @@ public class IndexedColumnTests extends ESTestCase {
             }
         }
         try (Directory dir = newDirectory()) {
-            index(dir, columnarCodec(ColumnarFieldType.INDEXED), docs, between(50, 300), deleted, false);
+            index(dir, columnarCodec(ColumnarFieldType.LOOKUP), docs, between(50, 300), deleted, false);
             try (DirectoryReader reader = DirectoryReader.open(dir)) {
                 assertTermQueries(new IndexSearcher(reader), docs, deleted);
             }
         }
     }
 
-    /** A segment written before the field was indexed is a string column, which the same query matches by value. */
+    /** A segment written before the field was a lookup column is a string column, which the same query matches by value. */
     public void testTermQueryOverAStringColumn() throws IOException {
         final List<String[]> docs = randomDocs(between(100, 600), d -> "t" + (d % 20), 20);
         try (Directory dir = newDirectory()) {
@@ -365,16 +365,16 @@ public class IndexedColumnTests extends ESTestCase {
     }
 
     public void testTermQueryEqualsAndToString() {
-        final Query query = new ColumnarIndexedTermQuery(FIELD, new BytesRef("a"), false, ScanBudget.UNLIMITED);
-        assertEquals(query, new ColumnarIndexedTermQuery(FIELD, new BytesRef("a"), false, ScanBudget.UNLIMITED));
-        assertNotEquals(query, new ColumnarIndexedTermQuery(FIELD, new BytesRef("b"), false, ScanBudget.UNLIMITED));
+        final Query query = new ColumnarLookupTermQuery(FIELD, new BytesRef("a"), false, ScanBudget.UNLIMITED);
+        assertEquals(query, new ColumnarLookupTermQuery(FIELD, new BytesRef("a"), false, ScanBudget.UNLIMITED));
+        assertNotEquals(query, new ColumnarLookupTermQuery(FIELD, new BytesRef("b"), false, ScanBudget.UNLIMITED));
         assertNotEquals(query, ColumnarStringTermQuery.term(FIELD, new BytesRef("a"), false, ScanBudget.UNLIMITED));
         assertEquals(FIELD + ":a", query.toString());
     }
 
     // ---- files
 
-    public void testASegmentWithoutAnIndexedColumnHasNoTermsFile() throws IOException {
+    public void testASegmentWithoutAnLookupColumnHasNoTermsFile() throws IOException {
         try (Directory dir = newDirectory()) {
             index(dir, columnarCodec(ColumnarFieldType.STRING), randomDocs(100, d -> "t" + (d % 5), 5), 50, Set.of(), true);
             for (String file : dir.listAll()) {
@@ -383,9 +383,9 @@ public class IndexedColumnTests extends ESTestCase {
         }
     }
 
-    public void testASegmentWithAnIndexedColumnHasTheTermsAndPostingsFiles() throws IOException {
+    public void testASegmentWithAnLookupColumnHasTheTermsAndPostingsFiles() throws IOException {
         try (Directory dir = newDirectory()) {
-            index(dir, columnarCodec(ColumnarFieldType.INDEXED), randomDocs(100, d -> "t" + (d % 5), 5), 50, Set.of(), true);
+            index(dir, columnarCodec(ColumnarFieldType.LOOKUP), randomDocs(100, d -> "t" + (d % 5), 5), 50, Set.of(), true);
             boolean terms = false;
             boolean postings = false;
             for (String file : dir.listAll()) {
@@ -399,7 +399,7 @@ public class IndexedColumnTests extends ESTestCase {
 
     public void testACorruptByteInTheTermsOrPostingsIsReported() throws IOException {
         try (Directory written = new ByteBuffersDirectory()) {
-            index(written, columnarCodec(ColumnarFieldType.INDEXED), randomDocs(300, d -> "t" + (d % 7), 7), 100, Set.of(), true);
+            index(written, columnarCodec(ColumnarFieldType.LOOKUP), randomDocs(300, d -> "t" + (d % 7), 7), 100, Set.of(), true);
             final List<String> victims = new ArrayList<>();
             for (String file : written.listAll()) {
                 if (file.endsWith("." + ColumNARDocValuesFormat.TERMS_EXTENSION) || isPostings(file)) {
@@ -428,7 +428,7 @@ public class IndexedColumnTests extends ESTestCase {
 
     public void testAProducerOfOneFieldHoldsOnlyThatField() throws IOException {
         try (Directory dir = newDirectory()) {
-            try (IndexWriter writer = new IndexWriter(dir, config(columnarCodec(ColumnarFieldType.INDEXED)))) {
+            try (IndexWriter writer = new IndexWriter(dir, config(columnarCodec(ColumnarFieldType.LOOKUP)))) {
                 for (int d = 0; d < 100; d++) {
                     final Document doc = new Document();
                     doc.add(new Field("f1", slotsPayload(new BytesRef("a" + d % 7)), columnarBinaryFieldType()));
@@ -455,7 +455,7 @@ public class IndexedColumnTests extends ESTestCase {
                         )
                     )
                 ) {
-                    final IndexedColumnReader index = ((IndexedColumnSource) producer.getBinary(f1)).indexed();
+                    final LookupColumnReader index = ((LookupColumnSource) producer.getBinary(f1)).lookup();
                     assertEquals(7, index.numTerms());
                     expectThrows(IllegalStateException.class, () -> producer.getBinary(f2));
                 }
@@ -463,11 +463,11 @@ public class IndexedColumnTests extends ESTestCase {
         }
     }
 
-    /** What each indexed field reports is its own: the ranges of the shared postings file do not overlap. */
-    public void testDiskUsageOfSeveralIndexedFields() throws IOException {
+    /** What each lookup field reports is its own: the ranges of the shared postings file do not overlap. */
+    public void testDiskUsageOfSeveralLookupFields() throws IOException {
         final String[] fields = { "f1", "f2", "f3" };
         try (Directory dir = newDirectory()) {
-            try (IndexWriter writer = new IndexWriter(dir, config(columnarCodec(ColumnarFieldType.INDEXED)))) {
+            try (IndexWriter writer = new IndexWriter(dir, config(columnarCodec(ColumnarFieldType.LOOKUP)))) {
                 for (int d = 0; d < 2000; d++) {
                     final Document doc = new Document();
                     for (int f = 0; f < fields.length; f++) {
@@ -593,16 +593,16 @@ public class IndexedColumnTests extends ESTestCase {
         }
     }
 
-    private static IndexedColumnReader indexOf(LeafReader leaf) throws IOException {
+    private static LookupColumnReader indexOf(LeafReader leaf) throws IOException {
         final BinaryDocValues values = leaf.getBinaryDocValues(FIELD);
-        assertThat(values, instanceOf(ColumnarIndexedBinaryDocValues.class));
-        return ((IndexedColumnSource) values).indexed();
+        assertThat(values, instanceOf(ColumnarLookupBinaryDocValues.class));
+        return ((LookupColumnSource) values).lookup();
     }
 
     /** Flushed into segments of random size and not merged, so each segment is checked on its own. */
     private void assertFlushed(List<String[]> docs) throws IOException {
         try (Directory dir = newDirectory()) {
-            index(dir, columnarCodec(ColumnarFieldType.INDEXED), docs, between(30, 400), Set.of(), false);
+            index(dir, columnarCodec(ColumnarFieldType.LOOKUP), docs, between(30, 400), Set.of(), false);
             try (DirectoryReader reader = DirectoryReader.open(dir)) {
                 for (LeafReaderContext leaf : reader.leaves()) {
                     assertLeaf(leaf.reader(), docs.subList(leaf.docBase, leaf.docBase + leaf.reader().maxDoc()));
@@ -631,7 +631,7 @@ public class IndexedColumnTests extends ESTestCase {
         assertValues(leaf.getBinaryDocValues(FIELD), docs);
     }
 
-    private static void assertIndex(IndexedColumnReader index, Map<BytesRef, TreeSet<Integer>> expected, int docCount) throws IOException {
+    private static void assertIndex(LookupColumnReader index, Map<BytesRef, TreeSet<Integer>> expected, int docCount) throws IOException {
         assertEquals(expected.size(), index.numTerms());
         assertEquals(docCount, index.docCount());
         long sumDocFreq = 0;
@@ -711,9 +711,9 @@ public class IndexedColumnTests extends ESTestCase {
                     expected.add(d);
                 }
             }
-            final Query indexed = new ColumnarIndexedTermQuery(FIELD, new BytesRef(term), false, ScanBudget.UNLIMITED);
-            assertEquals(term, expected, found(searcher, indexed));
-            assertEquals(term, expected.size(), searcher.count(indexed));
+            final Query lookup = new ColumnarLookupTermQuery(FIELD, new BytesRef(term), false, ScanBudget.UNLIMITED);
+            assertEquals(term, expected, found(searcher, lookup));
+            assertEquals(term, expected.size(), searcher.count(lookup));
             assertEquals(
                 term,
                 expected,
@@ -722,7 +722,7 @@ public class IndexedColumnTests extends ESTestCase {
         }
     }
 
-    /** The doc lists of the indexed columns, apart from those of the postings of the fields the test indexes besides. */
+    /** The doc lists of the lookup columns, apart from those of the postings of the fields the test indexes besides. */
     private static boolean isPostings(String file) {
         return file.contains(ColumnarFormat.NAME) && file.endsWith(".doc");
     }

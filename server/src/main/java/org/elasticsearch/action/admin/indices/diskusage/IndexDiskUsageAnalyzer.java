@@ -441,7 +441,7 @@ final class IndexDiskUsageAnalyzer {
                 continue;
             }
             if (ColumnarIdPostingsFormat.isColumnarId(field)) {
-                // The terms of _id are those of an indexed column, which the doc values analysis reports.
+                // The terms of _id are those of a lookup column, which the doc values analysis reports.
                 continue;
             }
             // It's expensive to look up every term and visit every document of the postings lists of all terms.

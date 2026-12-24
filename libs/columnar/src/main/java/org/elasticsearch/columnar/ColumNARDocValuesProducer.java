@@ -27,11 +27,11 @@ import org.apache.lucene.store.IOContext;
 import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.util.IOSupplier;
 import org.apache.lucene.util.IOUtils;
-import org.elasticsearch.columnar.indexed.ColumnarIndexedBinaryDocValues;
-import org.elasticsearch.columnar.indexed.IndexedColumnMetadata;
-import org.elasticsearch.columnar.indexed.IndexedColumnReader;
-import org.elasticsearch.columnar.indexed.IndexedSegmentReader;
-import org.elasticsearch.columnar.indexed.PostingsCodec;
+import org.elasticsearch.columnar.lookup.ColumnarLookupBinaryDocValues;
+import org.elasticsearch.columnar.lookup.LookupColumnMetadata;
+import org.elasticsearch.columnar.lookup.LookupColumnReader;
+import org.elasticsearch.columnar.lookup.LookupSegmentReader;
+import org.elasticsearch.columnar.lookup.PostingsCodec;
 import org.elasticsearch.columnar.numeric.ColumnarNumericBinaryDocValues;
 import org.elasticsearch.columnar.numeric.NumericColumnMetadata;
 import org.elasticsearch.columnar.numeric.NumericColumnReader;
@@ -62,9 +62,9 @@ final class ColumNARDocValuesProducer extends DocValuesProducer implements DocVa
     private final IndexInput navigation;
     private final IndexInput skipIndex;
     private final ColumnInputs inputs;
-    /** The terms file and what reads the postings, present only where the segment has an indexed column. */
+    /** The terms file and what reads the postings, present only where the segment has a lookup column. */
     private final IndexInput terms;
-    private final IndexedSegmentReader indexed;
+    private final LookupSegmentReader lookup;
     private final Map<Integer, Column> columns = new HashMap<>();
     private boolean closed = false;
 
@@ -143,7 +143,7 @@ final class ColumNARDocValuesProducer extends DocValuesProducer implements DocVa
             final PostingsCodec postingsCodec = postingsCodecOf(columns, state.segmentInfo.name);
             if (postingsCodec == null) {
                 terms = null;
-                indexed = null;
+                lookup = null;
             } else {
                 terms = openInput(
                     state,
@@ -152,7 +152,7 @@ final class ColumNARDocValuesProducer extends DocValuesProducer implements DocVa
                     ColumNARDocValuesFormat.TERMS_CODEC,
                     metaVersion
                 );
-                indexed = new IndexedSegmentReader(state, postingsCodec, terms);
+                lookup = new LookupSegmentReader(state, postingsCodec, terms);
             }
             success = true;
         } finally {
@@ -163,16 +163,16 @@ final class ColumNARDocValuesProducer extends DocValuesProducer implements DocVa
     }
 
     /**
-     * The postings format the segment's indexed columns were written with, or null if it holds none. They share one postings
+     * The postings format the segment's lookup columns were written with, or null if it holds none. They share one postings
      * writer, so they agree.
      */
     private static PostingsCodec postingsCodecOf(Map<Integer, Column> columns, String segment) throws IOException {
         PostingsCodec codec = null;
         for (Column column : columns.values()) {
-            if (column.metadata() instanceof IndexedColumnMetadata indexed) {
-                final PostingsCodec own = PostingsCodec.fromId(indexed.postingsCodec());
+            if (column.metadata() instanceof LookupColumnMetadata lookup) {
+                final PostingsCodec own = PostingsCodec.fromId(lookup.postingsCodec());
                 if (codec != null && codec != own) {
-                    throw new CorruptIndexException("segment [" + segment + "] has indexed columns of different postings formats", segment);
+                    throw new CorruptIndexException("segment [" + segment + "] has lookup columns of different postings formats", segment);
                 }
                 codec = own;
             }
@@ -220,9 +220,9 @@ final class ColumNARDocValuesProducer extends DocValuesProducer implements DocVa
                 final StringColumnMetadata string = StringColumnMetadata.readFrom(meta, maxDoc, formatVersion);
                 yield new Column(type, singleValued, string, meta.getFilePointer() - entryStart);
             }
-            case INDEXED -> {
+            case LOOKUP -> {
                 final boolean singleValued = readSingleValued(meta);
-                final IndexedColumnMetadata column = IndexedColumnMetadata.readFrom(meta, maxDoc, formatVersion);
+                final LookupColumnMetadata column = LookupColumnMetadata.readFrom(meta, maxDoc, formatVersion);
                 yield new Column(type, singleValued, column, meta.getFilePointer() - entryStart);
             }
         };
@@ -248,17 +248,17 @@ final class ColumNARDocValuesProducer extends DocValuesProducer implements DocVa
         return switch (column.metadata()) {
             case NumericColumnMetadata numeric -> numericBinary(numeric);
             case StringColumnMetadata string -> stringBinary(string, column.singleValued());
-            case IndexedColumnMetadata indexedColumn -> indexedBinary(field, indexedColumn, column.singleValued());
+            case LookupColumnMetadata lookupColumn -> lookupBinary(field, lookupColumn, column.singleValued());
         };
     }
 
-    private BinaryDocValues indexedBinary(FieldInfo field, IndexedColumnMetadata metadata, boolean singleValued) throws IOException {
+    private BinaryDocValues lookupBinary(FieldInfo field, LookupColumnMetadata metadata, boolean singleValued) throws IOException {
         final StringColumnReader reader = StringColumnReader.open(metadata.values(), inputs, skipIndex);
-        final IndexedColumnReader index = indexed.open(field, metadata, reader, navigation);
+        final LookupColumnReader index = lookup.open(field, metadata, reader, navigation);
         final IOSupplier<StringColumnReader> prefetchColumn = metadata.values().numDocsWithField() == 0
             ? null
             : () -> StringColumnReader.open(metadata.values(), inputs.cloneInputs(), skipIndex);
-        return new ColumnarIndexedBinaryDocValues(reader, reader.iterator(), singleValued, prefetchColumn, index);
+        return new ColumnarLookupBinaryDocValues(reader, reader.iterator(), singleValued, prefetchColumn, index);
     }
 
     private BinaryDocValues stringBinary(StringColumnMetadata metadata, boolean singleValued) throws IOException {
@@ -332,7 +332,7 @@ final class ColumNARDocValuesProducer extends DocValuesProducer implements DocVa
         }
         return switch (column.metadata()) {
             case StringColumnMetadata string -> MembershipFilterRegion.bytes(string);
-            case IndexedColumnMetadata indexedColumn -> MembershipFilterRegion.bytes(indexedColumn.values());
+            case LookupColumnMetadata lookupColumn -> MembershipFilterRegion.bytes(lookupColumn.values());
             case NumericColumnMetadata numeric -> 0L;
         };
     }
@@ -344,9 +344,9 @@ final class ColumNARDocValuesProducer extends DocValuesProducer implements DocVa
         CodecUtil.checksumEntireFile(lengths);
         CodecUtil.checksumEntireFile(navigation);
         CodecUtil.checksumEntireFile(skipIndex);
-        if (indexed != null) {
+        if (lookup != null) {
             CodecUtil.checksumEntireFile(terms);
-            indexed.checkIntegrity();
+            lookup.checkIntegrity();
         }
     }
 
@@ -356,6 +356,6 @@ final class ColumNARDocValuesProducer extends DocValuesProducer implements DocVa
             return;
         }
         closed = true;
-        IOUtils.close(data, addressing, lengths, navigation, skipIndex, indexed, terms);
+        IOUtils.close(data, addressing, lengths, navigation, skipIndex, lookup, terms);
     }
 }

@@ -55,7 +55,7 @@ public abstract class IdFieldMapper extends MetadataFieldMapper {
             );
         } else {
             boolean useColumnarIdByDefault = mappingParserContext.getIndexSettings().isUseColumnarIdByDefault();
-            return new ProvidedIdFieldMapper.Builder(useColumnarIdByDefault, indexSettings.useColumnarIndexedId());
+            return new ProvidedIdFieldMapper.Builder(useColumnarIdByDefault, indexSettings.useColumnarLookupId());
         }
     }) {
 
@@ -114,10 +114,10 @@ public abstract class IdFieldMapper extends MetadataFieldMapper {
     }
 
     /**
-     * Returns {@code true} when {@code _id} has no inverted index: an indexed column of its doc values holds the ids, and a fake
+     * Returns {@code true} when {@code _id} has no inverted index: a lookup column of its doc values holds the ids, and a fake
      * postings format serves the lookups.
      */
-    public boolean usesColumnarIndexedId() {
+    public boolean usesColumnarLookupId() {
         return false;
     }
 

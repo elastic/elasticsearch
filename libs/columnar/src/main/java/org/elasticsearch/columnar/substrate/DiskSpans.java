@@ -33,9 +33,9 @@ public final class DiskSpans {
         LENGTHS,
         NAVIGATION,
         SKIP,
-        /** The term states of indexed columns. */
+        /** The term states of lookup columns. */
         TERMS,
-        /** The postings of indexed columns, which sit in the files of a postings format rather than in a file of the column. */
+        /** The postings of lookup columns, which sit in the files of a postings format rather than in a file of the column. */
         POSTINGS
     }
 

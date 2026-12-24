@@ -26,11 +26,11 @@ import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertHitC
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertNoFailures;
 
 /**
- * A columnar index keeps its ids only in an indexed column. Replicas, a restart and a split read the ids back through the fake
+ * A columnar index keeps its ids only in a lookup column. Replicas, a restart and a split read the ids back through the fake
  * postings format, and a split drops the documents of other shards by walking the id terms.
  */
 @ESIntegTestCase.ClusterScope(scope = ESIntegTestCase.Scope.TEST, numDataNodes = 2)
-public class ColumnarIndexedIdIT extends ESIntegTestCase {
+public class ColumnarLookupIdIT extends ESIntegTestCase {
 
     private static final String SOURCE = "source";
 

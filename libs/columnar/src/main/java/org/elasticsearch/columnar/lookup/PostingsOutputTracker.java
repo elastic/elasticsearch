@@ -7,7 +7,7 @@
  * License v3.0 only", or the "Server Side Public License, v 1".
  */
 
-package org.elasticsearch.columnar.indexed;
+package org.elasticsearch.columnar.lookup;
 
 import org.apache.lucene.index.IndexFileNames;
 import org.apache.lucene.store.Directory;
@@ -54,13 +54,13 @@ final class PostingsOutputTracker extends FilterDirectory {
      * The files that grew since {@code before}, as the ranges they grew by. A file the format only writes when it closes
      * does not grow and so has no range.
      */
-    List<IndexedColumnMetadata.PostingsRange> rangesSince(Map<String, Long> before) {
-        final List<IndexedColumnMetadata.PostingsRange> ranges = new ArrayList<>();
+    List<LookupColumnMetadata.PostingsRange> rangesSince(Map<String, Long> before) {
+        final List<LookupColumnMetadata.PostingsRange> ranges = new ArrayList<>();
         for (Map.Entry<String, IndexOutput> entry : outputs.entrySet()) {
             final long start = before.getOrDefault(entry.getKey(), 0L);
             final long end = entry.getValue().getFilePointer();
             if (end > start) {
-                ranges.add(new IndexedColumnMetadata.PostingsRange(entry.getKey(), start, end));
+                ranges.add(new LookupColumnMetadata.PostingsRange(entry.getKey(), start, end));
             }
         }
         return ranges;

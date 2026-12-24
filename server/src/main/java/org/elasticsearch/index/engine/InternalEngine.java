@@ -2707,7 +2707,7 @@ public class InternalEngine extends Engine {
                 engineConfig.getIndexSettings().useDocValuesSkipper(),
                 useTsdbSyntheticId,
                 engineConfig.getMapperService().isUseColumnarId(),
-                engineConfig.getIndexSettings().useColumnarIndexedId(),
+                engineConfig.getIndexSettings().useColumnarLookupId(),
                 delete.id(),
                 delete.uid()
             );
@@ -3702,7 +3702,7 @@ public class InternalEngine extends Engine {
             new SoftDeletesRetentionMergePolicy(
                 Lucene.SOFT_DELETES_FIELD,
                 () -> softDeletesPolicy.getRetentionQuery(seqNoIndexOptions),
-                useTsdbSyntheticId || engineConfig.getIndexSettings().useColumnarIndexedId()
+                useTsdbSyntheticId || engineConfig.getIndexSettings().useColumnarLookupId()
                     ? mergePolicy
                     : new PrunePostingsMergePolicy(mergePolicy, IdFieldMapper.NAME)
             ),

@@ -26,7 +26,7 @@ import org.elasticsearch.index.mapper.IdFieldMapper;
 import java.io.IOException;
 
 /**
- * The postings of {@code _id} in an index that keeps ids only in an indexed column of its doc values. Nothing is written for the
+ * The postings of {@code _id} in an index that keeps ids only in a lookup column of its doc values. Nothing is written for the
  * field: it is indexed with an empty token stream, and this format reads its terms from the column, through the doc values
  * producer of the segment.
  */

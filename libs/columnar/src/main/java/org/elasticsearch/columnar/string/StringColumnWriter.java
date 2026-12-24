@@ -387,20 +387,20 @@ public final class StringColumnWriter {
         );
     }
 
-    /** Terms to a front coded block of an indexed column's dictionary: the shorter it is, the fewer a lookup expands. */
-    private static final int INDEXED_TERMS_PER_BLOCK = 64;
+    /** Terms to a front coded block of a lookup column's dictionary: the shorter it is, the fewer a lookup expands. */
+    private static final int LOOKUP_TERMS_PER_BLOCK = 64;
 
     /**
-     * A stream for the terms of an indexed column: front coded in blocks of {@link #INDEXED_TERMS_PER_BLOCK}, since
+     * A stream for the terms of a lookup column: front coded in blocks of {@link #LOOKUP_TERMS_PER_BLOCK}, since
      * its terms are in order and every one is kept, which is where a long shared prefix pays. The caller adds every
-     * term in term order and finishes it before {@link #writeIndexed}.
+     * term in term order and finishes it before {@link #writeLookup}.
      */
     public static ValueStream.Writer newDictionaryWriter(ColumnOutputs outputs) {
-        return new ValueStream.Writer(ChunkCodec.IDENTITY, DICTIONARY_CHUNKS, BlockWindows.NONE, INDEXED_TERMS_PER_BLOCK, outputs, true);
+        return new ValueStream.Writer(ChunkCodec.IDENTITY, DICTIONARY_CHUNKS, BlockWindows.NONE, LOOKUP_TERMS_PER_BLOCK, outputs, true);
     }
 
     /**
-     * Writes the presence, the slots and the ordinals of an indexed column, whose terms the caller has written to
+     * Writes the presence, the slots and the ordinals of a lookup column, whose terms the caller has written to
      * {@code dictionary}. The column is a dictionary column that holds every one of its values in the dictionary, so a
      * reader serves it as it does one.
      *
@@ -412,7 +412,7 @@ public final class StringColumnWriter {
      *                      {@code cursors} for them
      * @param valueBytes    what the values would occupy stored plainly
      */
-    public static StringColumnMetadata writeIndexed(
+    public static StringColumnMetadata writeLookup(
         int maxDoc,
         StringColumnValues.Totals totals,
         long valueBytes,
@@ -464,7 +464,7 @@ public final class StringColumnWriter {
                 if (ordinal < StringColumnMetadata.Dictionary.FIRST_TERM_ORDINAL
                     || ordinal >= dictionarySize + StringColumnMetadata.Dictionary.FIRST_TERM_ORDINAL) {
                     throw new IllegalStateException(
-                        "slot [" + index + "] of an indexed column has ordinal [" + ordinal + "], naming no term"
+                        "slot [" + index + "] of a lookup column has ordinal [" + ordinal + "], naming no term"
                     );
                 }
                 sorted &= ordinal >= previousOrdinal;

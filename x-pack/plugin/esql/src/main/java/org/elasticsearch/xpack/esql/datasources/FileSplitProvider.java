@@ -1914,17 +1914,13 @@ public class FileSplitProvider implements SplitProvider {
      * are skipped because this is the same query's own Phase-1 snapshot and remains guarded by the
      * query memory breaker ({@code reservePage(snapshotBytes)}).
      */
-    private boolean canReuseHandedCompleteListing(
+    boolean canReuseHandedCompleteListing(
         SplitDiscoveryContext handedContext,
         ExternalSourceCacheService cache,
         ListingCacheKey scanKey,
         int maxFiles
     ) {
-        if (handedContext.resume() != null
-            || isReducingPagedScan(handedContext)
-            || FileOrderConfig.forListing(handedContext.config()).equals(FileOrderConfig.DEFAULT) == false
-            || ExternalSourceResolver.effectiveSchemaResolution(handedContext.config()) != FormatReader.SchemaResolution.FIRST_FILE_WINS
-            || isRangeAwareShape(handedContext)) {
+        if (handedContext.resume() != null || isReducingPagedScan(handedContext)) {
             return false;
         }
         FileList handed = handedContext.fileList();
@@ -1936,9 +1932,14 @@ public class FileSplitProvider implements SplitProvider {
             return false;
         }
         FileList.CanonicalListingProvenance provenance = handed.canonicalListingProvenance();
-        return provenance != null
-            && scanKey.equals(provenance.canonicalKey())
-            && cache.captureListingGeneration(scanKey) == provenance.generation();
+        if (provenance == null
+            || scanKey.equals(provenance.canonicalKey()) == false
+            || cache.captureListingGeneration(scanKey) != provenance.generation()) {
+            return false;
+        }
+        return FileOrderConfig.forListing(handedContext.config()).equals(FileOrderConfig.DEFAULT)
+            && ExternalSourceResolver.effectiveSchemaResolution(handedContext.config()) == FormatReader.SchemaResolution.FIRST_FILE_WINS
+            && isRangeAwareShape(handedContext) == false;
     }
 
     @Nullable

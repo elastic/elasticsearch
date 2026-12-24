@@ -15,6 +15,7 @@ import org.elasticsearch.ingest.RandomDocumentPicks;
 import org.elasticsearch.ingest.common.SortProcessor.SortOrder;
 import org.elasticsearch.test.ESTestCase;
 
+import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -24,6 +25,54 @@ import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 
 public class SortProcessorTests extends ESTestCase {
+
+    public void testSortHeterogeneousValues() throws Exception {
+        List<Object> values = List.of("apple", 3, "2", 10);
+        IngestDocument document = RandomDocumentPicks.randomIngestDocument(random(), new HashMap<>());
+        document.setFieldValue("values", new ArrayList<>(values));
+        new SortProcessor("tag", null, "values", SortOrder.ASCENDING, "sorted").execute(document);
+        assertEquals(List.of(10, "2", 3, "apple"), document.getFieldValue("sorted", List.class));
+        assertEquals(values, document.getFieldValue("values", List.class));
+        new SortProcessor("tag", null, "values", SortOrder.DESCENDING, "sorted").execute(document);
+        assertEquals(List.of("apple", 3, "2", 10), document.getFieldValue("sorted", List.class));
+    }
+
+    public void testSortMixedNumericTypes() throws Exception {
+        List<Number> values = List.of(9007199254740993L, 2.5, 9007199254740992L, 1);
+        IngestDocument document = RandomDocumentPicks.randomIngestDocument(random(), new HashMap<>());
+        document.setFieldValue("values", new ArrayList<>(values));
+        new SortProcessor("tag", null, "values", SortOrder.ASCENDING, "values").execute(document);
+        assertEquals(List.of(1, 2.5, 9007199254740992L, 9007199254740993L), document.getFieldValue("values", List.class));
+    }
+
+    public void testSortMixedNumericTypesWithHugeIntegersAndNonFiniteValues() throws Exception {
+        BigInteger huge = BigInteger.TEN.pow(400);
+        BigInteger larger = huge.add(BigInteger.ONE);
+        List<Number> values = List.of(Double.POSITIVE_INFINITY, larger, huge, 0, Double.NEGATIVE_INFINITY, Double.NaN);
+        IngestDocument document = RandomDocumentPicks.randomIngestDocument(random(), new HashMap<>());
+        document.setFieldValue("values", new ArrayList<>(values));
+        new SortProcessor("tag", null, "values", SortOrder.ASCENDING, "sorted").execute(document);
+        assertEquals(
+            List.of(Double.NEGATIVE_INFINITY, 0, huge, larger, Double.POSITIVE_INFINITY, Double.NaN),
+            document.getFieldValue("sorted", List.class)
+        );
+        new SortProcessor("tag", null, "values", SortOrder.DESCENDING, "sorted").execute(document);
+        assertEquals(
+            List.of(Double.NaN, Double.POSITIVE_INFINITY, larger, huge, 0, Double.NEGATIVE_INFINITY),
+            document.getFieldValue("sorted", List.class)
+        );
+    }
+
+    public void testSortMixedFloatAndLongWithoutDecimalRounding() throws Exception {
+        float value = 1.0000001e10f;
+        long smaller = 10000001001L;
+        IngestDocument document = RandomDocumentPicks.randomIngestDocument(random(), new HashMap<>());
+        document.setFieldValue("values", new ArrayList<>(List.of(value, smaller)));
+        new SortProcessor("tag", null, "values", SortOrder.ASCENDING, "sorted").execute(document);
+        assertEquals(List.of(smaller, value), document.getFieldValue("sorted", List.class));
+        new SortProcessor("tag", null, "values", SortOrder.DESCENDING, "sorted").execute(document);
+        assertEquals(List.of(value, smaller), document.getFieldValue("sorted", List.class));
+    }
 
     public void testSortStrings() throws Exception {
         IngestDocument ingestDocument = RandomDocumentPicks.randomIngestDocument(random());

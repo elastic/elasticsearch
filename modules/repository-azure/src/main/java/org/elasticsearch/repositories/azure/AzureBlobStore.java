@@ -1083,14 +1083,9 @@ public class AzureBlobStore implements BlobStore {
      * Stages one block and fails unless Azure stored exactly the bytes we read. Every block of every upload goes through here, so a
      * block list is only committed after each of its blocks has been checked.
      */
+    // package-private for testing
     @SuppressForbidden(reason = "the one Put Block, checked by sendChecked")
-    private Mono<Void> stageBlockChecked(
-        OperationPurpose purpose,
-        BlockBlobAsyncClient client,
-        String blobName,
-        String blockId,
-        UploadBody body
-    ) {
+    Mono<Void> stageBlockChecked(OperationPurpose purpose, BlockBlobAsyncClient client, String blobName, String blockId, UploadBody body) {
         return sendChecked(
             purpose,
             blobName,
@@ -1375,7 +1370,8 @@ public class AzureBlobStore implements BlobStore {
         return multiPartUploadPartSize.getBytes();
     }
 
-    private AzureBlobServiceClient getAzureBlobServiceClientClient(OperationPurpose purpose) {
+    // package-private for testing
+    AzureBlobServiceClient getAzureBlobServiceClientClient(OperationPurpose purpose) {
         return service.client(projectId, clientName, locationMode, purpose, requestMetricsHandler);
     }
 

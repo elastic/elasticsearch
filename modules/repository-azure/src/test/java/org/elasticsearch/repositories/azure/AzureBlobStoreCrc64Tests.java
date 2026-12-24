@@ -12,11 +12,13 @@ package org.elasticsearch.repositories.azure;
 import fixture.azure.AzureHttpHandler;
 import fixture.azure.MockAzureBlobStore;
 import reactor.core.Exceptions;
+import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
 import com.azure.core.http.HttpHeaders;
 import com.azure.core.http.rest.Response;
 import com.azure.core.http.rest.SimpleResponse;
+import com.azure.storage.blob.specialized.BlockBlobAsyncClient;
 import com.sun.net.httpserver.Filter;
 import com.sun.net.httpserver.HttpExchange;
 
@@ -39,11 +41,14 @@ import org.junit.Before;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.ByteBuffer;
+import java.util.Base64;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.IntFunction;
 
 import static org.elasticsearch.repositories.blobstore.BlobStoreTestUtil.randomPurpose;
@@ -56,9 +61,11 @@ import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.oneOf;
 
 /**
- * Corrupts upload bodies on their way to the Azure fixture, as elastic/elasticsearch#159805 did. It sends one 64 KB buffer twice and
- * drops the next one, so the length stays right. The tests check that no upload path stores such a body. For the CRC-64 check, this
- * looks the same as our own stream-to-buffer code corrupting the body before the SDK sends it.
+ * Corrupts upload bodies the way elastic/elasticsearch#159805 did: one 64 KB buffer is sent twice and the next one is dropped, so the
+ * length stays right. Most tests corrupt the body on its way to the Azure fixture, so the bytes leave ES correct, and check that no
+ * upload path stores such a body. {@link #testCorruptedFluxIsCaught} corrupts the buffers the SDK sends instead, so the bytes leave ES
+ * already wrong, as in #159805. The check sees both the same way, because it takes the CRC-64 as we read the stream, before the bytes
+ * go into the buffers.
  */
 @SuppressForbidden(reason = "uses HttpServer to emulate Azure storage")
 public class AzureBlobStoreCrc64Tests extends AbstractAzureServerTestCase {
@@ -275,6 +282,68 @@ public class AzureBlobStoreCrc64Tests extends AbstractAzureServerTestCase {
         assertThat(measurements, hasSize(1));
         assertEquals(1L, measurements.get(0).getLong());
         assertEquals(failureAttributes(purpose, "read"), measurements.get(0).attributes());
+    }
+
+    /**
+     * In #159805 we read the right bytes, but the buffers we gave the SDK held one of them twice and missed the next one. This corrupts
+     * the buffers of a stream body in the same way and sends them as one block, through the checked path that atomic and multi-block
+     * writes use, and checks that the block fails.
+     */
+    public void testCorruptedFluxIsCaught() {
+        final AzureBlobStore blobStore = ((AzureBlobContainer) createBlobContainer(between(1, 3))).getBlobStore();
+        final byte[] data = randomBlobBytes();
+        final AzureBlobStore.UploadBody body = randomBoolean()
+            ? AzureBlobStore.providerBody(
+                BLOB_NAME,
+                (offset, length) -> new ByteArrayInputStream(data, Math.toIntExact(offset), Math.toIntExact(length)),
+                0L,
+                data.length,
+                0
+            )
+            : AzureBlobStore.markedStreamBody(new ByteArrayInputStream(data), data.length);
+        final int repeated = between(0, data.length / CHUNK_SIZE - 2); // the next buffer is a full one too, so the length stays right
+        final AzureBlobStore.UploadBody corrupted = new AzureBlobStore.UploadBody(
+            repeatBufferAndDropTheNext(body.flux(), repeated),
+            body.length(),
+            body.crcBeforeSending(),
+            body.crcOfRead()
+        );
+
+        final OperationPurpose purpose = randomPurpose();
+        try (var client = blobStore.getAzureBlobServiceClientClient(purpose)) {
+            final BlockBlobAsyncClient blockClient = client.getAsyncClient()
+                .getBlobContainerAsyncClient(CONTAINER)
+                .getBlobAsyncClient(BLOB_NAME)
+                .getBlockBlobAsyncClient();
+            final String blockId = Base64.getEncoder().encodeToString(randomByteArrayOfLength(15)); // like the block ids we make
+            assertCrcCheckFailed(
+                expectThrows(
+                    Exception.class,
+                    () -> blobStore.stageBlockChecked(purpose, blockClient, BLOB_NAME, blockId, corrupted).block()
+                )
+            );
+        }
+        // Azure stored the corrupted bytes in the block and returned their CRC-64, which differs from the CRC-64 of what we read
+        assertThat(failureMeasurements(), hasSize(1));
+        assertFailuresCounted(purpose, "mismatch");
+    }
+
+    /** Sends buffer {@code index} twice and drops the one after it, like the race fixed in #159805. Each subscription starts again. */
+    private static Flux<ByteBuffer> repeatBufferAndDropTheNext(Flux<ByteBuffer> buffers, int index) {
+        return Flux.defer(() -> {
+            final AtomicReference<ByteBuffer> copy = new AtomicReference<>();
+            return buffers.index().map(indexed -> {
+                final long i = indexed.getT1();
+                final ByteBuffer buffer = indexed.getT2();
+                if (i == index) {
+                    copy.set(ByteBuffer.allocate(buffer.remaining()).put(buffer.duplicate()).flip());
+                } else if (i == index + 1) {
+                    assertEquals("both buffers are full", copy.get().remaining(), buffer.remaining());
+                    return copy.get();
+                }
+                return buffer;
+            });
+        });
     }
 
     /** Either every attempt is corrupted, or the first is clean but fails, so the client sends the body again, corrupted. */

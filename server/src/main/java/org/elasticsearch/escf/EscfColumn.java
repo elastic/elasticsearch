@@ -20,7 +20,6 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.plugins.internal.MeteringModel;
 import org.elasticsearch.sourcebatch.ArrayReader;
 import org.elasticsearch.sourcebatch.KeyValueReader;
-import org.elasticsearch.sourcebatch.SliceableColumn;
 import org.elasticsearch.sourcebatch.SourceValueType;
 import org.elasticsearch.xcontent.Text;
 
@@ -30,7 +29,7 @@ import org.elasticsearch.xcontent.Text;
  * the column's native, possibly-paged {@link BytesReference} (plus {@link IntsRef} offsets /
  * {@link BytesRef} type vector / {@link FixedBitSet} metadata).
  */
-public abstract class EscfColumn implements SliceableColumn {
+public abstract class EscfColumn {
 
     final int docCount;
 
@@ -146,11 +145,6 @@ public abstract class EscfColumn implements SliceableColumn {
             dataPages = pages;
         }
         return pages.cursor();
-    }
-
-    /** A forward-only iterator over this column's present (non-absent) doc ids. */
-    public final PresentDocIterator presentDocs() {
-        return new PresentDocIterator(validity, docCount);
     }
 
     final boolean isAbsent(int row) {
@@ -366,12 +360,13 @@ public abstract class EscfColumn implements SliceableColumn {
         return new IllegalStateException("Column kind=" + EscfColumnKind.name(kind()) + " has no " + what + " values");
     }
 
-    @Override
-    public final SliceableColumn slice(int from, int count) {
-        return sliceInternal(from, count);
-    }
-
-    abstract EscfColumn sliceInternal(int from, int count);
+    /**
+     * Returns a view over the rows from the one {@code from} stands on, or from the start of the column if it is {@code null}, up
+     * to, not including, the one {@code to} stands on, sharing this column's data. Both are cursors of this column that have moved
+     * onto a row or past the last one, and {@code from} is not past {@code to}, as {@link EscfColumnCursor#slice} ensures. Taking
+     * cursors rather than row numbers lets a kind cut its data where the cursors' decoding state is, without looking a row up.
+     */
+    abstract EscfColumn sliceInternal(@Nullable EscfColumnCursor from, EscfColumnCursor to);
 
     abstract EscfColumnData toColumnData();
 

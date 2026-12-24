@@ -22,6 +22,7 @@ import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
+import org.elasticsearch.xpack.esql.datasources.cache.ListingCacheKey;
 import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
 import org.elasticsearch.xpack.esql.datasources.glob.PlanningMemory;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
@@ -85,6 +86,26 @@ public class SplitDiscoveryPhaseTests extends ESTestCase {
         for (ExternalSplit split : resolved.splits()) {
             assertTrue(split instanceof FileSplit);
         }
+    }
+
+    /**
+     * Proves the final forwarding hop: {@link FileList.CanonicalListingProvenance} carried on
+     * {@link ExternalSourceExec} reaches {@link SplitProvider#discoverSplits} unchanged through
+     * {@link SplitDiscoveryPhase}. The full bounded resolver-to-provider chain with canonical alias
+     * absent is covered by
+     * {@code ExternalSourceResolverTests#testBoundedResolvedListingProvenanceReachesSplitDiscoveryWithAliasAbsent}.
+     */
+    public void testCanonicalListingProvenanceReachesSplitProviderUnchanged() {
+        ListingCacheKey key = ListingCacheKey.build("s3", "bucket", "logs/*.csv", "id-1", "secret-1", Map.of(), "disc-1");
+        FileList.CanonicalListingProvenance provenance = new FileList.CanonicalListingProvenance(key, 5L);
+        FileList tagged = FileList.withCanonicalListingProvenance(createFileList(3), provenance);
+        ExternalSourceExec exec = createExternalSourceExec(tagged, "parquet");
+        RecordingSplitProvider recorder = new RecordingSplitProvider();
+
+        SplitDiscoveryPhase.resolveExternalSplits(exec, Map.of("parquet", testFactory(recorder)));
+
+        assertNotNull(recorder.lastContext);
+        assertEquals(provenance, recorder.lastContext.fileList().canonicalListingProvenance());
     }
 
     /**

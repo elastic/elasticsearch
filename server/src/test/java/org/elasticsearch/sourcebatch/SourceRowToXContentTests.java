@@ -201,7 +201,7 @@ public class SourceRowToXContentTests extends ESTestCase {
             for (XContentType binary : new XContentType[] { XContentType.CBOR, XContentType.SMILE }) {
                 BytesReference rebuilt;
                 try (XContentBuilder xcb = XContentBuilder.builder(binary.xContent())) {
-                    SourceRowToXContent.writeRow(batch.row(0), batch.schema(), xcb);
+                    SourceRowToXContent.writeRow(batch.rowCursor().advanceTo(0), batch.schema(), xcb);
                     rebuilt = BytesReference.bytes(xcb);
                 }
                 Map<String, Object> values = XContentHelper.convertToMap(rebuilt, false, binary).v2();
@@ -229,7 +229,7 @@ public class SourceRowToXContentTests extends ESTestCase {
             for (XContentType binary : new XContentType[] { XContentType.CBOR, XContentType.SMILE }) {
                 BytesReference rebuilt;
                 try (XContentBuilder xcb = XContentBuilder.builder(binary.xContent())) {
-                    SourceRowToXContent.writeRow(batch.row(0), batch.schema(), xcb);
+                    SourceRowToXContent.writeRow(batch.rowCursor().advanceTo(0), batch.schema(), xcb);
                     rebuilt = BytesReference.bytes(xcb);
                 }
                 Map<String, Object> values = XContentHelper.convertToMap(rebuilt, false, binary).v2();
@@ -338,7 +338,7 @@ public class SourceRowToXContentTests extends ESTestCase {
 
     private static BytesReference writeRowToJson(EscfBatch batch, int rowIndex) throws IOException {
         try (XContentBuilder xcb = JsonXContent.contentBuilder()) {
-            SourceRowToXContent.writeRow(batch.row(rowIndex), batch.schema(), xcb);
+            SourceRowToXContent.writeRow(batch.rowCursor().advanceTo(rowIndex), batch.schema(), xcb);
             return BytesReference.bytes(xcb);
         }
     }

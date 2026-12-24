@@ -33,9 +33,9 @@ import static org.elasticsearch.common.logging.HeaderWarning.addWarning;
  * {@code INLINE STATS BY x = c + 10}
  * This is "last one wins", with groups having priority over aggregates.
  * <p>
- * {@link TranslateTimeSeriesAggregate} reuses {@link #keepLastNamedExpression} on the PackDims
- * path so a {@code TS} aggregate alias that collides with a grouping key is dropped before the
- * rewrite emits {@code Project[[alias, grouping]]}.
+ * {@link TranslateTimeSeriesAggregate} reuses {@link #keepLastNamedExpression} to apply the same
+ * shadowing to a {@code TS} aggregate before it splits the aggregate in two, which this rule
+ * cannot undo afterwards.
  */
 public final class RemoveStatsOverride extends OptimizerRules.OptimizerRule<Aggregate> {
 

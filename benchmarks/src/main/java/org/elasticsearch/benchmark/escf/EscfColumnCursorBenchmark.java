@@ -9,13 +9,11 @@
 
 package org.elasticsearch.benchmark.escf;
 
-import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.escf.EscfColumn;
 import org.elasticsearch.escf.EscfColumnBuilder;
 import org.elasticsearch.escf.EscfColumnCursor;
 import org.elasticsearch.escf.EscfColumnKind;
-import org.elasticsearch.escf.PresentDocIterator;
 import org.elasticsearch.sourcebatch.ArrayReader;
 import org.elasticsearch.sourcebatch.SourceValueType;
 import org.elasticsearch.xcontent.XContentString;
@@ -156,7 +154,7 @@ public class EscfColumnCursorBenchmark {
     @Benchmark
     @OperationsPerInvocation(ROWS)
     public long iteratePresentRowGetters() {
-        return iteratePresent(column.presentDocs());
+        return iteratePresent(column);
     }
 
     @Benchmark
@@ -215,10 +213,12 @@ public class EscfColumnCursorBenchmark {
         return sum;
     }
 
-    static long iteratePresent(PresentDocIterator present) {
+    static long iteratePresent(EscfColumn column) {
         long sum = 0;
-        for (int row = present.nextDoc(); row != DocIdSetIterator.NO_MORE_DOCS; row = present.nextDoc()) {
-            sum += row;
+        for (int row = 0; row < column.docCount(); row++) {
+            if (column.isPresent(row)) {
+                sum += row;
+            }
         }
         return sum;
     }
@@ -459,7 +459,7 @@ public class EscfColumnCursorBenchmark {
         long sink = 0;
         for (int pass = 0; pass < POLLUTION_PASSES; pass++) {
             for (EscfColumn column : columns) {
-                sink += iteratePresent(column.cursor()) + iteratePresent(column.presentDocs());
+                sink += iteratePresent(column.cursor()) + iteratePresent(column);
                 sink += typeBytes(column.cursor()) + typeBytes(column);
                 sink += readValues(column.cursor()) + readValues(column);
                 sink += readValuesByKind(column.kind(), column.cursor()) + readValuesByKind(column);
@@ -489,7 +489,7 @@ public class EscfColumnCursorBenchmark {
 
     /** Checks that the cursor reads what the row getters read, and that hoisting the kind switch changes nothing. */
     static void selfTest(EscfColumn column) {
-        check("iteratePresent", iteratePresent(column.cursor()), iteratePresent(column.presentDocs()));
+        check("iteratePresent", iteratePresent(column.cursor()), iteratePresent(column));
         check("typeBytes", typeBytes(column.cursor()), typeBytes(column));
         check("readValues", readValues(column.cursor()), readValues(column));
         check("readValuesByKind", readValuesByKind(column.kind(), column.cursor()), readValuesByKind(column));
@@ -516,13 +516,15 @@ public class EscfColumnCursorBenchmark {
                     case "long" -> builder.addLong(random.nextLong());
                     case "double" -> builder.addDouble(random.nextDouble());
                     case "bool" -> builder.addBoolean(random.nextBoolean());
-                    case "string" -> builder.addString(randomString(random));
+                    case "string" -> builder.addString(randomString(random, random.nextInt(16)));
+                    // long enough that a good part of the values span two pages of the payload
+                    case "largeString" -> builder.addString(randomString(random, 1024 + random.nextInt(3072)));
                     case "union" -> {
                         switch (random.nextInt(5)) {
                             case 0 -> builder.addLong(random.nextLong());
                             case 1 -> builder.addDouble(random.nextDouble());
                             case 2 -> builder.addBoolean(random.nextBoolean());
-                            case 3 -> builder.addString(randomString(random));
+                            case 3 -> builder.addString(randomString(random, random.nextInt(16)));
                             case 4 -> builder.addNull();
                             default -> throw new AssertionError("unreachable");
                         }
@@ -541,9 +543,9 @@ public class EscfColumnCursorBenchmark {
         }
     }
 
-    /** A lowercase ASCII string of up to 15 characters, which is its own UTF-8 encoding. */
-    private static XContentString.UTF8Bytes randomString(Random random) {
-        final byte[] bytes = new byte[random.nextInt(16)];
+    /** A lowercase ASCII string of {@code length} characters, which is its own UTF-8 encoding. */
+    private static XContentString.UTF8Bytes randomString(Random random, int length) {
+        final byte[] bytes = new byte[length];
         for (int i = 0; i < bytes.length; i++) {
             bytes[i] = (byte) ('a' + random.nextInt(26));
         }

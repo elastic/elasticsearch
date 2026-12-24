@@ -94,7 +94,7 @@ final class BloomSkipWriter implements PlainSkipKind.Writer {
     }
 
     @Override
-    public StringColumnMetadata.Plain.Skipper finish(IndexOutput skipIndex) throws IOException {
+    public StringColumnMetadata.Plain.Skipper finish(IndexOutput skipIndex, boolean searchBisects) throws IOException {
         slots.requireAll(numValues);
         try {
             // The region of a plain column is of no use to a column of one chunk, or one that its bounds serve better.

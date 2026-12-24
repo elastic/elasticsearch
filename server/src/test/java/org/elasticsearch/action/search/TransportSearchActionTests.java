@@ -129,6 +129,7 @@ import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.NodeDisconnectedException;
 import org.elasticsearch.transport.RemoteClusterAware;
 import org.elasticsearch.transport.RemoteClusterConnectionTests;
+import org.elasticsearch.transport.RemoteClusterPortSettings;
 import org.elasticsearch.transport.RemoteClusterService;
 import org.elasticsearch.transport.RemoteClusterServiceTests;
 import org.elasticsearch.transport.RemoteTransportException;
@@ -524,6 +525,17 @@ public class TransportSearchActionTests extends ESTestCase {
         Settings.Builder settingsBuilder,
         boolean skipUnavailable
     ) {
+        return startTransport(numClusters, nodes, remoteIndices, settingsBuilder, skipUnavailable, Settings.EMPTY);
+    }
+
+    private MockTransportService[] startTransport(
+        int numClusters,
+        DiscoveryNode[] nodes,
+        Map<String, OriginalIndices> remoteIndices,
+        Settings.Builder settingsBuilder,
+        boolean skipUnavailable,
+        Settings remoteNodeSettings
+    ) {
         MockTransportService[] mockTransportServices = new MockTransportService[numClusters];
         for (int i = 0; i < numClusters; i++) {
             List<DiscoveryNode> knownNodes = new CopyOnWriteArrayList<>();
@@ -532,7 +544,8 @@ public class TransportSearchActionTests extends ESTestCase {
                 knownNodes,
                 VersionInformation.CURRENT,
                 TransportVersion.current(),
-                threadPool
+                threadPool,
+                remoteNodeSettings
             );
             mockTransportServices[i] = remoteSeedTransport;
             DiscoveryNode remoteSeedNode = remoteSeedTransport.getLocalNode();
@@ -856,6 +869,206 @@ public class TransportSearchActionTests extends ESTestCase {
                 }
             }
 
+        } finally {
+            for (MockTransportService mockTransportService : mockTransportServices) {
+                mockTransportService.close();
+            }
+        }
+    }
+
+    /**
+     * A remote cluster that rejects a request for naming no slice of a slice-enabled index is not skipped when skipping would only
+     * come from {@code allow_partial_search_results}, as in cross-project search, which has no {@code skip_unavailable}. Skipping it
+     * would drop the whole remote, including its indices that have no slices.
+     */
+    public void testCCSRemoteReduceSliceRejectionIsNotSkippedByAllowPartialResults() throws Exception {
+        for (boolean allowPartialSearchResults : List.of(true, false)) {
+            Exception failure = searchRemoteThatRejectsMissingSlice(true, false, allowPartialSearchResults);
+            assertNotNull("the remote was skipped with allow_partial_search_results=" + allowPartialSearchResults, failure);
+            assertNotNull(ExceptionsHelper.unwrap(failure, SearchSliceMissingException.class));
+        }
+    }
+
+    /** An explicit {@code skip_unavailable} says the remote may be skipped on any failure, so it still is. */
+    public void testCCSRemoteReduceSliceRejectionIsSkippedWithSkipUnavailable() throws Exception {
+        assertNull(searchRemoteThatRejectsMissingSlice(false, true, randomBoolean()));
+    }
+
+    public void testCCSRemoteReduceSliceRejectionFailsWithoutSkipUnavailable() throws Exception {
+        Exception failure = searchRemoteThatRejectsMissingSlice(false, false, randomBoolean());
+        assertNotNull(failure);
+        assertNotNull(ExceptionsHelper.unwrap(failure, SearchSliceMissingException.class));
+    }
+
+    /**
+     * Runs a minimized-round-trips search against one to three remote clusters that answer with a slice rejection.
+     *
+     * @return the failure the search ended with, or {@code null} if the remote was skipped and the search succeeded
+     */
+    private Exception searchRemoteThatRejectsMissingSlice(boolean crossProject, boolean skipUnavailable, boolean allowPartialSearchResults)
+        throws Exception {
+        int numClusters = randomIntBetween(1, 3);
+        DiscoveryNode[] nodes = new DiscoveryNode[numClusters];
+        Map<String, OriginalIndices> remoteIndicesByCluster = new HashMap<>();
+        Settings.Builder builder = Settings.builder();
+        if (crossProject) {
+            builder.put("serverless.cross_project.enabled", true);
+        }
+        // cross-project search connects to the remote cluster server, which a remote must serve for the connection to come up
+        Settings remoteNodeSettings = crossProject
+            ? Settings.builder()
+                .put(RemoteClusterPortSettings.REMOTE_CLUSTER_SERVER_ENABLED.getKey(), "true")
+                .put(RemoteClusterPortSettings.PORT.getKey(), "0")
+                .build()
+            : Settings.EMPTY;
+        MockTransportService[] mockTransportServices = startTransport(
+            numClusters,
+            nodes,
+            remoteIndicesByCluster,
+            builder,
+            skipUnavailable,
+            remoteNodeSettings
+        );
+        if (crossProject) {
+            // cross-project search has no skip_unavailable, and rejects the setting
+            for (int i = 0; i < numClusters; i++) {
+                builder.remove("cluster.remote.remote" + i + ".skip_unavailable");
+            }
+        }
+        TransportSearchAction.SearchTimeProvider timeProvider = new TransportSearchAction.SearchTimeProvider(0, 0, () -> 0);
+        ResolvedIndices mockResolvedIndices = createMockResolvedIndices(null, remoteIndicesByCluster);
+        try (
+            MockTransportService service = MockTransportService.createNewService(
+                builder.build(),
+                VersionInformation.CURRENT,
+                TransportVersion.current(),
+                threadPool,
+                null
+            )
+        ) {
+            service.start();
+            service.acceptIncomingRequests();
+            SearchRequest searchRequest = new SearchRequest();
+            searchRequest.preference("slice_missing");
+            searchRequest.allowPartialSearchResults(allowPartialSearchResults);
+            final CountDownLatch latch = new CountDownLatch(1);
+            AtomicReference<Exception> failure = new AtomicReference<>();
+            LatchedActionListener<SearchResponse> listener = new LatchedActionListener<>(ActionListener.wrap(r -> {}, failure::set), latch);
+            TaskId parentTaskId = new TaskId("n", 1);
+            SearchTask task = new SearchTask(2, "search", "search", () -> "desc", parentTaskId, Collections.emptyMap());
+            TransportSearchAction.ccsRemoteReduce(
+                task,
+                parentTaskId,
+                searchRequest,
+                mockResolvedIndices,
+                new SearchResponse.Clusters(null, remoteIndicesByCluster, true, alias -> skipUnavailable),
+                timeProvider,
+                emptyReduceContextBuilder(),
+                service.getRemoteClusterService(),
+                threadPool,
+                listener,
+                (r, l) -> fail("there is no local search"),
+                service,
+                null,
+                newLimitedBreaker(ByteSizeValue.ofMb(100))
+            );
+            awaitLatch(latch, 5, TimeUnit.SECONDS);
+            return failure.get();
+        } finally {
+            for (MockTransportService mockTransportService : mockTransportServices) {
+                mockTransportService.close();
+            }
+        }
+    }
+
+    /** The same rules apply when the search shards of the remote clusters are collected first, with ccs_minimize_roundtrips=false. */
+    public void testCollectSearchShardsSliceRejectionIsNotSkippedByAllowPartialResults() throws Exception {
+        for (boolean allowPartialSearchResults : List.of(true, false)) {
+            Exception failure = collectSearchShardsOfRemoteThatRejectsMissingSlice(true, false, allowPartialSearchResults);
+            assertNotNull("the remote was skipped with allow_partial_search_results=" + allowPartialSearchResults, failure);
+            assertNotNull(ExceptionsHelper.unwrap(failure, SearchSliceMissingException.class));
+        }
+    }
+
+    public void testCollectSearchShardsSliceRejectionIsSkippedWithSkipUnavailable() throws Exception {
+        assertNull(collectSearchShardsOfRemoteThatRejectsMissingSlice(false, true, randomBoolean()));
+    }
+
+    public void testCollectSearchShardsSliceRejectionFailsWithoutSkipUnavailable() throws Exception {
+        Exception failure = collectSearchShardsOfRemoteThatRejectsMissingSlice(false, false, randomBoolean());
+        assertNotNull(failure);
+        assertNotNull(ExceptionsHelper.unwrap(failure, SearchSliceMissingException.class));
+    }
+
+    /**
+     * @return the failure collecting the search shards ended with, or {@code null} if the remote clusters were skipped
+     */
+    private Exception collectSearchShardsOfRemoteThatRejectsMissingSlice(
+        boolean crossProject,
+        boolean skipUnavailable,
+        boolean allowPartialSearchResults
+    ) throws Exception {
+        int numClusters = randomIntBetween(1, 3);
+        DiscoveryNode[] nodes = new DiscoveryNode[numClusters];
+        Map<String, OriginalIndices> remoteIndicesByCluster = new HashMap<>();
+        Settings.Builder builder = Settings.builder();
+        if (crossProject) {
+            builder.put("serverless.cross_project.enabled", true);
+        }
+        Settings remoteNodeSettings = crossProject
+            ? Settings.builder()
+                .put(RemoteClusterPortSettings.REMOTE_CLUSTER_SERVER_ENABLED.getKey(), "true")
+                .put(RemoteClusterPortSettings.PORT.getKey(), "0")
+                .build()
+            : Settings.EMPTY;
+        MockTransportService[] mockTransportServices = startTransport(
+            numClusters,
+            nodes,
+            remoteIndicesByCluster,
+            builder,
+            skipUnavailable,
+            remoteNodeSettings
+        );
+        if (crossProject) {
+            for (int i = 0; i < numClusters; i++) {
+                builder.remove("cluster.remote.remote" + i + ".skip_unavailable");
+            }
+        }
+        try (
+            MockTransportService service = MockTransportService.createNewService(
+                builder.build(),
+                VersionInformation.CURRENT,
+                TransportVersion.current(),
+                threadPool,
+                null
+            )
+        ) {
+            service.start();
+            service.acceptIncomingRequests();
+            final CountDownLatch latch = new CountDownLatch(1);
+            AtomicReference<Exception> failure = new AtomicReference<>();
+            var clusters = new SearchResponse.Clusters(null, remoteIndicesByCluster, false, clusterAlias -> skipUnavailable);
+            TransportSearchAction.collectSearchShards(
+                new TaskId("n", 1),
+                IndicesOptions.lenientExpandOpen(),
+                "slice_missing",
+                null,
+                false,
+                new MatchAllQueryBuilder(),
+                allowPartialSearchResults,
+                null,
+                remoteIndicesByCluster,
+                clusters,
+                new TransportSearchAction.SearchTimeProvider(0, 0, () -> 0),
+                service,
+                new LatchedActionListener<>(ActionListener.wrap(r -> {}, failure::set), latch),
+                null,
+                false,
+                null,
+                null
+            );
+            awaitLatch(latch, 5, TimeUnit.SECONDS);
+            return failure.get();
         } finally {
             for (MockTransportService mockTransportService : mockTransportServices) {
                 mockTransportService.close();
@@ -1428,6 +1641,7 @@ public class TransportSearchActionTests extends ESTestCase {
                     TransportSearchAction.createCCSListener(
                         alias,
                         skipUnavailable,
+                        true,
                         countDown,
                         exceptions,
                         merger,

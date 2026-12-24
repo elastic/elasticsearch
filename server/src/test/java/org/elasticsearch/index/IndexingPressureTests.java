@@ -9,6 +9,12 @@
 
 package org.elasticsearch.index;
 
+import jdk.jfr.Recording;
+import jdk.jfr.consumer.RecordingFile;
+
+import com.carrotsearch.randomizedtesting.ThreadFilter;
+import com.carrotsearch.randomizedtesting.annotations.ThreadLeakFilters;
+
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
@@ -17,12 +23,22 @@ import org.elasticsearch.index.stats.IndexingPressureStats;
 import org.elasticsearch.test.ESTestCase;
 import org.hamcrest.Matchers;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CyclicBarrier;
 
+@ThreadLeakFilters(filters = IndexingPressureTests.JfrThreadFilter.class)
 public class IndexingPressureTests extends ESTestCase {
+
+    /** The JVM keeps its periodic JFR thread alive after the last recording closes. */
+    public static class JfrThreadFilter implements ThreadFilter {
+        @Override
+        public boolean reject(Thread thread) {
+            return thread.isDaemon() && thread.getName().equals("JFR Periodic Tasks");
+        }
+    }
 
     private final Settings settings = Settings.builder()
         .put(IndexingPressure.MAX_COORDINATING_BYTES.getKey(), "10KB")
@@ -582,5 +598,39 @@ public class IndexingPressureTests extends ESTestCase {
         assertEquals(0, indexingPressure.stats().getCurrentCombinedCoordinatingAndPrimaryBytes());
         assertEquals(0, indexingPressure.stats().getCurrentIngestExpansionBytes());
         assertEquals(10L * threads * iterations, indexingPressure.stats().getTotalIngestExpansionBytes());
+    }
+
+    public void testRecordIndexingPressureRejections() throws IOException {
+        String name = "org.elasticsearch.IndexingPressureRejection";
+        var pressure = new IndexingPressure(settings);
+        var file = createTempFile("pressure", ".jfr");
+        try (var recording = new Recording()) {
+            recording.enable(name);
+            recording.start();
+            try (
+                var coordinating = pressure.markCoordinatingOperationStarted(1, 1024, false);
+                var replica = pressure.markReplicaOperationStarted(1, 2048, false)
+            ) {
+                expectThrows(EsRejectedExecutionException.class, () -> pressure.markCoordinatingOperationStarted(1, 8192, false));
+                expectThrows(EsRejectedExecutionException.class, () -> pressure.markPrimaryOperationStarted(1, 10240, false));
+                expectThrows(EsRejectedExecutionException.class, () -> pressure.markReplicaOperationStarted(1, 14336, false));
+            }
+            recording.stop();
+            recording.dump(file);
+        }
+        var events = RecordingFile.readAllEvents(file).stream().filter(e -> name.equals(e.getEventType().getName())).toList();
+        assertEquals(3, events.size());
+        for (var event : events) {
+            String stage = event.getString("stage");
+            assertEquals(stage.equals("replica") ? 2048L : 3072L, event.getLong("currentBytes"));
+            long limit = switch (stage) {
+                case "coordinating" -> 10240L;
+                case "primary" -> 12288L;
+                case "replica" -> 15360L;
+                default -> throw new AssertionError(stage);
+            };
+            assertEquals(limit, event.getLong("limitBytes"));
+            assertEquals(limit + 1024L, event.getLong("currentBytes") + event.getLong("operationBytes"));
+        }
     }
 }

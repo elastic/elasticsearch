@@ -1,0 +1,5 @@
+area: Distributed
+issues: []
+pr: 170743
+summary: Add an optional JFR event for indexing pressure rejections
+type: enhancement

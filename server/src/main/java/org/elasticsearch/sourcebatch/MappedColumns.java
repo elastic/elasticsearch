@@ -183,33 +183,70 @@ public final class MappedColumns {
         return children;
     }
 
-    public MappedColumns slice(int from, int to) {
-        Objects.checkFromIndexSize(from, to - from, this.count);
-        int newCount = to - from;
-        List<LuceneColumn> slicedColumns = new ArrayList<>(columns.size());
-        for (LuceneColumn c : columns) {
-            slicedColumns.add(c.slice(from, newCount));
+    /**
+     * Returns a {@link Slicer} that cuts consecutive windows off these columns, front to back, sharing the backing arrays and column
+     * data. It walks a slicer over every column in step.
+     */
+    public Slicer<MappedColumns> slicer() {
+        final List<Slicer<? extends LuceneColumn>> columnSlicers = new ArrayList<>(columns.size());
+        for (LuceneColumn column : columns) {
+            columnSlicers.add(column.slicer());
         }
-        List<NestedColumns> slicedNested = new ArrayList<>(nested.size());
+        // The children of a window are contiguous and in the order of their parents, so the slicer of each nested path moves by the
+        // children of the parents this slicer moves past.
+        final List<Slicer<MappedColumns>> childSlicers = new ArrayList<>(nested.size());
         for (NestedColumns n : nested) {
-            final int[] offsets = n.parentOffsets();
-            final int childFrom = offsets[from];
-            final int[] slicedOffsets = new int[newCount + 1];
-            for (int i = 0; i <= newCount; i++) {
-                slicedOffsets[i] = offsets[from + i] - childFrom;
-            }
-            slicedNested.add(new NestedColumns(n.nestedPath(), n.children().slice(childFrom, offsets[to]), slicedOffsets));
+            childSlicers.add(n.children().slicer());
         }
-        return new MappedColumns(
-            this.offset + from,
-            newCount,
-            seqNos,
-            primaryTerms,
-            versions,
-            slicedColumns,
-            windowValidity(filter, from, newCount),
-            slicedNested
-        );
+        return new Slicer<>() {
+            private int at;
+
+            @Override
+            public void skip(int count) {
+                final int to = Slicer.checkedAdvance(at, count, MappedColumns.this.count);
+                for (Slicer<? extends LuceneColumn> columnSlicer : columnSlicers) {
+                    columnSlicer.skip(count);
+                }
+                for (int n = 0; n < nested.size(); n++) {
+                    final int[] offsets = nested.get(n).parentOffsets();
+                    childSlicers.get(n).skip(offsets[to] - offsets[at]);
+                }
+                at = to;
+            }
+
+            @Override
+            public MappedColumns slice(int count) {
+                final int from = at;
+                final int to = Slicer.checkedAdvance(at, count, MappedColumns.this.count);
+                final List<LuceneColumn> slicedColumns = new ArrayList<>(columnSlicers.size());
+                for (Slicer<? extends LuceneColumn> columnSlicer : columnSlicers) {
+                    slicedColumns.add(columnSlicer.slice(count));
+                }
+                final List<NestedColumns> slicedNested = new ArrayList<>(nested.size());
+                for (int n = 0; n < nested.size(); n++) {
+                    final NestedColumns nestedColumns = nested.get(n);
+                    final int[] offsets = nestedColumns.parentOffsets();
+                    final int childFrom = offsets[from];
+                    final int[] slicedOffsets = new int[count + 1];
+                    for (int i = 0; i <= count; i++) {
+                        slicedOffsets[i] = offsets[from + i] - childFrom;
+                    }
+                    final MappedColumns children = childSlicers.get(n).slice(offsets[to] - childFrom);
+                    slicedNested.add(new NestedColumns(nestedColumns.nestedPath(), children, slicedOffsets));
+                }
+                at = to;
+                return new MappedColumns(
+                    offset + from,
+                    count,
+                    seqNos,
+                    primaryTerms,
+                    versions,
+                    slicedColumns,
+                    windowValidity(filter, from, count),
+                    slicedNested
+                );
+            }
+        };
     }
 
     /**
@@ -254,7 +291,7 @@ public final class MappedColumns {
         assert hasChildren() == false : "a column batch has no blocks, a window with nested children is written through the block cursor";
         if (filter == null) {
             final List<Column> luceneColumns = columns.stream().map(LuceneColumn::toLuceneColumn).toList();
-            return new SliceableColumnBatch(luceneColumns, count);
+            return new LuceneColumnBatch(luceneColumns, count);
         }
         final int[] compactedDocIds = new int[count];
         int numDocs = 0;
@@ -265,7 +302,7 @@ public final class MappedColumns {
         for (LuceneColumn column : columns) {
             luceneColumns.add(column.toLuceneColumn(compactedDocIds));
         }
-        return new SliceableColumnBatch(luceneColumns, numDocs);
+        return new LuceneColumnBatch(luceneColumns, numDocs);
     }
 
     /**
@@ -393,12 +430,12 @@ public final class MappedColumns {
         }
     }
 
-    private static final class SliceableColumnBatch extends ColumnBatch {
+    private static final class LuceneColumnBatch extends ColumnBatch {
 
         private final List<Column> columns;
         private final int numDocs;
 
-        SliceableColumnBatch(List<Column> columns, int numDocs) {
+        LuceneColumnBatch(List<Column> columns, int numDocs) {
             this.columns = columns;
             this.numDocs = numDocs;
         }
@@ -489,17 +526,21 @@ public final class MappedColumns {
         }
 
         @Override
-        public WindowedBinaryColumn slice(int from, int count) {
-            Objects.checkFromIndexSize(from, count, this.count);
-            return new WindowedBinaryColumn(
-                values,
-                name(),
-                fieldType,
-                this.from + from,
-                count,
-                noOpRowPath,
-                windowValidity(filter, from, count)
-            );
+        public Slicer<WindowedBinaryColumn> slicer() {
+            return new RowWindowSlicer<>(count) {
+                @Override
+                protected WindowedBinaryColumn doSlice(int sliceFrom, int sliceCount) {
+                    return new WindowedBinaryColumn(
+                        values,
+                        name(),
+                        fieldType,
+                        from + sliceFrom,
+                        sliceCount,
+                        noOpRowPath,
+                        windowValidity(filter, sliceFrom, sliceCount)
+                    );
+                }
+            };
         }
 
         @Override

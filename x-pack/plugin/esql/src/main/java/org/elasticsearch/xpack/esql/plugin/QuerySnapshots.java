@@ -48,6 +48,7 @@ import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Fetch;
 import org.elasticsearch.xpack.esql.plan.logical.Fork;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.MayNeedSnapshot;
 import org.elasticsearch.xpack.esql.plan.logical.join.SubPlanJoin;
 import org.elasticsearch.xpack.esql.planner.PlannerUtils;
 import org.elasticsearch.xpack.esql.session.Configuration;
@@ -130,6 +131,16 @@ public final class QuerySnapshots {
     public static boolean needed(LogicalPlan plan, TransportVersion minimumVersion) {
         return available(plan, minimumVersion)
             && plan.anyMatch(p -> p instanceof SubPlanJoin join && join.needsSubPlan() || fetchesTheRowsOfAFork(p));
+    }
+
+    /**
+     * Whether the plan of {@code query}, parsed but not analyzed, can turn out to {@link #needed need} a snapshot. Its indices are
+     * resolved before that is known, and only a query that may need a snapshot pays for the names it opens on, see
+     * {@link GrantedNames}. So this must hold for every query whose plan needs one. It also holds for some whose plan doesn't, like
+     * a {@code FORK} that doesn't fetch.
+     */
+    public static boolean mayBeNeeded(LogicalPlan query) {
+        return EsqlFlags.QUERY_SNAPSHOT_FEATURE_FLAG.isEnabled() && query.anyMatch(p -> p instanceof MayNeedSnapshot);
     }
 
     /**

@@ -11,6 +11,7 @@ package org.elasticsearch.escf;
 
 import org.apache.lucene.util.FixedBitSet;
 import org.elasticsearch.common.bytes.BytesReference;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.sourcebatch.SourceValueType;
 
 /** An ESCF column whose values are all {@code long}s (JSON ints and longs upcast to 64-bit). */
@@ -82,7 +83,9 @@ public final class EscfLongColumn extends AbstractFixed64Column {
     }
 
     @Override
-    EscfColumn sliceInternal(int from, int count) {
+    EscfColumn sliceInternal(@Nullable EscfColumnCursor fromCursor, EscfColumnCursor toCursor) {
+        final int from = fromCursor == null ? 0 : fromCursor.row();
+        final int count = toCursor.row() - from;
         return new EscfLongColumn(count, windowValidity(validity, from, count), data.slice(from * 8, count * 8));
     }
 

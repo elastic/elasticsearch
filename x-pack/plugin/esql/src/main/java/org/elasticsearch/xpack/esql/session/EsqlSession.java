@@ -473,6 +473,11 @@ public class EsqlSession {
      */
     private volatile Map<String, GrantedNames> grantedNames = Map.of();
 
+    /**
+     * Whether the resolution of the indices asked for {@link #grantedNames}.
+     */
+    private volatile boolean askedForGrantedNames;
+
     public PlanSnapshot planSnapshot() {
         return planSnapshot;
     }
@@ -1156,6 +1161,8 @@ public class EsqlSession {
             execution.accept(listener);
             return;
         }
+        // without the names, a user whose privileges come through an alias is denied
+        assert askedForGrantedNames : "no command is marked with MayNeedSnapshot in [" + request.query() + "]";
         OpenPointInTimeRequest openRequest = QuerySnapshots.openRequest(
             plan,
             flags,
@@ -2455,7 +2462,9 @@ public class EsqlSession {
         assert ThreadPool.assertCurrentThreadPool(ThreadPool.Names.SEARCH);
         assert planningCpu.isMeteringCurrentThread() : "analyzedPlanAfterDatasetResolution reached on an unmetered thread";
         // Classified here, where views and datasets are resolved but PROMQL is not yet translated into the same plan as TS.
-        planTelemetry.sourceCommand(QuerySourceCommand.of(rewritten));
+        QuerySourceCommand sourceCommand = QuerySourceCommand.of(rewritten);
+        planTelemetry.sourceCommand(sourceCommand);
+        executionInfo.sourceCommand(sourceCommand);
         // The time range that the query itself restricts each index pattern to prunes index resolution like the request filter
         // does, and next to it: both must match, and the query is often narrower than the time picker.
         Map<IndexPattern, QueryBuilder> queryTimeFilters = queryTimeFilters(
@@ -2473,6 +2482,7 @@ public class EsqlSession {
         PreAnalyzer.PreAnalysis preAnalysis = QuerySettings.COLUMN_METADATA.get(configuration.resolvedSettings())
             ? parsedPreAnalysis.withFieldSemantics()
             : parsedPreAnalysis;
+        askedForGrantedNames = preAnalysis.needsGrantedNames();
         preAnalysisProfile.stop();
         // Initialize the PreAnalysisResult with the local cluster's minimum transport version, so our planning will be correct also
         // in case of ROW queries. ROW queries can still require inter-node communication (for ENRICH and LOOKUP JOIN execution) with
@@ -3572,6 +3582,7 @@ public class EsqlSession {
                 preAnalysis.hasTimeSeriesAggregation(),
                 preAnalysis.needsAnalyzerGroups(),
                 preAnalysis.needsFieldSemantics(),
+                preAnalysis.needsGrantedNames(),
                 trackUnmappedFieldIndices,
                 namedFields,
                 indicesExpressionGrouper,
@@ -3592,6 +3603,7 @@ public class EsqlSession {
                             false,
                             preAnalysis.needsAnalyzerGroups(),
                             preAnalysis.needsFieldSemantics(),
+                            preAnalysis.needsGrantedNames(),
                             trackUnmappedFieldIndices,
                             namedFields,
                             indicesExpressionGrouper,

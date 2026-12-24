@@ -86,8 +86,15 @@ public record FormatVersion(int version) {
      */
     public static final FormatVersion VERSION_PLAIN_CHUNK_RANGES = new FormatVersion(5);
 
+    /**
+     * The metadata of a plain string column holds a count and a list of skip regions, one per kind, in place of the two
+     * skipper slots, so a new kind of region needs no new field. A {@link #VERSION_PLAIN_CHUNK_RANGES} reader does not read
+     * the list.
+     */
+    public static final FormatVersion VERSION_PLAIN_SKIP_LIST = new FormatVersion(6);
+
     /** The layout a new segment is written in. */
-    public static final FormatVersion CURRENT = VERSION_PLAIN_CHUNK_RANGES;
+    public static final FormatVersion CURRENT = VERSION_PLAIN_SKIP_LIST;
 
     public FormatVersion {
         if (version < 0) {

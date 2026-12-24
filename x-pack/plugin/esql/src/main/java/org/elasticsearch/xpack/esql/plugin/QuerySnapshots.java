@@ -47,11 +47,9 @@ import org.elasticsearch.xpack.esql.index.GrantedNames;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Fetch;
 import org.elasticsearch.xpack.esql.plan.logical.Fork;
-import org.elasticsearch.xpack.esql.plan.logical.InlineStats;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
-import org.elasticsearch.xpack.esql.plan.logical.join.IndependentSubqueryJoin;
+import org.elasticsearch.xpack.esql.plan.logical.MayNeedSnapshot;
 import org.elasticsearch.xpack.esql.plan.logical.join.SubPlanJoin;
-import org.elasticsearch.xpack.esql.plan.logical.promql.PromqlCommand;
 import org.elasticsearch.xpack.esql.planner.PlannerUtils;
 import org.elasticsearch.xpack.esql.session.Configuration;
 
@@ -142,18 +140,7 @@ public final class QuerySnapshots {
      * a {@code FORK} that doesn't fetch.
      */
     public static boolean mayBeNeeded(LogicalPlan query) {
-        return EsqlFlags.QUERY_SNAPSHOT_FEATURE_FLAG.isEnabled() && query.anyMatch(QuerySnapshots::mayRunSeveralExecutions);
-    }
-
-    /**
-     * Whether the plan of {@code command} may run in several executions. The operators of {@code PROMQL} can become joins that run
-     * a sub plan.
-     */
-    private static boolean mayRunSeveralExecutions(LogicalPlan command) {
-        return command instanceof InlineStats
-            || command instanceof IndependentSubqueryJoin
-            || command instanceof Fork
-            || command instanceof PromqlCommand;
+        return EsqlFlags.QUERY_SNAPSHOT_FEATURE_FLAG.isEnabled() && query.anyMatch(p -> p instanceof MayNeedSnapshot);
     }
 
     /**

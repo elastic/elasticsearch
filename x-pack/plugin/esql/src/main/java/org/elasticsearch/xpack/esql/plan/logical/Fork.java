@@ -32,7 +32,7 @@ import java.util.stream.Collectors;
  * The {@code FORK} command: an n-ary {@link MergePlan} where each child is a sub plan, e.g.
  * {@code FORK [WHERE content:"fox" ] [WHERE content:"dog"] }
  */
-public final class Fork extends MergePlan implements TelemetryAware {
+public final class Fork extends MergePlan implements TelemetryAware, MayNeedSnapshot {
 
     public static final String FORK_FIELD = "_fork";
     public static final String MULTIPLE_FORKS_ERROR = "Only a single FORK command is supported, but found multiple";

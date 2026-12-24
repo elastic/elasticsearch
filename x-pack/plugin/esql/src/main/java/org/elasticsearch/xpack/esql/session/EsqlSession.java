@@ -1162,7 +1162,7 @@ public class EsqlSession {
             return;
         }
         // without the names, a user whose privileges come through an alias is denied
-        assert askedForGrantedNames : "QuerySnapshots.mayBeNeeded doesn't cover [" + request.query() + "]";
+        assert askedForGrantedNames : "no command is marked with MayNeedSnapshot in [" + request.query() + "]";
         OpenPointInTimeRequest openRequest = QuerySnapshots.openRequest(
             plan,
             flags,

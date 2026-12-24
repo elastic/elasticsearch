@@ -414,3 +414,8 @@ tests:
   - :x-pack:plugin:ilm:javaRestTest
   method: testSearchableSnapshotForceMergesClonedIndexAfterRetry
   issue: https://github.com/elastic/elasticsearch/issues/171610
+- class: org.elasticsearch.xpack.downsample.DownsampleActionSingleNodeTests
+  tasks:
+  - :x-pack:plugin:downsample:test
+  method: testDownsampleResumeDoesNotReindexAlreadyIndexedBuckets
+  issue: https://github.com/elastic/elasticsearch/issues/171615

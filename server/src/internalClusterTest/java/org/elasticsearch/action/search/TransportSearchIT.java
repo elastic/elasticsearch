@@ -26,6 +26,7 @@ import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
+import org.elasticsearch.common.breaker.PeakRecordingCircuitBreaker;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.settings.Settings;
@@ -69,8 +70,12 @@ import org.elasticsearch.search.fetch.StoredFieldsSpec;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.test.ESIntegTestCase;
 import org.elasticsearch.test.transport.MockTransportService;
+import org.elasticsearch.transport.Compression;
 import org.elasticsearch.transport.TestTransportChannels;
+import org.elasticsearch.transport.TransportChannel;
+import org.elasticsearch.transport.TransportResponse;
 import org.elasticsearch.transport.TransportService;
+import org.elasticsearch.transport.TransportSettings;
 import org.elasticsearch.xcontent.ObjectParser;
 import org.elasticsearch.xcontent.XContentBuilder;
 
@@ -80,6 +85,8 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Queue;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.atomic.AtomicReference;
@@ -88,7 +95,10 @@ import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcke
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertHitCount;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertResponse;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
+import static org.hamcrest.Matchers.not;
 
 public class TransportSearchIT extends ESIntegTestCase {
     public static class TestPlugin extends Plugin implements SearchPlugin {
@@ -642,6 +652,129 @@ public class TransportSearchIT extends ESIntegTestCase {
             receiverTransport.clearAllRules();
         }
         assertSame(requestBreaker, responseBreaker.get());
+        assertBusy(() -> assertThat(getRequestBreakerUsed(), equalTo(0L)));
+    }
+
+    /**
+     * A scroll never uses chunked fetch, so every shard fetch response is serialized whole on the data node, and its pages stay in memory
+     * until the write completes, in the transport write queue when the coordinating node reads slowly (#171535). Those pages must be
+     * charged to the data node's request breaker for as long as they are held, and released once they are written. Otherwise a data node
+     * can hold many large fetch responses with nothing to stop it, and run out of memory. The test cannot hold the write itself, so it
+     * measures the bytes each response charged and then released through its breaker.
+     */
+    public void testScrollShardFetchResponsesAreChargedWhileHeldAndReleasedAfterWrite() throws Exception {
+        createIndex("test", Settings.builder().put("index.number_of_shards", randomIntBetween(2, 3)).build());
+        // Each hit is about 50 KB, so the serialized response of a shard with a hit is far larger than any other charge
+        String text = "x".repeat(50_000);
+        for (int i = 0; i < 20; i++) {
+            assertEquals(RestStatus.CREATED, prepareIndex("test").setSource("text", text).get().status());
+        }
+        indicesAdmin().prepareRefresh("test").get();
+        long minChargedBytes = 40_000;
+        // A response is compressed as its request was, and the test cluster randomly compresses. The repeated text would then shrink to
+        // about one page, below what the assertions expect, so this coordinator does not compress the fetch requests it sends.
+        String coordinator = internalCluster().startCoordinatingOnlyNode(
+            Settings.builder().put(TransportSettings.TRANSPORT_COMPRESS.getKey(), Compression.Enabled.FALSE).build()
+        );
+        List<String> dataNodes = clusterService().state().nodes().getDataNodes().values().stream().map(DiscoveryNode::getName).toList();
+
+        // The charged breaker is null when the response was sent without one
+        record FetchResponseSend(String action, String node, PeakRecordingCircuitBreaker charged) {}
+        Queue<FetchResponseSend> sends = new ConcurrentLinkedQueue<>();
+        // The first page fetches with the first action, and the following pages with the second one
+        List<String> fetchActions = List.of(
+            SearchTransportService.FETCH_ID_ACTION_NAME,
+            SearchTransportService.FETCH_ID_SCROLL_ACTION_NAME
+        );
+        for (String node : dataNodes) {
+            for (String action : fetchActions) {
+                MockTransportService.getInstance(node)
+                    .addRequestHandlingBehavior(
+                        action,
+                        (handler, request, channel, task) -> handler.messageReceived(request, new TransportChannel() {
+                            @Override
+                            public String getProfileName() {
+                                return channel.getProfileName();
+                            }
+
+                            @Override
+                            public void sendResponse(TransportResponse response) {
+                                sends.add(new FetchResponseSend(action, node, null));
+                                channel.sendResponse(response);
+                            }
+
+                            @Override
+                            public void sendResponse(TransportResponse response, CircuitBreaker circuitBreaker) {
+                                // Wrapped only when the handler passes a breaker, so that a missing one is not hidden
+                                PeakRecordingCircuitBreaker recording = circuitBreaker == null
+                                    ? null
+                                    : new PeakRecordingCircuitBreaker(circuitBreaker);
+                                sends.add(new FetchResponseSend(action, node, recording));
+                                channel.sendResponse(response, recording);
+                            }
+
+                            @Override
+                            public void sendResponse(Exception exception) {
+                                channel.sendResponse(exception);
+                            }
+
+                            @Override
+                            public TransportVersion getVersion() {
+                                return channel.getVersion();
+                            }
+                        }, task)
+                    );
+            }
+        }
+        String scrollId = null;
+        try {
+            SearchResponse page = client(coordinator).prepareSearch("test").setSize(2).setScroll(TimeValue.timeValueMinutes(1)).get();
+            try {
+                assertThat(page.getHits().getHits().length, equalTo(2));
+                scrollId = page.getScrollId();
+            } finally {
+                page.decRef();
+            }
+            page = client(coordinator).prepareSearchScroll(scrollId).setScroll(TimeValue.timeValueMinutes(1)).get();
+            try {
+                assertThat(page.getHits().getHits().length, equalTo(2));
+                scrollId = page.getScrollId();
+            } finally {
+                page.decRef();
+            }
+        } finally {
+            for (String node : dataNodes) {
+                MockTransportService.getInstance(node).clearAllRules();
+            }
+            if (scrollId != null) {
+                client(coordinator).prepareClearScroll().addScrollId(scrollId).get();
+            }
+        }
+
+        for (String action : fetchActions) {
+            List<FetchResponseSend> actionSends = sends.stream().filter(s -> s.action().equals(action)).toList();
+            assertThat("no shard fetch response was sent for [" + action + "]", actionSends, not(empty()));
+            for (FetchResponseSend send : actionSends) {
+                String description = "response to [" + action + "] on [" + send.node() + "]";
+                assertNotNull(
+                    description + " must be charged to the request breaker while it is held, but was sent without one",
+                    send.charged()
+                );
+                assertThat(
+                    description + " must be charged for its serialized bytes",
+                    send.charged().peak(),
+                    greaterThanOrEqualTo(minChargedBytes)
+                );
+                // The pages are freed once the write completes, which can be after the coordinating node has the response
+                assertBusy(
+                    () -> assertThat(
+                        description + " must release its charge once written",
+                        send.charged().released(),
+                        greaterThanOrEqualTo(minChargedBytes)
+                    )
+                );
+            }
+        }
         assertBusy(() -> assertThat(getRequestBreakerUsed(), equalTo(0L)));
     }
 

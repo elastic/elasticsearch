@@ -1,0 +1,5 @@
+area: Search
+issues: []
+pr: 171625
+summary: Charge classic shard fetch response to request breaker
+type: bug

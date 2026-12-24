@@ -324,13 +324,13 @@ public final class AsymmetricHashingQuantizer {
     }
 
     /**
-     * An upper bound of the bytes that {@link #learnedFromSecondMoment} holds at once, beyond the second-moment matrix it is
-     * given: the subspace iteration and its orthonormalization, and the rotation, as counted in {@link #trainingBytes}.
+     * An upper bound of the bytes that {@link #learnedFromSecondMoment} holds beyond the already reserved packed sum:
+     * the expanded matrix, the subspace iteration and its orthonormalization, and the rotation, as counted in {@link #trainingBytes}.
      */
     static long secondMomentLearningBytes(int originalDim, int nDims) {
         long d = originalDim;
         long k = nDims;
-        return (4 * d * k + k * k + d * k) * Float.BYTES;
+        return SecondMomentAccumulator.fullMatrixBytes(originalDim) + (4 * d * k + k * k + d * k) * Float.BYTES;
     }
 
     /** An upper bound of the bytes that {@link #sampledRetainedEnergy} holds at once. */
@@ -555,22 +555,21 @@ public final class AsymmetricHashingQuantizer {
     }
 
     /**
-     * A new W learned from the second-moment matrix alone of a sample of {@code sampleSize} vectors, as a merge learns it
-     * from a {@link SecondMomentAccumulator}'s sum. The sample must have at least twice as many vectors as projected dimensions,
-     * and some variance.
+     * A new W learned at merge from a {@link SecondMomentAccumulator}'s packed sum. The sample must have at least twice
+     * as many vectors as projected dimensions, and some variance.
      *
      * @throws IllegalStateException if Procrustes iterations, which need the sample's vectors, are configured
      * @throws org.elasticsearch.common.breaker.CircuitBreakingException if the breaker refuses the memory to learn it
      */
-    public AshProjectionMatrix learnedFromSecondMoment(float[] secondMoment, int sampleSize, int originalDim) {
+    public AshProjectionMatrix learnedFromSecondMoment(SecondMomentAccumulator.Completed sum, int originalDim) {
         if (nTrainingIterations != 0) {
             throw new IllegalStateException("Procrustes iterations need the training sample's vectors");
         }
         int nDims = nDims(originalDim);
         try (Releasable ignored = reserve(secondMomentLearningBytes(originalDim, nDims), "ash_learn_shared")) {
-            LearnedSubspace subspace = dominantSubspace(secondMoment, originalDim, nDims);
+            LearnedSubspace subspace = dominantSubspace(sum.unpack(originalDim), originalDim, nDims);
             float[] wT = randomlyRotated(subspace.basisT(), originalDim, nDims);
-            return newProjection(wT, originalDim, nDims, sampleSize, subspace.retainedEnergy()).matrix();
+            return newProjection(wT, originalDim, nDims, sum.sampleSize(), subspace.retainedEnergy()).matrix();
         }
     }
 

@@ -34,9 +34,11 @@ import org.elasticsearch.common.breaker.ChildMemoryCircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.lucene.search.AutomatonQueries;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.index.fielddata.ColumnarPayloadSortableBinaryDocValues;
 import org.elasticsearch.index.fielddata.MultiValuedSortableBinaryDocValues;
 import org.elasticsearch.index.fielddata.SortableBinaryDocValues;
 import org.elasticsearch.index.fielddata.SortingArrayOrderBinaryDocValues;
+import org.elasticsearch.index.mapper.BinaryDocValuesFormat;
 import org.elasticsearch.index.mapper.blockloader.docvalues.tracking.TrackingBinaryDocValues;
 import org.elasticsearch.search.internal.ContextIndexSearcher;
 import org.elasticsearch.search.internal.ContextIndexSearcher.LeafCharger;
@@ -55,20 +57,18 @@ abstract class BinaryDvConfirmedQuery extends Query {
 
     protected final String field;
     protected final Query approxQuery;
-    protected final boolean arrayOrder;
+    protected final BinaryDocValuesFormat binaryFormat;
 
-    private BinaryDvConfirmedQuery(Query approximation, String field, boolean arrayOrder) {
+    private BinaryDvConfirmedQuery(Query approximation, String field, BinaryDocValuesFormat binaryFormat) {
         this.approxQuery = approximation;
         this.field = field;
-        this.arrayOrder = arrayOrder;
+        this.binaryFormat = binaryFormat;
     }
 
     /**
      * Returns a query that runs the generated Automaton from a range query across
      * all binary doc values (but only for docs that also match a provided approximation query which is key
-     * to getting good performance). Reads the field's binary doc values using the in-order
-     * {@link org.elasticsearch.index.mapper.MultiValuedBinaryDocValuesField.ArrayOrderInlineNull ArrayOrderInlineNull} format when
-     * {@code arrayOrder} is {@code true} (high-cardinality columnar fields in strictly columnar index mode).
+     * to getting good performance). Reads the field's binary doc values with the decoder {@code binaryFormat} requires.
      */
     public static Query fromRangeQuery(
         Query approximation,
@@ -77,14 +77,14 @@ abstract class BinaryDvConfirmedQuery extends Query {
         BytesRef upper,
         boolean includeLower,
         boolean includeUpper,
-        boolean arrayOrder,
+        BinaryDocValuesFormat binaryFormat,
         @Nullable CircuitBreaker breaker
     ) {
         return new BinaryDvConfirmedAutomatonQuery(
             approximation,
             field,
             new RangeAutomatonProvider(lower, upper, includeLower, includeUpper),
-            arrayOrder,
+            binaryFormat,
             breaker
         );
     }
@@ -92,23 +92,21 @@ abstract class BinaryDvConfirmedQuery extends Query {
     /**
      * Returns a query that runs the generated Automaton from a wildcard query across
      * all binary doc values (but only for docs that also match a provided approximation query which is key
-     * to getting good performance). Reads the field's binary doc values using the in-order
-     * {@link org.elasticsearch.index.mapper.MultiValuedBinaryDocValuesField.ArrayOrderInlineNull ArrayOrderInlineNull} format when
-     * {@code arrayOrder} is {@code true} (high-cardinality columnar fields in strictly columnar index mode).
+     * to getting good performance). Reads the field's binary doc values with the decoder {@code binaryFormat} requires.
      */
     public static Query fromWildcardQuery(
         Query approximation,
         String field,
         String matchPattern,
         boolean caseInsensitive,
-        boolean arrayOrder,
+        BinaryDocValuesFormat binaryFormat,
         @Nullable CircuitBreaker breaker
     ) {
         return new BinaryDvConfirmedAutomatonQuery(
             approximation,
             field,
             new PatternAutomatonProvider(matchPattern, caseInsensitive),
-            arrayOrder,
+            binaryFormat,
             breaker
         );
     }
@@ -116,9 +114,7 @@ abstract class BinaryDvConfirmedQuery extends Query {
     /**
      * Returns a query that runs the generated Automaton from a regexp query across
      * all binary doc values (but only for docs that also match a provided approximation query which is key
-     * to getting good performance). Reads the field's binary doc values using the in-order
-     * {@link org.elasticsearch.index.mapper.MultiValuedBinaryDocValuesField.ArrayOrderInlineNull ArrayOrderInlineNull} format when
-     * {@code arrayOrder} is {@code true} (high-cardinality columnar fields in strictly columnar index mode).
+     * to getting good performance). Reads the field's binary doc values with the decoder {@code binaryFormat} requires.
      */
     public static Query fromRegexpQuery(
         Query approximation,
@@ -127,14 +123,14 @@ abstract class BinaryDvConfirmedQuery extends Query {
         int syntaxFlags,
         int matchFlags,
         int maxDeterminizedStates,
-        boolean arrayOrder,
+        BinaryDocValuesFormat binaryFormat,
         @Nullable CircuitBreaker breaker
     ) {
         return new BinaryDvConfirmedAutomatonQuery(
             approximation,
             field,
             new RegexAutomatonProvider(value, syntaxFlags, matchFlags, maxDeterminizedStates),
-            arrayOrder,
+            binaryFormat,
             breaker
         );
     }
@@ -142,23 +138,21 @@ abstract class BinaryDvConfirmedQuery extends Query {
     /**
      * Returns a query that runs the generated Automaton from a fuzzy query across
      * all binary doc values (but only for docs that also match a provided approximation query which is key
-     * to getting good performance). Reads the field's binary doc values using the in-order
-     * {@link org.elasticsearch.index.mapper.MultiValuedBinaryDocValuesField.ArrayOrderInlineNull ArrayOrderInlineNull} format when
-     * {@code arrayOrder} is {@code true} (high-cardinality columnar fields in strictly columnar index mode).
+     * to getting good performance). Reads the field's binary doc values with the decoder {@code binaryFormat} requires.
      */
     public static Query fromFuzzyQuery(
         Query approximation,
         String field,
         String searchTerm,
         FuzzyQuery fuzzyQuery,
-        boolean arrayOrder,
+        BinaryDocValuesFormat binaryFormat,
         @Nullable CircuitBreaker breaker
     ) {
         return new BinaryDvConfirmedAutomatonQuery(
             approximation,
             field,
             new FuzzyQueryAutomatonProvider(searchTerm, fuzzyQuery),
-            arrayOrder,
+            binaryFormat,
             breaker
         );
     }
@@ -166,9 +160,7 @@ abstract class BinaryDvConfirmedQuery extends Query {
     /**
      * Returns a query that runs the provided supplier-based automaton across all binary doc values
      * (but only for docs that also match a provided approximation query which is key to getting good
-     * performance). Reads the field's binary doc values using the in-order
-     * {@link org.elasticsearch.index.mapper.MultiValuedBinaryDocValuesField.ArrayOrderInlineNull ArrayOrderInlineNull} format when
-     * {@code arrayOrder} is {@code true} (high-cardinality columnar fields in strictly columnar index mode).
+     * performance). Reads the field's binary doc values with the decoder {@code binaryFormat} requires.
      * <p>
      * The {@code description} is used as the equality proxy for query-cache identity; it must be derived
      * deterministically from the pattern list and case-sensitivity flag that produced the automaton.
@@ -178,14 +170,14 @@ abstract class BinaryDvConfirmedQuery extends Query {
         String field,
         Supplier<Automaton> automatonSupplier,
         String description,
-        boolean arrayOrder,
+        BinaryDocValuesFormat binaryFormat,
         @Nullable CircuitBreaker breaker
     ) {
         return new BinaryDvConfirmedAutomatonQuery(
             approximation,
             field,
             new SuppliedAutomatonProvider(automatonSupplier, description),
-            arrayOrder,
+            binaryFormat,
             breaker
         );
     }
@@ -193,13 +185,11 @@ abstract class BinaryDvConfirmedQuery extends Query {
     /**
      * Returns a query that checks for equality of at least one of the provided terms across
      * all binary doc values (but only for docs that also match a provided approximation query which
-     * is key to getting good performance). Reads the field's binary doc values using the in-order
-     * {@link org.elasticsearch.index.mapper.MultiValuedBinaryDocValuesField.ArrayOrderInlineNull ArrayOrderInlineNull} format when
-     * {@code arrayOrder} is {@code true} (high-cardinality columnar fields in strictly columnar index mode).
+     * is key to getting good performance). Reads the field's binary doc values with the decoder {@code binaryFormat} requires.
      */
-    public static Query fromTerms(Query approximation, String field, boolean arrayOrder, BytesRef... terms) {
+    public static Query fromTerms(Query approximation, String field, BinaryDocValuesFormat binaryFormat, BytesRef... terms) {
         Arrays.sort(terms, BytesRef::compareTo);
-        return new BinaryDvConfirmedTermsQuery(approximation, field, terms, arrayOrder);
+        return new BinaryDvConfirmedTermsQuery(approximation, field, terms, binaryFormat);
     }
 
     protected abstract BinaryDVMatcher getBinaryDVMatcher();
@@ -236,9 +226,12 @@ abstract class BinaryDvConfirmedQuery extends Query {
                 return new ScorerSupplier() {
                     @Override
                     public Scorer get(long leadCost) throws IOException {
-                        final SortableBinaryDocValues values = arrayOrder
-                            ? SortingArrayOrderBinaryDocValues.from(context.reader(), field)
-                            : MultiValuedSortableBinaryDocValues.fromMultiValued(context.reader(), field);
+                        final SortableBinaryDocValues values = switch (binaryFormat) {
+                            case COLUMNAR_PAYLOAD -> ColumnarPayloadSortableBinaryDocValues.from(context.reader(), field);
+                            case ARRAY_ORDER_INLINE_NULL -> SortingArrayOrderBinaryDocValues.from(context.reader(), field);
+                            case SEPARATE_COUNT -> MultiValuedSortableBinaryDocValues.fromMultiValued(context.reader(), field);
+                            case PLAIN -> throw new IllegalStateException("wildcard field [" + field + "] is never single-valued plain");
+                        };
                         // The reader allocates its decode buffer on the first decode, so reserve it now, once per surviving clause/segment
                         // pair.
                         charger.charge(context, values, TrackingBinaryDocValues.DECODE_BREAKER_LABEL);
@@ -283,12 +276,12 @@ abstract class BinaryDvConfirmedQuery extends Query {
             return false;
         }
         BinaryDvConfirmedQuery other = (BinaryDvConfirmedQuery) obj;
-        return arrayOrder == other.arrayOrder && Objects.equals(field, other.field) && Objects.equals(approxQuery, other.approxQuery);
+        return binaryFormat == other.binaryFormat && Objects.equals(field, other.field) && Objects.equals(approxQuery, other.approxQuery);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(classHash(), field, approxQuery, arrayOrder);
+        return Objects.hash(classHash(), field, approxQuery, binaryFormat);
     }
 
     Query getApproximationQuery() {
@@ -325,10 +318,10 @@ abstract class BinaryDvConfirmedQuery extends Query {
             Query approximation,
             String field,
             AutomatonProvider automatonProvider,
-            boolean arrayOrder,
+            BinaryDocValuesFormat binaryFormat,
             @Nullable CircuitBreaker breaker
         ) {
-            this(approximation, field, automatonProvider, automatonProvider.getAutomaton(field, breaker), arrayOrder);
+            this(approximation, field, automatonProvider, automatonProvider.getAutomaton(field, breaker), binaryFormat);
         }
 
         private BinaryDvConfirmedAutomatonQuery(
@@ -336,9 +329,9 @@ abstract class BinaryDvConfirmedQuery extends Query {
             String field,
             AutomatonProvider automatonProvider,
             ByteRunAutomaton byteRunAutomaton,
-            boolean arrayOrder
+            BinaryDocValuesFormat binaryFormat
         ) {
-            super(approximation, field, arrayOrder);
+            super(approximation, field, binaryFormat);
             this.automatonProvider = automatonProvider;
             this.byteRunAutomaton = byteRunAutomaton;
         }
@@ -364,7 +357,7 @@ abstract class BinaryDvConfirmedQuery extends Query {
 
         @Override
         protected Query rewrite(Query approxRewrite) {
-            return new BinaryDvConfirmedAutomatonQuery(approxRewrite, field, automatonProvider, byteRunAutomaton, arrayOrder);
+            return new BinaryDvConfirmedAutomatonQuery(approxRewrite, field, automatonProvider, byteRunAutomaton, binaryFormat);
         }
 
         @Override
@@ -386,14 +379,22 @@ abstract class BinaryDvConfirmedQuery extends Query {
         }
     }
 
-    private static class BinaryDvConfirmedTermsQuery extends BinaryDvConfirmedQuery {
+    private static class BinaryDvConfirmedTermsQuery extends BinaryDvConfirmedQuery implements Accountable {
 
         private final BytesRef[] terms;
 
-        private BinaryDvConfirmedTermsQuery(Query approximation, String field, BytesRef[] terms, boolean arrayOrder) {
-            super(approximation, field, arrayOrder);
+        private BinaryDvConfirmedTermsQuery(Query approximation, String field, BytesRef[] terms, BinaryDocValuesFormat binaryFormat) {
+            super(approximation, field, binaryFormat);
             // terms must already be sorted
             this.terms = terms;
+        }
+
+        /**
+         * BytesRef bytes are owned by the caller, so we only return the size of the byte array
+         */
+        @Override
+        public long ramBytesUsed() {
+            return RamUsageEstimator.shallowSizeOf(this) + RamUsageEstimator.shallowSizeOf(terms);
         }
 
         @Override
@@ -420,7 +421,7 @@ abstract class BinaryDvConfirmedQuery extends Query {
 
         @Override
         protected Query rewrite(Query approxRewrite) {
-            return new BinaryDvConfirmedTermsQuery(approxRewrite, field, terms, arrayOrder);
+            return new BinaryDvConfirmedTermsQuery(approxRewrite, field, terms, binaryFormat);
         }
 
         @Override

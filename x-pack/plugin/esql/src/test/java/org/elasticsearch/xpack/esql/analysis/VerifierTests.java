@@ -40,6 +40,7 @@ import org.elasticsearch.xpack.esql.parser.ParsingException;
 import org.elasticsearch.xpack.esql.plan.logical.FillNull;
 import org.elasticsearch.xpack.esql.plan.logical.Highlight;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.inference.Decision;
 import org.elasticsearch.xpack.esql.plan.logical.inference.DenseVector;
 import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.hamcrest.Matcher;
@@ -2373,7 +2374,34 @@ public class VerifierTests extends AnalyzerTestCase {
     public void testFullTextFunctionsRuntimeOptionValueThatCannotBuildQuery() throws Exception {
         fullText().error(
             "from test | eval t = to_text(concat(title, body)) | where match(t, \"cat\", {\"max_expansions\": 0})",
-            containsString("[MATCH] function failed to build query for non-index-mapped field [t]")
+            allOf(
+                containsString("[MATCH] function failed to build query for non-index-mapped field [t]"),
+                containsString("requires maxExpansions to be positive")
+            )
+        );
+        // prefix_length does nothing without fuzziness, but a negative value still fails
+        fullText().error(
+            "from test | eval t = to_text(concat(title, body)) | where match(t, \"cat\", {\"prefix_length\": -1})",
+            allOf(
+                containsString("[MATCH] function failed to build query for non-index-mapped field [t]"),
+                containsString("requires prefix length to be non-negative")
+            )
+        );
+        // fuzzy_rewrite does nothing without fuzziness, but a typo still fails
+        fullText().error(
+            "from test | eval t = to_text(concat(title, body)) | where match(t, \"cat\", {\"fuzzy_rewrite\": \"constant_scor\"})",
+            allOf(
+                containsString("[MATCH] function failed to build query for non-index-mapped field [t]"),
+                containsString("Failed to parse rewrite_method [constant_scor]")
+            )
+        );
+        // a bad zero_terms_query throws ElasticsearchException, not IllegalArgumentException, and is reported the same way
+        fullText().error(
+            "from test | eval t = to_text(concat(title, body)) | where match(t, \"cat\", {\"zero_terms_query\": \"bogus\"})",
+            allOf(
+                containsString("[MATCH] function failed to build query for non-index-mapped field [t]"),
+                containsString("unknown serialized type [bogus]")
+            )
         );
         fullText().error(
             "from test | eval t = to_text(concat(title, body)) | where match_phrase(t, \"cat\", {\"slop\": -1})",
@@ -6724,6 +6752,16 @@ public class VerifierTests extends AnalyzerTestCase {
             .error(
                 Strings.format("FROM test | DENSE_VECTOR first_name WITH { \"inference_id\": \"%s\" }", TEXT_EMBEDDING_INFERENCE_ID),
                 containsString("DENSE_VECTOR is not supported on every participating node")
+            );
+    }
+
+    public void testDecisionRejectedOnOlderTransportVersion() {
+        assumeTrue("DECISION command required", EsqlCapabilities.Cap.DECISION_COMMAND.isEnabled());
+        defaultAnalyzer().addAnalysisTestsInferenceResolution()
+            .minimumTransportVersion(TransportVersionUtils.randomVersionNotSupporting(Decision.ESQL_DECISION_COMMAND))
+            .error(
+                "FROM test | DECISION p = PREDICATE(\"P?\") ON first_name WITH { \"inference_id\": \"decision-inference-id\" }",
+                containsString("DECISION is not supported on every participating node")
             );
     }
 

@@ -19,6 +19,8 @@ import org.elasticsearch.test.ESTestCase;
 import java.util.ArrayList;
 import java.util.List;
 
+import static org.elasticsearch.sourcebatch.SliceTestUtils.slice;
+
 public class EscfFloatColumnTests extends ESTestCase {
 
     /**
@@ -38,10 +40,14 @@ public class EscfFloatColumnTests extends ESTestCase {
         }
         int from = between(0, values.length - 1);
         float[] read = new float[between(0, values.length - from)];
-        column.readFloats(from, read);
+        EscfFloatColumn.FloatCursor cursor = new EscfFloatColumn.FloatCursor(column);
+        assertTrue(cursor.advanceTo(from));
+        cursor.readFloats(read);
         for (int i = 0; i < read.length; i++) {
             assertEquals("element " + (from + i), Float.floatToRawIntBits(values[from + i]), Float.floatToRawIntBits(read[i]));
         }
+        assertEquals(from, cursor.row());
+        assertEquals(Float.floatToRawIntBits(values[from]), Float.floatToRawIntBits(cursor.floatValue()));
     }
 
     /** {@code forEachRawBits} passes every slot in order, however the bytes are split into chunks. */
@@ -61,7 +67,7 @@ public class EscfFloatColumnTests extends ESTestCase {
         EscfFloatColumn column = new EscfFloatColumn(values.length, null, new BytesArray(bytes(values)));
         int from = between(0, values.length - 1);
         int count = between(0, values.length - from);
-        EscfColumn slice = column.sliceInternal(from, count);
+        EscfColumn slice = slice(column, from, from + count);
         assertEquals(count, slice.docCount());
         for (int i = 0; i < count; i++) {
             assertEquals(values[from + i], slice.getFloatValue(i), 0f);

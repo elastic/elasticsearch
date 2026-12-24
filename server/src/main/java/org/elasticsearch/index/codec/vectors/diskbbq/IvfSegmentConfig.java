@@ -225,6 +225,11 @@ public record IvfSegmentConfig(
             return Math.min(maxProjectedDims, (int) (originalDim * projectedDimsFraction));
         }
 
+        /** Whether a shard's flushes sum their training samples to learn a shared W from, see {@code AshProjectionRegistry}. */
+        public boolean sumsFlushSamples(int originalDim) {
+            return projectedDims(originalDim) < originalDim && trainingIterations == 0;
+        }
+
         /** Returns an AshConfig with all default values. */
         public static AshConfig defaults() {
             return new AshConfig(

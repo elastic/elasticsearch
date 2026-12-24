@@ -44,6 +44,7 @@ import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.LongStream;
 
 import static org.elasticsearch.compute.operator.topn.TopNEncoder.DEFAULT_SORTABLE;
@@ -56,6 +57,8 @@ import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
+import static org.hamcrest.Matchers.notNullValue;
+import static org.hamcrest.Matchers.nullValue;
 import static org.hamcrest.Matchers.sameInstance;
 
 public class ParallelTopNOperatorTests extends TopNOperatorTests {
@@ -802,6 +805,106 @@ public class ParallelTopNOperatorTests extends TopNOperatorTests {
         }
     }
 
+    /**
+     * Verifies that when a background worker consumes decisive keys with merge batching larger
+     * than the input size, {@link ParallelTopNOperator#getOutput()} flushes that worker's pending
+     * {@link SharedGlobalTopK} keys before {@code mergeTarget.finish()}, publishing the global
+     * bound and pruning strictly worse rows from a sibling operator.
+     */
+    public void testParallelWorkerFlushesPendingGlobalKeysForSiblingPruning() throws Exception {
+        int limit = 3;
+        List<ElementType> elementTypes = List.of(ElementType.LONG);
+        List<TopNEncoder> encoders = List.of(DEFAULT_SORTABLE);
+        List<TopNOperator.SortOrder> sortOrders = List.of(new TopNOperator.SortOrder(0, false, false)); // DESC NULLS LAST
+        BlockFactory blockFactory = blockFactory();
+        var breaker = nonBreakingBigArrays().breakerService().getBreaker("request");
+
+        SharedMinCompetitive.Supplier minCompSupplier = new SharedMinCompetitive.Supplier(
+            breaker,
+            keyConfigs(elementTypes, encoders, sortOrders)
+        );
+        SharedGlobalTopK.Supplier globalTopKSupplier = new SharedGlobalTopK.Supplier(breaker, limit, minCompSupplier);
+        TopNOperator.GlobalTopKMergeConfig mergeConfig = new TopNOperator.GlobalTopKMergeConfig(globalTopKSupplier, 10_000, 10_000);
+        TopNOperator.TopNOperatorFactory factory = new TopNOperator.TopNOperatorFactory(
+            limit,
+            elementTypes,
+            encoders,
+            sortOrders,
+            pageSize,
+            Long.MAX_VALUE,
+            TopNOperator.InputOrdering.NOT_SORTED,
+            minCompSupplier,
+            mergeConfig,
+            null
+        );
+
+        // Hold the single worker task until the decisive page is queued so the background worker
+        // (and never mergeTarget) deterministically consumes all rows.
+        AtomicBoolean holdFirst = new AtomicBoolean(true);
+        List<Runnable> held = new ArrayList<>();
+        CountDownLatch workerConsumedPage = new CountDownLatch(1);
+        Executor gatedExecutor = command -> {
+            if (holdFirst.compareAndSet(true, false)) {
+                synchronized (held) {
+                    held.add(() -> {
+                        try {
+                            command.run();
+                        } finally {
+                            workerConsumedPage.countDown();
+                        }
+                    });
+                }
+            } else {
+                workerExecutor().execute(command);
+            }
+        };
+
+        try (SharedMinCompetitive minComp = minCompSupplier.get(); TopNOperator sibling = factory.get(driverContext())) {
+            DriverContext driverContext = driverContext();
+            TopNOperator initial = factory.get(driverContext);
+            ParallelTopNOperator parallelOp = new ParallelTopNOperator(
+                new TopNOperator.ParallelWorkerConfig(gatedExecutor, 1, 16, 0),
+                driverContext,
+                initial
+            );
+            try {
+                // Add decisive page before releasing the worker so mergeTarget stays empty.
+                parallelOp.addInput(buildLongPage(blockFactory, LongStream.of(500L, 400L, 300L)));
+                List<Runnable> toRun;
+                synchronized (held) {
+                    toRun = new ArrayList<>(held);
+                    held.clear();
+                }
+                for (Runnable r : toRun) {
+                    workerExecutor().execute(r);
+                }
+                assertTrue("worker must consume the decisive page", workerConsumedPage.await(10, TimeUnit.SECONDS));
+                assertThat("batching must not have flushed before finish()", minComp.rawBound(), nullValue());
+
+                parallelOp.finish();
+                assertBusy(() -> assertThat(parallelOp.isBlocked(), sameInstance(Operator.NOT_BLOCKED)));
+                assertThat(getLongResults(parallelOp), equalTo(List.of(500L, 400L, 300L)));
+                assertThat("worker pending keys must be flushed on merge", minComp.rawBound(), notNullValue());
+
+                // Sibling receives [350, 200, 100]; flushing tightens global top-3 to [500, 400, 350].
+                sibling.addInput(buildLongPage(blockFactory, LongStream.of(350L, 200L, 100L)));
+                sibling.finish();
+                List<Long> siblingResults = new ArrayList<>();
+                Page p;
+                while ((p = sibling.getOutput()) != null) {
+                    LongBlock block = p.getBlock(0);
+                    for (int i = 0; i < p.getPositionCount(); i++) {
+                        siblingResults.add(block.getLong(i));
+                    }
+                    p.releaseBlocks();
+                }
+                assertThat(siblingResults, equalTo(List.of(350L)));
+            } finally {
+                parallelOp.close();
+            }
+        }
+    }
+
     private static List<Long> getLongResults(ParallelTopNOperator op) {
         List<Long> results = new ArrayList<>();
         Page out;
@@ -813,6 +916,71 @@ public class ParallelTopNOperatorTests extends TopNOperatorTests {
             out.releaseBlocks();
         }
         return results;
+    }
+
+    /**
+     * Guardrail: promoted {@link ParallelTopNOperator} workers share the same
+     * {@link SharedGlobalTopK} and must keep merged key volume bounded to {@code <= pages * topCount}
+     * on strictly improving monotonic input (DESC over an ascending stream).
+     */
+    public void testGlobalMergeKeyVolumeIsBoundedOnParallelTopN() throws Exception {
+        int topCount = 10;
+        int pages = 120;
+        int rowsPerPage = 500;
+        List<ElementType> elementTypes = List.of(ElementType.LONG);
+        List<TopNEncoder> encoders = List.of(DEFAULT_SORTABLE);
+        List<TopNOperator.SortOrder> sortOrders = List.of(new TopNOperator.SortOrder(0, false, false));
+
+        var breaker = nonBreakingBigArrays().breakerService().getBreaker("request");
+        BlockFactory bf = blockFactory();
+        SharedMinCompetitive.Supplier minCompSupplier = new SharedMinCompetitive.Supplier(
+            breaker,
+            List.of(new SharedMinCompetitive.KeyConfig(ElementType.LONG, DEFAULT_SORTABLE.toSortable(false), false, false))
+        );
+        SharedGlobalTopK.Supplier globalSupplier = new SharedGlobalTopK.Supplier(breaker, topCount, minCompSupplier);
+        TopNOperator.GlobalTopKMergeConfig mergeConfig = new TopNOperator.GlobalTopKMergeConfig(globalSupplier, 1, 20_000);
+        TopNOperator.ParallelWorkerConfig parallelConfig = new TopNOperator.ParallelWorkerConfig(workerExecutor(), 3, 6, 0);
+
+        try (SharedMinCompetitive minComp = minCompSupplier.get(); SharedGlobalTopK globalTopK = globalSupplier.get()) {
+            DriverContext ctx = driverContext();
+            TopNOperator initial = new TopNOperator.TopNOperatorFactory(
+                topCount,
+                elementTypes,
+                encoders,
+                sortOrders,
+                pageSize,
+                Long.MAX_VALUE,
+                TopNOperator.InputOrdering.NOT_SORTED,
+                minCompSupplier,
+                mergeConfig,
+                parallelConfig
+            ).get(ctx);
+            long seq = 0;
+            initial.addInput(buildLongPage(bf, LongStream.range(seq, seq + rowsPerPage)));
+            seq += rowsPerPage;
+            Operator promoted = initial.tryPromote(ctx);
+            assertThat(promoted, instanceOf(ParallelTopNOperator.class));
+            ParallelTopNOperator parallelOp = (ParallelTopNOperator) promoted;
+            try {
+                for (int p = 1; p < pages; p++) {
+                    parallelOp.addInput(buildLongPage(bf, LongStream.range(seq, seq + rowsPerPage)));
+                    seq += rowsPerPage;
+                }
+                parallelOp.finish();
+                assertBusy(() -> assertThat(parallelOp.isBlocked(), sameInstance(Operator.NOT_BLOCKED)));
+                List<Long> results = getLongResults(parallelOp);
+                assertThat(results.size(), equalTo(topCount));
+                assertThat(results.getFirst(), equalTo(seq - 1));
+                assertNotNull(minComp.rawBound());
+                long maxAllowed = (long) pages * topCount;
+                assertTrue(
+                    "parallel mergedKeyCount=" + globalTopK.mergedKeyCount() + " must be <= " + maxAllowed,
+                    globalTopK.mergedKeyCount() <= maxAllowed
+                );
+            } finally {
+                parallelOp.close();
+            }
+        }
     }
 
 }

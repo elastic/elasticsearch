@@ -1,7 +1,7 @@
 {
   "snapshot.create_repository": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-snapshot-create-repository",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-snapshot-create-repository",
       "description": "Create or update a snapshot repository"
     },
     "stability": "stable",

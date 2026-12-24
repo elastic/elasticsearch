@@ -512,6 +512,24 @@ public final class ColumnMapping implements Writeable {
     }
 
     /**
+     * Returns the query-schema names of columns that exist in this file and carry a reconciliation
+     * cast. Used when re-pushing {@code YES} conjuncts so predicates typed for the unified schema
+     * are not evaluated against pre-cast physical blocks.
+     */
+    Set<String> castColumnNames(ExternalSchema querySchema) {
+        if (hasCasts() == false) {
+            return Set.of();
+        }
+        Set<String> names = new LinkedHashSet<>();
+        for (int i = 0; i < index.length; i++) {
+            if (index[i] != -1 && cast[i] != null) {
+                names.add(querySchema.get(i).name());
+            }
+        }
+        return names;
+    }
+
+    /**
      * Applies one reconciliation cast through the shared coercion engine
      * ({@link DeclaredTypeCoercions#castBlock}) — the SAME mechanism, values, and per-value
      * failure behavior as the readers' declared-type coercion, so a column widened by cross-file

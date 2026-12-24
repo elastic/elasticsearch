@@ -132,10 +132,14 @@ public class ClientHitTests extends ESTestCase {
     /** A marker that comes after content is a later document, not the start of the first, so the source still gets its own. */
     public void testYamlSourceWithAMarkerAfterContentStillGetsOne() {
         SearchHit searchHit = new SearchHit(randomInt(), randomAlphaOfLengthBetween(1, 20));
-        searchHit.sourceRef(new BytesArray("v: 1\n"));
+        String source = "v: 1\n---\nw: 2\n";
+        searchHit.sourceRef(new BytesArray(source));
         ClientHit clientHit = new ClientHit(searchHit);
         try {
-            assertThat(clientHit.getSource().utf8ToString(), equalTo("---\nv: 1\n"));
+            // The later "---" must not be taken for the start of the first document, which would drop "v: 1" and keep only "w: 2".
+            assertThat(clientHit.getSource().utf8ToString(), equalTo("---\n" + source));
+            assertThat(clientHit.getXContentType(), equalTo(XContentType.YAML));
+            assertThat(XContentHelper.convertToMap(clientHit.getSource(), false, XContentType.YAML).v2(), equalTo(Map.of("v", 1)));
         } finally {
             clientHit.release();
             searchHit.decRef();

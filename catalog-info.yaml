@@ -275,7 +275,7 @@ spec:
       schedules:
         Daily lucene_snapshot merge:
           branch: main
-          cronline: "0 6 * * * America/New_York"
+          cronline: "0 6 * * 1-5 America/New_York"
           message: "lucene-merge-conflicts: main → lucene_snapshot"
           env:
             TARGET_BRANCH: lucene_snapshot
